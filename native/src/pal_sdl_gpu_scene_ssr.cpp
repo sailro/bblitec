@@ -31,17 +31,7 @@ inline namespace sdl_scene {
 
 namespace {
 
-struct SdlSsrSamplerDeleter {
-    SDL_GPUDevice* device = nullptr;
-    void operator()(SDL_GPUSampler* sampler) const noexcept {
-        if (device && sampler)
-            SDL_ReleaseGPUSampler(device, sampler);
-    }
-};
-using OwnedSdlSsrSampler = std::unique_ptr<SDL_GPUSampler, SdlSsrSamplerDeleter>;
-
 struct SdlSsrProgram {
-    PinnedStageSlots vertex_slots{};
     PinnedStageSlots fragment_slots{};
     OwnedSdlPipeline pipeline{};
 };
@@ -87,18 +77,17 @@ SdlSsrProgram build_ssr_program(SDL_GPUDevice* device, const std::string& vertex
                                 const std::string& fragment_stem,
                                 std::span<const SDL_GPUTextureFormat> formats, const char* label) {
     SdlSsrProgram program;
-    program.vertex_slots = read_pinned_stage_slots(vertex_stem);
+    const PinnedStageSlots vertex_slots = read_pinned_stage_slots(vertex_stem);
     program.fragment_slots = read_pinned_stage_slots(fragment_stem);
-    auto vertex =
-        load_shader(device, vertex_stem, SDL_GPU_SHADERSTAGE_VERTEX, program.vertex_slots);
+    auto vertex = load_shader(device, vertex_stem, SDL_GPU_SHADERSTAGE_VERTEX, vertex_slots);
     auto fragment =
         load_shader(device, fragment_stem, SDL_GPU_SHADERSTAGE_FRAGMENT, program.fragment_slots);
     program.pipeline = create_sdl_fullscreen_pipeline(device, vertex, fragment, formats, label);
     return program;
 }
 
-OwnedSdlSsrSampler make_sampler(SDL_GPUDevice* device, SDL_GPUFilter filter,
-                                SDL_GPUSamplerMipmapMode mipmap_mode, const char* label) {
+OwnedSdlSampler make_sampler(SDL_GPUDevice* device, SDL_GPUFilter filter,
+                             SDL_GPUSamplerMipmapMode mipmap_mode, const char* label) {
     SDL_GPUSamplerCreateInfo info{};
     info.min_filter = filter;
     info.mag_filter = filter;
@@ -107,7 +96,7 @@ OwnedSdlSsrSampler make_sampler(SDL_GPUDevice* device, SDL_GPUFilter filter,
     info.address_mode_v = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE;
     info.address_mode_w = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE;
     info.max_lod = 32.0f;
-    OwnedSdlSsrSampler sampler{SDL_CreateGPUSampler(device, &info), {device}};
+    OwnedSdlSampler sampler{SDL_CreateGPUSampler(device, &info), {device}};
     if (!sampler)
         gpu_error(label);
     return sampler;
@@ -142,13 +131,29 @@ void copy_2d_mip_to_scratch(SDL_GPUCommandBuffer* command, SDL_GPUTexture* src, 
     copy.end();
 }
 
+void copy_2d_mip_pair_to_scratch(SDL_GPUCommandBuffer* command, SDL_GPUTexture* src_a,
+                                 SDL_GPUTexture* dst_a, SDL_GPUTexture* src_b,
+                                 SDL_GPUTexture* dst_b, std::uint32_t mip, std::uint32_t width,
+                                 std::uint32_t height) {
+    SdlCopyPass copy{SDL_BeginGPUCopyPass(command)};
+    if (!copy)
+        gpu_error("SDL_BeginGPUCopyPass mip scratch pair copy");
+    const SDL_GPUTextureLocation src_a_loc{src_a, mip, 0, 0, 0, 0};
+    const SDL_GPUTextureLocation dst_a_loc{dst_a, 0, 0, 0, 0, 0};
+    SDL_CopyGPUTextureToTexture(copy, &src_a_loc, &dst_a_loc, width, height, 1, false);
+    const SDL_GPUTextureLocation src_b_loc{src_b, mip, 0, 0, 0, 0};
+    const SDL_GPUTextureLocation dst_b_loc{dst_b, 0, 0, 0, 0, 0};
+    SDL_CopyGPUTextureToTexture(copy, &src_b_loc, &dst_b_loc, width, height, 1, false);
+    copy.end();
+}
+
 } // namespace
 
 struct GpuSsrState {
     SDL_GPUDevice* device = nullptr;
-    OwnedSdlSsrSampler nearest_sampler{};
-    OwnedSdlSsrSampler bilinear_sampler{};
-    OwnedSdlSsrSampler trilinear_sampler{};
+    OwnedSdlSampler nearest_sampler{};
+    OwnedSdlSampler bilinear_sampler{};
+    OwnedSdlSampler trilinear_sampler{};
 
 #if BBLITE_HAS_DEPTH_PYRAMID
     std::optional<SdlSsrProgram> dp_copy{};
@@ -511,11 +516,7 @@ void record_ssr_task(GpuState& state, Engine& engine, TaskHandle handle,
 
     const std::uint32_t width = (std::max)(1u, source_width);
     const std::uint32_t height = (std::max)(1u, source_height);
-    const double scale = opts.reduced_enabled ? opts.reduced_scale : 1.0;
-    const std::uint32_t traced_w =
-        (std::max)(1u, static_cast<std::uint32_t>(std::ceil(static_cast<double>(width) * scale)));
-    const std::uint32_t traced_h =
-        (std::max)(1u, static_cast<std::uint32_t>(std::ceil(static_cast<double>(height) * scale)));
+    const auto [traced_w, traced_h] = ssr_traced_extent(opts, width, height);
 
     const SDL_GPUTextureFormat rgba16f = SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT;
     if (opts.reduced_enabled) {
@@ -676,10 +677,10 @@ void record_ssr_task(GpuState& state, Engine& engine, TaskHandle handle,
         for (std::uint32_t mip = 1; mip < entry.resolve->mip_count; ++mip) {
             const std::uint32_t prev_w = (std::max)(1u, traced_w >> (mip - 1u));
             const std::uint32_t prev_h = (std::max)(1u, traced_h >> (mip - 1u));
-            copy_2d_mip_to_scratch(command, entry.resolve->raw.get(), mip - 1u,
-                                   entry.resolve->raw_scratch[mip - 1u].get(), prev_w, prev_h);
-            copy_2d_mip_to_scratch(command, entry.resolve->spread.get(), mip - 1u,
-                                   entry.resolve->spread_scratch[mip - 1u].get(), prev_w, prev_h);
+            copy_2d_mip_pair_to_scratch(
+                command, entry.resolve->raw.get(), entry.resolve->raw_scratch[mip - 1u].get(),
+                entry.resolve->spread.get(), entry.resolve->spread_scratch[mip - 1u].get(),
+                mip - 1u, prev_w, prev_h);
             std::array<SDL_GPUColorTargetInfo, 2> colors{};
             colors[0].texture = entry.resolve->raw.get();
             colors[0].mip_level = mip;

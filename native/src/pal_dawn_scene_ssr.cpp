@@ -163,28 +163,6 @@ WGPUBindGroupLayoutEntry bgl_sampler(std::uint32_t binding, WGPUShaderStage vis,
     return e;
 }
 
-WGPUBindGroupEntry bg_buffer(std::uint32_t binding, WGPUBuffer buffer, std::uint64_t size) {
-    WGPUBindGroupEntry e = WGPU_BIND_GROUP_ENTRY_INIT;
-    e.binding = binding;
-    e.buffer = buffer;
-    e.size = size;
-    return e;
-}
-
-WGPUBindGroupEntry bg_view(std::uint32_t binding, WGPUTextureView view) {
-    WGPUBindGroupEntry e = WGPU_BIND_GROUP_ENTRY_INIT;
-    e.binding = binding;
-    e.textureView = view;
-    return e;
-}
-
-WGPUBindGroupEntry bg_sampler(std::uint32_t binding, WGPUSampler sampler) {
-    WGPUBindGroupEntry e = WGPU_BIND_GROUP_ENTRY_INIT;
-    e.binding = binding;
-    e.sampler = sampler;
-    return e;
-}
-
 DawnSsrProgram build_dawn_ssr_program(WGPUDevice device, const std::string& frag_stem,
                                       std::string_view vertex_entry,
                                       std::string_view fragment_entry,
@@ -248,7 +226,7 @@ struct DawnSsrState {
 #if BBLITE_HAS_PREFILTER_CUBE || BBLITE_HAS_SSR
     DawnBindGroupLayout prefilter_bgl{};
     DawnPipelineLayout prefilter_pl{};
-    DawnOwned<WGPUComputePipeline, wgpuComputePipelineRelease> prefilter_pipeline{};
+    DawnOwnedComputePipeline prefilter_pipeline{};
     std::vector<std::optional<DawnCubeEntry>> cubes{};
     DawnTexture empty_cube{};
     DawnTextureView empty_cube_view{};
@@ -355,9 +333,8 @@ const DawnCubeEntry& ensure_dawn_cube_texture(DawnState& state, DawnSsrState& ss
         cp.layout = ssr.prefilter_pl;
         cp.compute.module = module;
         cp.compute.entryPoint = string_view("prefilterMain");
-        ssr.prefilter_pipeline = DawnOwned<WGPUComputePipeline, wgpuComputePipelineRelease>{
-            require_dawn_resource(wgpuDeviceCreateComputePipeline(ssr.device, &cp),
-                                  "prefilter cube compute pipeline")};
+        ssr.prefilter_pipeline = DawnOwnedComputePipeline{require_dawn_resource(
+            wgpuDeviceCreateComputePipeline(ssr.device, &cp), "prefilter cube compute pipeline")};
     }
 
     WGPUTextureDescriptor dest_desc = WGPU_TEXTURE_DESCRIPTOR_INIT;
@@ -392,14 +369,13 @@ const DawnCubeEntry& ensure_dawn_cube_texture(DawnState& state, DawnSsrState& ss
             create_dawn_texture_view(dest, &arr_view_desc, "prefilter storage mip")};
 
         const std::array<WGPUBindGroupEntry, 4> bg_entries{
-            bg_view(0, source.cube_view),
-            bg_sampler(1, ssr.trilinear_sampler),
-            bg_view(2, arr_view),
-            bg_buffer(3, ubo, bdesc.size),
+            dawn_texture_view_entry(0, source.cube_view),
+            dawn_sampler_entry(1, ssr.trilinear_sampler),
+            dawn_texture_view_entry(2, arr_view),
+            dawn_buffer_entry(3, ubo, bdesc.size),
         };
         DawnBindGroup bg = make_bg(ssr.device, ssr.prefilter_bgl, bg_entries, "prefilter bg");
-        DawnOwned<WGPUComputePassEncoder, wgpuComputePassEncoderRelease> pass{
-            wgpuCommandEncoderBeginComputePass(encoder, nullptr)};
+        DawnComputePass pass{wgpuCommandEncoderBeginComputePass(encoder, nullptr)};
         wgpuComputePassEncoderSetPipeline(pass, ssr.prefilter_pipeline);
         wgpuComputePassEncoderSetBindGroup(pass, 0, bg, 0, nullptr);
         wgpuComputePassEncoderDispatchWorkgroups(pass, (mip_size + 7u) / 8u, (mip_size + 7u) / 8u,
@@ -519,7 +495,7 @@ void record_depth_pyramid_task(DawnState& state, Engine& engine, TaskHandle hand
 
     // Pass 0: reduce/copy from source depth view into mip 0.
     {
-        const std::array<WGPUBindGroupEntry, 1> bg_entries{bg_view(0, depth_view)};
+        const std::array<WGPUBindGroupEntry, 1> bg_entries{dawn_texture_view_entry(0, depth_view)};
         DawnBindGroup bg =
             make_bg(ssr.device, first_program.group_layout, bg_entries, "depth pyramid copy bg");
         const std::array<WGPURenderPassColorAttachment, 1> atts{
@@ -529,7 +505,8 @@ void record_depth_pyramid_task(DawnState& state, Engine& engine, TaskHandle hand
 
     // Passes 1..mips-1: reduce mip-1 into mip.
     for (std::uint32_t mip = 1; mip < mips; ++mip) {
-        const std::array<WGPUBindGroupEntry, 1> bg_entries{bg_view(0, entry.mip_views[mip - 1u])};
+        const std::array<WGPUBindGroupEntry, 1> bg_entries{
+            dawn_texture_view_entry(0, entry.mip_views[mip - 1u])};
         DawnBindGroup bg =
             make_bg(ssr.device, reduce_program.group_layout, bg_entries, "depth pyramid reduce bg");
         const std::array<WGPURenderPassColorAttachment, 1> atts{
@@ -605,11 +582,7 @@ void record_ssr_task(DawnState& state, Engine& engine, TaskHandle handle,
 
     const std::uint32_t width = (std::max)(1u, source_width);
     const std::uint32_t height = (std::max)(1u, source_height);
-    const double scale = opts.reduced_enabled ? opts.reduced_scale : 1.0;
-    const std::uint32_t traced_w =
-        (std::max)(1u, static_cast<std::uint32_t>(std::ceil(static_cast<double>(width) * scale)));
-    const std::uint32_t traced_h =
-        (std::max)(1u, static_cast<std::uint32_t>(std::ceil(static_cast<double>(height) * scale)));
+    const auto [traced_w, traced_h] = ssr_traced_extent(opts, width, height);
 
     const WGPUTextureFormat rgba16f = WGPUTextureFormat_RGBA16Float;
     if (opts.reduced_enabled) {
@@ -669,15 +642,15 @@ void record_ssr_task(DawnState& state, Engine& engine, TaskHandle handle,
         opts.reduced_enabled ? entry.reduced_view.get() : output.color_view;
 
     const std::array<WGPUBindGroupEntry, 9> trace_bg_entries{
-        bg_buffer(0, entry.uniform, 72u * sizeof(float)),
-        bg_view(1, pyramid.full_view),
-        bg_view(2, normal_view),
-        bg_view(3, reflectivity_view),
-        bg_view(4, source_view),
-        bg_sampler(5, mipmapped ? ssr.trilinear_sampler : ssr.nearest_sampler),
-        bg_view(6, env_view),
-        bg_sampler(7, ssr.trilinear_sampler),
-        bg_view(8, pyramid.source_depth),
+        dawn_buffer_entry(0, entry.uniform, 72u * sizeof(float)),
+        dawn_texture_view_entry(1, pyramid.full_view),
+        dawn_texture_view_entry(2, normal_view),
+        dawn_texture_view_entry(3, reflectivity_view),
+        dawn_texture_view_entry(4, source_view),
+        dawn_sampler_entry(5, mipmapped ? ssr.trilinear_sampler : ssr.nearest_sampler),
+        dawn_texture_view_entry(6, env_view),
+        dawn_sampler_entry(7, ssr.trilinear_sampler),
+        dawn_texture_view_entry(8, pyramid.source_depth),
     };
 
     if (!blur) {
@@ -770,9 +743,9 @@ void record_ssr_task(DawnState& state, Engine& engine, TaskHandle handle,
         // Pass 2: paired tent mipmaps for raw + spread.
         for (std::uint32_t mip = 1; mip < entry.resolve->mip_count; ++mip) {
             const std::array<WGPUBindGroupEntry, 3> bg_entries{
-                bg_view(0, entry.resolve->raw_mips[mip - 1u]),
-                bg_sampler(1, ssr.bilinear_sampler),
-                bg_view(2, entry.resolve->spread_mips[mip - 1u]),
+                dawn_texture_view_entry(0, entry.resolve->raw_mips[mip - 1u]),
+                dawn_sampler_entry(1, ssr.bilinear_sampler),
+                dawn_texture_view_entry(2, entry.resolve->spread_mips[mip - 1u]),
             };
             DawnBindGroup bg =
                 make_bg(ssr.device, ssr.tent_pair->group_layout, bg_entries, "tent pair bg");
@@ -786,16 +759,16 @@ void record_ssr_task(DawnState& state, Engine& engine, TaskHandle handle,
         // Pass 3: roughness filter.
         {
             const std::array<WGPUBindGroupEntry, 10> bg_entries{
-                bg_buffer(0, entry.uniform, 72u * sizeof(float)),
-                bg_view(1, pyramid.source_depth),
-                bg_view(2, normal_view),
-                bg_view(3, entry.resolve->raw_full),
-                bg_view(4, entry.resolve->lobe_view),
-                bg_view(5, reflectivity_view),
-                bg_view(6, env_view),
-                bg_sampler(7, ssr.trilinear_sampler),
-                bg_view(8, entry.resolve->spread_full),
-                bg_sampler(9, ssr.trilinear_sampler),
+                dawn_buffer_entry(0, entry.uniform, 72u * sizeof(float)),
+                dawn_texture_view_entry(1, pyramid.source_depth),
+                dawn_texture_view_entry(2, normal_view),
+                dawn_texture_view_entry(3, entry.resolve->raw_full),
+                dawn_texture_view_entry(4, entry.resolve->lobe_view),
+                dawn_texture_view_entry(5, reflectivity_view),
+                dawn_texture_view_entry(6, env_view),
+                dawn_sampler_entry(7, ssr.trilinear_sampler),
+                dawn_texture_view_entry(8, entry.resolve->spread_full),
+                dawn_sampler_entry(9, ssr.trilinear_sampler),
             };
             DawnBindGroup bg =
                 make_bg(ssr.device, ssr.ssr_filter->group_layout, bg_entries, "SSR filter bg");
@@ -821,13 +794,13 @@ void record_ssr_task(DawnState& state, Engine& engine, TaskHandle handle,
                                                       std::span(&rgba16f, 1), "SSR upsample");
         }
         const std::array<WGPUBindGroupEntry, 7> bg_entries{
-            bg_buffer(0, entry.uniform, 72u * sizeof(float)),
-            bg_view(1, pyramid.source_depth),
-            bg_view(2, normal_view),
-            bg_view(3, reflectivity_view),
-            bg_view(4, entry.reduced_view),
-            bg_view(6, env_view),
-            bg_sampler(7, ssr.trilinear_sampler),
+            dawn_buffer_entry(0, entry.uniform, 72u * sizeof(float)),
+            dawn_texture_view_entry(1, pyramid.source_depth),
+            dawn_texture_view_entry(2, normal_view),
+            dawn_texture_view_entry(3, reflectivity_view),
+            dawn_texture_view_entry(4, entry.reduced_view),
+            dawn_texture_view_entry(6, env_view),
+            dawn_sampler_entry(7, ssr.trilinear_sampler),
         };
         DawnBindGroup bg =
             make_bg(ssr.device, ssr.ssr_upsample->group_layout, bg_entries, "SSR upsample bg");
@@ -877,12 +850,12 @@ void record_ssr_composite_task(DawnState& state, Engine& engine, TaskHandle hand
     const DawnRenderTarget& output = pal::resolve_gpu_target(
         engine, state.render_targets, opts.output_target, pal::task_target_user(task));
     const std::array<WGPUBindGroupEntry, 6> bg_entries{
-        bg_buffer(0, ssr.composite_uniform, 20u * sizeof(float)),
-        bg_view(1, color_view),
-        bg_view(2, specular_view),
-        bg_view(3, normal_view),
-        bg_view(4, reflectivity_view),
-        bg_view(5, reflection_view),
+        dawn_buffer_entry(0, ssr.composite_uniform, 20u * sizeof(float)),
+        dawn_texture_view_entry(1, color_view),
+        dawn_texture_view_entry(2, specular_view),
+        dawn_texture_view_entry(3, normal_view),
+        dawn_texture_view_entry(4, reflectivity_view),
+        dawn_texture_view_entry(5, reflection_view),
     };
     DawnBindGroup bg =
         make_bg(ssr.device, ssr.ssr_composite->group_layout, bg_entries, "SSR composite bg");
@@ -919,8 +892,8 @@ void record_generate_mipmaps_task(DawnState& state, Engine& engine, TaskHandle h
         DawnTextureView src = make_dawn_mip_view(target.color, mip - 1u, 1u, "tent src mip");
         DawnTextureView dst = make_dawn_mip_view(target.color, mip, 1u, "tent dst mip");
         const std::array<WGPUBindGroupEntry, 2> bg_entries{
-            bg_view(0, src),
-            bg_sampler(1, ssr.bilinear_sampler),
+            dawn_texture_view_entry(0, src),
+            dawn_sampler_entry(1, ssr.bilinear_sampler),
         };
         DawnBindGroup bg =
             make_bg(ssr.device, ssr.tent_single->group_layout, bg_entries, "tent mipmap bg");

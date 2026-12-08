@@ -26,21 +26,12 @@ inline namespace dawn_scene {
 
 namespace {
 
-using DawnComputePipeline = DawnOwned<WGPUComputePipeline, wgpuComputePipelineRelease>;
-using DawnComputePass = DawnOwned<WGPUComputePassEncoder, wgpuComputePassEncoderRelease>;
-
 struct DawnFogVolume3D {
     DawnTexture texture{};
     DawnTextureView view{};
     std::uint32_t width = 0;
     std::uint32_t height = 0;
     std::uint32_t depth = 0;
-
-    void reset() {
-        view.reset();
-        texture.reset();
-        width = height = depth = 0;
-    }
 };
 
 DawnFogVolume3D create_3d_rgba16f(DawnState& state, std::uint32_t width, std::uint32_t height,
@@ -72,14 +63,14 @@ DawnFogVolume3D create_3d_rgba16f(DawnState& state, std::uint32_t width, std::ui
     return vol;
 }
 
-DawnComputePipeline create_fog_compute_pipeline(DawnState& state, const std::string& stem,
-                                                const char* label) {
+DawnOwnedComputePipeline create_fog_compute_pipeline(DawnState& state, const std::string& stem,
+                                                     const char* label) {
     DawnShaderModule mod{load_wgsl_module(state, stem)};
     WGPUComputePipelineDescriptor desc = WGPU_COMPUTE_PIPELINE_DESCRIPTOR_INIT;
     desc.label = string_view(label);
     desc.compute.module = mod;
     desc.compute.entryPoint = string_view("main");
-    DawnComputePipeline pipe{wgpuDeviceCreateComputePipeline(state.device, &desc)};
+    DawnOwnedComputePipeline pipe{wgpuDeviceCreateComputePipeline(state.device, &desc)};
     if (!pipe) {
         dawn_error(std::string("wgpuDeviceCreateComputePipeline ") + label);
     }
@@ -123,36 +114,13 @@ DawnRenderPipeline create_fog_composite_pipeline(DawnState& state, const std::st
     return pipe;
 }
 
-WGPUBindGroupEntry buf_entry(std::uint32_t binding, WGPUBuffer buffer, std::uint64_t size) {
-    WGPUBindGroupEntry e = WGPU_BIND_GROUP_ENTRY_INIT;
-    e.binding = binding;
-    e.buffer = buffer;
-    e.offset = 0;
-    e.size = size;
-    return e;
-}
-
-WGPUBindGroupEntry tex_entry(std::uint32_t binding, WGPUTextureView view) {
-    WGPUBindGroupEntry e = WGPU_BIND_GROUP_ENTRY_INIT;
-    e.binding = binding;
-    e.textureView = view;
-    return e;
-}
-
-WGPUBindGroupEntry samp_entry(std::uint32_t binding, WGPUSampler sampler) {
-    WGPUBindGroupEntry e = WGPU_BIND_GROUP_ENTRY_INIT;
-    e.binding = binding;
-    e.sampler = sampler;
-    return e;
-}
-
 struct DawnVolumetricFogInstance {
     std::uint32_t program_id = invalid_handle;
     std::uint32_t composite_samples = 0;
-    DawnComputePipeline inject_pipeline{};
-    DawnComputePipeline temporal_pipeline{};
-    DawnComputePipeline integrate_pipeline{};
-    DawnComputePipeline self_shadow_pipeline{};
+    DawnOwnedComputePipeline inject_pipeline{};
+    DawnOwnedComputePipeline temporal_pipeline{};
+    DawnOwnedComputePipeline integrate_pipeline{};
+    DawnOwnedComputePipeline self_shadow_pipeline{};
     DawnRenderPipeline composite_pipeline{};
 
     DawnFogVolume3D injected{};
@@ -509,236 +477,66 @@ void record_volumetric_fog_phase(DawnState& state, const Engine& engine, const S
         inst.cpu.params_initialized = false;
     }
 
-    const double radiance_scale = compute_volumetric_fog_radiance_scale(fog, engine, scene, grid);
-    if (fog.temporal_reprojection && radiance_scale > inst.cpu.radiance_scale) {
-        inst.cpu.temporal_reset = true;
+    if (fog.volumes_enabled && fog.volume_mask_count > 0 &&
+        inst.volume_masks.size() < fog.volume_mask_count) {
+        inst.volume_masks.resize(fog.volume_mask_count);
     }
-    bool reset = inst.cpu.temporal_reset;
-    inst.cpu.temporal_reset = false;
+    const VolumetricFogFramePrep prep = prepare_volumetric_fog_frame(
+        inst.cpu, fog, engine, scene, camera, grid, [&](std::size_t idx, const PixelsTexture& tex) {
+            inst.volume_masks[idx] = create_3d_r8unorm(state, tex, "fog-volume-mask");
+        });
+    const auto sun_shadow = prep.sun_shadow;
+    const bool reset = prep.reset;
 
-    std::optional<ShadowGeneratorHandle> sun_shadow{};
-    if (fog.sun && fog.sun->value < engine.lights.size()) {
-        const LightRecord& sun = engine.lights[fog.sun->value];
-        if (sun.shadow_generator.value != invalid_handle &&
-            sun.shadow_generator.value < engine.shadow_generators.size()) {
-            sun_shadow = sun.shadow_generator;
+    const auto sync_dynamic_buffer = [&](DawnBuffer& buffer, std::size_t& capacity,
+                                         const std::vector<float>& data, bool changed) {
+        const std::size_t bytes = data.size() * sizeof(float);
+        const bool grown = !buffer || capacity < bytes;
+        if (grown) {
+            buffer = DawnBuffer{create_buffer(
+                state, WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst, nullptr, bytes)};
+            capacity = bytes;
         }
-    }
-
-    const bool first_frame = !inst.cpu.params_initialized;
-    const double previous_radiance_scale =
-        (first_frame && fog.pre_render_frames > 0u) ? radiance_scale : inst.cpu.radiance_scale;
-    pack_fog_params(inst.cpu.params_data, fog, engine, scene, camera, grid, radiance_scale,
-                    previous_radiance_scale, sun_shadow.has_value());
-    inst.cpu.radiance_scale = radiance_scale;
-
-    bool params_changed = !inst.cpu.params_initialized;
-    if (!params_changed) {
-        for (std::size_t i = 0; i < 56; ++i) {
-            if (inst.cpu.params_data[i] != inst.cpu.uploaded_params[i]) {
-                params_changed = true;
-                break;
-            }
+        if (grown || changed) {
+            DawnGpuDevice{state.queue}.write_buffer(buffer, 0, data.data(), bytes);
         }
-    }
-
-    bool lighting_changed = false;
+    };
     if (fog.uses_selected_lights()) {
-        pack_fog_selected_lights(inst.cpu.selected_lights_data, fog, engine, radiance_scale);
-        const std::size_t sl_bytes = inst.cpu.selected_lights_data.size() * sizeof(float);
-        if (!inst.selected_lights_buffer || inst.selected_lights_buffer_bytes < sl_bytes) {
-            inst.selected_lights_buffer = DawnBuffer{create_buffer(
-                state, WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst, nullptr, sl_bytes)};
-            inst.selected_lights_buffer_bytes = sl_bytes;
-            inst.cpu.selected_lights_initialized = false;
-        }
-        if (!inst.cpu.selected_lights_initialized ||
-            inst.cpu.selected_lights_data != inst.cpu.uploaded_selected_lights) {
-            DawnGpuDevice{state.queue}.write_buffer(inst.selected_lights_buffer, 0,
-                                                    inst.cpu.selected_lights_data.data(), sl_bytes);
-            inst.cpu.uploaded_selected_lights = inst.cpu.selected_lights_data;
-            inst.cpu.selected_lights_initialized = true;
-            lighting_changed = true;
-        }
+        sync_dynamic_buffer(inst.selected_lights_buffer, inst.selected_lights_buffer_bytes,
+                            inst.cpu.selected_lights_data, prep.lighting_changed);
     }
-
-    bool clustered_changed = false;
-    if (fog.clustered_lights_enabled) {
-        pack_fog_cluster_control(inst.cpu.cluster_control_data, fog, camera, radiance_scale);
-        if (!inst.cpu.cluster_control_initialized ||
-            inst.cpu.cluster_control_data != inst.cpu.uploaded_cluster_control) {
-            DawnGpuDevice{state.queue}.write_buffer(inst.cluster_control_buffer, 0,
-                                                    inst.cpu.cluster_control_data.data(),
-                                                    sizeof(inst.cpu.cluster_control_data));
-            inst.cpu.uploaded_cluster_control = inst.cpu.cluster_control_data;
-            inst.cpu.cluster_control_initialized = true;
-            clustered_changed = true;
-        }
+    if (fog.clustered_lights_enabled && prep.clustered_changed) {
+        DawnGpuDevice{state.queue}.write_buffer(inst.cluster_control_buffer, 0,
+                                                inst.cpu.cluster_control_data.data(),
+                                                sizeof(inst.cpu.cluster_control_data));
     }
-
-    bool density_uniforms_changed = false;
     if (!fog.volumes_enabled && fog.density_uniform_float_count > 0) {
-        inst.cpu.density_uniforms_data.assign(fog.density_uniform_float_count, 0.0f);
-        if (fog.density_write_uniforms) {
-            fog.density_write_uniforms(inst.cpu.density_uniforms_data.data(),
-                                       fog.density_uniform_float_count);
-        }
-        const std::size_t du_bytes = inst.cpu.density_uniforms_data.size() * sizeof(float);
-        if (!inst.density_uniforms_buffer || inst.density_uniforms_buffer_bytes < du_bytes) {
-            inst.density_uniforms_buffer = DawnBuffer{create_buffer(
-                state, WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst, nullptr, du_bytes)};
-            inst.density_uniforms_buffer_bytes = du_bytes;
-            inst.cpu.density_uniforms_initialized = false;
-        }
-        if (!inst.cpu.density_uniforms_initialized ||
-            inst.cpu.density_uniforms_data != inst.cpu.uploaded_density_uniforms) {
-            DawnGpuDevice{state.queue}.write_buffer(
-                inst.density_uniforms_buffer, 0, inst.cpu.density_uniforms_data.data(), du_bytes);
-            inst.cpu.uploaded_density_uniforms = inst.cpu.density_uniforms_data;
-            inst.cpu.density_uniforms_initialized = true;
-            density_uniforms_changed = true;
-        }
+        sync_dynamic_buffer(inst.density_uniforms_buffer, inst.density_uniforms_buffer_bytes,
+                            inst.cpu.density_uniforms_data, prep.density_uniforms_changed);
     }
-
-    bool env_sh_changed = false;
-    if (fog.environment_ambient_enabled) {
-        pack_fog_environment_sh(inst.cpu.env_sh_data, fog, scene);
-        if (!inst.cpu.env_sh_initialized || inst.cpu.env_sh_data != inst.cpu.uploaded_env_sh) {
-            DawnGpuDevice{state.queue}.write_buffer(
-                inst.env_sh_buffer, 0, inst.cpu.env_sh_data.data(), sizeof(inst.cpu.env_sh_data));
-            inst.cpu.uploaded_env_sh = inst.cpu.env_sh_data;
-            inst.cpu.env_sh_initialized = true;
-            env_sh_changed = true;
-        }
+    if (fog.environment_ambient_enabled && prep.env_sh_changed) {
+        DawnGpuDevice{state.queue}.write_buffer(inst.env_sh_buffer, 0, inst.cpu.env_sh_data.data(),
+                                                sizeof(inst.cpu.env_sh_data));
     }
-
-    bool shadow_controls_changed = false;
-    if (fog.shadow_controls_enabled) {
-        pack_fog_shadow_controls(inst.cpu.shadow_controls_data, fog, engine, radiance_scale);
-        bool dirty = !inst.cpu.shadow_controls_initialized;
-        bool history_changed = false;
-        const bool phase_free = fog.phase_free();
-        for (std::size_t i = 0; i < inst.cpu.shadow_controls_data.size(); ++i) {
-            if (!inst.cpu.shadow_controls_initialized ||
-                inst.cpu.shadow_controls_data[i] != inst.cpu.uploaded_shadow_controls[i]) {
-                dirty = true;
-                if (i == 1u || i == 2u || (i == 0u && !phase_free)) {
-                    history_changed = true;
-                }
-            }
-        }
-        if (dirty) {
-            DawnGpuDevice{state.queue}.write_buffer(inst.shadow_controls_buffer, 0,
-                                                    inst.cpu.shadow_controls_data.data(),
-                                                    sizeof(inst.cpu.shadow_controls_data));
-            inst.cpu.uploaded_shadow_controls = inst.cpu.shadow_controls_data;
-            inst.cpu.shadow_controls_initialized = true;
-            shadow_controls_changed = true;
-            if (history_changed) {
-                reset = true;
-            }
-        }
+    if (fog.shadow_controls_enabled && prep.shadow_controls_changed) {
+        DawnGpuDevice{state.queue}.write_buffer(inst.shadow_controls_buffer, 0,
+                                                inst.cpu.shadow_controls_data.data(),
+                                                sizeof(inst.cpu.shadow_controls_data));
     }
-
-    bool color_field_changed = false;
     if (fog.color_field_enabled && fog.color_field_uniform_float_count > 0) {
-        inst.cpu.color_field_data.assign(fog.color_field_uniform_float_count, 0.0f);
-        if (fog.color_field_write_uniforms) {
-            fog.color_field_write_uniforms(inst.cpu.color_field_data.data(),
-                                           fog.color_field_uniform_float_count);
-        }
-        const std::size_t cf_bytes = inst.cpu.color_field_data.size() * sizeof(float);
-        if (!inst.color_field_buffer || inst.color_field_buffer_bytes < cf_bytes) {
-            inst.color_field_buffer = DawnBuffer{create_buffer(
-                state, WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst, nullptr, cf_bytes)};
-            inst.color_field_buffer_bytes = cf_bytes;
-            inst.cpu.color_field_initialized = false;
-        }
-        if (!inst.cpu.color_field_initialized ||
-            inst.cpu.color_field_data != inst.cpu.uploaded_color_field) {
-            DawnGpuDevice{state.queue}.write_buffer(inst.color_field_buffer, 0,
-                                                    inst.cpu.color_field_data.data(), cf_bytes);
-            inst.cpu.uploaded_color_field = inst.cpu.color_field_data;
-            inst.cpu.color_field_initialized = true;
-            color_field_changed = true;
-        }
+        sync_dynamic_buffer(inst.color_field_buffer, inst.color_field_buffer_bytes,
+                            inst.cpu.color_field_data, prep.color_field_changed);
     }
-
-    bool emission_field_changed = false;
     if (fog.emission_field_enabled && fog.emission_field_uniform_float_count > 0) {
-        inst.cpu.emission_field_data.assign(fog.emission_field_uniform_float_count, 0.0f);
-        if (fog.emission_field_write_uniforms) {
-            fog.emission_field_write_uniforms(inst.cpu.emission_field_data.data(),
-                                              fog.emission_field_uniform_float_count);
-        }
-        const std::size_t ef_bytes = inst.cpu.emission_field_data.size() * sizeof(float);
-        if (!inst.emission_field_buffer || inst.emission_field_buffer_bytes < ef_bytes) {
-            inst.emission_field_buffer = DawnBuffer{create_buffer(
-                state, WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst, nullptr, ef_bytes)};
-            inst.emission_field_buffer_bytes = ef_bytes;
-            inst.cpu.emission_field_initialized = false;
-        }
-        if (!inst.cpu.emission_field_initialized ||
-            inst.cpu.emission_field_data != inst.cpu.uploaded_emission_field) {
-            DawnGpuDevice{state.queue}.write_buffer(inst.emission_field_buffer, 0,
-                                                    inst.cpu.emission_field_data.data(), ef_bytes);
-            inst.cpu.uploaded_emission_field = inst.cpu.emission_field_data;
-            inst.cpu.emission_field_initialized = true;
-            emission_field_changed = true;
-        }
+        sync_dynamic_buffer(inst.emission_field_buffer, inst.emission_field_buffer_bytes,
+                            inst.cpu.emission_field_data, prep.emission_field_changed);
     }
-
-    bool volumes_changed = false;
     if (fog.volumes_enabled) {
-        pack_fog_volumes(inst.cpu.volumes_data, fog, engine, camera, grid);
-        const std::size_t vbytes = inst.cpu.volumes_data.size() * sizeof(float);
-        if (!inst.volumes_buffer || inst.volumes_buffer_bytes < vbytes) {
-            inst.volumes_buffer = DawnBuffer{create_buffer(
-                state, WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst, nullptr, vbytes)};
-            inst.volumes_buffer_bytes = vbytes;
-            inst.cpu.volumes_initialized = false;
-        }
-        if (!inst.cpu.volumes_initialized || inst.cpu.volumes_data != inst.cpu.uploaded_volumes) {
-            DawnGpuDevice{state.queue}.write_buffer(inst.volumes_buffer, 0,
-                                                    inst.cpu.volumes_data.data(), vbytes);
-            inst.cpu.uploaded_volumes = inst.cpu.volumes_data;
-            inst.cpu.volumes_initialized = true;
-            volumes_changed = true;
-        }
-        // Upload distinct 3D density masks in slot order (1..4).
-        if (fog.volume_mask_count > 0) {
-            if (inst.volume_masks.size() < fog.volume_mask_count) {
-                inst.volume_masks.resize(fog.volume_mask_count);
-                inst.cpu.uploaded_volume_mask_ids.resize(fog.volume_mask_count, 0);
-            }
-            for (const FogVolumeHandle vh : fog.volumes) {
-                if (vh.value >= engine.fog_volumes.size())
-                    continue;
-                const FogVolumeRecord& vr = engine.fog_volumes[vh.value];
-                if (vr.mask_slot == 0 || vr.mask_slot > fog.volume_mask_count ||
-                    !vr.density_mask_texture) {
-                    continue;
-                }
-                const std::size_t idx = vr.mask_slot - 1u;
-                if (inst.cpu.uploaded_volume_mask_ids[idx] != vr.density_mask_texture->identity) {
-                    inst.volume_masks[idx] =
-                        create_3d_r8unorm(state, *vr.density_mask_texture, "fog-volume-mask");
-                    inst.cpu.uploaded_volume_mask_ids[idx] = vr.density_mask_texture->identity;
-                    volumes_changed = true;
-                }
-            }
-        }
+        sync_dynamic_buffer(inst.volumes_buffer, inst.volumes_buffer_bytes, inst.cpu.volumes_data,
+                            prep.volumes_changed);
     }
 
-    const bool changed = params_changed || lighting_changed || clustered_changed ||
-                         density_uniforms_changed || env_sh_changed || shadow_controls_changed ||
-                         color_field_changed || emission_field_changed || volumes_changed || reset;
-    inst.cpu.stable_frames = first_frame ? (radiance_scale != 1.0 ? 0u : fog.pre_render_frames)
-                                         : (changed ? 0u : inst.cpu.stable_frames + 1u);
-    const std::uint32_t phase_count = fog.ray_distance_sampling ? 7u : 8u;
-    const bool run_volume = changed || inst.cpu.stable_frames < fog_reuse_frames(fog, phase_count);
-
-    if (run_volume) {
+    if (prep.run_volume) {
         if (fog.temporal_reprojection) {
             std::array<float, 32> temporal_data{};
             const std::uint32_t phase = pack_fog_temporal_params(temporal_data, inst.cpu.temporal,
@@ -755,46 +553,36 @@ void record_volumetric_fog_phase(DawnState& state, const Engine& engine, const S
 
         // 1. Self-shadow march
         if (fog.self_shadow_enabled) {
-            const bool active =
-                pack_fog_self_shadow_space(inst.cpu.self_shadow_space, fog, engine, camera);
-            bool mapping_changed = !inst.cpu.self_shadow_initialized;
-            if (!mapping_changed) {
-                for (std::size_t i = 0; i < 15; ++i) {
-                    if (inst.cpu.self_shadow_space[i] != inst.cpu.uploaded_self_shadow_space[i]) {
-                        mapping_changed = true;
-                        break;
-                    }
-                }
-            }
-            if (mapping_changed ||
-                inst.cpu.self_shadow_space[15] != inst.cpu.uploaded_self_shadow_space[15]) {
+            const VolumetricFogSelfShadowPrep ss_prep =
+                prepare_volumetric_fog_self_shadow(inst.cpu, fog, engine, camera);
+            const bool mapping_changed = ss_prep.mapping_changed;
+            if (ss_prep.buffer_changed) {
                 DawnGpuDevice{state.queue}.write_buffer(inst.self_shadow_space_buffer, 0,
                                                         inst.cpu.self_shadow_space.data(),
                                                         sizeof(inst.cpu.self_shadow_space));
-                inst.cpu.uploaded_self_shadow_space = inst.cpu.self_shadow_space;
-                inst.cpu.self_shadow_initialized = true;
             }
-            if (active) {
+            if (ss_prep.active) {
                 DawnBindGroupLayout ss_layout{
                     wgpuComputePipelineGetBindGroupLayout(inst.self_shadow_pipeline, 0)};
                 std::vector<WGPUBindGroupEntry> ss_entries;
-                ss_entries.push_back(buf_entry(0, inst.params_buffer, 68 * 4));
+                ss_entries.push_back(dawn_buffer_entry(0, inst.params_buffer, 68 * 4));
                 if (fog.volumes_enabled && inst.volumes_buffer) {
                     ss_entries.push_back(
-                        buf_entry(2, inst.volumes_buffer, inst.volumes_buffer_bytes));
+                        dawn_buffer_entry(2, inst.volumes_buffer, inst.volumes_buffer_bytes));
                     if (fog.volume_mask_count > 0) {
-                        ss_entries.push_back(samp_entry(64, vfs.volume_mask_sampler));
+                        ss_entries.push_back(dawn_sampler_entry(64, vfs.volume_mask_sampler));
                         for (std::uint32_t m = 0; m < fog.volume_mask_count; ++m) {
-                            ss_entries.push_back(tex_entry(65u + m, inst.volume_masks[m].view));
+                            ss_entries.push_back(
+                                dawn_texture_view_entry(65u + m, inst.volume_masks[m].view));
                         }
                     }
                 } else if (!fog.volumes_enabled && fog.density_uniform_float_count > 0 &&
                            inst.density_uniforms_buffer) {
-                    ss_entries.push_back(buf_entry(2, inst.density_uniforms_buffer,
-                                                   inst.density_uniforms_buffer_bytes));
+                    ss_entries.push_back(dawn_buffer_entry(2, inst.density_uniforms_buffer,
+                                                           inst.density_uniforms_buffer_bytes));
                 }
-                ss_entries.push_back(tex_entry(73, inst.self_shadow_volume.view));
-                ss_entries.push_back(buf_entry(74, inst.self_shadow_space_buffer, 16 * 4));
+                ss_entries.push_back(dawn_texture_view_entry(73, inst.self_shadow_volume.view));
+                ss_entries.push_back(dawn_buffer_entry(74, inst.self_shadow_space_buffer, 16 * 4));
                 WGPUBindGroupDescriptor ss_bg_desc = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
                 ss_bg_desc.layout = ss_layout;
                 ss_bg_desc.entryCount = ss_entries.size();
@@ -828,28 +616,30 @@ void record_volumetric_fog_phase(DawnState& state, const Engine& engine, const S
             DawnBindGroupLayout inj_layout{
                 wgpuComputePipelineGetBindGroupLayout(inst.inject_pipeline, 0)};
             std::vector<WGPUBindGroupEntry> entries;
-            entries.push_back(buf_entry(0, inst.params_buffer, 68 * 4));
-            entries.push_back(tex_entry(1, inst.injected.view));
+            entries.push_back(dawn_buffer_entry(0, inst.params_buffer, 68 * 4));
+            entries.push_back(dawn_texture_view_entry(1, inst.injected.view));
             if (fog.volumes_enabled && inst.volumes_buffer) {
-                entries.push_back(buf_entry(2, inst.volumes_buffer, inst.volumes_buffer_bytes));
+                entries.push_back(
+                    dawn_buffer_entry(2, inst.volumes_buffer, inst.volumes_buffer_bytes));
                 if (fog.volume_mask_count > 0) {
-                    entries.push_back(samp_entry(64, vfs.volume_mask_sampler));
+                    entries.push_back(dawn_sampler_entry(64, vfs.volume_mask_sampler));
                     for (std::uint32_t m = 0; m < fog.volume_mask_count; ++m) {
-                        entries.push_back(tex_entry(65u + m, inst.volume_masks[m].view));
+                        entries.push_back(
+                            dawn_texture_view_entry(65u + m, inst.volume_masks[m].view));
                     }
                 }
             } else if (!fog.volumes_enabled && fog.density_uniform_float_count > 0 &&
                        inst.density_uniforms_buffer) {
-                entries.push_back(
-                    buf_entry(2, inst.density_uniforms_buffer, inst.density_uniforms_buffer_bytes));
+                entries.push_back(dawn_buffer_entry(2, inst.density_uniforms_buffer,
+                                                    inst.density_uniforms_buffer_bytes));
             }
             if (fog.uses_selected_lights()) {
-                entries.push_back(
-                    buf_entry(3, inst.selected_lights_buffer, inst.selected_lights_buffer_bytes));
+                entries.push_back(dawn_buffer_entry(3, inst.selected_lights_buffer,
+                                                    inst.selected_lights_buffer_bytes));
             }
             std::uint32_t next_binding = fog.uses_selected_lights() ? 4u : 3u;
             if (fog.shadow_controls_enabled) {
-                entries.push_back(buf_entry(4, inst.shadow_controls_buffer, 8 * 4));
+                entries.push_back(dawn_buffer_entry(4, inst.shadow_controls_buffer, 8 * 4));
                 next_binding = 5u;
             }
 #if BBLITE_SHADOW_RECEIVERS
@@ -866,45 +656,49 @@ void record_volumetric_fog_phase(DawnState& state, const Engine& engine, const S
                         continue;
                     const auto& sg_rec = handle_at(engine.shadow_generators, sg);
                     const bool is_esm = sg_rec.filter == ShadowFilter::esm_directional;
-                    entries.push_back(tex_entry(next_binding, shadow_map_view(state, engine, sg)));
                     entries.push_back(
-                        samp_entry(next_binding + 1u, is_esm ? state.shadow_filtering_sampler
-                                                             : state.shadow_comparison_sampler));
-                    entries.push_back(buf_entry(next_binding + 2u,
-                                                handle_at(state.shadow_uniforms, sg),
-                                                handle_at(state.shadow_refresh.blocks, sg).size));
+                        dawn_texture_view_entry(next_binding, shadow_map_view(state, engine, sg)));
+                    entries.push_back(dawn_sampler_entry(next_binding + 1u,
+                                                         is_esm ? state.shadow_filtering_sampler
+                                                                : state.shadow_comparison_sampler));
+                    entries.push_back(
+                        dawn_buffer_entry(next_binding + 2u, handle_at(state.shadow_uniforms, sg),
+                                          handle_at(state.shadow_refresh.blocks, sg).size));
                     next_binding += 3u;
                 }
             } else if (sun_shadow) {
                 const auto& sg_rec = handle_at(engine.shadow_generators, *sun_shadow);
                 const bool is_esm = sg_rec.filter == ShadowFilter::esm_directional;
-                entries.push_back(
-                    tex_entry(next_binding, shadow_map_view(state, engine, *sun_shadow)));
-                entries.push_back(
-                    samp_entry(next_binding + 1u, is_esm ? state.shadow_filtering_sampler
-                                                         : state.shadow_comparison_sampler));
-                entries.push_back(
-                    buf_entry(next_binding + 2u, handle_at(state.shadow_uniforms, *sun_shadow),
-                              handle_at(state.shadow_refresh.blocks, *sun_shadow).size));
+                entries.push_back(dawn_texture_view_entry(
+                    next_binding, shadow_map_view(state, engine, *sun_shadow)));
+                entries.push_back(dawn_sampler_entry(next_binding + 1u,
+                                                     is_esm ? state.shadow_filtering_sampler
+                                                            : state.shadow_comparison_sampler));
+                entries.push_back(dawn_buffer_entry(
+                    next_binding + 2u, handle_at(state.shadow_uniforms, *sun_shadow),
+                    handle_at(state.shadow_refresh.blocks, *sun_shadow).size));
                 next_binding += 3u;
             }
 #endif
 #if BBLITE_HAS_CLUSTERED_LIGHTS
             if (fog.clustered_lights_enabled && state.clustered.created) {
-                entries.push_back(buf_entry(next_binding, state.clustered.params, 32));
-                entries.push_back(tex_entry(next_binding + 1u, state.clustered.lights));
-                entries.push_back(tex_entry(next_binding + 2u, state.clustered.cells));
-                entries.push_back(tex_entry(next_binding + 3u, state.clustered.indices));
+                entries.push_back(dawn_buffer_entry(next_binding, state.clustered.params, 32));
                 entries.push_back(
-                    buf_entry(next_binding + 4u, inst.cluster_control_buffer, 20 * 4));
+                    dawn_texture_view_entry(next_binding + 1u, state.clustered.lights));
+                entries.push_back(
+                    dawn_texture_view_entry(next_binding + 2u, state.clustered.cells));
+                entries.push_back(
+                    dawn_texture_view_entry(next_binding + 3u, state.clustered.indices));
+                entries.push_back(
+                    dawn_buffer_entry(next_binding + 4u, inst.cluster_control_buffer, 20 * 4));
                 next_binding += 5u;
             }
 #endif
             (void)next_binding;
             if (fog.self_shadow_enabled) {
-                entries.push_back(tex_entry(72, inst.self_shadow_volume.view));
-                entries.push_back(samp_entry(73, vfs.linear_sampler));
-                entries.push_back(buf_entry(74, inst.self_shadow_space_buffer, 16 * 4));
+                entries.push_back(dawn_texture_view_entry(72, inst.self_shadow_volume.view));
+                entries.push_back(dawn_sampler_entry(73, vfs.linear_sampler));
+                entries.push_back(dawn_buffer_entry(74, inst.self_shadow_space_buffer, 16 * 4));
             }
             WGPUBindGroupDescriptor bg_desc = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
             bg_desc.layout = inj_layout;
@@ -933,12 +727,12 @@ void record_volumetric_fog_phase(DawnState& state, const Engine& engine, const S
                 wgpuComputePipelineGetBindGroupLayout(inst.temporal_pipeline, 0)};
             const std::uint64_t temporal_bytes = fog.ray_distance_sampling ? 32u * 4u : 28u * 4u;
             std::array<WGPUBindGroupEntry, 6> entries{
-                buf_entry(0, inst.params_buffer, 68 * 4),
-                tex_entry(1, inst.injected.view),
-                tex_entry(2, read_view),
-                tex_entry(3, write_view),
-                samp_entry(4, vfs.linear_sampler),
-                buf_entry(5, inst.temporal_buffer, temporal_bytes),
+                dawn_buffer_entry(0, inst.params_buffer, 68 * 4),
+                dawn_texture_view_entry(1, inst.injected.view),
+                dawn_texture_view_entry(2, read_view),
+                dawn_texture_view_entry(3, write_view),
+                dawn_sampler_entry(4, vfs.linear_sampler),
+                dawn_buffer_entry(5, inst.temporal_buffer, temporal_bytes),
             };
             WGPUBindGroupDescriptor bg_desc = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
             bg_desc.layout = tmp_layout;
@@ -963,9 +757,9 @@ void record_volumetric_fog_phase(DawnState& state, const Engine& engine, const S
             DawnBindGroupLayout int_layout0{
                 wgpuComputePipelineGetBindGroupLayout(inst.integrate_pipeline, 0)};
             std::array<WGPUBindGroupEntry, 3> entries0{
-                buf_entry(0, inst.params_buffer, 68 * 4),
-                tex_entry(1, integrate_input_view),
-                tex_entry(2, inst.integrated.view),
+                dawn_buffer_entry(0, inst.params_buffer, 68 * 4),
+                dawn_texture_view_entry(1, integrate_input_view),
+                dawn_texture_view_entry(2, inst.integrated.view),
             };
             WGPUBindGroupDescriptor bg0_desc = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
             bg0_desc.layout = int_layout0;
@@ -978,23 +772,26 @@ void record_volumetric_fog_phase(DawnState& state, const Engine& engine, const S
                 DawnBindGroupLayout int_layout1{
                     wgpuComputePipelineGetBindGroupLayout(inst.integrate_pipeline, 1)};
                 std::vector<WGPUBindGroupEntry> entries1;
-                entries1.push_back(buf_entry(0, inst.shadow_controls_buffer, 8 * 4));
+                entries1.push_back(dawn_buffer_entry(0, inst.shadow_controls_buffer, 8 * 4));
 #if BBLITE_SHADOW_RECEIVERS
                 if (!fog.phase_free() && sun_shadow) {
                     const auto& sg_rec = handle_at(engine.shadow_generators, *sun_shadow);
                     const bool is_esm = sg_rec.filter == ShadowFilter::esm_directional;
-                    entries1.push_back(tex_entry(1, shadow_map_view(state, engine, *sun_shadow)));
-                    entries1.push_back(samp_entry(2, is_esm ? state.shadow_filtering_sampler
-                                                            : state.shadow_comparison_sampler));
                     entries1.push_back(
-                        buf_entry(3, handle_at(state.shadow_uniforms, *sun_shadow),
-                                  handle_at(state.shadow_refresh.blocks, *sun_shadow).size));
+                        dawn_texture_view_entry(1, shadow_map_view(state, engine, *sun_shadow)));
+                    entries1.push_back(
+                        dawn_sampler_entry(2, is_esm ? state.shadow_filtering_sampler
+                                                     : state.shadow_comparison_sampler));
+                    entries1.push_back(dawn_buffer_entry(
+                        3, handle_at(state.shadow_uniforms, *sun_shadow),
+                        handle_at(state.shadow_refresh.blocks, *sun_shadow).size));
                 }
 #endif
                 if (fog.phase_free() && fog.self_shadow_enabled) {
-                    entries1.push_back(tex_entry(72, inst.self_shadow_volume.view));
-                    entries1.push_back(samp_entry(73, vfs.linear_sampler));
-                    entries1.push_back(buf_entry(74, inst.self_shadow_space_buffer, 16 * 4));
+                    entries1.push_back(dawn_texture_view_entry(72, inst.self_shadow_volume.view));
+                    entries1.push_back(dawn_sampler_entry(73, vfs.linear_sampler));
+                    entries1.push_back(
+                        dawn_buffer_entry(74, inst.self_shadow_space_buffer, 16 * 4));
                 }
                 WGPUBindGroupDescriptor bg1_desc = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
                 bg1_desc.layout = int_layout1;
@@ -1010,16 +807,16 @@ void record_volumetric_fog_phase(DawnState& state, const Engine& engine, const S
                 if (term == VolumetricFogMediumTermKind::color_field) {
                     if (fog.color_field_uniform_float_count > 0 && inst.color_field_buffer) {
                         medium_entries.push_back(
-                            buf_entry(mb++, inst.color_field_buffer,
-                                      inst.cpu.color_field_data.size() * sizeof(float)));
+                            dawn_buffer_entry(mb++, inst.color_field_buffer,
+                                              inst.cpu.color_field_data.size() * sizeof(float)));
                     }
                 } else if (term == VolumetricFogMediumTermKind::environment_ambient) {
-                    medium_entries.push_back(buf_entry(mb++, inst.env_sh_buffer, 36 * 4));
+                    medium_entries.push_back(dawn_buffer_entry(mb++, inst.env_sh_buffer, 36 * 4));
                 } else if (term == VolumetricFogMediumTermKind::emission_field) {
                     if (fog.emission_field_uniform_float_count > 0 && inst.emission_field_buffer) {
                         medium_entries.push_back(
-                            buf_entry(mb++, inst.emission_field_buffer,
-                                      inst.cpu.emission_field_data.size() * sizeof(float)));
+                            dawn_buffer_entry(mb++, inst.emission_field_buffer,
+                                              inst.cpu.emission_field_data.size() * sizeof(float)));
                     }
                 }
             }
@@ -1072,10 +869,10 @@ void record_volumetric_fog_phase(DawnState& state, const Engine& engine, const S
         DawnBindGroupLayout comp_layout{
             wgpuRenderPipelineGetBindGroupLayout(inst.composite_pipeline, 0)};
         std::array<WGPUBindGroupEntry, 4> entries{
-            buf_entry(0, inst.params_buffer, 68 * 4),
-            tex_entry(1, depth_view),
-            tex_entry(2, inst.integrated.view),
-            samp_entry(3, vfs.linear_sampler),
+            dawn_buffer_entry(0, inst.params_buffer, 68 * 4),
+            dawn_texture_view_entry(1, depth_view),
+            dawn_texture_view_entry(2, inst.integrated.view),
+            dawn_sampler_entry(3, vfs.linear_sampler),
         };
         WGPUBindGroupDescriptor bg_desc = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
         bg_desc.layout = comp_layout;

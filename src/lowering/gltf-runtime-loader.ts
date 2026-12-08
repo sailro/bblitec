@@ -7,12 +7,16 @@
  * `exportSceneAsGlb`).
  */
 import type { LoweredSource, LoweringContext } from "./context.js";
+import { lowerGltfFactorBake } from "./gltf/factor-bake.js";
 import { pbrMaterialRecordSeedCpp } from "./pinned-material-defaults.js";
 
 export function lowerGltfRuntimeLoader(
     context: LoweringContext,
 ): LoweredSource {
     const rightHanded = context.store.rightHanded();
+    const factorBake = lowerGltfFactorBake(
+        context.sourceFile("src/math/color.ts"),
+    );
     const provenance = context.provenance(
         "src/loader-gltf/load-gltf.ts",
         "loadGltf (runtime Blob/ArrayBuffer)",
@@ -51,12 +55,7 @@ constexpr bool kRightHanded = ${rightHanded ? "true" : "false"};
 using json = nlohmann::json;
 using Mat4 = std::array<float, 16>;
 
-std::uint8_t linear_to_srgb_byte(double c) {
-    const double clamped = std::clamp(c, 0.0, 1.0);
-    const double srgb =
-        clamped <= 0.0031308 ? clamped * 12.92 : 1.055 * std::pow(clamped, 1.0 / 2.4) - 0.055;
-    return static_cast<std::uint8_t>(std::lround(std::clamp(srgb, 0.0, 1.0) * 255.0));
-}
+${factorBake}
 
 Mat4 identity_mat4() {
     return {1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f,

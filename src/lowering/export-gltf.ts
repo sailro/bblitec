@@ -9,9 +9,13 @@
  * aligned GLB framing.
  */
 import type { LoweredSource, LoweringContext } from "./context.js";
+import { lowerGltfFactorBake } from "./gltf/factor-bake.js";
 
 export function lowerExportGltf(context: LoweringContext): LoweredSource {
     const rightHanded = context.store.rightHanded();
+    const factorBake = lowerGltfFactorBake(
+        context.sourceFile("src/math/color.ts"),
+    );
     const provenance = context.provenance(
         "src/export-gltf/export-gltf.ts",
         "exportSceneAsGlb",
@@ -153,12 +157,7 @@ double srgb_byte_to_linear(std::uint8_t byte) {
     return c <= 0.04045 ? c / 12.92 : std::pow((c + 0.055) / 1.055, 2.4);
 }
 
-std::uint8_t linear_to_srgb_byte(double c) {
-    const double clamped = std::clamp(c, 0.0, 1.0);
-    const double srgb =
-        clamped <= 0.0031308 ? clamped * 12.92 : 1.055 * std::pow(clamped, 1.0 / 2.4) - 0.055;
-    return static_cast<std::uint8_t>(std::lround(std::clamp(srgb, 0.0, 1.0) * 255.0));
-}
+${factorBake}
 
 double specular_power_to_roughness(double power) {
     const double clamped = std::clamp(power, 0.0, 1024.0);
@@ -747,11 +746,13 @@ std::size_t zero_uv_accessor(ExportContext& ctx, std::size_t count) {
     return acc;
 }
 
+template <typename Build>
 std::size_t float_accessor(ExportContext& ctx, const std::string& cache_key,
-                           const std::vector<float>& data, std::size_t components,
-                           std::size_t count, bool with_bounds) {
+                           std::size_t components, std::size_t count, bool with_bounds,
+                           Build&& build) {
     if (const auto it = ctx.accessor_cache.find(cache_key); it != ctx.accessor_cache.end())
         return it->second;
+    const std::vector<float> data = build();
     const std::size_t bv =
         ctx.buffers.add_buffer_view(data.data(), data.size() * sizeof(float), kArrayBuffer);
     const char* type = components == 2 ? "VEC2" : (components == 3 ? "VEC3" : "VEC4");
@@ -796,69 +797,75 @@ std::optional<ExportedPrimitive> export_primitive(ExportContext& ctx, MeshHandle
     json attributes = json::object();
 
     // POSITION
-    {
-        std::vector<float> pos(count * 3u);
-        for (std::size_t i = 0; i < count; ++i) {
-            pos[i * 3u + 0u] = convert ? -geom.vertices[i].position.x : geom.vertices[i].position.x;
-            pos[i * 3u + 1u] = geom.vertices[i].position.y;
-            pos[i * 3u + 2u] = geom.vertices[i].position.z;
-        }
-        attributes["POSITION"] =
-            float_accessor(ctx, gkey + (convert ? "pos-c" : "pos"), pos, 3, count, true);
-    }
+    attributes["POSITION"] =
+        float_accessor(ctx, gkey + (convert ? "pos-c" : "pos"), 3, count, true, [&] {
+            std::vector<float> pos(count * 3u);
+            for (std::size_t i = 0; i < count; ++i) {
+                pos[i * 3u + 0u] =
+                    convert ? -geom.vertices[i].position.x : geom.vertices[i].position.x;
+                pos[i * 3u + 1u] = geom.vertices[i].position.y;
+                pos[i * 3u + 2u] = geom.vertices[i].position.z;
+            }
+            return pos;
+        });
 
     // NORMAL
-    {
-        std::vector<float> norm(count * 3u);
-        for (std::size_t i = 0; i < count; ++i) {
-            float nx = convert ? -geom.vertices[i].normal.x : geom.vertices[i].normal.x;
-            float ny = geom.vertices[i].normal.y;
-            float nz = geom.vertices[i].normal.z;
-            const float len = std::sqrt(nx * nx + ny * ny + nz * nz);
-            if (len > 0.0f && (convert || std::abs(len - 1.0f) > 5e-4f)) {
-                nx /= len;
-                ny /= len;
-                nz /= len;
+    attributes["NORMAL"] =
+        float_accessor(ctx, gkey + (convert ? "norm-c" : "norm"), 3, count, false, [&] {
+            std::vector<float> norm(count * 3u);
+            for (std::size_t i = 0; i < count; ++i) {
+                float nx = convert ? -geom.vertices[i].normal.x : geom.vertices[i].normal.x;
+                float ny = geom.vertices[i].normal.y;
+                float nz = geom.vertices[i].normal.z;
+                const float len = std::sqrt(nx * nx + ny * ny + nz * nz);
+                if (len > 0.0f && (convert || std::abs(len - 1.0f) > 5e-4f)) {
+                    nx /= len;
+                    ny /= len;
+                    nz /= len;
+                }
+                norm[i * 3u + 0u] = nx;
+                norm[i * 3u + 1u] = ny;
+                norm[i * 3u + 2u] = nz;
             }
-            norm[i * 3u + 0u] = nx;
-            norm[i * 3u + 1u] = ny;
-            norm[i * 3u + 2u] = nz;
-        }
-        attributes["NORMAL"] =
-            float_accessor(ctx, gkey + (convert ? "norm-c" : "norm"), norm, 3, count, false);
-    }
+            return norm;
+        });
 
     // TANGENT
     if (geom.has_tangents && (mesh.authored_sign > 0 || geom.cpu_tangents)) {
-        std::vector<float> tan(count * 4u);
-        for (std::size_t i = 0; i < count; ++i) {
-            float tx = convert ? -geom.vertices[i].tangent.x : geom.vertices[i].tangent.x;
-            float ty = geom.vertices[i].tangent.y;
-            float tz = geom.vertices[i].tangent.z;
-            const float tw = convert ? -geom.vertices[i].tangent.w : geom.vertices[i].tangent.w;
-            const float len = std::sqrt(tx * tx + ty * ty + tz * tz);
-            if (len > 0.0f && (convert || std::abs(len - 1.0f) > 5e-4f)) {
-                tx /= len;
-                ty /= len;
-                tz /= len;
-            }
-            tan[i * 4u + 0u] = tx;
-            tan[i * 4u + 1u] = ty;
-            tan[i * 4u + 2u] = tz;
-            tan[i * 4u + 3u] = tw;
-        }
         attributes["TANGENT"] =
-            float_accessor(ctx, gkey + (convert ? "tan-c" : "tan"), tan, 4, count, false);
+            float_accessor(ctx, gkey + (convert ? "tan-c" : "tan"), 4, count, false, [&] {
+                std::vector<float> tan(count * 4u);
+                for (std::size_t i = 0; i < count; ++i) {
+                    float tx = convert ? -geom.vertices[i].tangent.x : geom.vertices[i].tangent.x;
+                    float ty = geom.vertices[i].tangent.y;
+                    float tz = geom.vertices[i].tangent.z;
+                    const float tw =
+                        convert ? -geom.vertices[i].tangent.w : geom.vertices[i].tangent.w;
+                    const float len = std::sqrt(tx * tx + ty * ty + tz * tz);
+                    if (len > 0.0f && (convert || std::abs(len - 1.0f) > 5e-4f)) {
+                        tx /= len;
+                        ty /= len;
+                        tz /= len;
+                    }
+                    tan[i * 4u + 0u] = tx;
+                    tan[i * 4u + 1u] = ty;
+                    tan[i * 4u + 2u] = tz;
+                    tan[i * 4u + 3u] = tw;
+                }
+                return tan;
+            });
     }
 
     // TEXCOORD_0
     if (geom.has_uvs) {
-        std::vector<float> uv(count * 2u);
-        for (std::size_t i = 0; i < count; ++i) {
-            uv[i * 2u + 0u] = geom.vertices[i].uv.x;
-            uv[i * 2u + 1u] = geom.vertices[i].uv.y;
-        }
-        attributes["TEXCOORD_0"] = float_accessor(ctx, gkey + "uv0", uv, 2, count, false);
+        attributes["TEXCOORD_0"] = float_accessor(ctx, gkey + "uv0", 2, count, false, [&] {
+            std::vector<float> uv(count * 2u);
+            for (std::size_t i = 0; i < count; ++i) {
+                uv[i * 2u + 0u] = geom.vertices[i].uv.x;
+                uv[i * 2u + 1u] = geom.vertices[i].uv.y;
+            }
+            return uv;
+        });
     }
 
     // TEXCOORD_1
@@ -866,25 +873,29 @@ std::optional<ExportedPrimitive> export_primitive(ExportContext& ctx, MeshHandle
     if (geom.cpu_uv2s) {
         if (!attributes.contains("TEXCOORD_0"))
             attributes["TEXCOORD_0"] = zero_uv_accessor(ctx, count);
-        std::vector<float> uv2(count * 2u);
-        for (std::size_t i = 0; i < count; ++i) {
-            uv2[i * 2u + 0u] = geom.vertices[i].uv2.x;
-            uv2[i * 2u + 1u] = geom.vertices[i].uv2.y;
-        }
-        attributes["TEXCOORD_1"] = float_accessor(ctx, gkey + "uv1", uv2, 2, count, false);
+        attributes["TEXCOORD_1"] = float_accessor(ctx, gkey + "uv1", 2, count, false, [&] {
+            std::vector<float> uv2(count * 2u);
+            for (std::size_t i = 0; i < count; ++i) {
+                uv2[i * 2u + 0u] = geom.vertices[i].uv2.x;
+                uv2[i * 2u + 1u] = geom.vertices[i].uv2.y;
+            }
+            return uv2;
+        });
         uv_state = 1;
     }
 
     // COLOR_0
     if (geom.has_vertex_colors && (mesh.authored_sign > 0 || mesh.gltf_cpu_colors_retained)) {
-        std::vector<float> col(count * 4u);
-        for (std::size_t i = 0; i < count; ++i) {
-            col[i * 4u + 0u] = geom.vertices[i].color.x;
-            col[i * 4u + 1u] = geom.vertices[i].color.y;
-            col[i * 4u + 2u] = geom.vertices[i].color.z;
-            col[i * 4u + 3u] = geom.vertices[i].color.w;
-        }
-        attributes["COLOR_0"] = float_accessor(ctx, gkey + "col0", col, 4, count, false);
+        attributes["COLOR_0"] = float_accessor(ctx, gkey + "col0", 4, count, false, [&] {
+            std::vector<float> col(count * 4u);
+            for (std::size_t i = 0; i < count; ++i) {
+                col[i * 4u + 0u] = geom.vertices[i].color.x;
+                col[i * 4u + 1u] = geom.vertices[i].color.y;
+                col[i * 4u + 2u] = geom.vertices[i].color.z;
+                col[i * 4u + 3u] = geom.vertices[i].color.w;
+            }
+            return col;
+        });
     }
 
     json primitive = {{"attributes", std::move(attributes)}};
@@ -937,29 +948,33 @@ std::optional<ExportedPrimitive> export_primitive(ExportContext& ctx, MeshHandle
             json targets = json::array();
             for (std::size_t ti = 0; ti < geom.morph_positions.size(); ++ti) {
                 json target = json::object();
-                std::vector<float> dp(count * 3u);
-                for (std::size_t i = 0; i < count; ++i) {
-                    dp[i * 3u + 0u] = convert ? -geom.morph_positions[ti][i].x
-                                              : geom.morph_positions[ti][i].x;
-                    dp[i * 3u + 1u] = geom.morph_positions[ti][i].y;
-                    dp[i * 3u + 2u] = geom.morph_positions[ti][i].z;
-                }
                 target["POSITION"] = float_accessor(
                     ctx,
                     gkey + "mp" + std::to_string(ti) + (convert ? "-c" : ""),
-                    dp, 3, count, true);
+                    3, count, true, [&] {
+                        std::vector<float> dp(count * 3u);
+                        for (std::size_t i = 0; i < count; ++i) {
+                            dp[i * 3u + 0u] = convert ? -geom.morph_positions[ti][i].x
+                                                      : geom.morph_positions[ti][i].x;
+                            dp[i * 3u + 1u] = geom.morph_positions[ti][i].y;
+                            dp[i * 3u + 2u] = geom.morph_positions[ti][i].z;
+                        }
+                        return dp;
+                    });
                 if (ti < geom.morph_normals.size() && geom.morph_normals[ti].size() == count) {
-                    std::vector<float> dn(count * 3u);
-                    for (std::size_t i = 0; i < count; ++i) {
-                        dn[i * 3u + 0u] = convert ? -geom.morph_normals[ti][i].x
-                                                  : geom.morph_normals[ti][i].x;
-                        dn[i * 3u + 1u] = geom.morph_normals[ti][i].y;
-                        dn[i * 3u + 2u] = geom.morph_normals[ti][i].z;
-                    }
                     target["NORMAL"] = float_accessor(
                         ctx,
                         gkey + "mn" + std::to_string(ti) + (convert ? "-c" : ""),
-                        dn, 3, count, false);
+                        3, count, false, [&] {
+                            std::vector<float> dn(count * 3u);
+                            for (std::size_t i = 0; i < count; ++i) {
+                                dn[i * 3u + 0u] = convert ? -geom.morph_normals[ti][i].x
+                                                          : geom.morph_normals[ti][i].x;
+                                dn[i * 3u + 1u] = geom.morph_normals[ti][i].y;
+                                dn[i * 3u + 2u] = geom.morph_normals[ti][i].z;
+                            }
+                            return dn;
+                        });
                 }
                 targets.push_back(std::move(target));
             }

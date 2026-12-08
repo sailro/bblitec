@@ -2051,6 +2051,41 @@ public:
         static_cast<void>(synchronize_scene(sync, hooks));
     }
 
+#if BBLITE_RENDERER_TRANSMISSION || BBLITE_RENDERER_VOLUMETRIC_FOG
+    static void encode_sdl_image_processing(GpuState& state, SDL_GPUCommandBuffer* command,
+                                            const Scene& target_scene,
+                                            SDL_GPUTexture* source_texture) {
+        SDL_GPUColorTargetInfo image_processing_target{};
+        image_processing_target.texture = state.processed_color;
+        image_processing_target.load_op = SDL_GPU_LOADOP_DONT_CARE;
+        image_processing_target.store_op = SDL_GPU_STOREOP_STORE;
+        SdlRenderPass image_processing_pass{
+            SDL_BeginGPURenderPass(command, &image_processing_target, 1, nullptr)};
+        SDL_BindGPUGraphicsPipeline(image_processing_pass, state.image_processing_pipeline);
+        const ImageProcessingUniforms image_processing{{
+            target_scene.environment.exposure,
+            target_scene.environment.contrast,
+            target_scene.environment.tone_mapping_enabled ? 1.0f : 0.0f,
+            0.0f,
+        }};
+        push_stage_uniform(command, state.image_processing_params_slot, &image_processing,
+                           sizeof(image_processing));
+        if (state.per_sample_image_processing) {
+            // A Texture2DMS is Load()-ed and carries no sampler, so it binds as
+            // a storage texture rather than as a sampler pair.
+            SDL_BindGPUFragmentStorageTextures(image_processing_pass, 0, &source_texture, 1);
+        } else {
+            const SDL_GPUTextureSamplerBinding source_binding{
+                source_texture,
+                state.background_sampler,
+            };
+            SDL_BindGPUFragmentSamplers(image_processing_pass, 0, &source_binding, 1);
+        }
+        count_gpu_draw(SDL_DrawGPUPrimitives, image_processing_pass, 3, 1, 0, 0);
+        image_processing_pass.end();
+    }
+#endif
+
     void encode() {
         [[maybe_unused]] auto& engine = data_.engine;
         [[maybe_unused]] auto& frame_options = data_.frame_options;
@@ -3822,36 +3857,8 @@ public:
                                                         default_task.render.target, target_user);
                             create_processed_color(state, swapchain_format, width, height);
                             auto present_timing = sdl_timed_pass(command, timing_sequence.pass());
-                            SDL_GPUColorTargetInfo image_processing_target{};
-                            image_processing_target.texture = state.processed_color;
-                            image_processing_target.load_op = SDL_GPU_LOADOP_DONT_CARE;
-                            image_processing_target.store_op = SDL_GPU_STOREOP_STORE;
-                            SdlRenderPass image_processing_pass{SDL_BeginGPURenderPass(
-                                command, &image_processing_target, 1, nullptr)};
-                            SDL_BindGPUGraphicsPipeline(image_processing_pass,
-                                                        state.image_processing_pipeline);
-                            const ImageProcessingUniforms image_processing{{
-                                graph_scene.environment.exposure,
-                                graph_scene.environment.contrast,
-                                graph_scene.environment.tone_mapping_enabled ? 1.0f : 0.0f,
-                                0.0f,
-                            }};
-                            push_stage_uniform(command, state.image_processing_params_slot,
-                                               &image_processing, sizeof(image_processing));
-                            if (state.per_sample_image_processing) {
-                                SDL_BindGPUFragmentStorageTextures(image_processing_pass, 0,
-                                                                   &linear_source.color, 1);
-                            } else {
-                                const SDL_GPUTextureSamplerBinding source_binding{
-                                    linear_source.color,
-                                    state.background_sampler,
-                                };
-                                SDL_BindGPUFragmentSamplers(image_processing_pass, 0,
-                                                            &source_binding, 1);
-                            }
-                            count_gpu_draw(SDL_DrawGPUPrimitives, image_processing_pass, 3, 1, 0,
-                                           0);
-                            image_processing_pass.end();
+                            encode_sdl_image_processing(state, command, graph_scene,
+                                                        linear_source.color);
                             present_timing.run();
                             capture_texture = state.processed_color;
                             SDL_GPUBlitInfo present_blit{};
@@ -4593,36 +4600,9 @@ public:
             visible_color = capture_frame ? state.color : swapchain;
 #if BBLITE_RENDERER_TRANSMISSION || BBLITE_RENDERER_VOLUMETRIC_FOG
             if (linear_scene_enabled) {
-                SDL_GPUColorTargetInfo image_processing_target{};
-                image_processing_target.texture = state.processed_color;
-                image_processing_target.load_op = SDL_GPU_LOADOP_DONT_CARE;
-                image_processing_target.store_op = SDL_GPU_STOREOP_STORE;
-                SdlRenderPass image_processing_pass{
-                    SDL_BeginGPURenderPass(command, &image_processing_target, 1, nullptr)};
-                SDL_BindGPUGraphicsPipeline(image_processing_pass, state.image_processing_pipeline);
-                const ImageProcessingUniforms image_processing{{
-                    scene.environment.exposure,
-                    scene.environment.contrast,
-                    scene.environment.tone_mapping_enabled ? 1.0f : 0.0f,
-                    0.0f,
-                }};
-                push_stage_uniform(command, state.image_processing_params_slot, &image_processing,
-                                   sizeof(image_processing));
-                if (state.per_sample_image_processing) {
-                    // A Texture2DMS is Load()-ed and carries no sampler,
-                    // so it binds as a storage texture rather than as a
-                    // sampler pair.
-                    SDL_BindGPUFragmentStorageTextures(image_processing_pass, 0, &state.msaa_color,
-                                                       1);
-                } else {
-                    const SDL_GPUTextureSamplerBinding source_binding{
-                        state.color,
-                        state.background_sampler,
-                    };
-                    SDL_BindGPUFragmentSamplers(image_processing_pass, 0, &source_binding, 1);
-                }
-                count_gpu_draw(SDL_DrawGPUPrimitives, image_processing_pass, 3, 1, 0, 0);
-                image_processing_pass.end();
+                encode_sdl_image_processing(state, command, scene,
+                                            state.per_sample_image_processing ? state.msaa_color
+                                                                              : state.color);
                 visible_color = state.processed_color;
             }
 #endif

@@ -87,6 +87,8 @@ using OwnedSdlBuffer =
     std::unique_ptr<SDL_GPUBuffer, SdlGpuDeleter<SDL_GPUBuffer, SDL_ReleaseGPUBuffer>>;
 using OwnedSdlTexture =
     std::unique_ptr<SDL_GPUTexture, SdlGpuDeleter<SDL_GPUTexture, SDL_ReleaseGPUTexture>>;
+using OwnedSdlSampler =
+    std::unique_ptr<SDL_GPUSampler, SdlGpuDeleter<SDL_GPUSampler, SDL_ReleaseGPUSampler>>;
 using OwnedSdlTransfer =
     std::unique_ptr<SDL_GPUTransferBuffer,
                     SdlGpuDeleter<SDL_GPUTransferBuffer, SDL_ReleaseGPUTransferBuffer>>;

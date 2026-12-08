@@ -19,8 +19,6 @@ export interface ComposedVolumetricFogProgram {
     readonly integrateWgsl: string;
     readonly compositeWgsl: string;
     readonly selfShadowWgsl: string | null;
-    readonly hasMediumUniforms: boolean;
-    readonly mediumUniformsCount: number;
 }
 
 interface RecordedShaders {
@@ -130,6 +128,103 @@ function identityMatrix16(): Float64Array {
     return m;
 }
 
+interface FogRecordingScaffold {
+    readonly device: Record<string, unknown>;
+    readonly recorded: RecordedShaders;
+    readonly makeTexture: (label: string) => Record<string, unknown>;
+    readonly makeBuffer: (label: string) => Record<string, unknown>;
+    readonly engine: Record<string, unknown>;
+    readonly sun: Record<string, unknown>;
+    readonly scene: Record<string, unknown>;
+    readonly sceneTask: Record<string, unknown>;
+    readonly tasks: unknown[];
+}
+
+function createFogRecordingScaffold(
+    samples: number,
+    camera: Record<string, unknown>,
+    texturePrefix: string,
+): FogRecordingScaffold {
+    const { device, recorded, makeTexture, makeBuffer } =
+        createFogRecordingDevice();
+    const engine: Record<string, unknown> = {
+        _device: device,
+        useFloatingOrigin: false,
+    };
+    const colorTex = makeTexture(`${texturePrefix}-color`);
+    const depthTex = makeTexture(`${texturePrefix}-depth`);
+    const sun: Record<string, unknown> = {
+        lightType: "directional",
+        direction: { x: 0, y: -1, z: -0.5 },
+        diffuse: [1, 1, 1],
+        intensity: 1,
+        worldMatrix: identityMatrix16(),
+    };
+    const tasks: unknown[] = [];
+    const scene: Record<string, unknown> = {
+        _kind: "scene",
+        _built: false,
+        fog: null,
+        meshes: [],
+        _renderables: [],
+        _disposables: [] as unknown[],
+        lights: [sun],
+        imageProcessing: { toneMappingEnabled: false },
+        surface: {
+            engine,
+            scRT: { _descriptor: { format: "bgra8unorm", samples: 1 } },
+            canvas: { width: 1280, height: 720 },
+            _renderingContexts: [] as unknown[],
+        },
+        camera,
+        _frameGraph: { _tasks: tasks },
+    };
+    (
+        scene.surface as { _renderingContexts: unknown[] }
+    )._renderingContexts.push(scene);
+    const rt = {
+        _width: 1280,
+        _height: 720,
+        _colorTexture: colorTex,
+        _colorView: (colorTex.createView as () => unknown)(),
+        _depthTexture: depthTex,
+        _depthView: (depthTex.createView as () => unknown)(),
+        _descriptor: {
+            format: "rgba16float",
+            samples,
+            size: { width: 1280, height: 720 },
+        },
+    };
+    const sceneTask: Record<string, unknown> = {
+        name: "scene",
+        scene,
+        engine,
+        _linearSceneColor: true,
+        _ob: [] as unknown[],
+        _renderables: [],
+        _transparentBindings: [],
+        _config: { rt },
+        _targetSignature: { _sampleCount: samples },
+        record() {},
+        dispose() {},
+        execute() {
+            return 0;
+        },
+    };
+    tasks.push(sceneTask);
+    return {
+        device,
+        recorded,
+        makeTexture,
+        makeBuffer,
+        engine,
+        sun,
+        scene,
+        sceneTask,
+        tasks,
+    };
+}
+
 export async function composeVolumetricFogProgram(
     spec: VolumetricFogProgramManifest,
 ): Promise<ComposedVolumetricFogProgram> {
@@ -231,17 +326,6 @@ export async function composeVolumetricFogProgram(
         }>("volumetric-fog/volumetric-fog-shadow-controls.js"),
     ]);
 
-    const { device, recorded, makeTexture, makeBuffer } =
-        createFogRecordingDevice();
-    const engine: Record<string, unknown> = {
-        _device: device,
-        useFloatingOrigin: false,
-    };
-    const colorTex = makeTexture("scene-color");
-    const depthTex = makeTexture("scene-depth");
-    const scRT = {
-        _descriptor: { format: "bgra8unorm", samples: 1 },
-    };
     const camera = cameraMod.createArcRotateCamera(-Math.PI / 2, 1.5, 10, {
         x: 0,
         y: 0,
@@ -249,35 +333,18 @@ export async function composeVolumetricFogProgram(
     });
     camera.nearPlane = 0.1;
     camera.farPlane = 1000;
-    const scene: Record<string, unknown> = {
-        _kind: "scene",
-        _built: false,
-        fog: null,
-        meshes: [],
-        _renderables: [],
-        _disposables: [] as unknown[],
-        lights: [],
-        imageProcessing: { toneMappingEnabled: false },
-        surface: {
-            engine,
-            scRT,
-            canvas: { width: 1280, height: 720 },
-            _renderingContexts: [] as unknown[],
-        },
-        camera,
-        _frameGraph: { _tasks: [] as unknown[] },
-    };
-    (
-        scene.surface as { _renderingContexts: unknown[] }
-    )._renderingContexts.push(scene);
+    const {
+        device,
+        recorded,
+        makeTexture,
+        makeBuffer,
+        engine,
+        sun,
+        scene,
+        sceneTask,
+        tasks,
+    } = createFogRecordingScaffold(spec.samples, camera, "scene");
 
-    const sun: Record<string, unknown> = {
-        lightType: "directional",
-        direction: { x: 0, y: -1, z: -0.5 },
-        diffuse: [1, 1, 1],
-        intensity: 1,
-        worldMatrix: identityMatrix16(),
-    };
     if (spec.sunShadowType !== "none") {
         const generator: Record<string, unknown> = {
             _light: sun,
@@ -289,41 +356,6 @@ export async function composeVolumetricFogProgram(
         };
         shadowInputsMod.setShadowTaskCasterMeshes(generator, []);
         sun.shadowGenerator = generator;
-    }
-    (scene.lights as unknown[]).push(sun);
-
-    const rt = {
-        _width: 1280,
-        _height: 720,
-        _colorTexture: colorTex,
-        _colorView: (colorTex.createView as () => unknown)(),
-        _depthTexture: depthTex,
-        _depthView: (depthTex.createView as () => unknown)(),
-        _descriptor: {
-            format: "rgba16float",
-            samples: spec.samples,
-            size: { width: 1280, height: 720 },
-        },
-    };
-    const sceneTask: Record<string, unknown> = {
-        name: "scene",
-        scene,
-        engine,
-        _linearSceneColor: true,
-        _ob: [] as unknown[],
-        _renderables: [],
-        _transparentBindings: [],
-        _config: { rt },
-        _targetSignature: { _sampleCount: spec.samples },
-        record() {},
-        dispose() {},
-        execute() {
-            return 0;
-        },
-    };
-    const tasks = (scene._frameGraph as { _tasks: unknown[] })._tasks;
-    tasks.push(sceneTask);
-    if (spec.sunShadowType !== "none") {
         tasks.push({ name: "shadow" });
     }
 
@@ -597,10 +629,6 @@ export async function composeVolumetricFogProgram(
         );
     }
 
-    const mediumUniformsCount = spec.mediumTerms.filter(
-        (t) => t.uniformFloatCount > 0,
-    ).length;
-
     return {
         id: spec.id,
         key: spec.key,
@@ -609,8 +637,6 @@ export async function composeVolumetricFogProgram(
         integrateWgsl,
         compositeWgsl,
         selfShadowWgsl,
-        hasMediumUniforms: mediumUniformsCount > 0,
-        mediumUniformsCount,
     };
 }
 
@@ -684,33 +710,9 @@ export async function pinnedVolumetricFogPbrTaskExtensions(options: {
         }>("material/pbr/pbr-renderable.js"),
     ]);
 
-    const { device, makeTexture } = createFogRecordingDevice();
-    const engine = { _device: device, useFloatingOrigin: false };
-    const colorTex = makeTexture("ss-color");
-    const depthTex = makeTexture("ss-depth");
-    const sun = {
-        lightType: "directional",
-        direction: { x: 0, y: -1, z: -0.5 },
-        diffuse: [1, 1, 1],
-        intensity: 1,
-        worldMatrix: identityMatrix16(),
-    };
-    const scene: Record<string, unknown> = {
-        _kind: "scene",
-        _built: false,
-        fog: null,
-        meshes: [],
-        _renderables: [],
-        _disposables: [] as unknown[],
-        lights: [sun],
-        imageProcessing: { toneMappingEnabled: false },
-        surface: {
-            engine,
-            scRT: { _descriptor: { format: "bgra8unorm", samples: 1 } },
-            canvas: { width: 1280, height: 720 },
-            _renderingContexts: [] as unknown[],
-        },
-        camera: {
+    const { engine, sun, scene } = createFogRecordingScaffold(
+        1,
+        {
             nearPlane: 0.1,
             farPlane: 1000,
             fov: 0.8,
@@ -718,41 +720,8 @@ export async function pinnedVolumetricFogPbrTaskExtensions(options: {
             ortho: null,
             viewport: null,
         },
-        _frameGraph: { _tasks: [] as unknown[] },
-    };
-    (
-        scene.surface as { _renderingContexts: unknown[] }
-    )._renderingContexts.push(scene);
-    const rt = {
-        _width: 1280,
-        _height: 720,
-        _colorTexture: colorTex,
-        _colorView: (colorTex.createView as () => unknown)(),
-        _depthTexture: depthTex,
-        _depthView: (depthTex.createView as () => unknown)(),
-        _descriptor: {
-            format: "rgba16float",
-            samples: 1,
-            size: { width: 1280, height: 720 },
-        },
-    };
-    const sceneTask = {
-        name: "scene",
-        scene,
-        engine,
-        _linearSceneColor: true,
-        _ob: [] as unknown[],
-        _renderables: [],
-        _transparentBindings: [],
-        _config: { rt },
-        _targetSignature: { _sampleCount: 1 },
-        record() {},
-        dispose() {},
-        execute() {
-            return 0;
-        },
-    };
-    (scene._frameGraph as { _tasks: unknown[] })._tasks.push(sceneTask);
+        "ss",
+    );
 
     const fog = volFogMod.enableVolumetricFog(scene, engine, {
         density: 0.02,

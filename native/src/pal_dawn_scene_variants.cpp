@@ -626,6 +626,29 @@ void write_mesh_opacity_block(DawnState& state, const Engine& engine,
 }
 #endif
 
+#if BBLITE_HAS_DAWN && BBLITE_HAS_PBR_RENDERER && BBLITE_RENDERER_VOLUMETRIC_FOG &&                \
+    BBLITE_PINNED_MATERIALS && (BBLITE_PBR_VARIANTS > 0 || BBLITE_STANDARD_VARIANTS > 0)
+bool try_bind_volumetric_fog_uniform(DawnState& state, std::string_view name,
+                                     WGPUBindGroupEntry& entry) {
+    if (name == "fogSelfShadowSpace") {
+        entry.buffer = volumetric_fog_active_self_shadow_space(state);
+        entry.size = 64;
+        return true;
+    }
+    if (name == "fogParams") {
+        entry.buffer = volumetric_fog_active_params_buffer(state);
+        entry.size = 272;
+        return true;
+    }
+    if (name == "fogControl") {
+        entry.buffer = volumetric_fog_active_transfer_control(state);
+        entry.size = 16;
+        return true;
+    }
+    return false;
+}
+#endif
+
 #if (BBLITE_HAS_DAWN && BBLITE_HAS_PBR_RENDERER) && BBLITE_PINNED_MATERIALS &&                     \
     BBLITE_PBR_VARIANTS > 0
 WGPUBindGroup
@@ -678,21 +701,7 @@ build_pinned_draw_group(DawnState& state, DawnMesh& mesh, std::size_t variant,
 #endif
         if (binding.kind == upstream::PinnedBindingKind::uniformBuffer) {
 #if BBLITE_RENDERER_VOLUMETRIC_FOG
-            if (binding.name == "fogSelfShadowSpace") {
-                group_entry.buffer = volumetric_fog_active_self_shadow_space(state);
-                group_entry.size = 64;
-                entries.push_back(group_entry);
-                continue;
-            }
-            if (binding.name == "fogParams") {
-                group_entry.buffer = volumetric_fog_active_params_buffer(state);
-                group_entry.size = 272;
-                entries.push_back(group_entry);
-                continue;
-            }
-            if (binding.name == "fogControl") {
-                group_entry.buffer = volumetric_fog_active_transfer_control(state);
-                group_entry.size = 16;
+            if (try_bind_volumetric_fog_uniform(state, binding.name, group_entry)) {
                 entries.push_back(group_entry);
                 continue;
             }
@@ -1153,21 +1162,7 @@ WGPUBindGroup build_standard_draw_group(
 #endif
         if (binding.kind == upstream::PinnedBindingKind::uniformBuffer) {
 #if BBLITE_RENDERER_VOLUMETRIC_FOG
-            if (binding.name == "fogSelfShadowSpace") {
-                group_entry.buffer = volumetric_fog_active_self_shadow_space(state);
-                group_entry.size = 64;
-                entries.push_back(group_entry);
-                continue;
-            }
-            if (binding.name == "fogParams") {
-                group_entry.buffer = volumetric_fog_active_params_buffer(state);
-                group_entry.size = 272;
-                entries.push_back(group_entry);
-                continue;
-            }
-            if (binding.name == "fogControl") {
-                group_entry.buffer = volumetric_fog_active_transfer_control(state);
-                group_entry.size = 16;
+            if (try_bind_volumetric_fog_uniform(state, binding.name, group_entry)) {
                 entries.push_back(group_entry);
                 continue;
             }

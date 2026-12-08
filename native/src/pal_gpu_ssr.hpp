@@ -133,6 +133,16 @@ inline std::array<float, 72> pack_ssr_uniforms(const Engine& engine, const SsrTa
     return data;
 }
 
+/** Traced width/height for an SSR task, applying `reduced_scale` when enabled. */
+inline std::pair<std::uint32_t, std::uint32_t>
+ssr_traced_extent(const SsrTaskOptions& opts, std::uint32_t width, std::uint32_t height) noexcept {
+    const double scale = opts.reduced_enabled ? opts.reduced_scale : 1.0;
+    return {
+        (std::max)(1u, static_cast<std::uint32_t>(std::ceil(static_cast<double>(width) * scale))),
+        (std::max)(1u, static_cast<std::uint32_t>(std::ceil(static_cast<double>(height) * scale))),
+    };
+}
+
 /** 20-float (80-byte) uniform block for `screen-space-reflection-composite.ts`. */
 inline std::array<float, 20> pack_ssr_composite_uniforms(const Engine& engine,
                                                          const SsrCompositeTaskOptions& task,

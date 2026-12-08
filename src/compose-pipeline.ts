@@ -1161,51 +1161,61 @@ export async function composeScenePipeline({
             result.manifest.scenePbrMaterials.some(
                 (material) => material.hasBaseColorTexture,
             );
-        const baseColorFactorValues = hasTexturedMaterial
-            ? [false, true]
-            : [false];
-        const uvTransformValues =
-            hasTexturedMaterial &&
-            result.manifest.features.includes("material:standard-uv-transform")
-                ? [false, true]
-                : [false];
-        const normalTextureValues =
-            result.manifest.scenePbrMaterials.some(
-                (material) => material.hasNormalTexture,
-            ) ||
-            result.manifest.features.includes("material:standard-bump-texture")
-                ? [false, true]
-                : [false];
-        const occlusionTextureValues = result.manifest.features.includes(
-            "material:standard-ambient-texture",
-        )
-            ? [false, true]
-            : [false];
-        const emissiveTextureValues = result.manifest.features.includes(
-            "material:standard-emissive-texture",
-        )
-            ? [false, true]
-            : [false];
-        const alphaBlendValues = result.manifest.scenePbrMaterials.some(
-            (material) => material.alphaBlend || material.alpha < 1,
-        )
-            ? [false, true]
-            : [false];
-        const alphaCutoffValues = result.manifest.scenePbrMaterials.some(
-            (material) => (material.alphaCutOff ?? 0) > 0,
-        )
-            ? [false, true]
-            : [false];
-        const doubleSidedValues = result.manifest.scenePbrMaterials.some(
-            (material) => material.doubleSided,
-        )
-            ? [false, true]
-            : [false];
-        const unlitValues = result.manifest.scenePbrMaterials.some(
-            (material) => material.unlit,
-        )
-            ? [false, true]
-            : [false];
+        const flagChoices = (enabled: boolean): readonly boolean[] =>
+            enabled ? [false, true] : [false];
+        const alphaModes: readonly {
+            alphaBlend: boolean;
+            alphaCutoff: boolean;
+        }[] = [
+            { alphaBlend: false, alphaCutoff: false },
+            ...(result.manifest.scenePbrMaterials.some(
+                (material) => material.alphaBlend || material.alpha < 1,
+            )
+                ? [{ alphaBlend: true, alphaCutoff: false }]
+                : []),
+            ...(result.manifest.scenePbrMaterials.some(
+                (material) => (material.alphaCutOff ?? 0) > 0,
+            )
+                ? [{ alphaBlend: false, alphaCutoff: true }]
+                : []),
+        ];
+        const flagDims = {
+            baseColorFactor: flagChoices(hasTexturedMaterial),
+            uvTransform: flagChoices(
+                hasTexturedMaterial &&
+                    result.manifest.features.includes(
+                        "material:standard-uv-transform",
+                    ),
+            ),
+            normalTexture: flagChoices(
+                result.manifest.scenePbrMaterials.some(
+                    (material) => material.hasNormalTexture,
+                ) ||
+                    result.manifest.features.includes(
+                        "material:standard-bump-texture",
+                    ),
+            ),
+            occlusionTexture: flagChoices(
+                result.manifest.features.includes(
+                    "material:standard-ambient-texture",
+                ),
+            ),
+            emissiveTexture: flagChoices(
+                result.manifest.features.includes(
+                    "material:standard-emissive-texture",
+                ),
+            ),
+            doubleSided: flagChoices(
+                result.manifest.scenePbrMaterials.some(
+                    (material) => material.doubleSided,
+                ),
+            ),
+            unlit: flagChoices(
+                result.manifest.scenePbrMaterials.some(
+                    (material) => material.unlit,
+                ),
+            ),
+        };
         const runtimeGltfBaseSets = [
             ...new Set([
                 ...renderableMeshFeatures,
@@ -1228,86 +1238,68 @@ export async function composeScenePipeline({
             ),
             runtimeGltfMorphBits,
         ).sort((left, right) => left - right);
+
+        const combinations = Object.entries(flagDims).reduce<
+            Array<Record<string, boolean>>
+        >(
+            (acc, [key, values]) =>
+                acc.flatMap((entry) =>
+                    values.map((value) => ({ ...entry, [key]: value })),
+                ),
+            [{}],
+        );
         let nextRow = materialStates.rowCount;
-        for (const baseColorFactor of baseColorFactorValues)
-            for (const uvTransform of uvTransformValues)
-                for (const normalTexture of normalTextureValues)
-                    for (const occlusionTexture of occlusionTextureValues)
-                        for (const emissiveTexture of emissiveTextureValues)
-                            for (const alphaBlend of alphaBlendValues)
-                                for (const alphaCutoff of alphaCutoffValues)
-                                    for (const doubleSided of doubleSidedValues)
-                                        for (const unlit of unlitValues) {
-                                            const row = nextRow++;
-                                            runtimeGltfPbrProfiles.push({
-                                                baseColorFactor,
-                                                uvTransform,
-                                                normalTexture,
-                                                occlusionTexture,
-                                                emissiveTexture,
-                                                alphaBlend,
-                                                alphaCutoff,
-                                                doubleSided,
-                                                unlit,
-                                                row,
-                                            });
-                                            runtimeGltfPbrMaterials.push({
-                                                materialsBefore: row,
-                                                gltfAssetsBefore:
-                                                    gltfAssets.length,
-                                                hasBaseColorTexture: true,
-                                                hasOrmTexture: true,
-                                                enableSpecularAA: true,
-                                                occlusionStrength:
-                                                    occlusionTexture ? 1 : 0,
-                                                alpha: alphaBlend ? 0.5 : 1,
-                                                meshFeatureSets:
-                                                    runtimeGltfMeshFeatureSets,
-                                                ...(baseColorFactor
-                                                    ? {
-                                                          baseColorFactorRuntime:
-                                                              true as const,
-                                                      }
-                                                    : {}),
-                                                ...(uvTransform
-                                                    ? {
-                                                          hasUvTransform:
-                                                              true as const,
-                                                      }
-                                                    : {}),
-                                                ...(normalTexture
-                                                    ? {
-                                                          hasNormalTexture:
-                                                              true as const,
-                                                      }
-                                                    : {}),
-                                                ...(occlusionTexture
-                                                    ? {
-                                                          hasOcclusionTexture:
-                                                              true as const,
-                                                      }
-                                                    : {}),
-                                                ...(emissiveTexture
-                                                    ? {
-                                                          hasEmissiveTexture:
-                                                              true as const,
-                                                      }
-                                                    : {}),
-                                                ...(alphaBlend
-                                                    ? {
-                                                          alphaBlend:
-                                                              true as const,
-                                                      }
-                                                    : {}),
-                                                ...(alphaCutoff
-                                                    ? { alphaCutOff: 0.5 }
-                                                    : {}),
-                                                doubleSided,
-                                                ...(unlit
-                                                    ? { unlit: true }
-                                                    : {}),
-                                            });
-                                        }
+        for (const flags of combinations) {
+            for (const { alphaBlend, alphaCutoff } of alphaModes) {
+                const baseColorFactor = flags.baseColorFactor!;
+                const uvTransform = flags.uvTransform!;
+                const normalTexture = flags.normalTexture!;
+                const occlusionTexture = flags.occlusionTexture!;
+                const emissiveTexture = flags.emissiveTexture!;
+                const doubleSided = flags.doubleSided!;
+                const unlit = flags.unlit!;
+                const row = nextRow++;
+                runtimeGltfPbrProfiles.push({
+                    baseColorFactor,
+                    uvTransform,
+                    normalTexture,
+                    occlusionTexture,
+                    emissiveTexture,
+                    alphaBlend,
+                    alphaCutoff,
+                    doubleSided,
+                    unlit,
+                    row,
+                });
+                runtimeGltfPbrMaterials.push({
+                    materialsBefore: row,
+                    gltfAssetsBefore: gltfAssets.length,
+                    hasBaseColorTexture: true,
+                    hasOrmTexture: true,
+                    enableSpecularAA: true,
+                    occlusionStrength: occlusionTexture ? 1 : 0,
+                    alpha: alphaBlend ? 0.5 : 1,
+                    meshFeatureSets: runtimeGltfMeshFeatureSets,
+                    ...(baseColorFactor
+                        ? { baseColorFactorRuntime: true as const }
+                        : {}),
+                    ...(uvTransform ? { hasUvTransform: true as const } : {}),
+                    ...(normalTexture
+                        ? { hasNormalTexture: true as const }
+                        : {}),
+                    ...(occlusionTexture
+                        ? { hasOcclusionTexture: true as const }
+                        : {}),
+                    ...(emissiveTexture
+                        ? { hasEmissiveTexture: true as const }
+                        : {}),
+                    ...(alphaBlend ? { alphaBlend: true as const } : {}),
+                    ...(alphaCutoff ? { alphaCutOff: 0.5 } : {}),
+                    doubleSided,
+                    ...(unlit ? { unlit: true } : {}),
+                });
+            }
+        }
     }
     const scenePbrMaterials = [
         ...exactScenePbrMaterials,

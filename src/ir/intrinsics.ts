@@ -1520,7 +1520,13 @@ function uiRows(): [string, Speller][] {
         spelling: IntrinsicSpelling,
     ): string => {
         const [argument] = plainArguments(call, spelling, 1, 1);
-        const source = argument?.constant?.value;
+        const raw = spelling.argument(0);
+        const source =
+            typeof argument?.constant?.value === "string"
+                ? argument.constant.value
+                : raw
+                  ? generationValue(raw)
+                  : undefined;
         if (typeof source === "string") {
             const list = uiQuerySelectorList(source);
             return "refusal" in list

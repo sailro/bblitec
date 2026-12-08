@@ -30,29 +30,14 @@ inline namespace sdl_scene {
 
 namespace {
 
-struct SdlFogSamplerDeleter {
-    SDL_GPUDevice* device = nullptr;
-    void operator()(SDL_GPUSampler* sampler) const noexcept {
-        if (device && sampler)
-            SDL_ReleaseGPUSampler(device, sampler);
-    }
-};
-using OwnedSdlFogSampler = std::unique_ptr<SDL_GPUSampler, SdlFogSamplerDeleter>;
-
 struct SdlFogVolume3D {
     OwnedSdlTexture texture{};
     std::uint32_t width = 0;
     std::uint32_t height = 0;
     std::uint32_t depth = 0;
-
-    void reset() {
-        texture.reset();
-        width = height = depth = 0;
-    }
 };
 
 struct SdlFogCompositeProgram {
-    PinnedStageSlots vertex_slots{};
     PinnedStageSlots fragment_slots{};
     OwnedSdlPipeline pipeline{};
 };
@@ -124,9 +109,9 @@ SdlFogCompositeProgram build_sdl_fog_composite(SDL_GPUDevice* device, const std:
     SdlFogCompositeProgram prog{};
     const std::string vstem = prefix + "-composite.vert";
     const std::string fstem = prefix + "-composite.frag";
-    prog.vertex_slots = read_pinned_stage_slots(vstem);
+    const PinnedStageSlots vertex_slots = read_pinned_stage_slots(vstem);
     prog.fragment_slots = read_pinned_stage_slots(fstem);
-    auto vs = load_shader(device, vstem, SDL_GPU_SHADERSTAGE_VERTEX, prog.vertex_slots);
+    auto vs = load_shader(device, vstem, SDL_GPU_SHADERSTAGE_VERTEX, vertex_slots);
     auto fs = load_shader(device, fstem, SDL_GPU_SHADERSTAGE_FRAGMENT, prog.fragment_slots);
 
     SDL_GPUColorTargetDescription target{};
@@ -275,8 +260,10 @@ struct SdlVolumetricFogInstance {
     OwnedSdlBuffer self_shadow_surface_space_buffer{};
     bool self_shadow_surface_space_dirty = true;
     OwnedSdlBuffer params_storage_buffer{};
+    bool uploaded_params_storage = false;
     std::array<float, 4> transfer_control_data{};
     OwnedSdlBuffer transfer_control_buffer{};
+    bool uploaded_transfer_enabled = false;
     std::vector<SdlFogVolume3D> volume_masks{};
 
     VolumetricFogCpuState cpu{};
@@ -336,8 +323,8 @@ SdlFogVolume3D create_sdl_3d_r8unorm(SDL_GPUDevice* device, SDL_GPUCommandBuffer
 
 struct GpuVolumetricFogState {
     SDL_GPUDevice* device = nullptr;
-    OwnedSdlFogSampler linear_sampler{};
-    OwnedSdlFogSampler volume_mask_sampler{};
+    OwnedSdlSampler linear_sampler{};
+    OwnedSdlSampler volume_mask_sampler{};
     SdlFogVolume3D fallback_volume{};
     std::array<float, 16> fallback_space_data{};
     OwnedSdlBuffer fallback_space_buffer{};
@@ -373,7 +360,7 @@ GpuVolumetricFogState& ensure_volumetric_fog_state(GpuState& state) {
         sinfo.address_mode_v = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE;
         sinfo.address_mode_w = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE;
         owned->linear_sampler =
-            OwnedSdlFogSampler{SDL_CreateGPUSampler(state.device, &sinfo), {state.device}};
+            OwnedSdlSampler{SDL_CreateGPUSampler(state.device, &sinfo), {state.device}};
         if (!owned->linear_sampler)
             gpu_error("SDL_CreateGPUSampler volumetric-fog");
         SDL_GPUSamplerCreateInfo minfo{};
@@ -384,7 +371,7 @@ GpuVolumetricFogState& ensure_volumetric_fog_state(GpuState& state) {
         minfo.address_mode_v = SDL_GPU_SAMPLERADDRESSMODE_REPEAT;
         minfo.address_mode_w = SDL_GPU_SAMPLERADDRESSMODE_REPEAT;
         owned->volume_mask_sampler =
-            OwnedSdlFogSampler{SDL_CreateGPUSampler(state.device, &minfo), {state.device}};
+            OwnedSdlSampler{SDL_CreateGPUSampler(state.device, &minfo), {state.device}};
         if (!owned->volume_mask_sampler)
             gpu_error("SDL_CreateGPUSampler fog-volume-mask");
         owned->fallback_volume =
@@ -598,183 +585,19 @@ void record_volumetric_fog_phase(GpuState& state, const Engine& engine, const Sc
         inst.cpu.params_initialized = false;
     }
 
-    const double radiance_scale = compute_volumetric_fog_radiance_scale(fog, engine, scene, grid);
-    if (fog.temporal_reprojection && radiance_scale > inst.cpu.radiance_scale) {
-        inst.cpu.temporal_reset = true;
+    if (fog.volumes_enabled && fog.volume_mask_count > 0 &&
+        inst.volume_masks.size() < fog.volume_mask_count) {
+        inst.volume_masks.resize(fog.volume_mask_count);
     }
-    bool reset = inst.cpu.temporal_reset;
-    inst.cpu.temporal_reset = false;
+    const VolumetricFogFramePrep prep = prepare_volumetric_fog_frame(
+        inst.cpu, fog, engine, scene, camera, grid, [&](std::size_t idx, const PixelsTexture& tex) {
+            inst.volume_masks[idx] = create_sdl_3d_r8unorm(state.device, command, tex,
+                                                           "SDL_CreateGPUTexture fog-volume-mask");
+        });
+    const auto sun_shadow = prep.sun_shadow;
+    const bool reset = prep.reset;
 
-    std::optional<ShadowGeneratorHandle> sun_shadow{};
-    if (fog.sun && fog.sun->value < engine.lights.size()) {
-        const LightRecord& sun = engine.lights[fog.sun->value];
-        if (sun.shadow_generator.value != invalid_handle &&
-            sun.shadow_generator.value < engine.shadow_generators.size()) {
-            sun_shadow = sun.shadow_generator;
-        }
-    }
-
-    const bool first_frame = !inst.cpu.params_initialized;
-    const double previous_radiance_scale =
-        (first_frame && fog.pre_render_frames > 0u) ? radiance_scale : inst.cpu.radiance_scale;
-    pack_fog_params(inst.cpu.params_data, fog, engine, scene, camera, grid, radiance_scale,
-                    previous_radiance_scale, sun_shadow.has_value());
-    inst.cpu.radiance_scale = radiance_scale;
-
-    bool params_changed = !inst.cpu.params_initialized;
-    if (!params_changed) {
-        for (std::size_t i = 0; i < 56; ++i) {
-            if (inst.cpu.params_data[i] != inst.cpu.uploaded_params[i]) {
-                params_changed = true;
-                break;
-            }
-        }
-    }
-
-    bool lighting_changed = false;
-    if (fog.uses_selected_lights()) {
-        pack_fog_selected_lights(inst.cpu.selected_lights_data, fog, engine, radiance_scale);
-        if (!inst.cpu.selected_lights_initialized ||
-            inst.cpu.selected_lights_data != inst.cpu.uploaded_selected_lights) {
-            inst.cpu.uploaded_selected_lights = inst.cpu.selected_lights_data;
-            inst.cpu.selected_lights_initialized = true;
-            lighting_changed = true;
-        }
-    }
-
-    bool clustered_changed = false;
-    if (fog.clustered_lights_enabled) {
-        pack_fog_cluster_control(inst.cpu.cluster_control_data, fog, camera, radiance_scale);
-        if (!inst.cpu.cluster_control_initialized ||
-            inst.cpu.cluster_control_data != inst.cpu.uploaded_cluster_control) {
-            inst.cpu.uploaded_cluster_control = inst.cpu.cluster_control_data;
-            inst.cpu.cluster_control_initialized = true;
-            clustered_changed = true;
-        }
-    }
-
-    bool density_uniforms_changed = false;
-    if (!fog.volumes_enabled && fog.density_uniform_float_count > 0) {
-        inst.cpu.density_uniforms_data.assign(fog.density_uniform_float_count, 0.0f);
-        if (fog.density_write_uniforms) {
-            fog.density_write_uniforms(inst.cpu.density_uniforms_data.data(),
-                                       fog.density_uniform_float_count);
-        }
-        if (!inst.cpu.density_uniforms_initialized ||
-            inst.cpu.density_uniforms_data != inst.cpu.uploaded_density_uniforms) {
-            inst.cpu.uploaded_density_uniforms = inst.cpu.density_uniforms_data;
-            inst.cpu.density_uniforms_initialized = true;
-            density_uniforms_changed = true;
-        }
-    }
-
-    bool env_sh_changed = false;
-    if (fog.environment_ambient_enabled) {
-        pack_fog_environment_sh(inst.cpu.env_sh_data, fog, scene);
-        if (!inst.cpu.env_sh_initialized || inst.cpu.env_sh_data != inst.cpu.uploaded_env_sh) {
-            inst.cpu.uploaded_env_sh = inst.cpu.env_sh_data;
-            inst.cpu.env_sh_initialized = true;
-            env_sh_changed = true;
-        }
-    }
-
-    bool shadow_controls_changed = false;
-    if (fog.shadow_controls_enabled) {
-        pack_fog_shadow_controls(inst.cpu.shadow_controls_data, fog, engine, radiance_scale);
-        bool dirty = !inst.cpu.shadow_controls_initialized;
-        bool history_changed = false;
-        const bool phase_free = fog.phase_free();
-        for (std::size_t i = 0; i < inst.cpu.shadow_controls_data.size(); ++i) {
-            if (!inst.cpu.shadow_controls_initialized ||
-                inst.cpu.shadow_controls_data[i] != inst.cpu.uploaded_shadow_controls[i]) {
-                dirty = true;
-                if (i == 1u || i == 2u || (i == 0u && !phase_free)) {
-                    history_changed = true;
-                }
-            }
-        }
-        if (dirty) {
-            inst.cpu.uploaded_shadow_controls = inst.cpu.shadow_controls_data;
-            inst.cpu.shadow_controls_initialized = true;
-            shadow_controls_changed = true;
-            if (history_changed) {
-                reset = true;
-            }
-        }
-    }
-
-    bool color_field_changed = false;
-    if (fog.color_field_enabled && fog.color_field_uniform_float_count > 0) {
-        inst.cpu.color_field_data.assign(fog.color_field_uniform_float_count, 0.0f);
-        if (fog.color_field_write_uniforms) {
-            fog.color_field_write_uniforms(inst.cpu.color_field_data.data(),
-                                           fog.color_field_uniform_float_count);
-        }
-        if (!inst.cpu.color_field_initialized ||
-            inst.cpu.color_field_data != inst.cpu.uploaded_color_field) {
-            inst.cpu.uploaded_color_field = inst.cpu.color_field_data;
-            inst.cpu.color_field_initialized = true;
-            color_field_changed = true;
-        }
-    }
-
-    bool emission_field_changed = false;
-    if (fog.emission_field_enabled && fog.emission_field_uniform_float_count > 0) {
-        inst.cpu.emission_field_data.assign(fog.emission_field_uniform_float_count, 0.0f);
-        if (fog.emission_field_write_uniforms) {
-            fog.emission_field_write_uniforms(inst.cpu.emission_field_data.data(),
-                                              fog.emission_field_uniform_float_count);
-        }
-        if (!inst.cpu.emission_field_initialized ||
-            inst.cpu.emission_field_data != inst.cpu.uploaded_emission_field) {
-            inst.cpu.uploaded_emission_field = inst.cpu.emission_field_data;
-            inst.cpu.emission_field_initialized = true;
-            emission_field_changed = true;
-        }
-    }
-
-    bool volumes_changed = false;
-    if (fog.volumes_enabled) {
-        pack_fog_volumes(inst.cpu.volumes_data, fog, engine, camera, grid);
-        if (!inst.cpu.volumes_initialized || inst.cpu.volumes_data != inst.cpu.uploaded_volumes) {
-            inst.cpu.uploaded_volumes = inst.cpu.volumes_data;
-            inst.cpu.volumes_initialized = true;
-            volumes_changed = true;
-        }
-        if (fog.volume_mask_count > 0) {
-            if (inst.volume_masks.size() < fog.volume_mask_count) {
-                inst.volume_masks.resize(fog.volume_mask_count);
-                inst.cpu.uploaded_volume_mask_ids.resize(fog.volume_mask_count, 0);
-            }
-            for (const FogVolumeHandle vh : fog.volumes) {
-                if (vh.value >= engine.fog_volumes.size())
-                    continue;
-                const FogVolumeRecord& vr = engine.fog_volumes[vh.value];
-                if (vr.mask_slot == 0 || vr.mask_slot > fog.volume_mask_count ||
-                    !vr.density_mask_texture) {
-                    continue;
-                }
-                const std::size_t idx = vr.mask_slot - 1u;
-                if (inst.cpu.uploaded_volume_mask_ids[idx] != vr.density_mask_texture->identity) {
-                    inst.volume_masks[idx] =
-                        create_sdl_3d_r8unorm(state.device, command, *vr.density_mask_texture,
-                                              "SDL_CreateGPUTexture fog-volume-mask");
-                    inst.cpu.uploaded_volume_mask_ids[idx] = vr.density_mask_texture->identity;
-                    volumes_changed = true;
-                }
-            }
-        }
-    }
-
-    const bool changed = params_changed || lighting_changed || clustered_changed ||
-                         density_uniforms_changed || env_sh_changed || shadow_controls_changed ||
-                         color_field_changed || emission_field_changed || volumes_changed || reset;
-    inst.cpu.stable_frames = first_frame ? (radiance_scale != 1.0 ? 0u : fog.pre_render_frames)
-                                         : (changed ? 0u : inst.cpu.stable_frames + 1u);
-    const std::uint32_t phase_count = fog.ray_distance_sampling ? 7u : 8u;
-    const bool run_volume = changed || inst.cpu.stable_frames < fog_reuse_frames(fog, phase_count);
-
-    if (run_volume) {
+    if (prep.run_volume) {
         std::array<float, 32> temporal_data{};
         if (fog.temporal_reprojection) {
             const std::uint32_t phase = pack_fog_temporal_params(temporal_data, inst.cpu.temporal,
@@ -786,20 +609,10 @@ void record_volumetric_fog_phase(GpuState& state, const Engine& engine, const Sc
 
         // 1. Self-shadow march
         if (fog.self_shadow_enabled) {
-            const bool active =
-                pack_fog_self_shadow_space(inst.cpu.self_shadow_space, fog, engine, camera);
-            bool mapping_changed = !inst.cpu.self_shadow_initialized;
-            if (!mapping_changed) {
-                for (std::size_t i = 0; i < 15; ++i) {
-                    if (inst.cpu.self_shadow_space[i] != inst.cpu.uploaded_self_shadow_space[i]) {
-                        mapping_changed = true;
-                        break;
-                    }
-                }
-            }
-            inst.cpu.uploaded_self_shadow_space = inst.cpu.self_shadow_space;
-            inst.cpu.self_shadow_initialized = true;
-            if (active) {
+            const VolumetricFogSelfShadowPrep ss_prep =
+                prepare_volumetric_fog_self_shadow(inst.cpu, fog, engine, camera);
+            const bool mapping_changed = ss_prep.mapping_changed;
+            if (ss_prep.active) {
                 SdlFogComputeBindings b{};
                 b.add_uniform(0, 0, inst.cpu.params_data.data(), 68 * 4);
                 if (fog.volumes_enabled && !inst.cpu.volumes_data.empty()) {
@@ -1050,11 +863,17 @@ void record_volumetric_fog_phase(GpuState& state, const Engine& engine, const Sc
 
     if (fog.transparency_enabled && inst.integrated.texture && inst.params_storage_buffer &&
         inst.transfer_control_buffer) {
-        inst.transfer_control_data = {1.0f, 0.0f, 0.0f, 0.0f};
-        upload_sdl_buffer(state.device, command, inst.params_storage_buffer.get(),
-                          inst.cpu.params_data.data(), 272);
-        upload_sdl_buffer(state.device, command, inst.transfer_control_buffer.get(),
-                          inst.transfer_control_data.data(), 16);
+        if (prep.run_volume || !inst.uploaded_params_storage) {
+            upload_sdl_buffer(state.device, command, inst.params_storage_buffer.get(),
+                              inst.cpu.params_data.data(), 272);
+            inst.uploaded_params_storage = true;
+        }
+        if (!inst.uploaded_transfer_enabled) {
+            inst.transfer_control_data = {1.0f, 0.0f, 0.0f, 0.0f};
+            upload_sdl_buffer(state.device, command, inst.transfer_control_buffer.get(),
+                              inst.transfer_control_data.data(), 16);
+            inst.uploaded_transfer_enabled = true;
+        }
         vfs.active_integrated_texture = inst.integrated.texture.get();
         vfs.active_params_buffer = inst.params_storage_buffer.get();
         vfs.active_params_data = &inst.cpu.params_data;

@@ -238,27 +238,22 @@ inline void pack_fog_camera_world(std::array<float, 68>& data, const CameraRecor
     }
 }
 
+struct FogTemporalSnapshot {
+    std::array<float, 16> view_projection{};
+    double near_depth = 0.0;
+    double far_depth = 0.0;
+    double camera_far = 0.0;
+    float orthographic = 0.0f;
+    std::uint32_t width = 0;
+    std::uint32_t height = 0;
+    double camera_x = 0.0;
+    double camera_y = 0.0;
+    double camera_z = 0.0;
+};
+
 struct VolumetricFogTemporalCpuState {
-    std::array<float, 16> previous_view_projection{};
-    std::array<float, 16> next_view_projection{};
-    double previous_near = 0.0;
-    double previous_far = 0.0;
-    double previous_camera_far = 0.0;
-    float previous_orthographic = 0.0f;
-    std::uint32_t previous_width = 0;
-    std::uint32_t previous_height = 0;
-    double previous_camera_x = 0.0;
-    double previous_camera_y = 0.0;
-    double previous_camera_z = 0.0;
-    double next_near = 0.0;
-    double next_far = 0.0;
-    double next_camera_far = 0.0;
-    float next_orthographic = 0.0f;
-    std::uint32_t next_width = 0;
-    std::uint32_t next_height = 0;
-    double next_camera_x = 0.0;
-    double next_camera_y = 0.0;
-    double next_camera_z = 0.0;
+    FogTemporalSnapshot previous{};
+    FogTemporalSnapshot next{};
     std::uint32_t read_index = 0;
     bool initialized = false;
     bool history_valid = false;
@@ -303,7 +298,6 @@ struct VolumetricFogCpuState {
     bool self_shadow_initialized = false;
     bool self_shadow_surface_ready = false;
     float self_shadow_surface_strength = -1.0f;
-    bool transfer_active = false;
     double radiance_scale = 1.0;
     bool temporal_reset = true;
     std::uint32_t stable_frames = 0;
@@ -600,9 +594,9 @@ inline std::uint32_t pack_fog_temporal_params(std::array<float, 32>& out,
     const double cam_x = static_cast<double>(cam_world[12]);
     const double cam_y = static_cast<double>(cam_world[13]);
     const double cam_z = static_cast<double>(cam_world[14]);
-    const double dx = cam_x - t.previous_camera_x;
-    const double dy = cam_y - t.previous_camera_y;
-    const double dz = cam_z - t.previous_camera_z;
+    const double dx = cam_x - t.previous.camera_x;
+    const double dy = cam_y - t.previous.camera_y;
+    const double dz = cam_z - t.previous.camera_z;
     const bool camera_jump = t.history_valid && std::sqrt(dx * dx + dy * dy + dz * dz) >
                                                     (std::max)(1.0, grid.far_depth * 0.5);
     const bool source_changed =
@@ -619,13 +613,13 @@ inline std::uint32_t pack_fog_temporal_params(std::array<float, 32>& out,
 
     out.fill(0.0f);
     for (std::size_t i = 0; i < 16; ++i)
-        out[i] = t.previous_view_projection[i];
-    out[16] = static_cast<float>(t.previous_near);
-    out[17] = static_cast<float>(t.previous_far);
-    out[18] = static_cast<float>(t.previous_camera_far);
-    out[19] = t.previous_orthographic;
-    out[20] = static_cast<float>(t.previous_width);
-    out[21] = static_cast<float>(t.previous_height);
+        out[i] = t.previous.view_projection[i];
+    out[16] = static_cast<float>(t.previous.near_depth);
+    out[17] = static_cast<float>(t.previous.far_depth);
+    out[18] = static_cast<float>(t.previous.camera_far);
+    out[19] = t.previous.orthographic;
+    out[20] = static_cast<float>(t.previous.width);
+    out[21] = static_cast<float>(t.previous.height);
     out[22] = 0.0f;
     out[23] = 0.0f;
     out[24] = 0.0f;
@@ -635,9 +629,9 @@ inline std::uint32_t pack_fog_temporal_params(std::array<float, 32>& out,
     out[26] = t.history_valid ? 1.0f : 0.0f;
     out[27] = 0.0f;
     if (fog.ray_distance_sampling) {
-        out[28] = static_cast<float>(t.previous_camera_x);
-        out[29] = static_cast<float>(t.previous_camera_y);
-        out[30] = static_cast<float>(t.previous_camera_z);
+        out[28] = static_cast<float>(t.previous.camera_x);
+        out[29] = static_cast<float>(t.previous.camera_y);
+        out[30] = static_cast<float>(t.previous.camera_z);
         out[31] = 0.0f;
     }
 
@@ -645,16 +639,18 @@ inline std::uint32_t pack_fog_temporal_params(std::array<float, 32>& out,
         camera, static_cast<double>(grid.target_width), static_cast<double>(grid.target_height));
     const std::array<float, 16> proj = upstream::build_scene_projection(camera, aspect);
     const std::array<float, 16> view = upstream::build_camera_view_matrix(camera);
-    t.next_view_projection = multiply_fog_mat4(proj, view);
-    t.next_near = grid.near_depth;
-    t.next_far = grid.far_depth;
-    t.next_camera_far = camera.far_plane;
-    t.next_orthographic = camera.orthographic ? 1.0f : 0.0f;
-    t.next_width = grid.target_width;
-    t.next_height = grid.target_height;
-    t.next_camera_x = cam_x;
-    t.next_camera_y = cam_y;
-    t.next_camera_z = cam_z;
+    t.next = FogTemporalSnapshot{
+        multiply_fog_mat4(proj, view),
+        grid.near_depth,
+        grid.far_depth,
+        camera.far_plane,
+        camera.orthographic ? 1.0f : 0.0f,
+        grid.target_width,
+        grid.target_height,
+        cam_x,
+        cam_y,
+        cam_z,
+    };
 
     t.phase_count = fog.ray_distance_sampling ? 7u : 8u;
     return t.frame_index % t.phase_count;
@@ -662,16 +658,7 @@ inline std::uint32_t pack_fog_temporal_params(std::array<float, 32>& out,
 
 inline void advance_fog_temporal_state(VolumetricFogTemporalCpuState& t) {
     t.read_index = 1u - t.read_index;
-    t.previous_view_projection = t.next_view_projection;
-    t.previous_near = t.next_near;
-    t.previous_far = t.next_far;
-    t.previous_camera_far = t.next_camera_far;
-    t.previous_orthographic = t.next_orthographic;
-    t.previous_width = t.next_width;
-    t.previous_height = t.next_height;
-    t.previous_camera_x = t.next_camera_x;
-    t.previous_camera_y = t.next_camera_y;
-    t.previous_camera_z = t.next_camera_z;
+    t.previous = t.next;
     t.history_valid = true;
     ++t.frame_index;
 }
@@ -974,6 +961,201 @@ inline void pack_fog_volumes(std::vector<float>& packed, const VolumetricFogReco
     packed[1] = cam_world[12];
     packed[2] = cam_world[13];
     packed[3] = cam_world[14];
+}
+
+struct VolumetricFogFramePrep {
+    std::optional<ShadowGeneratorHandle> sun_shadow{};
+    bool reset = false;
+    bool params_changed = false;
+    bool lighting_changed = false;
+    bool clustered_changed = false;
+    bool density_uniforms_changed = false;
+    bool env_sh_changed = false;
+    bool shadow_controls_changed = false;
+    bool color_field_changed = false;
+    bool emission_field_changed = false;
+    bool volumes_changed = false;
+    bool run_volume = false;
+};
+
+template <class UploadMask>
+[[nodiscard]] inline VolumetricFogFramePrep
+prepare_volumetric_fog_frame(VolumetricFogCpuState& cpu, const VolumetricFogRecord& fog,
+                             const Engine& engine, const Scene& scene, const CameraRecord& camera,
+                             const VolumetricFogGrid& grid, UploadMask&& upload_mask) {
+    VolumetricFogFramePrep prep{};
+    const double radiance_scale = compute_volumetric_fog_radiance_scale(fog, engine, scene, grid);
+    if (fog.temporal_reprojection && radiance_scale > cpu.radiance_scale) {
+        cpu.temporal_reset = true;
+    }
+    prep.reset = cpu.temporal_reset;
+    cpu.temporal_reset = false;
+
+    if (fog.sun && fog.sun->value < engine.lights.size()) {
+        const LightRecord& sun = engine.lights[fog.sun->value];
+        if (sun.shadow_generator.value != invalid_handle &&
+            sun.shadow_generator.value < engine.shadow_generators.size()) {
+            prep.sun_shadow = sun.shadow_generator;
+        }
+    }
+
+    const bool first_frame = !cpu.params_initialized;
+    const double previous_radiance_scale =
+        (first_frame && fog.pre_render_frames > 0u) ? radiance_scale : cpu.radiance_scale;
+    pack_fog_params(cpu.params_data, fog, engine, scene, camera, grid, radiance_scale,
+                    previous_radiance_scale, prep.sun_shadow.has_value());
+    cpu.radiance_scale = radiance_scale;
+
+    prep.params_changed = !cpu.params_initialized;
+    if (!prep.params_changed) {
+        for (std::size_t i = 0; i < 56; ++i) {
+            if (cpu.params_data[i] != cpu.uploaded_params[i]) {
+                prep.params_changed = true;
+                break;
+            }
+        }
+    }
+
+    const auto commit_block = [](const auto& data, auto& uploaded, bool& initialized) -> bool {
+        if (!initialized || data != uploaded) {
+            uploaded = data;
+            initialized = true;
+            return true;
+        }
+        return false;
+    };
+
+    if (fog.uses_selected_lights()) {
+        pack_fog_selected_lights(cpu.selected_lights_data, fog, engine, radiance_scale);
+        prep.lighting_changed = commit_block(cpu.selected_lights_data, cpu.uploaded_selected_lights,
+                                             cpu.selected_lights_initialized);
+    }
+    if (fog.clustered_lights_enabled) {
+        pack_fog_cluster_control(cpu.cluster_control_data, fog, camera, radiance_scale);
+        prep.clustered_changed =
+            commit_block(cpu.cluster_control_data, cpu.uploaded_cluster_control,
+                         cpu.cluster_control_initialized);
+    }
+    if (!fog.volumes_enabled && fog.density_uniform_float_count > 0) {
+        cpu.density_uniforms_data.assign(fog.density_uniform_float_count, 0.0f);
+        if (fog.density_write_uniforms) {
+            fog.density_write_uniforms(cpu.density_uniforms_data.data(),
+                                       fog.density_uniform_float_count);
+        }
+        prep.density_uniforms_changed =
+            commit_block(cpu.density_uniforms_data, cpu.uploaded_density_uniforms,
+                         cpu.density_uniforms_initialized);
+    }
+    if (fog.environment_ambient_enabled) {
+        pack_fog_environment_sh(cpu.env_sh_data, fog, scene);
+        prep.env_sh_changed =
+            commit_block(cpu.env_sh_data, cpu.uploaded_env_sh, cpu.env_sh_initialized);
+    }
+    if (fog.shadow_controls_enabled) {
+        pack_fog_shadow_controls(cpu.shadow_controls_data, fog, engine, radiance_scale);
+        bool dirty = !cpu.shadow_controls_initialized;
+        bool history_changed = false;
+        const bool phase_free = fog.phase_free();
+        for (std::size_t i = 0; i < cpu.shadow_controls_data.size(); ++i) {
+            if (!cpu.shadow_controls_initialized ||
+                cpu.shadow_controls_data[i] != cpu.uploaded_shadow_controls[i]) {
+                dirty = true;
+                if (i == 1u || i == 2u || (i == 0u && !phase_free)) {
+                    history_changed = true;
+                }
+            }
+        }
+        if (dirty) {
+            cpu.uploaded_shadow_controls = cpu.shadow_controls_data;
+            cpu.shadow_controls_initialized = true;
+            prep.shadow_controls_changed = true;
+            if (history_changed) {
+                prep.reset = true;
+            }
+        }
+    }
+    if (fog.color_field_enabled && fog.color_field_uniform_float_count > 0) {
+        cpu.color_field_data.assign(fog.color_field_uniform_float_count, 0.0f);
+        if (fog.color_field_write_uniforms) {
+            fog.color_field_write_uniforms(cpu.color_field_data.data(),
+                                           fog.color_field_uniform_float_count);
+        }
+        prep.color_field_changed = commit_block(cpu.color_field_data, cpu.uploaded_color_field,
+                                                cpu.color_field_initialized);
+    }
+    if (fog.emission_field_enabled && fog.emission_field_uniform_float_count > 0) {
+        cpu.emission_field_data.assign(fog.emission_field_uniform_float_count, 0.0f);
+        if (fog.emission_field_write_uniforms) {
+            fog.emission_field_write_uniforms(cpu.emission_field_data.data(),
+                                              fog.emission_field_uniform_float_count);
+        }
+        prep.emission_field_changed = commit_block(
+            cpu.emission_field_data, cpu.uploaded_emission_field, cpu.emission_field_initialized);
+    }
+    if (fog.volumes_enabled) {
+        pack_fog_volumes(cpu.volumes_data, fog, engine, camera, grid);
+        prep.volumes_changed =
+            commit_block(cpu.volumes_data, cpu.uploaded_volumes, cpu.volumes_initialized);
+        if (fog.volume_mask_count > 0) {
+            if (cpu.uploaded_volume_mask_ids.size() < fog.volume_mask_count) {
+                cpu.uploaded_volume_mask_ids.resize(fog.volume_mask_count, 0);
+            }
+            for (const FogVolumeHandle vh : fog.volumes) {
+                if (vh.value >= engine.fog_volumes.size())
+                    continue;
+                const FogVolumeRecord& vr = engine.fog_volumes[vh.value];
+                if (vr.mask_slot == 0 || vr.mask_slot > fog.volume_mask_count ||
+                    !vr.density_mask_texture) {
+                    continue;
+                }
+                const std::size_t idx = vr.mask_slot - 1u;
+                if (cpu.uploaded_volume_mask_ids[idx] != vr.density_mask_texture->identity) {
+                    upload_mask(idx, *vr.density_mask_texture);
+                    cpu.uploaded_volume_mask_ids[idx] = vr.density_mask_texture->identity;
+                    prep.volumes_changed = true;
+                }
+            }
+        }
+    }
+
+    const bool changed = prep.params_changed || prep.lighting_changed || prep.clustered_changed ||
+                         prep.density_uniforms_changed || prep.env_sh_changed ||
+                         prep.shadow_controls_changed || prep.color_field_changed ||
+                         prep.emission_field_changed || prep.volumes_changed || prep.reset;
+    cpu.stable_frames = first_frame ? (radiance_scale != 1.0 ? 0u : fog.pre_render_frames)
+                                    : (changed ? 0u : cpu.stable_frames + 1u);
+    const std::uint32_t phase_count = fog.ray_distance_sampling ? 7u : 8u;
+    prep.run_volume = changed || cpu.stable_frames < fog_reuse_frames(fog, phase_count);
+    return prep;
+}
+
+struct VolumetricFogSelfShadowPrep {
+    bool active = false;
+    bool mapping_changed = false;
+    bool buffer_changed = false;
+};
+
+[[nodiscard]] inline VolumetricFogSelfShadowPrep
+prepare_volumetric_fog_self_shadow(VolumetricFogCpuState& cpu, const VolumetricFogRecord& fog,
+                                   const Engine& engine, const CameraRecord& camera) {
+    VolumetricFogSelfShadowPrep prep{};
+    prep.active = pack_fog_self_shadow_space(cpu.self_shadow_space, fog, engine, camera);
+    prep.mapping_changed = !cpu.self_shadow_initialized;
+    if (!prep.mapping_changed) {
+        for (std::size_t i = 0; i < 15; ++i) {
+            if (cpu.self_shadow_space[i] != cpu.uploaded_self_shadow_space[i]) {
+                prep.mapping_changed = true;
+                break;
+            }
+        }
+    }
+    prep.buffer_changed =
+        prep.mapping_changed || (cpu.self_shadow_space[15] != cpu.uploaded_self_shadow_space[15]);
+    if (prep.buffer_changed) {
+        cpu.uploaded_self_shadow_space = cpu.self_shadow_space;
+        cpu.self_shadow_initialized = true;
+    }
+    return prep;
 }
 
 } // namespace bbl::pal
