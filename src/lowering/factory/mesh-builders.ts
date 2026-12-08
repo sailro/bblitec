@@ -1853,15 +1853,15 @@ MeshHandle create_sphere(Engine& engine, SphereOptions options) {
         torusKnotFactory: string,
         computeAabb: string,
     ): string {
-        return `void attach_morph_target(
+        return `void attach_morph_targets_data(
     Engine& engine,
     MeshHandle mesh,
-    const std::vector<float>& positions,
-    const std::vector<float>& normals,
+    const std::vector<MorphTargetEntry>& targets,
     double vertex_count,
-    float weight) {
+    const std::vector<float>& weights) {
     if (
         mesh.value >= engine.meshes.size() ||
+        targets.empty() ||
         !std::isfinite(vertex_count) ||
         vertex_count < 0.0 ||
         std::floor(vertex_count) != vertex_count) {
@@ -1879,43 +1879,42 @@ MeshHandle create_sphere(Engine& engine, SphereOptions options) {
         engine.geometries[record.geometry];
     const std::size_t count =
         static_cast<std::size_t>(vertex_count);
-    if (
-        count != geometry.vertices.size() ||
-        positions.size() != count * 3 ||
-        (!normals.empty() &&
-         normals.size() != count * 3)) {
+    if (count != geometry.vertices.size()) {
         throw std::runtime_error(
             "Direct morph target data does not match the mesh vertex count.");
     }
-    std::vector<Vec3> position_deltas(
-        count,
-        Vec3{});
-    // A missing normal stream leaves positive zero in the pin's F32 payload.
-    std::vector<Vec3> normal_deltas(
-        count,
-        Vec3{});
-    for (
-        std::size_t index = 0;
-        index < count;
-        ++index) {
-        // The deltas stay the pin's lanes: the GPU upload carries them
-        // unchanged, as it does a loaded primitive's.
-        position_deltas[index] = Vec3{
-            positions[index * 3],
-            positions[index * 3 + 1],
-            positions[index * 3 + 2],
-        };
-        if (!normals.empty()) {
-            normal_deltas[index] = Vec3{
-                normals[index * 3],
-                normals[index * 3 + 1],
-                normals[index * 3 + 2],
-            };
-        }
-    }
     geometry.morph_positions.clear();
-    geometry.morph_positions.push_back(
-        std::move(position_deltas));
+    geometry.morph_normals.clear();
+    geometry.morph_positions.reserve(targets.size());
+    geometry.morph_normals.reserve(targets.size());
+    for (const MorphTargetEntry& target : targets) {
+        if (
+            target.positions.size() != count * 3 ||
+            (!target.normals.empty() &&
+             target.normals.size() != count * 3)) {
+            throw std::runtime_error(
+                "Direct morph target data does not match the mesh vertex count.");
+        }
+        std::vector<Vec3> position_deltas(count, Vec3{});
+        // A missing normal stream leaves positive zero in the pin's F32 payload.
+        std::vector<Vec3> normal_deltas(count, Vec3{});
+        for (std::size_t index = 0; index < count; ++index) {
+            position_deltas[index] = Vec3{
+                target.positions[index * 3],
+                target.positions[index * 3 + 1],
+                target.positions[index * 3 + 2],
+            };
+            if (!target.normals.empty()) {
+                normal_deltas[index] = Vec3{
+                    target.normals[index * 3],
+                    target.normals[index * 3 + 1],
+                    target.normals[index * 3 + 2],
+                };
+            }
+        }
+        geometry.morph_positions.push_back(std::move(position_deltas));
+        geometry.morph_normals.push_back(std::move(normal_deltas));
+    }
 ${
     morphBounds
         ? `    // The shadow fit caches each target's own delta AABB beside these,
@@ -1925,19 +1924,37 @@ ${
     geometry.morph_bounds.clear();
 `
         : ""
-}    geometry.morph_normals.clear();
-    geometry.morph_normals.push_back(
-        std::move(normal_deltas));
-    geometry.morph_tangents.assign(
-        1,
+}    geometry.morph_tangents.assign(
+        targets.size(),
         std::vector<Vec3>(count, Vec3{}));
     record.gpu_deformation = true;
     record.scene_morph_targets = true;
     record.morph_weights = {};
-    record.morph_weights[0] = weight;
-    record.morph_storage_weights = {weight};
+    record.morph_storage_weights.assign(targets.size(), 0.0f);
+    for (std::size_t index = 0; index < targets.size(); ++index) {
+        const float w = index < weights.size() ? weights[index] : 0.0f;
+        if (index < record.morph_weights.size()) {
+            record.morph_weights[index] = w;
+        }
+        record.morph_storage_weights[index] = w;
+    }
     ++record.morph_weights_version;
     ++record.transform_version;
+}
+
+void attach_morph_target(
+    Engine& engine,
+    MeshHandle mesh,
+    const std::vector<float>& positions,
+    const std::vector<float>& normals,
+    double vertex_count,
+    float weight) {
+    attach_morph_targets_data(
+        engine,
+        mesh,
+        std::vector<MorphTargetEntry>{{positions, normals}},
+        vertex_count,
+        std::vector<float>{weight});
 }
 
 void set_morph_target_weights(
@@ -1949,15 +1966,24 @@ void set_morph_target_weights(
             "Invalid direct morph target mesh.");
     }
     MeshRecord& record = ${recordAt("engine.meshes", "mesh")};
-    if (!record.gpu_deformation) {
+    if (!record.gpu_deformation && !record.morph_targets_attached) {
         throw std::runtime_error(
             "Morph target weights require an attached morph target.");
     }
-    const float weight =
-        weights.empty() ? 0.0f : weights[0];
+    const std::size_t target_count =
+        record.geometry < engine.geometries.size() &&
+                !engine.geometries[record.geometry].morph_positions.empty()
+            ? engine.geometries[record.geometry].morph_positions.size()
+            : std::max<std::size_t>(weights.size(), 1u);
     record.morph_weights = {};
-    record.morph_weights[0] = weight;
-    record.morph_storage_weights = {weight};
+    record.morph_storage_weights.assign(target_count, 0.0f);
+    for (std::size_t index = 0; index < target_count; ++index) {
+        const float w = index < weights.size() ? weights[index] : 0.0f;
+        if (index < record.morph_weights.size()) {
+            record.morph_weights[index] = w;
+        }
+        record.morph_storage_weights[index] = w;
+    }
     ++record.morph_weights_version;
 }
 

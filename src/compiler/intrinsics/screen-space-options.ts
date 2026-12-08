@@ -28,6 +28,7 @@ const HANDLE_OPTIONS = new Set([
     "name",
     "sourceTexture",
     "depthTexture",
+    "albedoTexture",
     "targetTexture",
     "camera",
     "lightDirection",

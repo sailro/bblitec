@@ -161,6 +161,7 @@ function gltfNodeHierarchyCpp(): string {
             }
         }
         asset.root_node = create_node(root, "__root__");
+        ${recordAt("engine.transform_nodes", "asset.root_node")}.gltf_scaffolding_root = true;
         const auto& planned_nodes = required(hierarchy, "nodes").as_array();
         if (planned_nodes.size() != node_json.size())
             throw std::runtime_error("Invalid glTF node hierarchy storage.");
@@ -761,6 +762,8 @@ ${options.cpuGeometry ? `            record.cpu_streams = read_gltf_cpu_streams(
             // mesh.skeleton / mesh.morphTargets upstream, as plain facts.
             record.skeleton_attached = planned_skin != nullptr;
             record.morph_targets_attached = planned_morph != nullptr;
+            record.authored_sign = -1;
+            record.gltf_cpu_colors_retained = engine.device_recovery != nullptr;
 ${containerProfiles ? "            store_next_mesh_with_profile(engine, mesh_profile + static_cast<std::uint32_t>(gltf_mesh_counter));\n" : ""}            const MeshHandle mesh_handle =
                 store_mesh_record(engine, std::move(record));
             if (instance_matrices) {

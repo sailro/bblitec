@@ -23,9 +23,6 @@ inline namespace sdl_scene {
 
 namespace {
 
-using OwnedSdlSampler =
-    std::unique_ptr<SDL_GPUSampler, SdlGpuDeleter<SDL_GPUSampler, SDL_ReleaseGPUSampler>>;
-
 /** One plan program on this device. */
 struct SdlSsaoProgram {
     std::shared_ptr<SdlComputePipeline> compute;

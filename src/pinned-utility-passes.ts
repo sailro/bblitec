@@ -129,6 +129,14 @@ export function pinnedMipBlitModule(): PinnedUtilityModule {
 }
 
 /**
+ * Linear scene-color image processing present, in both sample modes.
+ * Shared by scene transmission and volumetric fog.
+ */
+export function pinnedImageProcessingModules(): PinnedUtilityModule[] {
+    return [imageProcessingModule(true), imageProcessingModule(false)];
+}
+
+/**
  * Scene transmission deploys the grab and image processing in both sample modes.
  */
 export function pinnedTransmissionModules(): PinnedUtilityModule[] {

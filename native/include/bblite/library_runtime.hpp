@@ -682,8 +682,9 @@ material_texture(const PbrMaterial& material, const TextureData& data, MaterialT
 }
 [[nodiscard]] inline js::Nullable<double> pbr_alpha_cutoff(const PbrMaterial& material) {
     const auto& record = material.record();
-    return record.alpha_mode == MaterialAlphaMode::mask ? js::Nullable<double>(record.alpha_cutoff)
-                                                        : std::nullopt;
+    return (record.has_alpha_cutoff || record.alpha_mode == MaterialAlphaMode::mask)
+               ? js::Nullable<double>(record.alpha_cutoff)
+               : std::nullopt;
 }
 [[nodiscard]] inline js::Nullable<bool> pbr_gamma_albedo(const PbrMaterial& material) {
     return flag(material.record().source_gamma_albedo);

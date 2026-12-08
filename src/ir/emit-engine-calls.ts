@@ -286,6 +286,17 @@ export function emitEngineCall(
                         event: true,
                     };
                 }),
+                (parameter.booleanMembers ?? []).map((member) => {
+                    const value = operand.field?.(member);
+                    if (!value) return undefined;
+                    return (
+                        value.asBoolean?.() ??
+                        refuse(
+                            value.expression.node,
+                            `${name}'s ${member} must be boolean.`,
+                        )
+                    );
+                }),
             );
         if (
             parameter.kind === "frame-callback" ||
@@ -344,7 +355,7 @@ export function emitEngineCall(
     const finished = profiled(spelledCall(operation.spell(engine, spelled)));
     return {
         cpp: operation.held ? operation.held(finished) : finished,
-        ...engineCallResult(operation),
+        ...result,
     };
 }
 
@@ -404,6 +415,12 @@ export function emitEngineValueMethod(
             handle: "gpu-sampler",
         };
     }
+    if (object.handle === "gpu-device" && method === "popErrorScope") {
+        return {
+            cpp: "bbl::ir::promise_resolve(bbl::ir::Value(bbl::js::Null{}))",
+            value: true,
+        };
+    }
     return undefined;
 }
 
@@ -459,11 +476,14 @@ export function emitEngineMethod(
                 method,
             ),
         )};`;
-    if (
-        object.handle === "gpu-device" &&
-        method === ENGINE_METHOD_DISPATCH.addEventListener
-    )
-        return gpuErrorListenerCpp(object, args, node);
+    if (object.handle === "gpu-device") {
+        if (method === ENGINE_METHOD_DISPATCH.addEventListener)
+            return gpuErrorListenerCpp(object, args, node);
+        if (method === "removeEventListener" || method === "pushErrorScope")
+            return "static_cast<void>(0);";
+        if (method === "popErrorScope")
+            return "bbl::ir::promise_resolve(bbl::ir::Value(bbl::js::Null{}))";
+    }
     if (
         object.handle === "device-recovery" &&
         method === ENGINE_METHOD_DISPATCH.disable &&

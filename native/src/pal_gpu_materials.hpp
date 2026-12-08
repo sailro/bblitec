@@ -289,30 +289,51 @@ std::span<const upstream::PinnedShadowBinding>
 node_shadow_rows(const upstream::NodeVariantEntry& entry);
 #endif
 
+/** Which compiled view of a node graph a draw selects. */
+enum class NodeCasterKind : std::uint8_t {
+    none = 0,
+    pcf = 1,
+    esm = 2,
+};
+
 #if BBLITE_NODE_VARIANTS > 0
-/**
- * A node graph's two compiled views, as one index.
- *
- * `buildNodeRenderables` compiles the receiver and, for a graph that casts,
- * an ESM caster from the same bodies. They differ by one binding row and by
- * their modules, so each backend keeps a resource per view rather than per
- * graph, and both agree on which slot is which here.
- */
+inline NodeCasterKind node_caster_kind([[maybe_unused]] const MaterialRecord* material) {
 #if BBLITE_NODE_SHADOWS
-inline constexpr std::size_t node_variant_slot(std::size_t variant, bool caster) {
-    return variant * 2 + (caster ? 1 : 0);
+    if (material) {
+        if (material->esm_shadow)
+            return NodeCasterKind::esm;
+        if (material->no_color)
+            return NodeCasterKind::pcf;
+    }
+#endif
+    return NodeCasterKind::none;
 }
 
-inline std::size_t node_view_slots() { return upstream::node_variants.size() * 2; }
+/**
+ * A node graph's compiled views (colour, PCF caster, ESM caster), as one index.
+ *
+ * `buildNodeRenderables` compiles the receiver and, for a graph that casts,
+ * PCF and/or ESM casters from the same bodies. Each backend keeps a resource
+ * per view rather than per graph, and both agree on which slot is which here.
+ */
+#if BBLITE_NODE_SHADOWS
+inline constexpr std::size_t node_variant_slot(std::size_t variant, NodeCasterKind caster) {
+    return variant * 3 + static_cast<std::size_t>(caster);
+}
 
-/** The graph one slot names, and which of its two views. */
-inline constexpr std::size_t node_slot_variant(std::size_t slot) { return slot / 2; }
+inline std::size_t node_view_slots() { return upstream::node_variants.size() * 3; }
 
-inline constexpr bool node_slot_is_caster(std::size_t slot) { return slot % 2 == 1; }
+/** The graph one slot names, and which of its views. */
+inline constexpr std::size_t node_slot_variant(std::size_t slot) { return slot / 3; }
+
+inline constexpr NodeCasterKind node_slot_caster(std::size_t slot) {
+    return static_cast<NodeCasterKind>(slot % 3);
+}
 #else
 // A build composing no node caster has one view per graph, so the slot IS
 // the variant and every backend's per-slot table keeps its old size.
-inline constexpr std::size_t node_variant_slot(std::size_t variant, [[maybe_unused]] bool caster) {
+inline constexpr std::size_t node_variant_slot(std::size_t variant,
+                                               [[maybe_unused]] NodeCasterKind caster) {
     return variant;
 }
 
@@ -320,7 +341,7 @@ inline std::size_t node_view_slots() { return upstream::node_variants.size(); }
 
 inline constexpr std::size_t node_slot_variant(std::size_t slot) { return slot; }
 
-inline constexpr bool node_slot_is_caster(std::size_t) { return false; }
+inline constexpr NodeCasterKind node_slot_caster(std::size_t) { return NodeCasterKind::none; }
 #endif
 
 /** No geometry view: what both PALs pass for a colour or caster draw, and
@@ -344,7 +365,7 @@ static_assert(no_node_geometry_variant == upstream::node_no_geometry_variant,
  * then serve all three kinds unchanged.
  */
 inline std::size_t node_geometry_slot(std::size_t geometry_variant) {
-    return node_variant_slot(upstream::node_geometry_entry(geometry_variant), false);
+    return node_variant_slot(upstream::node_geometry_entry(geometry_variant), NodeCasterKind::none);
 }
 
 /**
@@ -376,7 +397,7 @@ std::size_t node_graph_count();
  * one graph drawn in two tasks composed two modules -- so the callers that
  * know which view a draw is agree here rather than each spelling it out.
  */
-std::size_t node_draw_slot(std::size_t variant, bool caster,
+std::size_t node_draw_slot(std::size_t variant, NodeCasterKind caster,
                            [[maybe_unused]] std::size_t geometry_variant);
 
 /** Every per-slot table both backends size: the colour and caster views of
@@ -453,6 +474,9 @@ struct PinnedVariantKey {
     std::uint32_t light_mode = 0;
     std::string_view single_light_type;
     bool tone_mapping = false;
+    bool has_environment = false;
+    /** Active receiver shadow-filter signature across `scene.lights` (0 when non-receiving). */
+    std::uint32_t shadow_filter = 0;
 #if BBLITE_RECT_AREA_LIGHTS
     /** `scene_rect_area_lighting`: the area arm the scene draws under. */
     std::uint32_t area_lighting = 0;
@@ -611,6 +635,7 @@ struct StandardVariantKey {
     std::uint32_t features = 0;
     std::uint32_t plugin_index = 0;
     std::size_t mesh_features = 0;
+    bool soft_transparent_shadow = false;
     bool resolved = false;
 };
 

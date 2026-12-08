@@ -94,6 +94,7 @@ const shapeParameterLanes = (owner: string): string =>
     ).join("\n");
 
 const havokModule = "src/physics/havok.ts";
+const motionTypesModule = "src/physics/physics-motion-types.ts";
 const massModule = "src/physics/havok-body-mass-properties.ts";
 
 /**
@@ -241,9 +242,12 @@ export class PhysicsLowerer {
      * exists -- and both PALs translate the emitted enumerator, so a member
      * the pin renumbers has to renumber here too.
      */
-    private enumMembers(name: string): Map<string, number> {
+    private enumMembers(
+        name: string,
+        modulePath = havokModule,
+    ): Map<string, number> {
         return this.context.numericObject(
-            this.context.sourceFile(havokModule),
+            this.context.sourceFile(modulePath),
             name,
         );
     }
@@ -1618,8 +1622,14 @@ ${locals}            return pal::${palFunction}(${args.join(", ")});
         const gravity = this.defaultGravity();
         const defaults = this.aggregateMaterialDefaults();
         const shapeTypes = this.enumMembers("PhysicsShapeType");
-        const motionTypes = this.enumMembers("PhysicsMotionType");
-        const prestepTypes = this.enumMembers("PhysicsPrestepType");
+        const motionTypes = this.enumMembers(
+            "PhysicsMotionType",
+            motionTypesModule,
+        );
+        const prestepTypes = this.enumMembers(
+            "PhysicsPrestepType",
+            motionTypesModule,
+        );
         const shapeParams = this.lowerShapeParams();
         const primitiveHandle = this.lowerPrimitiveShapeHandle();
 

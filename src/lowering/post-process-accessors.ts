@@ -27,9 +27,9 @@ export function compositeScalarAccessors(
         intrinsic,
     );
     const result: CompositeScalarAccessor[] = [];
-    for (const effectName of Object.values(composite.inlinePasses.effects)) {
+    const checkEffect = (effectName: string, leaf: boolean): void => {
         const effect = postProcessEffect(effectName);
-        if (!effect || effect.declaredIn !== intrinsic) continue;
+        if (!effect || (!leaf && effect.declaredIn !== intrinsic)) return;
         for (const [slot, param] of effect.params.entries()) {
             if (!properties.includes(param.path)) continue;
             if (
@@ -38,6 +38,18 @@ export function compositeScalarAccessors(
                 !/^[A-Za-z_$][\w$]*$/.test(param.path)
             )
                 continue;
+            if (leaf) {
+                if (result.some((entry) => entry.property === param.path))
+                    continue;
+                result.push({
+                    property: param.path,
+                    effect: effectName,
+                    slot,
+                    getter: "    return parameter;",
+                    setter: "    parameter = value;",
+                });
+                continue;
+            }
             const getters = context.findNodes(
                 declaration,
                 (node): node is ts.GetAccessorDeclaration =>
@@ -102,7 +114,13 @@ export function compositeScalarAccessors(
                 }),
             });
         }
-    }
+    };
+    for (const effectName of Object.values(composite.inlinePasses.effects))
+        checkEffect(effectName, false);
+    for (const effectNames of Object.values(composite.passes))
+        for (const effectName of effectNames)
+            if (effectName !== composite.inlinePasses.symbol)
+                checkEffect(effectName, true);
     return result;
 }
 

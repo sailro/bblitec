@@ -85,8 +85,18 @@ extern "C" WGPUTextureView wgpuTextureCreateView(WGPUTexture, const WGPUTextureV
 }
 
 namespace bbl::upstream {
+struct RenderDrawCommand {
+    struct {
+        MeshHandle mesh{};
+    } item;
+};
+struct RenderDrawList {
+    std::vector<RenderDrawCommand> commands;
+};
 struct RenderDrawLists {
     std::vector<unsigned> items;
+    RenderDrawList opaque{};
+    RenderDrawList transparent{};
 };
 struct RenderPlan {
     std::vector<unsigned> items;

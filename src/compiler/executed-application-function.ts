@@ -163,8 +163,8 @@ const GENERATION_HOST_GLOBALS: ReadonlyMap<string, unknown> = new Map<
 /**
  * Host globals the realm builds itself, given the host's `read` of a
  * packaged file: `fetch` of the packaged files, whose responses read their
- * file's text, and a `console` whose output the program's own run of the
- * same call writes.
+ * file's text, `structuredClone` producing realm-owned objects, and a
+ * `console` whose output the program's own run of the same call writes.
  */
 const GENERATION_REALM_GLOBALS = `({ read }) => ({
     fetch: (input) => {
@@ -180,6 +180,38 @@ const GENERATION_REALM_GLOBALS = `({ read }) => ({
             json: async () => JSON.parse(body),
         }));
     },
+    structuredClone: (value) => {
+        const seen = new Map();
+        const clone = (v) => {
+            if (v === null || typeof v !== "object") return v;
+            if (seen.has(v)) return seen.get(v);
+            if (Array.isArray(v)) {
+                const out = [];
+                seen.set(v, out);
+                for (let i = 0; i < v.length; i++) if (i in v) out[i] = clone(v[i]);
+                return out;
+            }
+            if (ArrayBuffer.isView(v)) return new v.constructor(v);
+            if (v instanceof Date) return new Date(v.getTime());
+            if (v instanceof Map) {
+                const out = new Map();
+                seen.set(v, out);
+                for (const [k, val] of v) out.set(clone(k), clone(val));
+                return out;
+            }
+            if (v instanceof Set) {
+                const out = new Set();
+                seen.set(v, out);
+                for (const val of v) out.add(clone(val));
+                return out;
+            }
+            const out = {};
+            seen.set(v, out);
+            for (const k of Object.keys(v)) out[k] = clone(v[k]);
+            return out;
+        };
+        return clone(value);
+    },
     console: Object.freeze(Object.fromEntries(
         ["debug", "error", "info", "log", "warn"].map((name) => [name, () => undefined]),
     )),
@@ -188,6 +220,7 @@ const GENERATION_REALM_GLOBALS = `({ read }) => ({
 /** The names `GENERATION_REALM_GLOBALS` binds. */
 const GENERATION_REALM_NAMES: ReadonlySet<string> = new Set([
     "fetch",
+    "structuredClone",
     "console",
 ]);
 

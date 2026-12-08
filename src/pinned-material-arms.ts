@@ -42,7 +42,10 @@ import { applyPinnedLocalCubemap } from "./pinned-local-cubemap.js";
 import type { PinnedSceneArm } from "./pinned-scene-arms.js";
 import { rectAreaLayeredRefusal } from "./pinned-rect-area-lights.js";
 import { pinnedReceiverReachesArm } from "./pinned-light-mode.js";
-import type { ShadowLightSlot } from "./pinned-shadow-slots.js";
+import {
+    shadowFilterSignature,
+    type ShadowLightSlot,
+} from "./pinned-shadow-slots.js";
 import { pinnedReceiveShadowsBit } from "./pinned-mesh-features.js";
 import {
     pinnedPlugins,
@@ -850,8 +853,13 @@ export interface PinnedRenderableVariant {
     lightMode: 0 | 1 | 2;
     singleLightType: string;
     toneMapping: boolean;
+    /** The arm's IBL environment key (`PinnedSceneArm.environment`). */
+    environment?: boolean;
     /** The arm's area lighting key (`PinnedSceneArm.areaLighting`). */
     areaLighting?: number;
+    /** Active shadow-filter signature (`shadowFilterSignature`) when the
+     *  scene swaps receiver filters at runtime; absent for single-filter scenes. */
+    shadowFilter?: number;
     /**
      * The pin's refusal of this renderable under a selected area light
      * (`areaSelectedRefusal`), which the runtime raises when one reaches it.
@@ -957,6 +965,8 @@ export async function composeRenderableVariants(
         meshFeatureSets?: readonly number[];
         /** Shadow slots supplied to variants whose mesh feature set receives. */
         shadowLights?: readonly ShadowLightSlot[];
+        /** Distinct receiver shadow-filter sets when a scene swaps filters at runtime. */
+        shadowLightSets?: readonly (readonly ShadowLightSlot[])[];
         /** Whether a light may exclude individual meshes. */
         perMeshLightLists?: boolean;
         /** The states program writes give the document's materials. */
@@ -995,10 +1005,16 @@ export async function composeRenderableVariants(
             subjects.push({ subject, state });
     }
     const variants: PinnedRenderableVariant[] = [];
+    const shadowSlotSets: readonly (readonly ShadowLightSlot[])[] =
+        scene.shadowLightSets &&
+        scene.shadowLightSets.some((set) => set.length > 0)
+            ? scene.shadowLightSets
+            : scene.shadowLights && scene.shadowLights.length > 0
+              ? [scene.shadowLights]
+              : [];
+    const shadowFilterKeyed = shadowSlotSets.length > 1;
     const receiveBit =
-        scene.shadowLights && scene.shadowLights.length > 0
-            ? await pinnedReceiveShadowsBit()
-            : 0;
+        shadowSlotSets.length > 0 ? await pinnedReceiveShadowsBit() : 0;
     const bits = await pinnedArmBits();
     for (const { subject, state } of subjects) {
         // A material no primitive references still composes, at the attribute
@@ -1007,6 +1023,12 @@ export async function composeRenderableVariants(
         for (const meshFeatures of scene.meshFeatureSets ??
             featureSets.get(subject.index) ?? [0]) {
             for (const arm of arms) {
+                if (
+                    arm.environment === false &&
+                    materialRequiresIblArm(state.input)
+                ) {
+                    continue;
+                }
                 if (
                     receiveBit !== 0 &&
                     (meshFeatures & receiveBit) !== 0 &&
@@ -1029,56 +1051,75 @@ export async function composeRenderableVariants(
                         : scene.materialView === "esm-shadow"
                           ? { esmShadowView: true as const }
                           : {};
-                const composeOptions: PinnedComposeOptions = {
-                    ...arm.options,
-                    ...materialViewOptions,
-                    meshFeatures,
-                    uv2Mask: subject.uv2Mask,
-                    ...(scene.shadowLights
-                        ? { shadowLights: scene.shadowLights }
-                        : {}),
-                };
-                const variant = await composePinnedPbrVariant(
-                    state.input,
-                    composeOptions,
-                );
-                variants.push({
-                    materialIndex: state.row,
-                    materialName: subject.name,
-                    ...(scene.materialView
-                        ? { materialView: scene.materialView }
-                        : {}),
-                    meshFeatures,
-                    materialFeatures: variant.features,
-                    lightMode: arm.lightMode,
-                    singleLightType: arm.singleLightType,
-                    toneMapping: arm.toneMapping,
-                    ...(arm.areaLighting !== undefined
-                        ? { areaLighting: arm.areaLighting }
-                        : {}),
-                    ...(await areaSelectedRefusal(
+                const receiving =
+                    receiveBit !== 0 && (meshFeatures & receiveBit) !== 0;
+                const activeSets: readonly (
+                    readonly ShadowLightSlot[] | undefined
+                )[] = receiving ? shadowSlotSets : [scene.shadowLights];
+                for (const activeShadowLights of activeSets) {
+                    const composeOptions: PinnedComposeOptions = {
+                        ...arm.options,
+                        ...materialViewOptions,
+                        meshFeatures,
+                        uv2Mask: subject.uv2Mask,
+                        ...(activeShadowLights
+                            ? { shadowLights: activeShadowLights }
+                            : {}),
+                    };
+                    const variant = await composePinnedPbrVariant(
                         state.input,
                         composeOptions,
-                        arm,
-                        variant,
-                    )),
-                    armLabel: arm.label,
-                    fragmentKey: variant.fragmentKey,
-                    arms: pinnedVariantArms(
-                        state.input,
-                        subject.uv2Mask,
-                        variant,
-                        bits,
-                    ),
-                    vertexWgsl: variant.vertexWgsl,
-                    fragmentWgsl: variant.fragmentWgsl,
-                    materialUboSpec: plainUboSpec(variant.materialUboSpec),
-                    ...pluginVariantFields(
-                        state.plugins,
-                        scene.pluginsRegistered,
-                        variant,
-                    ),
-                });
+                    );
+                    const shadowFilter = shadowFilterKeyed
+                        ? receiving && activeShadowLights
+                            ? shadowFilterSignature(activeShadowLights)
+                            : 0
+                        : undefined;
+                    variants.push({
+                        materialIndex: state.row,
+                        materialName: subject.name,
+                        ...(scene.materialView
+                            ? { materialView: scene.materialView }
+                            : {}),
+                        meshFeatures,
+                        materialFeatures: variant.features,
+                        lightMode: arm.lightMode,
+                        singleLightType: arm.singleLightType,
+                        toneMapping: arm.toneMapping,
+                        ...(arm.environment !== undefined
+                            ? { environment: arm.environment }
+                            : {}),
+                        ...(arm.areaLighting !== undefined
+                            ? { areaLighting: arm.areaLighting }
+                            : {}),
+                        ...(shadowFilter !== undefined ? { shadowFilter } : {}),
+                        ...(await areaSelectedRefusal(
+                            state.input,
+                            composeOptions,
+                            arm,
+                            variant,
+                        )),
+                        armLabel:
+                            shadowFilter !== undefined && shadowFilter !== 0
+                                ? `${arm.label} shadow-${shadowFilter}`
+                                : arm.label,
+                        fragmentKey: variant.fragmentKey,
+                        arms: pinnedVariantArms(
+                            state.input,
+                            subject.uv2Mask,
+                            variant,
+                            bits,
+                        ),
+                        vertexWgsl: variant.vertexWgsl,
+                        fragmentWgsl: variant.fragmentWgsl,
+                        materialUboSpec: plainUboSpec(variant.materialUboSpec),
+                        ...pluginVariantFields(
+                            state.plugins,
+                            scene.pluginsRegistered,
+                            variant,
+                        ),
+                    });
+                }
                 variants.push(
                     ...(await composeGeometryTaskVariants(
                         state,
@@ -1089,12 +1130,32 @@ export async function composeRenderableVariants(
                         geometryTasks,
                         scene.pluginsRegistered,
                         bits,
+                        shadowFilterKeyed,
+                        receiving,
+                        activeSets,
                     )),
                 );
             }
         }
     }
     return variants;
+}
+
+/**
+ * Fragments whose pinned composer declares `_dependencies: ["ibl"]`
+ * (`refraction-rtt-fragment.ts`, `local-cubemap-fragment.ts`): they require
+ * `PBR_HAS_ENV` and throw in `topoSort` under a non-IBL arm. In a multi-mode
+ * program that composes both non-IBL and IBL arms, skip the non-IBL arm for
+ * such materials.
+ */
+function materialRequiresIblArm(input: PinnedMaterialInput): boolean {
+    const record = input as Record<string, unknown>;
+    const subsurface = record._subsurface as
+        { refraction?: unknown } | undefined;
+    return (
+        subsurface?.refraction !== undefined ||
+        record._localCubemap !== undefined
+    );
 }
 
 /**
@@ -1116,39 +1177,65 @@ async function composeGeometryTaskVariants(
     geometryTasks: readonly PinnedGeometryTaskRequest[],
     pluginsRegistered: boolean | undefined,
     bits: Awaited<ReturnType<typeof pinnedArmBits>>,
+    shadowFilterKeyed = false,
+    receiving = false,
+    activeSets: readonly (readonly ShadowLightSlot[] | undefined)[] = [
+        undefined,
+    ],
 ): Promise<PinnedRenderableVariant[]> {
     const variants: PinnedRenderableVariant[] = [];
     for (const task of geometryTasks) {
-        const geometry = await composePinnedPbrVariant(state.input, {
-            ...arm.options,
-            meshFeatures,
-            uv2Mask,
-            geometry: {
-                attachments: task.attachments,
-                emitColor: task.emitColor,
-                ...(task.velocity ? { velocity: true } : {}),
-            },
-        });
-        variants.push({
-            materialIndex: state.row,
-            materialName,
-            meshFeatures,
-            materialFeatures: geometry.features,
-            lightMode: arm.lightMode,
-            singleLightType: arm.singleLightType,
-            toneMapping: arm.toneMapping,
-            ...(arm.areaLighting !== undefined
-                ? { areaLighting: arm.areaLighting }
-                : {}),
-            geometryTask: task.index,
-            armLabel: `${arm.label} geometry ${task.index}`,
-            fragmentKey: geometry.fragmentKey,
-            arms: pinnedVariantArms(state.input, uv2Mask, geometry, bits),
-            vertexWgsl: geometry.vertexWgsl,
-            fragmentWgsl: geometry.fragmentWgsl,
-            materialUboSpec: plainUboSpec(geometry.materialUboSpec),
-            ...pluginVariantFields(state.plugins, pluginsRegistered, geometry),
-        });
+        for (const activeShadowLights of activeSets) {
+            const geometry = await composePinnedPbrVariant(state.input, {
+                ...arm.options,
+                meshFeatures,
+                uv2Mask,
+                ...(activeShadowLights
+                    ? { shadowLights: activeShadowLights }
+                    : {}),
+                geometry: {
+                    attachments: task.attachments,
+                    emitColor: task.emitColor,
+                    ...(task.velocity ? { velocity: true } : {}),
+                },
+            });
+            const shadowFilter = shadowFilterKeyed
+                ? receiving && activeShadowLights
+                    ? shadowFilterSignature(activeShadowLights)
+                    : 0
+                : undefined;
+            variants.push({
+                materialIndex: state.row,
+                materialName,
+                meshFeatures,
+                materialFeatures: geometry.features,
+                lightMode: arm.lightMode,
+                singleLightType: arm.singleLightType,
+                toneMapping: arm.toneMapping,
+                ...(arm.environment !== undefined
+                    ? { environment: arm.environment }
+                    : {}),
+                ...(arm.areaLighting !== undefined
+                    ? { areaLighting: arm.areaLighting }
+                    : {}),
+                ...(shadowFilter !== undefined ? { shadowFilter } : {}),
+                geometryTask: task.index,
+                armLabel:
+                    shadowFilter !== undefined && shadowFilter !== 0
+                        ? `${arm.label} shadow-${shadowFilter} geometry ${task.index}`
+                        : `${arm.label} geometry ${task.index}`,
+                fragmentKey: geometry.fragmentKey,
+                arms: pinnedVariantArms(state.input, uv2Mask, geometry, bits),
+                vertexWgsl: geometry.vertexWgsl,
+                fragmentWgsl: geometry.fragmentWgsl,
+                materialUboSpec: plainUboSpec(geometry.materialUboSpec),
+                ...pluginVariantFields(
+                    state.plugins,
+                    pluginsRegistered,
+                    geometry,
+                ),
+            });
+        }
     }
     return variants;
 }
@@ -1236,8 +1323,10 @@ interface ScenePbrSetters {
     setPbrMetallicReflectance: PinnedLayerSetter<Record<string, unknown>>;
     /** The only one that takes the material alone: it stamps a boolean. */
     setPbrGammaAlbedo: (material: Record<string, unknown>) => void;
+    setPbrSoftTransparentShadow: (material: Record<string, unknown>) => void;
     setPbrAlphaCutoff: PinnedLayerSetter<number>;
     setShadowOnly: PinnedLayerSetter<Record<string, unknown>>;
+    enableMaterialUvTransform: (material: PinnedMaterialInput) => boolean;
 }
 
 let scenePbrSettersPromise: Promise<ScenePbrSetters> | undefined;
@@ -1255,9 +1344,11 @@ function scenePbrSetters(): Promise<ScenePbrSetters> {
             emissive,
             reflectance,
             gammaAlbedo,
+            softTransparentShadow,
             alphaCutoff,
             lightmap,
             shadowOnly,
+            uvTransform,
         ] = await Promise.all([
             importPinnedModule<Pick<ScenePbrSetters, "setPbrUnlit">>(
                 "material/pbr/set-unlit.js",
@@ -1289,6 +1380,9 @@ function scenePbrSetters(): Promise<ScenePbrSetters> {
             importPinnedModule<Pick<ScenePbrSetters, "setPbrGammaAlbedo">>(
                 "material/pbr/set-gamma-albedo.js",
             ),
+            importPinnedModule<
+                Pick<ScenePbrSetters, "setPbrSoftTransparentShadow">
+            >("material/pbr/set-soft-transparent-shadow.js"),
             importPinnedModule<Pick<ScenePbrSetters, "setPbrAlphaCutoff">>(
                 "material/pbr/set-alpha-cutoff.js",
             ),
@@ -1301,6 +1395,9 @@ function scenePbrSetters(): Promise<ScenePbrSetters> {
             importPinnedModule<Pick<ScenePbrSetters, "setShadowOnly">>(
                 "material/pbr/set-shadow-only.js",
             ),
+            importPinnedModule<
+                Pick<ScenePbrSetters, "enableMaterialUvTransform">
+            >("material/enable-material-uv-transform.js"),
         ]);
         return {
             setPbrUnlit: unlit.setPbrUnlit,
@@ -1313,9 +1410,12 @@ function scenePbrSetters(): Promise<ScenePbrSetters> {
             setPbrEmissive: emissive.setPbrEmissive,
             setPbrMetallicReflectance: reflectance.setPbrMetallicReflectance,
             setPbrGammaAlbedo: gammaAlbedo.setPbrGammaAlbedo,
+            setPbrSoftTransparentShadow:
+                softTransparentShadow.setPbrSoftTransparentShadow,
             setPbrAlphaCutoff: alphaCutoff.setPbrAlphaCutoff,
             setPbrLightmap: lightmap.setPbrLightmap,
             setShadowOnly: shadowOnly.setShadowOnly,
+            enableMaterialUvTransform: uvTransform.enableMaterialUvTransform,
         };
     })();
     return scenePbrSettersPromise;
@@ -1336,6 +1436,8 @@ export async function composeScenePbrVariants(
          * the pin hands the composer once for the whole build.
          */
         shadowLights?: readonly ShadowLightSlot[];
+        /** Distinct receiver shadow-filter sets when a scene swaps filters at runtime. */
+        shadowLightSets?: readonly (readonly ShadowLightSlot[])[];
         /**
          * Whether any light in this scene names the meshes it applies to,
          * which only a `.babylon` asset's lights do. Without one, every
@@ -1370,10 +1472,16 @@ export async function composeScenePbrVariants(
     // from the caller: a caller that passed the slots and forgot the bit
     // would compose a receiver's single-light arm AND splice the shadow
     // fragment into it, which is two deployed stages no draw can select.
+    const shadowSlotSets: readonly (readonly ShadowLightSlot[])[] =
+        scene.shadowLightSets &&
+        scene.shadowLightSets.some((set) => set.length > 0)
+            ? scene.shadowLightSets
+            : scene.shadowLights && scene.shadowLights.length > 0
+              ? [scene.shadowLights]
+              : [];
+    const shadowFilterKeyed = shadowSlotSets.length > 1;
     const receiveBit =
-        scene.shadowLights && scene.shadowLights.length > 0
-            ? await pinnedReceiveShadowsBit()
-            : 0;
+        shadowSlotSets.length > 0 ? await pinnedReceiveShadowsBit() : 0;
     const bits = await pinnedArmBits();
     const variants: PinnedRenderableVariant[] = [];
     // Scene 20 creates many material records with one composition shape.
@@ -1426,6 +1534,9 @@ export async function composeScenePbrVariants(
         }
         if (material.hasOrmTexture) input["ormTexture"] = {};
         if (material.hasNormalTexture) input["normalTexture"] = {};
+        if (material.hasOcclusionTexture) input["occlusionTexture"] = {};
+        if (material.hasEmissiveTexture) input["emissiveTexture"] = {};
+        if (material.hasUvTransform) setters.enableMaterialUvTransform(input);
         if (material.enableSpecularAA) input.enableSpecularAA = true;
         input.occlusionStrength = material.occlusionStrength ?? 1;
         if (reflectanceRegistered && material.metallicF0Factor !== undefined) {
@@ -1577,6 +1688,9 @@ export async function composeScenePbrVariants(
         if (material.gammaAlbedo) {
             setters.setPbrGammaAlbedo(input);
         }
+        if (material.softTransparentShadow) {
+            setters.setPbrSoftTransparentShadow(input);
+        }
         if (material.alphaCutOff !== undefined)
             setters.setPbrAlphaCutoff(input, material.alphaCutOff);
         if (material.shadowOnly)
@@ -1622,6 +1736,12 @@ export async function composeScenePbrVariants(
         );
         for (const { state, meshFeatures } of draws) {
             for (const arm of arms) {
+                if (
+                    arm.environment === false &&
+                    materialRequiresIblArm(state.input)
+                ) {
+                    continue;
+                }
                 // A receiving mesh reaches fewer arms than the scene does, from
                 // the port's one statement of the pin's own light-mode rule --
                 // the same statement the generated lookup the runtime keys with
@@ -1637,77 +1757,96 @@ export async function composeScenePbrVariants(
                 ) {
                     continue;
                 }
-                const composeOptions: PinnedComposeOptions = {
-                    ...arm.options,
-                    ...noColor,
-                    meshFeatures,
-                    ...(scene.shadowLights
-                        ? { shadowLights: scene.shadowLights }
-                        : {}),
-                };
-                const cacheKey = state.plugins
-                    ? undefined
-                    : JSON.stringify([
-                          material.baseColorFactorRuntime
-                              ? {
-                                    ...state.input,
-                                    baseColorFactor: "runtime-array",
-                                }
-                              : state.input,
-                          composeOptions,
-                          material.localCubemapCandidates,
-                      ]);
-                let variant = cacheKey
-                    ? compositionCache.get(cacheKey)
-                    : undefined;
-                if (!variant) {
-                    variant = await composePinnedPbrVariant(
-                        state.input,
-                        composeOptions,
-                    );
-                    if (cacheKey) compositionCache.set(cacheKey, variant);
+                const receiving =
+                    receiveBit !== 0 && (meshFeatures & receiveBit) !== 0;
+                const activeSets: readonly (
+                    readonly ShadowLightSlot[] | undefined
+                )[] = receiving ? shadowSlotSets : [scene.shadowLights];
+                for (const activeShadowLights of activeSets) {
+                    const composeOptions: PinnedComposeOptions = {
+                        ...arm.options,
+                        ...noColor,
+                        meshFeatures,
+                        ...(activeShadowLights
+                            ? { shadowLights: activeShadowLights }
+                            : {}),
+                    };
+                    const cacheKey = state.plugins
+                        ? undefined
+                        : JSON.stringify([
+                              material.baseColorFactorRuntime
+                                  ? {
+                                        ...state.input,
+                                        baseColorFactor: "runtime-array",
+                                    }
+                                  : state.input,
+                              composeOptions,
+                              material.localCubemapCandidates,
+                          ]);
+                    let variant = cacheKey
+                        ? compositionCache.get(cacheKey)
+                        : undefined;
+                    if (!variant) {
+                        variant = await composePinnedPbrVariant(
+                            state.input,
+                            composeOptions,
+                        );
+                        if (cacheKey) compositionCache.set(cacheKey, variant);
+                    }
+                    const shadowFilter = shadowFilterKeyed
+                        ? receiving && activeShadowLights
+                            ? shadowFilterSignature(activeShadowLights)
+                            : 0
+                        : undefined;
+                    variants.push({
+                        materialIndex: state.row,
+                        materialName: `scene-material-${
+                            materialIndexBase + material.materialsBefore
+                        }`,
+                        ...(material.noColorView
+                            ? { materialView: "no-color" as const }
+                            : material.esmShadowView
+                              ? { materialView: "esm-shadow" as const }
+                              : {}),
+                        meshFeatures,
+                        materialFeatures: variant.features,
+                        lightMode: arm.lightMode,
+                        singleLightType: arm.singleLightType,
+                        toneMapping: arm.toneMapping,
+                        ...(arm.environment !== undefined
+                            ? { environment: arm.environment }
+                            : {}),
+                        ...(arm.areaLighting !== undefined
+                            ? { areaLighting: arm.areaLighting }
+                            : {}),
+                        ...(shadowFilter !== undefined ? { shadowFilter } : {}),
+                        ...(await areaSelectedRefusal(
+                            state.input,
+                            composeOptions,
+                            arm,
+                            variant,
+                        )),
+                        armLabel:
+                            shadowFilter !== undefined && shadowFilter !== 0
+                                ? `${arm.label} shadow-${shadowFilter}`
+                                : arm.label,
+                        fragmentKey: variant.fragmentKey,
+                        arms: pinnedVariantArms(
+                            state.input,
+                            composeOptions.uv2Mask ?? 0,
+                            variant,
+                            bits,
+                        ),
+                        vertexWgsl: variant.vertexWgsl,
+                        fragmentWgsl: variant.fragmentWgsl,
+                        materialUboSpec: plainUboSpec(variant.materialUboSpec),
+                        ...pluginVariantFields(
+                            state.plugins,
+                            scene.pluginsRegistered,
+                            variant,
+                        ),
+                    });
                 }
-                variants.push({
-                    materialIndex: state.row,
-                    materialName: `scene-material-${
-                        materialIndexBase + material.materialsBefore
-                    }`,
-                    ...(material.noColorView
-                        ? { materialView: "no-color" as const }
-                        : material.esmShadowView
-                          ? { materialView: "esm-shadow" as const }
-                          : {}),
-                    meshFeatures,
-                    materialFeatures: variant.features,
-                    lightMode: arm.lightMode,
-                    singleLightType: arm.singleLightType,
-                    toneMapping: arm.toneMapping,
-                    ...(arm.areaLighting !== undefined
-                        ? { areaLighting: arm.areaLighting }
-                        : {}),
-                    ...(await areaSelectedRefusal(
-                        state.input,
-                        composeOptions,
-                        arm,
-                        variant,
-                    )),
-                    armLabel: arm.label,
-                    fragmentKey: variant.fragmentKey,
-                    arms: pinnedVariantArms(
-                        state.input,
-                        composeOptions.uv2Mask ?? 0,
-                        variant,
-                        bits,
-                    ),
-                    vertexWgsl: variant.vertexWgsl,
-                    fragmentWgsl: variant.fragmentWgsl,
-                    materialUboSpec: plainUboSpec(variant.materialUboSpec),
-                    ...pluginVariantFields(
-                        state.plugins,
-                        scene.pluginsRegistered,
-                        variant,
-                    ),
-                });
                 // A caster view draws only in its caster pass.
                 if (material.noColorView || material.esmShadowView) continue;
                 variants.push(
@@ -1715,11 +1854,14 @@ export async function composeScenePbrVariants(
                         state,
                         `scene-material-${materialIndexBase + material.materialsBefore}`,
                         meshFeatures,
-                        composeOptions.uv2Mask ?? 0,
+                        arm.options.uv2Mask ?? 0,
                         arm,
                         geometryTasks,
                         scene.pluginsRegistered,
                         bits,
+                        shadowFilterKeyed,
+                        receiving,
+                        activeSets,
                     )),
                 );
             }

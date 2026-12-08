@@ -38,7 +38,7 @@ type Buffer = Record<
 
 function reference(
     context: LoweringContext,
-): (buffer: Buffer, cells?: Uint16Array) => Props[] {
+): (buffer: Buffer, cells?: Int32Array) => Props[] {
     const exports = {} as {
         syncParticleBillboard(system: unknown, billboard: Props[]): void;
     };
@@ -116,7 +116,7 @@ test("particle billboard synchronization executes pinned arithmetic and control 
         colorB: f32(0.2, 0.9, 0),
         colorA: f32(1, 0.2, 0),
     };
-    const cells = new Uint16Array([3, 0, 7]);
+    const cells = new Int32Array([3, 0, 7]);
     const programs: string[] = [];
     const checks: string[] = [];
     for (const [index, pin] of variants.entries()) {
@@ -173,7 +173,7 @@ void same(double actual, double expected) { assert(actual == expected); if (actu
 void check() { Engine engine;
 ${particleRenderColumns.map(([name, native]) => `const std::array<float, 3> ${native}{${Array.from(buffer[name], floatLiteral).join(", ")}};`).join("\n")}
 const ParticleRenderColumns columns{${particleRenderColumns.map(([, native]) => native).join(", ")}};
-const std::array<std::uint16_t, 3> cells{3, 0, 7};
+const std::array<std::int32_t, 3> cells{3, 0, 7};
 ${checks.join("\n")}
 }
 }

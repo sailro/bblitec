@@ -154,6 +154,9 @@ import {
     sceneNodeKind,
     soleReturn,
     ssaoReachedRecord,
+    ssrSettingField,
+    volumetricFogSettingField,
+    fogVolumeSettingField,
     storedThrough,
 } from "./engine-reach-state.js";
 import { joinedStoreKind } from "./engine-reach-ui.js";
@@ -176,6 +179,7 @@ import {
 } from "./engine.js";
 import {
     appendedMaterialPlugins,
+    foldMaterialPluginElements,
     foldMaterialPluginList,
     MATERIAL_PLUGIN_FAMILY_REFUSAL,
     materialPluginFamily,
@@ -190,7 +194,7 @@ import type {
     IrLocal,
     IrPlace,
 } from "./model.js";
-import { refuse } from "./refusal.js";
+import { IrRefusal, refuse } from "./refusal.js";
 import { readsOnlyAnsweredSceneNodes } from "./scene-node-reads.js";
 import {
     engineHandleKind,
@@ -431,8 +435,22 @@ export function keyedStore(
         },
         (message) => refuse(index.node, message),
     );
-    if (!store) return undefined;
-    const stores = store.names.map((name): KeyedStore => ({
+    let names = store?.names;
+    if (!names) {
+        const owner = state.walk.runtimeValue(object);
+        if (owner?.kind === "post-process-task" && owner.composite) {
+            const members = index.type.isUnion()
+                ? index.type.types
+                : [index.type];
+            if (
+                members.length > 0 &&
+                members.every((member) => member.isStringLiteral())
+            )
+                names = members.map((member) => member.value);
+        }
+    }
+    if (!names) return undefined;
+    const stores = names.map((name): KeyedStore => ({
         ...value,
         target: { kind: "property", object, name },
     }));
@@ -568,6 +586,45 @@ export function ssaoRead(
         });
 }
 
+export function ssrRead(
+    state: ReachState,
+    owner: Reached | undefined,
+    read: IrExpression & { kind: "property" },
+    name: string,
+): void {
+    const field = ssrSettingField(owner, read.object.type, name);
+    if (field)
+        state.storeSpellings.set(read, {
+            kind: STORE_SPELLING_KIND.ssrSetting,
+            field: field.field,
+            value: field.value,
+        });
+}
+
+export function volumetricFogRead(
+    state: ReachState,
+    owner: Reached | undefined,
+    read: IrExpression & { kind: "property" },
+    name: string,
+): void {
+    const field = volumetricFogSettingField(owner, read.object.type, name);
+    if (field) {
+        state.storeSpellings.set(read, {
+            kind: STORE_SPELLING_KIND.volumetricFogSetting,
+            field: field.field,
+            value: field.value,
+        });
+        return;
+    }
+    const volField = fogVolumeSettingField(owner, read.object.type, name);
+    if (volField)
+        state.storeSpellings.set(read, {
+            kind: STORE_SPELLING_KIND.fogVolumeSetting,
+            field: volField.field,
+            value: volField.value,
+        });
+}
+
 /**
  * The kinds of scene node `node` holds: its own (`sceneNodeKind`), a
  * program call's one `return`'s (`soleReturn`), a local's initializer's,
@@ -676,7 +733,8 @@ function makesOtherTextures(state: ReachState): boolean {
             if (
                 result === "texture" &&
                 made !== "loadTexture2D" &&
-                made !== "loadKtx2Texture2D"
+                made !== "loadKtx2Texture2D" &&
+                made !== "cloneTexture2D"
             )
                 makes = true;
             if (
@@ -781,17 +839,26 @@ export function store(
     // A plain effect's settable option, into its parameter slot
     // (`postProcessParamSlot`), which emission spells.
     if (owner?.kind === "post-process-task") {
+        if (name === "executionEnabled") return;
         if (owner.composite) {
             if (!plain)
                 refuse(
                     node,
                     "A composite post-process option takes a plain store.",
                 );
-            if (!compositeScalar(state, owner.composite, name, site))
+            if (!compositeScalar(state, owner.composite, name, site)) {
+                if (
+                    state.facts.realm &&
+                    owner.composite.intrinsic ===
+                        "createBloomPostProcessTask" &&
+                    name === "kernel"
+                )
+                    return;
                 refuse(
                     node,
                     `'${name}' is a setter on a composite post-process task with no represented live accessor.`,
                 );
+            }
             return;
         }
         const slot =
@@ -810,7 +877,9 @@ export function store(
     // A screen-space task's enabled gate or scalar setting, a field of
     // its record the generated frame function reads.
     if (owner?.kind === "screen-space-task") {
-        if (!plain) refuse(node, "A screen-space setting takes a plain store.");
+        if (name === "executionEnabled") return;
+        if (!plain && name !== "resetVersion")
+            refuse(node, "A screen-space setting takes a plain store.");
         state.storeSpellings.set(site, {
             kind: STORE_SPELLING_KIND.screenSpaceSetting,
             ...SCREEN_SPACE_TASK.setting(
@@ -818,6 +887,46 @@ export function store(
                 name,
                 (message) => refuse(node, message),
             ),
+        });
+        return;
+    }
+    const ssrField =
+        site.kind === "assign" && site.target.kind === "property"
+            ? ssrSettingField(owner, site.target.object.type, name)
+            : undefined;
+    if (ssrField) {
+        if (!plain) refuse(node, "An SSR setting takes a plain store.");
+        state.storeSpellings.set(site, {
+            kind: STORE_SPELLING_KIND.ssrSetting,
+            field: ssrField.field,
+            value: ssrField.value,
+        });
+        return;
+    }
+    const fogField =
+        site.kind === "assign" && site.target.kind === "property"
+            ? volumetricFogSettingField(owner, site.target.object.type, name)
+            : undefined;
+    if (fogField) {
+        if (!plain)
+            refuse(node, "A volumetric fog setting takes a plain store.");
+        state.storeSpellings.set(site, {
+            kind: STORE_SPELLING_KIND.volumetricFogSetting,
+            field: fogField.field,
+            value: fogField.value,
+        });
+        return;
+    }
+    const volField =
+        site.kind === "assign" && site.target.kind === "property"
+            ? fogVolumeSettingField(owner, site.target.object.type, name)
+            : undefined;
+    if (volField) {
+        if (!plain) refuse(node, "A fog volume setting takes a plain store.");
+        state.storeSpellings.set(site, {
+            kind: STORE_SPELLING_KIND.fogVolumeSetting,
+            field: volField.field,
+            value: volField.value,
         });
         return;
     }
@@ -978,6 +1087,22 @@ export function store(
     // binds it when the material is first built); a bent normal
     // texture's presence is composition input (`recordPbrTextureSlotWrite`).
     const slotProp = pbrTextureSlotProp(name);
+    if (
+        slotProp &&
+        plain &&
+        generationValue(stored) === undefined &&
+        (owner === undefined ||
+            (owner.kind === "material" &&
+                materialValueFamily(owner.value) === "pbr"))
+    ) {
+        reachFeature(state, "material:pbr", node);
+        state.storeSpellings.set(site, {
+            kind: STORE_SPELLING_KIND.pbrTexture,
+            slot: slotProp.slot,
+            clear: true,
+        });
+        return;
+    }
     // A PBR texture prop the pin binds at the next rebuildMaterial
     // (`rebuilt`), stored past the first build (`pastFirstBuild`), on the
     // material it names, else on every scene-code PBR material it can
@@ -1165,7 +1290,7 @@ export function store(
         }
         if (materials.length === 0)
             refuse(node, "A mesh material the engine reach does not know.");
-    } else if (owner?.kind === "runtime-mesh")
+    } else if (owner?.kind === "runtime-mesh" && name !== "name")
         refuse(
             node,
             `A store to the property ${name} of a scene's mesh at run time is not reached yet.`,
@@ -1260,6 +1385,19 @@ export function cameraWrite(
     else state.cameraPrograms.set(camera, null);
 }
 
+function cameraProgramSnapshot(
+    state: ReachState,
+    scene: Reached | undefined,
+): { camera: Reached; program: NodeParticleCamera } | undefined {
+    const camera = scene?.kind === "scene" ? scene.camera : undefined;
+    const program = camera && state.cameraPrograms.get(camera);
+    if (!camera || !program) return undefined;
+    return {
+        camera,
+        program: { ...program, properties: [...program.properties] },
+    };
+}
+
 /**
  * The scene's camera a flow-map build replays (its view-projection
  * derives from it during the build), as it stands at the build; one
@@ -1270,9 +1408,8 @@ export function flowMapCamera(
     scene: Reached | undefined,
     node: ts.Node,
 ): NodeParticleCamera {
-    const camera = scene?.kind === "scene" ? scene.camera : undefined;
-    const program = camera && state.cameraPrograms.get(camera);
-    if (!camera || !program)
+    const snapshot = cameraProgramSnapshot(state, scene);
+    if (!snapshot)
         return refuse(
             node,
             "A flow-map node-particle build reads the scene's camera; this scene's camera is not a static arc-rotate construction.",
@@ -1282,9 +1419,17 @@ export function flowMapCamera(
             state.unorderedCameraWrites[0]!,
             "A camera written out of run order, in a program whose flow-map node-particle build replays the scene's camera, is not reached yet.",
         );
-    state.replayedCameras.add(camera);
+    state.replayedCameras.add(snapshot.camera);
     state.flowMapBuilds.push(node);
-    return { ...program, properties: [...program.properties] };
+    return snapshot.program;
+}
+
+export function optionalFlowMapCamera(
+    state: ReachState,
+    scene: Reached | undefined,
+): NodeParticleCamera | undefined {
+    if (state.unorderedCameraWrites.length > 0) return undefined;
+    return cameraProgramSnapshot(state, scene)?.program;
 }
 
 /** A write in run order through `camera` it cannot replay: its program goes; after a flow-map build replayed it, it refuses. */
@@ -1426,7 +1571,7 @@ function particleSheetStore(
     const indices = field("cellIndex");
     if (
         state.checker.getNonNullableType(indices.type).symbol?.name !==
-        TYPED_ARRAY_ELEMENTS.u16.pinned
+        TYPED_ARRAY_ELEMENTS.i32.pinned
     )
         return refuse(fields.cellIndex, PARTICLE_SHEET_INDICES);
     recordFrozenParticleSheet(state.particleBake, owner, node);
@@ -1624,7 +1769,7 @@ export function recordedStore(
             : undefined) ??
         ((name === "material" &&
             (engineHandleKind(object) === "mesh" || walked) &&
-            !makesOwnMeshes(state)) ||
+            (!makesOwnMeshes(state) || state.facts.realm)) ||
         (name === "receiveShadows" && engineHandleKind(object) === "mesh")
             ? loadedMesh
             : undefined);
@@ -1648,6 +1793,21 @@ export function recordedStore(
                     state.checker.getNonNullableType(target.object.type),
                 ),
             )
+        )
+            return;
+        // Standard composition already covers both backFaceCulling states for
+        // scene-code and loaded `.babylon` Standard materials.
+        const targetType = state.checker.getNonNullableType(target.object.type);
+        if (
+            name === "backFaceCulling" &&
+            (targetType.aliasSymbol?.name === "StandardMaterialProps" ||
+                targetType.getSymbol()?.name === "StandardMaterialProps")
+        )
+            return;
+        if (
+            name === "alpha" &&
+            materialTypeFamily(targetType) === "pbr" &&
+            generationValue(stored.value) === 1
         )
             return;
         // A material's diffuse slot, on one only the run knows.
@@ -1959,18 +2119,59 @@ export function materialPluginsStore(
     const family = materialPluginFamily(owner.value);
     if (!family) return refuse(node, MATERIAL_PLUGIN_FAMILY_REFUSAL);
     const fold = materialPluginFold(state.checker, state.compilerProgram);
-    if (appendedMaterialPlugins(fold, node.right, node.left.expression))
+    const appended = appendedMaterialPlugins(
+        fold,
+        node.right,
+        node.left.expression,
+    );
+    if (appended && !state.facts.realm)
         return refuse(
             node,
             "A plugin list grown from the material's own is not reached yet.",
         );
-    const plugins = foldMaterialPluginList(fold, node.right, family);
+    let plugins: ReturnType<typeof foldMaterialPluginList>;
+    let members: ReturnType<typeof runTimePluginMembers>;
+    if (appended) {
+        try {
+            const foldedAppended = foldMaterialPluginElements(
+                fold,
+                appended,
+                family,
+            );
+            const existing =
+                owner.value.scenePbrMaterialIndex !== undefined
+                    ? (state.sceneManifest.scenePbrMaterials[
+                          owner.value.scenePbrMaterialIndex
+                      ]?.plugins ?? [])
+                    : [];
+            plugins = {
+                manifests: [...existing, ...foldedAppended.manifests],
+                writesUniforms: [
+                    ...existing.map(() => false),
+                    ...foldedAppended.writesUniforms,
+                ],
+            };
+            members = runTimePluginMembers(foldedAppended);
+        } catch (error) {
+            if (error instanceof IrRefusal) {
+                state.storeSpellings.set(value, {
+                    kind: STORE_SPELLING_KIND.materialPlugins,
+                    signature: -1,
+                    members: [],
+                });
+                return;
+            }
+            throw error;
+        }
+    } else {
+        plugins = foldMaterialPluginList(fold, node.right, family);
+        members = runTimePluginMembers(plugins);
+    }
     reachFeature(state, "material:plugin-index", node);
     // The plugins whose members the run calls take the list as it
     // runs; else generation read the list whole: it, and a constant
     // holding it or one of its plugins (which only plugin stores read,
     // `materialPluginFold`), are erased with what they reach.
-    const members = runTimePluginMembers(plugins);
     if (members.some((member) => member.samplers.length > 0))
         reachFeature(state, "material:plugin-textures", node);
     if (members.length === 0) {
@@ -2095,6 +2296,10 @@ export function reachMemberFeature(
             state.storeSpellings.set(value, {
                 kind: STORE_SPELLING_KIND.sceneNodeName,
             });
+        if (owner === "scene-node" && value.name === "material")
+            state.storeSpellings.set(value, {
+                kind: STORE_SPELLING_KIND.sceneNodeMaterial,
+            });
         // A text data's runs are a live one's: every text data is live
         // where its runs are read.
         if (owner === "text-data" && value.name === ENGINE_MEMBER_DISPATCH.runs)
@@ -2120,14 +2325,19 @@ export function reachMemberFeature(
         engineHandleKind(value.callee.receiver.type) === "splat-mesh"
     )
         reachFeature(state, SPLAT_DATA_UPDATE.feature, value.node);
-    // A scene node's lane set whole (\`nodeTransformSetCpp\`).
+    // A scene node's lane set whole (`nodeTransformSetCpp`).
     else if (
         value.kind === "call" &&
         value.callee.kind === "method" &&
         value.callee.name === ENGINE_METHOD_DISPATCH.set &&
-        value.callee.receiver.kind === "property" &&
-        sceneNodeTransformDescriptor(value.callee.receiver.name) &&
-        engineHandleKind(value.callee.receiver.object.type) === "scene-node"
+        (() => {
+            const receiver = unview(value.callee.receiver);
+            return (
+                receiver.kind === "property" &&
+                sceneNodeTransformDescriptor(receiver.name) !== undefined &&
+                engineHandleKind(receiver.object.type) === "scene-node"
+            );
+        })()
     )
         reachFeature(state, "scene:node-transforms", value.node);
     // `"thinInstances" in node` on a scene node (`EngineEmission.inTest`).
@@ -2829,9 +3039,10 @@ export function entitiesList(
         });
         return;
     }
-    if (owner.asset?.kind !== "gltf")
+    if (owner.asset?.kind !== "gltf" && owner.asset?.kind !== "babylon")
         refuse(read.node, ENTITIES_LIST_REFUSALS.container);
     const lights =
+        owner.asset?.kind === "babylon" ||
         gltfEntitiesSoleRoot(state.gltf, read.node, owner.asset) !== true;
     if (!followedEntitiesRead(state, read, lights))
         refuse(
@@ -3048,6 +3259,17 @@ export function containerOwners(
 
 /** What the reach knows of an element of what it reached, at a run-time index. */
 export function elementOf(owner: Reached | undefined): Reached | undefined {
+    if (owner?.kind === "tuple" && owner.values.length > 0) {
+        const first = owner.values[0];
+        if (
+            first?.kind === "texture" &&
+            owner.values.every(
+                (each) =>
+                    each?.kind === "texture" && each.storage === first.storage,
+            )
+        )
+            return { kind: "texture", storage: first.storage };
+    }
     return owner?.kind === "runtime-meshes"
         ? {
               kind: "runtime-mesh",

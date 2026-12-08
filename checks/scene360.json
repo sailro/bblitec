@@ -1,0 +1,14 @@
+{
+  "scene": "scene360",
+  "notes": "glTF export and reload of two vertex-colored triangles sharing one geometry: verifies both triangles render stably across frames.",
+  "base": "fixed",
+  "env": { "BBLITE_MSAA": "1" },
+  "phases": [
+    { "id": "early", "frame": 10 },
+    { "id": "later", "frame": 40 }
+  ],
+  "expect": [
+    { "kind": "capture-path", "phase": "*", "path": "draws.length", "equals": 2 },
+    { "kind": "image-mad", "phase": "later", "vs": "early", "maxDiff": 0 }
+  ]
+}

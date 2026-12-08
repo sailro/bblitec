@@ -567,6 +567,17 @@ export function checkNativeUses(context: NativeUsesContext): NativeUsesResult {
                             ]);
                         } else if (
                             value.callee.kind === "intrinsic" &&
+                            typedMethod(value.callee, "map") &&
+                            value.arguments.length >= 1 &&
+                            value.arguments.length <= 2 &&
+                            value.arguments.every(
+                                (argument) => !argument.spread,
+                            )
+                        ) {
+                            use(value.callee.receiver, isTypedSite);
+                            typedCopies.push([value.callee.receiver!, value]);
+                        } else if (
+                            value.callee.kind === "intrinsic" &&
                             (typedMethod(value.callee, "slice") ||
                                 typedMethod(value.callee, "subarray"))
                         ) {

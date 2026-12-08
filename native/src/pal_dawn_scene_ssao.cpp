@@ -25,7 +25,7 @@ namespace {
 struct DawnSsaoProgram {
     DawnBindGroupLayout group_layout;
     DawnPipelineLayout pipeline_layout;
-    DawnOwned<WGPUComputePipeline, wgpuComputePipelineRelease> compute;
+    DawnOwnedComputePipeline compute;
     DawnRenderPipeline render;
 };
 

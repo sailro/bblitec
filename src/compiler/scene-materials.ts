@@ -378,6 +378,13 @@ export class SceneMaterialRecorder {
             true;
     }
 
+    public recordScenePbrSoftTransparentShadow(index: number): void {
+        this.sceneMaterialForSetter(
+            "setPbrSoftTransparentShadow",
+            index,
+        ).softTransparentShadow = true;
+    }
+
     public recordScenePbrAlphaCutoff(
         index: number,
         cutoff: number,
@@ -433,6 +440,18 @@ export class SceneMaterialRecorder {
         const material = this.sceneMaterialForSetter("setPbrEmissive", index);
         material.hasEmissiveColor = true;
         if (color) material.emissiveColor = color;
+    }
+
+    /** Clone a profiled PBR material record without emissive so both non-emissive and emissive variants compose. */
+    public cloneScenePbrWithoutEmissive(index: number): void {
+        const material = this.scenePbrMaterials[index];
+        if (!material || !material.hasEmissiveColor) return;
+        const {
+            hasEmissiveColor: _has,
+            emissiveColor: _color,
+            ...base
+        } = material;
+        this.scenePbrMaterials.push({ ...base });
     }
 
     public recordScenePbrIridescence(

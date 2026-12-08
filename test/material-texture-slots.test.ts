@@ -410,7 +410,6 @@ test("an unlowered texture type is refused, not bound as a near neighbour", () =
         "texture_2d_array<u32>",
         "texture_depth_cube",
         "texture_depth_multisampled_2d",
-        "texture_3d<f32>",
         "texture_1d<f32>",
         "texture_storage_2d<rgba8unorm,write>",
         "texture_external",
@@ -474,5 +473,12 @@ test("the reached array texture and the plain kinds still reflect", () => {
             ["albedo", "texture2d"],
             ["env", "textureCube"],
         ],
+    );
+    assert.deepEqual(
+        variantBindings(
+            "@fragment fn main() {}",
+            "@group(1) @binding(9) var fogVolume : texture_3d<f32>;",
+        ).map(({ name, kind }) => [name, kind]),
+        [["fogVolume", "texture3d"]],
     );
 });

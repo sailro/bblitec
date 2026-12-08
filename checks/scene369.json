@@ -1,0 +1,15 @@
+{
+  "scene": "scene369",
+  "notes": "Screen-space reflections on Hill Valley (left-handed): verifies frame-to-frame stability and backend agreement across both SDL_GPU and Dawn.",
+  "base": "fixed",
+  "capture": false,
+  "phases": [
+    { "id": "early", "frame": 10 },
+    { "id": "later", "frame": 40 }
+  ],
+  "expect": [
+    { "kind": "golden-mad", "phase": "early", "max": 0.01, "foregroundMax": 0.01 },
+    { "kind": "image-mad", "phase": "later", "vs": "early", "maxDiff": 0 },
+    { "kind": "backends-agree", "phase": "*", "imageMad": 0.01 }
+  ]
+}

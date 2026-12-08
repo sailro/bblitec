@@ -14,6 +14,7 @@
 // derives one, so the two cannot disagree.
 
 #include "pal_gpu_backend.hpp"
+#include <bblite/features/renderer_volumetric_fog.hpp>
 #include <bblite/runtime.hpp>
 #include <bblite/upstream/clustered_light.hpp>
 
@@ -69,12 +70,21 @@ inline void create_clustered_textures(SDL_GPUDevice* device,
             gpu_error(label);
         return texture;
     };
-    gpu.lights = make(container.light_rows, SDL_GPU_TEXTUREFORMAT_R32G32B32A32_FLOAT,
-                      SDL_GPU_TEXTUREUSAGE_SAMPLER, "clustered light data texture");
+#if BBLITE_RENDERER_VOLUMETRIC_FOG
+    constexpr SDL_GPUTextureUsageFlags clustered_compute_read =
+        SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_READ;
+#else
+    constexpr SDL_GPUTextureUsageFlags clustered_compute_read = 0;
+#endif
+    gpu.lights =
+        make(container.light_rows, SDL_GPU_TEXTUREFORMAT_R32G32B32A32_FLOAT,
+             SDL_GPU_TEXTUREUSAGE_SAMPLER | clustered_compute_read, "clustered light data texture");
     gpu.cells = make(container.slice_rows, SDL_GPU_TEXTUREFORMAT_R32G32B32A32_UINT,
-                     SDL_GPU_TEXTUREUSAGE_GRAPHICS_STORAGE_READ, "clustered slice texture");
+                     SDL_GPU_TEXTUREUSAGE_GRAPHICS_STORAGE_READ | clustered_compute_read,
+                     "clustered slice texture");
     gpu.indices = make(container.mask_rows, SDL_GPU_TEXTUREFORMAT_R32_UINT,
-                       SDL_GPU_TEXTUREUSAGE_GRAPHICS_STORAGE_READ, "clustered tile mask texture");
+                       SDL_GPU_TEXTUREUSAGE_GRAPHICS_STORAGE_READ | clustered_compute_read,
+                       "clustered tile mask texture");
     SDL_GPUSamplerCreateInfo sampler{};
     sampler.min_filter = SDL_GPU_FILTER_NEAREST;
     sampler.mag_filter = SDL_GPU_FILTER_NEAREST;
@@ -105,8 +115,10 @@ inline void upload_clustered_lights(SDL_GPUDevice* device, Engine& engine,
         engine, container, gpu.uploaded, camera, target_width, target_height,
         [&](const void* bytes, std::size_t size) {
             if (!gpu.params)
-                gpu.params =
-                    upload_buffer(device, SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ, bytes, size);
+                gpu.params = upload_buffer(device,
+                                           SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ |
+                                               SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ,
+                                           bytes, size);
             else
                 update_buffer(device, gpu.params, bytes, size);
         },

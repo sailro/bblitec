@@ -186,6 +186,7 @@ import {
     engineTimeout,
     engineTimeoutCpp,
 } from "../compiler/schedulers.js";
+import { toneMappingExportNames } from "../pinned-tone-mapping.js";
 import { startContinuationHead } from "../compiler/engine-lifecycle.js";
 import { renderTaskTargetsCpp } from "../engine-operations.js";
 import type {
@@ -904,9 +905,23 @@ function webHeaders(
                 if (
                     expression.kind === "call" &&
                     expression.callee.kind === "intrinsic"
-                )
+                ) {
                     add(expression.callee.name);
-                else if (expression.kind === "new-intrinsic")
+                    const op = engineCallName(expression);
+                    if (op === "exportSceneAsGlb") {
+                        headers.add("ir_web_streams.hpp");
+                    } else if (op === "loadGltf") {
+                        const sourceType =
+                            expression.arguments[1]?.value.type.symbol?.getName();
+                        if (
+                            sourceType === "Blob" ||
+                            sourceType === "ArrayBuffer" ||
+                            sourceType === "Uint8Array" ||
+                            sourceType === "ArrayBufferLike"
+                        )
+                            headers.add("ir_web_streams.hpp");
+                    }
+                } else if (expression.kind === "new-intrinsic")
                     add(expression.name);
                 // A file input's selection (`fileInputSelection`).
                 else if (
@@ -1047,7 +1062,7 @@ class ProgramEmitter {
         for (const statement of program.entry.body.statements)
             if (
                 statement.kind === "declare" &&
-                statement.local !== engineProgram?.facts.engineLocal
+                !engineProgram?.facts.engineLocals.has(statement.local)
             )
                 this.globals.add(statement.local);
         // A global no code can read before its declaration runs needs no
@@ -1400,16 +1415,30 @@ class ProgramEmitter {
      * (a closure, a frame callback) reaches it through the program's
      * `bbl::StoredEngine`, which throws once the engine is gone.
      */
+    private isEngineLocal(local: IrLocal): boolean {
+        return this.engineProgram?.facts.engineLocals.has(local) === true;
+    }
+
+    private scopedEngineLocal(scope: Scope | undefined): IrLocal | undefined {
+        const locals = this.engineProgram?.facts.engineLocals;
+        if (!locals || !scope) return undefined;
+        for (const candidate of locals) {
+            if (scope.function.locals.includes(candidate)) return candidate;
+        }
+        return undefined;
+    }
+
     private engineReference(engine: IrLocal, scope: Scope | undefined): string {
+        const local = this.scopedEngineLocal(scope) ?? engine;
         if (
-            !scope?.function.locals.includes(engine) ||
+            !scope?.function.locals.includes(local) ||
             this.engineBlock === "closed"
         )
             return `(*${STORED_ENGINE_HANDLE_CPP})`;
         // A realm application's engine is owned (`std::shared_ptr<bbl::Engine>`).
         return this.engineProgram?.facts.realm
-            ? `(*${this.localName(engine)})`
-            : this.localName(engine);
+            ? `(*${this.localName(local)})`
+            : this.localName(local);
     }
 
     /**
@@ -1422,8 +1451,9 @@ class ProgramEmitter {
         scope: Scope | undefined,
         node: ts.Node,
     ): string {
-        return scope?.function.locals.includes(engine)
-            ? `&${this.hostEngineReference(engine, scope, node)}`
+        const local = this.scopedEngineLocal(scope) ?? engine;
+        return scope?.function.locals.includes(local)
+            ? `&${this.hostEngineReference(local, scope, node)}`
             : `(${STORED_ENGINE_HANDLE_CPP}.weak_key().expired() ? nullptr : &*${STORED_ENGINE_HANDLE_CPP})`;
     }
 
@@ -1436,12 +1466,13 @@ class ProgramEmitter {
         scope: Scope | undefined,
         node: ts.Node,
     ): string {
-        if (scope?.function.locals.includes(engine) && !this.engineDeclared)
+        const local = this.scopedEngineLocal(scope) ?? engine;
+        if (scope?.function.locals.includes(local) && !this.engineDeclared)
             return refuseEngine(
                 node,
                 "A host operation before the program's createEngine runs is not spelled.",
             );
-        return this.engineReference(engine, scope);
+        return this.engineReference(local, scope);
     }
 
     /**
@@ -2027,6 +2058,69 @@ class ProgramEmitter {
                               check?: (size: string) => string,
                           ) => {
                               const spelled = spelledValue();
+                              const record = structOf(spelled.held);
+                              if (
+                                  record !== undefined &&
+                                  this.nativeStruct(record).length === count
+                              ) {
+                                  const tuple = this.temporary();
+                                  bindings.push({
+                                      expression,
+                                      statements: [
+                                          this.evaluatedOnce(
+                                              this.heldType(spelled.held),
+                                              tuple,
+                                              spelled.cpp,
+                                              { isConst: true },
+                                          ),
+                                          ...(check
+                                              ? [
+                                                    check(
+                                                        `static_cast<std::size_t>(${count})`,
+                                                    ),
+                                                ]
+                                              : []),
+                                      ],
+                                  });
+                                  return Array.from(
+                                      { length: count },
+                                      (_, index) => {
+                                          const field = this.nativeField(
+                                              record,
+                                              String(index),
+                                              expression.node,
+                                          );
+                                          return this.convert(
+                                              `${tuple}->${field.cpp}`,
+                                              field.held,
+                                              "number",
+                                              expression.node,
+                                          );
+                                      },
+                                  );
+                              }
+                              if (elementsOf(spelled.held) === "number") {
+                                  const tuple = this.temporary();
+                                  bindings.push({
+                                      expression,
+                                      statements: [
+                                          this.evaluatedOnce(
+                                              this.heldType(spelled.held),
+                                              tuple,
+                                              spelled.cpp,
+                                              { isConst: true },
+                                          ),
+                                          ...(check
+                                              ? [check(`${tuple}.size()`)]
+                                              : []),
+                                      ],
+                                  });
+                                  return Array.from(
+                                      { length: count },
+                                      (_, index) =>
+                                          `(${tuple}.size() > ${index}u ? ${tuple}[${index}u] : std::numeric_limits<double>::quiet_NaN())`,
+                                  );
+                              }
                               if (spelled.held !== "value") return undefined;
                               const tuple = this.temporary();
                               bindings.push({
@@ -2520,17 +2614,55 @@ class ProgramEmitter {
         // bound beside the tuples read lane by lane.
         const spelledCall = (bindEffects: boolean) => {
             const bindings: EngineBinding[] = [];
-            const args = expression.arguments.map((argument) => {
-                if (argument.spread)
-                    refuseEngine(
-                        argument.value.node,
-                        "A spread argument of an engine operation is not spelled.",
-                    );
-                return this.engineOperand(
-                    argument.value,
-                    scope,
-                    bindings,
-                    bindEffects,
+            const args = expression.arguments.flatMap((argument) => {
+                if (!argument.spread) {
+                    return [
+                        this.engineOperand(
+                            argument.value,
+                            scope,
+                            bindings,
+                            bindEffects,
+                        ),
+                    ];
+                }
+                const spreadType = argument.value.type;
+                if (
+                    (spreadType.flags & ts.TypeFlags.Object) !== 0 &&
+                    ((spreadType as ts.ObjectType).objectFlags &
+                        ts.ObjectFlags.Reference) !==
+                        0 &&
+                    ((spreadType as ts.TypeReference).target.objectFlags &
+                        ts.ObjectFlags.Tuple) !==
+                        0
+                ) {
+                    const elementFlags = (
+                        (spreadType as ts.TypeReference).target as ts.TupleType
+                    ).elementFlags;
+                    if (
+                        elementFlags.length > 0 &&
+                        elementFlags.every(
+                            (flag) => (flag & ts.ElementFlags.Required) !== 0,
+                        )
+                    ) {
+                        const tuple = this.engineOperand(
+                            argument.value,
+                            scope,
+                            bindings,
+                            bindEffects,
+                        );
+                        const lanes = tuple.lanes?.(elementFlags.length);
+                        if (lanes) {
+                            return lanes.map((lane) => ({
+                                cpp: lane,
+                                expression: argument.value,
+                                asNumber: () => lane,
+                            }));
+                        }
+                    }
+                }
+                refuseEngine(
+                    argument.value.node,
+                    "A spread argument of an engine operation is not spelled.",
                 );
             });
             const call = this.engine(node, scope).call(
@@ -2689,7 +2821,7 @@ class ProgramEmitter {
                 (store) =>
                     `if (${SSAO_COMPUTED_KEY_STORE.armTest(key, store.target.name)}) { ${this.engineStore(store, scope)!} }`,
             );
-            return `{ const std::string ${key} = ${this.stringOf(this.unconverted(value.target.index, scope), value.node)}; ${arms.join(" ")} }`;
+            return `{ const auto& ${key} = ${this.stringOf(this.unconverted(value.target.index, scope), value.node)}; ${arms.join(" ")} }`;
         }
         if (
             value.kind !== "assign" ||
@@ -2760,23 +2892,52 @@ class ProgramEmitter {
                 "A store on an engine object whose receiver runs code, read as a value, is not spelled yet.",
             );
         const value = this.engineOperand(expression.value, scope);
-        if (!value.handle)
-            refuseEngine(
-                node,
-                "A store on an engine object read as a value is spelled only for an engine object value.",
+        if (value.handle) {
+            const stored = this.temporary();
+            const write = this.engine(node, scope).write(
+                this.propertyObjectOperand(target.object, scope),
+                target.name,
+                { ...value, cpp: stored },
+                expression,
+                undefined,
             );
-        const stored = this.temporary();
-        const write = this.engine(node, scope).write(
-            this.propertyObjectOperand(target.object, scope),
-            target.name,
-            { ...value, cpp: stored },
-            expression,
-            undefined,
+            return {
+                cpp: `[&]() { auto ${stored} = ${value.cpp}; ${write} return ${this.convert(stored, heldHandle(value.handle), kind, node)}; }()`,
+                held: kind,
+            };
+        }
+        const spelled = this.spell(expression.value, scope);
+        if (
+            spelled.held === "boolean" ||
+            spelled.held === "number" ||
+            spelled.held === "string"
+        ) {
+            const stored = this.temporary();
+            const operand: EngineOperand = {
+                cpp: stored,
+                expression: expression.value,
+                ...(spelled.held === "boolean"
+                    ? { asBoolean: () => stored }
+                    : spelled.held === "number"
+                      ? { asNumber: () => stored }
+                      : { text: () => stored }),
+            };
+            const write = this.engine(node, scope).write(
+                this.propertyObjectOperand(target.object, scope),
+                target.name,
+                operand,
+                expression,
+                undefined,
+            );
+            return {
+                cpp: `[&]() { const auto ${stored} = ${spelled.cpp}; ${write} return ${this.convert(stored, spelled.held, kind, node)}; }()`,
+                held: kind,
+            };
+        }
+        refuseEngine(
+            node,
+            "A store on an engine object read as a value is spelled only for an engine object value.",
         );
-        return {
-            cpp: `[&]() { auto ${stored} = ${value.cpp}; ${write} return ${this.convert(stored, heldHandle(value.handle), kind, node)}; }()`,
-            held: kind,
-        };
     }
 
     /**
@@ -2893,17 +3054,26 @@ class ProgramEmitter {
         if (
             value.kind !== "call" ||
             value.callee.kind !== "method" ||
-            value.callee.name !== "set" ||
-            value.callee.receiver.kind !== "property" ||
-            !this.engineTypeOf(value.callee.receiver.object)
+            value.callee.name !== "set"
         )
             return undefined;
-        const vector = value.callee.receiver;
+        const vector = unview(value.callee.receiver);
+        if (
+            vector.kind !== "property" ||
+            !this.engineTypeOf(vector.object, true)
+        )
+            return undefined;
         // A receiver that runs code bound once before the writes (a mesh's
         // lane writes it, then marks it dirty); the operands follow it, in
         // order, in the vector's braced initializer.
         const bindings: EngineBinding[] = [];
-        const object = this.engineOperand(vector.object, scope, bindings, true);
+        const object = this.engineOperand(
+            vector.object,
+            scope,
+            bindings,
+            true,
+            true,
+        );
         const [only] = value.arguments;
         const statements = this.engine(value.node, scope).vectorSet(
             object,
@@ -3459,7 +3629,7 @@ class ProgramEmitter {
         return (
             local.captured &&
             !this.globals.has(local) &&
-            local !== this.engineProgram?.facts.engineLocal &&
+            !this.isEngineLocal(local) &&
             !this.capturedValue(local)
         );
     }
@@ -3500,7 +3670,7 @@ class ProgramEmitter {
             local.captured &&
             !local.reassigned &&
             !this.globals.has(local) &&
-            local !== this.engineProgram?.facts.engineLocal &&
+            !this.isEngineLocal(local) &&
             handleOf(kind) === undefined &&
             initialized !== undefined &&
             this.program.functions.every(
@@ -3521,8 +3691,7 @@ class ProgramEmitter {
     private localHeld(local: IrLocal): Held {
         // The program's engine is its creation's handle, whatever type
         // holds it (a settled promise of it passed on, `Promise<T>`).
-        if (local === this.engineProgram?.facts.engineLocal)
-            return heldHandle("engine");
+        if (this.isEngineLocal(local)) return heldHandle("engine");
         const kind = this.heldOf(local);
         return kind === "void" ? "value" : kind;
     }
@@ -3530,7 +3699,7 @@ class ProgramEmitter {
     private readLocal(local: IrLocal, scope: Scope, node: ts.Node): Spelled {
         const held = this.localHeld(local);
         // The program's engine read as a value: its stored engine, set at its creation.
-        if (local === this.engineProgram?.facts.engineLocal)
+        if (this.isEngineLocal(local))
             return { cpp: STORED_ENGINE_HANDLE_CPP, held, identifier: true };
         // A realm's local holding the engine's surface canvas, whose
         // declaration went (`eraseSurfaceCanvases`): the canvas element the
@@ -4033,7 +4202,7 @@ class ProgramEmitter {
         const name = this.localName(local);
         // The program's engine is the `bbl::Engine` its creation returns, which
         // the engine's operations take by reference (`engineReference`).
-        if (local === this.engineProgram?.facts.engineLocal) {
+        if (this.isEngineLocal(local)) {
             if (!value)
                 refuseEngine(
                     local.declaration,
@@ -4616,8 +4785,7 @@ class ProgramEmitter {
                 const created =
                     statement.initializer && unview(statement.initializer);
                 const creation =
-                    local === this.engineProgram?.facts.engineLocal &&
-                    created?.kind === "await"
+                    this.isEngineLocal(local) && created?.kind === "await"
                         ? this.unconverted(created.value, scope)
                         : undefined;
                 const value = creation
@@ -4640,8 +4808,8 @@ class ProgramEmitter {
                     ];
                 return [
                     this.declaration(local, value),
-                    ...(local === this.engineProgram?.facts.engineLocal
-                        ? this.engineProgram.engineCreated
+                    ...(this.isEngineLocal(local)
+                        ? this.engineProgram!.engineCreated
                         : []),
                 ];
             }
@@ -6501,6 +6669,20 @@ class ProgramEmitter {
                         lvalue: false,
                     };
                 }
+                if (
+                    library.kind === "global" &&
+                    library.name === "document" &&
+                    target.name === "title"
+                ) {
+                    return {
+                        prelude: [],
+                        read: "bbl::ir::document_title()",
+                        write: (value) =>
+                            `bbl::ir::document_title() = ${value};`,
+                        held: "string",
+                        lvalue: true,
+                    };
+                }
                 if (library.kind === "global")
                     return refuse(
                         node,
@@ -7070,6 +7252,39 @@ class ProgramEmitter {
     ): Spelled {
         const node = expression.node;
         const target = expression.target;
+        if (
+            target.kind === "property" &&
+            this.engineTypeOf(target.object, true)
+        ) {
+            const receiver = this.propertyObjectOperand(target.object, scope);
+            const obj = this.temporary();
+            const objOperand: EngineOperand = { ...receiver, cpp: obj };
+            const read = this.engine(node, scope).read(
+                objOperand,
+                target.name,
+                expression,
+            );
+            if (read.primitive === "number") {
+                const old = this.temporary();
+                const next = this.temporary();
+                const step = expression.operator === "++" ? "+" : "-";
+                const write = this.engine(node, scope).write(
+                    objOperand,
+                    target.name,
+                    {
+                        cpp: next,
+                        expression,
+                        asNumber: () => next,
+                    },
+                    expression,
+                    undefined,
+                );
+                return {
+                    cpp: `[&]() { const auto ${obj} = ${receiver.cpp}; const double ${old} = ${read.cpp}; const double ${next} = ${old} ${step} 1.0; ${write} return ${this.convert(expression.prefix ? next : old, "number", kind, node)}; }()`,
+                    held: kind,
+                };
+            }
+        }
         const place = this.place(
             target,
             scope,
@@ -7637,6 +7852,11 @@ class ProgramEmitter {
         if (value) return value;
         const known = this.globalValues.get(name);
         if (known) return { cpp: known, held: "value" };
+        if (name.startsWith("babylon-lite#")) {
+            const exported = name.slice("babylon-lite#".length);
+            if (toneMappingExportNames().includes(exported))
+                return { cpp: stringLiteral(exported), held: "string" };
+        }
         // A host accessor (`devicePixelRatio`), the realm's current value.
         const accessor = hostAccessorCpp(
             name,
@@ -9547,16 +9767,20 @@ class ProgramEmitter {
             return optional ? presentPast(held) : held;
         };
         const stored = this.heldOf(link);
-        const as = (natural: Spelled): Spelled => ({
-            cpp: this.convert(
-                natural.cpp,
-                natural.held,
-                stored,
-                node,
-                natural.absent,
-            ),
-            held: stored,
-        });
+        const as = (natural: Spelled): Spelled => {
+            const opt = optionalOf(stored);
+            if (opt && heldEquals(natural.held, opt.value)) return natural;
+            return {
+                cpp: this.convert(
+                    natural.cpp,
+                    natural.held,
+                    stored,
+                    node,
+                    natural.absent,
+                ),
+                held: stored,
+            };
+        };
         switch (link.kind) {
             case "view":
                 return as(this.chainLink(link.value, kind, scope, statements));
@@ -9593,11 +9817,11 @@ class ProgramEmitter {
                 // engine's read of the present one.
                 // A DOM element's too (`overlay?.classList`).
                 const present =
-                    link.optional &&
+                    (link.optional || chainStops(link.object)) &&
                     (this.presentEngineTypeOf(link.object) ??
                         presentEngineHandleKind(link.object.type));
                 if (present) {
-                    const holder = object(link.object, true);
+                    const holder = object(link.object, link.optional);
                     return as(
                         this.engineResult(
                             this.engine(node, scope).read(
@@ -9972,6 +10196,14 @@ class ProgramEmitter {
                 this.engineProgram &&
                 call &&
                 this.engine(node, scope).markupQuery(call),
+            authoredMarkup: () =>
+                this.engineProgram &&
+                call &&
+                this.engine(node, scope).authoredMarkup(call),
+            selectorAlternatives: () =>
+                this.engineProgram &&
+                call &&
+                this.engine(node, scope).selectorAlternatives(call),
             packagedFetch: () =>
                 this.engineProgram &&
                 call &&
@@ -10030,7 +10262,7 @@ class ProgramEmitter {
                     const number = spelling.number(id!);
                     return {
                         cpp: this.engineProgram?.facts.realm
-                            ? `[&](bbl::Engine* engine, double id) { if (!engine || engine->stopped) bbl::ir::cancel_animation_frame(bbl::ir::Value(id)); else ${engineCancelAnimationFrameCpp("(*engine)", "id")}; }(${this.realmFrameEngine(engineLocal, scope, node)}, ${number})`
+                            ? `[&](bbl::Engine* engine, double id) { if (!engine || engine->stopped || !engine->render_function) bbl::ir::cancel_animation_frame(bbl::ir::Value(id)); else ${engineCancelAnimationFrameCpp("(*engine)", "id")}; }(${this.realmFrameEngine(engineLocal, scope, node)}, ${number})`
                             : engineCancelAnimationFrameCpp(engine, number),
                         held: "void",
                     };
@@ -10057,7 +10289,7 @@ class ProgramEmitter {
                     const value = spelling.convert(callback!, "value");
                     return {
                         cpp: this.engineProgram?.facts.realm
-                            ? `[&](bbl::Engine* engine, bbl::ir::Value callback) { return !engine || engine->stopped ? bbl::ir::request_animation_frame(callback) : static_cast<double>(${engineAnimationFrameCpp("(*engine)", "bbl::ir::frame_callback(callback)")}); }(${this.realmFrameEngine(engineLocal, scope, node)}, ${value})`
+                            ? `[&](bbl::Engine* engine, bbl::ir::Value callback) { return !engine || engine->stopped || !engine->render_function ? bbl::ir::request_animation_frame(callback) : static_cast<double>(${engineAnimationFrameCpp("(*engine)", "bbl::ir::frame_callback(callback)")}); }(${this.realmFrameEngine(engineLocal, scope, node)}, ${value})`
                             : `static_cast<double>(${engineAnimationFrameCpp(engine, `bbl::ir::frame_callback(${value})`)})`,
                         held: "number",
                     };

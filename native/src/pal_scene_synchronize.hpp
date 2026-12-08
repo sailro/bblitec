@@ -62,6 +62,19 @@ inline upstream::RenderDrawLists record_task_draw_lists(const upstream::RenderPl
     order_refreshed_render_task(task);
 #endif
     upstream::RenderDrawLists lists = upstream::build_render_task_draw_lists(plan, engine, task);
+    if (task.kind == FrameTaskKind::geometry && task.geometry.meshes) {
+        const auto& allowed = *task.geometry.meshes;
+        const auto filter_list = [&](upstream::RenderDrawList& list) {
+            list.commands.erase(std::remove_if(list.commands.begin(), list.commands.end(),
+                                               [&](const upstream::RenderDrawCommand& cmd) {
+                                                   return std::find(allowed.begin(), allowed.end(),
+                                                                    cmd.item.mesh) == allowed.end();
+                                               }),
+                                list.commands.end());
+        };
+        filter_list(lists.opaque);
+        filter_list(lists.transparent);
+    }
     if (task.record_state == FrameTaskRecordState::queued)
         task.record_state = FrameTaskRecordState::recorded;
     task.render_meshes_dirty = false;

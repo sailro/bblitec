@@ -175,6 +175,7 @@ import {
 export const TYPED_ARRAY_ELEMENTS = {
     f32: { pinned: "Float32Array" },
     u32: { pinned: "Uint32Array" },
+    i32: { pinned: "Int32Array" },
     u16: { pinned: "Uint16Array" },
     // Pixels: the `js::U8Array` the engine takes, sharing the bytes.
     u8: { pinned: "Uint8Array", engineView: "bbl::ir::u8_array" },
@@ -185,7 +186,7 @@ export type TypedArrayElement = keyof typeof TYPED_ARRAY_ELEMENTS;
 export function typedArrayElementNamed(
     name: string | undefined,
 ): TypedArrayElement | undefined {
-    for (const element of ["f32", "u32", "u16", "u8"] as const)
+    for (const element of ["f32", "u32", "i32", "u16", "u8"] as const)
         if (TYPED_ARRAY_ELEMENTS[element].pinned === name) return element;
     return undefined;
 }
@@ -650,7 +651,7 @@ export const SET_PARENT = {
     assetRoot: (engine: string, child: string, parent: string): string =>
         `bbl::set_asset_root_parent(${engine}, ${child}, ${parent})`,
     sceneNode: (engine: string, child: string, parent: string): string =>
-        `std::visit([&](const auto& node) { using Node = std::decay_t<decltype(node)>; if constexpr (std::is_same_v<Node, bbl::AssetHandle>) ${SET_PARENT.assetRoot(engine, "node", parent)}; else if constexpr (std::is_same_v<Node, bbl::MeshHandle>) ${SET_PARENT.mesh(engine, "node", parent)}; else ${SET_PARENT.transformNode(engine, "node", parent)}; }, ${child})`,
+        `std::visit([&](const auto& node) { using Node = std::decay_t<decltype(node)>; if constexpr (std::is_same_v<Node, bbl::AssetHandle>) ${SET_PARENT.assetRoot(engine, "node", parent)}; else if constexpr (std::is_same_v<Node, bbl::MeshHandle>) ${SET_PARENT.mesh(engine, "node", parent)}; else if constexpr (std::is_same_v<Node, bbl::TransformNodeHandle>) ${SET_PARENT.transformNode(engine, "node", parent)}; else throw std::logic_error("Setting a light's parent through a SceneNode is not supported."); }, ${child})`,
     /** The IR's call, by the operands' engine objects. */
     operands: (
         engine: string,
@@ -1051,7 +1052,7 @@ function physicsShapeQueryRow(name: PhysicsShapeQueryName): EngineOperation {
 export type ParentStoreChildKind = "mesh" | "transform-node" | "scene-node";
 
 /** The parents a mesh's `parent` store takes natively (`PARENT_STORE`), null aside. */
-type ParentStoreKind = "mesh" | "transform-node" | "light";
+type ParentStoreKind = "mesh" | "transform-node" | "light" | "camera";
 
 /** One `(child, parents, writer, features)` row of `PARENT_STORE`. */
 export interface ParentStoreRow {
@@ -1084,6 +1085,12 @@ const PARENT_STORE_ROWS = [
         parents: ["light"],
         writer: "set_mesh_light_parent",
         features: ["light:hierarchy", "mesh:parenting"],
+    },
+    {
+        child: "mesh",
+        parents: ["camera"],
+        writer: "upstream::set_mesh_camera_parent",
+        features: ["mesh:parenting", "mesh:world-matrix-provider"],
     },
     {
         child: "mesh",
@@ -1216,7 +1223,7 @@ export const CHILD_PUSH = {
         // transform node: another alternative throws.
         return node === "mesh"
             ? `bbl::push_mesh_child(${engine}, ${nodeCpp}, std::get<bbl::MeshHandle>(${childCpp}));`
-            : `std::visit([&](const auto& pushed) { if constexpr (std::is_same_v<std::decay_t<decltype(pushed)>, bbl::AssetHandle>) throw std::runtime_error("A transform node's children take meshes and transform nodes."); else bbl::push_transform_node_child(${engine}, ${nodeCpp}, pushed); }, ${childCpp});`;
+            : `std::visit([&](const auto& pushed) { using Node = std::decay_t<decltype(pushed)>; if constexpr (std::is_same_v<Node, bbl::MeshHandle> || std::is_same_v<Node, bbl::TransformNodeHandle>) bbl::push_transform_node_child(${engine}, ${nodeCpp}, pushed); else throw std::runtime_error("A transform node's children take meshes and transform nodes."); }, ${childCpp});`;
     },
 } as const;
 
@@ -1231,38 +1238,41 @@ const MORPH_TARGETS = {
         const elements =
             targets.elements?.() ??
             targets.fail("its targets are an array literal here.");
-        if (elements.length !== 1)
-            return targets.fail(
-                "a target list other than one target is not spelled yet.",
+        if (elements.length === 0)
+            return targets.fail("its targets list must not be empty.");
+        const rows = elements.map((target) => {
+            const names =
+                target.names ??
+                target.fail("a target is an object literal here.");
+            const other = names.find(
+                (name) => name !== "positions" && name !== "normals",
             );
-        const target = elements[0]!;
-        const names =
-            target.names ?? target.fail("a target is an object literal here.");
-        const other = names.find(
-            (name) => name !== "positions" && name !== "normals",
-        );
-        if (other !== undefined)
-            target.fail(
-                `a target's ${other} is not spelled: it holds positions and normals.`,
-            );
-        const stream = (name: string): string | undefined => {
-            const field = target.field?.(name);
-            return field && !field.isNull
-                ? (field.typedArray?.("f32", `createMorphTargets' ${name}`) ??
-                      field.fail(
-                          `a target's ${name} is a Float32Array held as a value here.`,
-                      ))
-                : undefined;
-        };
-        return `${stream("positions") ?? target.fail("a target has its positions.")}, ${stream("normals") ?? "std::vector<float>{}"}`;
+            if (other !== undefined)
+                target.fail(
+                    `a target's ${other} is not spelled: it holds positions and normals.`,
+                );
+            const stream = (name: string): string | undefined => {
+                const field = target.field?.(name);
+                return field && !field.isNull
+                    ? (field.typedArray?.(
+                          "f32",
+                          `createMorphTargets' ${name}`,
+                      ) ??
+                          field.fail(
+                              `a target's ${name} is a Float32Array held as a value here.`,
+                          ))
+                    : undefined;
+            };
+            return `bbl::MorphTargetEntry{${stream("positions") ?? target.fail("a target has its positions.")}, ${stream("normals") ?? "std::vector<float>{}"}}`;
+        });
+        return `std::vector<bbl::MorphTargetEntry>{${rows.join(", ")}}`;
     },
     weight: (weights: SpelledField): string => {
-        if (weights.isNull) return "0.0f";
-        const first = (weights.elements?.() ??
-            weights.fail("its weights are an array literal or null here."))[0];
-        return first
-            ? `static_cast<float>(${spelledNumber(first, "a weight")})`
-            : "0.0f";
+        if (weights.isNull) return "std::vector<float>{}";
+        const elements =
+            weights.elements?.() ??
+            weights.fail("its weights are an array literal or null here.");
+        return `std::vector<float>{${elements.map((w) => `static_cast<float>(${spelledNumber(w, "a weight")})`).join(", ")}}`;
     },
     attach: (engine: string, mesh: string, morph: string): string =>
         `bbl::attach_morph_targets(${engine}, ${mesh}, ${morph});`,
@@ -1619,12 +1629,14 @@ export type EngineArgument =
           readonly kind: "predicate-bag";
           readonly members: readonly string[];
           readonly eventMembers: readonly string[];
+          readonly booleanMembers?: readonly string[];
           /** An options bag naming another member refuses with this. */
           readonly refusal: string;
           readonly spell: (
               predicates: readonly (
                   { readonly cpp: string; readonly event: boolean } | undefined
               )[],
+              booleans: readonly (string | undefined)[],
           ) => string;
       }
     /**
@@ -2641,8 +2653,10 @@ const CAMERA_DEFERRAL_REFUSAL = "Unsupported camera-deferral option.";
 /** The camera control options `attachControl` passes: each deferral in `CAMERA_DEFERRALS` order, an absent one unset. */
 function cameraControlOptionsCpp(
     deferrals: readonly (string | undefined)[] = [],
+    keyboard?: string,
 ): string {
-    return `bbl::CameraControlOptions{${CAMERA_DEFERRALS.map((_, index) => deferrals[index] ?? "{}").join(", ")}}`;
+    const tail = keyboard !== undefined ? `, ${keyboard}` : "";
+    return `bbl::CameraControlOptions{${CAMERA_DEFERRALS.map((_, index) => deferrals[index] ?? "{}").join(", ")}${tail}}`;
 }
 
 /** `attachControl(camera, canvas, scene)`: the camera's pointer and keyboard controls. */
@@ -3768,7 +3782,7 @@ export function thinInstanceGpuCullingDefault(): boolean {
  */
 function physicsNodeCpp(node: string, sceneNode = false): string {
     return sceneNode
-        ? `std::visit([](const auto& held) -> bbl::upstream::PhysicsNodeRef { if constexpr (std::is_same_v<std::decay_t<decltype(held)>, bbl::AssetHandle>) throw std::logic_error("A physics node is a mesh or a transform node."); else return bbl::upstream::physics_node(held); }, ${node})`
+        ? `std::visit([](const auto& held) -> bbl::upstream::PhysicsNodeRef { using Node = std::decay_t<decltype(held)>; if constexpr (std::is_same_v<Node, bbl::MeshHandle> || std::is_same_v<Node, bbl::TransformNodeHandle>) return bbl::upstream::physics_node(held); else throw std::logic_error("A physics node is a mesh or a transform node."); }, ${node})`
         : `bbl::upstream::physics_node(${node})`;
 }
 
@@ -7003,8 +7017,9 @@ export const ENGINE_OPERATIONS = operations({
                 eventMembers: CAMERA_DEFERRALS.filter(
                     ({ takesEvent }) => takesEvent,
                 ).map(({ name }) => name),
+                booleanMembers: ["keyboard"],
                 refusal: CAMERA_DEFERRAL_REFUSAL,
-                spell: (predicates) =>
+                spell: (predicates, booleans) =>
                     cameraControlOptionsCpp(
                         CAMERA_DEFERRALS.map(({ takesEvent }, index) => {
                             const predicate = predicates[index];
@@ -7012,6 +7027,7 @@ export const ENGINE_OPERATIONS = operations({
                                 ? pointerPredicateCpp(predicate.cpp)
                                 : predicate?.cpp;
                         }),
+                        booleans[0],
                     ),
             },
         ],
@@ -9251,6 +9267,36 @@ export const ENGINE_OPERATIONS = operations({
     },
     createRenderTargetTexture: renderTargetTextureOperation(false),
     createSurfaceRenderTargetTexture: renderTargetTextureOperation(true),
+    /** Stamps a created PBR material's composition row with soft transparent shadow dithering (`recordScenePbrSoftTransparentShadow`). */
+    setPbrSoftTransparentShadow: {
+        ordered: true,
+        features: ["material:pbr"],
+        parameters: [handle("material")],
+        required: 1,
+        spell: (engine, [material]) =>
+            `bbl::set_pbr_soft_transparent_shadow(${engine}, ${material})`,
+        synchronous: true,
+    },
+    /** Stamps a Standard material for soft transparent shadow dithering on caster views. */
+    setStandardSoftTransparentShadow: {
+        ordered: true,
+        features: ["material:standard-soft-transparent-shadow"],
+        parameters: [handle("material")],
+        required: 1,
+        spell: (engine, [material]) =>
+            `bbl::set_standard_soft_transparent_shadow(${engine}, ${material})`,
+        synchronous: true,
+    },
+    /** Stamps a NodeMaterial for soft transparent shadow dithering on caster views. */
+    setNodeSoftTransparentShadow: {
+        ordered: true,
+        features: ["material:node"],
+        parameters: [handle("material")],
+        required: 1,
+        spell: (engine, [material]) =>
+            `bbl::set_node_soft_transparent_shadow(${engine}, ${material})`,
+        synchronous: true,
+    },
     /** Stamps a created PBR material's composition row with the gamma-decoded albedo (`recordScenePbrGammaAlbedo`). */
     setPbrGammaAlbedo: {
         ordered: true,
@@ -9273,6 +9319,15 @@ export const ENGINE_OPERATIONS = operations({
     },
     /** A render target alone: its descriptor prepared as `createRenderTargetTexture`'s. */
     createRenderTarget: {
+        features: ["frame-graph:resources"],
+        parameters: [{ kind: "prepared" }],
+        required: 1,
+        spell: (engine, [options]) =>
+            `bbl::create_render_target(${engine}, ${options})`,
+        result: "render-target",
+        synchronous: true,
+    },
+    createMipMappedRenderTarget: {
         features: ["frame-graph:resources"],
         parameters: [{ kind: "prepared" }],
         required: 1,
@@ -9348,6 +9403,22 @@ export const ENGINE_OPERATIONS = operations({
     },
     addTask: sceneTaskAdd(false),
     addTaskAtStart: sceneTaskAdd(true),
+    addTaskAfter: {
+        features: ["frame-graph:resources"],
+        parameters: [handle("scene"), handle("task"), handle("task")],
+        required: 3,
+        spell: (_engine, [scene, task, after]) =>
+            `bbl::add_task_after(${scene ?? ""}, ${task ?? ""}, ${after ?? ""})`,
+        synchronous: true,
+    },
+    addTaskBefore: {
+        features: ["frame-graph:resources"],
+        parameters: [handle("scene"), handle("task"), handle("task")],
+        required: 3,
+        spell: (_engine, [scene, task, before]) =>
+            `bbl::add_task_before(${scene ?? ""}, ${task ?? ""}, ${before ?? ""})`,
+        synchronous: true,
+    },
     /** Records the material it draws the mesh with (the engine reach's `addMeshToTask`). */
     addMeshToTask: {
         ordered: true,
@@ -9367,6 +9438,14 @@ export const ENGINE_OPERATIONS = operations({
         required: 2,
         spell: (engine, [task, mesh, material]) =>
             renderTaskMeshAddCpp(engine, task ?? "", mesh ?? "", material),
+        synchronous: true,
+    },
+    removeMeshFromTask: {
+        features: ["frame-graph:task-mesh-removal"],
+        parameters: [handle("task"), handle("mesh")],
+        required: 2,
+        spell: (engine, [task, mesh]) =>
+            `bbl::remove_render_task_mesh(${engine}, ${task ?? ""}, ${mesh ?? ""})`,
         synchronous: true,
     },
     /** The decoder files beside the URL become packaging inputs (`configureDecoderBase`): nothing is spelled. */
@@ -9796,9 +9875,18 @@ export const ENGINE_OPERATIONS = operations({
         spell: () => "",
         synchronous: true,
     },
-    /** A container load; one after `enableGltfCameras` takes the document's cameras (the engine reach's spelling). */
+    /** Binary glTF 2.0 scene export (`exportSceneAsGlb(scene)` -> `Blob`). */
+    exportSceneAsGlb: {
+        features: ["export:gltf", "platform:web-objects"],
+        parameters: [handle("scene")],
+        required: 1,
+        spell: (_engine, [scene]) =>
+            `bbl::ir::make_blob_bytes(bbl::export_scene_as_glb_bytes(${scene}), "model/gltf-binary")`,
+        synchronous: true,
+    },
+    /** A container load; one after `enableGltfCameras` takes the document's cameras (the engine reach's spelling), and a runtime Blob/ArrayBuffer uses `load_gltf_bytes`. */
     loadGltf: {
-        features: ["loader:gltf", "renderer:scene"],
+        features: ["renderer:scene"],
         parameters: [handle("engine"), { kind: "prepared" }],
         required: 2,
         spell: (_engine, [engine, path]) =>
@@ -9923,6 +10011,340 @@ export const ENGINE_OPERATIONS = operations({
         result: "task",
         synchronous: true,
     },
+    loadCubeTexture: {
+        features: ["texture:file"],
+        parameters: [
+            handle("engine"),
+            { kind: "prepared" },
+            { kind: "prepared" },
+        ],
+        required: 2,
+        spell: () => "",
+        result: "cube-texture",
+        synchronous: false,
+    },
+    prefilterCubeTexture: {
+        features: ["texture:prefilter-cube"],
+        parameters: [
+            handle("engine"),
+            handle("cube-texture"),
+            { kind: "prepared" },
+        ],
+        required: 2,
+        spell: (engine, [, cube]) =>
+            `bbl::prefilter_cube_texture(${engine}, ${cube ?? ""}, true)`,
+        result: "cube-texture",
+        synchronous: true,
+    },
+    createDepthPyramid: {
+        features: ["renderer:depth-pyramid"],
+        parameters: [handle("engine"), { kind: "prepared" }],
+        required: 2,
+        spell: () => "",
+        result: "depth-pyramid",
+        synchronous: true,
+    },
+    createDepthPyramidTask: {
+        ordered: true,
+        features: ["renderer:depth-pyramid", "renderer:frame-graph"],
+        parameters: [handle("engine"), handle("scene"), { kind: "prepared" }],
+        required: 3,
+        spell: () => "",
+        result: "task",
+        synchronous: true,
+    },
+    createScreenSpaceReflectionTask: {
+        ordered: true,
+        features: ["renderer:ssr", "renderer:frame-graph"],
+        parameters: [{ kind: "prepared" }, handle("engine"), handle("scene")],
+        required: 3,
+        spell: () => "",
+        result: "task",
+        synchronous: true,
+    },
+    createScreenSpaceReflectionCompositeTask: {
+        ordered: true,
+        features: ["renderer:ssr", "renderer:frame-graph"],
+        parameters: [{ kind: "prepared" }, handle("engine"), handle("scene")],
+        required: 3,
+        spell: () => "",
+        result: "task",
+        synchronous: true,
+    },
+    createGenerateMipMapsTask: {
+        ordered: true,
+        features: ["renderer:ssr", "renderer:frame-graph"],
+        parameters: [{ kind: "prepared" }, handle("engine"), handle("scene")],
+        required: 3,
+        spell: () => "",
+        result: "task",
+        synchronous: true,
+    },
+    createEnvironmentSpecularTextureDescription: {
+        inert: true,
+        features: ["renderer:ssr"],
+        parameters: [],
+        required: 0,
+        spell: () => "bbl::ir::Value()",
+        synchronous: true,
+    },
+    getStandardSpecularTexture: {
+        features: ["material:standard"],
+        parameters: [handle("material")],
+        required: 1,
+        spell: (engine, [material]) =>
+            `bbl::ir::standard_material_texture_value(${engine}, ${material ?? ""}, true)`,
+        value: true,
+        synchronous: true,
+    },
+    getStandardOpacityTexture: {
+        features: ["material:standard"],
+        parameters: [handle("material")],
+        required: 1,
+        spell: (engine, [material]) =>
+            `bbl::ir::standard_material_texture_value(${engine}, ${material ?? ""}, false)`,
+        value: true,
+        synchronous: true,
+    },
+    enableScreenSpaceReflectionReducedResolution: {
+        features: ["renderer:ssr"],
+        parameters: [handle("task")],
+        required: 1,
+        spell: (engine, [task]) =>
+            `bbl::enable_ssr_reduced_resolution(${engine}, ${task ?? ""})`,
+        result: "ssr-reduced-resolution",
+        synchronous: true,
+    },
+    enableVolumetricFog: {
+        ordered: true,
+        features: [
+            "renderer:volumetric-fog",
+            "material:pbr-linear-image-processing",
+        ],
+        parameters: [handle("scene"), handle("engine"), { kind: "prepared" }],
+        required: 3,
+        spell: () => "",
+        result: "volumetric-fog",
+        synchronous: true,
+    },
+    disposeVolumetricFog: {
+        features: ["renderer:volumetric-fog"],
+        parameters: [handle("volumetric-fog")],
+        required: 1,
+        spell: (engine, [fog]) =>
+            `bbl::dispose_volumetric_fog(${engine}, ${fog ?? ""})`,
+        synchronous: true,
+    },
+    enableVolumetricFogColorField: {
+        ordered: true,
+        features: ["renderer:volumetric-fog"],
+        parameters: [handle("volumetric-fog"), { kind: "prepared" }],
+        required: 2,
+        spell: () => "",
+        synchronous: true,
+    },
+    enableVolumetricFogEmissionField: {
+        ordered: true,
+        features: ["renderer:volumetric-fog"],
+        parameters: [handle("volumetric-fog"), { kind: "prepared" }],
+        required: 2,
+        spell: () => "",
+        synchronous: true,
+    },
+    enableVolumetricFogEnvironmentAmbient: {
+        ordered: true,
+        features: ["renderer:volumetric-fog"],
+        parameters: [handle("volumetric-fog"), { kind: "prepared" }],
+        required: 1,
+        spell: () => "",
+        result: "volumetric-fog-environment-ambient",
+        synchronous: true,
+    },
+    enableVolumetricFogFarField: {
+        ordered: true,
+        features: ["renderer:volumetric-fog"],
+        parameters: [handle("volumetric-fog"), { kind: "prepared" }],
+        required: 1,
+        spell: () => "",
+        result: "volumetric-fog-far-field",
+        synchronous: true,
+    },
+    enableVolumetricFogSelfShadowing: {
+        ordered: true,
+        features: [
+            "renderer:volumetric-fog",
+            "renderer:volumetric-fog-self-shadow",
+        ],
+        parameters: [handle("volumetric-fog"), { kind: "prepared" }],
+        required: 1,
+        spell: () => "",
+        result: "volumetric-fog-self-shadow",
+        synchronous: true,
+    },
+    enableVolumetricFogShadowControls: {
+        ordered: true,
+        features: ["renderer:volumetric-fog"],
+        parameters: [handle("volumetric-fog"), { kind: "prepared" }],
+        required: 1,
+        spell: () => "",
+        result: "volumetric-fog-shadow-controls",
+        synchronous: true,
+    },
+    enableLinearStandardMaterials: {
+        features: ["material:standard-linear"],
+        parameters: [handle("scene")],
+        required: 1,
+        spell: (_engine, [scene]) =>
+            `bbl::enable_linear_standard_materials(${scene ?? ""})`,
+        synchronous: true,
+    },
+    splitLinearSceneTasks: {
+        ordered: true,
+        features: ["frame-graph:resources", "renderer:volumetric-fog"],
+        parameters: [handle("scene"), handle("engine")],
+        required: 2,
+        spell: (_engine, [scene, engineArg]) =>
+            `bbl::split_linear_scene_tasks(${scene ?? ""}, ${engineArg ?? ""})`,
+        result: "linear-scene-tasks",
+        synchronous: true,
+    },
+    createMsaaResolveTask: {
+        ordered: true,
+        features: ["frame-graph:resources"],
+        parameters: [{ kind: "prepared" }, handle("engine"), handle("scene")],
+        required: 2,
+        spell: () => "",
+        result: "task",
+        synchronous: true,
+    },
+    createVolumetricFogDustTask: {
+        ordered: true,
+        features: ["renderer:volumetric-fog"],
+        parameters: [handle("volumetric-fog"), { kind: "prepared" }],
+        required: 1,
+        spell: () => "",
+        result: "task",
+        synchronous: true,
+    },
+    enableLightCookie: {
+        ordered: true,
+        features: [],
+        parameters: [handle("scene"), handle("light"), { kind: "prepared" }],
+        required: 3,
+        spell: () => "",
+        result: "light-cookie",
+        synchronous: true,
+    },
+    disableLightCookie: {
+        features: [],
+        parameters: [handle("scene"), handle("light-cookie")],
+        required: 2,
+        spell: (engine, [scene, cookie]) =>
+            `bbl::disable_light_cookie(${engine}, ${scene ?? ""}, ${cookie ?? ""})`,
+        synchronous: true,
+    },
+    enableSceneTransmission: {
+        features: [
+            "renderer:transmission",
+            "material:pbr-linear-image-processing",
+        ],
+        parameters: [handle("scene"), handle("engine")],
+        required: 2,
+        spell: (_engine, [scene]) =>
+            `bbl::enable_scene_transmission(${scene ?? ""})`,
+        synchronous: true,
+    },
+    createFogVolumeNoiseData: {
+        ordered: true,
+        features: ["renderer:volumetric-fog-volumes"],
+        parameters: [{ kind: "prepared" }],
+        required: 1,
+        spell: () => "",
+        value: true,
+        synchronous: true,
+    },
+    createFogVolumeDensityTexture: {
+        ordered: true,
+        features: ["renderer:volumetric-fog-volumes"],
+        parameters: [handle("engine"), { kind: "prepared" }],
+        required: 2,
+        spell: () => "",
+        result: "texture",
+        synchronous: true,
+    },
+    createFogVolume: {
+        ordered: true,
+        features: ["renderer:volumetric-fog-volumes"],
+        parameters: [{ kind: "prepared" }],
+        required: 1,
+        spell: () => "",
+        result: "fog-volume",
+        synchronous: true,
+    },
+    enableVolumetricFogVolumes: {
+        ordered: true,
+        features: [
+            "renderer:volumetric-fog",
+            "renderer:volumetric-fog-volumes",
+        ],
+        parameters: [handle("volumetric-fog"), { kind: "prepared" }],
+        required: 2,
+        spell: () => "",
+        synchronous: true,
+    },
+    enableVolumetricFogLights: {
+        ordered: true,
+        features: ["renderer:volumetric-fog", "renderer:volumetric-fog-lights"],
+        parameters: [handle("volumetric-fog"), { kind: "prepared" }],
+        required: 2,
+        spell: () => "",
+        synchronous: true,
+    },
+    enableVolumetricFogClusteredLights: {
+        ordered: true,
+        features: [
+            "renderer:volumetric-fog",
+            "renderer:volumetric-fog-clustered",
+            "light:clustered",
+        ],
+        parameters: [
+            handle("volumetric-fog"),
+            handle("clustered-light-container"),
+            { kind: "prepared" },
+        ],
+        required: 2,
+        spell: () => "",
+        synchronous: true,
+    },
+    enableVolumetricFogTransparency: {
+        ordered: true,
+        features: [
+            "renderer:volumetric-fog",
+            "renderer:volumetric-fog-transparency",
+        ],
+        parameters: [handle("volumetric-fog")],
+        required: 1,
+        spell: (engine, [fog]) =>
+            `bbl::enable_volumetric_fog_transparency(${engine}, ${fog ?? ""})`,
+        synchronous: true,
+    },
+    enablePcfReceiverPlaneBias: {
+        ordered: true,
+        features: ["shadow:pcf", "shadow:pcf-receiver-plane-bias"],
+        parameters: [handle("shadow-generator")],
+        required: 1,
+        spell: (engine, [generator]) =>
+            `bbl::enable_pcf_receiver_plane_bias(${engine}, ${generator ?? ""})`,
+        synchronous: true,
+    },
+    renderFrame: {
+        features: ["core"],
+        parameters: [handle("engine"), { kind: "number", precision: "double" }],
+        required: 2,
+        spell: (_engine, [engine, delta]) =>
+            `bbl::render_frame_step(${engine ?? ""}, ${delta ?? "0.0"})`,
+        synchronous: true,
+    },
     /** The task's half-resolution settings, installed once (`SSAO_CALLS.enabler`). */
     enableSsaoHalfResolution: {
         features: [],
@@ -9941,6 +10363,15 @@ export const ENGINE_OPERATIONS = operations({
         spell: (engine, [task]) =>
             SSAO_CALLS.enabler("motion-pruning", engine, task ?? ""),
         result: "ssao-motion-pruning",
+        synchronous: true,
+    },
+    /** Links PBR SSAO to TAA projection jitter (`SSAO_CALLS.taa`). */
+    enableSsaoTaa: {
+        features: [],
+        parameters: [handle("task"), handle("task"), handle("task")],
+        required: 3,
+        spell: (engine, [ao, geometry, taa]) =>
+            SSAO_CALLS.taa(engine, ao ?? "", geometry ?? "", taa ?? ""),
         synchronous: true,
     },
     resetSsaoTemporal: {
@@ -10645,6 +11076,19 @@ export const ENGINE_OPERATIONS = operations({
     getViewMatrix: cameraMatrixOperation("getViewMatrix"),
     getProjectionMatrix: cameraMatrixOperation("getProjectionMatrix"),
     getViewProjectionMatrix: cameraMatrixOperation("getViewProjectionMatrix"),
+    getEffectiveAspectRatio: {
+        features: [CAMERA_MATRIX_FEATURE],
+        parameters: [
+            handle("camera"),
+            { kind: "number", precision: "double" },
+            { kind: "number", precision: "double" },
+        ],
+        required: 3,
+        spell: (engine, [camera, width, height]) =>
+            `bbl::upstream::effective_aspect_ratio(${recordAt(`${engine}.cameras`, camera ?? "")}, ${width ?? "1.0"}, ${height ?? "1.0"})`,
+        primitive: "number",
+        synchronous: true,
+    },
     /** A plain value: the pin's `{ x, y, z }` record (`cameraPositionCpp`). */
     getCameraPosition: {
         features: [],
@@ -12058,7 +12502,11 @@ export const ENGINE_OPERATIONS = operations({
         features: ["mesh:visible"],
         parameters: [
             handle("mesh"),
-            { kind: "bag", spell: (visible) => visible.cpp },
+            {
+                kind: "bag",
+                spell: (visible) =>
+                    visible.boolean?.() ?? `bbl::ir::truthy(${visible.cpp})`,
+            },
         ],
         required: 2,
         spell: (engine, [node, visible]) =>
@@ -12299,9 +12747,18 @@ export const ENGINE_OPERATIONS = operations({
         value: true,
         synchronous: true,
     },
+    cloneTexture2D: {
+        features: [],
+        parameters: [handle("texture"), { kind: "prepared" }],
+        required: 2,
+        spell: (engine, [base, transform]) =>
+            `bbl::clone_texture_2d(${engine}, ${base}, ${transform})`,
+        result: "texture",
+        synchronous: true,
+    },
     /**
-     * One target's position deltas and optional normal deltas, over a
-     * vertex count, at its initial weight (`MORPH_TARGETS`); a mesh's
+     * One or more targets' position deltas and optional normal deltas, over a
+     * vertex count, at their initial weights (`MORPH_TARGETS`); a mesh's
      * `morphTargets` store attaches it.
      */
     createMorphTargets: {
@@ -12360,7 +12817,7 @@ export const ENGINE_OPERATIONS = operations({
         parameters: [
             handle("engine"),
             handle("morph-targets"),
-            { kind: "typed-array", element: "f32" },
+            { kind: "prepared" },
         ],
         required: 3,
         spell: (_engine, [engine, morph, weights]) =>
@@ -12699,6 +13156,17 @@ export function postProcessOutputTargetCpp(
     return `${recordAt(`${engine}.frame_tasks`, task)}.post_process.output_target`;
 }
 
+export function ssrOutputTargetCpp(engine: string, task: string): string {
+    return `${recordAt(`${engine}.frame_tasks`, task)}.ssr.output_target`;
+}
+
+export function ssrCompositeOutputTargetCpp(
+    engine: string,
+    task: string,
+): string {
+    return `${recordAt(`${engine}.frame_tasks`, task)}.ssr_composite.output_target`;
+}
+
 /**
  * A plain post-process effect's parameter `slot` (`postProcessParamSlot`):
  * a task recording one pass, so its parameter vector is that pass's; the
@@ -12783,12 +13251,14 @@ export const SCREEN_SPACE_TASK = {
     ): { readonly field: string; readonly value: "boolean" | "number" } =>
         setting === "enabled"
             ? { field: "enabled", value: "boolean" }
-            : SCREEN_SPACE_SCALAR_SETTINGS.includes(setting) &&
-                screenSpaceDeclaresOption(intrinsic, setting)
-              ? { field: nativeSettingName(setting), value: "number" }
-              : fail(
-                    `Screen-space task '${intrinsic}' has no settable scalar '${setting}'.`,
-                ),
+            : setting === "resetVersion"
+              ? { field: "reset_version", value: "number" }
+              : SCREEN_SPACE_SCALAR_SETTINGS.includes(setting) &&
+                  screenSpaceDeclaresOption(intrinsic, setting)
+                ? { field: nativeSettingName(setting), value: "number" }
+                : fail(
+                      `Screen-space task '${intrinsic}' has no settable scalar '${setting}'.`,
+                  ),
     settingCpp: (
         engine: string,
         task: string,
@@ -12818,7 +13288,9 @@ export function engineOperation(name: string): EngineOperation | undefined {
     if (!derivedOperations.has(name))
         derivedOperations.set(
             name,
-            postProcessEffect(name) || postProcessComposite(name)
+            postProcessEffect(name) ||
+                postProcessComposite(name) ||
+                name === "createCustomPostProcessTask"
                 ? POST_PROCESS_TASK
                 : isScreenSpaceIntrinsic(name)
                   ? SCREEN_SPACE_TASK_OPERATION
@@ -13140,8 +13612,7 @@ export const PBR_ALPHA_CUTOFF_ORDER_REFUSAL =
 /**
  * Records `setPbrAlphaCutoff` on scene-code PBR material `index`: the
  * alpha-test extension's `detect` turns a positive cutoff into
- * PBR_HAS_ALPHA_TEST. The record keeps one authored alpha mode, blend or
- * mask, so a blended material that also tests its alpha refuses.
+ * PBR_HAS_ALPHA_TEST. Both blended and opaque materials may carry a cutoff.
  */
 export function recordPbrAlphaCutoff(
     manifest: Pick<SceneManifestRecorder, "recordScenePbrAlphaCutoff">,
@@ -13151,11 +13622,7 @@ export function recordPbrAlphaCutoff(
 ): void {
     if (!Number.isFinite(cutoff))
         fail("setPbrAlphaCutoff's cutoff must be a finite number.", "cutoff");
-    if (manifest.recordScenePbrAlphaCutoff(index, cutoff).alphaBlend)
-        fail(
-            "setPbrAlphaCutoff on an alphaBlend material is not supported: the material record holds one authored alpha mode.",
-            "call",
-        );
+    manifest.recordScenePbrAlphaCutoff(index, cutoff);
 }
 
 /**

@@ -33,6 +33,7 @@ import type {
     PostProcessCompositeManifest,
     PostProcessTaskManifest,
     SceneMeshManifest,
+    VolumetricFogProgramManifest,
     SceneMeshNamePredicate,
     ScenePbrAnisotropyManifest,
     ScenePbrClearCoatManifest,
@@ -80,6 +81,7 @@ export interface SceneManifestContext extends Pick<
 interface SsaoTaskReach {
     halfResolution: boolean;
     motionPruning: boolean;
+    taa: boolean;
     /** The program-selecting settings it writes, in first-write order. */
     live: readonly SsaoLiveSetting[];
     /** A later `normalTexture` write's attachment, for a task created without one. */
@@ -172,6 +174,10 @@ export class SceneManifestRecorder {
     >();
     private dynamicSceneLights = false;
     private mutableToneMappingEnabled = false;
+    private optionalEnvironment = false;
+    private readonly volumetricFogPrograms: VolumetricFogProgramManifest[] = [];
+    private volumetricFogSelfShadowSurfaces = false;
+    private volumetricFogTransparency = false;
     private readonly sceneSpriteCustomShaders: Readonly<SpriteCustomShaderManifest>[] =
         [];
     private readonly scenePickDiscardRules: PickDiscardRuleManifest[] = [];
@@ -293,6 +299,7 @@ export class SceneManifestRecorder {
                         : {}),
                     halfResolution: reach.halfResolution,
                     motionPruning: reach.motionPruning,
+                    ...(reach.taa ? { taa: true } : {}),
                     live: SSAO_LIVE_SETTINGS.filter((setting) =>
                         reach.live.includes(setting),
                     ),
@@ -354,6 +361,16 @@ export class SceneManifestRecorder {
                 : {}),
             dynamicSceneLights: this.dynamicSceneLights,
             mutableToneMappingEnabled: this.mutableToneMappingEnabled,
+            ...(this.optionalEnvironment ? { optionalEnvironment: true } : {}),
+            ...(this.volumetricFogPrograms.length > 0
+                ? { volumetricFogPrograms: this.volumetricFogPrograms }
+                : {}),
+            ...(this.volumetricFogSelfShadowSurfaces
+                ? { volumetricFogSelfShadowSurfaces: true }
+                : {}),
+            ...(this.volumetricFogTransparency
+                ? { volumetricFogTransparency: true }
+                : {}),
             ...(this.clusteredContainer
                 ? {
                       clusteredLights: {
@@ -780,6 +797,20 @@ export class SceneManifestRecorder {
         this.sceneMaterials.recordScenePbrGammaAlbedo(index);
     }
 
+    public recordScenePbrSoftTransparentShadow(index: number): void {
+        this.sceneMaterials.recordScenePbrSoftTransparentShadow(index);
+    }
+
+    public recordNodeMaterialSoftTransparentShadow(index: number): void {
+        const material = this.reachedNodeMaterials[index];
+        if (!material) {
+            throw new Error(
+                `setNodeSoftTransparentShadow targets unknown node material ${index}.`,
+            );
+        }
+        material.softTransparentShadow = true;
+    }
+
     public recordScenePbrAlphaCutoff(
         index: number,
         cutoff: number,
@@ -893,6 +924,10 @@ export class SceneManifestRecorder {
         index: number,
     ): void {
         this.sceneMaterials.recordScenePbrEmissive(color, index);
+    }
+
+    public cloneScenePbrWithoutEmissive(index: number): void {
+        this.sceneMaterials.cloneScenePbrWithoutEmissive(index);
     }
 
     public recordScenePbrIridescence(
@@ -1071,6 +1106,11 @@ export class SceneManifestRecorder {
         return candidates?.size === 1 ? [...candidates][0] : undefined;
     }
 
+    public recordShadowGeneratorReceiverPlaneBias(index: number): void {
+        const generator = this.shadowGenerators[index];
+        if (generator) writable(generator).receiverPlaneBias = true;
+    }
+
     /** Preserve a light's position when a compile-time tuple becomes data. */
     public recordDataLightSlot(value: Value, index: number): void {
         if (!value.lightIdentity) return;
@@ -1087,6 +1127,30 @@ export class SceneManifestRecorder {
      * pin reads only `_shadowType` off each one -- so this is the pair the
      * composition needs, resolved through the record the factory made.
      */
+    public shadowGeneratorFilter(
+        index: number,
+    ): "none" | "esm" | "pcf" | "csm" {
+        const generator = this.shadowGenerators[index];
+        if (!generator) return "none";
+        if (generator.kind === "esm-directional") return "esm";
+        if (generator.kind === "csm-directional") return "csm";
+        return "pcf";
+    }
+
+    /** All shadow filter kinds recorded for a given light identity (in reach order, deduplicated). */
+    public shadowFiltersForLight(
+        lightIdentity: NonNullable<Value["lightIdentity"]>,
+    ): readonly ("esm" | "pcf" | "csm")[] {
+        const filters = new Set<"esm" | "pcf" | "csm">();
+        for (let i = 0; i < this.shadowGenerators.length; ++i) {
+            const generator = this.shadowGenerators[i];
+            if (generator?.lightIdentity !== lightIdentity) continue;
+            const f = this.shadowGeneratorFilter(i);
+            if (f !== "none") filters.add(f);
+        }
+        return [...filters];
+    }
+
     public shadowGeneratorLight(
         index: number,
         node: ts.Node,
@@ -1392,10 +1456,10 @@ export class SceneManifestRecorder {
             );
         }
         writable(identity).sceneLightIndex = index;
-        if (identity.shadowGeneratorIndex !== undefined) {
-            const generator =
-                this.shadowGenerators[identity.shadowGeneratorIndex];
-            if (generator) writable(generator).lightIndex = index;
+        for (const generator of this.shadowGenerators) {
+            if (generator.lightIdentity === identity) {
+                writable(generator).lightIndex = index;
+            }
         }
         if (this.context.engineLifecycle.engineHasStarted())
             this.dynamicSceneLights = true;
@@ -1441,6 +1505,33 @@ export class SceneManifestRecorder {
      *  callback writes can alternate it at run time. */
     public recordToneMappingEnabledMutation(): void {
         this.mutableToneMappingEnabled = true;
+    }
+
+    /** Records that `environment:ibl` may be absent at run time (conditional
+     *  branch or multi-mode app), so PBR composition emits both non-IBL and
+     *  IBL scene arms. */
+    public recordOptionalEnvironment(): void {
+        this.optionalEnvironment = true;
+    }
+
+    public recordVolumetricFogProgram(
+        spec: Omit<VolumetricFogProgramManifest, "id">,
+    ): number {
+        const existing = this.volumetricFogPrograms.find(
+            (entry) => entry.key === spec.key,
+        );
+        if (existing) return existing.id;
+        const id = this.volumetricFogPrograms.length;
+        this.volumetricFogPrograms.push({ ...spec, id });
+        return id;
+    }
+
+    public recordVolumetricFogSelfShadowSurfaces(): void {
+        this.volumetricFogSelfShadowSurfaces = true;
+    }
+
+    public recordVolumetricFogTransparency(): void {
+        this.volumetricFogTransparency = true;
     }
 
     /**
@@ -1648,6 +1739,7 @@ export class SceneManifestRecorder {
             this.ssaoReach.get(manifest.taskIndex) ?? {
                 halfResolution: false,
                 motionPruning: false,
+                taa: false,
                 live: [],
             }
         );
@@ -1666,14 +1758,16 @@ export class SceneManifestRecorder {
 
     /** An SSAO enabler the program reached for one task. */
     public recordSsaoEnabler(
-        enabler: "half-resolution" | "motion-pruning",
+        enabler: "half-resolution" | "motion-pruning" | "taa",
         manifest: SsaoTaskManifest,
     ): void {
         this.reachSsaoTask(
             manifest,
             enabler === "half-resolution"
                 ? { halfResolution: true }
-                : { motionPruning: true },
+                : enabler === "motion-pruning"
+                  ? { motionPruning: true }
+                  : { taa: true },
         );
     }
 

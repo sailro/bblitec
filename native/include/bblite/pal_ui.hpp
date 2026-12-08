@@ -126,6 +126,11 @@ js::Nullable<UiElementHandle> ui_tree_element(Engine& engine, UiElementHandle no
                                               UiTreeRead read);
 std::string ui_text_content(Engine& engine, UiElementHandle node);
 std::string ui_get_form_value(Engine& engine, UiElementHandle element);
+double ui_get_selected_index(Engine& engine, UiElementHandle element);
+std::vector<UiElementHandle> ui_select_options(Engine& engine, UiElementHandle element);
+UiElementHandle ui_create_option(Engine& engine, std::string text,
+                                 std::optional<std::string> value = std::nullopt,
+                                 bool default_selected = false, bool selected = false);
 bool ui_get_checked(Engine& engine, UiElementHandle element);
 void ui_set_checked(Engine& engine, UiElementHandle element, bool checked);
 bool ui_get_selected(Engine& engine, UiElementHandle element);

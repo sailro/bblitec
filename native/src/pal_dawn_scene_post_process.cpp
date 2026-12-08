@@ -42,7 +42,7 @@ void write_dawn_post_process_uniforms(DawnState& state, Engine& engine, TaskHand
     FrameTaskRecord& task = handle_at(engine.frame_tasks, handle);
     auto& pass = task.post_process.passes[index];
     auto& gpu = handle_at(state.post_process_tasks, handle)[index];
-    if (!gpu.uniforms || (!force && !pass.uniforms_dirty))
+    if (!gpu.uniforms || (!force && !pass.uniforms_dirty && !pass.custom_write_uniforms))
         return;
     const auto& program = state.post_process_programs[gpu.program];
     const auto extent = resolve_post_process_extent(

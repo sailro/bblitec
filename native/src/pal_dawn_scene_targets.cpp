@@ -25,12 +25,13 @@ inline namespace dawn_scene {
 #if (BBLITE_HAS_DAWN && BBLITE_HAS_PBR_RENDERER)
 WGPUTexture create_frame_texture(DawnState& state, WGPUTextureFormat format, std::uint32_t samples,
                                  std::uint32_t width, std::uint32_t height, WGPUTextureUsage usage,
-                                 std::uint32_t layers) {
+                                 std::uint32_t layers, std::uint32_t mip_levels) {
     WGPUTextureDescriptor descriptor = WGPU_TEXTURE_DESCRIPTOR_INIT;
     descriptor.usage = usage;
     descriptor.size = {width, height, layers};
     descriptor.format = format;
     descriptor.sampleCount = samples;
+    descriptor.mipLevelCount = mip_levels;
     DawnTexture texture{wgpuDeviceCreateTexture(state.device, &descriptor)};
     if (!texture)
         dawn_error("wgpuDeviceCreateTexture frame graph");
@@ -93,6 +94,10 @@ void create_frame_graph_textures(DawnState& state, const Engine& engine, std::ui
         const auto samples = task_sample_count(state, record.samples);
         const auto color_format = planned.color_format;
         if (record.has_color) {
+            const std::uint32_t color_mips =
+                (record.mipmapped && samples == 1)
+                    ? render_target_mip_level_count(target.width, target.height)
+                    : 1u;
             const auto canvas_storage =
                 canvas_resolve_uses_storage(
                     canvas_resolves[index],
@@ -113,20 +118,32 @@ void create_frame_graph_textures(DawnState& state, const Engine& engine, std::ui
                     // A task's grab loads a multisampled target's samples.
                     : record.color_binding
                           ? WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_TextureBinding
-                          : WGPUTextureUsage_RenderAttachment);
-            target.color_view = create_dawn_texture_view(target.color, nullptr,
-                                                         "wgpuTextureCreateView frame graph color");
-            if (samples == 1) {
+                          : WGPUTextureUsage_RenderAttachment,
+                1u, color_mips);
+            if (color_mips > 1u) {
+                WGPUTextureViewDescriptor mip0 = WGPU_TEXTURE_VIEW_DESCRIPTOR_INIT;
+                mip0.baseMipLevel = 0;
+                mip0.mipLevelCount = 1;
+                target.color_view = create_dawn_texture_view(
+                    target.color, &mip0, "wgpuTextureCreateView frame graph color mip 0");
                 target.sampled_color = target.color.retain();
-                target.sampled_color_view = target.color_view.retain();
+                target.sampled_color_view = create_dawn_texture_view(
+                    target.color, nullptr, "wgpuTextureCreateView frame graph color full mips");
             } else {
-                target.sampled_color = create_frame_texture(
-                    state, color_format, 1, target.width, target.height,
-                    WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_TextureBinding |
-                        WGPUTextureUsage_CopySrc);
-                target.sampled_color_view =
-                    create_dawn_texture_view(target.sampled_color, nullptr,
-                                             "wgpuTextureCreateView frame graph sampled color");
+                target.color_view = create_dawn_texture_view(
+                    target.color, nullptr, "wgpuTextureCreateView frame graph color");
+                if (samples == 1) {
+                    target.sampled_color = target.color.retain();
+                    target.sampled_color_view = target.color_view.retain();
+                } else {
+                    target.sampled_color = create_frame_texture(
+                        state, color_format, 1, target.width, target.height,
+                        WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_TextureBinding |
+                            WGPUTextureUsage_CopySrc);
+                    target.sampled_color_view =
+                        create_dawn_texture_view(target.sampled_color, nullptr,
+                                                 "wgpuTextureCreateView frame graph sampled color");
+                }
             }
         }
         if (record.has_depth) {
@@ -445,7 +462,9 @@ void encode_transmission_grab(DawnState& state, WGPUCommandEncoder encoder) {
 }
 
 void encode_image_processing(DawnState& state, WGPUCommandEncoder encoder,
-                             WGPUTextureView surface_view, const Scene& scene) {
+                             WGPUTextureView surface_view, const Scene& scene,
+                             WGPUTextureView source_color_view,
+                             const WGPUPassTimestampWrites* timestamp_writes) {
     if (!state.image_processing_pipeline) {
         state.image_processing_module = load_wgsl_module(
             state, state.multisampled() ? "image-processing.frag" : "image-processing-single.frag");
@@ -465,7 +484,32 @@ void encode_image_processing(DawnState& state, WGPUCommandEncoder encoder,
         }
         state.image_processing_params = create_buffer(state, WGPUBufferUsage_Uniform, nullptr, 16);
     }
-    if (!state.image_processing_group) {
+    const WGPUTextureView input_view =
+        source_color_view ? source_color_view : state.msaa_color_view;
+    DawnBindGroup transient_group{};
+    WGPUBindGroup active_group = nullptr;
+    if (input_view == state.msaa_color_view) {
+        if (!state.image_processing_group) {
+            DawnBindGroupLayout layout{
+                wgpuRenderPipelineGetBindGroupLayout(state.image_processing_pipeline, 0)};
+            std::array<WGPUBindGroupEntry, 2> entries{};
+            entries[0] = WGPU_BIND_GROUP_ENTRY_INIT;
+            entries[0].binding = 0;
+            entries[0].buffer = state.image_processing_params;
+            entries[0].size = 16;
+            entries[1] = WGPU_BIND_GROUP_ENTRY_INIT;
+            entries[1].binding = 1;
+            entries[1].textureView = state.msaa_color_view;
+            WGPUBindGroupDescriptor bind_descriptor = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
+            bind_descriptor.layout = layout;
+            bind_descriptor.entryCount = entries.size();
+            bind_descriptor.entries = entries.data();
+            state.image_processing_group =
+                wgpuDeviceCreateBindGroup(state.device, &bind_descriptor);
+            layout.reset();
+        }
+        active_group = state.image_processing_group;
+    } else {
         DawnBindGroupLayout layout{
             wgpuRenderPipelineGetBindGroupLayout(state.image_processing_pipeline, 0)};
         std::array<WGPUBindGroupEntry, 2> entries{};
@@ -475,13 +519,14 @@ void encode_image_processing(DawnState& state, WGPUCommandEncoder encoder,
         entries[0].size = 16;
         entries[1] = WGPU_BIND_GROUP_ENTRY_INIT;
         entries[1].binding = 1;
-        entries[1].textureView = state.msaa_color_view;
+        entries[1].textureView = input_view;
         WGPUBindGroupDescriptor bind_descriptor = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
         bind_descriptor.layout = layout;
         bind_descriptor.entryCount = entries.size();
         bind_descriptor.entries = entries.data();
-        state.image_processing_group = wgpuDeviceCreateBindGroup(state.device, &bind_descriptor);
+        transient_group = DawnBindGroup{wgpuDeviceCreateBindGroup(state.device, &bind_descriptor)};
         layout.reset();
+        active_group = transient_group;
     }
     const std::array<float, 4> params{
         scene.environment.exposure,
@@ -504,9 +549,10 @@ void encode_image_processing(DawnState& state, WGPUCommandEncoder encoder,
     WGPURenderPassDescriptor pass_descriptor = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
     pass_descriptor.colorAttachmentCount = 1;
     pass_descriptor.colorAttachments = &color_attachment;
+    pass_descriptor.timestampWrites = timestamp_writes;
     DawnRenderPass pass{wgpuCommandEncoderBeginRenderPass(encoder, &pass_descriptor)};
     wgpuRenderPassEncoderSetPipeline(pass, state.image_processing_pipeline);
-    wgpuRenderPassEncoderSetBindGroup(pass, 0, state.image_processing_group, 0, nullptr);
+    wgpuRenderPassEncoderSetBindGroup(pass, 0, active_group, 0, nullptr);
     count_gpu_draw(wgpuRenderPassEncoderDraw, pass, 3, 1, 0, 0);
     wgpuRenderPassEncoderEnd(pass);
     pass.reset();
@@ -1002,6 +1048,8 @@ void recreate_dawn_scene_targets(DawnState& state, const Scene& scene, std::uint
         wgpuBindGroupRelease(state.image_processing_group);
         state.image_processing_group = nullptr;
     }
+    if (state.depth_only_view)
+        wgpuTextureViewRelease(state.depth_only_view);
     if (state.depth_view)
         wgpuTextureViewRelease(state.depth_view);
     if (state.depth)
@@ -1011,27 +1059,36 @@ void recreate_dawn_scene_targets(DawnState& state, const Scene& scene, std::uint
     }
     if (state.msaa_color)
         wgpuTextureRelease(state.msaa_color);
+    state.depth_only_view = nullptr;
     state.depth_view = nullptr;
     state.depth = nullptr;
     state.msaa_color_view = nullptr;
     state.msaa_color = nullptr;
 
     WGPUTextureDescriptor color_descriptor = WGPU_TEXTURE_DESCRIPTOR_INIT;
-    color_descriptor.usage = scene.transmission_enabled ? WGPUTextureUsage_RenderAttachment |
-                                                              WGPUTextureUsage_TextureBinding
-                                                        : WGPUTextureUsage_RenderAttachment;
+    color_descriptor.usage =
+        scene.linear_scene_color_enabled()
+            ? WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_TextureBinding
+            : WGPUTextureUsage_RenderAttachment;
     color_descriptor.size = {width, height, 1};
     color_descriptor.format = state.frame_color_format;
     color_descriptor.sampleCount = state.sample_count;
     state.msaa_color = wgpuDeviceCreateTexture(state.device, &color_descriptor);
     state.msaa_color_view = create_dawn_texture_view(state.msaa_color, nullptr);
     WGPUTextureDescriptor depth_descriptor = WGPU_TEXTURE_DESCRIPTOR_INIT;
-    depth_descriptor.usage = WGPUTextureUsage_RenderAttachment;
+    depth_descriptor.usage = scene.volumetric_fog.has_value() ? WGPUTextureUsage_RenderAttachment |
+                                                                    WGPUTextureUsage_TextureBinding
+                                                              : WGPUTextureUsage_RenderAttachment;
     depth_descriptor.size = {width, height, 1};
     depth_descriptor.format = WGPUTextureFormat_Depth24PlusStencil8;
     depth_descriptor.sampleCount = state.sample_count;
     state.depth = wgpuDeviceCreateTexture(state.device, &depth_descriptor);
     state.depth_view = create_dawn_texture_view(state.depth, nullptr);
+    if (scene.volumetric_fog.has_value()) {
+        WGPUTextureViewDescriptor depth_only_desc = WGPU_TEXTURE_VIEW_DESCRIPTOR_INIT;
+        depth_only_desc.aspect = WGPUTextureAspect_DepthOnly;
+        state.depth_only_view = create_dawn_texture_view(state.depth, &depth_only_desc);
+    }
     if (!state.msaa_color || !state.msaa_color_view || !state.depth || !state.depth_view) {
         dawn_error("resizable frame target creation failed.");
     }

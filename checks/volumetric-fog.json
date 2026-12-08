@@ -1,0 +1,18 @@
+{
+  "scene": "volumetric-fog",
+  "notes": "Volumetric Fog demo at the golden pose (frame 180): toggling Fog: On removes volumetric light shafts and haze; toggling Fog shadows: On disables volumetric shadow occlusion. gpuDebug is false because SDL_gpu.c:1275 rejects GRAPHICS_STORAGE_READ on MSAA depth textures in debug mode.",
+  "gpuDebug": false,
+  "capture": false,
+  "timeoutMs": 120000,
+  "phases": [
+    { "id": "baseline", "frame": 180 },
+    { "id": "fog-off", "frame": 180, "tape": ["-*120", "UiClick@100:207"] },
+    { "id": "shadows-off", "frame": 180, "tape": ["-*120", "UiClick@100:238"] }
+  ],
+  "expect": [
+    { "kind": "golden-mad", "phase": "baseline", "max": 0.2, "foregroundMax": 0.2 },
+    { "kind": "image-mad", "phase": "fog-off", "vs": "baseline", "changedPixelsMin": 100000, "notes": "disabling volumetric fog removes the golden sun shafts and haze across the cloister" },
+    { "kind": "image-mad", "phase": "shadows-off", "vs": "baseline", "changedPixelsMin": 100000, "notes": "disabling fog shadows removes the shadow occlusion carving the light shafts" },
+    { "kind": "backends-agree", "phase": "*", "imageMad": 0.01 }
+  ]
+}

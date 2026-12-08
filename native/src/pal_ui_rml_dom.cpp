@@ -4,6 +4,43 @@
 
 namespace bbl {
 
+namespace {
+
+bool inner_rml_can_match(const std::string& markup,
+                         const std::vector<std::vector<UiSelectorStep>>& selectors) {
+    const std::string lower_markup = js::string_lower(markup);
+    for (const auto& sequence : selectors) {
+        if (sequence.empty())
+            return true;
+        bool sequence_possible = true;
+        for (const auto& test : sequence.back().tests) {
+            if (test.kind == UiSelectorTestKind::Tag) {
+                if (lower_markup.find('<' + js::string_lower(test.name)) == std::string::npos) {
+                    sequence_possible = false;
+                    break;
+                }
+            } else if (test.kind == UiSelectorTestKind::Id ||
+                       test.kind == UiSelectorTestKind::Class) {
+                if (markup.find(test.name) == std::string::npos) {
+                    sequence_possible = false;
+                    break;
+                }
+            } else if (test.kind == UiSelectorTestKind::Attribute ||
+                       test.kind == UiSelectorTestKind::Equals) {
+                if (lower_markup.find(js::string_lower(test.name)) == std::string::npos) {
+                    sequence_possible = false;
+                    break;
+                }
+            }
+        }
+        if (sequence_possible)
+            return true;
+    }
+    return false;
+}
+
+} // namespace
+
 js::Array<UiElementHandle>
 ui_query_elements(Engine& engine, UiElementHandle root,
                   const std::vector<std::vector<UiSelectorStep>>& selectors, UiQueryMode mode) {
@@ -46,6 +83,11 @@ ui_query_elements(Engine& engine, UiElementHandle root,
         }
     } else {
         const auto visit = [&](const auto& self, UiElementHandle parent) -> bool {
+            if (parent != RetainedUiSelectorTree::document) {
+                const auto& record = ui_element(engine, parent);
+                if (!record.inner_rml.empty() && !inner_rml_can_match(record.inner_rml, selectors))
+                    return false;
+            }
             for (std::size_t index = 0; index < tree.child_count(parent); ++index) {
                 const auto candidate = tree.child(parent, index);
                 if (accept(candidate) || self(self, candidate))
@@ -598,6 +640,45 @@ std::string ui_get_form_value(Engine& engine, UiElementHandle element) {
     return value != record.attributes.end()                     ? value->second
            : record.tag == "textarea" || record.tag == "option" ? record.text
                                                                 : std::string{};
+}
+
+double ui_get_selected_index(Engine& engine, UiElementHandle element) {
+    const auto& record = ui_element(engine, element);
+    if (record.tag != "select")
+        return -1.0;
+    std::int32_t index = 0;
+    for (const auto child : record.children) {
+        if (ui_element(engine, child).tag == "option") {
+            if (ui_get_selected(engine, child))
+                return static_cast<double>(index);
+            ++index;
+        }
+    }
+    return -1.0;
+}
+
+std::vector<UiElementHandle> ui_select_options(Engine& engine, UiElementHandle element) {
+    const auto& record = ui_element(engine, element);
+    std::vector<UiElementHandle> out;
+    if (record.tag != "select")
+        return out;
+    for (const auto child : record.children) {
+        if (ui_element(engine, child).tag == "option")
+            out.push_back(child);
+    }
+    return out;
+}
+
+UiElementHandle ui_create_option(Engine& engine, std::string text, std::optional<std::string> value,
+                                 bool default_selected, bool selected) {
+    const UiElementHandle option = ui_create_element(engine, "option");
+    if (!text.empty())
+        ui_set_text(engine, option, std::move(text));
+    if (value)
+        ui_set_attribute(engine, option, "value", std::move(*value));
+    if (default_selected || selected)
+        ui_set_selected(engine, option, true);
+    return option;
 }
 
 bool ui_get_checked(Engine& engine, UiElementHandle element) {

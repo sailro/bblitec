@@ -1019,7 +1019,7 @@ struct BakedSystem {
     double cell_height_px{};
     std::size_t particle_count{};
     ParticleRenderColumns render_columns{};
-    std::span<const std::uint16_t> cells{};
+    std::span<const std::int32_t> cells{};
     bool has_cells{};
 };
 
@@ -1510,7 +1510,7 @@ void register_node_particle_set_2d(
         return {
             header: `
 void set_frozen_node_particle_sheet(
-    int set, int system, double width, double height, bbl::js::U16Array cells);
+    int set, int system, double width, double height, bbl::js::I32Array cells);
 double node_particle_frozen_capacity(int set, int system);
 double node_particle_frozen_alive(int set, int system);
 bbl::js::Nullable<double> node_particle_frozen_column(
@@ -1556,7 +1556,7 @@ struct FrozenSystem {
     bool has_sheet = false;
     double cell_width = 0;
     double cell_height = 0;
-    bbl::js::U16Array cells;
+    bbl::js::I32Array cells;
     const FrozenRuntime* runtime = nullptr;
 };
 
@@ -1661,7 +1661,7 @@ void register_retained_frozen_node_particle_set_2d(
 `,
             publicFunctions: `
 void set_frozen_node_particle_sheet(
-    int set, int system, double width, double height, bbl::js::U16Array cells) {
+    int set, int system, double width, double height, bbl::js::I32Array cells) {
     FrozenSystem* state = frozen_system(set, system);
     if (!state) throw std::runtime_error("No observed frozen particle buffer.");
     state->has_sheet = true;
@@ -1744,15 +1744,24 @@ void write_node_particle_column(int set, int system, const char* column, double 
             "registerNodeParticleSet",
             "the native registrar restates a per-system body",
             [
+                "if statement",
                 "variable statement",
                 "expression statement",
                 "if statement",
                 "if statement",
                 "if statement",
+                "variable statement",
                 "expression statement",
             ],
         );
-        const [, attach, list, add, start, frame] = loop.statement.statements;
+        const [disposedGuard, , attach, list, add, start, tickDecl, frame] =
+            loop.statement.statements;
+        this.context.assertStatementShapes(
+            loop,
+            [disposedGuard!],
+            "if (system._disposed) { continue; }",
+            "particle scene disposed skip",
+        );
         // The scene's particle discovery list is read only by
         // getParticleSystems, which has no compiler route.
         this.context.assertAccessedOnlyIn("_particleSystems", [
@@ -1809,15 +1818,47 @@ void write_node_particle_column(int set, int system, const char* column, double 
             "startParticleSystem(system)",
             "particle scene start",
         );
+        const tickInit = this.context.variableInitializer([tickDecl!], "tick");
+        this.context.assertExpressionShape(
+            tickInit,
+            `(deltaMs: number): void => {
+                if (!system._disposed) {
+                    const ratio = deltaMs > 0 ? deltaMs / FRAME_MS : 1;
+                    animateParticleSystem(system, ratio);
+                }
+                if (system._started && !system._disposed) {
+                    syncParticleBillboard(system, billboard);
+                } else {
+                    clearBillboardSprites(billboard);
+                }
+                if (system._disposed) {
+                    queueMicrotask(() => {
+                        const ticks = scene._beforeRender;
+                        const tickIndex = ticks.indexOf(tick);
+                        if (tickIndex < 0) {
+                            return;
+                        }
+                        ticks.splice(tickIndex, 1);
+                        const systems = scene._particleSystems;
+                        const systemIndex = systems ? systems.indexOf(system) : -1;
+                        if (systemIndex >= 0) {
+                            systems.splice(systemIndex, 1);
+                        }
+                        removeBillboardSystemFromScene(scene, billboard);
+                    });
+                }
+            }`,
+            "particle scene frame tick",
+        );
         this.context.assertExpressionShape(
             (frame as ts.ExpressionStatement).expression,
-            "scene._beforeRender.push((deltaMs) => { const ratio = deltaMs > 0 ? deltaMs / FRAME_MS : 1; animateParticleSystem(system, ratio); syncParticleBillboard(system, billboard); })",
+            "scene._beforeRender.push(tick)",
             "particle scene frame callback",
         );
         const rows = systems.map((entry) => {
             const system = lowered.get(nodeParticleKey(entry.bake))!;
             const ops = `NativeParticleOps<${system.namespace}::state>`;
-            return `    {${entry.bake.set}, ${entry.bake.system}, &${ops}::init, &${ops}::start, &${ops}::stop, &${ops}::animate, &${ops}::scalar, &${ops}::alive, &${ops}::capacity, &${ops}::sync},`;
+            return `    {${entry.bake.set}, ${entry.bake.system}, &${ops}::init, &${ops}::start, &${ops}::stop, &${ops}::animate, &${ops}::scalar, &${ops}::alive, &${ops}::capacity, &${ops}::started, &${ops}::disposed, &${ops}::sync},`;
         });
         return {
             header: `
@@ -1836,7 +1877,7 @@ double native_node_particle_capacity(int set, int system);
 template <typename State>
 void sync_native_particle_billboard(Engine& engine, BillboardSystemHandle billboard, const State& state) {
     sync_particle_billboard(engine, billboard, state.alive,
-        ${particleRenderColumnsCpp("state")}, std::span<const std::uint16_t>{}, false);
+        ${particleRenderColumnsCpp("state")}, std::span<const std::int32_t>{}, false);
 }
 
 /** One system's operations, over the state its namespace's accessor owns. */
@@ -1860,6 +1901,8 @@ struct NativeParticleOps {
     }
     static double alive() { return state().alive; }
     static double capacity() { return state().capacity; }
+    static bool started() { return state().started; }
+    static bool disposed() { return state().disposed; }
     static void sync(Engine& engine, BillboardSystemHandle billboard) {
         sync_native_particle_billboard(engine, billboard, state());
     }
@@ -1875,6 +1918,8 @@ struct NativeParticleSystem {
     void (*scalar)(const char*, double);
     double (*alive)();
     double (*capacity)();
+    bool (*started)();
+    bool (*disposed)();
     void (*sync)(Engine&, BillboardSystemHandle);
 };
 const NativeParticleSystem native_particle_systems[] = {
@@ -1896,13 +1941,20 @@ void register_node_particle_set(Engine& engine, Scene& scene, int request) {
     for (const RegisteredSystem& entry : registered_systems) {
         if (entry.request != request) continue;
         const auto& system = native_particle_system(entry.set_index, entry.system_index);
+        if (system.disposed()) continue;
         const BillboardSystemHandle billboard = create_node_particle_billboard(engine, entry.set_index, entry.system_index);
         add_billboard_system(scene, billboard);
         if (entry.auto_start) system.start();
         scene.before_render.push_back([&engine, billboard, system = &system](double delta_ms) {
-            const double ratio = delta_ms > 0 ? delta_ms / ${frameMs} : 1.0;
-            system->animate(ratio);
-            system->sync(engine, billboard);
+            if (!system->disposed()) {
+                const double ratio = delta_ms > 0 ? delta_ms / ${frameMs} : 1.0;
+                system->animate(ratio);
+            }
+            if (system->started() && !system->disposed()) {
+                system->sync(engine, billboard);
+            } else {
+                clear_billboard_sprites(engine, billboard);
+            }
         });
     }
 }
@@ -2031,7 +2083,7 @@ void sync_live_bridge(Engine& engine, const LiveMapping& mapping, const State& s
     const SpriteAtlasRecord& atlas = ${recordAt("engine.sprite_atlases", "layer.atlas")};
     sync_particle_sprite_2d_bridge(layer, atlas, mapping.row->pixels_per_unit,
         {mapping.origin_x, mapping.origin_y}, mapping.row->y_sign < 0,
-        state.alive, ${particleRenderColumnsCpp("state")}, std::span<const std::uint16_t>{}, false);
+        state.alive, ${particleRenderColumnsCpp("state")}, std::span<const std::int32_t>{}, false);
 }
 
 /**
@@ -2343,9 +2395,9 @@ function particleColumnsCpp(
         : [];
     const cells = cppArrayDeclaration(
         `sprite_${index}_cells`,
-        "std::uint16_t",
+        "std::int32_t",
         bake.frames ?? [],
-        (value) => `${value}u`,
+        (value) => `${value}`,
         undefined,
         "span",
     );

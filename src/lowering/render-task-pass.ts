@@ -95,9 +95,9 @@ export function renderTaskPassCpp(context: LoweringContext): string {
         renderTaskModule,
         "executePass",
     );
-    const body = context.functionDeclaration(
+    const passState = context.functionDeclaration(
         renderTaskModule,
-        "executePassBody",
+        "setTaskPassState",
     );
     const camera = context.variableInitializer(prepare.declaration, "camera");
     context.assertExpressionShape(
@@ -105,17 +105,18 @@ export function renderTaskPassCpp(context: LoweringContext): string {
         "task.scene as SceneContext",
         "prepareRenderTaskPass scene",
     );
-    // `executePassBody` sets the viewport from the same resolution over its
-    // own aliases of the task's config and scene.
+    // `setTaskPassState` sets the viewport from the same resolution over its
+    // own alias of the task's config and scene.
     context.assertExpressionShape(
-        context.variableInitializer(body.declaration, "camera"),
-        "cfg.cam ?? scene.camera",
-        "executePassBody camera",
+        context.variableInitializer(passState.declaration, "cfg"),
+        "task._config",
+        "setTaskPassState config",
     );
     context.assertExpressionShape(
-        context.variableInitializer(body.declaration, "cfg"),
-        "task._config",
-        "executePassBody config",
+        context.callExpression(passState.declaration, "_applyCameraViewport")
+            .arguments[1]!,
+        "cfg.cam ?? task.scene.camera",
+        "setTaskPassState camera",
     );
     context.assertExpressionShape(
         context.variableInitializer(execute.declaration, "cfg"),

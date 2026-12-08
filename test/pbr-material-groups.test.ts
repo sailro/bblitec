@@ -403,13 +403,15 @@ function sourceOracle(
         ${declaration(lights, "writeMeshLightSelection")}
         const getPackedSingleLightType = () => { throw new Error("The scenarios add no lights."); };
         const _computePbrMaterialFeatures = () => { throw new Error("Every scenario material carries its features."); };
+        const peekFeatures = ${context.variableInitializer(context.sourceFile(pbrModule), "peekFeatures").getText()};
         ${declaration(pbrModule, "_neededLightPath")}
         ${declaration(pbrModule, "lazyCapsWidening")}
         const _lateCleanup = undefined;
         const retireGpuResources = (_engine, callback) => callback();
         ${declaration("src/scene/mesh-scene-registry.ts", "enqueueMaterialSwap")}
-        ${declaration("src/scene/scene-material-swap.ts", "processMaterialSwaps")}
-        ${["A", "B", "C", "X", "moveRuntimeMeshToGroup"].map((name) => declaration(runtimeModule, name)).join("\n")}
+        ${pinnedModuleSource(context, "src/scene/scene-material-swap.ts")}
+        ${["A", "B", "C", "moveRuntimeMeshToGroup"].map((name) => declaration(runtimeModule, name)).join("\n")}
+        ${declaration("src/scene/scene-runtime-build-hooks.ts", "X")}
         ${declaration("src/mesh/thin-instance.ts", "buildRuntimeThinMesh")}
         ${sceneContextSource(context)}
         ${declaration(sceneModule, "buildScene")}
@@ -741,8 +743,8 @@ test("PBR group lowering refuses unrepresented membership and dispatch changes",
             lowerPbrMaterialGroups(
                 doctoredContext(
                     "src/scene/scene-runtime-mesh-build.ts",
-                    "chain = A(scene, pair ? entry[1] : mesh.material, mesh, chain)",
-                    "chain = A(scene, pair ? entry[1] : mesh.material, otherMesh, chain)",
+                    "chain = A(scene, material, mesh, chain)",
+                    "chain = A(scene, material, otherMesh, chain)",
                 ),
             ),
         /dispatch order|changed/,

@@ -66,9 +66,14 @@ export function linkedPortNotices(request: NoticeRequest): PortNotice[] {
         ports.push({ name: "SDL3.txt", port: "sdl3" });
     // The features native/CMakeLists.txt links nlohmann-json for.
     if (
-        ["loader:gltf", "loader:babylon", "environment:env", "data:json"].some(
-            has,
-        )
+        [
+            "export:gltf",
+            "loader:gltf",
+            "loader:gltf-runtime",
+            "loader:babylon",
+            "environment:env",
+            "data:json",
+        ].some(has)
     )
         ports.push({ name: "nlohmann-json.txt", port: "nlohmann-json" });
     if (

@@ -90,6 +90,8 @@ struct ShaderPassMatrices {
      * empty for a pass that packs none.
      */
     std::optional<double> projection_aspect{};
+    /** The render task handle executing this pass, when applicable. */
+    TaskHandle task{};
 };
 
 /**

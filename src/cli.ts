@@ -41,6 +41,12 @@ import { composeComposite, composePostProcess } from "./pinned-post-process.js";
 import { composeScreenSpaceTask } from "./pinned-screen-space.js";
 import { composeSsaoTaskManifest } from "./pinned-ssao.js";
 import {
+    composeDepthPyramidShaders,
+    composePrefilterCubeShader,
+    composeSsrShaders,
+} from "./pinned-ssr.js";
+import { composeVolumetricFogProgram } from "./pinned-volumetric-fog.js";
+import {
     hostPageCompileOptions,
     isHostPagePath,
     readHostPage,
@@ -414,21 +420,23 @@ async function materializeAsset(
     const bytes = await assetBytes(source, inputPath);
     writeFileSync(
         destination,
-        asset.kind === "texture" && isKtx1(bytes)
-            ? await packageKtx1(bytes)
-            : await packageGltfLoadPlan(
-                  bytes,
-                  source,
-                  {
-                      cameras: asset.gltfCameras === true,
-                      nodeTransforms: nodes.nodeTransforms,
-                      nodeHierarchy: nodes.nodeHierarchy,
-                      boneControl,
-                      cpuGeometry,
-                      cpuTangents,
-                  },
-                  decoders,
-              ),
+        asset.kind === "binary"
+            ? bytes
+            : asset.kind === "texture" && isKtx1(bytes)
+              ? await packageKtx1(bytes)
+              : await packageGltfLoadPlan(
+                    bytes,
+                    source,
+                    {
+                        cameras: asset.gltfCameras === true,
+                        nodeTransforms: nodes.nodeTransforms,
+                        nodeHierarchy: nodes.nodeHierarchy,
+                        boneControl,
+                        cpuGeometry,
+                        cpuTangents,
+                    },
+                    decoders,
+                ),
     );
 }
 
@@ -1248,6 +1256,7 @@ async function main(): Promise<void> {
         gltfAssets,
         scenePbrMaterialIndices,
         pbrMaterialStateRows,
+        runtimeGltfPbrProfiles,
         pinnedMaterialCount,
         renderableMeshFeatures,
         meshProfiles,
@@ -1365,6 +1374,7 @@ async function main(): Promise<void> {
             composePostProcess({
                 intrinsic: task.intrinsic,
                 options: task.options,
+                ...(task.custom ? { custom: task.custom } : {}),
             }),
         ),
     );
@@ -1554,6 +1564,25 @@ async function main(): Promise<void> {
         spriteCustomShaders: result.manifest.spriteCustomShaders,
         effects: result.manifest.effects,
         ...(esmShadows.length > 0 ? { esmShadows } : {}),
+        ...(result.manifest.features.includes("renderer:depth-pyramid")
+            ? { depthPyramidShaders: await composeDepthPyramidShaders() }
+            : {}),
+        ...(result.manifest.features.includes("texture:prefilter-cube")
+            ? { prefilterCubeShader: await composePrefilterCubeShader() }
+            : {}),
+        ...(result.manifest.features.includes("renderer:ssr")
+            ? { ssrShaders: await composeSsrShaders() }
+            : {}),
+        ...(result.manifest.features.includes("renderer:volumetric-fog") &&
+        result.manifest.volumetricFogPrograms?.length
+            ? {
+                  volumetricFogPrograms: await Promise.all(
+                      result.manifest.volumetricFogPrograms.map((spec) =>
+                          composeVolumetricFogProgram(spec),
+                      ),
+                  ),
+              }
+            : {}),
         ...(splatShaderModule !== undefined ? { splatShaderModule } : {}),
         ...(splatSh !== undefined ? { splatSh } : {}),
         ...(pinnedBackgrounds.length > 0 ? { pinnedBackgrounds } : {}),
@@ -1613,6 +1642,7 @@ async function main(): Promise<void> {
         pinnedMaterialCount,
         scenePbrMaterialIndices,
         pbrMaterialStateRows,
+        runtimeGltfPbrProfiles,
         renderableMeshFeatures,
         pinnedSkeletonPalette,
         ...(meshProfiles ? { meshProfiles } : {}),

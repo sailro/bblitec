@@ -71,8 +71,10 @@ void ${descriptor.sceneNodeComponentSetter}(
             ${mesh}
         } else if constexpr (std::is_same_v<Handle, TransformNodeHandle>) {
             ${transformNode}
-        } else {
+        } else if constexpr (std::is_same_v<Handle, AssetHandle>) {
             ${asset}
+        } else {
+            throw std::runtime_error("SceneNode transform component write on a light handle is not supported.");
         }
     }, node);
 }
@@ -188,7 +190,8 @@ MeshVisibility& scene_node_visibility(Engine& engine, const SceneNodeHandle& nod
         using Handle = std::decay_t<decltype(concrete)>;
         if constexpr (std::is_same_v<Handle, MeshHandle>) return engine.meshes.at(concrete.value).visible;
         else if constexpr (std::is_same_v<Handle, TransformNodeHandle>) return engine.transform_nodes.at(concrete.value).visible;
-        else return engine.transform_nodes.at(engine.assets.at(concrete.value).root_node.value).visible;
+        else if constexpr (std::is_same_v<Handle, AssetHandle>) return engine.transform_nodes.at(engine.assets.at(concrete.value).root_node.value).visible;
+        else throw std::runtime_error("Light SceneNode has no mesh visibility.");
     }, node);
 }
 
@@ -261,6 +264,8 @@ std::size_t SceneNodeChildrenView::size() const {
             return ${recordAt("engine_->meshes", "concrete")}.children.size();
         } else if constexpr (std::is_same_v<Handle, TransformNodeHandle>) {
             return ${recordAt("engine_->transform_nodes", "concrete")}.children.size();
+        } else if constexpr (std::is_same_v<Handle, LightHandle>) {
+            return 0u;
         } else {
             const auto root = engine_->assets.at(concrete.value).root_node;
             if (root.value == invalid_handle)
@@ -275,6 +280,9 @@ SceneNodeHandle SceneNodeChildrenView::operator[](std::size_t index) const {
         using Handle = std::decay_t<decltype(concrete)>;
         if constexpr (std::is_same_v<Handle, MeshHandle>) {
             return ${recordAt("engine_->meshes", "concrete")}.children.at(index);
+        } else if constexpr (std::is_same_v<Handle, LightHandle>) {
+            (void)index;
+            throw std::out_of_range("Light SceneNode has no children.");
         } else {
             const auto root = [&]() {
                 if constexpr (std::is_same_v<Handle, TransformNodeHandle>) return concrete;
@@ -303,8 +311,10 @@ ${descriptor.cppType} scene_node_${descriptor.nativeField}(
             return ${recordAt("engine.meshes", "concrete")}.${descriptor.nativeField};
         } else if constexpr (std::is_same_v<Handle, TransformNodeHandle>) {
             return ${recordAt("engine.transform_nodes", "concrete")}.${descriptor.nativeField};
-        } else {
+        } else if constexpr (std::is_same_v<Handle, AssetHandle>) {
             ${assetRead(descriptor)}
+        } else {
+            return ${descriptor.cppType}{};
         }
     }, node);
 }
@@ -317,8 +327,10 @@ void ${descriptor.sceneNodeSetter}(
             ${meshWrite(descriptor)}
         } else if constexpr (std::is_same_v<Handle, TransformNodeHandle>) {
             ${transformNodeWrite}
-        } else {
+        } else if constexpr (std::is_same_v<Handle, AssetHandle>) {
             ${assetWrite(descriptor)}
+        } else {
+            throw std::runtime_error("SceneNode transform write on a light handle is not supported.");
         }
     }, node);
 }

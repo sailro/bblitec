@@ -202,13 +202,19 @@ export function nodeVariantsUseMorphStorage(
     return variants.some((variant) => variant.composed.morphBindings !== null);
 }
 
-/** The caster row for one variant, or the absent one. */
-function casterRow(variant: NodeVariantManifestEntry): string {
-    const caster = variant.composed.caster;
-    if (!caster) return '{false, false, "", "", 0}';
+/** One caster row (PCF or ESM) for one variant, or the absent one. */
+function casterRow(
+    variant: NodeVariantManifestEntry,
+    kind: "pcf" | "esm",
+): string {
+    const caster =
+        kind === "pcf"
+            ? variant.composed.pcfCaster
+            : variant.composed.esmCaster;
+    if (!caster) return '{false, "", "", 0}';
     const stems = nodeCasterStageStems(variant.index, caster.kind);
     return (
-        `{true, ${caster.kind === "esm"}, ` +
+        `{true, ` +
         `${stringLiteral(stems.vertexStem)}, ` +
         `${stringLiteral(stems.fragmentStem)}, ` +
         `${caster.kind === "esm" ? caster.paramsBinding : 0}}`
@@ -545,7 +551,10 @@ export function pinnedNodeVariantsHeader(
                 `${morphRow}, ` +
                 `${firstShadow}, ` +
                 `${variantShadowRows.length}, ` +
-                `${casterRow(variant)}, ${variant.composed.usesInstanceIndex}},`,
+                `${casterRow(variant, "pcf")}, ` +
+                `${casterRow(variant, "esm")}, ` +
+                `${variant.composed.softTransparentShadow}, ` +
+                `${variant.composed.usesInstanceIndex}},`,
         );
         collectEnvResources(variant.composed, envResources);
     }
@@ -590,7 +599,7 @@ export function pinnedNodeVariantsHeader(
                 `{false, 0, 0}, ` +
                 `${shadowRows.length}, ` +
                 `0, ` +
-                `{false, false, "", "", 0}, ${variant.composed.usesInstanceIndex}},`,
+                `{false, "", "", 0}, {false, "", "", 0}, false, ${variant.composed.usesInstanceIndex}},`,
         );
         return (
             `    {${variant.variantIndex}, ` +
@@ -726,7 +735,6 @@ ${cpp.table("PinnedShadowBinding", "node_shadow_bindings", shadowRows.length, `$
  */
 struct NodeVariantCaster {
     bool present;
-    bool esm;
     std::string_view vertex_stem;
     std::string_view fragment_stem;
     std::size_t params_binding;
@@ -762,8 +770,11 @@ struct NodeVariantEntry {
     /** Half-open range into the shadow-binding table above. */
     std::size_t first_shadow_binding;
     std::size_t shadow_binding_count;
-    /** The ESM caster module this graph also composed, when it casts. */
-    NodeVariantCaster caster;
+    /** The PCF and ESM caster modules this graph composed, when it casts. */
+    NodeVariantCaster pcf_caster;
+    NodeVariantCaster esm_caster;
+    /** Whether the caster modules were composed with soft-transparent-shadow dithering. */
+    bool soft_transparent_shadow;
     /** The vertex entry point reads the instance-index builtin. */
     bool uses_instance_index;
 };

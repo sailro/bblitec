@@ -207,6 +207,8 @@ export const SSAO_CALLS = {
         task: string,
     ): string =>
         `bbl::${record === "half-resolution" ? "enable_ssao_half_resolution" : "enable_ssao_motion_pruning"}(${engine}, ${task})`,
+    taa: (engine: string, ao: string, geometry: string, taa: string): string =>
+        `bbl::enable_ssao_taa(${engine}, ${ao}, ${geometry}, ${taa})`,
     resetTemporal: (engine: string, settings: string): string =>
         `bbl::upstream::reset_ssao_temporal(${ssaoRecordCpp("temporal", engine, settings)})`,
     /** `enablePbrSsao`'s promise; `materials` the list given, or `std::nullopt`. */
@@ -387,6 +389,7 @@ export function decideSsaoTask(
             : {}),
         halfResolution: false,
         motionPruning: false,
+        taa: false,
         live: [],
     };
 }

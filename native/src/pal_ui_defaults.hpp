@@ -21,11 +21,12 @@ inline constexpr std::string_view ui_user_agent_css =
     "video{object-fit:contain;}\n"
     "details,summary{display:block;}\n"
     "summary{tab-index:auto;pointer-events:auto;cursor:pointer;}\n"
-    // Chromium's inside disclosure marker: a 0.66em symbol and 0.4em before the text.
-    "details > summary:first-of-type{padding-left:1.06em;decorator:bbl-native-control-mark();}\n"
+    // Chromium's inside disclosure marker: a 0.66em symbol and 0.4em before the text,
+    // placed inside the content box by UiSummaryElement so authored padding pads around both.
+    "details > summary:first-of-type{decorator:bbl-native-control-mark();}\n"
     "summary *{focus:none;}\n"
-    "details:not([open]) > :not(summary){display:none;}\n"
-    "details:not([open]) > summary:not(:first-of-type){display:none;}\n"
+    "details:not([open]) > :not(summary){display:none !important;}\n"
+    "details:not([open]) > summary:not(:first-of-type){display:none !important;}\n"
     "ul,ol{display:block;margin:1em 0;padding-left:40px;}\n"
     "li{display:block;}\n"
     "[hidden],script{display:none;}\n"
@@ -57,15 +58,30 @@ inline constexpr std::string_view ui_user_agent_css =
     "a:where([href]){color:#0000ee;text-decoration:underline;cursor:pointer;}\n"
     "a:where([href]):where(:bbl-dark-scheme){color:#9e9eff;}\n"
     // Chromium's form-control font (docs/ui.md): the generic sans face two
-    // points under the 16px default. The line height is that face's normal
-    // ratio (Arial, 2355/2048); left unset it would inherit the document
-    // root's line-height policy.
+    // points under the 16px default, resetting line-height to normal so the
+    // face's integer line spacing applies instead of the document root's policy.
+    // Chromium's native button/number-input theme uses a 2px border box painted
+    // as a 1px outer hairline; 1px border + 1px extra padding matches both.
     "button{display:inline-block;box-sizing:border-box;"
+    "padding:2px 7px;border-width:1px;border-style:solid;border-color:#767676;"
+    "background-color:#efefef;color:#000000;"
     "font-family:sans-serif;font-size:13.333333px;font-weight:normal;"
-    "font-style:normal;line-height:1.1499;"
+    "font-style:normal;line-height:normal;"
     "text-align:center;tab-index:auto;}\n"
+    "button:where(:bbl-dark-scheme){border-color:#6b6b6b;background-color:#6b6b6b;color:#ffffff;}\n"
+    "button:disabled{background-color:rgba(239,239,239,0.4);border-color:rgba(118,118,118,0.6);"
+    "color:rgba(16,16,16,0.3);}\n"
+    "button:disabled:where(:bbl-dark-scheme){background-color:rgba(107,107,107,0.3);"
+    "border-color:rgba(107,107,107,0.3);color:rgba(255,255,255,0.3);}\n"
     // Press/release must resolve to the button, not separate label/icon nodes.
     "button *{focus:none;}\n"
+    "input[type=number]{display:inline-block;box-sizing:content-box;padding:2px 3px;"
+    "border-width:1px;border-style:solid;border-color:#767676;"
+    "background-color:#ffffff;color:#000000;font-family:sans-serif;font-size:13.333333px;"
+    "font-weight:normal;font-style:normal;line-height:normal;tab-index:auto;pointer-events:auto;}\n"
+    "input[type=number]:where(:bbl-dark-scheme){border-color:#858585;background-color:#3b3b3b;"
+    "color:#ffffff;}\n"
+    "input[type=number]:disabled{opacity:0.45;}\n"
     "input[type=checkbox]{display:inline-block;width:13px;height:13px;margin:3px 3px 3px 4px;"
     "padding:0;border-width:1px;border-style:solid;border-color:#767676;border-radius:2px;background-color:#ffffff;"
     "box-sizing:border-box;tab-index:auto;pointer-events:auto;}\n"
@@ -92,7 +108,7 @@ inline constexpr std::string_view ui_user_agent_css =
     "select{display:inline-block;box-sizing:border-box;min-width:48px;height:auto;"
     "padding:0;border-width:1px;border-style:solid;border-color:#767676;border-radius:2px;"
     "background-color:#ffffff;color:#000000;font-family:sans-serif;font-size:13.333333px;"
-    "font-weight:normal;font-style:normal;line-height:1.1499;"
+    "font-weight:normal;font-style:normal;line-height:normal;"
     "tab-index:auto;pointer-events:auto;nav-up:none;nav-down:none;}\n"
     "select:where(:bbl-dark-scheme){border-color:#858585;background-color:#3b3b3b;"
     "color:#ffffff;}\n"
@@ -145,12 +161,12 @@ inline constexpr std::string_view ui_user_agent_css =
     ":where(:bbl-dark-scheme) > scrollbarvertical sliderarrowinc,"
     ":where(:bbl-dark-scheme) > scrollbarhorizontal sliderarrowdec,"
     ":where(:bbl-dark-scheme) > scrollbarhorizontal sliderarrowinc{color:#9f9f9f;}\n"
-    ":bbl-thin-scrollbar > scrollbarvertical{width:8dp;}\n"
-    ":bbl-thin-scrollbar > scrollbarhorizontal{height:8dp;}\n"
-    ":bbl-thin-scrollbar > scrollbarvertical slidertrack{width:8dp;}\n"
-    ":bbl-thin-scrollbar > scrollbarhorizontal slidertrack{height:8dp;}\n"
-    ":bbl-thin-scrollbar > scrollbarvertical sliderbar{width:4dp;margin:0 2dp;}\n"
-    ":bbl-thin-scrollbar > scrollbarhorizontal sliderbar{height:4dp;margin:2dp 0;}\n"
+    ":bbl-thin-scrollbar > scrollbarvertical{width:10dp;}\n"
+    ":bbl-thin-scrollbar > scrollbarhorizontal{height:10dp;}\n"
+    ":bbl-thin-scrollbar > scrollbarvertical slidertrack{width:10dp;}\n"
+    ":bbl-thin-scrollbar > scrollbarhorizontal slidertrack{height:10dp;}\n"
+    ":bbl-thin-scrollbar > scrollbarvertical sliderbar{width:6dp;margin:0 2dp;}\n"
+    ":bbl-thin-scrollbar > scrollbarhorizontal sliderbar{height:6dp;margin:2dp 0;}\n"
     ":bbl-thin-scrollbar > scrollbarvertical sliderarrowdec,:bbl-thin-scrollbar > scrollbarvertical sliderarrowinc,"
     ":bbl-thin-scrollbar > scrollbarhorizontal sliderarrowdec,:bbl-thin-scrollbar > scrollbarhorizontal sliderarrowinc{width:0;height:0;}\n"
     ":bbl-hidden-scrollbar > scrollbarvertical{width:0;opacity:0;pointer-events:none;}\n"

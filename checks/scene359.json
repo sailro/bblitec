@@ -1,0 +1,16 @@
+{
+  "scene": "scene359",
+  "notes": "Frozen NPE values and math fountain (non-interactive parity fixture, no camera controls): verifies the baked sprite-sheet billboard population renders and remains identical between frames 10 and 40.",
+  "base": "fixed",
+  "env": { "BBLITE_MSAA": "1" },
+  "phases": [
+    { "id": "early", "frame": 10 },
+    { "id": "later", "frame": 40 }
+  ],
+  "expect": [
+    { "kind": "capture-path", "phase": "*", "path": "draws[pipeline=billboard].length", "equals": 1 },
+    { "kind": "capture-path", "phase": "*", "path": "draws[pipeline=billboard].instanceCount", "min": 10 },
+    { "kind": "capture-same", "phase": "later", "vs": "early", "path": "draws[pipeline=billboard].instanceCount" },
+    { "kind": "image-mad", "phase": "later", "vs": "early", "maxDiff": 0 }
+  ]
+}

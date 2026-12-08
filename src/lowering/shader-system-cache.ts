@@ -69,7 +69,7 @@ function pinnedDependencyTable(
         "Shader system dependency lookup",
     );
     const isSystem = context.functionDeclaration(
-        "src/material/shader/shader-material.ts",
+        dependencyModule,
         "_isShaderSystemUniform",
     ).declaration;
     context.assertStatementShapes(

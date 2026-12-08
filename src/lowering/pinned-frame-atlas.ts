@@ -62,13 +62,17 @@ ${Object.entries(textureFilterByPin)
     .join("\n")}
     throw std::runtime_error("Unsupported atlas texture filter.");
 }
-inline PackedAtlasTexture pack_atlas_texture([[maybe_unused]] Engine& engine, js::TypedArray<std::uint8_t> pixels,
+inline PackedAtlasTexture pack_atlas_texture([[maybe_unused]] Engine& engine, js::Nullable<js::TypedArray<std::uint8_t>> pixels,
     double width, double height, const PackedPixelsTexture2DOptions& options) {
     if (options.address_mode_u || options.address_mode_v ||
         (options.srgb && *options.srgb)) {
         throw std::runtime_error("Unsupported packed atlas texture options.");
     }
-    return {std::move(pixels), width, height,
+    js::TypedArray<std::uint8_t> bytes = pixels
+        ? std::move(*pixels)
+        : js::TypedArray<std::uint8_t>(static_cast<std::size_t>(js::to_uint32(width)) *
+                                       static_cast<std::size_t>(js::to_uint32(height)) * 4u);
+    return {std::move(bytes), width, height,
         packed_atlas_filter(js::present(options.min_filter)),
         packed_atlas_filter(js::present(options.mag_filter))};
 }

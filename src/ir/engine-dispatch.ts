@@ -36,6 +36,7 @@ export type StoreSpelling =
           readonly kind: "pbr-texture";
           readonly slot: PbrTextureSlot;
           readonly view?: true;
+          readonly clear?: true;
       }
     /** A plain post-process effect's settable option, its parameter slot. */
     | { readonly kind: "post-process-param"; readonly slot: number }
@@ -111,6 +112,30 @@ export type StoreSpelling =
           readonly record: SsaoRecord;
           readonly field: SsaoRecordField;
       }
+    /** An SSR task/reduced-resolution/composite setting, read or stored. */
+    | {
+          readonly kind: "ssr-setting";
+          readonly field: string;
+          readonly value: "boolean" | "number";
+      }
+    /** A volumetric fog or fog-extension setting, read or stored. */
+    | {
+          readonly kind: "volumetric-fog-setting";
+          readonly field: string;
+          readonly value: "boolean" | "number" | "color3";
+      }
+    /** A fog volume property, read or stored. */
+    | {
+          readonly kind: "fog-volume-setting";
+          readonly field: string;
+          readonly value:
+              | "boolean"
+              | "number"
+              | "string"
+              | "color3"
+              | "vec3"
+              | "distance-fade";
+      }
     /**
      * An SSAO task's normal input: read, or stored as none, an attachment,
      * or a choice only run time makes between one and none.
@@ -133,6 +158,8 @@ export type StoreSpelling =
     | { readonly kind: "asset-entities" }
     /** A scene node's `name`, which the engine answers (`scene_node_name_value`). */
     | { readonly kind: "scene-node-name" }
+    /** A scene node's `material`, which the engine answers (`scene_node_material_value`). */
+    | { readonly kind: "scene-node-material" }
     /** A material store a recursive walk makes only on a mesh (`recursiveMeshWalkStore`), on that mesh (`scene_node_mesh`). */
     | { readonly kind: "walked-mesh-material" }
     /** The `entities` a proven recursive fill loops over (`recursiveMeshFlattenFill`): its list filled from the container's packaged walk (`walk`, `demandMeshWalk`) in the loop's place. */
@@ -205,6 +232,11 @@ export type StoreSpelling =
           /** The engine's link navigation, run before the first link (`linkNavigationInstallCpp`). */
           readonly linkNavigation: (engine: string) => string;
       }
+    /** Dynamic querySelector selector alternatives (`stringAlternatives`). */
+    | {
+          readonly kind: "selector-alternatives";
+          readonly alternatives: readonly string[];
+      }
     /**
      * A query of an element's known markup: the lowered elements it finds,
      * in document order; where a run chooses the markup, every element of
@@ -265,12 +297,16 @@ export const STORE_SPELLING_KIND = {
     nativeParticleScalar: "native-particle-scalar",
     screenSpaceSetting: "screen-space-setting",
     ssaoSetting: "ssao-setting",
+    ssrSetting: "ssr-setting",
+    volumetricFogSetting: "volumetric-fog-setting",
+    fogVolumeSetting: "fog-volume-setting",
     ssaoNormal: "ssao-normal",
     auditedStyle: "audited-style",
     animationGroupMask: "animation-group-mask",
     areaLightEmission: "area-light-emission",
     assetEntities: "asset-entities",
     sceneNodeName: "scene-node-name",
+    sceneNodeMaterial: "scene-node-material",
     walkedMeshMaterial: "walked-mesh-material",
     meshWalkFill: "mesh-walk-fill",
     trackedLayerField: "tracked-layer-field",
@@ -284,6 +320,7 @@ export const STORE_SPELLING_KIND = {
     loweredFlat: "lowered-flat",
     authoredAlternatives: "authored-alternatives",
     markupQuery: "markup-query",
+    selectorAlternatives: "selector-alternatives",
     packagedFetch: "packaged-fetch",
     engineMsaaSamples: "engine-msaa-samples",
 } as const satisfies Record<string, StoreSpelling["kind"]>;
@@ -319,6 +356,7 @@ export const ENGINE_MEMBER_DISPATCH = {
     currentTime: "currentTime",
     diffuseTexture: "diffuseTexture",
     emissionTexture: "emissionTexture",
+    enabled: "enabled",
     entities: "entities",
     executionEnabled: "executionEnabled",
     height: "height",

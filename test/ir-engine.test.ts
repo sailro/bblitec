@@ -750,7 +750,7 @@ main().catch(console.error);
     );
     assert.match(
         cpp,
-        /\[&\]\(bbl::Engine\* engine, bbl::ir::Value callback\) \{ return !engine \|\| engine->stopped \? bbl::ir::request_animation_frame\(callback\) : static_cast<double>\(bbl::request_animation_frame\(\(\*engine\), bbl::ir::frame_callback\(callback\)\)\); \}\((?:\(stored_engine\.weak_key\(\)\.expired\(\) \? nullptr : &\*stored_engine\)|&\(\*l\d+_engine\)), /,
+        /\[&\]\(bbl::Engine\* engine, bbl::ir::Value callback\) \{ return !engine \|\| engine->stopped \|\| !engine->render_function \? bbl::ir::request_animation_frame\(callback\) : static_cast<double>\(bbl::request_animation_frame\(\(\*engine\), bbl::ir::frame_callback\(callback\)\)\); \}\((?:\(stored_engine\.weak_key\(\)\.expired\(\) \? nullptr : &\*stored_engine\)|&\(\*l\d+_engine\)), /,
     );
 });
 
@@ -4022,6 +4022,7 @@ test("splits a material helper per call site where a setter takes one call's res
                     "createBox",
                     "createPbrMaterial",
                     "setPbrEmissive",
+                    "setPbrUnlit",
                 ],
             },
         );
@@ -4042,8 +4043,19 @@ test("splits a material helper per call site where a setter takes one call's res
         emissive("setPbrEmissive(result, [0.8, 0.28, 0.08]);", ""),
         [true],
     );
-    // One call site run several times shares one record, which a setter
-    // on one of its materials would stamp for all.
+    // Conditional setPbrEmissive on a shared profile clones a non-emissive
+    // variant so both emissive and plain materials compose cleanly.
+    assert.deepEqual(
+        emissive(
+            "",
+            `for (const red of [0, 1, 2]) {
+        const made = material([red, 0, 0]);
+        if (red === 2) setPbrEmissive(made, [0.8, 0.28, 0.08]);
+    }`,
+        ),
+        [false, false, true, false],
+    );
+    // Any other setter on one of a shared profile's materials still refuses.
     assert.throws(
         () =>
             compileIrSource(
@@ -4051,12 +4063,12 @@ test("splits a material helper per call site where a setter takes one call's res
                     "",
                     `for (const red of [0, 1, 2]) {
         const made = material([red, 0, 0]);
-        if (red === 2) setPbrEmissive(made, [0.8, 0.28, 0.08]);
+        if (red === 2) setPbrUnlit(made);
     }`,
                 ),
                 { fileName: "shared-profile.ts" },
             ),
-        /setPbrEmissive on one of the PBR materials a creation at run time makes is not reached yet/,
+        /setPbrUnlit on one of the PBR materials a creation at run time makes is not reached yet/,
     );
 });
 
@@ -5023,14 +5035,17 @@ test("attaches morph targets built from a sphere's data and drives their weights
     );
     assert.match(
         cpp,
-        /bbl::create_morph_targets\(bbl::ir::typed_array<float>\(.*std::vector<float>\{\}, .*static_cast<float>\(0\.5\)\)/,
+        /bbl::create_morph_targets\(std::vector<bbl::MorphTargetEntry>\{bbl::MorphTargetEntry\{bbl::ir::typed_array<float>\(.*std::vector<float>\{\}\}\}, .*static_cast<float>\(0\.5\)\}\)/,
     );
     assert.match(cpp, /bbl::attach_morph_targets\(/);
     // A mesh typed as an intersection, and stored through a view of
     // another type, is still the engine's mesh.
     assert.match(cpp, /bbl::set_mesh_material\(/);
     assert.doesNotMatch(cpp, /bbl::ir::set\([^;]*"(?:morphTargets|material)"/);
-    assert.match(cpp, /bbl::set_morph_target_weights\(.*l\d+_weights\)\)/);
+    assert.match(
+        cpp,
+        /bbl::set_morph_target_weights\(.*l\d+_weights(?:, "setMorphTargetWeights")?\)\)/,
+    );
     assert.ok(manifest.features.includes("mesh:morph-targets"));
     assert.ok(manifest.sceneMeshes?.some((mesh) => mesh.morphTargets));
     assert.throws(
@@ -11609,9 +11624,9 @@ async function main(): Promise<void> {
     const originPx: [number, number] = [canvas.width * 0.5, canvas.height * 0.72];
     buffer.posX[0] = originPx[0] / 220;
     buffer.size[0] = 0.25;
-    const cellIndex = new Uint16Array(buffer.capacity);
+    const cellIndex = new Int32Array(buffer.capacity);
     cellIndex[0] = 1;
-    system._spriteSheet = { cellWidth: 64, cellHeight: 64, cellIndex, update: () => undefined };
+    system._spriteSheet = { cellWidth: 64, cellHeight: 64, startCellID: 0, endCellID: 0, cellIndex, update: () => undefined };
     const renderer = createSpriteRenderer(engine, { layers: [] });
     registerNodeParticleSet2D(renderer, set, { autoStart: false, pixelsPerUnit: 220, originPx });
     renderer._beforeUpdate.push(() => {
@@ -11639,7 +11654,7 @@ main().catch(console.error);
     assert.match(cpp, /bbl::upstream::node_particle_frozen_capacity\(0, 0\)/);
     assert.match(
         cpp,
-        /bbl::upstream::set_frozen_node_particle_sheet\(0, 0, 64\.0, 64\.0, bbl::ir::typed_array<std::uint16_t>\(/,
+        /bbl::upstream::set_frozen_node_particle_sheet\(0, 0, 64\.0, 64\.0, bbl::ir::typed_array<std::int32_t>\(/,
     );
     assert.match(
         cpp,
@@ -14484,7 +14499,7 @@ test("creates a geometry renderer task whose textures a render task's depth and 
     });
     assert.match(
         cpp,
-        /bbl::create_geometry_renderer_task\(\w+, \w+, bbl::GeometryTaskOptions\{"geometry", 0u, 1u, \{bbl::GeometryTextureDescription\{bbl::GeometryTextureType::normalized_view_depth, bbl::GeometryTextureFormat::automatic\}\}, bbl::RenderTargetHandle\{\}, false, bbl::Color4\{\}, \{\}\}\)/,
+        /bbl::create_geometry_renderer_task\(\w+, \w+, bbl::GeometryTaskOptions\{"geometry", 0u, 1u, \{bbl::GeometryTextureDescription\{bbl::GeometryTextureType::normalized_view_depth, bbl::GeometryTextureFormat::automatic\}\}, bbl::RenderTargetHandle\{\}, false, bbl::Color4\{\}, \{\}, \{\}, std::nullopt\}\)/,
     );
     assert.match(
         cpp,
@@ -14598,7 +14613,7 @@ test("copies the geometry textures records hold, a loop over each strip of them 
     );
 });
 
-test("refuses a geometry task's texture it was not asked for, its depth sampled as colour, and one a local holds", () => {
+test("refuses a geometry task's texture it was not asked for and its depth sampled as colour, and boxes one a local holds", () => {
     assert.throws(
         () =>
             compileIrSource(geometryTaskProgram("", "geometryAlbedoTexture"), {
@@ -14613,15 +14628,15 @@ test("refuses a geometry task's texture it was not asked for, its depth sampled 
             }),
         /Frame-graph depthTexture is sampled as colour, so it cannot be a depth attachment\./,
     );
-    assert.throws(
-        () =>
-            compileIrSource(
-                geometryTaskProgram(
-                    "const depth = geometry.geometryDepthTexture; console.log(depth);",
-                ),
-                { fileName: "geometry.ts" },
-            ),
-        /The engine property geometryDepthTexture of a task is not spelled yet\./,
+    const { cpp } = compileIrSource(
+        geometryTaskProgram(
+            "const depth = geometry.geometryDepthTexture; console.log(depth);",
+        ),
+        { fileName: "geometry.ts" },
+    );
+    assert.match(
+        cpp,
+        /bbl::ir::box_engine\(bbl::geometry_task_depth_texture\(/,
     );
 });
 

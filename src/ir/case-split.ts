@@ -93,6 +93,8 @@ interface Selector {
     readonly read: IrExpression;
     readonly outcomes: readonly Outcome[];
     readonly bound?: ReadonlyMap<Outcome, GenerationValue>;
+    /** Per-call-site values for a call-site parameter selector, used to prune unreachable Cartesian pairs. */
+    readonly callValues?: readonly GenerationValue[];
 }
 
 /**
@@ -738,7 +740,17 @@ function callSelectors(fn: IrFunction): Selector[] {
             )
                 read = expression;
         }).block(fn.body);
-        return read ? [{ parameter: local, path: [], read, outcomes }] : [];
+        return read
+            ? [
+                  {
+                      parameter: local,
+                      path: [],
+                      read,
+                      outcomes,
+                      callValues: values,
+                  },
+              ]
+            : [];
     });
 }
 
@@ -1458,8 +1470,28 @@ function outcomeCombinations(selectors: readonly Selector[]): Arm[] {
                 next.push(arm);
                 continue;
             }
-            for (const outcome of selector.outcomes)
+            const paired = selector.callValues
+                ? [...arm].filter(
+                      ([other]) =>
+                          other.callValues?.length ===
+                          selector.callValues!.length,
+                  )
+                : [];
+            for (const outcome of selector.outcomes) {
+                if (
+                    paired.length > 0 &&
+                    !selector.callValues!.some(
+                        (value, site) =>
+                            value === outcome &&
+                            paired.every(
+                                ([other, otherOutcome]) =>
+                                    other.callValues![site] === otherOutcome,
+                            ),
+                    )
+                )
+                    continue;
                 next.push(new Map([...arm, [selector, outcome]]));
+            }
             if (next.length > MAX_ARMS) return next;
         }
         arms = next;

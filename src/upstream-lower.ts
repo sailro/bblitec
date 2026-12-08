@@ -13,6 +13,12 @@ import { renderLoweredSourceUnits } from "./compiler/lowered-source-units.js";
 import { nodeHierarchyFeatures } from "./compiler/output-projection.js";
 import { createHash } from "node:crypto";
 import type { ComposedEsmShadow } from "./pinned-esm-shadow.js";
+import type {
+    PinnedDepthPyramidShaders,
+    PinnedPrefilterCubeShaders,
+    PinnedSsrShaders,
+} from "./pinned-ssr.js";
+import type { ComposedVolumetricFogProgram } from "./pinned-volumetric-fog.js";
 import { lowerLocalCubemap } from "./lowering/local-cubemap-lowerer.js";
 import { lowerShaderExternalTextures } from "./lowering/shader-external-texture.js";
 import type { ShaderModuleDeclaration } from "./shader-composition.js";
@@ -263,12 +269,15 @@ import {
     lightUniformsBlock,
     pinnedPbrVariantsHeader,
     type PbrMaterialStateRow,
+    type RuntimeGltfPbrProfile,
     pinnedSharedVariantDecls,
     lightKindsHeader,
     pinnedStandardVariantsHeader,
     sceneUniformsStruct,
     widestMeshUniformsFragment,
 } from "./pinned-pbr-variant-cpp.js";
+import { lowerExportGltf } from "./lowering/export-gltf.js";
+import { lowerGltfRuntimeLoader } from "./lowering/gltf-runtime-loader.js";
 import { composedMaterialCapabilities } from "./composed-material-capabilities.js";
 import type { PinnedVariantManifestEntry } from "./pinned-pbr-variant-output.js";
 import {
@@ -413,6 +422,7 @@ import type {
 } from "./compiler/types.js";
 import { blitVertexWgsl } from "./shader-builtins-utility.js";
 import {
+    pinnedImageProcessingModules,
     pinnedMipBlitModule,
     pinnedMultisampledTaskTransmissionModules,
     pinnedTaskTransmissionModules,
@@ -602,6 +612,10 @@ export interface UpstreamEmitOptions {
      * answers rather than a description of them.
      */
     esmShadows?: readonly ComposedEsmShadow[];
+    depthPyramidShaders?: PinnedDepthPyramidShaders;
+    prefilterCubeShader?: PinnedPrefilterCubeShaders;
+    ssrShaders?: PinnedSsrShaders;
+    volumetricFogPrograms?: readonly ComposedVolumetricFogProgram[];
     /**
      * Whether a layer or system draws with the stock program. A scene whose
      * every one opts into a custom shader never loads it, so it is not
@@ -711,6 +725,8 @@ export interface UpstreamEmitOptions {
     scenePbrMaterialIndices?: readonly number[];
     /** The composed rows the program's PBR material writes select. */
     pbrMaterialStateRows?: readonly PbrMaterialStateRow[];
+    /** Composed PBR rows for runtime-loaded glTF materials (`loader:gltf-runtime`). */
+    runtimeGltfPbrProfiles?: readonly RuntimeGltfPbrProfile[];
     /** The mesh attribute bits per runtime mesh handle, creation-ordered. */
     renderableMeshFeatures?: readonly number[];
     meshProfiles?: MeshProfileTable;
@@ -1201,7 +1217,10 @@ class GeneratedSourceWriter {
                 pinnedQuaternionHeader(context),
             );
         }
-        if (features.includes("math:mat4-invert")) {
+        if (
+            features.includes("math:mat4-invert") ||
+            features.includes("renderer:ssr")
+        ) {
             this.tree.write(
                 "upstream/include/bblite/upstream/pinned_mat4_invert.hpp",
                 pinnedMat4InvertHeader(context),
@@ -1619,6 +1638,176 @@ ${lowerThinInstanceSync(context)}
                 entryPoint: "main",
                 family: "compute",
             });
+        if (
+            features.includes("renderer:depth-pyramid") &&
+            options.depthPyramidShaders
+        ) {
+            const provenance = context.provenance(
+                "src/frame-graph/depth-pyramid.ts",
+                "createDepthPyramid",
+            );
+            const dp = options.depthPyramidShaders;
+            composedShaders.push(
+                wholeModuleShader("depth-pyramid-copy", dp.copy, provenance),
+                wholeModuleShader(
+                    "depth-pyramid-reduce-min",
+                    dp.reduceMin,
+                    provenance,
+                ),
+                wholeModuleShader(
+                    "depth-pyramid-reduce-max",
+                    dp.reduceMax,
+                    provenance,
+                ),
+                wholeModuleShader(
+                    "depth-pyramid-reduce-nf-depth",
+                    dp.reduceNfDepth,
+                    provenance,
+                ),
+                wholeModuleShader(
+                    "depth-pyramid-reduce-nf",
+                    dp.reduceNf,
+                    provenance,
+                ),
+            );
+        }
+        if (
+            features.includes("texture:prefilter-cube") &&
+            options.prefilterCubeShader
+        ) {
+            const provenance = context.provenance(
+                "src/texture/prefilter-cube-texture.ts",
+                "prefilterCubeTexture",
+            );
+            composedShaders.push(
+                {
+                    output: "upstream/shaders/prefilter-cube.comp.native.wgsl",
+                    data: `// ${provenance}\n${options.prefilterCubeShader.array}`,
+                    entryPoint: "prefilterMain",
+                    family: "compute",
+                },
+                {
+                    output: "upstream/shaders/prefilter-cube-face.comp.native.wgsl",
+                    data: `// ${provenance}\n${options.prefilterCubeShader.face}`,
+                    entryPoint: "prefilterMain",
+                    family: "compute",
+                },
+            );
+        }
+        if (features.includes("renderer:ssr") && options.ssrShaders) {
+            const ssrProv = context.provenance(
+                "src/post-process/screen-space-reflection-wgsl.ts",
+                "screenSpaceReflectionWGSL",
+            );
+            const filterProv = context.provenance(
+                "src/post-process/screen-space-reflection-wgsl.ts",
+                "screenSpaceReflectionFilterWGSL",
+            );
+            const upsampleProv = context.provenance(
+                "src/post-process/screen-space-reflections-reduced-resolution.ts",
+                "screenSpaceReflectionUpsampleWGSL",
+            );
+            const compositeProv = context.provenance(
+                "src/post-process/screen-space-reflection-composite.ts",
+                "screenSpaceReflectionCompositeWGSL",
+            );
+            const tentProv = context.provenance(
+                "src/texture/tent-mipmaps.ts",
+                "TENT_SHADER",
+            );
+            const s = options.ssrShaders;
+            composedShaders.push(
+                {
+                    output: "upstream/shaders/ssr-trace.frag.native.wgsl",
+                    data: `// ${ssrProv}\n${s.trace}`,
+                    family: "pinnedModule",
+                    entryPoint: "ssrFragment",
+                    alsoStages: [
+                        { stem: "ssr-trace.vert", entryPoint: "ssrVertex" },
+                        {
+                            stem: "ssr-resolve.frag",
+                            entryPoint: "ssrResolveFragment",
+                        },
+                    ],
+                },
+                wholeModuleShader("ssr-filter", s.filter, filterProv),
+                wholeModuleShader("ssr-upsample", s.upsample, upsampleProv),
+                wholeModuleShader("ssr-composite", s.composite, compositeProv),
+                {
+                    output: "upstream/shaders/tent-mipmap.frag.native.wgsl",
+                    data: `// ${tentProv}\n${s.tentMipmap}`,
+                    family: "pinnedModule",
+                    entryPoint: "fs",
+                    alsoStages: [
+                        { stem: "tent-mipmap.vert", entryPoint: "vs" },
+                        { stem: "tent-mipmap-pair.frag", entryPoint: "fsPair" },
+                    ],
+                },
+            );
+        }
+        if (
+            features.includes("renderer:volumetric-fog") &&
+            options.volumetricFogPrograms
+        ) {
+            const fogProv = context.provenance(
+                "src/volumetric-fog/volumetric-fog-wgsl.ts",
+                "fogInjectWgsl",
+            );
+            const temporalProv = context.provenance(
+                "src/volumetric-fog/volumetric-fog-temporal.ts",
+                "temporalWgsl",
+            );
+            const integrateProv = context.provenance(
+                "src/volumetric-fog/volumetric-fog-wgsl.ts",
+                "fogIntegrateWgsl",
+            );
+            const compositeProv = context.provenance(
+                "src/volumetric-fog/volumetric-fog-wgsl.ts",
+                "fogCompositeWgsl",
+            );
+            const selfShadowProv = context.provenance(
+                "src/volumetric-fog/volumetric-fog-self-shadow.ts",
+                "marchWgsl",
+            );
+            for (const program of options.volumetricFogPrograms) {
+                const prefix = `volumetric-fog-${program.id}`;
+                composedShaders.push(
+                    {
+                        output: `upstream/shaders/${prefix}-inject.comp.native.wgsl`,
+                        data: `// ${fogProv}\n${program.injectWgsl}`,
+                        entryPoint: "main",
+                        family: "compute",
+                    },
+                    {
+                        output: `upstream/shaders/${prefix}-integrate.comp.native.wgsl`,
+                        data: `// ${integrateProv}\n${program.integrateWgsl}`,
+                        entryPoint: "main",
+                        family: "compute",
+                    },
+                    wholeModuleShader(
+                        `${prefix}-composite`,
+                        program.compositeWgsl,
+                        compositeProv,
+                    ),
+                );
+                if (program.temporalWgsl) {
+                    composedShaders.push({
+                        output: `upstream/shaders/${prefix}-temporal.comp.native.wgsl`,
+                        data: `// ${temporalProv}\n${program.temporalWgsl}`,
+                        entryPoint: "main",
+                        family: "compute",
+                    });
+                }
+                if (program.selfShadowWgsl) {
+                    composedShaders.push({
+                        output: `upstream/shaders/${prefix}-self-shadow.comp.native.wgsl`,
+                        data: `// ${selfShadowProv}\n${program.selfShadowWgsl}`,
+                        entryPoint: "main",
+                        family: "compute",
+                    });
+                }
+            }
+        }
         if (features.includes("ui:rml")) {
             composedShaders.push(
                 {
@@ -2634,7 +2823,7 @@ ${metallicReflectanceCapabilityDefines(pbrBindingNames)}
         generated: { modulePath: string; symbolName: string }[],
         options: UpstreamEmitOptions,
     ): void {
-        if (this.reaches("upstream/src/gltf_loader.cpp")) {
+        if (this.reaches("upstream/src/gltf_glb_parser.cpp")) {
             const gltf = new GltfLowerer(context);
             this.writeSource(
                 "upstream/src/gltf_glb_parser.cpp",
@@ -2642,6 +2831,9 @@ ${metallicReflectanceCapabilityDefines(pbrBindingNames)}
                 generated,
                 "upstream/include/bblite/upstream/gltf_glb_parser.hpp",
             );
+        }
+        if (this.reaches("upstream/src/gltf_loader.cpp")) {
+            const gltf = new GltfLowerer(context);
             this.writeSource(
                 "upstream/src/gltf_loader.cpp",
                 gltf.lowerLoaderAdapter({
@@ -2801,6 +2993,20 @@ ${metallicReflectanceCapabilityDefines(pbrBindingNames)}
                     modulePath: "src/loader-gltf/gltf-ext-emissive-strength.ts",
                     symbolName: "applyMaterial",
                 },
+            );
+        }
+        if (this.reaches("upstream/src/gltf_runtime_loader.cpp")) {
+            this.writeSource(
+                "upstream/src/gltf_runtime_loader.cpp",
+                lowerGltfRuntimeLoader(context),
+                generated,
+            );
+        }
+        if (this.reaches("upstream/src/export_gltf.cpp")) {
+            this.writeSource(
+                "upstream/src/export_gltf.cpp",
+                lowerExportGltf(context),
+                generated,
             );
         }
     }
@@ -3371,6 +3577,9 @@ ${wgsl}`,
             if (transmission) {
                 for (const module of pinnedTransmissionModules())
                     deployUtility(module);
+            } else if (features.includes("renderer:volumetric-fog")) {
+                for (const module of pinnedImageProcessingModules())
+                    deployUtility(module);
             }
             if (features.includes("frame-graph:render-task-transmission"))
                 for (const module of pinnedTaskTransmissionModules())
@@ -3434,7 +3643,7 @@ ${wgsl}`,
                     },
                     {
                         modulePath: "src/loader-hdr/hdr-ibl-pipeline.ts",
-                        symbolName: "equirectToCubemapGPU,prefilterCubemapGPU",
+                        symbolName: "equirectToCubemapGPU,prefilterHdrCubemap",
                     },
                     {
                         modulePath: backgroundFactories.hdrSkybox.modulePath,
@@ -4238,6 +4447,7 @@ ${wgsl}`,
                     reachedRectAreaLightings(features),
                     options.pbrMaterialStateRows,
                     sharedMeshUniformsFragment(options),
+                    options.runtimeGltfPbrProfiles,
                 ),
             );
         }
@@ -4378,11 +4588,13 @@ ${wgsl}`,
                         },
                     ],
                 });
-                // A caster is a second module of the same graph, loaded
-                // the same way, so it deploys the same way: once, under
-                // its own fragment stem.
-                const caster = variant.composed.caster;
-                if (caster) {
+                // Each composed caster (PCF and/or ESM) is an additional
+                // module of the same graph, deployed under its own stem.
+                for (const caster of [
+                    variant.composed.pcfCaster,
+                    variant.composed.esmCaster,
+                ]) {
+                    if (!caster) continue;
                     const stems = nodeCasterStageStems(
                         variant.index,
                         caster.kind,

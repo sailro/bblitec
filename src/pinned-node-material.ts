@@ -29,6 +29,7 @@ import type {
 } from "./compiler/types.js";
 import type { PinnedGeometryTaskRequest } from "./pinned-material-arms.js";
 import {
+    geometryAttachmentsPbrOnly,
     geometryAttachmentTypes,
     importPinnedModule,
     importPinnedModuleWithExports,
@@ -146,8 +147,11 @@ export interface ComposedNodeMaterial {
      * a non-receiving one alike.
      */
     shadowBindings: readonly ComposedNodeShadowBinding[];
-    /** The graph's one native caster module, or none for a receiver only. */
-    caster: ComposedNodeCaster | null;
+    /** The graph's PCF (no-color) and ESM caster modules, when the scene casts from it. */
+    pcfCaster: ComposedNodePcfCaster | null;
+    esmCaster: ComposedNodeEsmCaster | null;
+    /** Whether `setNodeSoftTransparentShadow` dithered this graph's caster modules. */
+    softTransparentShadow: boolean;
     /** One geometry-output module per task the graph is drawn in. */
     geometryViews: readonly ComposedNodeGeometryView[];
 }
@@ -168,18 +172,18 @@ interface ComposedNodeShadowBinding {
 }
 
 /** The ESM caster module and the one binding it adds. */
-type ComposedNodeCaster =
-    | {
-          kind: "esm";
-          wgsl: string;
-          /** The group-1 binding `nmeShadowParams` took. */
-          paramsBinding: number;
-      }
-    | {
-          kind: "pcf";
-          /** NODE_NO_COLOR_OUTPUT: depth only, with no caster-only binding. */
-          wgsl: string;
-      };
+interface ComposedNodeEsmCaster {
+    kind: "esm";
+    wgsl: string;
+    /** The group-1 binding `nmeShadowParams` took. */
+    paramsBinding: number;
+}
+
+/** The PCF (no-color) caster module: depth only, with no caster-only binding. */
+interface ComposedNodePcfCaster {
+    kind: "pcf";
+    wgsl: string;
+}
 
 /**
  * One geometry-output view of a graph: a THIRD module of the same source.
@@ -225,6 +229,8 @@ interface ComposeNodeMaterialOptions {
     blockEmitters?: readonly NodeMaterialBlockEmitter[] | undefined;
     pinnedBlockLoader?: CompiledNodeMaterial["pinnedBlockLoader"];
     castsPcfShadow?: boolean;
+    /** `setNodeSoftTransparentShadow`: dither the graph's shadow-map caster passes. */
+    softTransparentShadow?: boolean;
     /**
      * The geometry-output tasks this graph is drawn in, in manifest order.
      *
@@ -692,6 +698,7 @@ export async function composeNodeMaterial(
         blockEmitters = [],
         pinnedBlockLoader,
         castsPcfShadow = false,
+        softTransparentShadow = false,
         geometryTasks = [],
         hasInstances = false,
     } = options;
@@ -800,16 +807,18 @@ export async function composeNodeMaterial(
     }
     const env = material._compile._envBindings;
     const morph = nodeMorphBindings(material._compile);
-    if (castsEsmShadow && castsPcfShadow) {
-        throw new Error(
-            `Node material '${label}' cannot serve both ESM and PCF caster views.`,
-        );
+    if (softTransparentShadow) {
+        const sts = await importPinnedModule<{
+            setNodeSoftTransparentShadow(this: void, mat: unknown): void;
+        }>("material/node/set-node-soft-transparent-shadow.js");
+        sts.setNodeSoftTransparentShadow(material);
     }
-    const caster = castsEsmShadow
+    const pcfCaster = castsPcfShadow
+        ? await composeNodePcfCaster(material, engine)
+        : null;
+    const esmCaster = castsEsmShadow
         ? await composeNodeEsmCaster(material, engine)
-        : castsPcfShadow
-          ? await composeNodePcfCaster(material, engine)
-          : null;
+        : null;
     return {
         wgsl: material._compile._wgsl,
         uboBytes: material._compile._nodeUboSpec?._totalBytes ?? 0,
@@ -868,7 +877,9 @@ export async function composeNodeMaterial(
             ubo: binding._uboBinding,
             shadowType: binding._shadowType,
         })),
-        caster,
+        pcfCaster,
+        esmCaster,
+        softTransparentShadow,
         geometryViews: await composeNodeGeometryViews(
             material,
             device,
@@ -934,6 +945,7 @@ async function composeNodeGeometryViews(
     }
     const composed: ComposedNodeGeometryView[] = [];
     for (const task of tasks) {
+        if (geometryAttachmentsPbrOnly(task.attachments)) continue;
         const viewLabel = `${label} geometry ${task.index}`;
         if (task.emitColor) {
             throw new Error(
@@ -1065,18 +1077,21 @@ async function composeNodeGeometryViews(
 async function composeNodeEsmCaster(
     material: PinnedNodeMaterial,
     engine: unknown,
-): Promise<ComposedNodeCaster> {
+): Promise<ComposedNodeEsmCaster> {
     const pipeline = await importPinnedModule<PinnedNodePipelineModule>(
         "material/node/node-pipeline.js",
     );
     const view = await importPinnedModule<PinnedNodeEsmViewModule>(
         "material/node/esm-shadow-view.js",
     );
-    const { _esmShadowDepthCode } = view.createNodeEsmShadowMaterialView(
+    const esmView = view.createNodeEsmShadowMaterialView(
         material,
         // The buffer is bound at run time, never read while compiling.
         { kind: "buffer" },
     );
+    const { _esmShadowDepthCode } = esmView;
+    const fragmentBody = (esmView as unknown as PinnedNodeMaterial)
+        ._fragmentBody;
     // The same untyped-bag hazard `createPbrComposer`'s dependencies carry:
     // a member the pin renames is ignored here and takes its default there,
     // silently. Checked against the pinned interface's own members, so a
@@ -1108,7 +1123,7 @@ async function composeNodeEsmCaster(
     const compiled = pipeline.compileNodePipeline(
         material._state,
         material._vertexBody,
-        material._fragmentBody,
+        fragmentBody,
         casterOptions,
     );
     if (compiled._esmShadowParamsBinding === null) {
@@ -1152,10 +1167,17 @@ async function composeNodeEsmCaster(
 async function composeNodePcfCaster(
     material: PinnedNodeMaterial,
     engine: unknown,
-): Promise<ComposedNodeCaster> {
+): Promise<ComposedNodePcfCaster> {
     const pipeline = await importPinnedModule<PinnedNodePipelineModule>(
         "material/node/node-pipeline.js",
     );
+    const noColor = await importPinnedModule<{
+        createNodeNoColorMaterialView(
+            this: void,
+            source: PinnedNodeMaterial,
+        ): PinnedNodeMaterial;
+    }>("material/node/no-color-view.js");
+    const noColorView = noColor.createNodeNoColorMaterialView(material);
     const casterOptions = {
         _engine: engine,
         _format: "bgra8unorm",
@@ -1178,7 +1200,7 @@ async function composeNodePcfCaster(
     const compiled = pipeline.compileNodePipeline(
         material._state,
         material._vertexBody,
-        material._fragmentBody,
+        noColorView._fragmentBody,
         casterOptions,
     );
     if (compiled._esmShadowParamsBinding !== null) {

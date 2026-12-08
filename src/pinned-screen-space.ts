@@ -818,6 +818,12 @@ export async function composeScreenSpaceTask(
         )
             continue;
         if (
+            facts.enumerator === "global_illumination" &&
+            key === "albedoTexture" &&
+            value === null
+        )
+            continue;
+        if (
             key === facts.stableTexture ||
             key.startsWith("_") ||
             NON_SETTING_PROPERTIES.has(key)
@@ -875,16 +881,24 @@ export async function composeScreenSpaceTask(
     const compositePass = enabled
         .slice(historyIndex + 1)
         .find((pass) => label(pass) === "composite");
-    const compositeLabels = compositePass ? ["composite"] : [];
+    const accumulatePass = enabled
+        .slice(historyIndex + 1)
+        .find((pass) => label(pass) === "accumulate");
+    const enabledTail = compositePass
+        ? ["composite"]
+        : accumulatePass
+          ? ["accumulate"]
+          : [];
+    const disabledTail = compositePass ? ["composite"] : [];
     assertPassSequence(request.intrinsic, "enabled", enabled.map(label), [
         ...dedicatedLabels,
         "history-copy",
-        ...compositeLabels,
+        ...enabledTail,
     ]);
     assertPassSequence(request.intrinsic, "disabled", disabled.map(label), [
         "clear-stable",
         "clear-history",
-        ...compositeLabels,
+        ...disabledTail,
     ]);
     if (
         target &&

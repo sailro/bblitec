@@ -984,6 +984,10 @@ export function analyzeNativeAllocations(
                     stored(returns.get(fn), statement.value);
             },
         );
+    for (const fn of program.functions)
+        for (const parameter of fn.parameters)
+            if (parameter.initializer)
+                stored(nodes.get(parameter.local), parameter.initializer);
     // An escaped allocation's fields and elements are written by dynamic
     // code: what they hold escapes too, to a fixed point.
     const all = [

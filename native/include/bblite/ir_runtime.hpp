@@ -817,7 +817,7 @@ struct Collection {
         return found == index.end() ? std::nullopt : std::optional<std::size_t>(found->second);
     }
     [[nodiscard]] Value get(const Value& key) const {
-        if (weak()) {
+        if (weak_entries) {
             if (const auto identity = weak_identity_of(key)) {
                 const auto found = weak_entries->get(*identity);
                 return found ? *found : Value();
@@ -829,7 +829,7 @@ struct Collection {
         return at ? entries[*at].second : Value();
     }
     [[nodiscard]] bool has(const Value& key) const {
-        if (weak()) {
+        if (weak_entries) {
             if (const auto identity = weak_identity_of(key))
                 return weak_entries->has(*identity);
             if (!key.is<EngineObject>())
@@ -838,9 +838,9 @@ struct Collection {
         return find(key).has_value();
     }
     void put(const Value& key, Value value) {
-        if (weak()) {
+        if (weak_entries) {
             if (const auto identity = weak_identity_of(key)) {
-                weak_entries->set(*identity, std::move(value));
+                weak_entries->set(*identity, value);
                 return;
             }
             // An engine object is an object too; its handle, its identity, has no
@@ -861,7 +861,7 @@ struct Collection {
         entries.emplace_back(stored, std::move(value));
     }
     bool remove(const Value& key) {
-        if (weak()) {
+        if (weak_entries) {
             if (const auto identity = weak_identity_of(key))
                 return weak_entries->erase(*identity);
             if (!key.is<EngineObject>())
@@ -2866,6 +2866,15 @@ template <typename T, typename F> T native_find(js::Array<T> values, F&& callbac
     }
     return T();
 }
+template <typename T, typename F> Value native_find_value(js::Array<T> values, F&& callback) {
+    const auto size = values.size();
+    for (std::size_t index = 0; index < size && index < values.size(); ++index) {
+        T element = values[index];
+        if (callback(element, static_cast<double>(index)))
+            return box(std::move(element));
+    }
+    return Value();
+}
 template <typename T, typename F> js::Array<T> native_filter(js::Array<T> values, F&& callback) {
     js::Array<T> kept;
     const auto size = values.size();
@@ -4171,6 +4180,22 @@ template <typename T> js::TypedArray<T> native_typed_fill(js::TypedArray<T> valu
     return values;
 }
 
+/** `values.map(callback, thisArg)` of a native typed array: a new typed array of the same element type. */
+template <typename T>
+[[nodiscard]] js::TypedArray<T> native_typed_map(const js::TypedArray<T>& values,
+                                                 const Value& callback,
+                                                 const Value& receiver = Value()) {
+    js::TypedArray<T> out(values.size());
+    const Value source = typed_value(values);
+    for (std::size_t index = 0; index < values.size(); ++index) {
+        const Value mapped = call(callback, receiver,
+                                  Array<Value>{Value(static_cast<double>(values.load(index))),
+                                               Value(static_cast<double>(index)), source});
+        js::typed_array_write(out, static_cast<double>(index), to_number(mapped));
+    }
+    return out;
+}
+
 /** A native typed array's `values[index]` as a value: undefined out of range. */
 template <typename T>
 [[nodiscard]] std::optional<double> native_element_optional(const js::TypedArray<T>& values,
@@ -4466,6 +4491,26 @@ inline void typed_set(const Value& typed, const Value& source, double offset = 0
                                              js::typed_array_slice(values, begin, end));
         },
         typed_numbers(typed, "slice"));
+}
+
+/** `typed.map(callback, thisArg)`: a new typed array of the same class. */
+[[nodiscard]] inline Value typed_map(const Value& typed, const Value& callback,
+                                     const Value& receiver = Value()) {
+    const auto& reference = *typed.get_if<ObjectRef>();
+    return std::visit(
+        [&](const auto& values) {
+            using Element = typename std::decay_t<decltype(values)>::value_type;
+            js::TypedArray<Element> out(values.size());
+            for (std::size_t index = 0; index < values.size(); ++index) {
+                const Value mapped =
+                    call(callback, receiver,
+                         Array<Value>{Value(static_cast<double>(values.load(index))),
+                                      Value(static_cast<double>(index)), typed});
+                js::typed_array_write(out, static_cast<double>(index), to_number(mapped));
+            }
+            return detail::make_typed_object(*reference->shape->owner(), std::move(out));
+        },
+        typed_numbers(typed, "map"));
 }
 
 /** `typed.copyWithin(target, start, end)`: the typed array. */
@@ -7207,7 +7252,13 @@ inline void call_event_method(const Value& event, std::string_view name) {
     static_cast<void>(call(method, event, Array<Value>{}));
 }
 
+inline std::string& document_title() {
+    static std::string title;
+    return title;
+}
+
 } // namespace bbl::ir
+
 namespace bbl::js::gc {
 /** A binding owns an edge exactly when its value can. */
 template <typename T> struct Traceable<ir::Binding<T>> : Traceable<T> {};

@@ -6200,6 +6200,14 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
         site: ts.Node,
     ): string {
         if (this.same(from, to)) return value;
+        if (
+            to.kind === "promise" &&
+            from.kind !== "promise" &&
+            this.same(from, to.value)
+        ) {
+            this.model.include("bblite/pinned_async.hpp");
+            return `bbl::js::Promise<${this.promiseValueCpp(to)}>::resolved(${value})`;
+        }
         if (to.kind === "optional") {
             if (from.kind === "optional") {
                 if (this.coerce(value, from.value, to.value, site) === value)
@@ -7826,6 +7834,20 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
         if (elements) {
             const held = this.temporary("list");
             return `[&]() -> ${result} { auto ${held} = ${left}; if (bbl::pinned::truthy_object(${held})) return ${elements.cpp(held)}; return ${this.convert(node.right, to)}; }()`;
+        }
+        if (
+            to.kind === "promise" &&
+            list.kind !== "promise" &&
+            this.same(list, to.value)
+        ) {
+            const held = this.temporary("nullish");
+            const present = this.coerce(
+                this.model.representations.present(held, leftShape),
+                list,
+                to,
+                node,
+            );
+            return `[&]() -> ${result} { auto ${held} = ${left}; if (bbl::pinned::truthy_object(${held})) return ${present}; return ${this.convert(node.right, to)}; }()`;
         }
         return `bbl::pinned::nullish<${result}>(${left}, [&]() -> ${result} { return ${this.convert(node.right, to)}; })`;
     }
@@ -9698,6 +9720,19 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
                 // `Promise.all(promises)` over an array of promises: the
                 // runtime's combinator, settling in the language's order.
                 if (name === "all" && first && node.arguments.length === 1) {
+                    const target = stripOptional(to ?? this.shapeAt(node));
+                    if (
+                        ts.isArrayLiteralExpression(first) &&
+                        target.kind === "promise" &&
+                        target.value.kind === "array"
+                    ) {
+                        const elementPromise: RecordShape = {
+                            kind: "promise",
+                            value: target.value.element,
+                        };
+                        this.model.include("bblite/js_promise_all.hpp");
+                        return `bbl::js::promise_all(${this.convert(first, { kind: "array", element: elementPromise })})`;
+                    }
                     const input = stripOptional(this.shapeAt(first));
                     if (
                         input.kind !== "array" ||
@@ -12035,23 +12070,29 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
                 "Pinned destructuring needs a value.",
             );
         const shape = stripOptional(this.shapeAt(initializer));
-        if (shape.kind !== "tuple")
-            return this.refuse(
-                initializer,
-                "Pinned array destructuring of a non-tuple.",
-            );
-        const source = this.temporary("destructured");
-        return [
-            `${indent}const ${this.cpp(shape)} ${source} = ${this.convert(initializer, shape)};`,
-            ...this.tuplePattern(pattern, source, indent),
-        ];
+        if (
+            shape.kind === "tuple" ||
+            (shape.kind === "array" &&
+                this.checker.isTupleType(this.typeAt(initializer)))
+        ) {
+            const source = this.temporary("destructured");
+            return [
+                `${indent}const ${this.cpp(shape)} ${source} = ${this.convert(initializer, shape)};`,
+                ...this.tuplePattern(pattern, source, indent, shape.kind),
+            ];
+        }
+        return this.refuse(
+            initializer,
+            "Pinned array destructuring of a non-tuple.",
+        );
     }
 
-    /** `[a, , b]` bound from the number tuple `source`, a name read in place. */
+    /** `[a, , b]` bound from a tuple or tuple-typed array `source`, a name read in place. */
     private tuplePattern(
         pattern: ts.ArrayBindingPattern,
         source: string,
         indent: string,
+        kind: "tuple" | "array" = "tuple",
     ): string[] {
         const lines: string[] = [];
         for (const [index, element] of pattern.elements.entries()) {
@@ -12062,16 +12103,23 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
                 !ts.isIdentifier(element.name)
             )
                 return this.refuse(element, "Pinned destructuring element.");
-            const value = `bbl::pinned::tuple_at(${source}, ${index}.0)`;
+            const elementShape: RecordShape =
+                kind === "array"
+                    ? this.shapeAt(element.name)
+                    : { kind: "number" };
+            const value =
+                kind === "array"
+                    ? `bbl::js::array_at_or_default(${source}, ${index}.0)`
+                    : `bbl::pinned::tuple_at(${source}, ${index}.0)`;
             const symbol = declaredSymbol(this.checker, element.name);
             const captured = symbol ? this.locals.get(symbol) : undefined;
             if (captured?.captured) {
                 lines.push(`${indent}${this.localCpp(captured)} = ${value};`);
                 continue;
             }
-            const cpp = this.declare(element.name, { kind: "number" });
+            const cpp = this.declare(element.name, elementShape);
             lines.push(
-                `${indent}${this.mayBeUnread(element.name) ? "[[maybe_unused]] " : ""}double ${cpp} = ${value};`,
+                `${indent}${this.mayBeUnread(element.name) ? "[[maybe_unused]] " : ""}${this.cpp(elementShape)} ${cpp} = ${value};`,
             );
         }
         return lines;

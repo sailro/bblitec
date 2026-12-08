@@ -45,10 +45,9 @@ ${body}
 
 /**
  * `setPbrAlphaCutoff`: the stamp and the alpha-test registration. The record
- * holds `_alphaCutOff` as its authored mask mode and the cutoff lane the
- * alpha-test UBO writer reads; the compiler refuses the stamp on a blended
- * material, whose mode the record cannot hold beside it. The registration is
- * composition, done at generation.
+ * carries `has_alpha_cutoff` beside `alpha_mode` so a blended material can
+ * alpha-test as well, matching upstream `setPbrAlphaCutoff`. The registration
+ * is composition, done at generation.
  */
 export function lowerPbrAlphaCutoff(context: LoweringContext): string {
     const module = "src/material/pbr/set-alpha-cutoff.ts";
@@ -65,7 +64,10 @@ export function lowerPbrAlphaCutoff(context: LoweringContext): string {
     return `// ${context.provenance(module, "setPbrAlphaCutoff")}
 void set_pbr_alpha_cutoff(Engine& engine, MaterialHandle material, double alpha_cut_off) {
     MaterialRecord& record = ${recordAt("engine.materials", "material")};
-    record.alpha_mode = MaterialAlphaMode::mask;
+    record.has_alpha_cutoff = true;
+    if (record.alpha_mode != MaterialAlphaMode::blend) {
+        record.alpha_mode = MaterialAlphaMode::mask;
+    }
     record.alpha_cutoff = static_cast<float>(alpha_cut_off);
 }
 `;
@@ -202,7 +204,7 @@ ${body}
 
 /** Module-wide Set identity, registration and build-time iteration come from the pin. */
 export function lowerPbrSceneHookRegistry(context: LoweringContext): string {
-    const module = "src/material/pbr/pbr-flags.ts";
+    const module = "src/material/pbr/pbr-scene-hooks.ts";
     const source = context.sourceFile(module);
     context.assertExpressionShape(
         context.variableInitializer(source, "_pbrSceneHooks"),
@@ -313,7 +315,7 @@ export function lowerPbrSceneHookRegistry(context: LoweringContext): string {
                 context.assertStatementShapes(
                     statement,
                     [statement],
-                    "for (const hook of _getPbrSceneHooks()) { await hook(scene as SceneContext, engine, meshes); }",
+                    "for (const hook of _getPbrSceneHooks()) { hasAnyUv2 ||= (await hook(scene as SceneContext, engine, meshes)) as boolean; }",
                     "PBR scene hook iteration",
                 );
                 const body = ts.isBlock(statement.statement)
@@ -328,7 +330,7 @@ export function lowerPbrSceneHookRegistry(context: LoweringContext): string {
             if (!ts.isExpressionStatement(statement)) return undefined;
             context.assertExpressionShape(
                 statement.expression,
-                "await hook(scene as SceneContext, engine, meshes)",
+                "hasAnyUv2 ||= (await hook(scene as SceneContext, engine, meshes)) as boolean",
                 "PBR hook invocation",
             );
             return [`${indent}hook(scene, *scene.engine, meshes);`];

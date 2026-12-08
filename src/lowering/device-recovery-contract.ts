@@ -204,6 +204,12 @@ async function rebuildSceneGpu(engine: EngineContext, scene: SceneContext): Prom
     if (scene._lightGpuState) {
         scene._lightGpuState = undefined;
     }
+    if (rebuildSceneClusteredLights) {
+        await runRecoveryStep("rebuilding clustered lights", () => rebuildSceneClusteredLights!(scene));
+        if (scene._z) {
+            return;
+        }
+    }
     for (const [build, meshes] of scene._groups) {
         const result = await runRecoveryStep("rebuilding material groups", () => build(scene, meshes));
         if (scene._z) {
@@ -224,6 +230,10 @@ async function rebuildSceneGpu(engine: EngineContext, scene: SceneContext): Prom
     }
     scene._renderables.sort((a, b) => a.order - b.order);
     scene._renderableVersion++;
+    await runRecoveryStep("preparing frame-graph tasks", () => Promise.all(scene._frameGraph._tasks.flatMap((task) => (task._preload ? [task._preload()] : []))));
+    if (scene._z) {
+        return;
+    }
     resetFrameGraphTasks(engine, scene);
     scene._frameGraph.build();
 }
@@ -249,7 +259,7 @@ export async function rebuildRenderables(rebuilds: readonly NonNullable<Renderab
         "recovery-rebuild",
         "runRecoveryStep",
         `
-async function runRecoveryStep<T>(description: string, action: () => Promise<T>): Promise<T> {
+async function runRecoveryStep<T>(description: string, action: () => T | Promise<T>): Promise<T> {
     try {
         return await action();
     }
@@ -536,10 +546,10 @@ function attachRecoveryCapture(engine: EngineContext): void {
                 fallback,
             });
         },
-        p(tex: Texture2D, data: Uint8Array, options: PixelsTexture2DOptions): void {
+        p(tex: Texture2D, data: Uint8Array | null, options: PixelsTexture2DOptions): void {
             stamp(tex, {
                 kind: "pixels",
-                data: data.slice(0, tex.width * tex.height * 4),
+                data: data?.slice(0, tex.width * tex.height * 4) ?? null,
                 width: tex.width,
                 height: tex.height,
                 options: { ...options },
@@ -554,11 +564,12 @@ function attachRecoveryCapture(engine: EngineContext): void {
                 return;
             }
             const bytes = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+            const mirror = (source.data ??= new Uint8Array(source.width * source.height * 4));
             const rowBytes = width * 4;
             for (let row = 0; row < height; row++) {
                 const srcStart = dataOffset + row * bytesPerRow;
                 const dstStart = ((y + row) * source.width + x) * 4;
-                source.data.set(bytes.subarray(srcStart, srcStart + rowBytes), dstStart);
+                mirror.set(bytes.subarray(srcStart, srcStart + rowBytes), dstStart);
             }
         },
         m(mesh: Mesh, uv2s: Float32Array | null | undefined, tangents: Float32Array | null | undefined, colors: Float32Array | null | undefined, gpuIndices: Uint16Array | Uint32Array, indexFormat: GPUIndexFormat): void {
@@ -571,7 +582,7 @@ function attachRecoveryCapture(engine: EngineContext): void {
             mesh._cpuGpuIndices = gpuIndices;
             mesh._cpuIndexFormat = indexFormat;
         },
-        e(scene: SceneContext, url: string, brdfUrl: string): void {
+        e(scene: SceneContext, url: string, brdfUrl: string | undefined): void {
             if (state._meshCaptureRefs) {
                 scene._envRecoverySource = { kind: "env", url, brdfUrl };
             }
@@ -592,7 +603,7 @@ function attachRecoveryCapture(engine: EngineContext): void {
 export function _retainDeviceLostRecoveryCapture(engine: EngineContext, includeMeshes = false): void {
     const state = engine._deviceLostRecovery;
     if (!state) {
-        throw new Error("Device-lost recovery capture requires an enabled recovery coordinator");
+        ThrowLiteError(66);
     }
     state._captureRefs++;
     if (includeMeshes) {

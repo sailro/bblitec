@@ -5,7 +5,10 @@ import type {
     ShadowGeneratorManifest,
 } from "./compiler/types.js";
 import { PbrMaterialStates } from "./pinned-pbr-material-states.js";
-import type { PbrMaterialStateRow } from "./pinned-pbr-variant-cpp.js";
+import type {
+    PbrMaterialStateRow,
+    RuntimeGltfPbrProfile,
+} from "./pinned-pbr-variant-cpp.js";
 import {
     mergePbrStateWrites,
     pbrEsmShadowView,
@@ -56,6 +59,7 @@ import {
     expandRuntimeMeshFeatureSets,
     pinnedVatMeshFeatures,
     pinnedInstanceColorBit,
+    pinnedMorphTargetsBit,
     pinnedSceneMeshFeatures,
     pinnedSceneMeshFeatureSets,
     pinnedReceiveShadowsBit,
@@ -69,6 +73,7 @@ import { composeNodeMaterial } from "./pinned-node-material.js";
 import type { PinnedVariantManifestEntry } from "./pinned-pbr-variant-output.js";
 import { writePinnedPbrVariants } from "./pinned-pbr-variant-output.js";
 import { pinnedSceneArms } from "./pinned-scene-arms.js";
+import { pinnedVolumetricFogPbrTaskExtensions } from "./pinned-volumetric-fog.js";
 import { reachedRectAreaLightings } from "./pinned-rect-area-lights.js";
 import { reachedLightKinds, type LightKind } from "./compiler/types.js";
 import {
@@ -95,35 +100,59 @@ interface ComposePipelineContext {
 }
 
 /**
- * Collapse successive generators that occupy the same receiver slot.
+ * Collect the distinct receiver shadow-filter configurations across
+ * `scene.lights` slots.
  *
- * Runtime topology replacement keeps historical generator records alive for
- * their task resources and caster-view handle order, but the material
- * receiver has one binding row per current `scene.lights` slot. Reusing that
- * slot is valid only while its statically composed filter contract agrees.
+ * Most scenes install one filter per light slot, returning a single slot list
+ * (and leaving PBR variant selectors unkeyed on shadow filter). Scenes that
+ * dynamically swap a light's shadow filter at runtime (e.g. ESM / PCF / CSM)
+ * yield the Cartesian product of reached per-slot configurations so each
+ * receiver variant is composed and keyed by its live filter signature.
  */
-function receiverShadowLightSlots(
-    generators: readonly Pick<ShadowGeneratorManifest, "kind" | "lightIndex">[],
-): ShadowLightSlot[] {
-    const byIndex = new Map<number, ShadowLightSlot["shadowType"]>();
+function receiverShadowLightSlotSets(
+    generators: readonly Pick<
+        ShadowGeneratorManifest,
+        "kind" | "lightIndex" | "receiverPlaneBias"
+    >[],
+): ShadowLightSlot[][] {
+    const byIndex = new Map<
+        number,
+        {
+            shadowType: ShadowLightSlot["shadowType"];
+            receiverPlaneBias: boolean;
+        }[]
+    >();
     for (const generator of generators) {
         const shadowType = pinnedShadowFilter(generator.kind);
-        const previous = byIndex.get(generator.lightIndex);
-        if (previous !== undefined && previous !== shadowType) {
-            refuseGeneration(
-                `shadow:${shadowType}`,
-                "A live shadow-light replacement changes receiver filter " +
-                    `at scene light slot ${generator.lightIndex} from ` +
-                    `${previous} to ${shadowType}; dynamic shadow-filter ` +
-                    "variants are not lowered.",
-            );
+        const receiverPlaneBias = generator.receiverPlaneBias === true;
+        const options = byIndex.get(generator.lightIndex) ?? [];
+        if (
+            !options.some(
+                (existing) =>
+                    existing.shadowType === shadowType &&
+                    existing.receiverPlaneBias === receiverPlaneBias,
+            )
+        ) {
+            options.push({ shadowType, receiverPlaneBias });
+            byIndex.set(generator.lightIndex, options);
         }
-        byIndex.set(generator.lightIndex, shadowType);
     }
-    return [...byIndex].map(([lightIndex, shadowType]) => ({
-        lightIndex,
-        shadowType,
-    }));
+    if (byIndex.size === 0) return [[]];
+    const entries = [...byIndex.entries()].sort(([a], [b]) => a - b);
+    let sets: ShadowLightSlot[][] = [[]];
+    for (const [lightIndex, options] of entries) {
+        sets = sets.flatMap((prefix) =>
+            options.map(({ shadowType, receiverPlaneBias }) => [
+                ...prefix,
+                {
+                    lightIndex,
+                    shadowType,
+                    ...(receiverPlaneBias ? { receiverPlaneBias: true } : {}),
+                },
+            ]),
+        );
+    }
+    return sets;
 }
 
 function standardPluginMeshFeatureValues(
@@ -221,6 +250,8 @@ interface ComposedScenePipeline {
     scenePbrMaterialIndices: number[];
     /** The rows the program's material writes select. */
     pbrMaterialStateRows: readonly PbrMaterialStateRow[];
+    /** Composed PBR rows for runtime-loaded glTF materials (`loader:gltf-runtime`). */
+    runtimeGltfPbrProfiles: readonly RuntimeGltfPbrProfile[];
     /**
      * Every composed PBR row: one per runtime material handle (the assets'
      * materials, the scene's creations of any family -- handles are
@@ -442,6 +473,7 @@ export async function composeScenePipeline({
         assetJoin.imageBasedLight;
     const loaderLeavesToneMappingOff =
         !hasEnvironment ||
+        result.manifest.optionalEnvironment === true ||
         result.manifest.features.includes("environment:hdr") ||
         result.manifest.features.includes("environment:dds") ||
         result.manifest.features.includes("environment:procedural-sky");
@@ -482,6 +514,28 @@ export async function composeScenePipeline({
                   noLight: all.noLight || arms.noLight,
               }))
         : undefined;
+    const fogPrograms = result.manifest.volumetricFogPrograms ?? [];
+    const primaryFog = fogPrograms[0];
+    const pbrTaskExtensions =
+        result.manifest.volumetricFogSelfShadowSurfaces ||
+        result.manifest.volumetricFogTransparency
+            ? await pinnedVolumetricFogPbrTaskExtensions({
+                  selfShadowSurfaces:
+                      result.manifest.volumetricFogSelfShadowSurfaces === true,
+                  ...(result.manifest.volumetricFogTransparency && primaryFog
+                      ? {
+                            transparency: {
+                                depthMapping: primaryFog.depthMapping,
+                                rayDistanceSampling:
+                                    primaryFog.rayDistanceSampling,
+                                temporalReprojection:
+                                    primaryFog.temporalReprojection,
+                                farField: primaryFog.farField,
+                            },
+                        }
+                      : {}),
+              })
+            : undefined;
     const sceneArms = await pinnedSceneArms({
         lightKinds: staticArms?.lightKinds ?? lightKinds,
         multiLight: staticArms?.multiLight ?? lightKinds.length > 0,
@@ -490,9 +544,18 @@ export async function composeScenePipeline({
         ...(result.manifest.toneMapping
             ? { toneMappingName: result.manifest.toneMapping }
             : {}),
-        environment: hasEnvironment,
+        environment:
+            hasEnvironment && result.manifest.optionalEnvironment
+                ? [false, true]
+                : hasEnvironment,
         fog: result.manifest.features.includes("renderer:fog"),
         ...(rectAreaLightings ? { rectAreaLightings } : {}),
+        ...(pbrTaskExtensions?.opaque !== undefined
+            ? { taskExtension: pbrTaskExtensions.opaque }
+            : {}),
+        ...(pbrTaskExtensions?.alpha !== undefined
+            ? { alphaTaskExtension: pbrTaskExtensions.alpha }
+            : {}),
     });
     // The pin's enableSceneTransmission marks every material in the scene
     // `_linearImageProcessing` in its transaction, so each composed
@@ -573,7 +636,8 @@ export async function composeScenePipeline({
     const generatorsByLight = [...result.manifest.shadowGenerators].sort(
         (left, right) => left.lightIndex - right.lightIndex,
     );
-    const shadowLights = receiverShadowLightSlots(generatorsByLight);
+    const shadowLightSets = receiverShadowLightSlotSets(generatorsByLight);
+    const shadowLights = shadowLightSets[0]!;
     // `rebuildSingle` computes `receiveShadows` as `mesh.receiveShadows &&
     // hasSomeShadows`, so a scene with no generator composes no receiver
     // even where a mesh asked for one.
@@ -872,7 +936,7 @@ export async function composeScenePipeline({
         // The light lists ride along with every row the receiver bits widen.
         const receiverOptions =
             dynamicReceiverBits.length > 0
-                ? { shadowLights, perMeshLightLists }
+                ? { shadowLights, shadowLightSets, perMeshLightLists }
                 : {};
         const assetVariantOptions = {
             ...assetComposeOptions,
@@ -1065,12 +1129,15 @@ export async function composeScenePipeline({
         for (const meshIndex of material.sceneMeshIndices) {
             const row = result.manifest.sceneMeshes[meshIndex];
             const base = renderableMeshFeatures[sceneMeshRows[meshIndex]!] ?? 0;
-            const sets = scenePbrMeshFeatureSets(
-                base,
-                row?.thinInstances,
-                row?.thinInstanceColors === true,
-                thinInstancesBit,
-                instanceColorBit,
+            const sets = expandRuntimeMeshFeatureSets(
+                scenePbrMeshFeatureSets(
+                    base,
+                    row?.thinInstances,
+                    row?.thinInstanceColors === true,
+                    thinInstancesBit,
+                    instanceColorBit,
+                ),
+                dynamicReceiverBits,
             );
             featureSets.push(...sets);
             if (meshOpacity.reaches(meshIndex)) reached.push(...sets);
@@ -1082,8 +1149,164 @@ export async function composeScenePipeline({
                 .sort((left, right) => left - right),
         };
     });
-    const scenePbrMaterials = [...exactScenePbrMaterials, ...casterViews];
-    if (result.manifest.scenePbrMaterials.length > 0) {
+    const runtimeGltfPbrProfiles: RuntimeGltfPbrProfile[] = [];
+    const runtimeGltfPbrMaterials: ScenePbrMaterialManifest[] = [];
+    if (result.manifest.features.includes("loader:gltf-runtime")) {
+        const hasTexturedMaterial =
+            result.manifest.features.some(
+                (feature) =>
+                    feature.startsWith("texture:") ||
+                    feature.includes("-texture"),
+            ) ||
+            result.manifest.scenePbrMaterials.some(
+                (material) => material.hasBaseColorTexture,
+            );
+        const flagChoices = (enabled: boolean): readonly boolean[] =>
+            enabled ? [false, true] : [false];
+        const alphaModes: readonly {
+            alphaBlend: boolean;
+            alphaCutoff: boolean;
+        }[] = [
+            { alphaBlend: false, alphaCutoff: false },
+            ...(result.manifest.scenePbrMaterials.some(
+                (material) => material.alphaBlend || material.alpha < 1,
+            )
+                ? [{ alphaBlend: true, alphaCutoff: false }]
+                : []),
+            ...(result.manifest.scenePbrMaterials.some(
+                (material) => (material.alphaCutOff ?? 0) > 0,
+            )
+                ? [{ alphaBlend: false, alphaCutoff: true }]
+                : []),
+        ];
+        const flagDims = {
+            baseColorFactor: flagChoices(hasTexturedMaterial),
+            uvTransform: flagChoices(
+                hasTexturedMaterial &&
+                    result.manifest.features.includes(
+                        "material:standard-uv-transform",
+                    ),
+            ),
+            normalTexture: flagChoices(
+                result.manifest.scenePbrMaterials.some(
+                    (material) => material.hasNormalTexture,
+                ) ||
+                    result.manifest.features.includes(
+                        "material:standard-bump-texture",
+                    ),
+            ),
+            occlusionTexture: flagChoices(
+                result.manifest.features.includes(
+                    "material:standard-ambient-texture",
+                ),
+            ),
+            emissiveTexture: flagChoices(
+                result.manifest.features.includes(
+                    "material:standard-emissive-texture",
+                ),
+            ),
+            doubleSided: flagChoices(
+                result.manifest.scenePbrMaterials.some(
+                    (material) => material.doubleSided,
+                ),
+            ),
+            unlit: flagChoices(
+                result.manifest.scenePbrMaterials.some(
+                    (material) => material.unlit,
+                ),
+            ),
+        };
+        const runtimeGltfBaseSets = [
+            ...new Set([
+                ...renderableMeshFeatures,
+                await proceduralRenderableFeatures(),
+            ]),
+        ];
+        const runtimeGltfMorphBits = result.manifest.features.includes(
+            "mesh:morph-targets",
+        )
+            ? [await pinnedMorphTargetsBit()]
+            : [];
+        const runtimeGltfMeshFeatureSets = expandRuntimeMeshFeatureSets(
+            runtimePbrAssetFeatureSets(
+                meshOpacity.decorate(
+                    runtimeGltfBaseSets,
+                    meshOpacity.reaches() ? undefined : [],
+                ),
+                runtimePbrMeshBits,
+                dynamicReceiverBits,
+            ),
+            runtimeGltfMorphBits,
+        ).sort((left, right) => left - right);
+
+        const combinations = Object.entries(flagDims).reduce<
+            Array<Record<string, boolean>>
+        >(
+            (acc, [key, values]) =>
+                acc.flatMap((entry) =>
+                    values.map((value) => ({ ...entry, [key]: value })),
+                ),
+            [{}],
+        );
+        let nextRow = materialStates.rowCount;
+        for (const flags of combinations) {
+            for (const { alphaBlend, alphaCutoff } of alphaModes) {
+                const baseColorFactor = flags.baseColorFactor!;
+                const uvTransform = flags.uvTransform!;
+                const normalTexture = flags.normalTexture!;
+                const occlusionTexture = flags.occlusionTexture!;
+                const emissiveTexture = flags.emissiveTexture!;
+                const doubleSided = flags.doubleSided!;
+                const unlit = flags.unlit!;
+                const row = nextRow++;
+                runtimeGltfPbrProfiles.push({
+                    baseColorFactor,
+                    uvTransform,
+                    normalTexture,
+                    occlusionTexture,
+                    emissiveTexture,
+                    alphaBlend,
+                    alphaCutoff,
+                    doubleSided,
+                    unlit,
+                    row,
+                });
+                runtimeGltfPbrMaterials.push({
+                    materialsBefore: row,
+                    gltfAssetsBefore: gltfAssets.length,
+                    hasBaseColorTexture: true,
+                    hasOrmTexture: true,
+                    enableSpecularAA: true,
+                    occlusionStrength: occlusionTexture ? 1 : 0,
+                    alpha: alphaBlend ? 0.5 : 1,
+                    meshFeatureSets: runtimeGltfMeshFeatureSets,
+                    ...(baseColorFactor
+                        ? { baseColorFactorRuntime: true as const }
+                        : {}),
+                    ...(uvTransform ? { hasUvTransform: true as const } : {}),
+                    ...(normalTexture
+                        ? { hasNormalTexture: true as const }
+                        : {}),
+                    ...(occlusionTexture
+                        ? { hasOcclusionTexture: true as const }
+                        : {}),
+                    ...(emissiveTexture
+                        ? { hasEmissiveTexture: true as const }
+                        : {}),
+                    ...(alphaBlend ? { alphaBlend: true as const } : {}),
+                    ...(alphaCutoff ? { alphaCutOff: 0.5 } : {}),
+                    doubleSided,
+                    ...(unlit ? { unlit: true } : {}),
+                });
+            }
+        }
+    }
+    const scenePbrMaterials = [
+        ...exactScenePbrMaterials,
+        ...casterViews,
+        ...runtimeGltfPbrMaterials,
+    ];
+    if (scenePbrMaterials.length > 0) {
         composedVariants.push(
             ...(await composeScenePbrVariants(
                 scenePbrMaterials,
@@ -1120,6 +1343,7 @@ export async function composeScenePipeline({
                     ...(shadowLights.length > 0
                         ? {
                               shadowLights,
+                              shadowLightSets,
                               perMeshLightLists,
                           }
                         : {}),
@@ -1173,6 +1397,9 @@ export async function composeScenePipeline({
         standardComposition = await composeSceneStandardVariants({
             babylonAssets: [...babylonAssets.values()],
             fog: result.manifest.features.includes("renderer:fog"),
+            linearOutput: result.manifest.features.includes(
+                "material:standard-linear",
+            ),
             ...(rectAreaLightings ? { rectAreaLightings } : {}),
             vertexColors: result.manifest.features.includes(
                 "material:standard-vertex-colors",
@@ -1211,6 +1438,9 @@ export async function composeScenePipeline({
             ),
             parallaxOcclusion: result.manifest.features.includes(
                 "material:parallax-occlusion",
+            ),
+            softTransparentShadow: result.manifest.features.includes(
+                "material:standard-soft-transparent-shadow",
             ),
             uvTransform: result.manifest.features.includes(
                 "material:standard-uv-transform",
@@ -1386,6 +1616,7 @@ export async function composeScenePipeline({
             blockEmitters: material.blockEmitters,
             pinnedBlockLoader: material.pinnedBlockLoader,
             castsPcfShadow,
+            softTransparentShadow: material.softTransparentShadow === true,
             // A geometry-output task draws every mesh the scene admits,
             // so a graph in a scene carrying one is drawn by it and
             // composes a view per task -- the same reason the PBR family
@@ -1443,7 +1674,9 @@ export async function composeScenePipeline({
         gltfAssets,
         scenePbrMaterialIndices,
         pbrMaterialStateRows: materialStates.stateRows,
-        pinnedMaterialCount: materialStates.rowCount,
+        runtimeGltfPbrProfiles,
+        pinnedMaterialCount:
+            materialStates.rowCount + runtimeGltfPbrProfiles.length,
         renderableMeshFeatures,
         meshProfiles:
             runtimeProfileRows.size > 0 || profiledGltfLoads

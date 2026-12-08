@@ -298,6 +298,15 @@ export interface CompileManifest {
      *  potentially reachable. Without one, environment loading fixes the
      *  state and composition emits only that arm. */
     mutableToneMappingEnabled: boolean;
+    /** True when `environment:ibl` is reached conditionally or in a multi-mode
+     *  program so scenes can draw both with and without an environment. */
+    optionalEnvironment?: boolean;
+    /** Volumetric fog shader programs reached by `enableVolumetricFog`. */
+    volumetricFogPrograms?: VolumetricFogProgramManifest[];
+    /** True when `enableVolumetricFogSelfShadowing(..., { surfaces: true })` is reached. */
+    volumetricFogSelfShadowSurfaces?: boolean;
+    /** True when `enableVolumetricFogTransparency` is reached. */
+    volumetricFogTransparency?: boolean;
     /** Every shadow generator a scene built, in reach order. */
     shadowGenerators: ShadowGeneratorManifest[];
     /** The `sceneMeshes` entries `mesh.receiveShadows = true` marked. */
@@ -370,6 +379,70 @@ interface ShadowCasterManifest extends ShadowCasterMeshManifest {
     nodeMaterial: number | null;
 }
 
+export interface VolumetricFogDepthMapping {
+    readonly kind: "linear" | "log" | "power";
+    readonly exponent?: number;
+    readonly offset?: number;
+}
+
+export interface VolumetricFogMediumTermManifest {
+    readonly key: string;
+    readonly label: string;
+    readonly uniformName: string;
+    readonly uniformFloatCount: number;
+    readonly shader: string;
+    readonly tint?: string;
+    readonly ambient?: string;
+    readonly emission?: string;
+}
+
+export interface VolumetricFogSelectedLightManifest {
+    readonly kind: "directional" | "point" | "spot" | "hemispheric";
+    readonly falloff: "standard" | "physical";
+    readonly shadowType: "none" | "esm" | "pcf" | "csm";
+}
+
+export interface VolumetricFogVolumeSourceManifest {
+    readonly shader: string;
+    readonly functionName: string;
+    readonly includes?: readonly string[];
+    readonly uniformFloatCount: number;
+}
+
+export interface VolumetricFogVolumesManifest {
+    readonly count: number;
+    readonly maskCount: number;
+    readonly sources: readonly VolumetricFogVolumeSourceManifest[];
+}
+
+export interface VolumetricFogClusteredManifest {
+    readonly hasSpots: boolean;
+    readonly falloff: "gltf" | "standard";
+}
+
+export interface VolumetricFogProgramManifest {
+    readonly id: number;
+    readonly key: string;
+    readonly depthMapping: VolumetricFogDepthMapping;
+    readonly rayDistanceSampling: boolean;
+    readonly temporalReprojection: boolean;
+    readonly densityShader: string | null;
+    readonly densityUniformFloatCount: number;
+    readonly densitySampleExpression: string | null;
+    readonly densityMaskCount: number;
+    readonly sunShadowType: "none" | "esm" | "pcf" | "csm";
+    readonly selfShadow: boolean;
+    readonly farField: boolean;
+    readonly shadowControls?: boolean;
+    readonly mediumTerms: readonly VolumetricFogMediumTermManifest[];
+    readonly selectedLights:
+        readonly VolumetricFogSelectedLightManifest[] | null;
+    readonly volumes?: VolumetricFogVolumesManifest | null;
+    readonly clusteredLights?: VolumetricFogClusteredManifest | null;
+    readonly phaseFree: boolean;
+    readonly samples: number;
+}
+
 export interface ShadowGeneratorManifest {
     /**
      * The pinned filter. Composition maps it onto the receiver fragment's
@@ -399,6 +472,8 @@ export interface ShadowGeneratorManifest {
         blurKernel?: number;
         blurScale?: number;
     };
+    /** True when `enablePcfReceiverPlaneBias` was called on this PCF generator. */
+    receiverPlaneBias?: true;
     /**
      * One entry per mesh `setShadowTaskCasterMeshes` named, in the order it
      * named them.
@@ -841,6 +916,12 @@ export interface ScenePbrMaterialManifest {
     readonly hasOrmTexture: boolean;
     /** The pin's `normalTexture` presence, which `_computePbrMaterialFeatures` reads. */
     readonly hasNormalTexture?: true;
+    /** The pin's `occlusionTexture` presence (separate occlusion map). */
+    readonly hasOcclusionTexture?: true;
+    /** The pin's `emissiveTexture` presence. */
+    readonly hasEmissiveTexture?: true;
+    /** Stamped by `enableMaterialUvTransform(material)` (`_hasUvTx`). */
+    readonly hasUvTransform?: true;
     /** Uniform-only factors; absent when their values are runtime expressions. */
     readonly metallicFactor?: number;
     readonly roughnessFactor?: number;
@@ -878,6 +959,11 @@ export interface ScenePbrMaterialManifest {
      * `pow(baseColorSample.rgb, 2.2)`.
      */
     readonly gammaAlbedo?: boolean;
+    /**
+     * Stamped by the pin's `setPbrSoftTransparentShadow`: `mat._softTransparentShadow = true`,
+     * which dithers shadow-map caster passes by `alpha * material.materialAlpha`.
+     */
+    readonly softTransparentShadow?: boolean;
     /**
      * Stamped by the pin's `setPbrAlphaCutoff`: `mat._alphaCutOff`, whose
      * positive value the alpha-test extension's `detect` turns into
@@ -1089,6 +1175,8 @@ export type CompiledNodeMaterial = {
     blockEmitters?: readonly NodeMaterialBlockEmitter[];
     /** Execute the pin's geometry-aware loader, including its registry delegation. */
     pinnedBlockLoader?: "geometry";
+    /** Stamped by the pin's `setNodeSoftTransparentShadow` on this graph's caster views. */
+    softTransparentShadow?: boolean;
 } & (
     | { kind: "literal"; graph: Record<string, unknown> }
     | {
@@ -1289,7 +1377,8 @@ export type GeometryTextureTypeName =
     | "VIEW_NORMAL"
     | "WORLD_NORMAL"
     | "ALBEDO"
-    | "LINEAR_VELOCITY";
+    | "LINEAR_VELOCITY"
+    | "ENVIRONMENT_SPECULAR";
 
 /**
  * Every light kind by the pin's own `lightType`, in the order its arms
@@ -1490,6 +1579,17 @@ export interface PostProcessTaskManifest {
      * forwarded whole — the pin decides which of them its text branches on.
      */
     options: Record<string, PostProcessOptionValue>;
+    /** Custom post-process shader parts (`createCustomPostProcessTask`). */
+    custom?: {
+        fragmentWGSL: string;
+        extraTextureWGSL?: string;
+        uniformWGSL?: string;
+        uniformByteLength?: number;
+        vertexOutputWGSL?: string;
+        vertexMainWGSL?: string;
+        fragmentWrapperWGSL?: string;
+        extraTextureCount: number;
+    };
 }
 
 /**
@@ -1533,6 +1633,8 @@ export interface SsaoTaskManifest {
     halfResolution: boolean;
     /** `enableSsaoMotionPruning` reaches the task. */
     motionPruning: boolean;
+    /** `enableSsaoTaa` reaches the task. */
+    taa?: boolean;
     /** The program-selecting settings the program writes after creation. */
     live: SsaoLiveSetting[];
 }
@@ -1744,6 +1846,17 @@ export type ValueKind =
     | "gpu-texture-view"
     | "gpu-sampler"
     | "device-recovery"
+    | "cube-texture"
+    | "depth-pyramid"
+    | "ssr-reduced-resolution"
+    | "volumetric-fog"
+    | "volumetric-fog-self-shadow"
+    | "volumetric-fog-environment-ambient"
+    | "volumetric-fog-far-field"
+    | "volumetric-fog-shadow-controls"
+    | "fog-volume"
+    | "linear-scene-tasks"
+    | "light-cookie"
     | "gpu-environment"
     | "procedural-sky-environment"
     | "gaussian-splat-stream"
@@ -2275,8 +2388,10 @@ export type Feature =
     // `processAreaLightTexture`: the processed emission images, the light's
     // `emissionTexture` and the textured area arms.
     | "light:rect-area-emission"
+    | "export:gltf"
     | "loader:babylon"
     | "loader:gltf"
+    | "loader:gltf-runtime"
     | "loader:gltf-variants"
     | "loader:gltf-cameras"
     | "loader:gltf-cpu-tangents"
@@ -2513,6 +2628,7 @@ export type Feature =
     | "material:standard-emissive-file-texture"
     | "material:standard-lightmap"
     | "material:standard-bump"
+    | "material:standard-soft-transparent-shadow"
     | "material:parallax-occlusion"
     | "material:runtime-rebuild"
     | "material:ubo-dirty"
@@ -2571,6 +2687,17 @@ export type Feature =
      * pin's own compute and render passes over its owned textures.
      */
     | "renderer:ssao"
+    | "renderer:depth-pyramid"
+    | "texture:prefilter-cube"
+    | "renderer:ssr"
+    | "renderer:volumetric-fog"
+    | "renderer:volumetric-fog-self-shadow"
+    | "renderer:volumetric-fog-volumes"
+    | "renderer:volumetric-fog-lights"
+    | "renderer:volumetric-fog-clustered"
+    | "renderer:volumetric-fog-transparency"
+    | "shadow:pcf-receiver-plane-bias"
+    | "material:standard-linear"
     /**
      * `enableGeometryVelocity`: per-mesh previous-world and previous-pose
      * velocity in a geometry task's PBR views.

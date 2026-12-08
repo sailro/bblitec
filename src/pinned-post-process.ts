@@ -49,6 +49,16 @@ export interface PostProcessCompositionRequest {
      */
     options: Readonly<Record<string, PostProcessOptionValue>>;
     scalarAccesses?: readonly string[];
+    custom?: {
+        fragmentWGSL: string;
+        extraTextureWGSL?: string;
+        uniformWGSL?: string;
+        uniformByteLength?: number;
+        vertexOutputWGSL?: string;
+        vertexMainWGSL?: string;
+        fragmentWrapperWGSL?: string;
+        extraTextureCount: number;
+    };
 }
 
 /** What the pin composed, plus the layout its bind group declares. */
@@ -702,6 +712,72 @@ const COMPOSITION_NAME = "bblitec-composite";
 export async function composePostProcess(
     request: PostProcessCompositionRequest,
 ): Promise<ComposedPostProcess> {
+    if (request.intrinsic === "createCustomPostProcessTask" && request.custom) {
+        const [taskModule, renderTargets, customModule] = await Promise.all([
+            importPinnedModuleWithExports<PinnedPostProcessTaskModule>(
+                "frame-graph/post-process-task.js",
+                ["getShaderModule", "getUniformBinding", "align16"],
+            ),
+            pinnedRenderTargets<PinnedRenderTarget>(),
+            importPinnedModule<{
+                createCustomPostProcessTask: (
+                    config: Record<string, unknown>,
+                    engine: unknown,
+                    scene: unknown,
+                ) => PinnedPostProcessTask;
+            }>("post-process/custom.js"),
+        ]);
+        const engine = compositionEngine();
+        const target = renderTargets.createRenderTarget({
+            lbl: "bblitec-custom-post-process-composition",
+            format: "bgra8unorm",
+            samples: 1,
+            size: { width: 1, height: 1 },
+        });
+        const extraTextures = Array.from(
+            { length: request.custom.extraTextureCount },
+            () => target,
+        );
+        const task = customModule.createCustomPostProcessTask(
+            {
+                name: "composition",
+                sourceTexture: target,
+                targetTexture: target,
+                fragmentWGSL: request.custom.fragmentWGSL,
+                ...(request.custom.extraTextureWGSL !== undefined
+                    ? { extraTextureWGSL: request.custom.extraTextureWGSL }
+                    : {}),
+                ...(request.custom.uniformWGSL !== undefined
+                    ? { uniformWGSL: request.custom.uniformWGSL }
+                    : {}),
+                ...(request.custom.uniformByteLength !== undefined
+                    ? { uniformByteLength: request.custom.uniformByteLength }
+                    : {}),
+                ...(request.custom.vertexOutputWGSL !== undefined
+                    ? { vertexOutputWGSL: request.custom.vertexOutputWGSL }
+                    : {}),
+                ...(request.custom.vertexMainWGSL !== undefined
+                    ? { vertexMainWGSL: request.custom.vertexMainWGSL }
+                    : {}),
+                ...(request.custom.fragmentWrapperWGSL !== undefined
+                    ? {
+                          fragmentWrapperWGSL:
+                              request.custom.fragmentWrapperWGSL,
+                      }
+                    : {}),
+                ...(extraTextures.length > 0 ? { extraTextures } : {}),
+            },
+            engine,
+            undefined,
+        );
+        return {
+            wgsl: taskModule.getShaderModule(task, engine).code,
+            uniformByteLength: taskModule.align16(
+                task._shader.uniformByteLength ?? 0,
+            ),
+            uniformBinding: taskModule.getUniformBinding(task),
+        };
+    }
     const effect = postProcessEffect(request.intrinsic);
     if (!effect) {
         throw new Error(

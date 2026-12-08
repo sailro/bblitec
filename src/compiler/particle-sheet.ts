@@ -54,11 +54,18 @@ export function frozenParticleSheetFields(
         const name = propertyKey(property.name);
         if (
             !name ||
-            !["cellWidth", "cellHeight", "cellIndex", "update"].includes(name)
+            ![
+                "cellWidth",
+                "cellHeight",
+                "startCellID",
+                "endCellID",
+                "cellIndex",
+                "update",
+            ].includes(name)
         ) {
             context.fail(
                 property,
-                "A frozen particle sprite sheet carries cellWidth, cellHeight, cellIndex and a no-op update callback.",
+                "A frozen particle sprite sheet carries cellWidth, cellHeight, cellIndex, optional startCellID/endCellID and a no-op update callback.",
             );
         }
         if (fields.has(name)) {
@@ -126,9 +133,9 @@ export const PARTICLE_SHEET_SIZES = {
     cellHeight: "Sprite-sheet cell height",
 } as const;
 
-/** A sheet's cellIndex that is not a Uint16Array. */
+/** A sheet's cellIndex that is not an Int32Array. */
 export const PARTICLE_SHEET_INDICES =
-    "Particle sprite-sheet cellIndex requires shared Uint16Array storage.";
+    "Particle sprite-sheet cellIndex requires shared Int32Array storage.";
 
 /**
  * The sheet joins its system's frozen buffer request (`sheet`), once.
@@ -148,7 +155,7 @@ export function recordFrozenParticleSheet(
     writable(request).sheet = true;
 }
 
-/** The run's sheet store: shared Uint16Array cell indices over static cell sizes. */
+/** The run's sheet store: shared Int32Array cell indices over static cell sizes. */
 export function frozenParticleSheetCpp(
     owner: { set: number; system: number },
     width: number,

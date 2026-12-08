@@ -159,7 +159,7 @@ struct DawnState {
     WGPUTextureView transmission_color_view = nullptr, brdf_view = nullptr,
                     environment_cube_view = nullptr, normal_flat_view = nullptr,
                     black_cube_view = nullptr, black_view = nullptr, white_view = nullptr,
-                    depth_view = nullptr, msaa_color_view = nullptr;
+                    depth_view = nullptr, depth_only_view = nullptr, msaa_color_view = nullptr;
     WGPUTexture transmission_color = nullptr, brdf_texture = nullptr, environment_cube = nullptr,
                 normal_flat_texture = nullptr, black_cube = nullptr, black_texture = nullptr,
                 white_texture = nullptr, depth = nullptr, msaa_color = nullptr;

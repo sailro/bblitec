@@ -69,7 +69,7 @@ class UiControlMarkDecorator final : public Rml::Decorator {
             data.baseline = baseline;
             data.initialized = true;
         }
-        const auto origin = element.GetAbsoluteOffset(Rml::BoxArea::Padding);
+        const auto origin = element.GetAbsoluteOffset(Rml::BoxArea::Content);
         data.disclosure.render({std::round(origin.x), std::round(origin.y + top)});
     }
 
@@ -102,7 +102,7 @@ public:
             return;
         }
         auto& data = *reinterpret_cast<Data*>(handle);
-        const auto area = summary ? Rml::BoxArea::Padding : Rml::BoxArea::Content;
+        const auto area = Rml::BoxArea::Content;
         const auto size = element->GetBox().GetSize(area);
         const auto& style = element->GetComputedValues();
         // A check takes the checkmark color of its accent-adjusted palette.

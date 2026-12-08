@@ -138,7 +138,8 @@ export function nodeShadowInputs(
     nodeVariants: readonly {
         composed: {
             shadowBindings: readonly unknown[];
-            caster: null | { kind: "esm" | "pcf" };
+            pcfCaster: null | { kind: "pcf" };
+            esmCaster: null | { kind: "esm" };
         };
     }[],
 ): Pick<
@@ -150,10 +151,10 @@ export function nodeShadowInputs(
             (variant) => variant.composed.shadowBindings.length > 0,
         ).length,
         nodeEsmCasters: nodeVariants.filter(
-            (variant) => variant.composed.caster?.kind === "esm",
+            (variant) => variant.composed.esmCaster !== null,
         ).length,
         nodePcfCasters: nodeVariants.filter(
-            (variant) => variant.composed.caster?.kind === "pcf",
+            (variant) => variant.composed.pcfCaster !== null,
         ).length,
     };
 }

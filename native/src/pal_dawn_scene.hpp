@@ -18,8 +18,12 @@
 #include <bblite/features/has_pbr_renderer.hpp>
 #include <bblite/features/has_picking.hpp>
 #include <bblite/features/has_post_process.hpp>
+#include <bblite/features/has_depth_pyramid.hpp>
+#include <bblite/features/has_prefilter_cube.hpp>
 #include <bblite/features/has_screen_space.hpp>
 #include <bblite/features/has_ssao.hpp>
+#include <bblite/features/has_ssr.hpp>
+#include <bblite/features/renderer_volumetric_fog.hpp>
 #include <bblite/features/external_renderables.hpp>
 #include <bblite/features/has_splats.hpp>
 #include <bblite/features/has_sprite_renderer.hpp>
@@ -243,6 +247,13 @@ static_assert(mesh_texture_slots == upstream::material_texture_mesh_slots,
 struct DawnState;
 #if BBLITE_HAS_SSAO
 struct DawnSsaoState;
+#endif
+#if BBLITE_HAS_DEPTH_PYRAMID || BBLITE_HAS_PREFILTER_CUBE || BBLITE_HAS_SSR
+struct DawnSsrState;
+#endif
+#if BBLITE_RENDERER_VOLUMETRIC_FOG
+struct DawnVolumetricFogState;
+void release_dawn_volumetric_fog_state(DawnVolumetricFogState* ptr) noexcept;
 #endif
 struct DawnAreaLightEmission;
 
@@ -1142,6 +1153,7 @@ struct DawnState : DawnDevice {
     WGPUBindGroup image_processing_group = nullptr;
     WGPUTexture depth = nullptr;
     WGPUTextureView depth_view = nullptr;
+    WGPUTextureView depth_only_view = nullptr;
     WGPUShaderModule vertex_module = nullptr;
     WGPUShaderModule pbr_module = nullptr;
     // Lazily loaded per generated shader variant, indexed by variant id.
@@ -1244,6 +1256,14 @@ struct DawnState : DawnDevice {
 #if BBLITE_HAS_SSAO
     /** The SSAO plan programs and each task's owned textures (pal_dawn_scene_ssao.cpp). */
     std::shared_ptr<DawnSsaoState> ssao;
+#endif
+#if BBLITE_HAS_DEPTH_PYRAMID || BBLITE_HAS_PREFILTER_CUBE || BBLITE_HAS_SSR
+    /** Depth-pyramid, prefiltered cube, and SSR GPU state (pal_dawn_scene_ssr.cpp). */
+    std::shared_ptr<DawnSsrState> ssr;
+#endif
+#if BBLITE_RENDERER_VOLUMETRIC_FOG
+    std::unique_ptr<DawnVolumetricFogState, void (*)(DawnVolumetricFogState*)> volumetric_fog{
+        nullptr, &release_dawn_volumetric_fog_state};
 #endif
 #if BBLITE_HAS_POST_PROCESS
     // The pin's own `getBilinearSampler`: linear magnification and
@@ -1928,6 +1948,9 @@ struct DawnState : DawnDevice {
 #if BBLITE_HAS_SSAO
         ssao.reset();
 #endif
+#if BBLITE_HAS_DEPTH_PYRAMID || BBLITE_HAS_PREFILTER_CUBE || BBLITE_HAS_SSR
+        ssr.reset();
+#endif
 #if BBLITE_SHADOW_RECEIVERS
         // The receiver group already went with the frame-graph textures it
         // views; what remains is the generator-owned state, which outlives
@@ -2173,6 +2196,8 @@ struct DawnState : DawnDevice {
             wgpuShaderModuleRelease(pbr_module);
         if (vertex_module)
             wgpuShaderModuleRelease(vertex_module);
+        if (depth_only_view)
+            wgpuTextureViewRelease(depth_only_view);
         if (depth_view)
             wgpuTextureViewRelease(depth_view);
         if (depth)
@@ -2470,7 +2495,7 @@ inline WGPUColor geometry_clear_color(GeometryTextureType type) {
 
 WGPUTexture create_frame_texture(DawnState& state, WGPUTextureFormat format, std::uint32_t samples,
                                  std::uint32_t width, std::uint32_t height, WGPUTextureUsage usage,
-                                 std::uint32_t layers = 1);
+                                 std::uint32_t layers = 1, std::uint32_t mip_levels = 1);
 
 // Mirrors the SDL backend's create_frame_graph_textures: render
 // targets sized per record (or canvas), sampled aliases for
@@ -3293,15 +3318,15 @@ WGPURenderPipeline standard_variant_pipeline(
  * environment pair a graph reaching `ReflectionBlock` declares.
  */
 std::vector<WGPUBindGroupLayoutEntry>
-node_draw_layout_entries(std::size_t slot, [[maybe_unused]] bool caster,
+node_draw_layout_entries(std::size_t slot, [[maybe_unused]] pal::NodeCasterKind caster_kind,
                          [[maybe_unused]] std::size_t geometry_variant);
 
 WGPUBindGroupLayout
-node_draw_layout_for(DawnState& state, std::size_t variant, bool caster,
+node_draw_layout_for(DawnState& state, std::size_t variant, pal::NodeCasterKind caster_kind,
                      std::size_t geometry_variant = pal::no_node_geometry_variant);
 
 WGPUPipelineLayout
-node_pipeline_layout_for(DawnState& state, std::size_t variant, bool caster,
+node_pipeline_layout_for(DawnState& state, std::size_t variant, pal::NodeCasterKind caster_kind,
                          std::size_t geometry_variant = pal::no_node_geometry_variant);
 
 /**
@@ -3323,7 +3348,8 @@ node_variant_pipeline(DawnState& state, std::size_t variant, upstream::RenderPip
                       // Which of the graph's two compiled views this draws, and -- when it is
                       // the caster -- which ESM generator's map it writes, whose recorded row
                       // is the colour format.
-                      bool caster = false, std::uint32_t esm_shadow_index = invalid_handle,
+                      pal::NodeCasterKind caster_kind = pal::NodeCasterKind::none,
+                      std::uint32_t esm_shadow_index = invalid_handle,
                       // The geometry-output task an MRT view draws in, with the composed view
                       // it resolved. A geometry module is composed for exactly ONE task, so
                       // the slot-keyed cache stays valid with that task's targets baked in.
@@ -3352,16 +3378,18 @@ DawnDrawState& ensure_node_geometry_draw_buffers(DawnState& state, DawnMesh& mes
                                                  std::size_t geometry_variant);
 #endif
 
-WGPUBindGroup build_node_draw_group(
-    DawnState& state, [[maybe_unused]] const Scene& scene, [[maybe_unused]] const Engine& engine,
-    DawnMesh& mesh, const DawnDrawState& draw_state, std::size_t variant,
-    // Which of the graph's two compiled views, and the material that says
-    // so -- an ESM caster view carries both the bit and its generator.
-    bool caster = false, [[maybe_unused]] const MaterialRecord* material = nullptr,
-    // The composed geometry view this draw is, when it is one; the task's
-    // gpUniforms comes with it because only the encode knows which task.
-    std::size_t geometry_variant = pal::no_node_geometry_variant,
-    [[maybe_unused]] WGPUBuffer geometry_params = nullptr);
+WGPUBindGroup
+build_node_draw_group(DawnState& state, [[maybe_unused]] const Scene& scene,
+                      [[maybe_unused]] const Engine& engine, DawnMesh& mesh,
+                      const DawnDrawState& draw_state, std::size_t variant,
+                      // Which of the graph's two compiled views, and the material that says
+                      // so -- an ESM caster view carries both the bit and its generator.
+                      pal::NodeCasterKind caster_kind = pal::NodeCasterKind::none,
+                      [[maybe_unused]] const MaterialRecord* material = nullptr,
+                      // The composed geometry view this draw is, when it is one; the task's
+                      // gpUniforms comes with it because only the encode knows which task.
+                      std::size_t geometry_variant = pal::no_node_geometry_variant,
+                      [[maybe_unused]] WGPUBuffer geometry_params = nullptr);
 
 // The draw wrapper observes the same arguments passed to the shared encoder.
 // It never reselects the variant, attributes, buffers, or per-view group.
@@ -3474,7 +3502,9 @@ void encode_depth_resolve(DawnState& state, const Engine& engine, WGPUCommandEnc
 // The pinned final pass: per-sample image processing of the linear
 // multisampled frame straight into the surface.
 void encode_image_processing(DawnState& state, WGPUCommandEncoder encoder,
-                             WGPUTextureView surface_view, const Scene& scene);
+                             WGPUTextureView surface_view, const Scene& scene,
+                             WGPUTextureView source_color_view = nullptr,
+                             const WGPUPassTimestampWrites* timestamp_writes = nullptr);
 
 // Copies a sampled depth attachment into an r32float color texture so
 // material texture slots can read it exactly like the SDL backend's
@@ -3790,6 +3820,28 @@ void record_ssao_task(DawnState& state, Engine& engine, TaskHandle handle,
                       std::uint32_t velocity_height, std::uint32_t width, std::uint32_t height,
                       GpuTaskTimingSequence& timing);
 #endif
+#if BBLITE_HAS_DEPTH_PYRAMID
+void record_depth_pyramid_task(DawnState& state, Engine& engine, TaskHandle handle,
+                               WGPUCommandEncoder encoder, WGPUTextureView depth_view,
+                               std::uint32_t width, std::uint32_t height,
+                               GpuTaskTimingSequence& timing_sequence);
+#endif
+#if BBLITE_HAS_SSR
+void record_ssr_task(DawnState& state, Engine& engine, TaskHandle handle,
+                     WGPUCommandEncoder encoder, WGPUTexture source_tex,
+                     WGPUTextureView source_view, std::uint32_t source_width,
+                     std::uint32_t source_height, WGPUTextureView normal_view,
+                     WGPUTextureView reflectivity_view, GpuTaskTimingSequence& timing_sequence);
+void record_ssr_composite_task(DawnState& state, Engine& engine, TaskHandle handle,
+                               WGPUCommandEncoder encoder, WGPUTextureView color_view,
+                               std::uint32_t width, std::uint32_t height,
+                               WGPUTextureView specular_view, WGPUTextureView normal_view,
+                               WGPUTextureView reflectivity_view, WGPUTextureView reflection_view,
+                               GpuTaskTimingSequence& timing_sequence);
+void record_generate_mipmaps_task(DawnState& state, Engine& engine, TaskHandle handle,
+                                  WGPUCommandEncoder encoder,
+                                  GpuTaskTimingSequence& timing_sequence);
+#endif
 
 /** What a plugin texture its owner resolves binds in a pass, and the version it holds under. */
 struct DawnDynamicPluginBinding {
@@ -3805,6 +3857,20 @@ struct DawnTaskOutputOwner {
                                        const ShaderPassMatrices*) = nullptr;
 };
 using DawnTaskOutputOwners = TaskOutputOwners<DawnTaskOutputOwner>;
+
+#if BBLITE_RENDERER_VOLUMETRIC_FOG
+void prepare_volumetric_fog_surfaces_before_opaque(DawnState& state, const Engine& engine,
+                                                   const Scene& scene);
+std::pair<WGPUTextureView, WGPUSampler> volumetric_fog_active_self_shadow_texture(DawnState& state);
+WGPUBuffer volumetric_fog_active_self_shadow_space(DawnState& state);
+std::pair<WGPUTextureView, WGPUSampler> volumetric_fog_active_integrated_texture(DawnState& state);
+WGPUBuffer volumetric_fog_active_params_buffer(DawnState& state);
+WGPUBuffer volumetric_fog_active_transfer_control(DawnState& state);
+void record_volumetric_fog_phase(DawnState& state, const Engine& engine, const Scene& scene,
+                                 const CameraRecord& camera, WGPUCommandEncoder encoder,
+                                 WGPUTextureView color_view, WGPUTextureView depth_view,
+                                 std::uint32_t width, std::uint32_t height);
+#endif
 
 } // namespace dawn_scene
 

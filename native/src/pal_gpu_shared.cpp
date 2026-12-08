@@ -907,7 +907,7 @@ std::size_t node_graph_count() {
 #endif
 }
 
-std::size_t node_draw_slot(std::size_t variant, bool caster,
+std::size_t node_draw_slot(std::size_t variant, NodeCasterKind caster,
                            [[maybe_unused]] std::size_t geometry_variant) {
 #if BBLITE_NODE_GEOMETRY_VARIANTS > 0
     if (geometry_variant != no_node_geometry_variant) {
@@ -920,10 +920,16 @@ std::size_t node_draw_slot(std::size_t variant, bool caster,
 upstream::NodeVariantStems node_variant_stems(std::size_t slot) {
     const upstream::NodeVariantEntry& entry = node_slot_view(slot);
 #if BBLITE_NODE_SHADOWS
-    if (node_slot_is_caster(slot)) {
-        if (!entry.caster.present)
-            throw std::runtime_error("A node material caster has no composed shader view.");
-        return {entry.caster.vertex_stem, entry.caster.fragment_stem};
+    const NodeCasterKind caster = node_slot_caster(slot);
+    if (caster == NodeCasterKind::pcf) {
+        if (!entry.pcf_caster.present)
+            throw std::runtime_error("A node material PCF caster has no composed shader view.");
+        return {entry.pcf_caster.vertex_stem, entry.pcf_caster.fragment_stem};
+    }
+    if (caster == NodeCasterKind::esm) {
+        if (!entry.esm_caster.present)
+            throw std::runtime_error("A node material ESM caster has no composed shader view.");
+        return {entry.esm_caster.vertex_stem, entry.esm_caster.fragment_stem};
     }
 #endif
     return {entry.vertex_stem, entry.fragment_stem};
@@ -978,6 +984,38 @@ PinnedPbrMaterialRow pinned_pbr_material_row(const Engine& engine, MaterialHandl
         row = pinned_pbr_material_row(engine, drawn.source_material);
         if (row.refusal.empty())
             drawn.composed_pbr_row = row.index;
+        return row;
+    }
+    if (drawn.runtime_gltf_material) {
+        const bool has_base_color_factor = drawn.base_color_factor_written;
+        const bool has_uv_transform = drawn.has_uv_transform;
+        const bool has_normal = drawn.normal_texture.has_image();
+        const bool has_occlusion = drawn.has_occlusion_texture;
+        const bool has_emissive = drawn.emissive_texture.has_image();
+        const bool has_alpha_blend = upstream::pbr_material_blends(drawn);
+        const bool has_alpha_cutoff = drawn.has_alpha_cutoff;
+        const bool is_double_sided = drawn.double_sided;
+        const bool is_unlit = drawn.unlit;
+        const auto matched = std::find_if(
+            upstream::pbr_runtime_gltf_profiles.begin(), upstream::pbr_runtime_gltf_profiles.end(),
+            [&](const upstream::RuntimeGltfPbrProfile& profile) {
+                return profile.base_color_factor == has_base_color_factor &&
+                       profile.uv_transform == has_uv_transform &&
+                       profile.normal_texture == has_normal &&
+                       profile.occlusion_texture == has_occlusion &&
+                       profile.emissive_texture == has_emissive &&
+                       profile.alpha_blend == has_alpha_blend &&
+                       profile.alpha_cutoff == has_alpha_cutoff &&
+                       profile.double_sided == is_double_sided && profile.unlit == is_unlit;
+            });
+        if (matched == upstream::pbr_runtime_gltf_profiles.end()) {
+            row.refusal =
+                "runtime-loaded glTF PBR material requires a feature combination generation did "
+                "not compose";
+            return row;
+        }
+        row.index = matched->row;
+        drawn.composed_pbr_row = row.index;
         return row;
     }
     row.index = drawn.composition_source.value == invalid_handle ? material.value
@@ -1059,8 +1097,14 @@ PinnedVariantKey pinned_variant_key(const Scene& scene, const Engine& engine,
                             // publishes npos here and such a draw refuses.
                             : upstream::pbr_runtime_mesh_features;
     if (key.mesh_features == npos) {
-        key.refusal = "the scene's runtime meshes carry no single attribute set";
-        return key;
+        const bool runtime_attrs =
+            draw.item.mesh.value < engine.meshes.size() &&
+            handle_at(engine.meshes, draw.item.mesh).runtime_attribute_features;
+        if (!runtime_attrs) {
+            key.refusal = "the scene's runtime meshes carry no single attribute set";
+            return key;
+        }
+        key.mesh_features = 0;
     }
     // Scene-code pools attach after generation recorded the mesh's static
     // attribute word. Match the pin's _computeMeshFeatures result at draw
@@ -1075,9 +1119,14 @@ PinnedVariantKey pinned_variant_key(const Scene& scene, const Engine& engine,
                     geometry.has_tangents, geometry.has_vertex_colors, geometry.cpu_uv2s, false,
                     false);
                 key.mesh_features =
-                    (key.mesh_features & ~static_cast<std::size_t>(upstream::pinned_mesh_features(
-                                             true, true, true, false, false))) |
-                    static_cast<std::size_t>(attributes);
+                    (key.mesh_features &
+                     ~static_cast<std::size_t>(
+                         upstream::pinned_mesh_features(true, true, true, false, false) |
+                         upstream::pinned_msh_has_morph_targets)) |
+                    static_cast<std::size_t>(attributes) |
+                    (!geometry.morph_positions.empty()
+                         ? static_cast<std::size_t>(upstream::pinned_msh_has_morph_targets)
+                         : 0u);
             }
         }
         // `_computeMeshFeatures` writes MSH_VAT INSTEAD of
@@ -1119,6 +1168,31 @@ PinnedVariantKey pinned_variant_key(const Scene& scene, const Engine& engine,
     if (key.light_mode != 1)
         key.single_light_type = "";
     key.tone_mapping = scene.environment.tone_mapping_enabled;
+    key.has_environment = scene.environment.has_irradiance;
+#if BBLITE_SHADOW_RECEIVERS
+    if ((key.mesh_features & static_cast<std::size_t>(upstream::pinned_msh_receive_shadows)) != 0) {
+        for_each_shadow_generator(scene, engine,
+                                  [&](ShadowGeneratorHandle handle, LightHandle, std::size_t slot) {
+                                      if (slot >= 10)
+                                          return;
+                                      const auto& gen = handle_at(engine.shadow_generators, handle);
+                                      std::uint32_t code = 0u;
+                                      switch (gen.filter) {
+                                      case ShadowFilter::esm_directional:
+                                          code = 1u;
+                                          break;
+                                      case ShadowFilter::pcf_directional:
+                                      case ShadowFilter::pcf_spot:
+                                          code = gen.receiver_plane_bias ? 4u : 2u;
+                                          break;
+                                      case ShadowFilter::csm_directional:
+                                          code = 3u;
+                                          break;
+                                      }
+                                      key.shadow_filter |= (code << (slot * 3u));
+                                  });
+    }
+#endif
 #if BBLITE_RECT_AREA_LIGHTS
     key.area_lighting = upstream::scene_rect_area_lighting(scene);
 #endif
@@ -1133,10 +1207,13 @@ std::string pinned_variant_request(const PinnedVariantKey& key, std::size_t geom
            std::to_string(key.material_view) + ", mesh features " +
            std::to_string(key.mesh_features) + ", light mode " + std::to_string(key.light_mode) +
            ", single light '" + std::string(key.single_light_type) + "'" + ", tone mapping " +
-           (key.tone_mapping ? "on" : "off") +
+           (key.tone_mapping ? "on" : "off") + ", environment " +
+           (key.has_environment ? "on" : "off") +
 #if BBLITE_RECT_AREA_LIGHTS
            ", area lighting " + std::to_string(key.area_lighting) +
 #endif
+           (key.shadow_filter != 0u ? ", shadow filter " + std::to_string(key.shadow_filter)
+                                    : std::string()) +
            ", geometry task " +
            (geometry_task == npos ? std::string("none") : std::to_string(geometry_task));
 }
@@ -1178,11 +1255,11 @@ pinned_variant_for_draw(const Scene& scene, const Engine& engine,
     // the guard missing from the composed fragments, not pass structure.
     const std::size_t variant = upstream::pbr_variant_for(
         key.material_index, key.material_view, static_cast<std::uint32_t>(key.mesh_features),
-        key.light_mode, key.single_light_type, key.tone_mapping,
+        key.light_mode, key.single_light_type, key.tone_mapping, key.has_environment,
 #if BBLITE_RECT_AREA_LIGHTS
         key.area_lighting,
 #endif
-        geometry_task);
+        geometry_task, geometry_task == npos ? key.shadow_filter : 0u);
     if (variant == npos) {
         return npos;
     }
@@ -1321,6 +1398,8 @@ StandardVariantKey standard_variant_key(const Scene& scene, const Engine& engine
     key.features |= upstream::standard_mesh_opacity_features(
         static_cast<std::uint32_t>(key.mesh_features), key.features);
 #endif
+    key.soft_transparent_shadow =
+        (material.no_color || material.esm_shadow) && material.soft_transparent_shadow;
     key.resolved = true;
     return key;
 }
@@ -1355,9 +1434,9 @@ standard_variant_for_draw(const Scene& scene, const Engine& engine,
     if (!key.resolved) {
         return npos;
     }
-    return upstream::standard_variant_for(key.features,
-                                          static_cast<std::uint32_t>(key.mesh_features),
-                                          geometry_task, key.plugin_index);
+    return upstream::standard_variant_for(
+        key.features, static_cast<std::uint32_t>(key.mesh_features), geometry_task,
+        key.plugin_index, key.soft_transparent_shadow);
 }
 
 upstream::StandardMaterialUniforms standard_material_block(const MaterialRecord* material,
@@ -1623,7 +1702,10 @@ upstream::SceneUniforms pinned_scene_block(const Scene& scene, const Engine& eng
         // its processing tail (`if(scene.vImageInfos.w>=0.0)`) and the
         // trailing image-processing pass applies it once. The captured
         // browser block carries the same -1 (scene30 buffer#1).
-        scene.transmission_enabled               ? upstream::pinned_linear_tone_mapping
+        scene.linear_scene_color_enabled()
+            ? ((scene.linear_standard_materials_enabled && scene.environment.tone_mapping_enabled)
+                   ? -2.0f
+                   : upstream::pinned_linear_tone_mapping)
         : scene.environment.tone_mapping_enabled ? 1.0f
                                                  : 0.0f,
     };
@@ -2249,6 +2331,7 @@ TextureFormatClass geometry_format_class(const GeometryTextureDescription& descr
     switch (description.type) {
     case GeometryTextureType::reflectivity:
     case GeometryTextureType::albedo:
+    case GeometryTextureType::environment_specular:
         return TextureFormatClass::rgba8_unorm;
     case GeometryTextureType::view_depth:
         return TextureFormatClass::r32_float;

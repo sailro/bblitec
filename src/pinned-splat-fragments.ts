@@ -33,9 +33,11 @@ import {
     readPinnedLibraryModule,
 } from "./pinned-shader-composer.js";
 
-/** The pinned module that ships both the WGSL and the splicer. */
+/** The pinned module that ships the base WGSL. */
 const splatPipelineModule =
     "mesh/GaussianSplatting/gaussian-splatting-pipeline.js";
+/** The pinned module that ships the fragment splicer. */
+const splatFragmentsModule = "mesh/GaussianSplatting/gs-apply-fragments.js";
 
 /**
  * The pinned module `attachParsedSplat` dynamically imports when a parse
@@ -203,19 +205,19 @@ async function applySplatFragments(
     base: string,
     fragments: readonly SplatShaderFragment[],
 ): Promise<string> {
-    const pipeline = await importPinnedModule<{
+    const splicer = await importPinnedModule<{
         applyGsFragments?: (
             wgsl: string,
             fragments: readonly SplatShaderFragment[],
         ) => string;
-    }>(splatPipelineModule);
-    if (typeof pipeline.applyGsFragments !== "function") {
+    }>(splatFragmentsModule);
+    if (typeof splicer.applyGsFragments !== "function") {
         throw new Error(
-            `The pinned module ${splatPipelineModule} no longer exports ` +
+            `The pinned module ${splatFragmentsModule} no longer exports ` +
                 "applyGsFragments.",
         );
     }
-    return pipeline.applyGsFragments(base, fragments);
+    return splicer.applyGsFragments(base, fragments);
 }
 
 /**

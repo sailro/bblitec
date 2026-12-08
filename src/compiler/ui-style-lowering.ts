@@ -202,6 +202,7 @@ export class UiStyleLowering {
         readonly string[]
     > = new Map([
         ["visibility", ["visible", "hidden"]],
+        ["image-rendering", ["auto", "smooth", "crisp-edges", "pixelated"]],
         ["border-collapse", ["separate", "collapse"]],
         ["table-layout", ["auto", "fixed"]],
         [

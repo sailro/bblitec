@@ -4,7 +4,7 @@
  * The composed stages state the forward image processing as WGSL — exposure,
  * the exponential tone map `c = 1.0 - exp2(-scale * c)`, gamma, contrast —
  * and the pin inverts the whole chain once on the CPU, in
- * `src/frame-graph/transmission.ts` `inverseImageProcessedChannel` (clamp,
+ * `src/frame-graph/linear-render-task-execute.ts` `inverseImageProcessedChannel` (clamp,
  * the 16-step contrast bisection, the 2.2 gamma, the tone map, exposure), to
  * derive the linear-frame clear color a transmission frame clears to. The
  * PAL used to carry a float-width transcription of that body consuming only
@@ -24,7 +24,7 @@ import { lowerPinnedFunction } from "./pinned-function-lowerer.js";
 import { pinnedHeader } from "./pinned-header.js";
 import { reflectWgslModule, statementSome } from "../shader-ir.js";
 
-const transmissionModule = "src/frame-graph/transmission.ts";
+const linearExecuteModule = "src/frame-graph/linear-render-task-execute.ts";
 const imageProcessingModule = "src/frame-graph/image-processing-task.ts";
 
 /**
@@ -36,7 +36,7 @@ const imageProcessingModule = "src/frame-graph/image-processing-task.ts";
  */
 function pinnedToneMappingScale(context: LoweringContext): number {
     const { file, declaration } = context.functionDeclaration(
-        transmissionModule,
+        linearExecuteModule,
         "inverseImageProcessedChannel",
     );
     const divisions = context.findNodes(
@@ -56,7 +56,7 @@ function pinnedToneMappingScale(context: LoweringContext): number {
     const division = divisions[0]!;
     context.assertExpressionShape(
         division.left,
-        "-Math.log2(Math.max(1 - c, 1e-6))",
+        "-Math.log2(Math.max(1 - color, 1e-6))",
         "Inverse tone-mapping arm",
     );
     return context.numericValue(division.right, file);
@@ -146,19 +146,9 @@ export function pinnedInverseImageProcessingHeader(
         );
     }
     assertForwardCurveScale(context, scale);
-    const calls = new Map([
-        ["clamp01", (args: readonly string[]) => `clamp01(${args.join(", ")})`],
-    ]);
-    const clamp = lowerPinnedFunction(
-        context,
-        transmissionModule,
-        "clamp01",
-        [{ pinned: "v", kind: "number", cpp: "v" }],
-        { cppName: "clamp01", returns: "double", inline: true, calls },
-    );
     const inverse = lowerPinnedFunction(
         context,
-        transmissionModule,
+        linearExecuteModule,
         "inverseImageProcessedChannel",
         [
             { pinned: "value", kind: "number", cpp: "value" },
@@ -170,14 +160,11 @@ export function pinnedInverseImageProcessingHeader(
             cppName: "inverse_image_processed_channel",
             returns: "double",
             inline: true,
-            calls,
         },
     );
     return pinnedHeader(
         ["<bblite/js_data.hpp>", "<cmath>", "<cstdint>"],
         `
-${clamp}
-
 /**
  * The pin's own inverse of the frame's image processing — clamp, the
  * 16-step contrast bisection, the 2.2 gamma, the exponential tone map,

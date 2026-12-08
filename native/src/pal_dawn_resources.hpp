@@ -172,9 +172,35 @@ using DawnBindGroup = DawnOwned<WGPUBindGroup, wgpuBindGroupRelease>;
 using DawnBindGroupLayout = DawnOwned<WGPUBindGroupLayout, wgpuBindGroupLayoutRelease>;
 using DawnPipelineLayout = DawnOwned<WGPUPipelineLayout, wgpuPipelineLayoutRelease>;
 using DawnRenderPipeline = DawnOwned<WGPURenderPipeline, wgpuRenderPipelineRelease>;
+using DawnOwnedComputePipeline = DawnOwned<WGPUComputePipeline, wgpuComputePipelineRelease>;
 using DawnCommandEncoder = DawnOwned<WGPUCommandEncoder, wgpuCommandEncoderRelease>;
 using DawnCommandBuffer = DawnOwned<WGPUCommandBuffer, wgpuCommandBufferRelease>;
 using DawnRenderPass = DawnOwned<WGPURenderPassEncoder, wgpuRenderPassEncoderRelease>;
+using DawnComputePass = DawnOwned<WGPUComputePassEncoder, wgpuComputePassEncoderRelease>;
+
+inline WGPUBindGroupEntry dawn_buffer_entry(std::uint32_t binding, WGPUBuffer buffer,
+                                            std::uint64_t size, std::uint64_t offset = 0) {
+    WGPUBindGroupEntry entry = WGPU_BIND_GROUP_ENTRY_INIT;
+    entry.binding = binding;
+    entry.buffer = buffer;
+    entry.offset = offset;
+    entry.size = size;
+    return entry;
+}
+
+inline WGPUBindGroupEntry dawn_texture_view_entry(std::uint32_t binding, WGPUTextureView view) {
+    WGPUBindGroupEntry entry = WGPU_BIND_GROUP_ENTRY_INIT;
+    entry.binding = binding;
+    entry.textureView = view;
+    return entry;
+}
+
+inline WGPUBindGroupEntry dawn_sampler_entry(std::uint32_t binding, WGPUSampler sampler) {
+    WGPUBindGroupEntry entry = WGPU_BIND_GROUP_ENTRY_INIT;
+    entry.binding = binding;
+    entry.sampler = sampler;
+    return entry;
+}
 
 /**
  * Raises a device request's limits to an engine's `requiredLimits`

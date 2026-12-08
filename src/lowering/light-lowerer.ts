@@ -545,9 +545,11 @@ std::vector<LightHandle>* light_parent_registry(Engine& engine, const SceneNodeH
                    ? nullptr
                    : &${recordAt("engine.transform_nodes", "*transform")}.parented_lights;
     }
-    const AssetHandle asset = std::get<AssetHandle>(node);
-    return asset.value == invalid_handle ? nullptr
-                                         : &${recordAt("engine.assets", "asset")}.parented_lights;
+    if (const AssetHandle* asset = std::get_if<AssetHandle>(&node)) {
+        return asset->value == invalid_handle ? nullptr
+                                              : &${recordAt("engine.assets", "*asset")}.parented_lights;
+    }
+    return nullptr;
 }
 
 // The node's world, read live the way light_world_matrix reads every parent.
@@ -563,9 +565,12 @@ std::function<std::array<float, 16>()> light_parent_world(Engine& engine,
             return upstream::transform_node_world(engine, parent);
         };
     }
-    return [&engine, parent = std::get<AssetHandle>(node)] {
-        return asset_root_world_matrix(engine, parent);
-    };
+    if (const AssetHandle* asset = std::get_if<AssetHandle>(&node)) {
+        return [&engine, parent = *asset] {
+            return asset_root_world_matrix(engine, parent);
+        };
+    }
+    throw std::runtime_error("Parenting a light to another light is not supported.");
 }
 } // namespace
 

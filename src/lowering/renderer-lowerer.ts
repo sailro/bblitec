@@ -160,6 +160,8 @@ const iridescenceFragmentModule =
     "src/material/pbr/fragments/iridescence-fragment.ts";
 const dielectricLoaderModule = "src/loader-gltf/gltf-ext-dielectric.ts";
 const transmissionFrameGraphModule = "src/frame-graph/transmission.ts";
+const linearRenderTaskExecuteModule =
+    "src/frame-graph/linear-render-task-execute.ts";
 const sceneUniformsModule = "src/frame-graph/scene-uniforms-pack.ts";
 const orthoMatrixModule =
     "src/math/write-ortho-off-center-mat4-lh-into-buffer.ts";
@@ -1359,7 +1361,7 @@ ${geometryTaskCameraCpp(this.context)}
 
 ${passCameraViewportCpp(this.context)}
 
-// ${this.context.provenance(transmissionFrameGraphModule, "executeRenderTaskLinear")}
+// ${this.context.provenance(linearRenderTaskExecuteModule, "installLinearRenderTaskExecution")}
 // The value the pin writes over toneMappingEnabled while a transmission
 // scene's retargeted linear pass runs. Every image-processing tail is gated
 // on the scene block's vImageInfos.w >= 0.0, and this is the one write that
@@ -4256,35 +4258,43 @@ ${options.publicCameraMatrices ? lowerShaderPacketCameraInitialization(this.cont
      * from asserting a sign the pin could change.
      */
     private pinnedLinearToneMappingFlag(): number {
-        const file = this.context.sourceFile(transmissionFrameGraphModule);
+        const file = this.context.sourceFile(linearRenderTaskExecuteModule);
         // Scoped to the one function that retargets the pass, not the
-        // module: a second negative write elsewhere in `transmission.ts`
+        // module: a second negative write elsewhere in the module
         // would otherwise be able to answer for this one, and walking the
         // whole file costs 44x what walking the declaration does.
         const linearPass = this.context.functionDeclaration(
-            transmissionFrameGraphModule,
-            "executeRenderTaskLinear",
+            linearRenderTaskExecuteModule,
+            "installLinearRenderTaskExecution",
         ).declaration;
-        const assignment = this.context.findNodes(
+        const modeInit = this.context.variableInitializer(linearPass, "mode");
+        const fallback =
+            ts.isBinaryExpression(modeInit) &&
+            modeInit.operatorToken.kind === ts.SyntaxKind.QuestionQuestionToken
+                ? this.context.unwrapExpression(modeInit.right)
+                : undefined;
+        const assignsMode = this.context.findNodes(
             linearPass,
             (node): node is ts.BinaryExpression =>
                 ts.isBinaryExpression(node) &&
                 node.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
                 ts.isPropertyAccessExpression(node.left) &&
                 node.left.name.text === "toneMappingEnabled" &&
-                ts.isPrefixUnaryExpression(node.right) &&
-                node.right.operator === ts.SyntaxKind.MinusToken,
+                ts.isIdentifier(node.right) &&
+                node.right.text === "mode",
         )[0];
-        if (!assignment) {
+        if (
+            !assignsMode ||
+            !fallback ||
+            !ts.isPrefixUnaryExpression(fallback) ||
+            fallback.operator !== ts.SyntaxKind.MinusToken
+        ) {
             this.context.contractError(
                 file,
                 "Pinned transmission no longer writes a negative " +
                     "toneMappingEnabled for the linear pass.",
             );
         }
-        return -this.context.numericValue(
-            (assignment.right as ts.PrefixUnaryExpression).operand,
-            file,
-        );
+        return -this.context.numericValue(fallback.operand, file);
     }
 }

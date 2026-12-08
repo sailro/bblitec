@@ -345,7 +345,7 @@ int main() {
                 for (int update = 0; update < 5; ++update) {
                     ui_set_text(window_document_engine(), button, std::to_string(update));
                     const auto bounds = window_element_size(button);
-                    assert(bounds.width == 80);
+                    assert(bounds.offset_width == 80);
                 }
                 // A hit test asks the display about the document as published now.
                 const auto box = window_element_size(button);

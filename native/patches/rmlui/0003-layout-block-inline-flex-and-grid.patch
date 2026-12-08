@@ -1896,7 +1896,7 @@ index 931f61d..9c6c33e 100644
  
  private:
 diff --git a/Source/Core/Layout/InlineLevelBox.cpp b/Source/Core/Layout/InlineLevelBox.cpp
-index 8e18d66..add92df 100644
+index 8e18d66..f53e427 100644
 --- a/Source/Core/Layout/InlineLevelBox.cpp
 +++ b/Source/Core/Layout/InlineLevelBox.cpp
 @@ -2,6 +2,8 @@
@@ -1908,18 +1908,20 @@ index 8e18d66..add92df 100644
  #include "../../../Include/RmlUi/Core/FontEngineInterface.h"
  #include "LayoutDetails.h"
  #include "LayoutPools.h"
-@@ -162,10 +164,44 @@ FragmentConstructor InlineLevelBox_Text::CreateFragment(InlineLayoutMode mode, f
+@@ -162,10 +164,46 @@ FragmentConstructor InlineLevelBox_Text::CreateFragment(InlineLayoutMode mode, f
  	if (overflow)
  		out_overflow_handle = line_begin + line_length;
  
 +	const bool ends_in_collapsible_space = IsCollapsible(text_element->GetComputedValues().white_space()) && !line_contents.empty() &&
 +		line_contents.back() == ' ';
++	const bool forced_line_break = overflow && !line_contents.empty() && line_contents.back() == '\n';
 +
  	LayoutFragmentHandle fragment_handle = (LayoutFragmentHandle)fragments.size();
  	fragments.push_back(std::move(line_contents));
  
 -	return FragmentConstructor{FragmentType::TextRun, line_width, fragment_handle, out_overflow_handle};
-+	return FragmentConstructor{FragmentType::TextRun, line_width, fragment_handle, out_overflow_handle, ends_in_collapsible_space};
++	return FragmentConstructor{FragmentType::TextRun, line_width, fragment_handle, out_overflow_handle, ends_in_collapsible_space,
++		forced_line_break};
 +}
 +
 +bool InlineLevelBox_Text::IsCollapsible(Style::WhiteSpace white_space)
@@ -1986,14 +1988,15 @@ index af1220d..82b1bb9 100644
  	StringList fragments;
  };
 diff --git a/Source/Core/Layout/InlineTypes.h b/Source/Core/Layout/InlineTypes.h
-index bbf262c..4307c8a 100644
+index bbf262c..192d4a7 100644
 --- a/Source/Core/Layout/InlineTypes.h
 +++ b/Source/Core/Layout/InlineTypes.h
-@@ -25,6 +25,7 @@ struct FragmentConstructor {
+@@ -25,6 +25,8 @@ struct FragmentConstructor {
  	float layout_width = 0.f;
  	LayoutFragmentHandle fragment_handle = {}; // Handle to enable the inline-level box to reference any fragment-specific data.
  	LayoutOverflowHandle overflow_handle = {}; // Overflow handle is non-zero when there is another fragment to be layed out.
 +	bool ends_in_collapsible_space = false;    // A text run ending with collapsible white space, after which white space collapses.
++	bool forced_line_break = false;            // A text run that consumed a preserved line break without text before it.
  };
  
  struct PlacedFragment {
@@ -2538,7 +2541,7 @@ index ebed838..bde1b77 100644
  
  	auto layout_box = FormattingContext::FormatIndependent(&root, element, nullptr, FormattingContextType::Block);
 diff --git a/Source/Core/Layout/LineBox.cpp b/Source/Core/Layout/LineBox.cpp
-index 722575a..4c734bb 100644
+index 722575a..1be155c 100644
 --- a/Source/Core/Layout/LineBox.cpp
 +++ b/Source/Core/Layout/LineBox.cpp
 @@ -1,5 +1,6 @@
@@ -2558,16 +2561,19 @@ index 722575a..4c734bb 100644
  
  	// Find the spacing this element must leave on its right side, to account for its parent inline boxes to be closed later.
  	float open_spacing_right = 0.f;
-@@ -77,6 +79,8 @@ bool LineBox::AddBox(InlineLevelBox* box, InlineLayoutMode layout_mode, LayoutOv
+@@ -77,6 +79,11 @@ bool LineBox::AddBox(InlineLevelBox* box, InlineLayoutMode layout_mode, LayoutOv
  
  		box_cursor = box_placement_cursor + constructor.layout_width;
  		open_spacing_left = 0.f;
 +		if (constructor.type == FragmentType::SizedBox || constructor.layout_width > 0.f)
 +			collapses_leading_space = constructor.ends_in_collapsible_space;
++
++		if (constructor.forced_line_break)
++			has_forced_line_break = true;
  
  		if (constructor.overflow_handle)
  		{
-@@ -194,10 +198,37 @@ UniquePtr<LineBox> LineBox::SplitLine(bool split_all_open_boxes)
+@@ -194,10 +201,37 @@ UniquePtr<LineBox> LineBox::SplitLine(bool split_all_open_boxes)
  	return new_line;
  }
  
@@ -2605,7 +2611,7 @@ index 722575a..4c734bb 100644
  	UniquePtr<LineBox> new_line_box = SplitLine(split_all_open_boxes);
  
  	RMLUI_ASSERT(open_fragments_leaf == RootFragmentIndex); // Ensure all open fragments are either closed or split.
-@@ -332,6 +363,24 @@ void LineBox::Close(Element* offset_parent, Vector2f offset_parent_position, Sty
+@@ -332,6 +366,24 @@ void LineBox::Close(Element* offset_parent, Vector2f offset_parent_position, Sty
  	is_closed = true;
  }
  
@@ -2630,8 +2636,17 @@ index 722575a..4c734bb 100644
  void LineBox::VerticallyAlignSubtree(const int subtree_root_index, const int children_end_index, float& max_ascent, float& max_descent)
  {
  	const int children_begin_index = subtree_root_index + 1;
+@@ -366,6 +418,8 @@ InlineBox* LineBox::GetOpenInlineBox()
+ 
+ bool LineBox::CanCollapseLine() const
+ {
++	if (has_forced_line_break)
++		return false;
+ 	// Roughly, collapse lines with only empty text fragments or inline boxes not taking up any width or spacing.
+ 	for (const Fragment& fragment : fragments)
+ 	{
 diff --git a/Source/Core/Layout/LineBox.h b/Source/Core/Layout/LineBox.h
-index 7eed0cd..91863e8 100644
+index 7eed0cd..b91fb40 100644
 --- a/Source/Core/Layout/LineBox.h
 +++ b/Source/Core/Layout/LineBox.h
 @@ -5,6 +5,7 @@
@@ -2663,10 +2678,11 @@ index 7eed0cd..91863e8 100644
  	// Splits the line, returning a new line if there are any open fragments.
  	UniquePtr<LineBox> SplitLine(bool split_all_open_boxes);
  
-@@ -173,6 +181,9 @@ private:
+@@ -173,6 +181,10 @@ private:
  	FragmentIndex open_fragments_leaf = RootFragmentIndex;
  
  	bool has_content = false;
++	bool has_forced_line_break = false;
 +	// Whether white space a following text run begins with collapses away: at the start of the line, until a
 +	// box places content, and after collapsible white space.
 +	bool collapses_leading_space = true;

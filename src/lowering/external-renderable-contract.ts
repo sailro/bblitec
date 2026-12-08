@@ -197,20 +197,28 @@ function prepareRenderTaskPass(task: RenderTaskBase, eng: EngineContext, targetS
     );
     check(
         "src/frame-graph/render-task-base.ts",
-        "executePassBody",
+        "setTaskPassState",
         `
-function executePassBody(task: RenderTaskBase, pass: GPURenderPassEncoder): number {
-    const eng = task.engine as EngineContext;
+export function setTaskPassState(task: RenderTaskBase, pass: GPURenderPassEncoder): void {
     const cfg = task._config;
     const rt = cfg.rt;
-    const scene = task.scene as SceneContext;
+    _applyCameraViewport(pass, cfg.cam ?? task.scene.camera, rt._width, rt._height);
+    pass.setBindGroup(0, task._sceneBG!);
+}
+`,
+    );
+    check(
+        "src/frame-graph/render-task-base.ts",
+        "drawTaskOpaque",
+        `
+export function drawTaskOpaque(task: RenderTaskBase, pass: GPURenderPassEncoder): number {
+    const eng = task.engine;
+    const rt = task._config.rt;
     const opaqueBindings = task._opaqueBindings;
     const opaqueBundles = task._ob;
     const sceneBG = task._sceneBG!;
 
-    const camera = cfg.cam ?? scene.camera;
-    _applyCameraViewport(pass, camera, rt._width, rt._height);
-    pass.setBindGroup(0, sceneBG);
+    setTaskPassState(task, pass);
 
     if (task._lastVis !== _vis || !opaqueBundles.length) {
         const desc = rt._descriptor;
@@ -224,12 +232,9 @@ function executePassBody(task: RenderTaskBase, pass: GPURenderPassEncoder): numb
         opaqueBundles[0] = be.finish();
         task._lastVis = _vis;
     }
-    let draws = opaqueBindings.length;
     pass.executeBundles(opaqueBundles);
     pass.setBindGroup(0, sceneBG);
-    draws += drawList(pass, task._directBindings, eng);
-    draws += drawList(pass, task._transparentBindings, eng, true);
-    return draws;
+    return opaqueBindings.length + drawList(pass, task._directBindings, eng);
 }
 `,
     );

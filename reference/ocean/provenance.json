@@ -3,12 +3,12 @@
   "scene": "ocean",
   "pin": {
     "package": "@babylonjs/lite",
-    "version": "1.40.2",
-    "sourceVersion": "2b85d3dfe169ebd7bce470a0523e9f19e0d47f79"
+    "version": "1.44.0",
+    "sourceVersion": "b2fe3ee98e7ca91a0dfe99e36099aa745979c572"
   },
   "reference": {
     "source": "reference/ocean/babylon-lite-golden.png",
-    "sha256": "07974d86e76cc792c5f5661d9f3a00d3fb793189fcc413899d99eb2fdf9b9303"
+    "sha256": "21e59f054f44200d35d5da1573770a3fb57a07a6347cc7fa95b9b242836e7134"
   },
   "entry": "corpus/babylon-lite/lab/lite/src/demos/ocean.ts",
   "hostPage": "corpus/babylon-lite/lab/lite/demo-ocean.html",
@@ -20,13 +20,13 @@
     "referenceFrame": 30
   },
   "readiness": {
-    "fixedAnimationFrame": "65",
+    "fixedAnimationFrame": "73",
     "fixedCaptureFrame": "30",
     "fixedAnimationCallbacks": "1",
     "fixedEngineStarting": "true",
     "loadingSize": "Estimated demo assets: 6.1 MB",
     "progress": "100",
-    "engine": "Babylon Lite v1.40.2",
+    "engine": "Babylon Lite v1.44.0",
     "loadingDetail": "Preparing scene…",
     "animationFrozen": "true",
     "seekWarmupFrames": "6",
@@ -126,7 +126,7 @@
     }
   ],
   "browser": {
-    "version": "157.0.8103.79",
+    "version": "158.0.8127.108",
     "arguments": [
       "--force-color-profile=srgb",
       "--enable-unsafe-webgpu",
@@ -159,10 +159,10 @@
         "texture-compression-unaligned",
         "depth-clip-control",
         "texture-compression-bc-sliced-3d",
-        "shader-f16",
-        "timestamp-query",
         "texture-formats-tier2",
         "clip-distances",
+        "timestamp-query",
+        "shader-f16",
         "primitive-index",
         "texture-component-swizzle",
         "subgroups"
@@ -178,5 +178,5 @@
     }
   ],
   "canvasSha256": "31f18e7d4e424fea5249fd99d221b3e3054dc053f536cedce5092e1c943a4582",
-  "capturedAt": "2026-11-21T08:51:10.255Z"
+  "capturedAt": "2026-12-07T19:01:29.623Z"
 }

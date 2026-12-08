@@ -24,6 +24,16 @@ if(BBLITE_SCENE_DRIVER_SOURCES)
     if("renderer:ssao" IN_LIST BBLITE_RUNTIME_FEATURES)
         list(APPEND BBLITE_RUNTIME_SOURCES "${BBLITE_NATIVE_ROOT}/src/pal_sdl_gpu_scene_ssao.cpp")
     endif()
+    if(
+        "renderer:depth-pyramid" IN_LIST BBLITE_RUNTIME_FEATURES
+        OR "texture:prefilter-cube" IN_LIST BBLITE_RUNTIME_FEATURES
+        OR "renderer:ssr" IN_LIST BBLITE_RUNTIME_FEATURES
+    )
+        list(APPEND BBLITE_RUNTIME_SOURCES "${BBLITE_NATIVE_ROOT}/src/pal_sdl_gpu_scene_ssr.cpp")
+    endif()
+    if("renderer:volumetric-fog" IN_LIST BBLITE_RUNTIME_FEATURES)
+        list(APPEND BBLITE_RUNTIME_SOURCES "${BBLITE_NATIVE_ROOT}/src/pal_sdl_gpu_scene_volumetric_fog.cpp")
+    endif()
     if("picking:gpu" IN_LIST BBLITE_RUNTIME_FEATURES)
         list(APPEND BBLITE_RUNTIME_SOURCES "${BBLITE_NATIVE_ROOT}/src/pal_sdl_gpu_scene_picking.cpp")
     endif()

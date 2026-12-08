@@ -1,0 +1,14 @@
+{
+  "scene": "scene364",
+  "notes": "glTF export and reload (iterations=2) of vertex-colored CCW/CW triangles including negatively scaled parents: verifies all four triangles render stably across frames.",
+  "base": "fixed",
+  "env": { "BBLITE_MSAA": "1" },
+  "phases": [
+    { "id": "early", "frame": 10 },
+    { "id": "later", "frame": 40 }
+  ],
+  "expect": [
+    { "kind": "capture-path", "phase": "*", "path": "draws.length", "equals": 4 },
+    { "kind": "image-mad", "phase": "later", "vs": "early", "maxDiff": 0 }
+  ]
+}

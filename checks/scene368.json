@@ -1,0 +1,14 @@
+{
+  "scene": "scene368",
+  "notes": "Frozen Standard and NodeMaterial soft transparent shadows (PCF spot + ESM directional, seekTime=1): verifies Standard and dual-caster NodeMaterial soft shadows remain stable across frames.",
+  "base": "fixed",
+  "env": { "BBLITE_MSAA": "1" },
+  "phases": [
+    { "id": "early", "frame": 10 },
+    { "id": "later", "frame": 40 }
+  ],
+  "expect": [
+    { "kind": "capture-path", "phase": "*", "path": "draws.length", "equals": 5 },
+    { "kind": "image-mad", "phase": "later", "vs": "early", "maxDiff": 0 }
+  ]
+}

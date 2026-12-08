@@ -104,14 +104,16 @@ export function engineSampleCount(
 }
 
 /**
- * A `maxDevicePixelRatio` generation knows, as the window applies it: the
- * cap, unbounded for `Infinity`. Undefined where only an application
- * realm's DOM canvas applies it (no known cap of at least 1).
+ * A `maxDevicePixelRatio` generation knows, as the window (or an application
+ * realm's DOM canvas when `allowSubUnity` is true) applies it: the cap,
+ * unbounded for `Infinity`. Undefined when outside the supported range.
  */
 export function windowPixelRatioCapCpp(
     cap: number | undefined,
+    allowSubUnity = false,
 ): string | undefined {
-    if (cap === undefined || !(cap >= 1)) return undefined;
+    if (cap === undefined || !(allowSubUnity ? cap > 0 : cap >= 1))
+        return undefined;
     return Number.isFinite(cap)
         ? String(cap)
         : "std::numeric_limits<double>::infinity()";

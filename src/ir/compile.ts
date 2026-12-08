@@ -506,6 +506,8 @@ function engineOriginated(
             engine(() => emission.partsTexture(part, node)),
         styleAttribute: (call) => emission.styleAttribute(call),
         markupQuery: (call) => emission.markupQuery(call),
+        authoredMarkup: (call) => emission.authoredMarkup(call),
+        selectorAlternatives: (call) => emission.selectorAlternatives(call),
         packagedFetch: (call) => emission.packagedFetch(call),
         method: (object, method, args, node) =>
             engine(() => emission.method(object, method, args, node)),

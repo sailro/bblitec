@@ -4396,6 +4396,55 @@ const authoredInputs: readonly SceneInput[] = [
         },
     },
     {
+        id: "scene350",
+        name: "Scene 350 - Sponza Volumetric Lights",
+        ...labScene("scene350"),
+        title: "Babylon Lite Native - Sponza Volumetric Lights",
+        parity: {
+            referenceSearch: "?seekTime=0",
+            referenceFrame: 48,
+            // MEASURED 0.003/0.003 (UI footer text residual) and 0.001/0.001 canvas-only on both SDL_GPU and Dawn.
+            maxFullMad: 0.01,
+            maxForegroundMad: 0.01,
+            canvasThresholds: { maxFullMad: 0.002, maxForegroundMad: 0.002 },
+            // The scene clears to (0, 0, 0).
+            backgroundColor: [0, 0, 0],
+            backgroundThreshold: 30,
+        },
+    },
+    {
+        id: "scene351",
+        name: "Scene 351 - Volumetric Fog Atmosphere",
+        ...labScene("scene351"),
+        title: "Babylon Lite Native - Volumetric Fog Atmosphere",
+        parity: {
+            referenceFrame: 48,
+            // MEASURED 0.000/0.000 (100.00% exact, max=1) on both SDL_GPU and Dawn.
+            maxFullMad: 0.001,
+            maxForegroundMad: 0.001,
+            canvasThresholds: { maxFullMad: 0.001, maxForegroundMad: 0.001 },
+            // The scene clears to (0.12, 0.16, 0.24): 31, 41, 61 in 8-bit.
+            backgroundColor: [31, 41, 61],
+            backgroundThreshold: 30,
+        },
+    },
+    {
+        id: "scene352",
+        name: "Scene 352 - Fog Volumes",
+        ...labScene("scene352"),
+        title: "Babylon Lite Native - Fog Volumes",
+        parity: {
+            referenceFrame: 48,
+            // MEASURED 0.000/0.000 on both backends, max 1; canvas-only 0.000/0.000.
+            maxFullMad: 0.001,
+            maxForegroundMad: 0.001,
+            canvasThresholds: { maxFullMad: 0.001, maxForegroundMad: 0.001 },
+            // The scene clears to (0.14, 0.19, 0.28): 36, 48, 71 in 8-bit.
+            backgroundColor: [36, 48, 71],
+            backgroundThreshold: 30,
+        },
+    },
+    {
         id: "scene354",
         name: "Scene 354 - Mesh Opacity",
         source: "corpus/babylon-lite/lab/lite/src/lite/scene354.ts",
@@ -4406,6 +4455,168 @@ const authoredInputs: readonly SceneInput[] = [
             maxForegroundMad: 0.001,
             // The scene clears to (0.08, 0.1, 0.14): 20, 26, 36 in 8-bit.
             backgroundColor: [20, 26, 36],
+            backgroundThreshold: 30,
+        },
+    },
+    {
+        id: "scene359",
+        name: "Scene 359 - NPE Values and Math",
+        source: "corpus/babylon-lite/lab/lite/src/lite/scene359.ts",
+        title: "Babylon Lite Native - NPE Values and Math",
+        parity: {
+            maxFullMad: 0.001,
+            maxForegroundMad: 0.001,
+            backgroundColor: [0, 0, 0],
+            backgroundThreshold: 30,
+        },
+    },
+    {
+        id: "scene360",
+        name: "Scene 360 - glTF Export Shared Buffers",
+        source: "corpus/babylon-lite/lab/lite/src/lite/scene360.ts",
+        title: "Babylon Lite Native - glTF Export Shared Buffers",
+        parity: {
+            maxFullMad: 0.001,
+            maxForegroundMad: 0.001,
+            backgroundColor: [51, 51, 77],
+            backgroundThreshold: 30,
+        },
+    },
+    {
+        id: "scene361",
+        name: "Scene 361 - glTF Export Morph Targets",
+        source: "corpus/babylon-lite/lab/lite/src/lite/scene361.ts",
+        title: "Babylon Lite Native - glTF Export Morph Targets",
+        parity: {
+            maxFullMad: 0.001,
+            maxForegroundMad: 0.001,
+            backgroundColor: [51, 51, 77],
+            backgroundThreshold: 30,
+        },
+    },
+    {
+        id: "scene362",
+        name: "Scene 362 - glTF Export Rotation Conversion",
+        source: "corpus/babylon-lite/lab/lite/src/lite/scene362.ts",
+        title: "Babylon Lite Native - glTF Export Rotation Conversion",
+        parity: {
+            maxFullMad: 0.001,
+            maxForegroundMad: 0.001,
+            backgroundColor: [51, 51, 77],
+            backgroundThreshold: 30,
+        },
+    },
+    {
+        id: "scene363",
+        name: "Scene 363 - glTF Export KHR_texture_transform",
+        source: "corpus/babylon-lite/lab/lite/src/lite/scene363.ts",
+        title: "Babylon Lite Native - glTF Export KHR_texture_transform",
+        parity: {
+            maxFullMad: 0.001,
+            maxForegroundMad: 0.001,
+            backgroundColor: [51, 51, 77],
+            backgroundThreshold: 30,
+        },
+    },
+    {
+        id: "scene364",
+        name: "Scene 364 - glTF Export Negative World Matrix",
+        source: "corpus/babylon-lite/lab/lite/src/lite/scene364.ts",
+        title: "Babylon Lite Native - glTF Export Negative World Matrix",
+        parity: {
+            maxFullMad: 0.001,
+            maxForegroundMad: 0.001,
+            backgroundColor: [51, 51, 77],
+            backgroundThreshold: 30,
+            referenceSearch: "?iterations=2",
+        },
+    },
+    {
+        id: "scene366",
+        name: "Scene 366 - PBR Soft Transparent Shadows",
+        source: "corpus/babylon-lite/lab/lite/src/lite/scene366.ts",
+        title: "Babylon Lite Native - PBR Soft Transparent Shadows",
+        parity: {
+            maxFullMad: 0.001,
+            maxForegroundMad: 0.001,
+            backgroundColor: [23, 28, 41],
+            backgroundThreshold: 30,
+        },
+    },
+    {
+        id: "scene367",
+        name: "Scene 367 - SSAO + TAA",
+        ...labScene("scene367"),
+        title: "Babylon Lite Native - SSAO + TAA",
+        parity: {
+            referenceSettle: loaderOverlaySettle,
+            // The scene stops its own engine on frame 160 (`accumulationFrames`)
+            // and marks itself ready on the next RAF.
+            nativeEnvironment: {
+                BBLITE_SCREENSHOT_FRAME: "160",
+            },
+            // MEASURED 0.291/0.291 on both backends (0.000/0.000 canvas-only):
+            // the `#controls` bar's font/checkbox metrics; the canvases match exactly.
+            maxFullMad: 0.35,
+            maxForegroundMad: 0.35,
+            canvasThresholds: { maxFullMad: 0.001, maxForegroundMad: 0.001 },
+            backgroundColor: [0, 0, 0],
+            backgroundThreshold: 30,
+        },
+    },
+    {
+        id: "scene368",
+        name: "Scene 368 - Standard and Node Soft Transparent Shadows",
+        source: "corpus/babylon-lite/lab/lite/src/lite/scene368.ts",
+        title: "Babylon Lite Native - Standard and Node Soft Transparent Shadows",
+        parity: {
+            maxFullMad: 0.001,
+            maxForegroundMad: 0.001,
+            backgroundColor: [23, 28, 41],
+            backgroundThreshold: 30,
+        },
+    },
+    {
+        id: "scene369",
+        name: "Scene 369 - Screen-Space Reflections",
+        source: "corpus/babylon-lite/lab/lite/src/lite/scene369.ts",
+        title: "Babylon Lite Native - Screen-Space Reflections",
+        parity: {
+            // MEASURED: Dawn is 0.000/0.000 (100% exact, max=0) on both LH
+            // (scene369) and RH (scene370); SDL_GPU is 0.006/0.006 (99.99%
+            // exact, interior=0.000, 120 grazing curb-edge pixels).
+            maxFullMad: 0.01,
+            maxForegroundMad: 0.01,
+            dawnThresholds: { maxFullMad: 0.001, maxForegroundMad: 0.001 },
+            backgroundColor: [51, 51, 77],
+            backgroundThreshold: 30,
+        },
+    },
+    {
+        id: "scene371",
+        name: "Scene 371 - Volumetric Fog Matrix",
+        ...labScene("scene371"),
+        title: "Babylon Lite Native - Volumetric Fog Matrix",
+        parity: {
+            referenceSearch: "?seekTime=0",
+            referenceFrame: 48,
+            maxFullMad: 0.25,
+            maxForegroundMad: 0.25,
+            canvasThresholds: { maxFullMad: 0.01, maxForegroundMad: 0.01 },
+            // The scene clears to (0.006, 0.007, 0.008).
+            backgroundColor: [2, 2, 2],
+            backgroundThreshold: 30,
+        },
+    },
+    {
+        id: "scene372",
+        name: "Scene 372 - NPE Lifecycle and Core Updates",
+        source: "corpus/babylon-lite/lab/lite/src/lite/scene372.ts",
+        title: "Babylon Lite Native - NPE Lifecycle and Core Updates",
+        parity: {
+            maxFullMad: 0.001,
+            maxForegroundMad: 0.001,
+            backgroundColor: [0, 0, 0],
             backgroundThreshold: 30,
         },
     },
@@ -5972,6 +6183,61 @@ const authoredInputs: readonly SceneInput[] = [
             // The demo clears to (0.045, 0.055, 0.075): 11, 14, 19 in 8-bit.
             backgroundColor: [11, 14, 19],
             backgroundThreshold: 8,
+            nativeEnvironment: fixedCaptureEnvironment(),
+        },
+    },
+    {
+        id: "screen-space-reflections",
+        name: "Screen-Space Reflections",
+        ...labDemo("screen-space-reflections"),
+        sourceOrigin: "babylon-lite-application",
+        title: "Babylon Lite Native - Screen-Space Reflections",
+        parity: {
+            neutralityPartition: {
+                width: 1280,
+                height: 720,
+                // The GPU timing panel's values: live measurements.
+                regions: [
+                    {
+                        name: "GPU timings",
+                        x: 990,
+                        y: 52,
+                        width: 274,
+                        height: 180,
+                    },
+                ],
+            },
+            // MEASURED 0.751/0.816 on SDL_GPU and 0.733/0.797 on Dawn for the
+            // full page (control panel sliders/checkboxes/selects, status bar,
+            // and live GPU timings panel); the canvas-only lane is 0.000/0.000
+            // on both backends.
+            referenceFrame: 180,
+            maxFullMad: 0.9,
+            maxForegroundMad: 0.95,
+            canvasThresholds: { maxFullMad: 0.002, maxForegroundMad: 0.002 },
+            backgroundColor: [3, 4, 7],
+            backgroundThreshold: 12,
+            nativeEnvironment: fixedCaptureEnvironment(),
+        },
+    },
+    {
+        id: "volumetric-fog",
+        name: "Volumetric Fog",
+        ...labDemo("volumetric-fog"),
+        sourceOrigin: "babylon-lite-application",
+        title: "Babylon Lite Native - Volumetric Fog",
+        parity: {
+            // MEASURED 0.106/0.094 on SDL_GPU and Dawn for the full page (tall
+            // scrollable sidebar with 5 <details> sections, 6 range sliders, 10
+            // color swatches, select, buttons, footer, and GPU timings toggle);
+            // the canvas-only lane is 0.001/0.001.
+            referenceScrollbars: true,
+            referenceFrame: 180,
+            maxFullMad: 0.2,
+            maxForegroundMad: 0.2,
+            canvasThresholds: { maxFullMad: 0.005, maxForegroundMad: 0.005 },
+            backgroundColor: [16, 21, 34],
+            backgroundThreshold: 20,
             nativeEnvironment: fixedCaptureEnvironment(),
         },
     },

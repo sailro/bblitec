@@ -711,6 +711,7 @@ ${
     material.has_emissive_color = !props.get("_emissiveColor").nullish();
     if (props.get("alphaBlend").truthy()) material.alpha_mode = MaterialAlphaMode::blend;
     else if (!props.get("_alphaCutOff").nullish()) material.alpha_mode = MaterialAlphaMode::mask;
+    material.has_alpha_cutoff = !props.get("_alphaCutOff").nullish();
     ${materialProperty("alpha_cutoff")}
     ${materialProperty("alpha")}
     material.has_occlusion_texture = static_cast<bool>(core._occlusionImage);

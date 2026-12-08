@@ -229,9 +229,9 @@ type SuiteAnimationPoseProtocol = "applied-group-pose-v1";
 const entryReadyMarks =
     'document.documentElement.setAttribute("data-fixed-engine-starting", "true");' +
     'document.documentElement.setAttribute("data-capture-ready", "true");';
-const fixedEngineStartMarker = `document.getElementById(${JSON.stringify(HOST_PRIMARY_CANVAS_ID)})?.setAttribute("data-fixed-engine-starting", "true");\n    await startEngine(engine);`;
-const documentEngineStartMarker =
-    'document.documentElement.setAttribute("data-fixed-engine-starting", "true");\n    await startEngine(engine);';
+const fixedEngineStartPrefix = `document.getElementById(${JSON.stringify(HOST_PRIMARY_CANVAS_ID)})?.setAttribute("data-fixed-engine-starting", "true");\n    `;
+const documentEngineStartPrefix =
+    'document.documentElement.setAttribute("data-fixed-engine-starting", "true");\n    ';
 
 /**
  * Arm the deterministic RAF clock in whichever module actually starts the
@@ -240,10 +240,18 @@ const documentEngineStartMarker =
  * TypeScript module the suite server transpiles on demand.
  */
 function markFixedEngineStart(source: string, documentMarkers = false): string {
-    return source.replace(
-        "await startEngine(engine);",
-        documentMarkers ? documentEngineStartMarker : fixedEngineStartMarker,
-    );
+    const markerPrefix = documentMarkers
+        ? documentEngineStartPrefix
+        : fixedEngineStartPrefix;
+    return source
+        .replaceAll(
+            "await startEngine(engine);",
+            `${markerPrefix}await startEngine(engine);`,
+        )
+        .replaceAll(
+            "void startEngine(engine);",
+            `${markerPrefix}void startEngine(engine);`,
+        );
 }
 
 /**
@@ -684,9 +692,12 @@ export function createSuiteSceneServer(
         options.independentEngines !== undefined
             ? ""
             : `<script>${fixedAnimationFrameScript(options.fixedAnimationFrame)}</script>\n`;
-    let html = `<!doctype html><html><head><style>
+    const rightHandedAttribute = options.conditions?.includes("babylon-lite-rh")
+        ? ' data-right-handed="true"'
+        : "";
+    let html = `<!doctype html><html><head><meta name="referrer" content="no-referrer"><style>
 html,body,canvas{margin:0;width:${width}px;height:${height}px;overflow:hidden;display:block}
-</style></head><body><canvas id="${HOST_PRIMARY_CANVAS_ID}" width="${width}" height="${height}"></canvas>
+</style></head><body><canvas id="${HOST_PRIMARY_CANVAS_ID}" width="${width}" height="${height}"${rightHandedAttribute}></canvas>
 ${startScripts}${fixedFrameScript}<script type="module" src="${entryPath}"></script></body></html>`;
     if (options.hostPage) {
         const original = readFileSync(resolve(options.hostPage), "utf8");

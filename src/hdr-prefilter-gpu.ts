@@ -3,12 +3,12 @@
  *
  * `loadHdrEnvironment` builds its prefiltered cube in two pinned calls:
  * `equirectToCubemapGPU` (upload, the equirect-to-cube compute) and
- * `prefilterCubemapGPU` over `mipLevelCount(faceSize, faceSize)` levels
+ * `prefilterHdrCubemap` over `mipLevelCount(faceSize, faceSize)` levels
  * (the exact mip-zero copy, then one importance-sampled GGX dispatch per
  * level). Both are GPU compute, so generation runs them -- the pin's own
  * module, uniform layouts, sampler, dispatch sizes and early stop -- on the
  * pin's own engine in the reference Chromium, and reads the finished cube
- * back. `_enableHdrEnvironmentCopySource` is the pin's switch for the one
+ * back. `_enablePrefilteredCubeCopySource` is the pin's switch for the one
  * usage bit a read-back needs; it changes no texel.
  */
 import {
@@ -47,10 +47,10 @@ const headerWords = 2;
 function prefilterModule(faceSize: number, source: HdrPrefilterSource): string {
     return `import { createEngine } from ${JSON.stringify(pinnedBrowserEntryUrl)};
 import {
-    _enableHdrEnvironmentCopySource,
     equirectToCubemapGPU,
-    prefilterCubemapGPU,
+    prefilterHdrCubemap,
 } from ${JSON.stringify(pinnedBrowserModuleUrl("loader-hdr/hdr-ibl-pipeline.js"))};
+import { _enablePrefilteredCubeCopySource } from ${JSON.stringify(pinnedBrowserModuleUrl("texture/prefilter-cube-texture.js"))};
 import { mipLevelCount } from ${JSON.stringify(pinnedBrowserModuleUrl("texture/mip-count.js"))};
 
 ${pageBase64Script}
@@ -65,13 +65,13 @@ window.__prefilterHdr = async () => {
         data: new Float32Array(await response.arrayBuffer()),
     };
     const faceSize = ${faceSize};
-    _enableHdrEnvironmentCopySource();
+    _enablePrefilteredCubeCopySource();
     // loadHdrEnvironment's steps 3 and 4, as it composes them.
     const srcCube = equirectToCubemapGPU(engine, hdr, faceSize);
     const mipCount = mipLevelCount(faceSize, faceSize);
-    const cube = prefilterCubemapGPU(engine, srcCube, faceSize, mipCount);
+    const cube = prefilterHdrCubemap(engine, srcCube);
     if (cube.mipLevelCount !== mipCount) {
-        throw new Error("prefilterCubemapGPU made " + cube.mipLevelCount + " levels, not " + mipCount + ".");
+        throw new Error("prefilterHdrCubemap made " + cube.mipLevelCount + " levels, not " + mipCount + ".");
     }
     const { packed } = await bblReadTextureLevels(device, cube, ${texelBytes});
     cube.destroy();

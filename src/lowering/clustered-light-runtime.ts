@@ -145,6 +145,8 @@ const PAYLOAD_CONSTRUCTORS = {
  * rather than being dropped with the object.
  */
 const GPU_STATE_MEMBERS: ReadonlySet<string> = new Set([
+    "_device",
+    "_hasSpots",
     "paramsBuffer",
     "lightsView",
     "cellsView",
@@ -2079,6 +2081,16 @@ function containerAdder(context: LoweringContext): string {
             assignment &&
             ts.isBinaryExpression(assignment) &&
             ts.isPropertyAccessExpression(assignment.left) &&
+            assignment.left.name.text === "_clusteredLightGpuState" &&
+            built &&
+            names(file, assignment.right, built, context)
+        ) {
+            return [];
+        }
+        if (
+            assignment &&
+            ts.isBinaryExpression(assignment) &&
+            ts.isPropertyAccessExpression(assignment.left) &&
             assignment.left.name.text === "_clusteredLightUpdater" &&
             built &&
             forwardsTo(context, file, assignment.right, built, "refresh")
@@ -2091,15 +2103,75 @@ function containerAdder(context: LoweringContext): string {
         const call = statementCall(context, node);
         if (
             call &&
+            callsPinned(context, file, call, {
+                module: "src/engine/clustered-light-recovery-hook.ts",
+                name: "_installClusteredLightRecovery",
+            })
+        ) {
+            return [];
+        }
+        if (
+            call &&
+            callsPinned(context, file, call, {
+                module: PBR_FLAGS_MODULE,
+                name: "_registerPbrSceneHook",
+            })
+        ) {
+            return [];
+        }
+        if (
+            call &&
+            callsPinned(context, file, call, {
+                module: clusteredModule,
+                name: "applyClusteredMaterialState",
+            })
+        ) {
+            const helper = context.functionDeclaration(
+                clusteredModule,
+                "applyClusteredMaterialState",
+            ).declaration;
+            const loop = helper.body?.statements.find(ts.isForOfStatement);
+            if (!loop || !stampsMaterials(context, loop)) {
+                context.contractError(
+                    helper,
+                    "Expected applyClusteredMaterialState to only stamp clustered material state.",
+                );
+            }
+            return [];
+        }
+        if (
+            call &&
             ts.isPropertyAccessExpression(call.expression) &&
             call.expression.name.text === "push" &&
             ts.isPropertyAccessExpression(call.expression.expression) &&
             call.expression.expression.name.text === "_disposables" &&
             built &&
-            call.arguments.length === 1 &&
-            forwardsTo(context, file, call.arguments[0]!, built, "dispose")
+            call.arguments.length === 1
         ) {
-            return [];
+            if (forwardsTo(context, file, call.arguments[0]!, built, "dispose"))
+                return [];
+            const disposer = context.unwrapExpression(call.arguments[0]!);
+            if (
+                ts.isArrowFunction(disposer) &&
+                ts.isBlock(disposer.body) &&
+                disposer.parameters.length === 0
+            ) {
+                const callsDispose = disposer.body.statements.some((entry) => {
+                    const inner = statementCall(context, entry);
+                    return (
+                        inner !== undefined &&
+                        ts.isPropertyAccessExpression(inner.expression) &&
+                        inner.expression.name.text === "dispose" &&
+                        names(
+                            file,
+                            inner.expression.expression,
+                            built!,
+                            context,
+                        )
+                    );
+                });
+                if (callsDispose) return [];
+            }
         }
         if (ts.isForOfStatement(node) && stampsMaterials(context, node)) {
             return [];

@@ -155,6 +155,7 @@ UiRmlRuntime::UiRmlRuntime(Engine& engine, SDL_Window* window, std::uint32_t wid
         }
         register_ui_background_properties();
         Rml::Factory::RegisterElementInstancer("button", &button_instancer);
+        Rml::Factory::RegisterElementInstancer("summary", &summary_instancer);
         Rml::Factory::RegisterElementInstancer("canvas", &canvas_instancer);
         Rml::Factory::RegisterElementInstancer("select", &select_instancer);
 #if BBLITE_UI_INLINE_SVG

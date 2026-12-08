@@ -803,7 +803,7 @@ ${DEFERRED_SCENE_SIZE_CPP}
             "parseRGBE(buffer)",
             "computeSHFromEquirect",
             "equirectToCubemapGPU",
-            "prefilterCubemapGPU",
+            "prefilterHdrCubemap",
         ]) {
             const callName = call.endsWith("(buffer)")
                 ? call.slice(0, -"(buffer)".length)

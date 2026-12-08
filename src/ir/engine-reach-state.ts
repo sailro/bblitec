@@ -44,6 +44,8 @@ import type {
     ScreenSpaceTaskManifest,
     SsaoTaskManifest,
     Value,
+    VolumetricFogDepthMapping,
+    VolumetricFogMediumTermManifest,
 } from "../compiler/types.js";
 import { UiStyleLowering } from "../compiler/ui-style-lowering.js";
 import { stringLiteral } from "../cpp-literals.js";
@@ -464,6 +466,44 @@ export type Reached =
           readonly kind: "geometry-task";
           readonly manifest: GeometryOutputTaskManifest;
       }
+    /** A `createScreenSpaceReflectionTask` task. */
+    | { readonly kind: "ssr-task" }
+    /** A `createScreenSpaceReflectionCompositeTask` task. */
+    | { readonly kind: "ssr-composite-task" }
+    /** A `createMsaaResolveTask` task. */
+    | { readonly kind: "msaa-resolve-task" }
+    /** A `createVolumetricFogDustTask` task. */
+    | { readonly kind: "volumetric-fog-dust-task" }
+    /** A `splitLinearSceneTasks` bundle. */
+    | { readonly kind: "linear-scene-tasks" }
+    /** An `enableLightCookie` handle. */
+    | { readonly kind: "light-cookie" }
+    /** Settings returned by `enableScreenSpaceReflectionReducedResolution`. */
+    | { readonly kind: "ssr-reduced-resolution" }
+    /** A `enableVolumetricFog` handle and its compile-time shader configuration. */
+    | {
+          readonly kind: "volumetric-fog";
+          readonly builder: VolumetricFogReachBuilder;
+      }
+    /** Settings returned by `enableVolumetricFogSelfShadowing`. */
+    | { readonly kind: "volumetric-fog-self-shadow" }
+    /** Settings returned by `enableVolumetricFogEnvironmentAmbient`. */
+    | { readonly kind: "volumetric-fog-environment-ambient" }
+    /** Settings returned by `enableVolumetricFogFarField`. */
+    | { readonly kind: "volumetric-fog-far-field" }
+    /** Settings returned by `enableVolumetricFogShadowControls`. */
+    | { readonly kind: "volumetric-fog-shadow-controls" }
+    /** A `createFogVolume` handle with its static mask/source metadata. */
+    | {
+          readonly kind: "fog-volume";
+          readonly maskKey?: Reached | string;
+          readonly densitySource?: {
+              readonly shader: string;
+              readonly functionName: string;
+              readonly includes?: readonly string[];
+              readonly uniformFloatCount: number;
+          };
+      }
     /** A `createSsaoTask` task, and the settings records it publishes (`SSAO_REACHED_RECORDS`). */
     | {
           readonly kind: keyof typeof SSAO_REACHED_RECORDS;
@@ -642,6 +682,8 @@ export type Reached =
           readonly kind: "record";
           readonly fields: ReadonlyMap<string, Reached | undefined>;
       }
+    /** Bytes or an object URL originating from a `fetch` of a generation-known URL. */
+    | { readonly kind: "fetched-url"; readonly url: string }
     /**
      * The one instance of a program class its constructor, followed in
      * run order, made: the fields that constructor stored, by name.
@@ -718,6 +760,7 @@ export const SITE_CONSTRUCTIONS: ReadonlySet<string> = new Set([
     "createSceneContext",
     "createSurface",
     "createArcRotateCamera",
+    "createDefaultCamera",
     "createFreeCamera",
     "createBankedFreeCamera",
     "createUtilityLayer",
@@ -792,6 +835,331 @@ const SSAO_REACHED_RECORDS = {
     "ssao-half-resolution": "half-resolution",
     "ssao-motion-pruning": "motion-pruning",
 } as const satisfies Readonly<Record<string, SsaoRecord>>;
+
+export interface SsrSettingField {
+    readonly field: string;
+    readonly value: "boolean" | "number";
+}
+
+const SSR_TASK_FIELDS: Readonly<Record<string, SsrSettingField>> = {
+    enabled: { field: "ssr.enabled", value: "boolean" },
+    maxSteps: { field: "ssr.max_steps", value: "number" },
+    maxDistance: { field: "ssr.max_distance", value: "number" },
+    thickness: { field: "ssr.thickness", value: "number" },
+    bias: { field: "ssr.bias", value: "number" },
+    edgeFade: { field: "ssr.edge_fade", value: "number" },
+    maxRoughness: { field: "ssr.max_roughness", value: "number" },
+    roughnessFadeStart: { field: "ssr.roughness_fade_start", value: "number" },
+    minReflectance: { field: "ssr.min_reflectance", value: "number" },
+    roughnessBlur: { field: "ssr.roughness_blur", value: "number" },
+    environmentIntensity: {
+        field: "ssr.environment_intensity",
+        value: "number",
+    },
+    environmentRotationY: {
+        field: "ssr.environment_rotation_y",
+        value: "number",
+    },
+};
+
+const SSR_REDUCED_FIELDS: Readonly<Record<string, SsrSettingField>> = {
+    enabled: { field: "ssr.reduced_enabled", value: "boolean" },
+    scale: { field: "ssr.reduced_scale", value: "number" },
+};
+
+const SSR_COMPOSITE_FIELDS: Readonly<Record<string, SsrSettingField>> = {
+    strength: { field: "ssr_composite.strength", value: "number" },
+};
+
+function ssrRecordKindFromType(
+    type: ts.Type,
+): "ssr-task" | "ssr-reduced-resolution" | "ssr-composite-task" | undefined {
+    const name = type.aliasSymbol?.name ?? type.getSymbol()?.name;
+    if (name === "ScreenSpaceReflectionTask") return "ssr-task";
+    if (name === "ScreenSpaceReflectionReducedResolutionSettings")
+        return "ssr-reduced-resolution";
+    if (name === "ScreenSpaceReflectionCompositeTask")
+        return "ssr-composite-task";
+    return undefined;
+}
+
+export function ssrSettingField(
+    owner: Reached | undefined,
+    objectType: ts.Type,
+    name: string,
+): SsrSettingField | undefined {
+    const kind =
+        owner?.kind === "ssr-task" ||
+        owner?.kind === "ssr-reduced-resolution" ||
+        owner?.kind === "ssr-composite-task"
+            ? owner.kind
+            : ssrRecordKindFromType(objectType);
+    if (kind === "ssr-task") return SSR_TASK_FIELDS[name];
+    if (kind === "ssr-reduced-resolution") return SSR_REDUCED_FIELDS[name];
+    if (kind === "ssr-composite-task") return SSR_COMPOSITE_FIELDS[name];
+    return undefined;
+}
+
+export interface VolumetricFogReachBuilder {
+    programId: number;
+    depthMapping: VolumetricFogDepthMapping;
+    rayDistanceSampling: boolean;
+    temporalReprojection: boolean;
+    densityShader: string | null;
+    densityUniformFloatCount: number;
+    densitySampleExpression: string | null;
+    densityMaskCount: number;
+    sunShadowType: "none" | "esm" | "pcf" | "csm";
+    sunIdentity?: Value["lightIdentity"];
+    selfShadow: boolean;
+    farField: boolean;
+    shadowControls: boolean;
+    mediumTerms: VolumetricFogMediumTermManifest[];
+    volumes: {
+        count: number;
+        maskCount: number;
+        sources: {
+            shader: string;
+            functionName: string;
+            includes?: readonly string[];
+            uniformFloatCount: number;
+        }[];
+    } | null;
+    selectedLights:
+        | {
+              kind: "directional" | "point" | "spot" | "hemispheric";
+              falloff: "standard" | "physical";
+              shadowType: "none" | "esm" | "pcf" | "csm";
+          }[]
+        | null;
+    clusteredLights: {
+        hasSpots: boolean;
+        falloff: "gltf" | "standard";
+    } | null;
+    samples: number;
+    /** Optional runtime variant dimensions when a single enableVolumetricFog call selects among multiple configs. */
+    rayDistanceChoices?: readonly boolean[];
+    temporalChoices?: readonly boolean[];
+    sunShadowChoices?: readonly ("none" | "esm" | "pcf" | "csm")[];
+    densityChoices?: readonly {
+        readonly shader: string | null;
+        readonly uniformFloatCount: number;
+    }[];
+    /** Populated during finalization when multiple fog programs are generated for this builder. */
+    variantPrograms?: {
+        readonly ray: boolean;
+        readonly temporal: boolean;
+        readonly shadow: "none" | "esm" | "pcf" | "csm";
+        readonly densityIndex: number;
+        readonly hasVolumes: boolean;
+        readonly programId: number;
+    }[];
+}
+
+export interface VolumetricFogSettingField {
+    readonly field: string;
+    readonly value: "boolean" | "number" | "color3";
+}
+
+const VOLUMETRIC_FOG_FIELDS: Readonly<
+    Record<string, VolumetricFogSettingField>
+> = {
+    enabled: { field: "enabled", value: "boolean" },
+    density: { field: "density", value: "number" },
+    height: { field: "height", value: "number" },
+    heightFalloff: { field: "height_falloff", value: "number" },
+    maxDensity: { field: "max_density", value: "number" },
+    albedo: { field: "albedo", value: "color3" },
+    ambientRadiance: { field: "ambient_radiance", value: "color3" },
+    sunRadianceScale: { field: "sun_radiance_scale", value: "number" },
+    shadowsEnabled: { field: "shadows_enabled", value: "boolean" },
+    anisotropy: { field: "anisotropy", value: "number" },
+    maxDistance: { field: "max_distance", value: "number" },
+    tileSize: { field: "tile_size", value: "number" },
+    depthSlices: { field: "depth_slices", value: "number" },
+    rayDistanceSampling: { field: "ray_distance_sampling", value: "boolean" },
+    temporalReprojection: { field: "temporal_reprojection", value: "boolean" },
+    temporalHistoryWeight: {
+        field: "temporal_history_weight",
+        value: "number",
+    },
+};
+
+const VOLUMETRIC_FOG_SELF_SHADOW_FIELDS: Readonly<
+    Record<string, VolumetricFogSettingField>
+> = {
+    strength: { field: "self_shadow_strength", value: "number" },
+};
+
+const VOLUMETRIC_FOG_ENV_AMBIENT_FIELDS: Readonly<
+    Record<string, VolumetricFogSettingField>
+> = {
+    intensity: { field: "environment_ambient_intensity", value: "number" },
+};
+
+const VOLUMETRIC_FOG_FAR_FIELD_FIELDS: Readonly<
+    Record<string, VolumetricFogSettingField>
+> = {
+    maxOpacity: { field: "far_field_max_opacity", value: "number" },
+    skyDistance: { field: "far_field_sky_distance", value: "number" },
+};
+
+const VOLUMETRIC_FOG_SHADOW_CONTROLS_FIELDS: Readonly<
+    Record<string, VolumetricFogSettingField>
+> = {
+    shadowDarkening: { field: "shadow_darkening", value: "number" },
+    shadowHardness: { field: "shadow_hardness", value: "number" },
+    shadowedRayIntensity: { field: "shadowed_ray_intensity", value: "number" },
+};
+
+function nonNullishTypeName(type: ts.Type): string | undefined {
+    const direct = type.aliasSymbol?.name ?? type.getSymbol()?.name;
+    if (direct) return direct;
+    if (type.isUnion()) {
+        const nonNull = type.types.filter(
+            (t) =>
+                (t.flags &
+                    (ts.TypeFlags.Undefined |
+                        ts.TypeFlags.Null |
+                        ts.TypeFlags.Void)) ===
+                0,
+        );
+        if (nonNull.length === 1) {
+            return (
+                nonNull[0]!.aliasSymbol?.name ?? nonNull[0]!.getSymbol()?.name
+            );
+        }
+    }
+    return undefined;
+}
+
+function volumetricFogRecordKindFromType(
+    type: ts.Type,
+):
+    | "volumetric-fog"
+    | "volumetric-fog-self-shadow"
+    | "volumetric-fog-environment-ambient"
+    | "volumetric-fog-far-field"
+    | "volumetric-fog-shadow-controls"
+    | undefined {
+    const name = nonNullishTypeName(type);
+    if (name === "VolumetricFog") return "volumetric-fog";
+    if (name === "VolumetricFogSelfShadowing")
+        return "volumetric-fog-self-shadow";
+    if (name === "VolumetricFogEnvironmentAmbient")
+        return "volumetric-fog-environment-ambient";
+    if (name === "VolumetricFogFarField") return "volumetric-fog-far-field";
+    if (name === "VolumetricFogShadowControls")
+        return "volumetric-fog-shadow-controls";
+    return undefined;
+}
+
+export function isVolumetricFogHandle(handle: string | undefined): boolean {
+    return (
+        handle === "volumetric-fog" ||
+        handle === "volumetric-fog-self-shadow" ||
+        handle === "volumetric-fog-environment-ambient" ||
+        handle === "volumetric-fog-far-field" ||
+        handle === "volumetric-fog-shadow-controls"
+    );
+}
+
+export function volumetricFogSettingField(
+    owner: Reached | undefined,
+    objectType: ts.Type,
+    name: string,
+): VolumetricFogSettingField | undefined {
+    const kind =
+        owner?.kind === "volumetric-fog" ||
+        owner?.kind === "volumetric-fog-self-shadow" ||
+        owner?.kind === "volumetric-fog-environment-ambient" ||
+        owner?.kind === "volumetric-fog-far-field" ||
+        owner?.kind === "volumetric-fog-shadow-controls"
+            ? owner.kind
+            : volumetricFogRecordKindFromType(objectType);
+    if (kind === "volumetric-fog") return VOLUMETRIC_FOG_FIELDS[name];
+    if (kind === "volumetric-fog-self-shadow")
+        return VOLUMETRIC_FOG_SELF_SHADOW_FIELDS[name];
+    if (kind === "volumetric-fog-environment-ambient")
+        return VOLUMETRIC_FOG_ENV_AMBIENT_FIELDS[name];
+    if (kind === "volumetric-fog-far-field")
+        return VOLUMETRIC_FOG_FAR_FIELD_FIELDS[name];
+    if (kind === "volumetric-fog-shadow-controls")
+        return VOLUMETRIC_FOG_SHADOW_CONTROLS_FIELDS[name];
+    return undefined;
+}
+
+export function volumetricFogMember(member: {
+    object: IrExpression;
+    name: string;
+}): boolean {
+    const kind = engineHandleKind(member.object.type);
+    if (kind === "volumetric-fog")
+        return Object.hasOwn(VOLUMETRIC_FOG_FIELDS, member.name);
+    if (kind === "volumetric-fog-self-shadow")
+        return Object.hasOwn(VOLUMETRIC_FOG_SELF_SHADOW_FIELDS, member.name);
+    if (kind === "volumetric-fog-environment-ambient")
+        return Object.hasOwn(VOLUMETRIC_FOG_ENV_AMBIENT_FIELDS, member.name);
+    if (kind === "volumetric-fog-far-field")
+        return Object.hasOwn(VOLUMETRIC_FOG_FAR_FIELD_FIELDS, member.name);
+    if (kind === "volumetric-fog-shadow-controls")
+        return Object.hasOwn(
+            VOLUMETRIC_FOG_SHADOW_CONTROLS_FIELDS,
+            member.name,
+        );
+    if (kind === "fog-volume")
+        return Object.hasOwn(FOG_VOLUME_FIELDS, member.name);
+    return false;
+}
+
+export interface FogVolumeSettingField {
+    readonly field: string;
+    readonly value:
+        "boolean" | "number" | "string" | "color3" | "vec3" | "distance-fade";
+}
+
+const FOG_VOLUME_FIELDS: Readonly<Record<string, FogVolumeSettingField>> = {
+    name: { field: "name", value: "string" },
+    shape: { field: "shape", value: "string" },
+    space: { field: "space", value: "string" },
+    blendMode: { field: "blend_mode", value: "string" },
+    enabled: { field: "enabled", value: "boolean" },
+    visible: { field: "visible", value: "boolean" },
+    density: { field: "density", value: "number" },
+    maxDensity: { field: "max_density", value: "number" },
+    height: { field: "height", value: "number" },
+    heightFalloff: { field: "height_falloff", value: "number" },
+    edgeFade: { field: "edge_fade", value: "number" },
+    albedo: { field: "albedo", value: "color3" },
+    size: { field: "size", value: "vec3" },
+    distanceFade: { field: "distance_fade", value: "distance-fade" },
+};
+
+export function fogVolumeSettingField(
+    owner: Reached | undefined,
+    objectType: ts.Type,
+    name: string,
+): FogVolumeSettingField | undefined {
+    const typeName = nonNullishTypeName(objectType);
+    if (owner?.kind === "fog-volume" || typeName === "FogVolume")
+        return FOG_VOLUME_FIELDS[name];
+    return undefined;
+}
+
+export function ssrMember(member: {
+    object: IrExpression;
+    name: string;
+}): boolean {
+    const kind = engineHandleKind(member.object.type);
+    if (kind === "ssr-reduced-resolution")
+        return Object.hasOwn(SSR_REDUCED_FIELDS, member.name);
+    if (kind === "task")
+        return (
+            Object.hasOwn(SSR_TASK_FIELDS, member.name) ||
+            Object.hasOwn(SSR_COMPOSITE_FIELDS, member.name)
+        );
+    return false;
+}
 
 /** The SSAO record a reached value is, with its task; undefined for another. */
 export function ssaoReachedRecord(
@@ -1303,6 +1671,10 @@ export class ReachState {
     readonly accessorReads: boolean;
     /** The scenes the program creates, in run order. */
     readonly scenes: (Reached & { kind: "scene" })[];
+    /** Volumetric fog builders collected during reach, finalized into manifest programs. */
+    readonly volumetricFogs: VolumetricFogReachBuilder[];
+    /** Caller argument expressions for a volumetric-fog helper walked per call site. */
+    callSiteArgExprs: Map<IrLocal, IrExpression>;
     /** What `executedModuleReference` reads: the program's symbols and its file. */
     readonly moduleReferences: ExecutedModuleReferenceContext;
     pbrMaterialCalls: number;
@@ -1765,6 +2137,8 @@ export class ReachState {
         this.values = new Map<IrLocal, Reached>();
         this.accessorReads = definesAccessors(this.program);
         this.scenes = [];
+        this.volumetricFogs = [];
+        this.callSiteArgExprs = new Map<IrLocal, IrExpression>();
         this.moduleReferences = {
             symbols: new CompilerSymbols(this.checker),
             options: this.options,
@@ -1994,6 +2368,12 @@ export function reachFeature(
 ): void {
     if (!state.realmFrame && featureRequiresApplicationRealm(feature))
         state.operationRealm = true;
+    if (
+        feature === "environment:ibl" &&
+        (state.severalPaths > 0 || state.options.runtimeLocationSearch === true)
+    ) {
+        state.sceneManifest.recordOptionalEnvironment();
+    }
     reachFeatureIn(
         { features: state.features, featureSites: state.featureSites },
         {
@@ -2390,4 +2770,23 @@ export function recordEngineMsaaSamples(
             samples,
         });
     }
+}
+
+/**
+ * Whether `loadGltf`'s second argument is a runtime binary source (`Blob`,
+ * `ArrayBuffer`, or typed array) rather than a URL string.
+ */
+export function isRuntimeGltfSource(
+    checker: ts.TypeChecker,
+    expression: IrExpression | undefined,
+): boolean {
+    if (!expression) return false;
+    const type = checker.getNonNullableType(expression.type);
+    const name = type.symbol?.getName();
+    return (
+        name === "Blob" ||
+        name === "ArrayBuffer" ||
+        name === "Uint8Array" ||
+        name === "ArrayBufferLike"
+    );
 }

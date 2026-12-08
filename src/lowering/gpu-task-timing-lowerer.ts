@@ -14,6 +14,7 @@ import {
 import { sameSource, soleBindingName } from "../compiler/syntax.js";
 
 const modulePath = "src/engine/gpu-task-timing.ts";
+const snapshotModulePath = "src/engine/gpu-task-timing-snapshot.ts";
 const timerPath = "src/engine/gpu-task-timer.ts";
 const snapshotType = "std::shared_ptr<pal::GpuTaskTimingSnapshot>";
 const functions = new Map([
@@ -50,8 +51,10 @@ export function lowerGpuTaskTiming(context: LoweringContext): LoweredSource {
     );
     const sources: string[] = [];
     for (const [name, native] of functions) {
+        const sourceModule =
+            name === "makeTimingSnapshot" ? snapshotModulePath : modulePath;
         const { file, declaration } = context.functionDeclaration(
-            modulePath,
+            sourceModule,
             name,
         );
         if (!declaration.body)

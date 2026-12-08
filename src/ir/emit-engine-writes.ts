@@ -74,7 +74,12 @@ import {
     fieldLocation,
     fieldValueKind,
     helperStoreCpp,
+    uiTreeReadCpp,
 } from "../compiler/properties.js";
+import {
+    uiSetTextCpp,
+    WINDOW_DOCUMENT_ENGINE_CPP,
+} from "../compiler/ui-operations.js";
 import { recordAt } from "../compiler/record-access.js";
 import {
     SCENE_IMAGE_PROCESSING_PROPERTIES,
@@ -120,6 +125,11 @@ import {
     unprocessedAreaLightImageCpp,
     type EngineArgument,
 } from "../engine-operations.js";
+import {
+    fogVolumeSettingField,
+    isVolumetricFogHandle,
+    volumetricFogSettingField,
+} from "./engine-reach-state.js";
 import {
     editGizmoDisposePointerCpp,
     POINTER_DRAG_FLAGS,
@@ -195,7 +205,7 @@ export function emitEngineNativeParticleStore(
             spelling.width,
             spelling.height,
             value(spelling.indices).typedArray?.(
-                "u16",
+                "i32",
                 "_spriteSheet.cellIndex",
             ) ?? refuse(site.node, PARTICLE_SHEET_INDICES),
         );
@@ -408,19 +418,21 @@ export function emitEngineWrite(
         name === ENGINE_MEMBER_DISPATCH.plugins &&
         spelling?.kind === STORE_SPELLING_KIND.materialPlugins
     )
-        return spelling.members.length === 0
-            ? materialPluginsAttachCpp(
-                  options.engine,
-                  object.cpp,
-                  spelling.signature,
-              )
-            : `[&](const bbl::ir::Value& plugin_list) { ${pluginListAttachCpp(
-                  options.engine,
-                  object.cpp,
-                  spelling.signature,
-                  spelling.members,
-                  "plugin_list",
-              )} }(${value.boxed?.() ?? refuse(node, "A plugin list is not held as a value here.")});`;
+        return spelling.signature < 0
+            ? `throw std::runtime_error("Runtime-generated MaterialPlugin WGSL is not supported natively.");`
+            : spelling.members.length === 0
+              ? materialPluginsAttachCpp(
+                    options.engine,
+                    object.cpp,
+                    spelling.signature,
+                )
+              : `[&](const bbl::ir::Value& plugin_list) { ${pluginListAttachCpp(
+                    options.engine,
+                    object.cpp,
+                    spelling.signature,
+                    spelling.members,
+                    "plugin_list",
+                )} }(${value.boxed?.() ?? refuse(node, "A plugin list is not held as a value here.")});`;
     // `Mesh.id` and a light's `includedOnlyMeshIds`, joined at the
     // store (`meshIdsDefinition`; the engine reach refuses an id
     // written after a set resolved).
@@ -446,6 +458,102 @@ export function emitEngineWrite(
             recordAt(`${options.engine}.cameras`, object.cpp),
             spellArgument({ kind: "vec3", precision: "double" }, value, name),
         );
+    if (spelling?.kind === STORE_SPELLING_KIND.ssrSetting)
+        return `${recordAt(`${options.engine}.frame_tasks`, object.cpp)}.${spelling.field} = ${
+            spelling.value === "boolean"
+                ? recordBoolean(value, name, node)
+                : spellDouble(value, name)
+        };`;
+    const vfSetting =
+        spelling?.kind === STORE_SPELLING_KIND.volumetricFogSetting
+            ? spelling
+            : isVolumetricFogHandle(object.handle)
+              ? volumetricFogSettingField(
+                    undefined,
+                    object.expression.type,
+                    name,
+                )
+              : undefined;
+    if (vfSetting) {
+        const target = `${recordAt(`${options.engine}.volumetric_fogs`, object.cpp)}.${vfSetting.field}`;
+        if (vfSetting.value === "color3") {
+            return `${target} = ${spellArgument({ kind: "color3" }, value, name)};`;
+        }
+        return `${target} = ${
+            vfSetting.value === "boolean"
+                ? recordBoolean(value, name, node)
+                : spellDouble(value, name)
+        };`;
+    }
+    const fvSetting =
+        spelling?.kind === STORE_SPELLING_KIND.fogVolumeSetting
+            ? spelling
+            : object.handle === "fog-volume"
+              ? fogVolumeSettingField(undefined, object.expression.type, name)
+              : undefined;
+    if (fvSetting) {
+        const target = `${recordAt(`${options.engine}.fog_volumes`, object.cpp)}.${fvSetting.field}`;
+        if (fvSetting.value === "color3") {
+            return `${target} = ${spellArgument({ kind: "color3" }, value, name)};`;
+        }
+        if (fvSetting.value === "vec3") {
+            return `${target} = ${spellArgument({ kind: "vec3", precision: "float" }, value, name)};`;
+        }
+        if (fvSetting.value === "string") {
+            return `${target} = ${value.text?.() ?? `bbl::ir::to_string(${value.cpp})`};`;
+        }
+        if (fvSetting.value === "distance-fade") {
+            return `bbl::set_fog_volume_distance_fade(${options.engine}, ${object.cpp}, ${value.cpp});`;
+        }
+        return `${target} = ${
+            fvSetting.value === "boolean"
+                ? recordBoolean(value, name, node)
+                : spellDouble(value, name)
+        };`;
+    }
+    if (object.handle === "linear-scene-tasks" && name === "source") {
+        return `${object.cpp}->source = ${value.cpp};`;
+    }
+    if (object.handle === "light-cookie" && name === "color") {
+        return `${recordAt(`${options.engine}.light_cookies`, object.cpp)}.color = ${spellArgument({ kind: "color3" }, value, name)};`;
+    }
+    if (!spelling && object.handle === "task") {
+        const ssField: Record<string, string> = {
+            resetVersion: "reset_version",
+            intensity: "intensity",
+            rayLength: "ray_length",
+            rayCount: "ray_count",
+            stepCount: "step_count",
+        };
+        const ssf = ssField[name];
+        if (ssf) {
+            return `${recordAt(`${options.engine}.frame_tasks`, object.cpp)}.screen_space.${ssf} = ${spellDouble(value, name)};`;
+        }
+        if (options.realm && name === "kernel") {
+            return `{ static_cast<void>(${object.cpp}); static_cast<void>(${spellDouble(value, name)}); throw std::runtime_error("Runtime bloom kernel changes require dynamic blur shader recompilation."); }`;
+        }
+        const typeName =
+            object.expression.type.aliasSymbol?.name ??
+            object.expression.type.getSymbol()?.name;
+        if (typeName === "VolumetricFogDustTask") {
+            const rec = `${recordAt(`${options.engine}.frame_tasks`, object.cpp)}.volumetric_fog_dust`;
+            const dustNum: Record<string, string> = {
+                count: "count",
+                radius: "radius",
+                size: "size",
+                intensity: "intensity",
+                turbulence: "turbulence",
+                twinkle: "twinkle",
+                timeScale: "time_scale",
+                time: "time",
+            };
+            const field = dustNum[name];
+            if (field) return `${rec}.${field} = ${spellDouble(value, name)};`;
+            if (name === "drift") {
+                return `${rec}.drift = ${spellArgument({ kind: "vec3", precision: "double" }, value, name)};`;
+            }
+        }
+    }
     // An SSAO record's setting, or a task's normal input: none, an
     // attachment, or a choice only run time makes.
     if (spelling?.kind === STORE_SPELLING_KIND.ssaoSetting) {
@@ -481,6 +589,12 @@ export function emitEngineWrite(
     }
     // A plain post-process effect's settable option, into the
     // parameter slot the engine reach resolved.
+    if (object.handle === "scene" && name === "_resize") {
+        const valCpp =
+            value.boxed?.() ??
+            refuse(node, "A scene._resize callback must be held as a value.");
+        return `bbl::set_scene_resize_callback(${object.cpp}, [&]() { const bbl::ir::Value cb = ${valCpp}; return bbl::ir::is_nullish(cb) ? bbl::js::Callback<void()>{} : bbl::ir::void_callback(cb); }());`;
+    }
     if (
         object.handle === "task" &&
         spelling?.kind === STORE_SPELLING_KIND.postProcessParam
@@ -525,13 +639,18 @@ export function emitEngineWrite(
     // A PBR texture slot the engine reach recorded, filled through
     // its setter.
     if (object.handle === "material") {
+        if (name === "alphaBlend") {
+            return `bbl::set_pbr_alpha_blend(${options.engine}, ${object.cpp}, ${recordBoolean(value, name, node)});`;
+        }
         if (spelling?.kind === STORE_SPELLING_KIND.pbrTexture) {
             const set = (material: string): string =>
                 setPbrTextureCpp(
                     options.engine,
                     material,
                     spelling.slot,
-                    `bbl::StoredTexture{${value.cpp}}`,
+                    spelling.clear
+                        ? "bbl::StoredTexture{}"
+                        : `bbl::StoredTexture{${value.cpp}}`,
                 );
             // Through its PBR view: a Standard record ignores the
             // prop, as upstream; the material evaluates first.
@@ -878,6 +997,12 @@ export function emitEngineWrite(
                 );
             return `${record}.${recordField.field} = ${recordField.precision === "float" ? `static_cast<float>(${number})` : number};`;
         }
+        if (recordField.value === "string") {
+            const text =
+                value.text?.() ??
+                refuse(node, `${name} expects a string value here.`);
+            return `${record}.${recordField.field} = ${text};`;
+        }
         const spelled =
             recordField.value === "color3"
                 ? spellArgument({ kind: "color3" }, value, name)
@@ -1058,6 +1183,13 @@ export function emitEngineWrite(
                 () =>
                     `std::optional<bool>(${recordBoolean(value, name, node)})`,
             ) ?? "std::nullopt",
+        );
+    if (object.handle === "task" && name === ENGINE_MEMBER_DISPATCH.enabled)
+        return taskGateStoreCpp(
+            options.engine,
+            object.cpp,
+            "render",
+            recordBoolean(value, name, node),
         );
     // A lowered library node's parent (`LIBRARY_NODE_PARENT`): a
     // mesh, or null.
@@ -1270,6 +1402,20 @@ export function emitEngineVectorComponentWrite(
     // lane first.
     const axis_ =
         transform?.components.findIndex((each) => each === component) ?? -1;
+    if (object.handle === "fog-volume" && transform && axis_ >= 0) {
+        const number = spellDouble(value, vector);
+        const result =
+            operator === undefined
+                ? number
+                : `(static_cast<double>(${sceneNodeVectorCpp("fog-volume", object.cpp, options.engine, transform)}.${component}) ${arithmetic(operator, node)} ${number})`;
+        const cast =
+            transform.precision === "float"
+                ? `static_cast<float>(${result})`
+                : result;
+        return [
+            `bbl::set_fog_volume_${transform.nativeField}_component(${options.engine}, ${object.cpp}, ${axis_}u, ${cast});`,
+        ];
+    }
     const node_ =
         object.handle === "scene-node"
             ? object.cpp
@@ -1393,6 +1539,38 @@ export function emitEngineVectorComponentWrite(
               )
             : undefined;
     if (rotation) return [rotation];
+    if (
+        object.handle === "ui-element" &&
+        operator === undefined &&
+        component === "textContent"
+    ) {
+        const uiEngine = options.realm
+            ? WINDOW_DOCUMENT_ENGINE_CPP
+            : options.engine;
+        const tree = uiTreeReadCpp(uiEngine, object.cpp, vector);
+        if (tree) {
+            const text =
+                value.text?.() ??
+                refuse(node, "textContent takes a string here.");
+            return [
+                `[&](const auto child, const std::string& text) { if (child.has_value()) ${uiSetTextCpp(uiEngine, "*child", "text")}; }(${tree}, ${text});`,
+            ];
+        }
+    }
+    if (
+        object.handle === "fog-volume" &&
+        vector === "densityMask" &&
+        (component === "tiling" || component === "offset") &&
+        operator === undefined
+    ) {
+        const field =
+            component === "tiling"
+                ? "density_mask_tiling"
+                : "density_mask_offset";
+        return [
+            `${recordAt(`${options.engine}.fog_volumes`, object.cpp)}.${field} = ${spellArgument({ kind: "vec3", precision: "float" }, value, component)};`,
+        ];
+    }
     return refuse(
         node,
         `A store to '${vector}.${component}' of an engine object (${object.handle ?? "value"}) is not spelled yet.`,
@@ -1468,6 +1646,7 @@ export function emitEngineVectorSet(
     const nodeSet =
         (object.handle === "scene-node" ||
             object.handle === "transform-node" ||
+            object.handle === "fog-volume" ||
             (object.handle === "light" && transform?.lightSetter)) &&
         transform
             ? nodeTransformSetCpp(

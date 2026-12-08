@@ -73,6 +73,41 @@ import {
 } from "./shader-ir.js";
 import { sharedUpstreamStore } from "./upstream-source.js";
 
+/** The two motion-shift WGSL expressions `enableSsaoTaa` passes to `xegtaoTemporalWGSL`. */
+function ssaoTaaTemporalShaderArgs(): readonly [string, string] {
+    const file = sharedUpstreamStore().getSourceFile(SSAO_TAA_MODULE);
+    let found: [string, string] | undefined;
+    const visit = (node: ts.Node): void => {
+        if (found) return;
+        if (
+            ts.isCallExpression(node) &&
+            ts.isIdentifier(node.expression) &&
+            node.expression.text === "xegtaoTemporalWGSL" &&
+            node.arguments.length === 3
+        ) {
+            const first = node.arguments[1];
+            const second = node.arguments[2];
+            if (
+                first &&
+                second &&
+                ts.isStringLiteral(first) &&
+                ts.isStringLiteral(second)
+            ) {
+                found = [first.text, second.text];
+                return;
+            }
+        }
+        ts.forEachChild(node, visit);
+    };
+    visit(file);
+    if (!found) {
+        throw new Error(
+            `${SSAO_TAA_MODULE}: Expected enableSsaoTaa to pass two WGSL shift strings to xegtaoTemporalWGSL.`,
+        );
+    }
+    return found;
+}
+
 /** The pinned modules the composition and the lowering read. */
 export const SSAO_MODULE = "src/post-process/ssao.ts";
 export const SSAO_GPU_MODULE = "src/post-process/ssao/ssao-gpu.ts";
@@ -85,6 +120,9 @@ export const SSAO_PRUNING_MODULE =
     "src/post-process/ssao/ssao-motion-pruning.ts";
 export const SSAO_MOTION_MASK_MODULE =
     "src/post-process/ssao/ssao-motion-mask-wgsl.ts";
+export const SSAO_TAA_MODULE = "src/post-process/ssao/ssao-taa.ts";
+export const TAA_GEOMETRY_MODULE = "src/post-process/taa-geometry.ts";
+const SSAO_XEGTAO_WGSL_MODULE = "src/post-process/ssao/ssao-xegtao-wgsl.ts";
 
 /** What generation knows about one reached `createSsaoTask` call. */
 interface SsaoCompositionRequest {
@@ -102,6 +140,8 @@ interface SsaoCompositionRequest {
     velocity?: { format: string; previousDepth: boolean };
     /** Whether `enableSsaoMotionPruning` reaches the task. */
     motionPruning?: boolean;
+    /** Whether `enableSsaoTaa` reaches the task. */
+    taa?: boolean;
     /** The live settings the program writes; each composes every value it can take. */
     live?: readonly SsaoLiveSetting[];
 }
@@ -270,7 +310,11 @@ interface PinnedSsaoTask {
         height: number;
         orthographicProjection?: boolean;
     } | null;
-    temporal: { enabled: boolean; historySamples: number };
+    temporal: {
+        enabled: boolean;
+        historySamples: number;
+        _temporalShader?: (kind: string) => string;
+    };
     quality: string;
     radius: number;
     intensity: number;
@@ -454,6 +498,18 @@ async function record(
         ).enableSsaoMotionPruning(task);
         if (state.pruning !== undefined) settings.enabled = state.pruning;
         pruning = settings.enabled;
+    }
+    if (request.taa) {
+        const xegtaoWgsl = await importPinnedModule<{
+            xegtaoTemporalWGSL: (
+                kind: string,
+                motionAdd?: string,
+                motionSub?: string,
+            ) => string;
+        }>(pinnedSourceModule(SSAO_XEGTAO_WGSL_MODULE));
+        const [motionAdd, motionSub] = ssaoTaaTemporalShaderArgs();
+        task.temporal._temporalShader = (kind: string) =>
+            xegtaoWgsl.xegtaoTemporalWGSL(kind, motionAdd, motionSub);
     }
     // The pin's camera module is shared by all compositions. Its projector
     // selects shader code at record/execute time; never yield with it installed.
@@ -1864,6 +1920,7 @@ export function composeSsaoTaskManifest(
               }
             : {}),
         motionPruning: manifest.motionPruning,
+        ...(manifest.taa ? { taa: true } : {}),
         live: manifest.live,
     };
     const key = JSON.stringify(request);

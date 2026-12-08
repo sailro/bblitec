@@ -186,7 +186,7 @@ test("BD-2: native/CMakeLists.txt and native-header-cache.cmake wire forced-incl
     assert.match(cmake, /EXCEPTION_TYPES \$\{BBLITE_PCH_EXCEPTION_TYPES\}/);
     assert.match(headerCache, /EXCEPTION_TYPES/);
     assert.match(headerCache, /bblite_pch_exceptions-/);
-    assert.match(headerCache, /\/FI\$\{exception_record\}/);
+    assert.match(headerCache, /\/FI\$\{exception_name\}/);
 });
 
 // ---------------------------------------------------------------------------

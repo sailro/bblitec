@@ -53,6 +53,7 @@ import {
     RUNTIME_KIND_CHILD_PUSH_REFUSAL,
     spellPrepared,
     type TaskTarget,
+    type VolumetricFogReachBuilder,
 } from "./engine-reach-state.js";
 import {
     directoryUrls,
@@ -361,11 +362,32 @@ function reachOnce(
                 !propertyReadLocals(state).has(local)
             )
                 continue;
-            const passed = passedKnown(state, local, (argument) =>
-                engineHandleKind(
+            const passedHandleKind = (
+                argument: IrExpression,
+            ): ReturnType<typeof engineHandleKind> => {
+                const direct = engineHandleKind(
                     state.checker.getNonNullableType(argument.type),
-                ),
-            );
+                );
+                if (direct) return direct;
+                const read = unview(argument);
+                if (read.kind !== "element") return undefined;
+                const elements = passedKnown(state, read.object, (list) => {
+                    const element = state.checker.getIndexTypeOfType(
+                        state.checker.getNonNullableType(list.type),
+                        ts.IndexKind.Number,
+                    );
+                    return element
+                        ? engineHandleKind(
+                              state.checker.getNonNullableType(element),
+                          )
+                        : undefined;
+                });
+                const [elementKind, ...otherElements] = new Set(elements);
+                return elementKind !== undefined && otherElements.length === 0
+                    ? elementKind
+                    : undefined;
+            };
+            const passed = passedKnown(state, local, passedHandleKind);
             if (passed.every((each) => each === undefined)) continue;
             const [kind, ...others] = new Set(passed);
             if (kind !== undefined && others.length === 0 && !local.reassigned)
@@ -676,6 +698,165 @@ function reachOnce(
                     value,
                 );
         });
+    for (const builder of state.volumetricFogs) {
+        if (builder.sunShadowType === "none" && builder.sunIdentity) {
+            const recorded = state.sceneManifest.shadowFiltersForLight(
+                builder.sunIdentity,
+            );
+            if (recorded.length > 0) {
+                builder.sunShadowType = recorded[0]!;
+                if (recorded.length > 1)
+                    builder.sunShadowChoices = ["none", ...recorded];
+            } else if (builder.sunIdentity.shadowGeneratorIndex !== undefined) {
+                builder.sunShadowType =
+                    state.sceneManifest.shadowGeneratorFilter(
+                        builder.sunIdentity.shadowGeneratorIndex,
+                    );
+            }
+        }
+        const recordVariant = (
+            rayDistanceSampling: boolean,
+            temporalReprojection: boolean,
+            sunShadowType: "none" | "esm" | "pcf" | "csm",
+            densityShader: string | null,
+            densityUniformFloatCount: number,
+            volumes: VolumetricFogReachBuilder["volumes"],
+        ): number => {
+            const key = JSON.stringify({
+                depthMapping: builder.depthMapping,
+                rayDistanceSampling,
+                temporalReprojection,
+                densityShader,
+                densityUniformFloatCount,
+                densitySampleExpression: builder.densitySampleExpression,
+                densityMaskCount: volumes ? volumes.maskCount : 0,
+                sunShadowType,
+                selfShadow: builder.selfShadow,
+                farField: builder.farField,
+                shadowControls: builder.shadowControls,
+                mediumTerms: builder.mediumTerms,
+                volumes,
+                selectedLights: builder.selectedLights,
+                clusteredLights: builder.clusteredLights,
+                samples: builder.samples,
+            });
+            const hasMediumTerms = builder.mediumTerms.length > 0;
+            const phaseFree =
+                volumes !== null ||
+                builder.clusteredLights !== null ||
+                (builder.selectedLights !== null &&
+                    (builder.selectedLights.length !== 1 ||
+                        builder.selectedLights[0]!.kind !== "directional"))
+                    ? false
+                    : builder.shadowControls || hasMediumTerms
+                      ? true
+                      : temporalReprojection;
+            return state.sceneManifest.recordVolumetricFogProgram({
+                key,
+                depthMapping: builder.depthMapping,
+                rayDistanceSampling,
+                temporalReprojection,
+                densityShader,
+                densityUniformFloatCount,
+                densitySampleExpression: builder.densitySampleExpression,
+                densityMaskCount: volumes ? volumes.maskCount : 0,
+                sunShadowType,
+                selfShadow: builder.selfShadow,
+                farField: builder.farField,
+                ...(builder.shadowControls ? { shadowControls: true } : {}),
+                mediumTerms: builder.mediumTerms,
+                volumes,
+                selectedLights: builder.selectedLights,
+                clusteredLights: builder.clusteredLights,
+                phaseFree,
+                samples: builder.samples,
+            });
+        };
+
+        const rayChoices = builder.rayDistanceChoices ?? [
+            builder.rayDistanceSampling,
+        ];
+        const temporalChoices = builder.temporalChoices ?? [
+            builder.temporalReprojection,
+        ];
+        const shadowChoices = builder.sunShadowChoices ?? [
+            builder.sunShadowType,
+        ];
+        const densityChoices = builder.densityChoices ?? [
+            {
+                shader: builder.densityShader,
+                uniformFloatCount: builder.densityUniformFloatCount,
+            },
+        ];
+        const isMatrix =
+            rayChoices.length > 1 ||
+            temporalChoices.length > 1 ||
+            shadowChoices.length > 1 ||
+            densityChoices.length > 1;
+        if (!isMatrix) {
+            builder.programId = recordVariant(
+                builder.rayDistanceSampling,
+                builder.temporalReprojection,
+                builder.sunShadowType,
+                builder.densityShader,
+                builder.densityUniformFloatCount,
+                builder.volumes,
+            );
+        } else {
+            const variants: NonNullable<
+                VolumetricFogReachBuilder["variantPrograms"]
+            > = [];
+            for (const ray of rayChoices) {
+                for (const temporal of temporalChoices) {
+                    for (const shadow of shadowChoices) {
+                        for (
+                            let dIdx = 0;
+                            dIdx < densityChoices.length;
+                            ++dIdx
+                        ) {
+                            const d = densityChoices[dIdx]!;
+                            const pid = recordVariant(
+                                ray,
+                                temporal,
+                                shadow,
+                                d.shader,
+                                d.uniformFloatCount,
+                                null,
+                            );
+                            variants.push({
+                                ray,
+                                temporal,
+                                shadow,
+                                densityIndex: d.shader === null ? -1 : dIdx,
+                                hasVolumes: false,
+                                programId: pid,
+                            });
+                            if (d.shader === null && builder.volumes !== null) {
+                                const vpid = recordVariant(
+                                    ray,
+                                    temporal,
+                                    shadow,
+                                    null,
+                                    0,
+                                    builder.volumes,
+                                );
+                                variants.push({
+                                    ray,
+                                    temporal,
+                                    shadow,
+                                    densityIndex: -1,
+                                    hasVolumes: true,
+                                    programId: vpid,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            builder.variantPrograms = variants;
+            builder.programId = variants[0]?.programId ?? 0;
+        }
+    }
     return {
         features: state.features,
         featureSites: state.featureSites,

@@ -8,6 +8,8 @@ namespace bbl::pal {
 inline void register_ui_style_properties() {
     Rml::StyleSheetSpecification::RegisterProperty("appearance", "auto", false)
         .AddParser("keyword", "auto, none");
+    Rml::StyleSheetSpecification::RegisterProperty("image-rendering", "auto", true)
+        .AddParser("keyword", "auto, smooth, crisp-edges, pixelated");
     Rml::StyleSheetSpecification::RegisterShorthand("-webkit-appearance", "appearance",
                                                     Rml::ShorthandType::Replicate);
     // The retained box formatter uses horizontal left-to-right layout. Logical

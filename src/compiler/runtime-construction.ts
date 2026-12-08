@@ -23,6 +23,7 @@ const runtimeProfileMeshFactories: ReadonlyMap<string, readonly string[]> =
         ["createPlane", []],
         ["createGround", ["subdivisions"]],
         ["createSphere", ["segments"]],
+        ["createCylinder", ["tessellation"]],
         ["createTorus", ["tessellation"]],
         ["createTorusKnot", []],
     ]);

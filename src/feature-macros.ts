@@ -134,6 +134,22 @@ export const featureMacros: readonly FeatureMacro[] = [
         macro: "BBLITE_DEPTH_RESOLVE_TASK",
         anyOf: ["frame-graph:depth-resolve"],
     },
+    {
+        macro: "BBLITE_HAS_DEPTH_PYRAMID",
+        anyOf: ["renderer:depth-pyramid"],
+    },
+    {
+        macro: "BBLITE_HAS_PREFILTER_CUBE",
+        anyOf: ["texture:prefilter-cube"],
+    },
+    {
+        macro: "BBLITE_HAS_SSR",
+        anyOf: ["renderer:ssr"],
+    },
+    {
+        macro: "BBLITE_RENDERER_VOLUMETRIC_FOG",
+        anyOf: ["renderer:volumetric-fog"],
+    },
     // A canvas resize rebuilds each registered scene's task targets.
     {
         macro: "BBLITE_COLOR_TEXTURE_IDENTITY",

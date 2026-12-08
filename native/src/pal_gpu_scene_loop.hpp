@@ -108,15 +108,16 @@ inline void prepare_scene_draw_pipeline(
     case upstream::RenderMaterialKind::standard: {
         const auto variant = standard_variant_for_draw(scene, engine, draw, ctx.shader);
         if (variant == npos)
-            throw std::runtime_error("Startup Standard draw has no composed variant.");
+            throw std::runtime_error("Startup Standard draw has no composed variant: " +
+                                     standard_variant_request(scene, engine, draw));
         prepare_standard(prepare, variant);
         break;
     }
 #endif
 #if BBLITE_NODE_VARIANTS > 0
     case upstream::RenderMaterialKind::node: {
-        const bool caster =
-            !ctx.geometry && ctx.material && (ctx.material->esm_shadow || ctx.material->no_color);
+        const pal::NodeCasterKind caster =
+            ctx.geometry ? pal::NodeCasterKind::none : pal::node_caster_kind(ctx.material);
         std::size_t geometry_variant = pal::no_node_geometry_variant;
 #if BBLITE_NODE_GEOMETRY_VARIANTS > 0
         if (ctx.geometry)

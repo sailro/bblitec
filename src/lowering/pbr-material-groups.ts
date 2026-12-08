@@ -752,28 +752,33 @@ function lowerPbrLazyCaps(
           )
         : "";
     const caps = context.functionDeclaration(module, "_lazyPbrCaps");
-    const [material, absent, features, returned, ...rest] =
+    context.assertExpressionShape(
+        context.variableInitializer(caps.file, "peekFeatures"),
+        "(mat: PbrMaterialProps): MaterialRenderFeatures => (mat._renderFeatures as MaterialRenderFeatures | undefined) ?? _computePbrMaterialFeatures(mat)",
+        "PBR feature peek",
+    );
+    const [material, absent, returned, ...rest] =
         caps.declaration.body!.statements;
-    if (!material || !absent || !features || !returned || rest.length)
+    if (!material || !absent || !returned || rest.length)
         context.contractError(
             caps.declaration,
             "Expected the PBR lazy-capability read.",
         );
     context.assertStatementShapes(
         caps.declaration.body!,
-        [material, absent, features],
+        [material, absent],
         `const mat = mesh.material as PbrMaterialProps | null;
-         if (!mat) { return 0; }
-         const features = ((mat._renderFeatures as MaterialRenderFeatures | undefined) ?? _computePbrMaterialFeatures(mat)).features;`,
-        "PBR lazy-capability material features",
+         if (!mat) { return 0; }`,
+        "PBR lazy-capability material guard",
     );
+    const featureRead = `static_cast<double>(pinned_pbr_material_features(*scene.engine, ${recordAt("scene.engine->meshes", "mesh")}.material))`;
     // Without composed PBR variants the feature read refuses. Keep the
     // pinned absent-material guard, then return that read directly: no
     // capability arithmetic can run after it, including under MSVC LTCG.
     const statements = pbrMaterials
         ? caps.declaration.body!.statements
-        : [material, absent, features];
-    const read = lowerPinnedBody(caps.file, statements, {
+        : [material, absent];
+    const loweredRead = lowerPinnedBody(caps.file, statements, {
         bindings: new Map<string, PinnedBinding>([
             [
                 "mat._gammaAlbedo",
@@ -795,6 +800,16 @@ function lowerPbrLazyCaps(
                     ),
             ],
         ]),
+        expression(node) {
+            if (
+                context.expressionMatchesShape(
+                    node,
+                    "peekFeatures(mat).features",
+                )
+            )
+                return featureRead;
+            return undefined;
+        },
         // The material record, and its _computePbrMaterialFeatures word from
         // the composition table.
         statement(statement, lowerer, indent) {
@@ -812,15 +827,6 @@ function lowerPbrLazyCaps(
                     `${indent}const auto* mat = pbr_mesh_material(scene, mesh);`,
                 ];
             }
-            if (statement === features) {
-                const featureRead = `static_cast<double>(pinned_pbr_material_features(*scene.engine, ${recordAt("scene.engine->meshes", "mesh")}.material))`;
-                if (!pbrMaterials) return [`${indent}return ${featureRead};`];
-                lowerer.bindLocal(variable.name, {
-                    cpp: "features",
-                    type: "scalar",
-                });
-                return [`${indent}const double features = ${featureRead};`];
-            }
             return undefined;
         },
         returnValue: (expression, numeric) =>
@@ -831,6 +837,9 @@ function lowerPbrLazyCaps(
                       "Expected the lazy-capability word.",
                   ),
     });
+    const read = pbrMaterials
+        ? loweredRead
+        : `${loweredRead}\n    return ${featureRead};`;
     const widening = context.functionDeclaration(module, "lazyCapsWidening");
     const neededBody = lowerNeededLightPath(context, module);
     const scanBody = lowerScanLightPaths(context, module);
@@ -1170,27 +1179,36 @@ function lowerPbrGroupUpdates(context: LoweringContext): string {
         "processMaterialSwaps",
     );
     const returned = swap.declaration.body!.statements.at(-1);
+    const returnedExpr =
+        returned && ts.isReturnStatement(returned) && returned.expression
+            ? context.unwrapExpression(returned.expression)
+            : undefined;
+    const drainImport =
+        returnedExpr &&
+        ts.isBinaryExpression(returnedExpr) &&
+        returnedExpr.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+        context.expressionMatchesShape(returnedExpr.left, "scene._swapDrain")
+            ? context.unwrapExpression(returnedExpr.right)
+            : undefined;
     if (
-        !returned ||
-        !ts.isReturnStatement(returned) ||
-        !returned.expression ||
-        !ts.isCallExpression(returned.expression) ||
-        !ts.isPropertyAccessExpression(returned.expression.expression) ||
-        returned.expression.expression.name.text !== "then"
+        !drainImport ||
+        !ts.isCallExpression(drainImport) ||
+        !ts.isPropertyAccessExpression(drainImport.expression) ||
+        drainImport.expression.name.text !== "then"
     )
         context.contractError(
             swap.declaration,
             "Expected the asynchronous first-build import continuation.",
         );
     context.assertExpressionShape(
-        returned.expression.expression.expression,
+        drainImport.expression.expression,
         'import("./scene-runtime-mesh-build.js")',
         "First-build module boundary",
     );
-    const continuation = returned.expression.arguments[0];
+    const continuation = drainImport.arguments[0];
     if (!continuation)
         context.contractError(
-            returned,
+            returned!,
             "Expected the first-build continuation.",
         );
     context.assertExpressionShape(
@@ -1343,7 +1361,7 @@ function lowerPbrGroupUpdates(context: LoweringContext): string {
                     if (
                         context.expressionMatchesShape(
                             statement.expression,
-                            "pending = runtimeBuild(scene, mesh, pending)",
+                            "pending = scene._swapDrain = runtimeBuild(scene, mesh, pending)",
                         )
                     )
                         return [
@@ -1352,16 +1370,7 @@ function lowerPbrGroupUpdates(context: LoweringContext): string {
                     if (
                         context.expressionMatchesShape(
                             statement.expression,
-                            "(firstBuilds ??= []).push(mesh)",
-                        )
-                    )
-                        return [
-                            `${indent}first_builds.push_back({mesh, std::nullopt});`,
-                        ];
-                    if (
-                        context.expressionMatchesShape(
-                            statement.expression,
-                            "(firstBuilds ??= []).push([mesh, mat])",
+                            "(firstBuilds ??= []).push([mesh, mat, mesh._renderableGen])",
                         )
                     )
                         return [
@@ -1857,7 +1866,7 @@ function lowerPbrRuntimeDispatch(context: LoweringContext): string {
     context.assertStatementShapes(
         thin.declaration,
         thin.declaration.body!.statements,
-        'return import("../scene/scene-runtime-mesh-build.js").then((module) => module.A(scene, material, mesh, pending)).catch((error) => console.error(error));',
+        'return import("../scene/scene-runtime-mesh-build.js").then((module) => module.A(scene, material, mesh, pending)).catch((error: unknown) => { if (_isRuntimeBuildLive(scene, mesh, material, generation)) { _reportRuntimeBuildError(scene, error); } });',
         "Runtime thin-instance group dispatch",
     );
     const moveBody = move.declaration.body!.statements;
@@ -2001,58 +2010,43 @@ function lowerPbrRuntimeDispatch(context: LoweringContext): string {
             },
         });
     const loop = c.declaration.body!.statements.find(ts.isForOfStatement);
-    if (!loop || !ts.isBlock(loop.statement))
+    if (
+        !loop ||
+        !ts.isBlock(loop.statement) ||
+        !ts.isVariableDeclarationList(loop.initializer)
+    )
         context.contractError(
             c.declaration,
             "Expected runtime build request traversal.",
         );
-    const dispatch = lowerPinnedBody(c.file, [loop], {
-        bindings: new Map<string, PinnedBinding>([
-            ["pair", { cpp: "pair", type: "bool" }],
-            ["mesh", { cpp: "mesh", type: "opaque" }],
-            ["meshes", collectionBinding("meshes")],
-        ]),
-        calls: new Map(),
-        statement(node, _numeric, indent) {
-            if (ts.isVariableStatement(node)) {
-                const variable = node.declarationList.declarations[0];
-                if (
-                    !variable ||
-                    !ts.isIdentifier(variable.name) ||
-                    !variable.initializer
-                )
-                    return undefined;
-                if (variable.name.text === "pair") {
-                    context.assertExpressionShape(
-                        variable.initializer,
-                        "Array.isArray(entry)",
-                        "Runtime captured material request",
-                    );
-                    return [
-                        `${indent}const bool pair = entry.material.has_value();`,
-                    ];
-                }
-                context.assertStatementShapes(
-                    node,
-                    [node],
-                    "const mesh = pair ? entry[0] : entry;",
-                    "Runtime build mesh identity",
-                );
-                return [`${indent}const auto mesh = entry.mesh;`];
-            }
-            if (ts.isExpressionStatement(node)) {
-                context.assertExpressionShape(
-                    node.expression,
-                    "chain = A(scene, pair ? entry[1] : mesh.material, mesh, chain)",
-                    "Runtime build dispatch order",
-                );
-                return [
-                    `${indent}queue_runtime_pbr_group(scene, pair ? *entry.material : ${recordAt("scene.engine->meshes", "mesh")}.material, mesh, pending);`,
-                ];
-            }
-            return undefined;
-        },
-    });
+    const requestBinding = loop.initializer.declarations[0]?.name;
+    if (
+        !requestBinding ||
+        !ts.isArrayBindingPattern(requestBinding) ||
+        requestBinding.elements
+            .map((element) =>
+                ts.isBindingElement(element) && ts.isIdentifier(element.name)
+                    ? element.name.text
+                    : "",
+            )
+            .join(",") !== "mesh,material"
+    )
+        context.contractError(
+            loop,
+            "Expected runtime build request [mesh, material] binding.",
+        );
+    context.assertExpressionShape(
+        loop.expression,
+        "requests",
+        "Runtime build request list",
+    );
+    context.assertStatementShapes(
+        loop,
+        loop.statement.statements,
+        "chain = A(scene, material, mesh, chain);",
+        "Runtime build dispatch order",
+    );
+    const dispatch = `    for (const auto& entry : meshes) {\n        const auto mesh = entry.mesh;\n        queue_runtime_pbr_group(scene, entry.material ? *entry.material : ${recordAt("scene.engine->meshes", "mesh")}.material, mesh, pending);\n    }`;
     // `hooks._n` is the full PBR group rebuild not yet dispatched: every PBR
     // request of one synchronous drain joins the first one's. The native drain
     // dispatches its whole batch at once, so that slot is "a full rebuild is

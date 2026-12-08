@@ -51,6 +51,7 @@ type RecordFieldAssignment = (
         | "color4"
         | "number"
         | "boolean"
+        | "string"
         /** A boolean any expression of that type computes where it is assigned. */
         | "condition"
         | "optional-boolean"
@@ -149,7 +150,7 @@ export interface MaterialRecordField {
      * answer (`materialSourceStoreCpp`), beside the writer's field.
      */
     readonly source?: string;
-    readonly value: "boolean" | "color3" | "number" | "number2";
+    readonly value: "boolean" | "color3" | "number" | "number2" | "string";
     readonly invert: boolean;
     /** The width of a pair's lanes. */
     readonly precision: "float" | "double";
@@ -174,7 +175,8 @@ export function materialRecordField(
         typeof found.field === "string"
             ? found.value === "boolean" ||
               found.value === "color3" ||
-              found.value === "number"
+              found.value === "number" ||
+              found.value === "string"
                 ? found.value
                 : undefined
             : found.value === "number2"
@@ -323,6 +325,15 @@ const recordFieldAssignments: readonly RecordFieldAssignment[] = [
         value: "boolean",
         simpleOnly: true,
         feature: "mesh:pickable",
+    },
+    {
+        kind: "material",
+        materialFamily: "any",
+        property: "name",
+        collection: "materials",
+        field: "name",
+        value: "string",
+        simpleOnly: true,
     },
     {
         kind: "material",

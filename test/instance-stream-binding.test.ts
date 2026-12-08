@@ -59,11 +59,21 @@ test("PBR feature keys and both backend stream bindings agree with pinned instan
         { hasInstances: true },
     );
     const bindStart = sdlDraw.indexOf("const bool instanced_draw =");
+    const deferStart = sdlDraw.indexOf("#if BBLITE_HAS_TAA", bindStart);
+    const vbStart = sdlDraw.indexOf(
+        "bind_composed_mesh_vertex_buffers(",
+        deferStart,
+    );
     const bindEnd = sdlDraw.indexOf(
         "const SDL_GPUBufferBinding pinned_index_binding",
-        bindStart,
+        vbStart,
     );
-    assert.ok(bindStart >= 0 && bindEnd > bindStart);
+    assert.ok(
+        bindStart >= 0 &&
+            deferStart > bindStart &&
+            vbStart > deferStart &&
+            bindEnd > vbStart,
+    );
     mkdirSync(join(output, "bblite/upstream"), { recursive: true });
     writeFileSync(
         join(output, "bblite/upstream/pinned_mesh_features.hpp"),
@@ -126,7 +136,7 @@ test("PBR feature keys and both backend stream bindings agree with pinned instan
             struct { MeshHandle mesh{0}; } item;
             const auto& pinned_record = engine.meshes[0];
             SDL_GPURenderPass* pass = nullptr;
-            ${sdlDraw.slice(bindStart, bindEnd)} }`,
+            ${sdlDraw.slice(bindStart, deferStart)}${sdlDraw.slice(vbStart, bindEnd)} }`,
             `void node_sdl_draw(const Engine& engine, const SdlMesh& mesh, const upstream::NodeVariantEntry& view) {
                 struct { struct { MeshHandle mesh{0}; } item; } draw; SDL_GPURenderPass* pass = nullptr;
                 ${nodeDraw.slice(nodeBindStart, nodeBindEnd)} }`,

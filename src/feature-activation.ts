@@ -600,6 +600,10 @@ const runtimeFeatureTable: Record<Feature, RuntimeFeatureEntry> = {
             "variant table",
         ],
     },
+    "export:gltf": {
+        provenance: "src/export-gltf/export-gltf.ts",
+        consumers: CMAKE,
+    },
     "loader:babylon": {
         provenance: "src/loader-babylon/load-babylon.ts",
         consumers: CMAKE,
@@ -608,6 +612,11 @@ const runtimeFeatureTable: Record<Feature, RuntimeFeatureEntry> = {
         provenance:
             "src/loader-gltf/load-gltf.ts + " +
             "src/loader-gltf/gltf-glb-parser.ts",
+        consumers: CMAKE,
+    },
+    "loader:gltf-runtime": {
+        provenance:
+            "src/loader-gltf/load-gltf.ts#loadGltf (runtime Blob/ArrayBuffer)",
         consumers: CMAKE,
     },
     "loader:gltf-variants": {
@@ -1291,6 +1300,11 @@ const runtimeFeatureTable: Record<Feature, RuntimeFeatureEntry> = {
             "src/material/standard/set-std-bump.ts + fragments/normal-map-fragment.ts",
         consumers: CMAKE,
     },
+    "material:standard-soft-transparent-shadow": {
+        provenance:
+            "src/material/standard/set-std-soft-transparent-shadow.ts + fragments/std-soft-transparent-shadow-fragment.ts",
+        consumers: ["variant table"],
+    },
     "material:ubo-dirty": {
         provenance: "src/material/material-dirty.ts markMaterialUboDirty",
         consumers: CMAKE,
@@ -1722,6 +1736,60 @@ const runtimeFeatureTable: Record<Feature, RuntimeFeatureEntry> = {
         provenance:
             "src/frame-graph/depth-resolve-task.ts createDepthResolveTask",
         consumers: CMAKE,
+    },
+    "renderer:depth-pyramid": {
+        provenance:
+            "src/frame-graph/depth-pyramid.ts createDepthPyramid/createDepthPyramidTask",
+        consumers: CMAKE,
+    },
+    "texture:prefilter-cube": {
+        provenance:
+            "src/texture/prefilter-cube-texture.ts prefilterCubeTexture",
+        consumers: CMAKE,
+    },
+    "renderer:ssr": {
+        provenance:
+            "src/post-process/screen-space-reflections.ts createScreenSpaceReflectionTask",
+        consumers: CMAKE,
+    },
+    "renderer:volumetric-fog": {
+        provenance: "src/volumetric-fog/volumetric-fog.ts enableVolumetricFog",
+        consumers: ["features.cmake", "render_capabilities.hpp"],
+    },
+    "renderer:volumetric-fog-self-shadow": {
+        provenance:
+            "src/volumetric-fog/volumetric-fog-self-shadow.ts enableVolumetricFogSelfShadowing",
+        consumers: INVENTORY,
+    },
+    "renderer:volumetric-fog-volumes": {
+        provenance:
+            "src/volumetric-fog/volumetric-fog-volumes.ts enableVolumetricFogVolumes",
+        consumers: INVENTORY,
+    },
+    "renderer:volumetric-fog-lights": {
+        provenance:
+            "src/volumetric-fog/volumetric-fog-lights.ts enableVolumetricFogLights",
+        consumers: INVENTORY,
+    },
+    "renderer:volumetric-fog-clustered": {
+        provenance:
+            "src/volumetric-fog/volumetric-fog-clustered.ts enableVolumetricFogClusteredLights",
+        consumers: INVENTORY,
+    },
+    "renderer:volumetric-fog-transparency": {
+        provenance:
+            "src/volumetric-fog/volumetric-fog-transparent.ts enableVolumetricFogTransparency",
+        consumers: INVENTORY,
+    },
+    "shadow:pcf-receiver-plane-bias": {
+        provenance:
+            "src/shadow/pcf-receiver-plane-bias.ts enablePcfReceiverPlaneBias",
+        consumers: INVENTORY,
+    },
+    "material:standard-linear": {
+        provenance:
+            "src/material/standard/std-linear-output.ts enableLinearStandardMaterials",
+        consumers: ["variant table"],
     },
     "frame-graph:color-texture-identity": {
         provenance:

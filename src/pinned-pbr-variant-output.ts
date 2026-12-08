@@ -49,9 +49,14 @@ interface PinnedVariantSelector {
     lightMode: 0 | 1 | 2;
     singleLightType: string;
     toneMapping: boolean;
+    /** Whether the arm carries `PBR_HAS_ENV`; absent unless both states compose. */
+    environment?: boolean;
     /** The scene's area lighting (`rectAreaLightingModes` index); absent in a
      *  program that never enables area lighting. */
     areaLighting?: number;
+    /** Active shadow-filter signature (`shadowFilterSignature`) when a scene
+     *  swaps receiver filters at runtime; absent for single-filter scenes. */
+    shadowFilter?: number;
     /** The geometry-output task the MRT variant draws in; absent for the
      *  colour passes. */
     geometryTask?: number;
@@ -123,8 +128,14 @@ export function writePinnedPbrVariants(
             lightMode: variant.lightMode,
             singleLightType: variant.singleLightType,
             toneMapping: variant.toneMapping,
+            ...(variant.environment !== undefined
+                ? { environment: variant.environment }
+                : {}),
             ...(variant.areaLighting !== undefined
                 ? { areaLighting: variant.areaLighting }
+                : {}),
+            ...(variant.shadowFilter !== undefined
+                ? { shadowFilter: variant.shadowFilter }
                 : {}),
             ...(variant.geometryTask !== undefined
                 ? { geometryTask: variant.geometryTask }

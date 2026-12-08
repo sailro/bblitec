@@ -1491,7 +1491,10 @@ TaskHandle create_screen_space_task(
                 "composition must be a string.",
             );
         }
-        if ((composition === "none") !== (composed.composite === null)) {
+        if (
+            (composition === "none" || composition === "accumulate") !==
+            (composed.composite === null)
+        ) {
             throw new Error(
                 `Pinned ${composed.intrinsic} composed ${
                     composed.composite ? "a" : "no"
@@ -1762,17 +1765,25 @@ class FrameWalker {
             recordCalls: new Map([["getCameraPosition", ["x", "y", "z"]]]),
             returnValue: (expression: ts.Expression | undefined) => {
                 if (
-                    !isOneOfSources(expression, [
+                    isOneOfSources(expression, [
                         "composite?.execute?.() ?? 0",
                         "draws + (composite?.execute?.() ?? 0)",
                     ])
                 ) {
-                    return this.context.contractError(
-                        expression ?? this.file,
-                        "Expected execute to return the composite's draw count.",
-                    );
+                    return "decision";
                 }
-                return "decision";
+                if (
+                    isOneOfSources(expression, [
+                        "executeComposite()",
+                        "draws + executeComposite() + (accumulatePass?._execute(task.intensity) ?? 0)",
+                    ])
+                ) {
+                    return "(screen_space_refresh_composite(record, task), decision)";
+                }
+                return this.context.contractError(
+                    expression ?? this.file,
+                    "Expected execute to return the composite's draw count.",
+                );
             },
         };
     }

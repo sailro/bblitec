@@ -195,9 +195,10 @@ inline UiSnapshotSurface filter_ui_snapshot(const UiSnapshotSurface& source,
 }
 
 struct UiFrameCheckpoint {
-    std::size_t vertices, indices, textures, draws, backdrops, composites, operations,
-        bounded_layers;
-    std::uint32_t layer_count;
+    std::size_t vertices = 0, indices = 0, textures = 0, draws = 0, backdrops = 0, composites = 0,
+                operations = 0, bounded_layers = 0;
+    std::uint32_t layer_count = 0;
+    UiFrameCheckpoint() = default;
     explicit UiFrameCheckpoint(const UiRenderFrame& frame)
         : vertices(frame.vertices.size()), indices(frame.indices.size()),
           textures(frame.textures.size()), draws(frame.draws.size()),

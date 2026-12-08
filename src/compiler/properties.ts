@@ -1121,6 +1121,12 @@ function buildPropertyRules(): readonly PropertyRule[] {
             nativeOptionalScalar: "bool",
         },
         {
+            owner: "task",
+            property: "enabled",
+            value: "boolean",
+            record: ["frame_tasks", "render_enabled"],
+        },
+        {
             owner: "compute-task",
             property: "executionEnabled",
             value: "boolean",
@@ -1726,6 +1732,11 @@ function buildPropertyRules(): readonly PropertyRule[] {
             property: "ortho",
             value: "camera-ortho",
             retag: true,
+            engineRead: {
+                cpp: (camera, engine) =>
+                    `(${recordAt(`${engine}.cameras`, camera)}.orthographic ? bbl::ir::box_engine<bbl::CameraHandle>(${camera}) : bbl::ir::Value())`,
+                value: true,
+            },
         },
         {
             // `set.systems` is the pin's own array, and the element access that
@@ -1860,6 +1871,17 @@ function buildPropertyRules(): readonly PropertyRule[] {
             optionalHandle: true,
         },
         {
+            owner: "mesh",
+            property: "morphTargets",
+            value: "morph-targets",
+            optionalHandle: true,
+            engineRead: {
+                cpp: (mesh, engine) =>
+                    `bbl::mesh_morph_targets(${engine}, ${mesh})`,
+                handle: "morph-targets",
+            },
+        },
+        {
             owner: "material",
             property: "_shadowCasterMaterial",
             value: "material",
@@ -1950,6 +1972,7 @@ function buildPropertyRules(): readonly PropertyRule[] {
             [
                 ["baseColorFactor", "base_color_factor"],
                 ["diffuseColor", "diffuse_color"],
+                ["specularColor", "specular_color"],
             ] as const
         ).map(([property, slot]): PropertyRead => ({
             owner: "material",
@@ -1963,13 +1986,19 @@ function buildPropertyRules(): readonly PropertyRule[] {
             helperTakesEngine: true,
             helperArgument: `bbl::MaterialColorSlot::${slot}`,
             helperReturnsFreshData: true,
-            ...(property === "diffuseColor"
+            ...(property === "diffuseColor" || property === "specularColor"
                 ? {
                       knownPresent: (owner: Value) =>
                           owner.standardMaterial === true,
                   }
                 : {}),
         })),
+        {
+            owner: "material",
+            property: "alpha",
+            value: "number",
+            record: ["materials", "alpha"],
+        },
         {
             owner: "material",
             property: "diffuseTexture",
@@ -2268,6 +2297,12 @@ function buildPropertyRules(): readonly PropertyRule[] {
             value: "data",
             dataType: { kind: "string" },
             record: ["meshes", "name"],
+        },
+        {
+            owner: "mesh",
+            property: "hasVertexAlpha",
+            value: "boolean",
+            record: ["meshes", "has_vertex_alpha"],
         },
         {
             // TransformNode is the pin's SceneNode alias and carries the factory name
@@ -2886,6 +2921,16 @@ function buildPropertyRules(): readonly PropertyRule[] {
                 primitive: "number",
             },
         })),
+        {
+            owner: "texture",
+            property: "invertY",
+            value: "boolean",
+            engineRead: {
+                cpp: (texture) =>
+                    `std::visit([](const auto& t) -> bool { using T = std::decay_t<decltype(t)>; if constexpr (std::is_same_v<T, bbl::FileTexture>) return t.data.uv_invert_y; else if constexpr (std::is_same_v<T, bbl::PixelsTexture> || std::is_same_v<T, bbl::SolidTexture> || std::is_same_v<T, bbl::RenderTexture>) return t.uv_invert_y; else return false; }, ${texture})`,
+                primitive: "boolean",
+            },
+        },
         // A scene node's transform lane read whole (`SCENE_NODE_TRANSFORMS`).
         ...SCENE_NODE_TRANSFORMS.map((transform): PropertyRead => ({
             owner: "scene-node",

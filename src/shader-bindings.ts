@@ -121,11 +121,30 @@ export function demotableUniformBlocks(wgsl: string): string[] {
             "meshOpacity",
             // The Standard parallax extension's block, likewise.
             "parallaxParams",
+            // Volumetric fog surface extensions & compute blocks that can push
+            // a fragment or compute stage past SDL_GPU's 4-uniform-buffer cap.
+            "fogSelfShadowSpace",
+            "fogParams",
+            "fogControl",
+            "fogLights",
+            "fogVolumes",
+            "fogClusterParams",
+            "fogClusterControl",
+            "fogShadowStyle",
+            "fogEnvironmentSh",
+            "fogColorUniforms",
+            "fogEmissionUniforms",
+            "fogRay",
+            "fogShadowInfo",
         ].filter((name) => blocks.includes(name)),
         // The shadow receivers' per-light blocks: `shadowInfo_<light>` and
-        // `csmInfo_<light>`, as `createShadowFragment` names them.
+        // `csmInfo_<light>`, as `createShadowFragment` names them, plus
+        // volumetric fog shadow blocks (`fogShadowInfo_fog*`, `csmInfo_fog*`).
         ...blocks.filter(
-            (name) => shadowBindingSlotOrNull(name)?.role === "info",
+            (name) =>
+                shadowBindingSlotOrNull(name)?.role === "info" ||
+                name.startsWith("fogShadowInfo_") ||
+                name.startsWith("csmInfo_fog"),
         ),
     ];
 }

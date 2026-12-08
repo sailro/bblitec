@@ -702,6 +702,7 @@ interface VariantBinding {
         | "texture2dUint"
         | "textureCube"
         | "textureCubeArray"
+        | "texture3d"
         // A layered float texture sampled through a filtering sampler: the
         // rect-area emission array.
         | "texture2dArray"
@@ -827,6 +828,8 @@ function textureBindingKind(
             return "textureCube";
         case "texture_cube_array<f32>":
             return "textureCubeArray";
+        case "texture_3d<f32>":
+            return "texture3d";
         // A cascaded receiver's map: the same depth sample type as
         // `texture_depth_2d`, bound through a layered view whose layer the
         // fragment selects per cascade.
@@ -1443,6 +1446,10 @@ export function pinnedSharedVariantDecls(
         "src/material/mesh-features.ts",
         "MSH_HAS_SKELETON",
     );
+    const morphTargetsBit = context.pinnedNumber(
+        "src/material/mesh-features.ts",
+        "MSH_HAS_MORPH_TARGETS",
+    );
     return `// ${provenance}
 #pragma once
 
@@ -1471,6 +1478,8 @@ inline constexpr std::uint32_t pinned_msh_vat =
     ${vatBit}u;
 inline constexpr std::uint32_t pinned_msh_has_skeleton =
     ${skeletonBit}u;
+inline constexpr std::uint32_t pinned_msh_has_morph_targets =
+    ${morphTargetsBit}u;
 
 
 enum class PinnedBindingKind {
@@ -1482,7 +1491,8 @@ enum class PinnedBindingKind {
     // sample type WebGPU names Uint rather than UnfilterableFloat.
     texture2dUint,
     textureCube,
-    textureCubeArray,${
+    textureCubeArray,
+    texture3d,${
         textureArrays
             ? `
     // A layered float texture sampled through a filtering sampler: the
@@ -1583,6 +1593,19 @@ export function pbrMaterialBlendsCpp(context: LoweringContext): string {
 }`;
 }
 
+export interface RuntimeGltfPbrProfile {
+    readonly baseColorFactor: boolean;
+    readonly uvTransform: boolean;
+    readonly normalTexture: boolean;
+    readonly occlusionTexture: boolean;
+    readonly emissiveTexture: boolean;
+    readonly alphaBlend: boolean;
+    readonly alphaCutoff: boolean;
+    readonly doubleSided: boolean;
+    readonly unlit: boolean;
+    readonly row: number;
+}
+
 export function pinnedPbrVariantsHeader(
     context: LoweringContext,
     sceneUniformsWgsl: string,
@@ -1604,13 +1627,24 @@ export function pinnedPbrVariantsHeader(
     // The fragment declaring the shared mesh mirror
     // (`widestMeshUniformsFragment` over every composed family).
     meshFragmentWgsl: string = variants[0]!.fragmentWgsl,
+    runtimeGltfProfiles: readonly RuntimeGltfPbrProfile[] = [],
 ): CppModule {
     const cpp = new CppDefinitions();
     const blocks: string[] = [];
     const table: string[] = [];
     // Filled as the variants are emitted, so the indices match the table order.
     const selectors: string[] = [];
+    const environmentKeyed = variants.some((variant) =>
+        variant.selectors.some(
+            (selector) => selector.environment !== undefined,
+        ),
+    );
     const areaKeyed = rectAreaLightings !== undefined;
+    const shadowFilterKeyed = variants.some((variant) =>
+        variant.selectors.some(
+            (selector) => selector.shadowFilter !== undefined,
+        ),
+    );
     const areaRefusals: string[] = [];
     const pbrShadowRows: string[] = [];
     const bindingRows: string[] = [];
@@ -1910,8 +1944,7 @@ export function pinnedPbrVariantsHeader(
                 `struct ${name}MaterialUniforms {\n${members}\n};\n` +
                 `static_assert(\n` +
                 `    sizeof(${name}MaterialUniforms) == ${totalBytes},\n` +
-                `    "${variant.fragmentKey} material UBO must be the pin's ` +
-                `${totalBytes} bytes.");\n` +
+                `    ${JSON.stringify(`${variant.fragmentKey} material UBO must be the pin's ${totalBytes} bytes.`)});\n` +
                 mirroredVariant.asserts +
                 writer +
                 (lowered.length > 0 ? `\n\n${lowered.join("\n\n")}` : ""),
@@ -1928,7 +1961,13 @@ export function pinnedPbrVariantsHeader(
                     `${selector.lightMode}, ` +
                     `"${selector.singleLightType}", ` +
                     `${selector.toneMapping ? "true" : "false"}, ` +
+                    (environmentKeyed
+                        ? `${selector.environment ? "true" : "false"}, `
+                        : "") +
                     (areaKeyed ? `${areaLightingKey(selector)}u, ` : "") +
+                    (shadowFilterKeyed
+                        ? `${selector.shadowFilter ?? 0}u, `
+                        : "") +
                     `${
                         selector.geometryTask ??
                         "std::numeric_limits<std::size_t>::max()"
@@ -2010,7 +2049,7 @@ export function pinnedPbrVariantsHeader(
             variant.fragmentWgsl,
         );
         table.push(
-            `    {"${variant.fragmentKey}", "${variant.vertex}", ` +
+            `    {${JSON.stringify(variant.fragmentKey)}, "${variant.vertex}", ` +
                 `"${variant.fragment}", ${totalBytes}, ` +
                 `${variantBindings(variant.vertexWgsl, variant.fragmentWgsl, 1, true).some((binding) => binding.binding === 1 && binding.vertex) ? "true" : "false"}, ` +
                 `${bindingRows.length}, ${bindings.length}, ` +
@@ -2198,10 +2237,22 @@ struct PbrVariantSelector {
     std::uint32_t light_mode;
     std::string_view single_light_type;
     bool tone_mapping;${
+        environmentKeyed
+            ? `
+    /** Whether this arm carries \`PBR_HAS_ENV\` (\`scene.environment.has_irradiance\`). */
+    bool environment;`
+            : ""
+    }${
         areaKeyed
             ? `
     /** The scene's area lighting (\`scene_rect_area_lighting\`). */
     std::uint32_t area_lighting;`
+            : ""
+    }${
+        shadowFilterKeyed
+            ? `
+    /** Active receiver shadow-filter signature across \`scene.lights\`. */
+    std::uint32_t shadow_filter;`
             : ""
     }
     /** The geometry-output task an MRT variant draws in, npos for the
@@ -2261,6 +2312,21 @@ struct PbrMaterialStateRow {
     std::uint32_t row = 0;
 };
 ${cpp.table("PbrMaterialStateRow", "pbr_material_state_rows", materialStateRows.length, materialStateRows.map((state) => `    {${state.sourceRow}u, ${state.blend}, ${state.pluginSignature}u, ${state.baseColorFactorWritten}, ${state.bentNormalTexture ?? "std::nullopt"}, ${state.parallaxOcclusion ?? "std::nullopt"}, ${state.row}u},`).join("\n"))}
+
+/** Composed PBR rows for runtime-loaded glTF materials (\`loader:gltf-runtime\`). */
+struct RuntimeGltfPbrProfile {
+    bool base_color_factor = false;
+    bool uv_transform = false;
+    bool normal_texture = false;
+    bool occlusion_texture = false;
+    bool emissive_texture = false;
+    bool alpha_blend = false;
+    bool alpha_cutoff = false;
+    bool double_sided = false;
+    bool unlit = false;
+    std::uint32_t row = 0;
+};
+${cpp.table("RuntimeGltfPbrProfile", "pbr_runtime_gltf_profiles", runtimeGltfProfiles.length, runtimeGltfProfiles.map((profile) => `    {${profile.baseColorFactor}, ${profile.uvTransform}, ${profile.normalTexture}, ${profile.occlusionTexture}, ${profile.emissiveTexture}, ${profile.alphaBlend}, ${profile.alphaCutoff}, ${profile.doubleSided}, ${profile.unlit}, ${profile.row}u},`).join("\n"))}
 
 ${pbrMaterialBlendsCpp(context)}
 
@@ -2340,8 +2406,10 @@ inline std::size_t pbr_variant_for(
     std::uint32_t mesh_features,
     std::uint32_t light_mode,
     std::string_view single_light_type,
-    bool tone_mapping,${areaKeyed ? "\n    std::uint32_t area_lighting," : ""}
-    std::size_t geometry_task = std::numeric_limits<std::size_t>::max()) {
+    bool tone_mapping,
+    bool has_environment,${areaKeyed ? "\n    std::uint32_t area_lighting," : ""}
+    std::size_t geometry_task = std::numeric_limits<std::size_t>::max(),
+    std::uint32_t shadow_filter = 0u) {${environmentKeyed ? "" : "\n    static_cast<void>(has_environment);"}${shadowFilterKeyed ? "" : "\n    static_cast<void>(shadow_filter);"}
     for (const PbrVariantSelector& selector : pbr_variant_selectors) {
         if (
             selector.material_index == material_index &&
@@ -2349,7 +2417,7 @@ inline std::size_t pbr_variant_for(
             selector.mesh_features == mesh_features &&
             selector.light_mode == light_mode &&
             selector.single_light_type == single_light_type &&
-            selector.tone_mapping == tone_mapping &&${areaKeyed ? "\n            selector.area_lighting == area_lighting &&" : ""}
+            selector.tone_mapping == tone_mapping &&${environmentKeyed ? "\n            selector.environment == has_environment &&" : ""}${areaKeyed ? "\n            selector.area_lighting == area_lighting &&" : ""}${shadowFilterKeyed ? "\n            selector.shadow_filter == shadow_filter &&" : ""}
             selector.geometry_task == geometry_task) {
             return selector.variant;
         }
@@ -2783,6 +2851,17 @@ const GEOMETRY_VELOCITY_TEXTURES: ReadonlySet<string> = new Set([
     "previousBoneSampler",
 ]);
 
+/**
+ * Volumetric fog PBR task-extension bindings served directly by each backend's
+ * volumetric fog driver (`pal_*_scene_volumetric_fog.cpp`).
+ */
+const VOLUMETRIC_FOG_SURFACE_TEXTURES: ReadonlySet<string> = new Set([
+    "fogSelfShadowVolume",
+    "fogSelfShadowSampler",
+    "integrated",
+    "integratedSampler",
+]);
+
 export function materialTextureSlotsHeader(
     features: MaterialTextureSlotFeatures,
     variants: readonly {
@@ -2823,7 +2902,8 @@ export function materialTextureSlotsHeader(
             if (
                 !served.has(binding.name) &&
                 !pluginBindings.has(binding.name) &&
-                !GEOMETRY_VELOCITY_TEXTURES.has(binding.name)
+                !GEOMETRY_VELOCITY_TEXTURES.has(binding.name) &&
+                !VOLUMETRIC_FOG_SURFACE_TEXTURES.has(binding.name)
             )
                 unserved.add(binding.name);
         }
@@ -3374,7 +3454,7 @@ export function pinnedStandardVariantsHeader(
             variant.fragmentWgsl,
         );
         table.push(
-            `    {"${variant.fragmentKey}", "${variant.vertex}", ` +
+            `    {${JSON.stringify(variant.fragmentKey)}, "${variant.vertex}", ` +
                 // Unsigned: bit 31 is negative in JavaScript.
                 `"${variant.fragment}", ${variant.features >>> 0}u, ` +
                 `${variant.meshFeatures}, ` +

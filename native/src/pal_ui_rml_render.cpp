@@ -410,9 +410,15 @@ void UiRenderRecorder::RenderGeometry(Rml::CompiledGeometryHandle handle, Rml::V
     }
 
     std::uint64_t texture_id = 0;
+    bool draw_nearest = nearest_sampling;
     if (texture_handle) {
         const Texture& texture = *reinterpret_cast<const Texture*>(texture_handle);
         texture_id = texture.id;
+#if BBLITE_WORKERS
+        if (texture.external_canvas != invalid_handle &&
+            nearest_external_canvases.contains(texture.external_canvas))
+            draw_nearest = true;
+#endif
         if (std::none_of(
                 frame.textures.begin(), frame.textures.end(),
                 [texture_id](const UiRenderTexture& entry) { return entry.id == texture_id; })) {
@@ -428,7 +434,7 @@ void UiRenderRecorder::RenderGeometry(Rml::CompiledGeometryHandle handle, Rml::V
     frame.draws.push_back(UiRenderDraw{
         first_index, static_cast<std::uint32_t>(frame.indices.size()) - first_index, texture_id,
         region.Left(), region.Top(), static_cast<std::uint32_t>(std::max(0, region.Width())),
-        static_cast<std::uint32_t>(std::max(0, region.Height())), nearest_sampling,
+        static_cast<std::uint32_t>(std::max(0, region.Height())), draw_nearest,
         layers.empty() ? 0 : layers.back().id});
 }
 
@@ -876,6 +882,23 @@ const UiRenderFrame& record_ui_rml_frame(UiRmlRuntime& runtime, std::uint32_t wi
     if (runtime.render_interface.letterboxed())
         runtime.render_interface.paint_letterbox(runtime.canvas_background());
     runtime.render_interface.occlude_until_painted(runtime.engine_canvas_occluders(width, height));
+#if BBLITE_WORKERS
+    std::unordered_set<std::uint32_t> nearest_canvases;
+    for (std::size_t index = 0;
+         index < runtime.projected_elements.size() && index < runtime.engine.ui_elements.size();
+         ++index) {
+        if (!runtime.engine.ui_elements[index].external_gpu_canvas)
+            continue;
+        if (Rml::Element* element = runtime.projected_elements[index].element) {
+            if (const Rml::Property* prop = element->GetProperty("image-rendering")) {
+                // Registered keyword order: 0=auto, 1=smooth, 2=crisp-edges, 3=pixelated.
+                if (prop->Get<int>() >= 2)
+                    nearest_canvases.insert(static_cast<std::uint32_t>(index));
+            }
+        }
+    }
+    runtime.render_interface.set_nearest_external_canvases(std::move(nearest_canvases));
+#endif
     runtime.canvas_render_ms = 0;
     runtime.context->Render();
     const double canvases_finished = started + runtime.canvas_render_ms;
@@ -922,8 +945,15 @@ const UiRenderFrame& record_ui_rml_frame(UiRmlRuntime& runtime, std::uint32_t wi
         if (focused.value < runtime.engine.ui_elements.size() &&
             runtime.engine.ui_elements[focused.value].tag == "canvas" &&
             focused.value < runtime.projected_elements.size() && !author_outline(focused)) {
-            auto* element = runtime.projected_elements[focused.value].element;
-            if (element) {
+            const auto& surface = runtime.engine.surface_canvas;
+            if (surface && focused == *surface) {
+                const auto page = runtime.render_interface.frame_bounds();
+                append_canvas_focus_outline(runtime.render_interface.frame,
+                                            UiClientRect{static_cast<double>(page.Left()),
+                                                         static_cast<double>(page.Top()),
+                                                         static_cast<double>(page.Width()),
+                                                         static_cast<double>(page.Height())});
+            } else if (auto* element = runtime.projected_elements[focused.value].element) {
                 const auto offset = element->GetAbsoluteOffset(Rml::BoxArea::Content);
                 const auto origin = runtime.render_interface.frame_bounds().Position();
                 append_canvas_focus_outline(

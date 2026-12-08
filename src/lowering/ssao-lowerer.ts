@@ -19,6 +19,7 @@ import ts from "typescript";
 import { CppDefinitions, type CppModule } from "../cpp-definitions.js";
 import { doubleLiteral, stringLiteral } from "../cpp-literals.js";
 import { jsToUint32Call } from "./pinned-operators.js";
+import type { PinnedCallSpelling } from "./pinned-numeric-lowerer.js";
 import type { SsaoTaskManifest } from "../compiler/types.js";
 import {
     InternTable,
@@ -27,8 +28,10 @@ import {
     SSAO_MODULE,
     SSAO_MOTION_MASK_MODULE,
     SSAO_PRUNING_MODULE,
+    SSAO_TAA_MODULE,
     SSAO_TEMPORAL_MODULE,
     SSAO_XEGTAO_GPU_MODULE,
+    TAA_GEOMETRY_MODULE,
     type ComposedSsaoTask,
     type SsaoPassPlan,
     type SsaoProgramPlan,
@@ -176,11 +179,6 @@ const TEMPORAL_STATE: readonly {
         name: "quality",
         initializer: "task.quality",
         binding: { cpp: "task.state.quality", type: "string" },
-    },
-    {
-        name: "viewChanged",
-        initializer: "true",
-        binding: { cpp: "task.state.view_changed", type: "bool" },
     },
 ];
 
@@ -971,6 +969,8 @@ ${this.temporalPrepare()}
 
 ${this.temporalExecute()}
 
+${this.taaSupport()}
+
 } // namespace
 
 ${this.resetTemporal()}
@@ -1367,6 +1367,11 @@ ${this.tasks.map((task) => this.taskFactory(task)).join("\n\n")}
                 mutable: true,
             });
         }
+        bindings.set("viewProjection", {
+            cpp: "task.state.view_projection",
+            type: "f32",
+            mutable: true,
+        });
         return bindings;
     }
 
@@ -1386,6 +1391,19 @@ ${this.tasks.map((task) => this.taskFactory(task)).join("\n\n")}
             );
         }
         assertClosureLet(this.context, initialize, "owner", "null");
+        const viewProjection = this.context.findNodes(
+            initialize.body!,
+            (node): node is ts.VariableDeclaration =>
+                ts.isVariableDeclaration(node) &&
+                ts.isIdentifier(node.name) &&
+                node.name.text === "viewProjection",
+        );
+        if (viewProjection.length !== 1 || viewProjection[0]!.initializer) {
+            this.context.contractError(
+                initialize,
+                "Expected uninitialized temporal 'viewProjection' state.",
+            );
+        }
     }
 
     /** The `reset` arrow the filter installs and every reset site calls. */
@@ -1431,7 +1449,7 @@ ${body}
             if (
                 sameSource(
                     expression,
-                    "owner = createXegtaoTemporalGpu(gpu, velocityView, !!velocity, previousDepth)",
+                    "owner = createXegtaoTemporalGpu(gpu, velocityView, !!velocity, previousDepth, settings._temporalShader)",
                 )
             ) {
                 // The owner binds its sources at creation (`bindXegtaoTemporalGpu`).
@@ -1649,8 +1667,256 @@ ${body}
             returnValue: () => "",
         });
         return `// ${this.context.provenance(SSAO_TEMPORAL_MODULE, "initializeSsaoTemporal", "its filter's execute")}
-void ssao_temporal_execute(SsaoTaskOptions& task, const CameraRecord& camera, const SsaoFrameInputs& inputs, SsaoFrameDecision& decision) {
+void ssao_temporal_execute(SsaoTaskOptions& task, SsaoFrameDecision& decision) {
 ${body}
+}`;
+    }
+
+    private taaSupport(): string {
+        const jitterProj = lowerPinnedFunction(
+            this.context,
+            TAA_GEOMETRY_MODULE,
+            "_jitterProjection",
+            [
+                {
+                    pinned: "data",
+                    kind: "f32Buffer",
+                    cpp: "data",
+                    cppType: "std::array<float, ssao_max_temporal_floats>",
+                    mutableRecord: true,
+                },
+                { pinned: "offset", kind: "number", cpp: "offset" },
+                { pinned: "x", kind: "number", cpp: "x" },
+                { pinned: "y", kind: "number", cpp: "y" },
+            ],
+            {
+                cppName: "ssao_taa_jitter_projection",
+                returns: "void",
+                calls: new Map(),
+            },
+        );
+        const jitterInv = lowerPinnedFunction(
+            this.context,
+            SSAO_TAA_MODULE,
+            "jitterInverse",
+            [
+                {
+                    pinned: "data",
+                    kind: "f32Buffer",
+                    cpp: "data",
+                    cppType: "std::array<float, ssao_max_temporal_floats>",
+                    mutableRecord: true,
+                },
+                { pinned: "offset", kind: "number", cpp: "offset" },
+                { pinned: "x", kind: "number", cpp: "x" },
+                { pinned: "y", kind: "number", cpp: "y" },
+            ],
+            {
+                cppName: "ssao_taa_jitter_inverse",
+                returns: "void",
+                calls: new Map(),
+            },
+        );
+        const { file, declaration: enabler } = this.context.functionDeclaration(
+            SSAO_TAA_MODULE,
+            "enableSsaoTaa",
+        );
+        const filterAssign = this.context
+            .findNodes(enabler, ts.isBinaryExpression)
+            .find(
+                (node) =>
+                    node.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+                    sameSource(node.left, "ao._filter"),
+            );
+        if (!filterAssign || !ts.isObjectLiteralExpression(filterAssign.right))
+            this.context.contractError(
+                enabler,
+                "Expected enableSsaoTaa to wrap ao._filter.",
+            );
+        const prepare = this.context.objectMethod(
+            filterAssign.right,
+            "prepare",
+        );
+        const execute = this.context.objectMethod(
+            filterAssign.right,
+            "execute",
+        );
+        const sharedBindings = new Map<string, PinnedBinding>([
+            ["x", { cpp: "task.state.taa_x", type: "scalar", mutable: true }],
+            ["y", { cpp: "task.state.taa_y", type: "scalar", mutable: true }],
+            [
+                "previousX",
+                {
+                    cpp: "task.state.taa_prev_x",
+                    type: "scalar",
+                    mutable: true,
+                },
+            ],
+            [
+                "previousY",
+                {
+                    cpp: "task.state.taa_prev_y",
+                    type: "scalar",
+                    mutable: true,
+                },
+            ],
+            [
+                "offsetX",
+                {
+                    cpp: "task.state.taa_saved_offset_x",
+                    type: "scalar",
+                    mutable: true,
+                },
+            ],
+            [
+                "offsetY",
+                {
+                    cpp: "task.state.taa_saved_offset_y",
+                    type: "scalar",
+                    mutable: true,
+                },
+            ],
+            [
+                "params.offsetX",
+                { cpp: "params.offset_x", type: "scalar", mutable: true },
+            ],
+            [
+                "params.offsetY",
+                { cpp: "params.offset_y", type: "scalar", mutable: true },
+            ],
+            ["params.tanX", { cpp: "params.tan_x", type: "scalar" }],
+            ["params.tanY", { cpp: "params.tan_y", type: "scalar" }],
+            [
+                "settings.enabled",
+                { cpp: "task.temporal.enabled", type: "bool" },
+            ],
+            ["owner", { cpp: "true", type: "bool" }],
+            [
+                "owner.data",
+                { cpp: "task.state.owner.data", type: "f32", mutable: true },
+            ],
+            [
+                "data",
+                { cpp: "task.state.owner.data", type: "f32", mutable: true },
+            ],
+            ["sample.x", { cpp: "sample.x", type: "scalar" }],
+            ["sample.y", { cpp: "sample.y", type: "scalar" }],
+        ]);
+        const taaCalls = new Map<string, PinnedCallSpelling>([
+            [
+                "_jitterProjection",
+                (args) => `ssao_taa_jitter_projection(${args.join(", ")})`,
+            ],
+            [
+                "jitterInverse",
+                (args) => `ssao_taa_jitter_inverse(${args.join(", ")})`,
+            ],
+        ]);
+        const prepareBody = lowerPinnedBody(file, prepare.body.statements, {
+            bindings: sharedBindings,
+            calls: taaCalls,
+            returnValue: () => "",
+            statement: (node, _lowerer, indent) => {
+                if (
+                    ts.isVariableStatement(node) &&
+                    node.declarationList.declarations.length === 1
+                ) {
+                    const decl = node.declarationList.declarations[0]!;
+                    if (
+                        ts.isIdentifier(decl.name) &&
+                        decl.name.text === "sample" &&
+                        decl.initializer &&
+                        sameSource(decl.initializer, "geometry._taaSample")
+                    ) {
+                        return [
+                            `${indent}const FrameTaskRecord& geometry_record = handle_at(engine.frame_tasks, task.taa_geometry);`,
+                            `${indent}const FrameTaskRecord& taa_record = handle_at(engine.frame_tasks, task.taa_task);`,
+                            `${indent}const GeometryTaaSample& sample = geometry_record.geometry.taa_sample;`,
+                        ];
+                    }
+                    if (
+                        ts.isIdentifier(decl.name) &&
+                        decl.name.text === "data" &&
+                        decl.initializer &&
+                        sameSource(decl.initializer, "owner.data")
+                    ) {
+                        return [];
+                    }
+                }
+                if (ts.isIfStatement(node)) {
+                    const test = node.expression.getText(file);
+                    if (test.includes("geometry.executionEnabled")) {
+                        return [
+                            `${indent}if (!frame_task_executes(geometry_record) || (frame_task_executes(taa_record) && (!sample.active || sample.frame != engine.frame_encoder_id || sample.taa != task.taa_task))) {`,
+                            `${indent}    throw std::runtime_error("#1453");`,
+                            `${indent}}`,
+                        ];
+                    }
+                    if (test.includes("ao.normalTexture")) {
+                        return [];
+                    }
+                    if (test.includes("color._config.cam")) {
+                        return [];
+                    }
+                }
+                if (ts.isExpressionStatement(node)) {
+                    const expr = node.expression;
+                    if (sameSource(expr, "filter.prepare(gpu, parameters)")) {
+                        return [
+                            `${indent}ssao_temporal_prepare(task, camera, inputs, params);`,
+                        ];
+                    }
+                    if (sameSource(expr, "params = parameters")) {
+                        return [];
+                    }
+                    if (
+                        ts.isBinaryExpression(expr) &&
+                        expr.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+                        ts.isIdentifier(expr.left) &&
+                        (expr.left.text === "x" || expr.left.text === "y")
+                    ) {
+                        const axis = expr.left.text;
+                        return [
+                            `${indent}task.state.taa_${axis} = frame_task_executes(taa_record) ? sample.${axis} : 0.0;`,
+                        ];
+                    }
+                }
+                return undefined;
+            },
+        });
+        const executeBody = lowerPinnedBody(file, execute.body.statements, {
+            bindings: sharedBindings,
+            calls: taaCalls,
+            returnValue: () => "",
+            statement: (node, _lowerer, indent) => {
+                if (
+                    ts.isExpressionStatement(node) &&
+                    sameSource(node.expression, "filter.execute(gpu, encoder)")
+                ) {
+                    return [`${indent}ssao_temporal_execute(task, decision);`];
+                }
+                if (
+                    ts.isExpressionStatement(node) &&
+                    (sameSource(node.expression, "params.offsetX = offsetX") ||
+                        sameSource(node.expression, "params.offsetY = offsetY"))
+                ) {
+                    return [];
+                }
+                return undefined;
+            },
+        });
+        return `${jitterProj}
+
+${jitterInv}
+
+// ${this.context.provenance(SSAO_TAA_MODULE, "enableSsaoTaa", "its filter's prepare")}
+void ssao_taa_prepare(Engine& engine, SsaoTaskOptions& task, const CameraRecord& camera, const SsaoFrameInputs& inputs, SsaoGpuParameters& params) {
+${prepareBody}
+}
+
+// ${this.context.provenance(SSAO_TAA_MODULE, "enableSsaoTaa", "its filter's execute")}
+void ssao_taa_execute(SsaoTaskOptions& task, SsaoFrameDecision& decision) {
+${executeBody}
 }`;
     }
 
@@ -2386,7 +2652,11 @@ bool ssao_installs_transport(const SsaoTaskOptions& task) {
                     sameSource(expression, "task._filter?.prepare(gpu, params)")
                 ) {
                     return [
-                        `${indent}ssao_temporal_prepare(task, camera, inputs, params);`,
+                        `${indent}if (task.taa_task.value != invalid_handle) {`,
+                        `${indent}    ssao_taa_prepare(engine, task, camera, inputs, params);`,
+                        `${indent}} else {`,
+                        `${indent}    ssao_temporal_prepare(task, camera, inputs, params);`,
+                        `${indent}}`,
                     ];
                 }
                 if (
@@ -2406,7 +2676,11 @@ bool ssao_installs_transport(const SsaoTaskOptions& task) {
                     )
                 ) {
                     return [
-                        `${indent}ssao_temporal_execute(task, camera, inputs, decision);`,
+                        `${indent}if (task.taa_task.value != invalid_handle) {`,
+                        `${indent}    ssao_taa_execute(task, decision);`,
+                        `${indent}} else {`,
+                        `${indent}    ssao_temporal_execute(task, decision);`,
+                        `${indent}}`,
                     ];
                 }
                 if (

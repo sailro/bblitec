@@ -1,8 +1,8 @@
 {
   "package": "@babylonjs/lite",
-  "version": "1.40.2",
+  "version": "1.44.0",
   "repository": "https://github.com/BabylonJS/Babylon-Lite.git",
-  "sourceVersion": "2b85d3dfe169ebd7bce470a0523e9f19e0d47f79",
+  "sourceVersion": "b2fe3ee98e7ca91a0dfe99e36099aa745979c572",
   "scenes": [
     {
       "id": "scene1",
@@ -296,7 +296,7 @@
       "id": "scene145",
       "upstreamPath": "lab/lite/src/lite/scene145.ts",
       "source": "corpus/babylon-lite/lab/lite/src/lite/scene145.ts",
-      "sha256": "69a746fe8fb83f086564075b1ccd3ccb8f8ad745db2a57e1f4354ec74c4f3fae"
+      "sha256": "36cb53f1f2c7fb956ea0ad4a22e988a34f298c38612ac271bb986e86af7a0832"
     },
     {
       "id": "scene146",
@@ -1004,13 +1004,13 @@
       "id": "scene280",
       "upstreamPath": "lab/lite/src/lite/scene280.ts",
       "source": "corpus/babylon-lite/lab/lite/src/lite/scene280.ts",
-      "sha256": "ceeae00703582338fab1632487fb709c5fb4da574aafb80e1971668683a91d6f"
+      "sha256": "8ef1a0dae9ef8c1925d872094fe1b4f95c9ed59e1c826f15eb2c89778fd0d871"
     },
     {
       "id": "scene281",
       "upstreamPath": "lab/lite/src/lite/scene281.ts",
       "source": "corpus/babylon-lite/lab/lite/src/lite/scene281.ts",
-      "sha256": "103309914a304328e497e5a6f641187c7f5c9f584a1e55d2c8803d40e3dfc904"
+      "sha256": "e3c7b6d5814cce4918ab5262af71d5bfe87779b4778280e65a6cdefaf452f747"
     },
     {
       "id": "scene283",
@@ -1028,7 +1028,7 @@
       "id": "scene300",
       "upstreamPath": "lab/lite/src/lite/scene300.ts",
       "source": "corpus/babylon-lite/lab/lite/src/lite/scene300.ts",
-      "sha256": "3bcf3e3217ed0de2aff2c43bd4eab3035f17bb32895c21f40c6ef794b7b2e5ab"
+      "sha256": "9459c04ec5968bf27dfdd3d9f42ec68340c1c77c278ba49849510a31bb92aaa8"
     },
     {
       "id": "scene301",
@@ -1761,10 +1761,114 @@
       "rightHanded": true
     },
     {
+      "id": "scene350",
+      "upstreamPath": "lab/lite/src/lite/scene350.ts",
+      "source": "corpus/babylon-lite/lab/lite/src/lite/scene350.ts",
+      "sha256": "65b58d8a98c572504ef14b43b60388830a5175caaaa2117853391a36aafa8302"
+    },
+    {
+      "id": "scene351",
+      "upstreamPath": "lab/lite/src/lite/scene351.ts",
+      "source": "corpus/babylon-lite/lab/lite/src/lite/scene351.ts",
+      "sha256": "e49fc19b8564be913a19e1fbf0be121a441ea96d4a4c7e1f34f2792db6948578"
+    },
+    {
+      "id": "scene352",
+      "upstreamPath": "lab/lite/src/lite/scene352.ts",
+      "source": "corpus/babylon-lite/lab/lite/src/lite/scene352.ts",
+      "sha256": "ef2cef65f3821edf3ce53516d8594e6b0000902b0ab9b73658a3e9839b1f7e0c"
+    },
+    {
       "id": "scene354",
       "upstreamPath": "lab/lite/src/lite/scene354.ts",
       "source": "corpus/babylon-lite/lab/lite/src/lite/scene354.ts",
       "sha256": "8f7064647083f11d87c045739122cc7cbc74069c0bceca91e87828e9cc641021"
+    },
+    {
+      "id": "scene359",
+      "upstreamPath": "lab/lite/src/lite/scene359.ts",
+      "source": "corpus/babylon-lite/lab/lite/src/lite/scene359.ts",
+      "sha256": "ca40f459f56ce51b799f2ed58616fa4c8cc07b7c84d5bb45cff11d7b9ffce5e0"
+    },
+    {
+      "id": "scene360",
+      "upstreamPath": "lab/lite/src/lite/scene360.ts",
+      "source": "corpus/babylon-lite/lab/lite/src/lite/scene360.ts",
+      "sha256": "7a1b084140451660ae47b50be27e82d49de2dd4f144579c27c1da77e1ea2df11"
+    },
+    {
+      "id": "scene361",
+      "upstreamPath": "lab/lite/src/lite/scene361.ts",
+      "source": "corpus/babylon-lite/lab/lite/src/lite/scene361.ts",
+      "sha256": "a0c538ec14045bbf7872130059c552cecff6a9106b2986bacbe03174085cf020"
+    },
+    {
+      "id": "scene362",
+      "upstreamPath": "lab/lite/src/lite/scene362.ts",
+      "source": "corpus/babylon-lite/lab/lite/src/lite/scene362.ts",
+      "sha256": "8a940731bb0163cdd9e8234e9e0ebe30fcb0441225818b68f1f1e682f4af27f6"
+    },
+    {
+      "id": "scene363",
+      "upstreamPath": "lab/lite/src/lite/scene363.ts",
+      "source": "corpus/babylon-lite/lab/lite/src/lite/scene363.ts",
+      "sha256": "12ef7320c073b9013b86938915d977ed4b1fead171c91faa3dfa7b85481d9924"
+    },
+    {
+      "id": "scene364",
+      "upstreamPath": "lab/lite/src/lite/scene364.ts",
+      "source": "corpus/babylon-lite/lab/lite/src/lite/scene364.ts",
+      "sha256": "27a343bb965e035fd8a33a43618741a9838c13158d405e8eda00562f9501c504"
+    },
+    {
+      "id": "scene365",
+      "upstreamPath": "lab/lite/src/lite/scene365.ts",
+      "source": "corpus/babylon-lite/lab/lite/src/lite/scene365.ts",
+      "sha256": "acdbb2f4be5a3172ddd8be6bdf0379eace2f572affa56bf5449a061e773343d8",
+      "rightHanded": true
+    },
+    {
+      "id": "scene366",
+      "upstreamPath": "lab/lite/src/lite/scene366.ts",
+      "source": "corpus/babylon-lite/lab/lite/src/lite/scene366.ts",
+      "sha256": "1835b55417b1b407648d9ddcf34d955a448137b7b402f0f9ca20cafaf7bb2f83"
+    },
+    {
+      "id": "scene367",
+      "upstreamPath": "lab/lite/src/lite/scene367.ts",
+      "source": "corpus/babylon-lite/lab/lite/src/lite/scene367.ts",
+      "sha256": "e3fa64301d4991e8a8ec0f7e4fe4d3aec586697777df8bc2ed4a2e1b80ad407d"
+    },
+    {
+      "id": "scene368",
+      "upstreamPath": "lab/lite/src/lite/scene368.ts",
+      "source": "corpus/babylon-lite/lab/lite/src/lite/scene368.ts",
+      "sha256": "212458933b5b2070bdcb81dba55dfdd832d1e004306c867834fa75592eb67eda"
+    },
+    {
+      "id": "scene369",
+      "upstreamPath": "lab/lite/src/lite/scene369.ts",
+      "source": "corpus/babylon-lite/lab/lite/src/lite/scene369.ts",
+      "sha256": "7aef88591fec9c36646f583bcf0cd8b52c81f5bc1f3eda410541095644161157"
+    },
+    {
+      "id": "scene370",
+      "upstreamPath": "lab/lite/src/lite/scene370.ts",
+      "source": "corpus/babylon-lite/lab/lite/src/lite/scene370.ts",
+      "sha256": "a6b13fb509fdaecff76bf295bf6817d59c04b59782e834de68fefc09a81db1f5",
+      "rightHanded": true
+    },
+    {
+      "id": "scene371",
+      "upstreamPath": "lab/lite/src/lite/scene371.ts",
+      "source": "corpus/babylon-lite/lab/lite/src/lite/scene371.ts",
+      "sha256": "f3b982e99a1e1a06d099b9ef6660a54181e0766dd1b7c71516d3537971119002"
+    },
+    {
+      "id": "scene372",
+      "upstreamPath": "lab/lite/src/lite/scene372.ts",
+      "source": "corpus/babylon-lite/lab/lite/src/lite/scene372.ts",
+      "sha256": "136e0c4b9efea0865690fc25702203cec9dd5757a2e586a6054a4b23e43e5605"
     }
   ],
   "modules": [
@@ -2122,6 +2226,171 @@
       "upstreamPath": "lab/lite/src/shared/ssao-scene.ts",
       "source": "corpus/babylon-lite/lab/lite/src/shared/ssao-scene.ts",
       "sha256": "ea088a515c649ef98111d5e33b2a4c669e25ad9506270542b90d45d217d92003"
+    },
+    {
+      "upstreamPath": "lab/lite/src/shared/scene359-values-math-npe.ts",
+      "source": "corpus/babylon-lite/lab/lite/src/shared/scene359-values-math-npe.ts",
+      "sha256": "c7422151b848b9df729bc797f7177a332f6790aa642c00a4337e3c447b73c183"
+    },
+    {
+      "upstreamPath": "lab/lite/src/shared/scene366-transparent-shadows.ts",
+      "source": "corpus/babylon-lite/lab/lite/src/shared/scene366-transparent-shadows.ts",
+      "sha256": "0cec8aa4b43db3fbd88e6abf8a3fdd86e1ab169aee6ae2e03051c96044f93b54"
+    },
+    {
+      "upstreamPath": "lab/lite/scene367.html",
+      "source": "corpus/babylon-lite/lab/lite/scene367.html",
+      "sha256": "cf38f314df315e9785b0f52963e332e0c1e1e6e01384f766a6d473c5588ab4c7"
+    },
+    {
+      "upstreamPath": "lab/lite/scene367.css",
+      "source": "corpus/babylon-lite/lab/lite/scene367.css",
+      "sha256": "31e16f6c6706b25df53f31b72fab8c2003632fb44ac7db32a4cb46a2c63ebb09"
+    },
+    {
+      "upstreamPath": "lab/lite/src/shared/scene367-ssao-taa.ts",
+      "source": "corpus/babylon-lite/lab/lite/src/shared/scene367-ssao-taa.ts",
+      "sha256": "2f04daa26861cb2971046bbfa7ac009b1ef21ca9e1645553ef0f2f8f07e0f91a"
+    },
+    {
+      "upstreamPath": "lab/lite/src/shared/scene368-block-loader.ts",
+      "source": "corpus/babylon-lite/lab/lite/src/shared/scene368-block-loader.ts",
+      "sha256": "c9b754cf4fa87123810fa97fa26870bbcac0b08e85ff1f98ce2d6f3e0d135427"
+    },
+    {
+      "upstreamPath": "lab/lite/src/shared/scene368-nme.ts",
+      "source": "corpus/babylon-lite/lab/lite/src/shared/scene368-nme.ts",
+      "sha256": "c39fd270b8c51780d8041328f39869149a00958e842d1593413d31a744241178"
+    },
+    {
+      "upstreamPath": "lab/lite/src/shared/scene368-transparent-shadows.ts",
+      "source": "corpus/babylon-lite/lab/lite/src/shared/scene368-transparent-shadows.ts",
+      "sha256": "7a40c5e90f4ddac0d8cd34f6ac0e5248fce7761fd059783e8d110c6dea38aa25"
+    },
+    {
+      "upstreamPath": "lab/lite/src/shared/scene372-lifecycle-npe.ts",
+      "source": "corpus/babylon-lite/lab/lite/src/shared/scene372-lifecycle-npe.ts",
+      "sha256": "d2fddca3a910404dcca849e978b7d6aa5e32c8bf412b49aad3586b7b5abe84a2"
+    },
+    {
+      "upstreamPath": "lab/lite/src/shared/fog-noise-wgsl.ts",
+      "source": "corpus/babylon-lite/lab/lite/src/shared/fog-noise-wgsl.ts",
+      "sha256": "129f88940ec053e96ec4d0aca4c31e39e666ad69687c6c9098ef21850b7fcddb"
+    },
+    {
+      "upstreamPath": "lab/lite/src/shared/pine-forest-ground.ts",
+      "source": "corpus/babylon-lite/lab/lite/src/shared/pine-forest-ground.ts",
+      "sha256": "a24f93033da1057cb61fa35de808adf9886036df9e5be4a6adc648e25c5cce3c"
+    },
+    {
+      "upstreamPath": "lab/lite/src/shared/scene371-cloud-density.ts",
+      "source": "corpus/babylon-lite/lab/lite/src/shared/scene371-cloud-density.ts",
+      "sha256": "ec5dc297f8d8c1f11c73a7c0056a1f6871a0559ced4946fe89b8caafe2f974e1"
+    },
+    {
+      "upstreamPath": "lab/lite/src/shared/scene371-cube-density.ts",
+      "source": "corpus/babylon-lite/lab/lite/src/shared/scene371-cube-density.ts",
+      "sha256": "24d54934bea9d6d1dc45c1979b1935b9b866a40d716741c9ea3fbbdf86ef593a"
+    },
+    {
+      "upstreamPath": "lab/lite/src/shared/scene371-fog-range.ts",
+      "source": "corpus/babylon-lite/lab/lite/src/shared/scene371-fog-range.ts",
+      "sha256": "c9f7d9da5f9ec70ade2d62e80bf4136472fa4dcb7595d29c6c23d36e2d6092a4"
+    },
+    {
+      "upstreamPath": "lab/lite/src/shared/scene371-fog-volumes.ts",
+      "source": "corpus/babylon-lite/lab/lite/src/shared/scene371-fog-volumes.ts",
+      "sha256": "7205e74a62df8be41c6f2d95d37e7aed626ce13aad6a9d19cfa6e3e709b4cef3"
+    },
+    {
+      "upstreamPath": "lab/lite/src/shared/scene371-recovery.ts",
+      "source": "corpus/babylon-lite/lab/lite/src/shared/scene371-recovery.ts",
+      "sha256": "0e6037cff6290294a547195a90749db91862949b3d311b9407e8c935b6611fd0"
+    },
+    {
+      "upstreamPath": "lab/lite/src/shared/scene371-resolution.ts",
+      "source": "corpus/babylon-lite/lab/lite/src/shared/scene371-resolution.ts",
+      "sha256": "90ec88dd66c20b7dea960c1791c1ec270d35ac2b8c56674bffcb57ea50499b47"
+    },
+    {
+      "upstreamPath": "lab/lite/src/shared/scene371-shadow-csm.ts",
+      "source": "corpus/babylon-lite/lab/lite/src/shared/scene371-shadow-csm.ts",
+      "sha256": "21c88f7f6be149f2ad12926bf9aa51eb9bd4f726882193f9d3d4b52e162564e7"
+    },
+    {
+      "upstreamPath": "lab/lite/src/shared/scene371-shadow-esm.ts",
+      "source": "corpus/babylon-lite/lab/lite/src/shared/scene371-shadow-esm.ts",
+      "sha256": "ac47862dc27437adf5586623ff83d5834b78a66d501fbb489246ab48a51062a0"
+    },
+    {
+      "upstreamPath": "lab/lite/src/shared/scene371-shadow-pcf.ts",
+      "source": "corpus/babylon-lite/lab/lite/src/shared/scene371-shadow-pcf.ts",
+      "sha256": "779ad7e1ecfd825f2aca0c7e1fe1b754b5200a018380428db4b309e221c77fdd"
+    },
+    {
+      "upstreamPath": "lab/lite/src/shared/scene371-transmission.ts",
+      "source": "corpus/babylon-lite/lab/lite/src/shared/scene371-transmission.ts",
+      "sha256": "6f194204e9428e22d9f6871f38228a38e80212900ad14ad54a2411346027ff9e"
+    },
+    {
+      "upstreamPath": "lab/lite/src/shared/scene371-unlit.ts",
+      "source": "corpus/babylon-lite/lab/lite/src/shared/scene371-unlit.ts",
+      "sha256": "5167f39583d71ea8ebc6998830e6ecf301191d16178d4c763a16e66cbfa00b09"
+    },
+    {
+      "upstreamPath": "lab/lite/src/shared/sponza-arcade-preset.ts",
+      "source": "corpus/babylon-lite/lab/lite/src/shared/sponza-arcade-preset.ts",
+      "sha256": "70977818e45aa85383d2a556e777d4d0416de3b418fce1c04bda147de8ea7303"
+    },
+    {
+      "upstreamPath": "lab/lite/src/shared/sponza-camera-movement.ts",
+      "source": "corpus/babylon-lite/lab/lite/src/shared/sponza-camera-movement.ts",
+      "sha256": "83a80fc6a7b27f8cd1b2c621f455d365bdebc9c30a25b9833ba9a04ba06e4007"
+    },
+    {
+      "upstreamPath": "lab/lite/src/shared/sponza-floor-fog.ts",
+      "source": "corpus/babylon-lite/lab/lite/src/shared/sponza-floor-fog.ts",
+      "sha256": "161074ccbdde06191d7c9c5186e8d78cce8d53909b513908c307292c620fd5e8"
+    },
+    {
+      "upstreamPath": "lab/lite/src/shared/sponza-floor-lights.ts",
+      "source": "corpus/babylon-lite/lab/lite/src/shared/sponza-floor-lights.ts",
+      "sha256": "ca68202e4b60ff55e802b9c634c4dbe5e06898afac5b644b610a2a0fa27c7aee"
+    },
+    {
+      "upstreamPath": "lab/lite/src/shared/sponza-fog-inputs.ts",
+      "source": "corpus/babylon-lite/lab/lite/src/shared/sponza-fog-inputs.ts",
+      "sha256": "7d98ff4421e8974e110916abba3db0d199dee845c0b73a58f1277090d98477bb"
+    },
+    {
+      "upstreamPath": "lab/lite/src/shared/sponza-fog-lights.ts",
+      "source": "corpus/babylon-lite/lab/lite/src/shared/sponza-fog-lights.ts",
+      "sha256": "6edb9dfbfd2ba9b9878b1db4244a4ce3bfadbcd188a87a226b71df6ce1e5ebd4"
+    },
+    {
+      "upstreamPath": "lab/lite/src/shared/sponza-fog-scene.ts",
+      "source": "corpus/babylon-lite/lab/lite/src/shared/sponza-fog-scene.ts",
+      "sha256": "171710c5ad296cced400715da505c38b9b6eee7383bd433198cd0321e012935b"
+    },
+    {
+      "upstreamPath": "lab/lite/scene350.html",
+      "source": "corpus/babylon-lite/lab/lite/scene350.html",
+      "sha256": "e44f3022e1eb884947e29c561dba46d1dbc9adba5bde2ef27e5462095cf423ab"
+    },
+    {
+      "upstreamPath": "lab/lite/scene351.html",
+      "source": "corpus/babylon-lite/lab/lite/scene351.html",
+      "sha256": "17b45601d65033f177628c5bdca557fd8a968975eeda1db0c4592c361ad4da86"
+    },
+    {
+      "upstreamPath": "lab/lite/scene352.html",
+      "source": "corpus/babylon-lite/lab/lite/scene352.html",
+      "sha256": "c2dbddf8cb8618912a31e176cd077a61dcd4c4051a16b0cb33e19364cf45dcc4"
+    },
+    {
+      "upstreamPath": "lab/lite/scene371.html",
+      "source": "corpus/babylon-lite/lab/lite/scene371.html",
+      "sha256": "6480fca4ea1f14b33cd11de23d92da57ca0afc4cd083dcc9f7572b4cd018408f"
     }
   ],
   "staged": [
@@ -2175,7 +2444,7 @@
     {
       "upstreamPath": "scripts/wgsl-minify-plugin.ts",
       "source": "corpus/babylon-lite/scripts/wgsl-minify-plugin.ts",
-      "sha256": "898a5c45a629e2ef3c75e18523656ad2ef3cd0b1193ce4b5a796560d67075147"
+      "sha256": "7ea923049a92e56af2009691e08142d57e143f55d6923999d72a87605daa7c95"
     },
     {
       "upstreamPath": "scripts/fetch-flight-helmet.ts",
@@ -3504,7 +3773,7 @@
       "entry": "corpus/babylon-lite/lab/lite/src/demos/antigravity-racer.ts",
       "reference": {
         "source": "reference/antigravity-racer/babylon-lite-golden.png",
-        "sha256": "7d319ba56be3e2960e97872793eb013fbac88bed6c7686c52d93425c02c4127b"
+        "sha256": "a9680424b6b2749dfe6956df16f2d21ed739a8d0b54db6a8d51a6ab7eea3bffa"
       },
       "files": [
         {
@@ -4026,10 +4295,10 @@
       "entry": "corpus/babylon-lite/lab/lite/src/demos/ocean.ts",
       "reference": {
         "source": "reference/ocean/babylon-lite-golden.png",
-        "sha256": "07974d86e76cc792c5f5661d9f3a00d3fb793189fcc413899d99eb2fdf9b9303",
+        "sha256": "21e59f054f44200d35d5da1573770a3fb57a07a6347cc7fa95b9b242836e7134",
         "provenance": {
           "source": "reference/ocean/provenance.json",
-          "sha256": "2c02a58b3b44fec68a84481ca6335d5c42b322a4e452a201eb692dc95b75ae54"
+          "sha256": "65ed90d75df44af93b909d07330963e1f9d8bb377e61958f4becd9d2de60d38f"
         }
       },
       "files": [
@@ -4927,10 +5196,10 @@
       "entry": "corpus/babylon-lite/lab/lite/src/demos/playroom.ts",
       "reference": {
         "source": "reference/playroom/babylon-lite-golden.png",
-        "sha256": "1a2710deb9df92870b24b84eca18383235c0d781b142a81b8bc0a4870fb35983",
+        "sha256": "564cc8c39f700508f953832f6f788d77b5233f0e7903f7fe4ef9dd6135cd851d",
         "provenance": {
           "source": "reference/playroom/provenance.json",
-          "sha256": "6c68fb6e5ee7cd6c01583a29e6276beca15c570761d6564af3447aff669e78b1"
+          "sha256": "5ef365004db2ac194954b394ceeff104c40918d8a4cedd190a2717dbf955f058"
         }
       },
       "files": [
@@ -5647,6 +5916,146 @@
           "upstreamPath": "lab/lite/src/demos/demo-asset-url.ts",
           "source": "corpus/babylon-lite/lab/lite/src/demos/demo-asset-url.ts",
           "sha256": "510bcb4713fbcec8f2eafefd04bba909197063f7a257c1e910bb35d1409e8c06"
+        }
+      ]
+    },
+    {
+      "id": "screen-space-reflections",
+      "entry": "corpus/babylon-lite/lab/lite/src/demos/screen-space-reflections.ts",
+      "reference": {
+        "source": "reference/screen-space-reflections/babylon-lite-golden.png",
+        "sha256": "213c60c7825c36d802d270601d33c98af9ed3d899367df1a00ca618619801088"
+      },
+      "files": [
+        {
+          "upstreamPath": "lab/lite/demo-screen-space-reflections.html",
+          "source": "corpus/babylon-lite/lab/lite/demo-screen-space-reflections.html",
+          "sha256": "8de2aada44a0447855bed9cb3bb23b349aa7102f9b7f5871e8cd4ded978ed11b"
+        },
+        {
+          "upstreamPath": "lab/lite/src/demos/screen-space-reflections.ts",
+          "source": "corpus/babylon-lite/lab/lite/src/demos/screen-space-reflections.ts",
+          "sha256": "423cf8da6611782ddd9f087f43328e1e76b1eaf553b1ac1762879cada9b5eb83"
+        },
+        {
+          "upstreamPath": "lab/public/brdf-lut.png",
+          "source": "corpus/babylon-lite/lab/lite/src/demos/brdf-lut.png",
+          "sha256": "f10818901fccd58cd708fef7979daa3a37294b0bca53f450dc37e1589419813d"
+        },
+        {
+          "upstreamPath": "lab/lite/src/demos/demo-asset-url.ts",
+          "source": "corpus/babylon-lite/lab/lite/src/demos/demo-asset-url.ts",
+          "sha256": "510bcb4713fbcec8f2eafefd04bba909197063f7a257c1e910bb35d1409e8c06"
+        }
+      ]
+    },
+    {
+      "id": "volumetric-fog",
+      "entry": "corpus/babylon-lite/lab/lite/src/demos/volumetric-fog.ts",
+      "reference": {
+        "source": "reference/volumetric-fog/babylon-lite-golden.png",
+        "sha256": "d32ca4249ba857122dc4140a595980bac0061c53a58ddc5fa67f1f5280ee27ce"
+      },
+      "files": [
+        {
+          "upstreamPath": "lab/lite/demo-volumetric-fog.html",
+          "source": "corpus/babylon-lite/lab/lite/demo-volumetric-fog.html",
+          "sha256": "ce6970c3ab3877f988ab36897adde6ad1ed0a62d044cde417cbfae4befd170fe"
+        },
+        {
+          "upstreamPath": "lab/lite/src/demos/fog/church-scene.ts",
+          "source": "corpus/babylon-lite/lab/lite/src/demos/fog/church-scene.ts",
+          "sha256": "b5ecd111aebdf7ea542b508d44ac3a488e6ef7ed4f34f5e0ad3bd4bc5376f3e0"
+        },
+        {
+          "upstreamPath": "lab/lite/src/demos/fog/cloister-scene.ts",
+          "source": "corpus/babylon-lite/lab/lite/src/demos/fog/cloister-scene.ts",
+          "sha256": "56a6b1a5233ff468c0b70ef4965859d21cd2e2c7467d941ad76f08336676c7b6"
+        },
+        {
+          "upstreamPath": "lab/lite/src/demos/fog/fog-bounds.ts",
+          "source": "corpus/babylon-lite/lab/lite/src/demos/fog/fog-bounds.ts",
+          "sha256": "a010d00aa5dc8608ad15f238905bc28f1654d6ee488c6114c537012aaa0d05b4"
+        },
+        {
+          "upstreamPath": "lab/lite/src/demos/fog/fog-camera-keys.ts",
+          "source": "corpus/babylon-lite/lab/lite/src/demos/fog/fog-camera-keys.ts",
+          "sha256": "8678cf895d141a5da93accf2764bca119aa2fd5f8f0adba7d8292b13e5915c83"
+        },
+        {
+          "upstreamPath": "lab/lite/src/demos/fog/fog-church-assets.ts",
+          "source": "corpus/babylon-lite/lab/lite/src/demos/fog/fog-church-assets.ts",
+          "sha256": "cc6d6a8f7faf80d9b4aa53d2c57941ea41b5c6302d05a46ab144a612c89252f9"
+        },
+        {
+          "upstreamPath": "lab/lite/src/demos/fog/fog-color-field.ts",
+          "source": "corpus/babylon-lite/lab/lite/src/demos/fog/fog-color-field.ts",
+          "sha256": "221249d7554b6232edadfddd9f1fc521cae4f97637d786bdcc4c8f9e530794ef"
+        },
+        {
+          "upstreamPath": "lab/lite/src/demos/fog/fog-demo-controls.ts",
+          "source": "corpus/babylon-lite/lab/lite/src/demos/fog/fog-demo-controls.ts",
+          "sha256": "86d2ffaabb109e813f0264738d45e0ab89b27e29bb88ca9db454d5826014eec3"
+        },
+        {
+          "upstreamPath": "lab/lite/src/demos/fog/fog-demo-gpu-timings.ts",
+          "source": "corpus/babylon-lite/lab/lite/src/demos/fog/fog-demo-gpu-timings.ts",
+          "sha256": "b92b4a474dd1e86de8e86096a54dcbe5f8d0357104b107665010f9a6772edf6e"
+        },
+        {
+          "upstreamPath": "lab/lite/src/demos/fog/fog-demo-panels.ts",
+          "source": "corpus/babylon-lite/lab/lite/src/demos/fog/fog-demo-panels.ts",
+          "sha256": "0719ff3a963d48a8892f3f44b91f95a18724a32aa6d877a1f4096ae8732556b4"
+        },
+        {
+          "upstreamPath": "lab/lite/src/demos/fog/fog-dust.ts",
+          "source": "corpus/babylon-lite/lab/lite/src/demos/fog/fog-dust.ts",
+          "sha256": "383a460f430c93affafd200a3e3eee4d889172145956223f3ad86df50fa49c21"
+        },
+        {
+          "upstreamPath": "lab/lite/src/demos/fog/fog-extras.ts",
+          "source": "corpus/babylon-lite/lab/lite/src/demos/fog/fog-extras.ts",
+          "sha256": "cdfc59dbb0b7abfa8948b45a04245a1a60548620f32becefebb2854ca93ae3ee"
+        },
+        {
+          "upstreamPath": "lab/lite/src/demos/fog/fog-forest-assets.ts",
+          "source": "corpus/babylon-lite/lab/lite/src/demos/fog/fog-forest-assets.ts",
+          "sha256": "831d741d062d639cb714cb8d517dfb06a48e3381a99448b71d2bd88724082c32"
+        },
+        {
+          "upstreamPath": "lab/lite/src/demos/fog/fog-hdr-sky.ts",
+          "source": "corpus/babylon-lite/lab/lite/src/demos/fog/fog-hdr-sky.ts",
+          "sha256": "e0a844da07760846f352c781d1509ae444bd00293d46f8132f8446e9c64c1a23"
+        },
+        {
+          "upstreamPath": "lab/lite/src/demos/fog/fog-night-sky.ts",
+          "source": "corpus/babylon-lite/lab/lite/src/demos/fog/fog-night-sky.ts",
+          "sha256": "9ddddce5de69e0a846ac7a720e1368b7184911c7547382581924a9c1050c005e"
+        },
+        {
+          "upstreamPath": "lab/lite/src/demos/fog/fog-render-lifecycle.ts",
+          "source": "corpus/babylon-lite/lab/lite/src/demos/fog/fog-render-lifecycle.ts",
+          "sha256": "c560e8a71eb0a5189f6fa1ae44914fc1bbe8c8b0ceafe69f4abf934b8acb0ac8"
+        },
+        {
+          "upstreamPath": "lab/lite/src/demos/fog/fog-wind-gust.ts",
+          "source": "corpus/babylon-lite/lab/lite/src/demos/fog/fog-wind-gust.ts",
+          "sha256": "fc4a449fd9ed7f34484f432347777d858017f7ae6e7d4f7f36ea83a31b330152"
+        },
+        {
+          "upstreamPath": "lab/lite/src/demos/fog/forest-scene.ts",
+          "source": "corpus/babylon-lite/lab/lite/src/demos/fog/forest-scene.ts",
+          "sha256": "a618b9c5059aa4b61bc3414de9239cfdedd247132e5b75be171d88001e8173f6"
+        },
+        {
+          "upstreamPath": "lab/lite/src/demos/fog/volumes-scene.ts",
+          "source": "corpus/babylon-lite/lab/lite/src/demos/fog/volumes-scene.ts",
+          "sha256": "691a23261f63d24ff45f0cf1bcb8be9067c34854258f6436d6ab9a2f347eacfd"
+        },
+        {
+          "upstreamPath": "lab/lite/src/demos/volumetric-fog.ts",
+          "source": "corpus/babylon-lite/lab/lite/src/demos/volumetric-fog.ts",
+          "sha256": "b36dbeb1bbef47e92ef1a8387b1411aa2ac5bbf0657a7cb86b9f0990b0b15260"
         }
       ]
     }
