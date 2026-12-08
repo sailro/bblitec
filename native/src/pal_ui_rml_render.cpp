@@ -945,8 +945,15 @@ const UiRenderFrame& record_ui_rml_frame(UiRmlRuntime& runtime, std::uint32_t wi
         if (focused.value < runtime.engine.ui_elements.size() &&
             runtime.engine.ui_elements[focused.value].tag == "canvas" &&
             focused.value < runtime.projected_elements.size() && !author_outline(focused)) {
-            auto* element = runtime.projected_elements[focused.value].element;
-            if (element) {
+            const auto& surface = runtime.engine.surface_canvas;
+            if (surface && focused == *surface) {
+                const auto page = runtime.render_interface.frame_bounds();
+                append_canvas_focus_outline(runtime.render_interface.frame,
+                                            UiClientRect{static_cast<double>(page.Left()),
+                                                         static_cast<double>(page.Top()),
+                                                         static_cast<double>(page.Width()),
+                                                         static_cast<double>(page.Height())});
+            } else if (auto* element = runtime.projected_elements[focused.value].element) {
                 const auto offset = element->GetAbsoluteOffset(Rml::BoxArea::Content);
                 const auto origin = runtime.render_interface.frame_bounds().Position();
                 append_canvas_focus_outline(

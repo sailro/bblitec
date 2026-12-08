@@ -398,6 +398,13 @@ pinned_resource_for(GpuState& state, const GpuMesh& mesh, const std::string& nam
             const PinnedResource resource = state_resource_for(state, slot->source);
             if (resource.texture != nullptr)
                 return resource;
+            if (slot->source == upstream::MaterialTextureSource::scene_color) {
+                // The scene-colour grab the pin refracts through. When no grab
+                // exists (transmission compiled out or skipped for a
+                // geometry-only frame graph), mirror Dawn and bind the mesh's
+                // base-colour pair as a stand-in.
+                return {mesh.base_color, mesh.base_color_sampler};
+            }
             if (slot->source == upstream::MaterialTextureSource::bone_palette) {
                 // The texture is the mesh's; only the sampler is the
                 // scene's, so this one row cannot join the resolver above.

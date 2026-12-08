@@ -463,7 +463,8 @@ void encode_transmission_grab(DawnState& state, WGPUCommandEncoder encoder) {
 
 void encode_image_processing(DawnState& state, WGPUCommandEncoder encoder,
                              WGPUTextureView surface_view, const Scene& scene,
-                             WGPUTextureView source_color_view) {
+                             WGPUTextureView source_color_view,
+                             const WGPUPassTimestampWrites* timestamp_writes) {
     if (!state.image_processing_pipeline) {
         state.image_processing_module = load_wgsl_module(
             state, state.multisampled() ? "image-processing.frag" : "image-processing-single.frag");
@@ -548,6 +549,7 @@ void encode_image_processing(DawnState& state, WGPUCommandEncoder encoder,
     WGPURenderPassDescriptor pass_descriptor = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
     pass_descriptor.colorAttachmentCount = 1;
     pass_descriptor.colorAttachments = &color_attachment;
+    pass_descriptor.timestampWrites = timestamp_writes;
     DawnRenderPass pass{wgpuCommandEncoderBeginRenderPass(encoder, &pass_descriptor)};
     wgpuRenderPassEncoderSetPipeline(pass, state.image_processing_pipeline);
     wgpuRenderPassEncoderSetBindGroup(pass, 0, active_group, 0, nullptr);

@@ -55,7 +55,7 @@ index 521dde5..63660d9 100644
  
  	Vector2f table_content_size, table_overflow_size;
  	float table_baseline = 0.f;
-@@ -106,29 +116,542 @@ void TableFormattingContext::FormatTable(Vector2f& table_content_size, Vector2f&
+@@ -106,29 +116,553 @@ void TableFormattingContext::FormatTable(Vector2f& table_content_size, Vector2f&
  	FormatCells(cells, table_overflow_size, rows, columns, table_baseline);
  }
  
@@ -401,12 +401,23 @@ index 521dde5..63660d9 100644
 +				if (!bordered && element && HasBorder(element))
 +					bordered = element;
 +		for (const TableGrid::Column& column : grid.columns)
-+			for (Element* element : {column.element_column, column.element_group, column.element_cell})
++			for (Element* element : {column.element_column, column.element_group})
 +				if (!bordered && element && HasBorder(element))
 +					bordered = element;
++		// Non-conflicting single-sided cell row dividers (border-bottom only, or border-top only)
++		// share no opposing edge and lay out identically with zero spacing; any horizontal or
++		// opposing border needs full collapsed-border resolution.
++		bool any_top = false, any_bottom = false;
 +		for (const TableGrid::Cell& cell : grid.cells)
-+			if (!bordered && HasBorder(cell.element_cell))
-+				bordered = cell.element_cell;
++		{
++			const ComputedValues& computed = cell.element_cell->GetComputedValues();
++			if (computed.border_left_width() > 0.f || computed.border_right_width() > 0.f)
++				bordered = bordered ? bordered : cell.element_cell;
++			any_top = any_top || computed.border_top_width() > 0.f;
++			any_bottom = any_bottom || computed.border_bottom_width() > 0.f;
++			if (any_top && any_bottom)
++				bordered = bordered ? bordered : cell.element_cell;
++		}
 +		if (bordered)
 +			system->LayoutNotRepresented(bordered, "Collapsed table borders (border-collapse: collapse beside a border)");
 +	}

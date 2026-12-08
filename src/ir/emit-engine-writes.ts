@@ -76,7 +76,10 @@ import {
     helperStoreCpp,
     uiTreeReadCpp,
 } from "../compiler/properties.js";
-import { uiSetTextCpp } from "../compiler/ui-operations.js";
+import {
+    uiSetTextCpp,
+    WINDOW_DOCUMENT_ENGINE_CPP,
+} from "../compiler/ui-operations.js";
 import { recordAt } from "../compiler/record-access.js";
 import {
     SCENE_IMAGE_PROCESSING_PROPERTIES,
@@ -1541,13 +1544,16 @@ export function emitEngineVectorComponentWrite(
         operator === undefined &&
         component === "textContent"
     ) {
-        const tree = uiTreeReadCpp(options.engine, object.cpp, vector);
+        const uiEngine = options.realm
+            ? WINDOW_DOCUMENT_ENGINE_CPP
+            : options.engine;
+        const tree = uiTreeReadCpp(uiEngine, object.cpp, vector);
         if (tree) {
             const text =
                 value.text?.() ??
                 refuse(node, "textContent takes a string here.");
             return [
-                `[&](const auto child, const std::string& text) { if (child.has_value()) ${uiSetTextCpp(options.engine, "*child", "text")}; }(${tree}, ${text});`,
+                `[&](const auto child, const std::string& text) { if (child.has_value()) ${uiSetTextCpp(uiEngine, "*child", "text")}; }(${tree}, ${text});`,
             ];
         }
     }

@@ -3503,7 +3503,8 @@ void encode_depth_resolve(DawnState& state, const Engine& engine, WGPUCommandEnc
 // multisampled frame straight into the surface.
 void encode_image_processing(DawnState& state, WGPUCommandEncoder encoder,
                              WGPUTextureView surface_view, const Scene& scene,
-                             WGPUTextureView source_color_view = nullptr);
+                             WGPUTextureView source_color_view = nullptr,
+                             const WGPUPassTimestampWrites* timestamp_writes = nullptr);
 
 // Copies a sampled depth attachment into an r32float color texture so
 // material texture slots can read it exactly like the SDL backend's

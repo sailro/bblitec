@@ -545,6 +545,20 @@ private:
 };
 
 /**
+ * Whether `scene`'s frame-graph passes include a render task that would own a
+ * mid-pass transmission grab. Upstream `enableSceneTransmissionTasks` attaches
+ * transmission only to render tasks (`"_renderables" in task`); a geometry-only
+ * frame graph drops transmission (e.g. SSR Chess).
+ */
+[[nodiscard]] inline bool scene_has_render_frame_pass(const Engine& engine, const Scene& scene) {
+    for (const TaskHandle handle : scene.frame_passes()) {
+        if (handle_at(engine.frame_tasks, handle).kind == FrameTaskKind::render)
+            return true;
+    }
+    return false;
+}
+
+/**
  * Refuse a flag this backend does not implement rather than rendering
  * something else: a silent no-op would be measured as a backend delta.
  * `backend` is the caller's own label; the text names no other backend,

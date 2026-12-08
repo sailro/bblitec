@@ -796,13 +796,18 @@ public:
                                                            frame_options.page_ui_sample_count());
 #endif
 #if BBLITE_RENDERER_TRANSMISSION
-        transmission_enabled = scene.transmission_enabled;
         // The frame-graph path takes the main pass's else arm, where the
-        // mid-pass scene-colour grab never runs — refuse, exactly as the
-        // Dawn backend does, rather than render transmission-less.
-        if (transmission_enabled && scene.has_frame_passes()) {
-            throw std::runtime_error("transmission combined with frame-graph tasks is not "
-                                     "implemented yet.");
+        // mid-pass scene-colour grab never runs. Upstream attaches transmission
+        // only to render tasks (`_renderables`); a geometry-only frame graph
+        // drops transmission without error, while render tasks still refuse.
+        if (scene.transmission_enabled && scene.has_frame_passes()) {
+            if (scene_has_render_frame_pass(engine, scene)) {
+                throw std::runtime_error("transmission combined with frame-graph tasks is not "
+                                         "implemented yet.");
+            }
+            transmission_enabled = false;
+        } else {
+            transmission_enabled = scene.transmission_enabled;
         }
 #else
         // A tree that composes no transmission carries no grab path; the

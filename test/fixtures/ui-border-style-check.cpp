@@ -227,6 +227,50 @@ int run() {
                 outline.border_top_width() == 2,
             "outline.border_top_style() == Rml::Style::BorderStyle::Dashed && outline.border_top_width() == 2");
     }
+    // Collapsed table borders: single-sided row dividers (border-bottom only) are allowed without
+    // conflict resolution, while 4-sided collapsed borders still refuse explicitly.
+    {
+        Engine engine;
+        const auto table = ui_create_element(engine, "table");
+        ui_set_attribute(engine, table, "style", "border-collapse:collapse");
+        const auto body = ui_create_element(engine, "tbody");
+        ui_append_child(engine, table, body);
+        for (int r = 0; r < 2; ++r) {
+            const auto row = ui_create_element(engine, "tr");
+            const auto th = ui_create_element(engine, "th");
+            const auto td = ui_create_element(engine, "td");
+            ui_set_attribute(engine, th, "style", "padding:4px 0;border-bottom:1px solid #ffffff");
+            ui_set_attribute(engine, td, "style", "padding:4px 0;border-bottom:1px solid #ffffff");
+            ui_append_child(engine, row, th);
+            ui_append_child(engine, row, td);
+            ui_append_child(engine, body, row);
+        }
+        ui_append_to_root(engine, table);
+        pal::UiRmlRuntime runtime(engine, window, 640, 480);
+        pal::update_ui_rml_runtime(runtime, 640, 480);
+    }
+    {
+        Engine engine;
+        const auto table = ui_create_element(engine, "table");
+        ui_set_attribute(engine, table, "style", "border-collapse:collapse");
+        const auto body = ui_create_element(engine, "tbody");
+        const auto row = ui_create_element(engine, "tr");
+        const auto td = ui_create_element(engine, "td");
+        ui_set_attribute(engine, td, "style", "border:1px solid #ffffff");
+        ui_append_child(engine, row, td);
+        ui_append_child(engine, body, row);
+        ui_append_child(engine, table, body);
+        ui_append_to_root(engine, table);
+        bool refused = false;
+        try {
+            pal::UiRmlRuntime runtime(engine, window, 640, 480);
+            pal::update_ui_rml_runtime(runtime, 640, 480);
+        } catch (const std::runtime_error& error) {
+            refused =
+                std::string(error.what()).find("Collapsed table borders") != std::string::npos;
+        }
+        check(refused, "4-sided collapsed table border must refuse");
+    }
     SDL_DestroyWindow(window);
     SDL_Quit();
     return 0;

@@ -132,6 +132,21 @@ int main() {
                                append(engine, row, "td", "border:1px solid black");
                            }),
                    "Collapsed table borders");
+    if (const std::string error =
+            refusal(window,
+                    [](Engine& engine, UiElementHandle table) {
+                        ui_set_attribute(engine, table, "style", "border-collapse:collapse");
+                        const auto body = append(engine, table, "tbody");
+                        for (int r = 0; r < 2; ++r) {
+                            const auto row = append(engine, body, "tr");
+                            append(engine, row, "th", "padding:4px 0;border-bottom:1px solid gray");
+                            append(engine, row, "td", "padding:4px 0;border-bottom:1px solid gray");
+                        }
+                    });
+        !error.empty()) {
+        ++failures;
+        std::fprintf(stderr, "collapsed row divider refused: %s\n", error.c_str());
+    }
     expect_refusal("footer first",
                    refusal(window,
                            [](Engine& engine, UiElementHandle table) {

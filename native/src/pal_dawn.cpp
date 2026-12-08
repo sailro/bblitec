@@ -1123,7 +1123,8 @@ public:
         // may replace the root or finish registering an awaited auxiliary scene;
         // either change rebuilds the backend before stale plans are used again.
 
-        if (scene.transmission_enabled && scene.has_frame_passes()) {
+        if (scene.transmission_enabled && scene.has_frame_passes() &&
+            scene_has_render_frame_pass(engine, scene)) {
             dawn_error("transmission combined with frame-graph tasks is not "
                        "implemented yet.");
         }
@@ -1201,7 +1202,7 @@ public:
                                        ? WGPUTextureFormat_RGBA16Float
                                        : state.surface_format;
         recreate_dawn_scene_targets(state, scene, width, height);
-        if (scene.transmission_enabled) {
+        if (scene.transmission_enabled && !scene.has_frame_passes()) {
             // The pinned refraction target: the shared fixed-extent,
             // shortened-chain contract (shared GPU helpers), rgba16float.
             state.transmission_mip_count = transmission_grab_mip_count();
@@ -4120,8 +4121,10 @@ public:
                             const DawnRenderTarget& linear_source =
                                 pal::resolve_gpu_target(engine, state.render_targets,
                                                         default_task.render.target, target_user);
+                            const DawnPassTimestamps present_timestamps{timing_sequence.pass()};
                             encode_image_processing(state, encoder, surface_view, graph_scene,
-                                                    linear_source.color_view);
+                                                    linear_source.color_view,
+                                                    present_timestamps.get());
                             capture_source = surface_texture.texture;
                             frame_graph_presented = true;
                             continue;
