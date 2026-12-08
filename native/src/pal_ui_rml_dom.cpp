@@ -642,6 +642,45 @@ std::string ui_get_form_value(Engine& engine, UiElementHandle element) {
                                                                 : std::string{};
 }
 
+double ui_get_selected_index(Engine& engine, UiElementHandle element) {
+    const auto& record = ui_element(engine, element);
+    if (record.tag != "select")
+        return -1.0;
+    std::int32_t index = 0;
+    for (const auto child : record.children) {
+        if (ui_element(engine, child).tag == "option") {
+            if (ui_get_selected(engine, child))
+                return static_cast<double>(index);
+            ++index;
+        }
+    }
+    return -1.0;
+}
+
+std::vector<UiElementHandle> ui_select_options(Engine& engine, UiElementHandle element) {
+    const auto& record = ui_element(engine, element);
+    std::vector<UiElementHandle> out;
+    if (record.tag != "select")
+        return out;
+    for (const auto child : record.children) {
+        if (ui_element(engine, child).tag == "option")
+            out.push_back(child);
+    }
+    return out;
+}
+
+UiElementHandle ui_create_option(Engine& engine, std::string text, std::optional<std::string> value,
+                                 bool default_selected, bool selected) {
+    const UiElementHandle option = ui_create_element(engine, "option");
+    if (!text.empty())
+        ui_set_text(engine, option, std::move(text));
+    if (value)
+        ui_set_attribute(engine, option, "value", std::move(*value));
+    if (default_selected || selected)
+        ui_set_selected(engine, option, true);
+    return option;
+}
+
 bool ui_get_checked(Engine& engine, UiElementHandle element) {
     const auto& record = ui_element(engine, element);
     if (record.tag != "input")

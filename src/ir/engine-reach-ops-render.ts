@@ -77,6 +77,7 @@ import {
     lineSystemUpdateCpp,
     ownColorLineMaterialCpp,
 } from "../compiler/intrinsics/line.js";
+import { recordAt } from "../compiler/record-access.js";
 import { decidePbrMaterialOptions } from "../compiler/intrinsics/material-options.js";
 import {
     gridUniformWritesCpp,
@@ -170,6 +171,8 @@ import {
     RENDER_TASK_MESH_REFRESH,
     RENDER_TASK_TRANSMISSION,
     renderTargetTextureDimensionsRefusal,
+    renderTextureFieldCpp,
+    renderTextureValueCpp,
     requiredLimitsCpp,
     RUNTIME_REBUILD_MATERIAL,
     runtimeColor3Lanes,
@@ -1068,19 +1071,19 @@ export function reachRenderOperation(
             state.sceneManifest.recordNodeMaterialSoftTransparentShadow(index);
             return undefined;
         }
-        case "createRenderTarget": {
+        case "createRenderTarget":
+        case "createMipMappedRenderTarget": {
+            const mipmapped = name === "createMipMappedRenderTarget";
             const options = argument(call, 0);
             if (!options)
-                return refuse(
-                    call.node,
-                    "createRenderTarget takes its descriptor.",
-                );
+                return refuse(call.node, `${name} takes its descriptor.`);
             // An extent the run computes (`{ width: canvas.width * k }`):
             // the whole call, its size's lanes read at run time.
             const descriptor = renderTargetDescriptor(
                 state,
                 options,
                 () => "0u",
+                mipmapped,
             );
             if (!descriptor.runTimeSized)
                 state.prepared.set(options, descriptor.cpp);
@@ -1112,6 +1115,7 @@ export function reachRenderOperation(
                                                 `A render target's ${axis} is a number here.`,
                                             ),
                                     ),
+                                mipmapped,
                             );
                             return ENGINE_OPERATIONS.createRenderTarget.spell(
                                 engine,
@@ -4048,6 +4052,405 @@ export function reachRenderOperation(
             );
             return undefined;
         }
+        case "loadCubeTexture": {
+            const { url: base } = knownString(state, call, 1, name);
+            const extArg = argument(call, 2);
+            const extension = extArg
+                ? knownString(state, call, 2, name).url
+                : ".jpg";
+            const facesCpp = imageSkyboxFacesCpp(
+                state.assetRegistry,
+                base,
+                extension,
+            );
+            state.preparedCalls.set(
+                call,
+                preparedCall(
+                    preparedKey(name, base, extension),
+                    (engine) =>
+                        `bbl::load_cube_texture(${engine}, ${facesCpp})`,
+                ),
+            );
+            return undefined;
+        }
+        case "prefilterCubeTexture": {
+            const opts = argument(call, 2);
+            const gammaField = opts && objectField(opts, "gammaSpace");
+            const gammaValue = gammaField
+                ? generationValue(gammaField)
+                : undefined;
+            const gammaSpace = gammaValue === false ? "false" : "true";
+            state.preparedCalls.set(
+                call,
+                preparedCall(
+                    preparedKey(name, gammaSpace),
+                    (engine, operands) => {
+                        const at = spelledOperand(call, name, operands);
+                        const cube = at(1);
+                        const cubeCpp =
+                            cube.handle === "cube-texture"
+                                ? cube.cpp
+                                : (cube.asHandle?.("cube-texture") ??
+                                  cube.fail(
+                                      "prefilterCubeTexture requires a CubeTexture.",
+                                  ));
+                        return `bbl::prefilter_cube_texture(${engine}, ${cubeCpp}, ${gammaSpace})`;
+                    },
+                    { features: ["texture:prefilter-cube"] },
+                ),
+            );
+            return undefined;
+        }
+        case "createDepthPyramid": {
+            const opts =
+                argument(call, 1) ??
+                refuse(call.node, "createDepthPyramid takes its options.");
+            const reduceField = objectField(opts, "reduce");
+            const reduceValue = reduceField
+                ? generationValue(reduceField)
+                : "max";
+            const reduceCpp =
+                reduceValue === "nearestFarthest"
+                    ? "bbl::DepthPyramidReduce::nearest_farthest"
+                    : reduceValue === "min"
+                      ? "bbl::DepthPyramidReduce::min"
+                      : "bbl::DepthPyramidReduce::max";
+            state.preparedCalls.set(
+                call,
+                preparedCall(
+                    preparedKey(name, reduceCpp),
+                    (engine, operands) => {
+                        const at = spelledOperand(call, name, operands);
+                        const bag = at(1);
+                        const wf = bag.field?.("width");
+                        const hf = bag.field?.("height");
+                        const w = wf
+                            ? `static_cast<std::uint32_t>(std::max(1.0, ${spelledNumber(wf, "width")}))`
+                            : "1u";
+                        const h = hf
+                            ? `static_cast<std::uint32_t>(std::max(1.0, ${spelledNumber(hf, "height")}))`
+                            : "1u";
+                        return `bbl::create_depth_pyramid(${engine}, ${w}, ${h}, ${reduceCpp})`;
+                    },
+                    { features: ["renderer:depth-pyramid"] },
+                ),
+            );
+            return undefined;
+        }
+        case "createDepthPyramidTask": {
+            const opts =
+                argument(call, 2) ??
+                refuse(call.node, "createDepthPyramidTask takes its options.");
+            for (const feature of frameGraphTaskFeatures(true))
+                reachFeature(state, feature, call.node);
+            const nameField = objectField(opts, "name");
+            const taskName =
+                nameField && typeof generationValue(nameField) === "string"
+                    ? (generationValue(nameField) as string)
+                    : "depth-pyramid";
+            state.preparedCalls.set(
+                call,
+                preparedCall(
+                    preparedKey(name, taskName),
+                    (engine, operands) => {
+                        const at = spelledOperand(call, name, operands);
+                        const scene = at(1).cpp;
+                        const bag = at(2);
+                        const pyrField = bag.field?.("pyramid");
+                        const pyrCpp =
+                            pyrField?.handle === "depth-pyramid"
+                                ? pyrField.cpp
+                                : (pyrField?.asHandle?.("depth-pyramid") ??
+                                  bag.fail(
+                                      "createDepthPyramidTask requires pyramid.",
+                                  ));
+                        const srcField = bag.field?.("source");
+                        const srcBoxed = srcField?.boxed?.();
+                        if (!srcBoxed)
+                            bag.fail(
+                                "createDepthPyramidTask requires source callback.",
+                            );
+                        const resolvedSource = renderTextureValueCpp(
+                            `bbl::ir::call(${srcBoxed}, bbl::ir::Value(), {})`,
+                        );
+                        return (
+                            `bbl::create_depth_pyramid_task(${engine}, ${scene}, ` +
+                            `bbl::DepthPyramidTaskOptions{${stringLiteral(taskName)}, ${pyrCpp}, ${resolvedSource}})`
+                        );
+                    },
+                    { features: ["renderer:depth-pyramid"] },
+                ),
+            );
+            return undefined;
+        }
+        case "createScreenSpaceReflectionTask": {
+            const opts =
+                argument(call, 0) ??
+                refuse(
+                    call.node,
+                    "createScreenSpaceReflectionTask takes its descriptor.",
+                );
+            for (const feature of frameGraphTaskFeatures(true))
+                reachFeature(state, feature, call.node);
+            const sourceExpr = objectField(opts, "sourceTexture");
+            const normalExpr = objectField(opts, "normalTexture");
+            const reflExpr = objectField(opts, "reflectivityTexture");
+            if (sourceExpr)
+                renderTextureSlot(
+                    state,
+                    sourceExpr,
+                    "createScreenSpaceReflectionTask sourceTexture",
+                    { sampling: "color" },
+                );
+            if (normalExpr)
+                renderTextureSlot(
+                    state,
+                    normalExpr,
+                    "createScreenSpaceReflectionTask normalTexture",
+                    { sampling: "color" },
+                );
+            if (reflExpr)
+                renderTextureSlot(
+                    state,
+                    reflExpr,
+                    "createScreenSpaceReflectionTask reflectivityTexture",
+                    { sampling: "color" },
+                );
+            const nameField = objectField(opts, "name");
+            const taskName =
+                nameField && typeof generationValue(nameField) === "string"
+                    ? (generationValue(nameField) as string)
+                    : "screen-space-reflections";
+            const envField = objectField(opts, "environment");
+            const hasEnv = envField !== undefined;
+            state.preparedCalls.set(
+                call,
+                preparedCall(
+                    preparedKey(name, taskName, hasEnv),
+                    (engine, operands) => {
+                        const at = spelledOperand(call, name, operands);
+                        const bag = at(0);
+                        const scene = at(2).cpp;
+                        const texCpp = (field: string): string => {
+                            const f = bag.field?.(field);
+                            if (!f)
+                                return bag.fail(
+                                    `createScreenSpaceReflectionTask requires ${field}.`,
+                                );
+                            const rt = f.renderTexture?.();
+                            if (rt) return rt;
+                            if (f.handle === "render-target")
+                                return renderTextureFieldCpp(f);
+                            const boxed = f.boxed?.();
+                            if (boxed) return renderTextureValueCpp(boxed);
+                            return f.fail(
+                                `createScreenSpaceReflectionTask ${field} is not a render texture.`,
+                            );
+                        };
+                        const optNum = (field: string, fallback: string) => {
+                            const f = bag.field?.(field);
+                            return f ? spelledNumber(f, field) : fallback;
+                        };
+                        const pyrField = bag.field?.("depthPyramid");
+                        const pyrCpp =
+                            pyrField?.handle === "depth-pyramid"
+                                ? pyrField.cpp
+                                : (pyrField?.asHandle?.("depth-pyramid") ??
+                                  bag.fail(
+                                      "createScreenSpaceReflectionTask requires depthPyramid.",
+                                  ));
+                        const camField = bag.field?.("camera");
+                        const camCpp =
+                            camField?.handle === "camera"
+                                ? camField.cpp
+                                : (camField?.asHandle?.("camera") ??
+                                  bag.fail(
+                                      "createScreenSpaceReflectionTask requires camera.",
+                                  ));
+                        const maxRoughness = optNum("maxRoughness", "0.6");
+                        const roughnessFadeStart = bag.field?.(
+                            "roughnessFadeStart",
+                        )
+                            ? spelledNumber(
+                                  bag.field("roughnessFadeStart")!,
+                                  "roughnessFadeStart",
+                              )
+                            : `std::min(0.4, ${maxRoughness})`;
+                        let envCubeCpp = "bbl::CubeTextureHandle{}";
+                        let useSceneEnvCpp = "false";
+                        if (hasEnv) {
+                            const ef = bag.field?.("environment");
+                            if (ef?.handle === "cube-texture") {
+                                envCubeCpp = ef.cpp;
+                            } else if (ef?.handle === "gpu-environment") {
+                                useSceneEnvCpp = "true";
+                            } else if (ef?.asHandle?.("cube-texture")) {
+                                envCubeCpp = ef.asHandle("cube-texture")!;
+                            } else if (ef) {
+                                envCubeCpp =
+                                    ef.asHandle?.("cube-texture") ??
+                                    "bbl::CubeTextureHandle{}";
+                            }
+                        }
+                        return (
+                            `bbl::create_ssr_task(${engine}, ${scene}, bbl::SsrTaskOptions{` +
+                            `${stringLiteral(taskName)}, ${texCpp("sourceTexture")}, ` +
+                            `${pyrCpp}, ${texCpp("normalTexture")}, ${texCpp("reflectivityTexture")}, ` +
+                            `${camCpp}, bbl::RenderTargetHandle{}, true, ` +
+                            `${optNum("maxDistance", "100.0")}, ` +
+                            `${optNum("maxSteps", "128.0")}, ` +
+                            `${optNum("thickness", "0.1")}, ` +
+                            `${optNum("bias", "0.0")}, ` +
+                            `${optNum("edgeFade", "0.05")}, ` +
+                            `${maxRoughness}, ${roughnessFadeStart}, ` +
+                            `${optNum("minReflectance", "0.0")}, ` +
+                            `${optNum("roughnessBlur", "1.0")}, ` +
+                            `${envCubeCpp}, ${useSceneEnvCpp}, ` +
+                            `${optNum("environmentIntensity", "1.0")}, ` +
+                            `${optNum("environmentRotationY", "0.0")}, false, 0.5})`
+                        );
+                    },
+                    { features: ["renderer:ssr"] },
+                ),
+            );
+            return { kind: "ssr-task" };
+        }
+        case "enableScreenSpaceReflectionReducedResolution": {
+            reachFeature(state, "renderer:ssr", call.node);
+            return { kind: "ssr-reduced-resolution" };
+        }
+        case "createGenerateMipMapsTask": {
+            const opts =
+                argument(call, 0) ??
+                refuse(
+                    call.node,
+                    "createGenerateMipMapsTask takes its config.",
+                );
+            for (const feature of frameGraphTaskFeatures(true))
+                reachFeature(state, feature, call.node);
+            const nameField = objectField(opts, "name");
+            const taskName =
+                nameField && typeof generationValue(nameField) === "string"
+                    ? (generationValue(nameField) as string)
+                    : "generate-mipmaps";
+            const filterField = objectField(opts, "filter");
+            const tentFilter =
+                filterField !== undefined &&
+                engineConstantName(filterField) === "tentMipmapFilter";
+            if (filterField) state.consumedOptions.add(filterField);
+            state.preparedCalls.set(
+                call,
+                preparedCall(
+                    preparedKey(name, taskName, tentFilter),
+                    (engine, operands) => {
+                        const at = spelledOperand(call, name, operands);
+                        const bag = at(0);
+                        const scene = at(2).cpp;
+                        const targetField = bag.field?.("targetTexture");
+                        const targetCpp =
+                            targetField?.handle === "render-target"
+                                ? targetField.cpp
+                                : (targetField?.asHandle?.("render-target") ??
+                                  bag.fail(
+                                      "createGenerateMipMapsTask requires targetTexture.",
+                                  ));
+                        return (
+                            `bbl::create_generate_mipmaps_task(${engine}, ${scene}, ` +
+                            `bbl::GenerateMipMapsTaskOptions{${stringLiteral(taskName)}, ${targetCpp}, ${tentFilter ? "true" : "false"}})`
+                        );
+                    },
+                    { features: ["renderer:ssr"] },
+                ),
+            );
+            return undefined;
+        }
+        case "createScreenSpaceReflectionCompositeTask": {
+            const opts =
+                argument(call, 0) ??
+                refuse(
+                    call.node,
+                    "createScreenSpaceReflectionCompositeTask takes its config.",
+                );
+            for (const feature of frameGraphTaskFeatures(true))
+                reachFeature(state, feature, call.node);
+            const colorExpr = objectField(opts, "colorTexture");
+            const specExpr = objectField(opts, "specularTexture");
+            if (colorExpr)
+                renderTextureSlot(
+                    state,
+                    colorExpr,
+                    "createScreenSpaceReflectionCompositeTask colorTexture",
+                    { sampling: "color" },
+                );
+            if (specExpr)
+                renderTextureSlot(
+                    state,
+                    specExpr,
+                    "createScreenSpaceReflectionCompositeTask specularTexture",
+                    { sampling: "color" },
+                );
+            const nameField = objectField(opts, "name");
+            const taskName =
+                nameField && typeof generationValue(nameField) === "string"
+                    ? (generationValue(nameField) as string)
+                    : "screen-space-reflection-composite";
+            state.preparedCalls.set(
+                call,
+                preparedCall(
+                    preparedKey(name, taskName),
+                    (engine, operands) => {
+                        const at = spelledOperand(call, name, operands);
+                        const bag = at(0);
+                        const scene = at(2).cpp;
+                        const reflField = bag.field?.("reflections");
+                        const reflCpp =
+                            reflField?.handle === "task"
+                                ? reflField.cpp
+                                : (reflField?.asHandle?.("task") ??
+                                  bag.fail(
+                                      "createScreenSpaceReflectionCompositeTask requires reflections.",
+                                  ));
+                        const texCpp = (field: string): string => {
+                            const f = bag.field?.(field);
+                            if (!f)
+                                return bag.fail(
+                                    `createScreenSpaceReflectionCompositeTask requires ${field}.`,
+                                );
+                            const rt = f.renderTexture?.();
+                            if (rt) return rt;
+                            if (f.handle === "render-target")
+                                return renderTextureFieldCpp(f);
+                            const boxed = f.boxed?.();
+                            if (boxed) return renderTextureValueCpp(boxed);
+                            return f.fail(
+                                `createScreenSpaceReflectionCompositeTask ${field} is not a render texture.`,
+                            );
+                        };
+                        const colorField = bag.field?.("colorTexture");
+                        const colorCpp = colorField
+                            ? texCpp("colorTexture")
+                            : `${recordAt(`${engine}.frame_tasks`, reflCpp)}.ssr.source_texture`;
+                        const specCpp = texCpp("specularTexture");
+                        const strengthField = bag.field?.("strength");
+                        const strengthCpp = strengthField
+                            ? spelledNumber(strengthField, "strength")
+                            : "1.0";
+                        return (
+                            `bbl::create_ssr_composite_task(${engine}, ${scene}, [&]() { ` +
+                            `bbl::SsrCompositeTaskOptions o; ` +
+                            `o.name = ${stringLiteral(taskName)}; ` +
+                            `o.reflections_task = ${reflCpp}; ` +
+                            `o.color_texture = ${colorCpp}; ` +
+                            `o.specular_texture = ${specCpp}; ` +
+                            `o.strength = ${strengthCpp}; ` +
+                            `return o; }())`
+                        );
+                    },
+                    { features: ["renderer:ssr"] },
+                ),
+            );
+            return { kind: "ssr-composite-task" };
+        }
         // Its options, each a value generation knows; its skybox
         // refuses after a rotation.
         case "addDdsEnvironmentBackground": {
@@ -4382,6 +4785,7 @@ export function reachRenderOperation(
                 objectField(options, "samples"),
                 options.node,
             );
+            const hasMeshes = objectField(options, "meshes") !== undefined;
             state.preparedCalls.set(
                 call,
                 preparedCall(
@@ -4392,17 +4796,27 @@ export function reachRenderOperation(
                         decided.manifest.emitColor,
                         [...targets],
                         samples,
+                        hasMeshes,
                     ),
                     (engine, operands) => {
                         const at = spelledOperand(call, name, operands);
+                        const base = decided.cpp(
+                            spelledTaskDescriptor(at(0), targets, {
+                                sampleCount: () => `${samples}u`,
+                            }),
+                        );
+                        const optsCpp = hasMeshes
+                            ? `[&]() { auto o = ${base}; o.meshes = bbl::ir::unbox_mesh_array(${
+                                  at(0).field?.("meshes")?.boxed?.() ??
+                                  at(0).fail(
+                                      "Geometry renderer task meshes must be an array.",
+                                  )
+                              }); return o; }()`
+                            : base;
                         return geometryRendererTaskCpp(
                             engine,
                             at(2).cpp,
-                            decided.cpp(
-                                spelledTaskDescriptor(at(0), targets, {
-                                    sampleCount: () => `${samples}u`,
-                                }),
-                            ),
+                            optsCpp,
                         );
                     },
                 ),

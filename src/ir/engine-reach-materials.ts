@@ -154,6 +154,7 @@ import {
     postProcessOutputTargetCpp,
     postProcessTaskCpp,
     renderTextureFieldCpp,
+    renderTextureValueCpp,
     scenePbrMaterialIndexOf,
     SCREEN_SPACE_TASK,
     SHADER_UNIFORM_WRITE_LANES,
@@ -161,6 +162,8 @@ import {
     shaderUniformSlotWriteCpp,
     type SpelledField,
     spriteCustomShaderOptionRefusal,
+    ssrCompositeOutputTargetCpp,
+    ssrOutputTargetCpp,
     uniformComponentsFromBag,
 } from "../engine-operations.js";
 import { pixelsAssetSource } from "../executed-module-assets.js";
@@ -214,6 +217,7 @@ import {
     callbackFunction,
     closedFields,
     conditionalOptionLiteral,
+    engineCallName,
     engineConstantName,
     generationDocument,
     generationValue,
@@ -1091,9 +1095,59 @@ export function reachedTaskDescriptor(
                     value.node,
                     `A frame-graph task's ${name} is an array literal here.`,
                 );
-            return array.elements.map((element) =>
-                reachedTaskDescriptor(element.value, enumMember),
-            );
+            return array.elements.map((element) => {
+                if (
+                    engineCallName(element.value) ===
+                    "createEnvironmentSpecularTextureDescription"
+                ) {
+                    const node = element.value.node;
+                    const synthetic: TaskDescriptor = {
+                        fail: refuse,
+                        site: node,
+                        names: ["type"],
+                        property: (field) =>
+                            field === "type" ? node : undefined,
+                        knownString: () =>
+                            refuse(
+                                node,
+                                "Environment specular description has no string field.",
+                            ),
+                        knownNumber: () =>
+                            refuse(
+                                node,
+                                "Environment specular description has no numeric field.",
+                            ),
+                        generationNumber: () => undefined,
+                        isObject: () => false,
+                        optionValue: () =>
+                            refuse(
+                                node,
+                                "Environment specular description has no option value.",
+                            ),
+                        namesTarget: () => false,
+                        enumMember: (field, enumName) =>
+                            field === "type" &&
+                            enumName === "GeometryTextureType"
+                                ? "ENVIRONMENT_SPECULAR"
+                                : refuse(
+                                      node,
+                                      `Unexpected enum ${enumName} on environment specular description.`,
+                                  ),
+                        object: () =>
+                            refuse(
+                                node,
+                                "Environment specular description has no nested object.",
+                            ),
+                        elements: () =>
+                            refuse(
+                                node,
+                                "Environment specular description has no elements.",
+                            ),
+                    };
+                    return synthetic;
+                }
+                return reachedTaskDescriptor(element.value, enumMember);
+            });
         },
     };
 }
@@ -1169,11 +1223,20 @@ export function spelledTaskDescriptor(
         bag.field?.(name) ?? bag.fail(`The task's ${name} is not spelled.`);
     const spelled = (spelling: string | undefined, name: string) =>
         spelling ?? bag.fail(`The task's ${name} is not spelled here.`);
+    const targetCpp = (entry: SpelledField): string => {
+        if (entry.handle === "render-target") return entry.cpp;
+        const boxed = entry.boxed?.();
+        if (boxed)
+            return `bbl::ir::unbox_engine<bbl::RenderTargetHandle>(${boxed}, "a render-target")`;
+        return entry.cpp;
+    };
     return {
         texture: (name) => renderTextureFieldCpp(field(name)),
         target: (name) =>
-            targets.has(name) ? field(name).cpp : "bbl::RenderTargetHandle{}",
-        sourceTarget: (name) => field(name).cpp,
+            targets.has(name)
+                ? targetCpp(field(name))
+                : "bbl::RenderTargetHandle{}",
+        sourceTarget: (name) => targetCpp(field(name)),
         camera: (name) => field(name).cpp,
         light: (name) => {
             const owner = field(name).owner?.();
@@ -1981,6 +2044,10 @@ export function taskTargetRead(
 ): void {
     if (owner?.kind === "post-process-task" && read.name === "outputTexture")
         state.taskTargets.set(read, postProcessOutputTargetCpp);
+    if (owner?.kind === "ssr-task" && read.name === "outputTexture")
+        state.taskTargets.set(read, ssrOutputTargetCpp);
+    if (owner?.kind === "ssr-composite-task" && read.name === "outputTexture")
+        state.taskTargets.set(read, ssrCompositeOutputTargetCpp);
     // A screen-space task's output or stable target (`SCREEN_SPACE_TASK`).
     const intrinsic =
         owner?.kind === "screen-space-task"
@@ -2175,6 +2242,7 @@ export function renderTargetDescriptor(
     state: ReachState,
     bag: IrExpression,
     runTimeExtent?: (name: "width" | "height") => string,
+    mipmapped = false,
 ): {
     cpp: string;
     signature: RenderTargetSignature;
@@ -2296,6 +2364,7 @@ export function renderTargetDescriptor(
                     depth.key,
                     depth.node,
                 ),
+            mipmapped,
         }),
         signature: {
             hasColor: format !== undefined,
@@ -2390,6 +2459,179 @@ export function postProcessCall(
         intrinsic: name,
         composite: decided.manifest,
     };
+}
+
+/**
+ * `createCustomPostProcessTask(config, engine, scene?)`: records a custom
+ * post-process pass whose WGSL is composed by the pinned `post-process-task.js`
+ * and whose optional `writeUniforms(data)` callback runs natively via IR.
+ */
+export function customPostProcessCall(
+    state: ReachState,
+    call: IrExpression,
+): Reached {
+    const name = "createCustomPostProcessTask";
+    const options =
+        argument(call, 0) ?? refuse(call.node, `${name} takes its descriptor.`);
+    for (const feature of frameGraphTaskFeatures(
+        argument(call, 2) !== undefined,
+    ))
+        reachFeature(state, feature, call.node);
+    reachFeature(state, "renderer:post-process", call.node);
+    const descriptor = reachedTaskDescriptor(options, (value, enumName) =>
+        pinnedEnumArgument(state, value, enumName),
+    );
+    const sourceField = objectField(options, "sourceTexture");
+    if (!sourceField) refuse(call.node, `${name} requires sourceTexture.`);
+    renderTextureSlot(state, sourceField, "Frame-graph sourceTexture", {
+        sampling: "color",
+    });
+    const extraTexturesExpr = objectField(options, "extraTextures");
+    let extraTextureCount = 0;
+    if (extraTexturesExpr) {
+        const list = unview(extraTexturesExpr);
+        if (list.kind !== "array")
+            refuse(
+                extraTexturesExpr.node,
+                `${name} extraTextures must be an array literal.`,
+            );
+        extraTextureCount = list.elements.length;
+        for (const el of list.elements) {
+            if (el.spread)
+                refuse(
+                    extraTexturesExpr.node,
+                    `${name} extraTextures cannot use spread elements.`,
+                );
+            renderTextureSlot(state, el.value, "Frame-graph extraTexture", {
+                sampling: "color",
+            });
+        }
+    }
+    const targets = namedTargets(state, options, descriptor);
+    const taskName = descriptor.property("name")
+        ? descriptor.knownString("name")
+        : "post-process";
+    const samplingMode = descriptor.property("sourceSamplingMode")
+        ? descriptor.knownString("sourceSamplingMode")
+        : "linear";
+    const samplingCpp =
+        samplingMode === "nearest"
+            ? "bbl::PostProcessSampling::nearest"
+            : "bbl::PostProcessSampling::linear";
+    const alphaMode = descriptor.property("alphaMode")
+        ? descriptor.knownNumber("alphaMode", "Post-process alphaMode")
+        : 0;
+    const fragmentWGSL = descriptor.knownString("fragmentWGSL");
+    const extraTextureWGSL = descriptor.property("extraTextureWGSL")
+        ? descriptor.knownString("extraTextureWGSL")
+        : undefined;
+    const uniformWGSL = descriptor.property("uniformWGSL")
+        ? descriptor.knownString("uniformWGSL")
+        : undefined;
+    const vertexOutputWGSL = descriptor.property("vertexOutputWGSL")
+        ? descriptor.knownString("vertexOutputWGSL")
+        : undefined;
+    const vertexMainWGSL = descriptor.property("vertexMainWGSL")
+        ? descriptor.knownString("vertexMainWGSL")
+        : undefined;
+    const fragmentWrapperWGSL = descriptor.property("fragmentWrapperWGSL")
+        ? descriptor.knownString("fragmentWrapperWGSL")
+        : undefined;
+    const uniformByteLength = descriptor.property("uniformByteLength")
+        ? descriptor.knownNumber(
+              "uniformByteLength",
+              "Post-process uniformByteLength",
+          )
+        : 0;
+    const alignedUniformBytes =
+        uniformByteLength > 0 ? Math.ceil(uniformByteLength / 16) * 16 : 0;
+    const uniformFloats = alignedUniformBytes / 4;
+    const hasWriteUniforms =
+        objectField(options, "writeUniforms") !== undefined;
+    const hasClear = descriptor.property("clear") !== undefined;
+    const customSpec = {
+        fragmentWGSL,
+        ...(extraTextureWGSL !== undefined ? { extraTextureWGSL } : {}),
+        ...(uniformWGSL !== undefined ? { uniformWGSL } : {}),
+        ...(uniformByteLength > 0 ? { uniformByteLength } : {}),
+        ...(vertexOutputWGSL !== undefined ? { vertexOutputWGSL } : {}),
+        ...(vertexMainWGSL !== undefined ? { vertexMainWGSL } : {}),
+        ...(fragmentWrapperWGSL !== undefined ? { fragmentWrapperWGSL } : {}),
+        extraTextureCount,
+    };
+    const customKey = JSON.stringify(customSpec);
+    const existing = state.sceneManifest.postProcessTasks.find(
+        (each) =>
+            each.intrinsic === name &&
+            each.custom !== undefined &&
+            JSON.stringify(each.custom) === customKey,
+    );
+    const shaderIndex =
+        existing?.shaderIndex ?? state.sceneManifest.postProcessTasks.length;
+    if (!existing) {
+        state.sceneManifest.recordPostProcessTask({
+            shaderIndex,
+            intrinsic: name,
+            options: {},
+            custom: customSpec,
+        });
+    }
+    state.preparedCalls.set(
+        call,
+        preparedCall(
+            preparedKey(name, shaderIndex, extraTextureCount, [...targets]),
+            (engine, operands) => {
+                const bag = spelledOperand(call, name, operands)(0);
+                const spelled = spelledTaskDescriptor(bag, targets);
+                const source = spelled.texture("sourceTexture", "pass-source");
+                const target = spelled.target("targetTexture");
+                const clear = hasClear ? spelled.condition("clear") : "true";
+                let extraCpp = "";
+                if (extraTextureCount > 0) {
+                    const extraBag = bag.field?.("extraTextures");
+                    const elements = extraBag?.elements?.();
+                    if (!elements)
+                        return bag.fail(
+                            `${name} extraTextures are not spelled.`,
+                        );
+                    extraCpp = elements
+                        .map((el) => {
+                            const rt = el.renderTexture?.();
+                            if (rt) return rt;
+                            if (el.handle === "render-target")
+                                return renderTextureFieldCpp(el);
+                            const boxed = el.boxed?.();
+                            if (boxed) return renderTextureValueCpp(boxed);
+                            return el.fail(
+                                `${name} extraTexture is not a render texture.`,
+                            );
+                        })
+                        .join(", ");
+                }
+                let writerCpp = "{}";
+                if (hasWriteUniforms) {
+                    const wf = bag.field?.("writeUniforms");
+                    const boxed = wf?.boxed?.();
+                    if (!boxed)
+                        bag.fail(
+                            `${name} writeUniforms is not held as a value.`,
+                        );
+                    writerCpp = `bbl::ir::make_custom_post_process_uniform_writer(${boxed})`;
+                }
+                const passCpp =
+                    `bbl::PostProcessPassOptions{${stringLiteral(taskName)}, ` +
+                    `${shaderIndex}u, ${source}, ${target}, ${samplingCpp}, ` +
+                    `${alphaMode}u, false, bbl::NormalizedViewport{}, ${clear}, ` +
+                    `{${extraCpp}}, bbl::CameraHandle{}, {}, bbl::RenderTargetHandle{}, ` +
+                    `true, ${writerCpp}, ${uniformFloats}u}`;
+                return postProcessTaskCpp(
+                    engine,
+                    `bbl::PostProcessTaskOptions{${stringLiteral(taskName)}, {${passCpp}}}`,
+                );
+            },
+        ),
+    );
+    return { kind: "post-process-task", intrinsic: name };
 }
 
 /**

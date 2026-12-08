@@ -112,6 +112,17 @@ void require_effect_uniform_size(const EffectWrapperRecord& wrapper, std::uint32
 using upstream::transmission_grab_size;
 using upstream::transmission_sampler_max_anisotropy;
 
+inline std::uint32_t render_target_mip_level_count(std::uint32_t width, std::uint32_t height) {
+    const std::uint32_t side = (std::max)(1u, (std::max)(width, height));
+    std::uint32_t levels = 1u;
+    std::uint32_t v = side;
+    while (v > 1u) {
+        v >>= 1u;
+        ++levels;
+    }
+    return levels;
+}
+
 inline std::uint32_t transmission_grab_mip_count() {
     return static_cast<std::uint32_t>(
         upstream::transmission_mip_level_count(transmission_grab_size, transmission_grab_size));

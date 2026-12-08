@@ -99,6 +99,7 @@ import {
     recordedStore,
     recordMapSet,
     ssaoRead,
+    ssrRead,
     store,
     unorderedCameraWrite,
     walkFilledElementOf,
@@ -140,6 +141,8 @@ import {
     soleReturn,
     ssaoMember,
     ssaoReachedRecord,
+    ssrMember,
+    ssrSettingField,
     storedThrough,
     THIN_INSTANCE_OPERATIONS,
 } from "./engine-reach-state.js";
@@ -218,6 +221,7 @@ function expression(
             const owner = expression(state, value.object);
             recordEngineMsaaSamples(state, owner, value);
             ssaoRead(state, owner, value, value.name);
+            ssrRead(state, owner, value, value.name);
             // Only an SSAO task publishes temporal settings, which
             // emission spells off any task (`ssaoTemporalCpp`).
             if (
@@ -231,6 +235,7 @@ function expression(
                 );
             reachMemberFeature(state, value);
             taskTargetRead(state, owner, value);
+            if (owner?.kind === "geometry-task") taskTexture(state, value);
             if (owner?.kind === "post-process-task" && owner.composite)
                 compositeScalar(state, owner.composite, value.name, value);
             if (value.name === "entities")
@@ -1995,6 +2000,38 @@ function statement(
                 if (result) break;
             }
     } else if (
+        each.kind === "if" &&
+        each.otherwise === undefined &&
+        each.then.statements.at(-1)?.kind === "return" &&
+        state.unorderedDepth === 0 &&
+        needsRunOrder(state, each.then)
+    ) {
+        // An early-returning dispatch branch (e.g. selecting a scene mode from
+        // URLSearchParams): the branch runs at most once in run order, mutually
+        // exclusive with the fallthrough statements that follow it.
+        expression(state, each.test);
+        const savedValues = new Map(state.values);
+        const savedRegistered = state.registered;
+        const savedStarted = state.started;
+        const savedScenes = state.scenes.map((scene) => ({
+            scene,
+            camera: scene.camera,
+        }));
+        onPaths(state, true, () => {
+            for (const inner of each.then.statements) {
+                const result = statement(state, inner);
+                if (result) break;
+            }
+        });
+        state.values.clear();
+        for (const [k, v] of savedValues) state.values.set(k, v);
+        state.registered = savedRegistered;
+        state.started = savedStarted;
+        for (const saved of savedScenes) {
+            if (saved.camera !== undefined) saved.scene.camera = saved.camera;
+            else delete saved.scene.camera;
+        }
+    } else if (
         !(each.kind === "loop" && iterate(state, each)) &&
         !(each.kind === "for-of" && iterateEach(state, each))
     ) {
@@ -2628,10 +2665,23 @@ function outOfOrderReach(
         (name === "registerNodeParticleSet" &&
             nativeParticleSet(state, argument(call, 1)) &&
             runsOnceInPlace(state, call)) ||
+        // Adding a task to a scene records nothing per call: the run adds it live.
+        ((name === "addTask" || name === "addTaskAtStart") &&
+            sceneTypedArgument) ||
         // Frame-graph task creation and attachment under an in-place `if`
         // outside any loop runs at most once, recording that branch's task.
         ((name === "createGeometryRendererTask" ||
             name === "createSsaoTask" ||
+            name === "createDepthPyramidTask" ||
+            name === "createScreenSpaceReflectionTask" ||
+            name === "createScreenSpaceReflectionCompositeTask" ||
+            name === "createGenerateMipMapsTask" ||
+            name === "createRenderTarget" ||
+            name === "createRenderTargetTexture" ||
+            name === "createSurfaceRenderTargetTexture" ||
+            name === "createMipMappedRenderTarget" ||
+            name === "enableScreenSpaceReflectionReducedResolution" ||
+            name === "createCustomPostProcessTask" ||
             name === "enablePbrSsao" ||
             name === "createCopyToTextureTask" ||
             name === "addTask" ||
@@ -3169,7 +3219,7 @@ function reachUnorderedOnce(
                 runtimeValue(state, value.object),
                 value,
             );
-        // An SSAO record's setting read wherever it runs.
+        // An SSAO or SSR record's setting read wherever it runs.
         if (value.kind === "property" && ssaoMember(value))
             ssaoRead(
                 state,
@@ -3177,18 +3227,25 @@ function reachUnorderedOnce(
                 value,
                 value.name,
             );
-        // A composite's scalar read wherever it runs.
+        if (value.kind === "property" && ssrMember(value))
+            ssrRead(
+                state,
+                runtimeValue(state, value.object),
+                value,
+                value.name,
+            );
+        // A task's published output target, geometry texture, or composite scalar read wherever it runs.
         const composite =
             value.kind === "property" &&
             engineHandleKind(value.object.type) === "task"
                 ? runtimeValue(state, value.object)
                 : undefined;
-        if (
-            value.kind === "property" &&
-            composite?.kind === "post-process-task" &&
-            composite.composite
-        )
-            compositeScalar(state, composite.composite, value.name, value);
+        if (value.kind === "property" && composite) {
+            taskTargetRead(state, composite, value);
+            if (composite.kind === "geometry-task") taskTexture(state, value);
+            if (composite.kind === "post-process-task" && composite.composite)
+                compositeScalar(state, composite.composite, value.name, value);
+        }
         const name = engineCallName(value);
         const fn = programCallee(value);
         const keyed = keyedStore(state, value);
@@ -3201,6 +3258,7 @@ function reachUnorderedOnce(
             value.target.kind === "property" &&
             (RECORDED_STORES.includes(value.target.name) ||
                 ssaoMember(value.target) ||
+                ssrMember(value.target) ||
                 isNodeInputStore(state, value.target) ||
                 state.guardedSlotStores.has(value.node) ||
                 pbrTextureSlotProp(value.target.name)?.setup === "rebuilt" ||
@@ -3292,6 +3350,11 @@ function reachUnorderedOnce(
                 state.guardedSlotStores.has(stored.node) ||
                 owner?.kind === "screen-space-task" ||
                 owner?.kind === "post-process-task" ||
+                ssrSettingField(
+                    owner,
+                    stored.target.object.type,
+                    stored.target.name,
+                ) !== undefined ||
                 pbrTextureSlotProp(stored.target.name)?.setup === "rebuilt"
             )
                 return store(

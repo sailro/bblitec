@@ -344,22 +344,28 @@ namespace detail {
 
 /** The scene node an engine object is, where it is one. */
 [[nodiscard]] inline std::optional<SceneNodeHandle> scene_node_of(const EngineObject& object) {
+    if (const auto* scene_node = object.get_if<SceneNodeHandle>())
+        return *scene_node;
     if (const auto* mesh = object.get_if<MeshHandle>())
         return SceneNodeHandle(*mesh);
     if (const auto* node = object.get_if<TransformNodeHandle>())
         return SceneNodeHandle(*node);
     if (const auto* asset = object.get_if<AssetHandle>())
         return SceneNodeHandle(*asset);
+    if (const auto* light = object.get_if<LightHandle>())
+        return SceneNodeHandle(*light);
     return std::nullopt;
 }
 
-/** A scene node's name: a mesh's, a transform node's, an imported root's own node's. */
+/** A scene node's name: a mesh's, a transform node's, an imported root's own node's, or a light's. */
 [[nodiscard]] inline std::optional<Value> scene_node_name(Engine& engine,
                                                           const SceneNodeHandle& node) {
     if (const auto* mesh = std::get_if<MeshHandle>(&node))
         return Value(handle_at(engine.meshes, *mesh).name);
     if (const auto* transform = std::get_if<TransformNodeHandle>(&node))
         return Value(handle_at(engine.transform_nodes, *transform).name);
+    if (std::holds_alternative<LightHandle>(node))
+        return Value(std::string());
     const AssetRecord& asset = engine.assets.at(std::get<AssetHandle>(node).value);
     if (asset.root_node.value == invalid_handle)
         return std::nullopt;
@@ -498,8 +504,28 @@ private:
  * (load-gltf.ts, gltf-feature-lights-punctual.ts).
  */
 [[nodiscard]] inline Value asset_entities(Engine& engine, AssetHandle asset) {
-    Array<Value> entities{box_engine(asset)};
-    for (const LightHandle light : engine.assets.at(asset.value).lights)
+    const AssetRecord& record = engine.assets.at(asset.value);
+    Array<Value> entities{};
+    if (record.has_synthetic_root) {
+        entities.push_back(box_engine(asset));
+    } else {
+        for (const TransformNodeHandle& tn : record.nodes) {
+            if (tn.value != invalid_handle && tn.value < engine.transform_nodes.size() &&
+                engine.transform_nodes[tn.value].parent.value == invalid_handle) {
+                entities.push_back(box_engine(SceneNodeHandle{tn}));
+            }
+        }
+        for (const MeshHandle& mesh : record.meshes) {
+            if (mesh.value != invalid_handle && mesh.value < engine.meshes.size()) {
+                const MeshRecord& mr = engine.meshes[mesh.value];
+                if (mr.parent.value == invalid_handle &&
+                    mr.transform_parent.value == invalid_handle) {
+                    entities.push_back(box_engine(SceneNodeHandle{mesh}));
+                }
+            }
+        }
+    }
+    for (const LightHandle light : record.lights)
         entities.push_back(box_engine(light));
     return Value(std::move(entities));
 }
@@ -565,6 +591,8 @@ struct TextureUvRecord {
  * spells it only for a key the engine answers.
  */
 [[nodiscard]] inline bool scene_node_in(const SceneNodeHandle& node, std::string_view key) {
+    if (std::holds_alternative<LightHandle>(node) && key == "lightType")
+        return true;
     if (const auto has = detail::scene_node_has_key(std::holds_alternative<MeshHandle>(node), key))
         return *has;
     throw Unsupported("An `in` test of a scene node's key the engine does not answer.");
@@ -585,6 +613,55 @@ struct TextureUvRecord {
     if (auto name = detail::scene_node_name(engine, node))
         return *std::move(name);
     throw Unsupported("An imported root without a node of its own has no name the engine answers.");
+}
+
+/** Unbox an IR Array<Value> of MeshHandle into std::vector<MeshHandle>. */
+[[nodiscard]] inline std::vector<MeshHandle> unbox_mesh_array(const Value& value) {
+    const auto* arr = value.get_if<Array<Value>>();
+    if (!arr)
+        throw js::NamedError("TypeError", "geometry meshes must be an array");
+    std::vector<MeshHandle> out;
+    out.reserve(arr->size());
+    for (const Value& elem : *arr) {
+        out.push_back(unbox_engine<MeshHandle>(elem, "a mesh"));
+    }
+    return out;
+}
+
+/** Standard material specular or opacity texture, boxed as FileTexture when present, else undefined. */
+[[nodiscard]] inline Value standard_material_texture_value(const Engine& engine,
+                                                           MaterialHandle material, bool specular) {
+    const MaterialRecord& record = handle_at(engine.materials, material);
+    if (!record.standard_material)
+        return Value();
+    const TextureData& tex = specular ? record.specular_texture : record.opacity_texture;
+    if (!tex.has_image())
+        return Value();
+    return box_engine(FileTexture{tex, tex.rgba_width, tex.rgba_height, 0});
+}
+
+/** A scene node's material read off its handle (boxed MaterialHandle if mesh, else undefined). */
+[[nodiscard]] inline Value scene_node_material_value(Engine& engine, const SceneNodeHandle& node) {
+    if (const auto* mesh = std::get_if<MeshHandle>(&node)) {
+        const MaterialHandle mat = handle_at(engine.meshes, *mesh).material;
+        return mat.value == invalid_handle ? Value() : box_engine(mat);
+    }
+    return Value();
+}
+
+/** Wrap a lowered IR `writeUniforms(data)` callback for `createCustomPostProcessTask`. */
+[[nodiscard]] inline std::function<void(std::span<float>)>
+make_custom_post_process_uniform_writer(Value callback) {
+    if (callback.is<Undefined>() || callback.is<Null>())
+        return {};
+    return [fn = std::move(callback)](std::span<float> out) {
+        Value arr = make_typed<float>(Value(static_cast<double>(out.size())));
+        static_cast<void>(call(fn, Value(), {arr}));
+        const js::F32Array& values = typed_array<float>(arr, "writeUniforms");
+        const std::size_t n = std::min(out.size(), values.size());
+        for (std::size_t i = 0; i < n; ++i)
+            out[i] = values[i];
+    };
 }
 
 /**

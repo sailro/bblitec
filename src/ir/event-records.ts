@@ -437,6 +437,8 @@ export function eventRecordCpp(
             // interface's `instanceof` tests (`dom_instance_target`).
             if (name === "target")
                 return `bbl::ir::box_engine(${domEventTargetCpp("event", "target")})`;
+            if (name === "type")
+                return "bbl::ir::Value(event.dom ? event.dom->type : std::string{})";
             if (family === "gamepad" && name === "gamepad")
                 return "bbl::ir::gamepad_value(*engine, event.gamepad)";
             const member: PlatformEventMember | undefined =

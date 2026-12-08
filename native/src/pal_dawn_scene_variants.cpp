@@ -1549,20 +1549,33 @@ void apply_geometry_color_targets(WGPUFragmentState& fragment, WGPUDepthStencilS
                                   const DawnState& state, const FrameTaskRecord& task,
                                   std::size_t entry_color_target_count, const char* family,
                                   const WGPUBlendState* blend) {
+    const WGPUTextureFormat color_format =
+        (task.geometry.target.value != invalid_handle &&
+         task.geometry.target.value < state.render_targets.size() &&
+         state.render_targets[task.geometry.target.value].color_format !=
+             WGPUTextureFormat_Undefined)
+            ? state.render_targets[task.geometry.target.value].color_format
+            : state.frame_color_format;
     const std::vector<WGPUTextureFormat> formats = geometry_color_target_formats<WGPUTextureFormat>(
         task, entry_color_target_count, family,
-        [](TextureFormatClass format_class) { return texture_format(format_class); },
-        state.frame_color_format);
+        [](TextureFormatClass format_class) { return texture_format(format_class); }, color_format);
+    const std::size_t attachment_count = task.geometry.attachments.size();
     targets.reserve(formats.size());
-    for (const WGPUTextureFormat format : formats) {
+    for (std::size_t i = 0; i < formats.size(); ++i) {
         WGPUColorTargetState target = WGPU_COLOR_TARGET_STATE_INIT;
-        target.format = format;
-        target.blend = blend;
+        target.format = formats[i];
+        if (blend) {
+            if (i < attachment_count) {
+                target.writeMask = WGPUColorWriteMask_None;
+            } else {
+                target.blend = blend;
+            }
+        }
         targets.push_back(target);
     }
     fragment.targetCount = targets.size();
     fragment.targets = targets.data();
-    depth_stencil.depthWriteEnabled = WGPUOptionalBool_True;
+    depth_stencil.depthWriteEnabled = blend ? WGPUOptionalBool_False : WGPUOptionalBool_True;
 }
 #endif
 

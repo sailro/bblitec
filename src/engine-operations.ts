@@ -9315,6 +9315,15 @@ export const ENGINE_OPERATIONS = operations({
         result: "render-target",
         synchronous: true,
     },
+    createMipMappedRenderTarget: {
+        features: ["frame-graph:resources"],
+        parameters: [{ kind: "prepared" }],
+        required: 1,
+        spell: (engine, [options]) =>
+            `bbl::create_render_target(${engine}, ${options})`,
+        result: "render-target",
+        synchronous: true,
+    },
     /** Its options a bag (`effectTaskOptionsFromBag`); it renders into a scene's frame graph. */
     createEffectRenderTask: effectRenderTask,
     createUniformEffectRenderTask: effectRenderTask,
@@ -9964,6 +9973,110 @@ export const ENGINE_OPERATIONS = operations({
         required: 3,
         spell: () => "",
         result: "task",
+        synchronous: true,
+    },
+    loadCubeTexture: {
+        features: ["texture:file"],
+        parameters: [
+            handle("engine"),
+            { kind: "prepared" },
+            { kind: "prepared" },
+        ],
+        required: 2,
+        spell: () => "",
+        result: "cube-texture",
+        synchronous: false,
+    },
+    prefilterCubeTexture: {
+        features: ["texture:prefilter-cube"],
+        parameters: [
+            handle("engine"),
+            handle("cube-texture"),
+            { kind: "prepared" },
+        ],
+        required: 2,
+        spell: (engine, [, cube]) =>
+            `bbl::prefilter_cube_texture(${engine}, ${cube ?? ""}, true)`,
+        result: "cube-texture",
+        synchronous: true,
+    },
+    createDepthPyramid: {
+        features: ["renderer:depth-pyramid"],
+        parameters: [handle("engine"), { kind: "prepared" }],
+        required: 2,
+        spell: () => "",
+        result: "depth-pyramid",
+        synchronous: true,
+    },
+    createDepthPyramidTask: {
+        ordered: true,
+        features: ["renderer:depth-pyramid", "renderer:frame-graph"],
+        parameters: [handle("engine"), handle("scene"), { kind: "prepared" }],
+        required: 3,
+        spell: () => "",
+        result: "task",
+        synchronous: true,
+    },
+    createScreenSpaceReflectionTask: {
+        ordered: true,
+        features: ["renderer:ssr", "renderer:frame-graph"],
+        parameters: [{ kind: "prepared" }, handle("engine"), handle("scene")],
+        required: 3,
+        spell: () => "",
+        result: "task",
+        synchronous: true,
+    },
+    createScreenSpaceReflectionCompositeTask: {
+        ordered: true,
+        features: ["renderer:ssr", "renderer:frame-graph"],
+        parameters: [{ kind: "prepared" }, handle("engine"), handle("scene")],
+        required: 3,
+        spell: () => "",
+        result: "task",
+        synchronous: true,
+    },
+    createGenerateMipMapsTask: {
+        ordered: true,
+        features: ["renderer:ssr", "renderer:frame-graph"],
+        parameters: [{ kind: "prepared" }, handle("engine"), handle("scene")],
+        required: 3,
+        spell: () => "",
+        result: "task",
+        synchronous: true,
+    },
+    createEnvironmentSpecularTextureDescription: {
+        inert: true,
+        features: ["renderer:ssr"],
+        parameters: [],
+        required: 0,
+        spell: () => "bbl::ir::Value()",
+        synchronous: true,
+    },
+    getStandardSpecularTexture: {
+        features: ["material:standard"],
+        parameters: [handle("material")],
+        required: 1,
+        spell: (engine, [material]) =>
+            `bbl::ir::standard_material_texture_value(${engine}, ${material ?? ""}, true)`,
+        value: true,
+        synchronous: true,
+    },
+    getStandardOpacityTexture: {
+        features: ["material:standard"],
+        parameters: [handle("material")],
+        required: 1,
+        spell: (engine, [material]) =>
+            `bbl::ir::standard_material_texture_value(${engine}, ${material ?? ""}, false)`,
+        value: true,
+        synchronous: true,
+    },
+    enableScreenSpaceReflectionReducedResolution: {
+        features: ["renderer:ssr"],
+        parameters: [handle("task")],
+        required: 1,
+        spell: (engine, [task]) =>
+            `bbl::enable_ssr_reduced_resolution(${engine}, ${task ?? ""})`,
+        result: "ssr-reduced-resolution",
         synchronous: true,
     },
     /** The task's half-resolution settings, installed once (`SSAO_CALLS.enabler`). */
@@ -10697,6 +10810,19 @@ export const ENGINE_OPERATIONS = operations({
     getViewMatrix: cameraMatrixOperation("getViewMatrix"),
     getProjectionMatrix: cameraMatrixOperation("getProjectionMatrix"),
     getViewProjectionMatrix: cameraMatrixOperation("getViewProjectionMatrix"),
+    getEffectiveAspectRatio: {
+        features: [CAMERA_MATRIX_FEATURE],
+        parameters: [
+            handle("camera"),
+            { kind: "number", precision: "double" },
+            { kind: "number", precision: "double" },
+        ],
+        required: 3,
+        spell: (engine, [camera, width, height]) =>
+            `bbl::upstream::effective_aspect_ratio(${recordAt(`${engine}.cameras`, camera ?? "")}, ${width ?? "1.0"}, ${height ?? "1.0"})`,
+        primitive: "number",
+        synchronous: true,
+    },
     /** A plain value: the pin's `{ x, y, z }` record (`cameraPositionCpp`). */
     getCameraPosition: {
         features: [],
@@ -12760,6 +12886,17 @@ export function postProcessOutputTargetCpp(
     return `${recordAt(`${engine}.frame_tasks`, task)}.post_process.output_target`;
 }
 
+export function ssrOutputTargetCpp(engine: string, task: string): string {
+    return `${recordAt(`${engine}.frame_tasks`, task)}.ssr.output_target`;
+}
+
+export function ssrCompositeOutputTargetCpp(
+    engine: string,
+    task: string,
+): string {
+    return `${recordAt(`${engine}.frame_tasks`, task)}.ssr_composite.output_target`;
+}
+
 /**
  * A plain post-process effect's parameter `slot` (`postProcessParamSlot`):
  * a task recording one pass, so its parameter vector is that pass's; the
@@ -12879,7 +13016,9 @@ export function engineOperation(name: string): EngineOperation | undefined {
     if (!derivedOperations.has(name))
         derivedOperations.set(
             name,
-            postProcessEffect(name) || postProcessComposite(name)
+            postProcessEffect(name) ||
+                postProcessComposite(name) ||
+                name === "createCustomPostProcessTask"
                 ? POST_PROCESS_TASK
                 : isScreenSpaceIntrinsic(name)
                   ? SCREEN_SPACE_TASK_OPERATION

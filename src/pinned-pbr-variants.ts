@@ -556,7 +556,7 @@ export async function composePinnedPbrVariant(
         // `PBR2_GEOMETRY_OUTPUT` set and rewrites the fragment's return into
         // per-attachment writes. The active attachments are set around the
         // call exactly as `_setActivePbrGeometryAttachments` does.
-        const [geometry] = await Promise.all([
+        const [geometry, geometryView] = await Promise.all([
             importPinnedModule<{
                 composePbrGeometryShader: (
                     composePbr: PinnedComposeFn,
@@ -583,6 +583,11 @@ export async function composePinnedPbrVariant(
                     };
                 };
             }>("material/pbr/pbr-geometry-output-shader.js"),
+            importPinnedModule<{
+                _setActivePbrGeometryAttachments: (
+                    attachments: readonly number[] | undefined,
+                ) => void;
+            }>("material/pbr/pbr-geometry-view.js"),
         ]);
         const attachments = await geometryAttachmentTypes(
             options.geometry.attachments,
@@ -593,6 +598,7 @@ export async function composePinnedPbrVariant(
             : <T>(compose: () => T): T => compose();
         const previous = activeGeometryAttachments;
         activeGeometryAttachments = attachments;
+        geometryView._setActivePbrGeometryAttachments(attachments);
         try {
             const composed = velocity(() =>
                 geometry.composePbrGeometryShader(
@@ -623,6 +629,7 @@ export async function composePinnedPbrVariant(
             };
         } finally {
             activeGeometryAttachments = previous;
+            geometryView._setActivePbrGeometryAttachments(previous);
         }
     }
     // `buildPbrRenderables` composes the renderable's word: the material's

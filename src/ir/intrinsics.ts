@@ -1703,6 +1703,69 @@ function uiRows(): [string, Speller][] {
                 };
             },
         ],
+        [
+            "HTMLSelectElement.prototype.add",
+            (call, spelling) => {
+                const [item] = plainArguments(call, spelling, 1, 2);
+                return {
+                    cpp: `static_cast<void>(${uiAppendChildCpp(
+                        domEngine(spelling),
+                        element(
+                            call.receiver,
+                            spelling,
+                            "HTMLSelectElement.add's select",
+                        ),
+                        element(item, spelling, "An added option"),
+                    )})`,
+                    held: "void",
+                };
+            },
+        ],
+        [
+            "Option",
+            (call, spelling) => {
+                const [text, value, defaultSelected, selected] = plainArguments(
+                    call,
+                    spelling,
+                    0,
+                    4,
+                );
+                const textCpp = text ? spelling.string(text) : "std::string{}";
+                const valueCpp = value
+                    ? `std::optional<std::string>(${spelling.string(value)})`
+                    : "std::nullopt";
+                const defCpp = defaultSelected
+                    ? spelling.convert(defaultSelected, "boolean")
+                    : "false";
+                const selCpp = selected
+                    ? spelling.convert(selected, "boolean")
+                    : "false";
+                return {
+                    cpp: `bbl::ui_create_option(${domEngine(spelling)}, ${textCpp}, ${valueCpp}, ${defCpp}, ${selCpp})`,
+                    held: heldHandle("ui-element"),
+                };
+            },
+        ],
+        [
+            "KeyboardEvent",
+            (call, spelling) => {
+                plainArguments(call, spelling, 1, 2);
+                return {
+                    cpp: "bbl::ir::make_literal()",
+                    held: "value",
+                };
+            },
+        ],
+        [
+            "EventTarget.prototype.dispatchEvent",
+            (call, spelling) => {
+                plainArguments(call, spelling, 1, 1);
+                return {
+                    cpp: "true",
+                    held: "boolean",
+                };
+            },
+        ],
         ["ParentNode.prototype.append", appendNodes(false)],
         ["ParentNode.prototype.replaceChildren", appendNodes(true)],
         // A retained canvas's 2D context is its canvas (`canvas-2d.ts`).
@@ -4047,6 +4110,13 @@ function webDataRows(): NativeIntrinsicRow[] {
         row("TextDecoder", constructed("TextDecoder", "make_text_decoder", 2)),
         row("DOMRect", constructed("DOMRect", "dom_rect_of", 4)),
         row("URL", constructed("URL", "url_of", 2)),
+        row("URL.prototype.toString", (call, spelling) => {
+            plainArguments(call, spelling, 0, 0);
+            return {
+                cpp: `bbl::ir::to_string(bbl::ir::detail::url_get<&bbl::js::Url::href>(${receiver(call, spelling, "value")}, {}))`,
+                held: "string",
+            };
+        }),
         row(
             "AbortController",
             constructed("AbortController", "make_abort_controller", 0),

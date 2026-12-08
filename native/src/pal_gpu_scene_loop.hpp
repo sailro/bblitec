@@ -108,7 +108,8 @@ inline void prepare_scene_draw_pipeline(
     case upstream::RenderMaterialKind::standard: {
         const auto variant = standard_variant_for_draw(scene, engine, draw, ctx.shader);
         if (variant == npos)
-            throw std::runtime_error("Startup Standard draw has no composed variant.");
+            throw std::runtime_error("Startup Standard draw has no composed variant: " +
+                                     standard_variant_request(scene, engine, draw));
         prepare_standard(prepare, variant);
         break;
     }

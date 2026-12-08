@@ -33,6 +33,9 @@ export interface PinnedSceneArm {
     /** The single-light kind for `lightMode` 1, empty otherwise. */
     singleLightType: string;
     toneMapping: boolean;
+    /** Whether the arm carries `PBR_HAS_ENV`; set only when the program
+     *  composes both non-IBL and IBL arms. */
+    environment?: boolean;
     /**
      * The scene's area lighting this arm composes under, as its
      * `rectAreaLightingModes` index; absent in a program that never enables
@@ -72,8 +75,9 @@ interface PinnedSceneArmRequest {
      * for an unset `imageProcessing.toneMapping`.
      */
     toneMappingName?: string;
-    /** Whether the scene has an environment (`PBR_HAS_ENV`). */
-    environment: boolean;
+    /** Whether the scene has an environment (`PBR_HAS_ENV`), or both states
+     *  when a program can draw with and without one. */
+    environment: boolean | readonly boolean[];
     /** Whether the scene reaches fog (`PBR_HAS_FOG`); the composed fog arm's
      *  helper and block are lifted from the pin unconditionally, and this bit
      *  is what makes the composer insert them. */
@@ -113,6 +117,12 @@ export async function pinnedSceneArms(
     // mapping is a value upstream, and splitting it here is what let its
     // dependency key move without anything noticing.
     const tone = { toneMapping };
+    const environmentStates: readonly boolean[] = Array.isArray(
+        request.environment,
+    )
+        ? request.environment
+        : [request.environment];
+    const environmentKeyed = environmentStates.length > 1;
     const arms: PinnedSceneArm[] = [];
     for (const mode of request.rectAreaLightings ?? [undefined]) {
         // `scene._lighting` when the scene enabled area lighting: its
@@ -163,49 +173,56 @@ export async function pinnedSceneArms(
                 ? {}
                 : { areaLighting: rectAreaLightingModes.indexOf(mode) };
         const areaLabel = area ? ` +area ${mode}` : "";
-        for (const toneMappingOn of request.toneMapping) {
-            const toneLabel = toneMappingOn ? " +tonemap" : "";
-            const sceneFeatures =
-                (request.environment ? bits.PBR_HAS_ENV : 0) |
-                (request.fog ? bits.PBR_HAS_FOG : 0) |
-                (toneMappingOn ? bits.PBR_HAS_TONEMAP : 0) |
-                (area?.sceneFeatures ?? 0);
-            const toneOptions = toneMappingOn ? tone : {};
-            const push = (
-                label: string,
-                lightMode: 0 | 1 | 2,
-                singleLightType: string,
-                lightOptions: PinnedComposeOptions,
-            ) => {
-                arms.push({
-                    label: `${label}${areaLabel}${toneLabel}`,
-                    lightMode,
-                    singleLightType,
-                    toneMapping: toneMappingOn,
-                    ...areaKey,
-                    ...(area
-                        ? {
-                              areaSelectedFeatures:
-                                  sceneFeatures | area.selected,
-                          }
-                        : {}),
-                    options: {
-                        sceneFeatures,
+        for (const environmentOn of environmentStates) {
+            const envLabel = environmentKeyed && environmentOn ? " +ibl" : "";
+            const envKey = environmentKeyed
+                ? { environment: environmentOn }
+                : {};
+            for (const toneMappingOn of request.toneMapping) {
+                const toneLabel = toneMappingOn ? " +tonemap" : "";
+                const sceneFeatures =
+                    (environmentOn ? bits.PBR_HAS_ENV : 0) |
+                    (request.fog ? bits.PBR_HAS_FOG : 0) |
+                    (toneMappingOn ? bits.PBR_HAS_TONEMAP : 0) |
+                    (area?.sceneFeatures ?? 0);
+                const toneOptions = toneMappingOn ? tone : {};
+                const push = (
+                    label: string,
+                    lightMode: 0 | 1 | 2,
+                    singleLightType: string,
+                    lightOptions: PinnedComposeOptions,
+                ) => {
+                    arms.push({
+                        label: `${label}${areaLabel}${envLabel}${toneLabel}`,
                         lightMode,
-                        ...(singleLightType ? { singleLightType } : {}),
-                        ...lightOptions,
-                        ...toneOptions,
-                    },
-                });
-            };
-            if (request.noLight) push("lights 0", 0, "", {});
-            for (const single of singles) {
-                push("light 1 " + single.type, 1, single.type, {
-                    singleLightWgsl: single.singleLightWgsl,
-                    singleLightBlock: single.singleLightBlock,
-                });
+                        singleLightType,
+                        toneMapping: toneMappingOn,
+                        ...envKey,
+                        ...areaKey,
+                        ...(area
+                            ? {
+                                  areaSelectedFeatures:
+                                      sceneFeatures | area.selected,
+                              }
+                            : {}),
+                        options: {
+                            sceneFeatures,
+                            lightMode,
+                            ...(singleLightType ? { singleLightType } : {}),
+                            ...lightOptions,
+                            ...toneOptions,
+                        },
+                    });
+                };
+                if (request.noLight) push("lights 0", 0, "", {});
+                for (const single of singles) {
+                    push("light 1 " + single.type, 1, single.type, {
+                        singleLightWgsl: single.singleLightWgsl,
+                        singleLightBlock: single.singleLightBlock,
+                    });
+                }
+                if (request.multiLight) push("lights 2", 2, "", multi);
             }
-            if (request.multiLight) push("lights 2", 2, "", multi);
         }
     }
     return arms;

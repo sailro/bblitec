@@ -41,6 +41,11 @@ import { composeComposite, composePostProcess } from "./pinned-post-process.js";
 import { composeScreenSpaceTask } from "./pinned-screen-space.js";
 import { composeSsaoTaskManifest } from "./pinned-ssao.js";
 import {
+    composeDepthPyramidShaders,
+    composePrefilterCubeShader,
+    composeSsrShaders,
+} from "./pinned-ssr.js";
+import {
     hostPageCompileOptions,
     isHostPagePath,
     readHostPage,
@@ -1366,6 +1371,7 @@ async function main(): Promise<void> {
             composePostProcess({
                 intrinsic: task.intrinsic,
                 options: task.options,
+                ...(task.custom ? { custom: task.custom } : {}),
             }),
         ),
     );
@@ -1555,6 +1561,15 @@ async function main(): Promise<void> {
         spriteCustomShaders: result.manifest.spriteCustomShaders,
         effects: result.manifest.effects,
         ...(esmShadows.length > 0 ? { esmShadows } : {}),
+        ...(result.manifest.features.includes("renderer:depth-pyramid")
+            ? { depthPyramidShaders: await composeDepthPyramidShaders() }
+            : {}),
+        ...(result.manifest.features.includes("texture:prefilter-cube")
+            ? { prefilterCubeShader: await composePrefilterCubeShader() }
+            : {}),
+        ...(result.manifest.features.includes("renderer:ssr")
+            ? { ssrShaders: await composeSsrShaders() }
+            : {}),
         ...(splatShaderModule !== undefined ? { splatShaderModule } : {}),
         ...(splatSh !== undefined ? { splatSh } : {}),
         ...(pinnedBackgrounds.length > 0 ? { pinnedBackgrounds } : {}),

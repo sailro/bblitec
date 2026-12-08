@@ -25,12 +25,13 @@ inline namespace dawn_scene {
 #if (BBLITE_HAS_DAWN && BBLITE_HAS_PBR_RENDERER)
 WGPUTexture create_frame_texture(DawnState& state, WGPUTextureFormat format, std::uint32_t samples,
                                  std::uint32_t width, std::uint32_t height, WGPUTextureUsage usage,
-                                 std::uint32_t layers) {
+                                 std::uint32_t layers, std::uint32_t mip_levels) {
     WGPUTextureDescriptor descriptor = WGPU_TEXTURE_DESCRIPTOR_INIT;
     descriptor.usage = usage;
     descriptor.size = {width, height, layers};
     descriptor.format = format;
     descriptor.sampleCount = samples;
+    descriptor.mipLevelCount = mip_levels;
     DawnTexture texture{wgpuDeviceCreateTexture(state.device, &descriptor)};
     if (!texture)
         dawn_error("wgpuDeviceCreateTexture frame graph");
@@ -93,6 +94,10 @@ void create_frame_graph_textures(DawnState& state, const Engine& engine, std::ui
         const auto samples = task_sample_count(state, record.samples);
         const auto color_format = planned.color_format;
         if (record.has_color) {
+            const std::uint32_t color_mips =
+                (record.mipmapped && samples == 1)
+                    ? render_target_mip_level_count(target.width, target.height)
+                    : 1u;
             const auto canvas_storage =
                 canvas_resolve_uses_storage(
                     canvas_resolves[index],
@@ -113,20 +118,32 @@ void create_frame_graph_textures(DawnState& state, const Engine& engine, std::ui
                     // A task's grab loads a multisampled target's samples.
                     : record.color_binding
                           ? WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_TextureBinding
-                          : WGPUTextureUsage_RenderAttachment);
-            target.color_view = create_dawn_texture_view(target.color, nullptr,
-                                                         "wgpuTextureCreateView frame graph color");
-            if (samples == 1) {
+                          : WGPUTextureUsage_RenderAttachment,
+                1u, color_mips);
+            if (color_mips > 1u) {
+                WGPUTextureViewDescriptor mip0 = WGPU_TEXTURE_VIEW_DESCRIPTOR_INIT;
+                mip0.baseMipLevel = 0;
+                mip0.mipLevelCount = 1;
+                target.color_view = create_dawn_texture_view(
+                    target.color, &mip0, "wgpuTextureCreateView frame graph color mip 0");
                 target.sampled_color = target.color.retain();
-                target.sampled_color_view = target.color_view.retain();
+                target.sampled_color_view = create_dawn_texture_view(
+                    target.color, nullptr, "wgpuTextureCreateView frame graph color full mips");
             } else {
-                target.sampled_color = create_frame_texture(
-                    state, color_format, 1, target.width, target.height,
-                    WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_TextureBinding |
-                        WGPUTextureUsage_CopySrc);
-                target.sampled_color_view =
-                    create_dawn_texture_view(target.sampled_color, nullptr,
-                                             "wgpuTextureCreateView frame graph sampled color");
+                target.color_view = create_dawn_texture_view(
+                    target.color, nullptr, "wgpuTextureCreateView frame graph color");
+                if (samples == 1) {
+                    target.sampled_color = target.color.retain();
+                    target.sampled_color_view = target.color_view.retain();
+                } else {
+                    target.sampled_color = create_frame_texture(
+                        state, color_format, 1, target.width, target.height,
+                        WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_TextureBinding |
+                            WGPUTextureUsage_CopySrc);
+                    target.sampled_color_view =
+                        create_dawn_texture_view(target.sampled_color, nullptr,
+                                                 "wgpuTextureCreateView frame graph sampled color");
+                }
             }
         }
         if (record.has_depth) {

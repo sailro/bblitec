@@ -4528,6 +4528,22 @@ const authoredInputs: readonly SceneInput[] = [
         },
     },
     {
+        id: "scene369",
+        name: "Scene 369 - Screen-Space Reflections",
+        source: "corpus/babylon-lite/lab/lite/src/lite/scene369.ts",
+        title: "Babylon Lite Native - Screen-Space Reflections",
+        parity: {
+            // MEASURED: Dawn is 0.000/0.000 (100% exact, max=0) on both LH
+            // (scene369) and RH (scene370); SDL_GPU is 0.006/0.006 (99.99%
+            // exact, interior=0.000, 120 grazing curb-edge pixels).
+            maxFullMad: 0.01,
+            maxForegroundMad: 0.01,
+            dawnThresholds: { maxFullMad: 0.001, maxForegroundMad: 0.001 },
+            backgroundColor: [51, 51, 77],
+            backgroundThreshold: 30,
+        },
+    },
+    {
         id: "scene372",
         name: "Scene 372 - NPE Lifecycle and Core Updates",
         source: "corpus/babylon-lite/lab/lite/src/lite/scene372.ts",
@@ -6102,6 +6118,40 @@ const authoredInputs: readonly SceneInput[] = [
             // The demo clears to (0.045, 0.055, 0.075): 11, 14, 19 in 8-bit.
             backgroundColor: [11, 14, 19],
             backgroundThreshold: 8,
+            nativeEnvironment: fixedCaptureEnvironment(),
+        },
+    },
+    {
+        id: "screen-space-reflections",
+        name: "Screen-Space Reflections",
+        ...labDemo("screen-space-reflections"),
+        sourceOrigin: "babylon-lite-application",
+        title: "Babylon Lite Native - Screen-Space Reflections",
+        parity: {
+            neutralityPartition: {
+                width: 1280,
+                height: 720,
+                // The GPU timing panel's values: live measurements.
+                regions: [
+                    {
+                        name: "GPU timings",
+                        x: 990,
+                        y: 52,
+                        width: 274,
+                        height: 180,
+                    },
+                ],
+            },
+            // MEASURED 1.045/1.135 on SDL_GPU and 1.046/1.136 on Dawn for the
+            // full page (control panel sliders/checkboxes/selects, status bar,
+            // and live GPU timings panel); the canvas-only lane is 0.000/0.000
+            // on both backends.
+            referenceFrame: 180,
+            maxFullMad: 1.2,
+            maxForegroundMad: 1.3,
+            canvasThresholds: { maxFullMad: 0.002, maxForegroundMad: 0.002 },
+            backgroundColor: [3, 4, 7],
+            backgroundThreshold: 12,
             nativeEnvironment: fixedCaptureEnvironment(),
         },
     },

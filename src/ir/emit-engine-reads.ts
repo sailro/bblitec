@@ -57,13 +57,19 @@ export function emitEngineInTest(
     object: EngineOperand,
     key: string,
 ): string | undefined {
-    return key === ENGINE_IN_TEST_DISPATCH.thinInstances.key &&
+    if (
+        key === ENGINE_IN_TEST_DISPATCH.thinInstances.key &&
         isSceneNodeHandle(object.handle)
-        ? sceneNodeThinInstancesInCpp(
-              options.engine,
-              `bbl::SceneNodeHandle(${object.cpp})`,
-          )
-        : undefined;
+    )
+        return sceneNodeThinInstancesInCpp(
+            options.engine,
+            `bbl::SceneNodeHandle(${object.cpp})`,
+        );
+    if (key === "material" && isSceneNodeHandle(object.handle))
+        return `std::holds_alternative<bbl::MeshHandle>(bbl::SceneNodeHandle(${object.cpp}))`;
+    if (key === "children" && isSceneNodeHandle(object.handle)) return "true";
+    if (key === "children" && object.handle === "light") return "false";
+    return undefined;
 }
 
 /** Spells a property read on a handle-held object (`EngineEmission.read`). */
@@ -77,10 +83,31 @@ export function emitEngineRead(
     // Reach-recorded contextual reads (`storeSpellings`, published task
     // targets/textures, and realm engine canvas).
     const spelling = options.storeSpellings.get(site);
+    if (
+        object.handle === "scene" &&
+        name === ENGINE_MEMBER_DISPATCH.imageProcessing
+    )
+        return {
+            cpp: `[&](const auto& env) { static const bbl::ir::Shape& shape = bbl::ir::Shape::literal({"exposure", "contrast", "toneMappingEnabled", "toneMapping"}); return bbl::ir::make_object(shape, {bbl::ir::Value(static_cast<double>(env.exposure)), bbl::ir::Value(static_cast<double>(env.contrast)), bbl::ir::Value(env.tone_mapping_enabled), env.tone_mapping.empty() ? bbl::ir::Value() : bbl::ir::Value(env.tone_mapping)}); }(${object.cpp}.environment)`,
+            value: true,
+        };
+    if (object.handle === "camera") {
+        const cameraVector = cameraVectorField(name);
+        if (cameraVector)
+            return {
+                cpp: `[&](const auto& v) { static const bbl::ir::Shape& shape = bbl::ir::Shape::literal({"x", "y", "z"}); return bbl::ir::make_object(shape, {bbl::ir::Value(static_cast<double>(v.x)), bbl::ir::Value(static_cast<double>(v.y)), bbl::ir::Value(static_cast<double>(v.z))}); }(${recordAt(`${options.engine}.cameras`, object.cpp)}.${cameraVector})`,
+                value: true,
+            };
+    }
     if (spelling?.kind === STORE_SPELLING_KIND.ssaoSetting)
         return {
             cpp: `${ssaoRecordCpp(spelling.record, options.engine, object.cpp)}.${spelling.field.native}`,
             primitive: spelling.field.kind,
+        };
+    if (spelling?.kind === STORE_SPELLING_KIND.ssrSetting)
+        return {
+            cpp: `${recordAt(`${options.engine}.frame_tasks`, object.cpp)}.${spelling.field}`,
+            primitive: spelling.value,
         };
     if (spelling?.kind === STORE_SPELLING_KIND.ssaoNormal)
         return {
@@ -146,6 +173,16 @@ export function emitEngineRead(
     if (spelling?.kind === STORE_SPELLING_KIND.sceneNodeName)
         return {
             cpp: `bbl::ir::scene_node_name_value(${options.engine}, ${object.cpp})`,
+            value: true,
+        };
+    // A scene node's material, which the engine answers (boxed MaterialHandle if mesh, else undefined).
+    if (
+        spelling?.kind === STORE_SPELLING_KIND.sceneNodeMaterial ||
+        (object.handle === "scene-node" &&
+            name === ENGINE_MEMBER_DISPATCH.material)
+    )
+        return {
+            cpp: `bbl::ir::scene_node_material_value(${options.engine}, ${object.cpp})`,
             value: true,
         };
     // A render target a task publishes (a pass's `outputTexture`).

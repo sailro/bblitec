@@ -51,6 +51,11 @@ import {
     pinnedConstantProperty,
     pinnedInterfaceType,
 } from "../compiler/symbols.js";
+import { sharedPinnedContext } from "../lowering/context.js";
+import {
+    pinnedToneMapping,
+    toneMappingExportNames,
+} from "../pinned-tone-mapping.js";
 import {
     activationOrderIsUnobservable,
     reactionOrderIsUnobservable,
@@ -6146,13 +6151,26 @@ function foldPinnedConstants(
 ): void {
     for (const fn of program.functions)
         rewriteFunction(fn, (expression) => {
+            const constantName =
+                expression.kind === "property"
+                    ? engineConstantName(expression.object)
+                    : undefined;
             if (
                 expression.kind !== "property" ||
-                engineConstantName(expression.object) === undefined ||
+                constantName === undefined ||
                 !ts.isPropertyAccessExpression(expression.node)
             )
                 return undefined;
-            const value = pinnedConstantProperty(checker, expression.node);
+            const value =
+                pinnedConstantProperty(checker, expression.node) ??
+                (toneMappingExportNames().includes(constantName) &&
+                (expression.name === "id" ||
+                    expression.name === "helpersWGSL" ||
+                    expression.name === "callWGSL")
+                    ? pinnedToneMapping(constantName, sharedPinnedContext())[
+                          expression.name
+                      ]
+                    : undefined);
             return value === undefined
                 ? undefined
                 : {

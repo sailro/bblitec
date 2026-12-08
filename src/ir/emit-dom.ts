@@ -415,6 +415,16 @@ export function uiElementRead(
             primitive: "string",
         };
     }
+    if (name === "selectedIndex" && declaresTags(object, ["select"]))
+        return {
+            cpp: `bbl::ui_get_selected_index(${engine}, ${object.cpp})`,
+            primitive: "number",
+        };
+    if (name === "options" && declaresTags(object, ["select"]))
+        return {
+            cpp: `bbl::ir::engine_array(bbl::ui_select_options(${engine}, ${object.cpp}))`,
+            value: true,
+        };
     // A file input's selection (`input_files_value`).
     if (fileInputSelection(object.expression, name))
         return {
@@ -777,7 +787,11 @@ export function uiElementWrite(store: UiElementStore): string | false {
         return authoredMarkupCpp(engine, object.cpp, authored, text);
     if (name === "innerHTML" && lowered !== undefined)
         return `${uiSetInnerRmlCpp(engine, object.cpp, chosenLoweringCpp(lowered, text))};`;
-    if (name === "textContent" || name === "innerText")
+    if (
+        name === "textContent" ||
+        name === "innerText" ||
+        (name === "text" && declaresTags(object, ["option"]))
+    )
         return [
             ...(spelling?.kind === STORE_SPELLING_KIND.styleSheet
                 ? spelling.statements(engine, object.cpp)

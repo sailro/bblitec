@@ -21,6 +21,7 @@ import {
 
 const GEOMETRY_TASK_OPTIONS = [
     "name",
+    "meshes",
     "samples",
     "textureDescriptions",
     "targetTexture",
@@ -42,6 +43,7 @@ const GEOMETRY_TEXTURE_TYPES: readonly GeometryTextureTypeName[] = [
     "WORLD_NORMAL",
     "ALBEDO",
     "LINEAR_VELOCITY",
+    "ENVIRONMENT_SPECULAR",
 ];
 
 function isGeometryTextureType(name: string): name is GeometryTextureTypeName {
@@ -63,6 +65,7 @@ const GEOMETRY_TEXTURE_PROPERTIES: Readonly<
     geometryWorldNormalTexture: "WORLD_NORMAL",
     geometryAlbedoTexture: "ALBEDO",
     geometryLinearVelocityTexture: "LINEAR_VELOCITY",
+    geometryEnvironmentSpecularTexture: "ENVIRONMENT_SPECULAR",
 };
 
 const geometryTextureFormat: TableOption = {
@@ -243,7 +246,7 @@ export function decideGeometryRendererTask(
             `{${described.join(", ")}}, ` +
             `${hasTarget ? spellings.target("targetTexture") : "bbl::RenderTargetHandle{}"}, ` +
             `${clearColorSite ? "true" : "false"}, ` +
-            `${clearColorSite ? spellings.color4("targetTextureClearColor") : "bbl::Color4{}"}, {}}`,
+            `${clearColorSite ? spellings.color4("targetTextureClearColor") : "bbl::Color4{}"}, {}, {}, std::nullopt}`,
     };
 }
 

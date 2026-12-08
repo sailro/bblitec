@@ -90,6 +90,7 @@ export interface RenderTargetOptionSpellings {
     readonly depthFormat?: string | undefined;
     /** Statements on `options` sizing it after its surface. */
     readonly sizing?: string | undefined;
+    readonly mipmapped?: boolean | undefined;
 }
 
 /** A render-target texture's depth sampling (`withSampledDepthTexture`). */
@@ -116,5 +117,7 @@ export function renderTargetOptionsCpp(
         cpp = `[&]() { auto options = ${cpp}; ${parts.colorFormat ? `options.format = ${parts.colorFormat}; options.has_format = true;` : ""} ${parts.depthFormat ? `options.depth_format = ${parts.depthFormat};` : ""} return options; }()`;
     if (parts.sizing)
         cpp = `[&]() { auto options = ${cpp}; ${parts.sizing} return options; }()`;
+    if (parts.mipmapped)
+        cpp = `[&]() { auto options = ${cpp}; options.mipmapped = true; return options; }()`;
     return cpp;
 }

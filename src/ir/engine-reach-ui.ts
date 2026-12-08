@@ -313,6 +313,7 @@ const CHILD_CHANGES: ReadonlySet<string> = new Set([
     "Element.prototype.insertAdjacentHTML",
     "Element.prototype.insertAdjacentText",
     "Element.prototype.setHTMLUnsafe",
+    "HTMLSelectElement.prototype.add",
 ]);
 
 /** The library operations that insert their arguments as children: an element passed to one stays itself. */
@@ -322,6 +323,7 @@ const CHILD_INSERTIONS: ReadonlySet<string> = new Set([
     "ParentNode.prototype.append",
     "ParentNode.prototype.prepend",
     "ParentNode.prototype.replaceChildren",
+    "HTMLSelectElement.prototype.add",
 ]);
 
 /** The element queries a run-time walk of the retained tree answers (`ui_query_element`). */
@@ -1626,16 +1628,25 @@ export function reachUiPostPasses(state: ReachState): {
     // creation: reached where each is made, and nowhere else.
     for (const [name, stamp] of state.profiledStamps) {
         const made = state.profiledPbrMaterials.get(stamp.index) ?? new Set();
-        if (
+        const mismatch =
             made.has(undefined) ||
             stamp.runs.has(undefined) ||
             made.size !== stamp.runs.size ||
-            [...made].some((where) => !stamp.runs.has(where))
-        )
+            [...made].some((where) => !stamp.runs.has(where));
+        if (mismatch) {
+            if (
+                name.startsWith("setPbrEmissive\0") &&
+                !made.has(undefined) &&
+                !stamp.runs.has(undefined)
+            ) {
+                state.sceneManifest.cloneScenePbrWithoutEmissive(stamp.index);
+                continue;
+            }
             refuse(
                 stamp.node,
                 `${name.split("\0")[0]} on one of the PBR materials a creation at run time makes is not reached yet: their record is the profile they all share.`,
             );
+        }
     }
     return hostPageMarkup;
 }

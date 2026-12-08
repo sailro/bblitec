@@ -850,6 +850,8 @@ export interface PinnedRenderableVariant {
     lightMode: 0 | 1 | 2;
     singleLightType: string;
     toneMapping: boolean;
+    /** The arm's IBL environment key (`PinnedSceneArm.environment`). */
+    environment?: boolean;
     /** The arm's area lighting key (`PinnedSceneArm.areaLighting`). */
     areaLighting?: number;
     /**
@@ -1008,6 +1010,12 @@ export async function composeRenderableVariants(
             featureSets.get(subject.index) ?? [0]) {
             for (const arm of arms) {
                 if (
+                    arm.environment === false &&
+                    materialRequiresIblArm(state.input)
+                ) {
+                    continue;
+                }
+                if (
                     receiveBit !== 0 &&
                     (meshFeatures & receiveBit) !== 0 &&
                     !pinnedReceiverReachesArm(
@@ -1053,6 +1061,9 @@ export async function composeRenderableVariants(
                     lightMode: arm.lightMode,
                     singleLightType: arm.singleLightType,
                     toneMapping: arm.toneMapping,
+                    ...(arm.environment !== undefined
+                        ? { environment: arm.environment }
+                        : {}),
                     ...(arm.areaLighting !== undefined
                         ? { areaLighting: arm.areaLighting }
                         : {}),
@@ -1098,6 +1109,23 @@ export async function composeRenderableVariants(
 }
 
 /**
+ * Fragments whose pinned composer declares `_dependencies: ["ibl"]`
+ * (`refraction-rtt-fragment.ts`, `local-cubemap-fragment.ts`): they require
+ * `PBR_HAS_ENV` and throw in `topoSort` under a non-IBL arm. In a multi-mode
+ * program that composes both non-IBL and IBL arms, skip the non-IBL arm for
+ * such materials.
+ */
+function materialRequiresIblArm(input: PinnedMaterialInput): boolean {
+    const record = input as Record<string, unknown>;
+    const subsurface = record._subsurface as
+        { refraction?: unknown } | undefined;
+    return (
+        subsurface?.refraction !== undefined ||
+        record._localCubemap !== undefined
+    );
+}
+
+/**
  * The pin composes each geometry task's MRT arm from the same inputs as the
  * colour arm through `composePbrGeometryShader`; only the fragment's return
  * differs, one write per attachment. A material scene code made reaches a
@@ -1137,6 +1165,9 @@ async function composeGeometryTaskVariants(
             lightMode: arm.lightMode,
             singleLightType: arm.singleLightType,
             toneMapping: arm.toneMapping,
+            ...(arm.environment !== undefined
+                ? { environment: arm.environment }
+                : {}),
             ...(arm.areaLighting !== undefined
                 ? { areaLighting: arm.areaLighting }
                 : {}),
@@ -1641,6 +1672,12 @@ export async function composeScenePbrVariants(
         );
         for (const { state, meshFeatures } of draws) {
             for (const arm of arms) {
+                if (
+                    arm.environment === false &&
+                    materialRequiresIblArm(state.input)
+                ) {
+                    continue;
+                }
                 // A receiving mesh reaches fewer arms than the scene does, from
                 // the port's one statement of the pin's own light-mode rule --
                 // the same statement the generated lookup the runtime keys with
@@ -1701,6 +1738,9 @@ export async function composeScenePbrVariants(
                     lightMode: arm.lightMode,
                     singleLightType: arm.singleLightType,
                     toneMapping: arm.toneMapping,
+                    ...(arm.environment !== undefined
+                        ? { environment: arm.environment }
+                        : {}),
                     ...(arm.areaLighting !== undefined
                         ? { areaLighting: arm.areaLighting }
                         : {}),

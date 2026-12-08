@@ -49,6 +49,8 @@ interface PinnedVariantSelector {
     lightMode: 0 | 1 | 2;
     singleLightType: string;
     toneMapping: boolean;
+    /** Whether the arm carries `PBR_HAS_ENV`; absent unless both states compose. */
+    environment?: boolean;
     /** The scene's area lighting (`rectAreaLightingModes` index); absent in a
      *  program that never enables area lighting. */
     areaLighting?: number;
@@ -123,6 +125,9 @@ export function writePinnedPbrVariants(
             lightMode: variant.lightMode,
             singleLightType: variant.singleLightType,
             toneMapping: variant.toneMapping,
+            ...(variant.environment !== undefined
+                ? { environment: variant.environment }
+                : {}),
             ...(variant.areaLighting !== undefined
                 ? { areaLighting: variant.areaLighting }
                 : {}),

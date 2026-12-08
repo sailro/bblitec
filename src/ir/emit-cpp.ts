@@ -186,6 +186,7 @@ import {
     engineTimeout,
     engineTimeoutCpp,
 } from "../compiler/schedulers.js";
+import { toneMappingExportNames } from "../pinned-tone-mapping.js";
 import { startContinuationHead } from "../compiler/engine-lifecycle.js";
 import { renderTaskTargetsCpp } from "../engine-operations.js";
 import type {
@@ -7752,6 +7753,11 @@ class ProgramEmitter {
         if (value) return value;
         const known = this.globalValues.get(name);
         if (known) return { cpp: known, held: "value" };
+        if (name.startsWith("babylon-lite#")) {
+            const exported = name.slice("babylon-lite#".length);
+            if (toneMappingExportNames().includes(exported))
+                return { cpp: stringLiteral(exported), held: "string" };
+        }
         // A host accessor (`devicePixelRatio`), the realm's current value.
         const accessor = hostAccessorCpp(
             name,

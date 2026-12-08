@@ -13,6 +13,11 @@ import { renderLoweredSourceUnits } from "./compiler/lowered-source-units.js";
 import { nodeHierarchyFeatures } from "./compiler/output-projection.js";
 import { createHash } from "node:crypto";
 import type { ComposedEsmShadow } from "./pinned-esm-shadow.js";
+import type {
+    PinnedDepthPyramidShaders,
+    PinnedPrefilterCubeShaders,
+    PinnedSsrShaders,
+} from "./pinned-ssr.js";
 import { lowerLocalCubemap } from "./lowering/local-cubemap-lowerer.js";
 import { lowerShaderExternalTextures } from "./lowering/shader-external-texture.js";
 import type { ShaderModuleDeclaration } from "./shader-composition.js";
@@ -605,6 +610,9 @@ export interface UpstreamEmitOptions {
      * answers rather than a description of them.
      */
     esmShadows?: readonly ComposedEsmShadow[];
+    depthPyramidShaders?: PinnedDepthPyramidShaders;
+    prefilterCubeShader?: PinnedPrefilterCubeShaders;
+    ssrShaders?: PinnedSsrShaders;
     /**
      * Whether a layer or system draws with the stock program. A scene whose
      * every one opts into a custom shader never loads it, so it is not
@@ -1206,7 +1214,10 @@ class GeneratedSourceWriter {
                 pinnedQuaternionHeader(context),
             );
         }
-        if (features.includes("math:mat4-invert")) {
+        if (
+            features.includes("math:mat4-invert") ||
+            features.includes("renderer:ssr")
+        ) {
             this.tree.write(
                 "upstream/include/bblite/upstream/pinned_mat4_invert.hpp",
                 pinnedMat4InvertHeader(context),
@@ -1624,6 +1635,113 @@ ${lowerThinInstanceSync(context)}
                 entryPoint: "main",
                 family: "compute",
             });
+        if (
+            features.includes("renderer:depth-pyramid") &&
+            options.depthPyramidShaders
+        ) {
+            const provenance = context.provenance(
+                "src/frame-graph/depth-pyramid.ts",
+                "createDepthPyramid",
+            );
+            const dp = options.depthPyramidShaders;
+            composedShaders.push(
+                wholeModuleShader("depth-pyramid-copy", dp.copy, provenance),
+                wholeModuleShader(
+                    "depth-pyramid-reduce-min",
+                    dp.reduceMin,
+                    provenance,
+                ),
+                wholeModuleShader(
+                    "depth-pyramid-reduce-max",
+                    dp.reduceMax,
+                    provenance,
+                ),
+                wholeModuleShader(
+                    "depth-pyramid-reduce-nf-depth",
+                    dp.reduceNfDepth,
+                    provenance,
+                ),
+                wholeModuleShader(
+                    "depth-pyramid-reduce-nf",
+                    dp.reduceNf,
+                    provenance,
+                ),
+            );
+        }
+        if (
+            features.includes("texture:prefilter-cube") &&
+            options.prefilterCubeShader
+        ) {
+            const provenance = context.provenance(
+                "src/texture/prefilter-cube-texture.ts",
+                "prefilterCubeTexture",
+            );
+            composedShaders.push(
+                {
+                    output: "upstream/shaders/prefilter-cube.comp.native.wgsl",
+                    data: `// ${provenance}\n${options.prefilterCubeShader.array}`,
+                    entryPoint: "prefilterMain",
+                    family: "compute",
+                },
+                {
+                    output: "upstream/shaders/prefilter-cube-face.comp.native.wgsl",
+                    data: `// ${provenance}\n${options.prefilterCubeShader.face}`,
+                    entryPoint: "prefilterMain",
+                    family: "compute",
+                },
+            );
+        }
+        if (features.includes("renderer:ssr") && options.ssrShaders) {
+            const ssrProv = context.provenance(
+                "src/post-process/screen-space-reflection-wgsl.ts",
+                "screenSpaceReflectionWGSL",
+            );
+            const filterProv = context.provenance(
+                "src/post-process/screen-space-reflection-wgsl.ts",
+                "screenSpaceReflectionFilterWGSL",
+            );
+            const upsampleProv = context.provenance(
+                "src/post-process/screen-space-reflections-reduced-resolution.ts",
+                "screenSpaceReflectionUpsampleWGSL",
+            );
+            const compositeProv = context.provenance(
+                "src/post-process/screen-space-reflection-composite.ts",
+                "screenSpaceReflectionCompositeWGSL",
+            );
+            const tentProv = context.provenance(
+                "src/texture/tent-mipmaps.ts",
+                "TENT_SHADER",
+            );
+            const s = options.ssrShaders;
+            composedShaders.push(
+                {
+                    output: "upstream/shaders/ssr-trace.frag.native.wgsl",
+                    data: `// ${ssrProv}\n${s.trace}`,
+                    family: "pinnedModule",
+                    entryPoint: "ssrFragment",
+                    alsoStages: [
+                        { stem: "ssr-trace.vert", entryPoint: "ssrVertex" },
+                        {
+                            stem: "ssr-resolve.frag",
+                            entryPoint: "ssrResolveFragment",
+                        },
+                    ],
+                },
+                wholeModuleShader("ssr-filter", s.filter, filterProv),
+                wholeModuleShader("ssr-upsample", s.upsample, upsampleProv),
+                wholeModuleShader("ssr-composite", s.composite, compositeProv),
+                {
+                    output: "upstream/shaders/tent-mipmap.frag.native.wgsl",
+                    data: `// ${tentProv}\n${s.tentMipmap}`,
+                    family: "pinnedModule",
+                    entryPoint: "fs",
+                    alsoStages: [
+                        { stem: "tent-mipmap.vert", entryPoint: "vs" },
+                        { stem: "tent-mipmap-pair.frag", entryPoint: "fsPair" },
+                    ],
+                },
+            );
+        }
         if (features.includes("ui:rml")) {
             composedShaders.push(
                 {

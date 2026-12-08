@@ -1,0 +1,17 @@
+{
+  "scene": "screen-space-reflections",
+  "notes": "Live controls at the golden pose (registry referenceFrame 180): toggling SSR off at frame 120 removes the floor reflections; toggling FXAA off changes antialiased edges. GPU timing values are live measurements.",
+  "capture": false,
+  "timeoutMs": 120000,
+  "phases": [
+    { "id": "baseline", "frame": 180 },
+    { "id": "ssr-off", "frame": 180, "tape": ["-*120", "UiClick@44:271"] },
+    { "id": "fxaa-off", "frame": 180, "tape": ["-*120", "UiClick@44:302"] }
+  ],
+  "expect": [
+    { "kind": "golden-mad", "phase": "baseline", "max": 1.2, "foregroundMax": 1.3 },
+    { "kind": "image-mad", "phase": "ssr-off", "vs": "baseline", "changedPixelsMin": 100000, "notes": "disabling SSR removes reflections across the metallic floor" },
+    { "kind": "image-mad", "phase": "fxaa-off", "vs": "baseline", "changedPixelsMin": 100, "notes": "disabling FXAA unchecks the toggle and changes edge pixels" },
+    { "kind": "backends-agree", "phase": "*", "imageMad": 0.15 }
+  ]
+}

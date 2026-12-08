@@ -173,6 +173,7 @@ export class SceneManifestRecorder {
     >();
     private dynamicSceneLights = false;
     private mutableToneMappingEnabled = false;
+    private optionalEnvironment = false;
     private readonly sceneSpriteCustomShaders: Readonly<SpriteCustomShaderManifest>[] =
         [];
     private readonly scenePickDiscardRules: PickDiscardRuleManifest[] = [];
@@ -356,6 +357,7 @@ export class SceneManifestRecorder {
                 : {}),
             dynamicSceneLights: this.dynamicSceneLights,
             mutableToneMappingEnabled: this.mutableToneMappingEnabled,
+            ...(this.optionalEnvironment ? { optionalEnvironment: true } : {}),
             ...(this.clusteredContainer
                 ? {
                       clusteredLights: {
@@ -911,6 +913,10 @@ export class SceneManifestRecorder {
         this.sceneMaterials.recordScenePbrEmissive(color, index);
     }
 
+    public cloneScenePbrWithoutEmissive(index: number): void {
+        this.sceneMaterials.cloneScenePbrWithoutEmissive(index);
+    }
+
     public recordScenePbrIridescence(
         iridescence: ScenePbrIridescenceManifest,
         index: number,
@@ -1457,6 +1463,13 @@ export class SceneManifestRecorder {
      *  callback writes can alternate it at run time. */
     public recordToneMappingEnabledMutation(): void {
         this.mutableToneMappingEnabled = true;
+    }
+
+    /** Records that `environment:ibl` may be absent at run time (conditional
+     *  branch or multi-mode app), so PBR composition emits both non-IBL and
+     *  IBL scene arms. */
+    public recordOptionalEnvironment(): void {
+        this.optionalEnvironment = true;
     }
 
     /**

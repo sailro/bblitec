@@ -3956,6 +3956,79 @@ public:
                             continue;
                         }
 #endif
+#if BBLITE_HAS_DEPTH_PYRAMID
+                        if (task.kind == FrameTaskKind::depth_pyramid) {
+                            WGPUTextureView depth_v = nullptr;
+                            std::uint32_t dw = width;
+                            std::uint32_t dh = height;
+                            if (task.depth_pyramid.source.source ==
+                                RenderTextureSource::render_target) {
+                                const DawnRenderTarget& rt = pal::resolve_gpu_target(
+                                    engine, state.render_targets, task.depth_pyramid.source.target,
+                                    target_user);
+                                depth_v = rt.depth_sampled_view;
+                                dw = rt.width;
+                                dh = rt.height;
+                            } else {
+                                depth_v = task_depth_view(task.depth_pyramid.source);
+                            }
+                            record_depth_pyramid_task(state, engine, handle, encoder, depth_v, dw,
+                                                      dh, timing_sequence);
+                            continue;
+                        }
+#endif
+#if BBLITE_HAS_SSR
+                        if (task.kind == FrameTaskKind::ssr) {
+                            std::uint32_t sw = width;
+                            std::uint32_t sh = height;
+                            if (task.ssr.source_texture.source ==
+                                RenderTextureSource::render_target) {
+                                const DawnRenderTarget& rt = pal::resolve_gpu_target(
+                                    engine, state.render_targets, task.ssr.source_texture.target,
+                                    target_user);
+                                sw = rt.width;
+                                sh = rt.height;
+                            }
+                            const auto [src_tex, src_view] =
+                                source_texture_view(task.ssr.source_texture);
+                            record_ssr_task(
+                                state, engine, handle, encoder, src_tex, src_view, sw, sh,
+                                source_texture_view(task.ssr.normal_texture).second,
+                                source_texture_view(task.ssr.reflectivity_texture).second,
+                                timing_sequence);
+                            continue;
+                        }
+                        if (task.kind == FrameTaskKind::ssr_composite) {
+                            const FrameTaskRecord& ssr_rec =
+                                handle_at(engine.frame_tasks, task.ssr_composite.reflections_task);
+                            std::uint32_t cw = width;
+                            std::uint32_t ch = height;
+                            if (task.ssr_composite.color_texture.source ==
+                                RenderTextureSource::render_target) {
+                                const DawnRenderTarget& rt = pal::resolve_gpu_target(
+                                    engine, state.render_targets,
+                                    task.ssr_composite.color_texture.target, target_user);
+                                cw = rt.width;
+                                ch = rt.height;
+                            }
+                            const DawnRenderTarget& refl_rt =
+                                pal::resolve_gpu_target(engine, state.render_targets,
+                                                        ssr_rec.ssr.output_target, target_user);
+                            record_ssr_composite_task(
+                                state, engine, handle, encoder,
+                                source_texture_view(task.ssr_composite.color_texture).second, cw,
+                                ch, source_texture_view(task.ssr_composite.specular_texture).second,
+                                source_texture_view(ssr_rec.ssr.normal_texture).second,
+                                source_texture_view(ssr_rec.ssr.reflectivity_texture).second,
+                                refl_rt.sampled_color_view, timing_sequence);
+                            continue;
+                        }
+                        if (task.kind == FrameTaskKind::generate_mipmaps) {
+                            record_generate_mipmaps_task(state, engine, handle, encoder,
+                                                         timing_sequence);
+                            continue;
+                        }
+#endif
                         const CopyTaskOptions& copy = task.copy;
                         if (frame_options.skip_copy_task(copy)) {
                             timing_sequence.passless();

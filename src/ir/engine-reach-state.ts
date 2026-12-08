@@ -464,6 +464,12 @@ export type Reached =
           readonly kind: "geometry-task";
           readonly manifest: GeometryOutputTaskManifest;
       }
+    /** A `createScreenSpaceReflectionTask` task. */
+    | { readonly kind: "ssr-task" }
+    /** A `createScreenSpaceReflectionCompositeTask` task. */
+    | { readonly kind: "ssr-composite-task" }
+    /** Settings returned by `enableScreenSpaceReflectionReducedResolution`. */
+    | { readonly kind: "ssr-reduced-resolution" }
     /** A `createSsaoTask` task, and the settings records it publishes (`SSAO_REACHED_RECORDS`). */
     | {
           readonly kind: keyof typeof SSAO_REACHED_RECORDS;
@@ -792,6 +798,85 @@ const SSAO_REACHED_RECORDS = {
     "ssao-half-resolution": "half-resolution",
     "ssao-motion-pruning": "motion-pruning",
 } as const satisfies Readonly<Record<string, SsaoRecord>>;
+
+export interface SsrSettingField {
+    readonly field: string;
+    readonly value: "boolean" | "number";
+}
+
+const SSR_TASK_FIELDS: Readonly<Record<string, SsrSettingField>> = {
+    enabled: { field: "ssr.enabled", value: "boolean" },
+    maxSteps: { field: "ssr.max_steps", value: "number" },
+    maxDistance: { field: "ssr.max_distance", value: "number" },
+    thickness: { field: "ssr.thickness", value: "number" },
+    bias: { field: "ssr.bias", value: "number" },
+    edgeFade: { field: "ssr.edge_fade", value: "number" },
+    maxRoughness: { field: "ssr.max_roughness", value: "number" },
+    roughnessFadeStart: { field: "ssr.roughness_fade_start", value: "number" },
+    minReflectance: { field: "ssr.min_reflectance", value: "number" },
+    roughnessBlur: { field: "ssr.roughness_blur", value: "number" },
+    environmentIntensity: {
+        field: "ssr.environment_intensity",
+        value: "number",
+    },
+    environmentRotationY: {
+        field: "ssr.environment_rotation_y",
+        value: "number",
+    },
+};
+
+const SSR_REDUCED_FIELDS: Readonly<Record<string, SsrSettingField>> = {
+    enabled: { field: "ssr.reduced_enabled", value: "boolean" },
+    scale: { field: "ssr.reduced_scale", value: "number" },
+};
+
+const SSR_COMPOSITE_FIELDS: Readonly<Record<string, SsrSettingField>> = {
+    strength: { field: "ssr_composite.strength", value: "number" },
+};
+
+function ssrRecordKindFromType(
+    type: ts.Type,
+): "ssr-task" | "ssr-reduced-resolution" | "ssr-composite-task" | undefined {
+    const name = type.aliasSymbol?.name ?? type.getSymbol()?.name;
+    if (name === "ScreenSpaceReflectionTask") return "ssr-task";
+    if (name === "ScreenSpaceReflectionReducedResolutionSettings")
+        return "ssr-reduced-resolution";
+    if (name === "ScreenSpaceReflectionCompositeTask")
+        return "ssr-composite-task";
+    return undefined;
+}
+
+export function ssrSettingField(
+    owner: Reached | undefined,
+    objectType: ts.Type,
+    name: string,
+): SsrSettingField | undefined {
+    const kind =
+        owner?.kind === "ssr-task" ||
+        owner?.kind === "ssr-reduced-resolution" ||
+        owner?.kind === "ssr-composite-task"
+            ? owner.kind
+            : ssrRecordKindFromType(objectType);
+    if (kind === "ssr-task") return SSR_TASK_FIELDS[name];
+    if (kind === "ssr-reduced-resolution") return SSR_REDUCED_FIELDS[name];
+    if (kind === "ssr-composite-task") return SSR_COMPOSITE_FIELDS[name];
+    return undefined;
+}
+
+export function ssrMember(member: {
+    object: IrExpression;
+    name: string;
+}): boolean {
+    const kind = engineHandleKind(member.object.type);
+    if (kind === "ssr-reduced-resolution")
+        return Object.hasOwn(SSR_REDUCED_FIELDS, member.name);
+    if (kind === "task")
+        return (
+            Object.hasOwn(SSR_TASK_FIELDS, member.name) ||
+            Object.hasOwn(SSR_COMPOSITE_FIELDS, member.name)
+        );
+    return false;
+}
 
 /** The SSAO record a reached value is, with its task; undefined for another. */
 export function ssaoReachedRecord(
@@ -1994,6 +2079,12 @@ export function reachFeature(
 ): void {
     if (!state.realmFrame && featureRequiresApplicationRealm(feature))
         state.operationRealm = true;
+    if (
+        feature === "environment:ibl" &&
+        (state.severalPaths > 0 || state.options.runtimeLocationSearch === true)
+    ) {
+        state.sceneManifest.recordOptionalEnvironment();
+    }
     reachFeatureIn(
         { features: state.features, featureSites: state.featureSites },
         {

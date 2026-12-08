@@ -74,7 +74,9 @@ import {
     fieldLocation,
     fieldValueKind,
     helperStoreCpp,
+    uiTreeReadCpp,
 } from "../compiler/properties.js";
+import { uiSetTextCpp } from "../compiler/ui-operations.js";
 import { recordAt } from "../compiler/record-access.js";
 import {
     SCENE_IMAGE_PROCESSING_PROPERTIES,
@@ -446,6 +448,12 @@ export function emitEngineWrite(
             recordAt(`${options.engine}.cameras`, object.cpp),
             spellArgument({ kind: "vec3", precision: "double" }, value, name),
         );
+    if (spelling?.kind === STORE_SPELLING_KIND.ssrSetting)
+        return `${recordAt(`${options.engine}.frame_tasks`, object.cpp)}.${spelling.field} = ${
+            spelling.value === "boolean"
+                ? recordBoolean(value, name, node)
+                : spellDouble(value, name)
+        };`;
     // An SSAO record's setting, or a task's normal input: none, an
     // attachment, or a choice only run time makes.
     if (spelling?.kind === STORE_SPELLING_KIND.ssaoSetting) {
@@ -1065,6 +1073,13 @@ export function emitEngineWrite(
                     `std::optional<bool>(${recordBoolean(value, name, node)})`,
             ) ?? "std::nullopt",
         );
+    if (object.handle === "task" && name === ENGINE_MEMBER_DISPATCH.enabled)
+        return taskGateStoreCpp(
+            options.engine,
+            object.cpp,
+            "render",
+            recordBoolean(value, name, node),
+        );
     // A lowered library node's parent (`LIBRARY_NODE_PARENT`): a
     // mesh, or null.
     if (
@@ -1399,6 +1414,21 @@ export function emitEngineVectorComponentWrite(
               )
             : undefined;
     if (rotation) return [rotation];
+    if (
+        object.handle === "ui-element" &&
+        operator === undefined &&
+        component === "textContent"
+    ) {
+        const tree = uiTreeReadCpp(options.engine, object.cpp, vector);
+        if (tree) {
+            const text =
+                value.text?.() ??
+                refuse(node, "textContent takes a string here.");
+            return [
+                `[&](const auto child, const std::string& text) { if (child.has_value()) ${uiSetTextCpp(options.engine, "*child", "text")}; }(${tree}, ${text});`,
+            ];
+        }
+    }
     return refuse(
         node,
         `A store to '${vector}.${component}' of an engine object (${object.handle ?? "value"}) is not spelled yet.`,

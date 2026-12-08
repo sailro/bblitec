@@ -240,7 +240,7 @@ const documentEngineStartMarker =
  * TypeScript module the suite server transpiles on demand.
  */
 function markFixedEngineStart(source: string, documentMarkers = false): string {
-    return source.replace(
+    return source.replaceAll(
         "await startEngine(engine);",
         documentMarkers ? documentEngineStartMarker : fixedEngineStartMarker,
     );

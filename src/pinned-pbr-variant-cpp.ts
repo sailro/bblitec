@@ -1630,6 +1630,11 @@ export function pinnedPbrVariantsHeader(
     const table: string[] = [];
     // Filled as the variants are emitted, so the indices match the table order.
     const selectors: string[] = [];
+    const environmentKeyed = variants.some((variant) =>
+        variant.selectors.some(
+            (selector) => selector.environment !== undefined,
+        ),
+    );
     const areaKeyed = rectAreaLightings !== undefined;
     const areaRefusals: string[] = [];
     const pbrShadowRows: string[] = [];
@@ -1948,6 +1953,9 @@ export function pinnedPbrVariantsHeader(
                     `${selector.lightMode}, ` +
                     `"${selector.singleLightType}", ` +
                     `${selector.toneMapping ? "true" : "false"}, ` +
+                    (environmentKeyed
+                        ? `${selector.environment ? "true" : "false"}, `
+                        : "") +
                     (areaKeyed ? `${areaLightingKey(selector)}u, ` : "") +
                     `${
                         selector.geometryTask ??
@@ -2218,6 +2226,12 @@ struct PbrVariantSelector {
     std::uint32_t light_mode;
     std::string_view single_light_type;
     bool tone_mapping;${
+        environmentKeyed
+            ? `
+    /** Whether this arm carries \`PBR_HAS_ENV\` (\`scene.environment.has_irradiance\`). */
+    bool environment;`
+            : ""
+    }${
         areaKeyed
             ? `
     /** The scene's area lighting (\`scene_rect_area_lighting\`). */
@@ -2375,8 +2389,9 @@ inline std::size_t pbr_variant_for(
     std::uint32_t mesh_features,
     std::uint32_t light_mode,
     std::string_view single_light_type,
-    bool tone_mapping,${areaKeyed ? "\n    std::uint32_t area_lighting," : ""}
-    std::size_t geometry_task = std::numeric_limits<std::size_t>::max()) {
+    bool tone_mapping,
+    bool has_environment,${areaKeyed ? "\n    std::uint32_t area_lighting," : ""}
+    std::size_t geometry_task = std::numeric_limits<std::size_t>::max()) {${environmentKeyed ? "" : "\n    static_cast<void>(has_environment);"}
     for (const PbrVariantSelector& selector : pbr_variant_selectors) {
         if (
             selector.material_index == material_index &&
@@ -2384,7 +2399,7 @@ inline std::size_t pbr_variant_for(
             selector.mesh_features == mesh_features &&
             selector.light_mode == light_mode &&
             selector.single_light_type == single_light_type &&
-            selector.tone_mapping == tone_mapping &&${areaKeyed ? "\n            selector.area_lighting == area_lighting &&" : ""}
+            selector.tone_mapping == tone_mapping &&${environmentKeyed ? "\n            selector.environment == has_environment &&" : ""}${areaKeyed ? "\n            selector.area_lighting == area_lighting &&" : ""}
             selector.geometry_task == geometry_task) {
             return selector.variant;
         }

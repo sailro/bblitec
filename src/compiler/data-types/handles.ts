@@ -13,6 +13,9 @@ const handleCppTypes: Record<HandleKind, string> = {
     // one object. A device-made one carries an ordinal of its own.
     "gpu-sampler": "bbl::GpuSampler",
     "device-recovery": "std::shared_ptr<bbl::DeviceRecoveryRegistration>",
+    "cube-texture": "bbl::CubeTextureHandle",
+    "depth-pyramid": "bbl::DepthPyramidHandle",
+    "ssr-reduced-resolution": "bbl::TaskHandle",
     "gpu-environment": "bbl::EnvironmentIdentity",
     "procedural-sky-environment":
         "std::shared_ptr<bbl::ProceduralSkyEnvironment>",

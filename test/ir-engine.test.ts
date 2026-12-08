@@ -14484,7 +14484,7 @@ test("creates a geometry renderer task whose textures a render task's depth and 
     });
     assert.match(
         cpp,
-        /bbl::create_geometry_renderer_task\(\w+, \w+, bbl::GeometryTaskOptions\{"geometry", 0u, 1u, \{bbl::GeometryTextureDescription\{bbl::GeometryTextureType::normalized_view_depth, bbl::GeometryTextureFormat::automatic\}\}, bbl::RenderTargetHandle\{\}, false, bbl::Color4\{\}, \{\}\}\)/,
+        /bbl::create_geometry_renderer_task\(\w+, \w+, bbl::GeometryTaskOptions\{"geometry", 0u, 1u, \{bbl::GeometryTextureDescription\{bbl::GeometryTextureType::normalized_view_depth, bbl::GeometryTextureFormat::automatic\}\}, bbl::RenderTargetHandle\{\}, false, bbl::Color4\{\}, \{\}, \{\}, std::nullopt\}\)/,
     );
     assert.match(
         cpp,
@@ -14598,7 +14598,7 @@ test("copies the geometry textures records hold, a loop over each strip of them 
     );
 });
 
-test("refuses a geometry task's texture it was not asked for, its depth sampled as colour, and one a local holds", () => {
+test("refuses a geometry task's texture it was not asked for and its depth sampled as colour, and boxes one a local holds", () => {
     assert.throws(
         () =>
             compileIrSource(geometryTaskProgram("", "geometryAlbedoTexture"), {
@@ -14613,15 +14613,15 @@ test("refuses a geometry task's texture it was not asked for, its depth sampled 
             }),
         /Frame-graph depthTexture is sampled as colour, so it cannot be a depth attachment\./,
     );
-    assert.throws(
-        () =>
-            compileIrSource(
-                geometryTaskProgram(
-                    "const depth = geometry.geometryDepthTexture; console.log(depth);",
-                ),
-                { fileName: "geometry.ts" },
-            ),
-        /The engine property geometryDepthTexture of a task is not spelled yet\./,
+    const { cpp } = compileIrSource(
+        geometryTaskProgram(
+            "const depth = geometry.geometryDepthTexture; console.log(depth);",
+        ),
+        { fileName: "geometry.ts" },
+    );
+    assert.match(
+        cpp,
+        /bbl::ir::box_engine\(bbl::geometry_task_depth_texture\(/,
     );
 });
 

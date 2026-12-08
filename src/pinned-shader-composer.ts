@@ -435,13 +435,38 @@ export function requirePinnedModule<T>(relativePath: string): T {
  * rather than once per family. The import is memoized above, so asking three
  * times costs one read.
  */
+/**
+ * Attachments whose pinned writer only supports PBR materials
+ * (`createEnvironmentSpecularTextureDescription` throws `#1460` for Standard
+ * and Node materials). Multi-mode apps can carry both a PBR geometry task with
+ * `ENVIRONMENT_SPECULAR` and a Standard geometry task without it, so non-PBR
+ * composers skip PBR-only geometry tasks rather than composing dead arms that
+ * the pin refuses.
+ */
+export function geometryAttachmentsPbrOnly(names: readonly string[]): boolean {
+    return names.includes("ENVIRONMENT_SPECULAR");
+}
+
 export async function geometryAttachmentTypes(
     names: readonly string[],
 ): Promise<readonly number[]> {
     const types = await importPinnedModule<{
         GeometryTextureType: Record<string, number>;
     }>("frame-graph/geometry-types.js");
+    let environmentSpecular: number | undefined;
+    if (names.includes("ENVIRONMENT_SPECULAR")) {
+        const composite = await importPinnedModule<{
+            createEnvironmentSpecularTextureDescription: () => { type: number };
+        }>("post-process/screen-space-reflection-composite.js");
+        environmentSpecular =
+            composite.createEnvironmentSpecularTextureDescription().type;
+    }
     return names.map((name) => {
+        if (
+            name === "ENVIRONMENT_SPECULAR" &&
+            environmentSpecular !== undefined
+        )
+            return environmentSpecular;
         const value = types.GeometryTextureType[name];
         if (value === undefined) {
             throw new Error(`Unknown geometry texture type '${name}'.`);
@@ -460,7 +485,13 @@ export function geometryAttachmentDefaultFormat(name: string): string {
         GeometryTextureType: Record<string, number>;
         GEOMETRY_TEXTURE_DESCRIPTIONS: readonly { defaultFormat: string }[];
     }>("frame-graph/geometry-types.js");
-    const index = types.GeometryTextureType[name];
+    let index = types.GeometryTextureType[name];
+    if (index === undefined && name === "ENVIRONMENT_SPECULAR") {
+        const composite = requirePinnedModule<{
+            createEnvironmentSpecularTextureDescription: () => { type: number };
+        }>("post-process/screen-space-reflection-composite.js");
+        index = composite.createEnvironmentSpecularTextureDescription().type;
+    }
     const description =
         index === undefined
             ? undefined

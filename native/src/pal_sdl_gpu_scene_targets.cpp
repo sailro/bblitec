@@ -368,6 +368,11 @@ void create_frame_graph_textures(GpuState& state, const Engine& engine,
         const auto samples = task_sample_count(state, record.samples);
         const auto color_format = planned.color_format;
         if (record.has_color) {
+            const std::uint32_t color_mips =
+                (record.mipmapped && samples == SDL_GPU_SAMPLECOUNT_1)
+                    ? render_target_mip_level_count(target.width, target.height)
+                    : 1u;
+            target.color_mips = color_mips;
             auto color_usage = SDL_GPU_TEXTUREUSAGE_COLOR_TARGET;
             if (samples == SDL_GPU_SAMPLECOUNT_1) {
                 color_usage |= SDL_GPU_TEXTUREUSAGE_SAMPLER;
@@ -375,9 +380,9 @@ void create_frame_graph_textures(GpuState& state, const Engine& engine,
                 // Its samples are Load()-ed through a storage binding.
                 color_usage |= SDL_GPU_TEXTUREUSAGE_GRAPHICS_STORAGE_READ;
             }
-            target.color =
-                create_frame_texture(state.device, color_format, samples, target.width,
-                                     target.height, color_usage, 1, canvas_resolves[index]);
+            target.color = create_frame_texture(state.device, color_format, samples, target.width,
+                                                target.height, color_usage, 1,
+                                                canvas_resolves[index], color_mips);
             target.sampled_color =
                 samples == SDL_GPU_SAMPLECOUNT_1
                     ? target.color

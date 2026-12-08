@@ -154,6 +154,7 @@ import {
     sceneNodeKind,
     soleReturn,
     ssaoReachedRecord,
+    ssrSettingField,
     storedThrough,
 } from "./engine-reach-state.js";
 import { joinedStoreKind } from "./engine-reach-ui.js";
@@ -568,6 +569,21 @@ export function ssaoRead(
         });
 }
 
+export function ssrRead(
+    state: ReachState,
+    owner: Reached | undefined,
+    read: IrExpression & { kind: "property" },
+    name: string,
+): void {
+    const field = ssrSettingField(owner, read.object.type, name);
+    if (field)
+        state.storeSpellings.set(read, {
+            kind: STORE_SPELLING_KIND.ssrSetting,
+            field: field.field,
+            value: field.value,
+        });
+}
+
 /**
  * The kinds of scene node `node` holds: its own (`sceneNodeKind`), a
  * program call's one `return`'s (`soleReturn`), a local's initializer's,
@@ -782,6 +798,7 @@ export function store(
     // A plain effect's settable option, into its parameter slot
     // (`postProcessParamSlot`), which emission spells.
     if (owner?.kind === "post-process-task") {
+        if (name === "executionEnabled") return;
         if (owner.composite) {
             if (!plain)
                 refuse(
@@ -819,6 +836,19 @@ export function store(
                 name,
                 (message) => refuse(node, message),
             ),
+        });
+        return;
+    }
+    const ssrField =
+        site.kind === "assign" && site.target.kind === "property"
+            ? ssrSettingField(owner, site.target.object.type, name)
+            : undefined;
+    if (ssrField) {
+        if (!plain) refuse(node, "An SSR setting takes a plain store.");
+        state.storeSpellings.set(site, {
+            kind: STORE_SPELLING_KIND.ssrSetting,
+            field: ssrField.field,
+            value: ssrField.value,
         });
         return;
     }
@@ -1671,6 +1701,15 @@ export function recordedStore(
             )
         )
             return;
+        // Standard composition already covers both backFaceCulling states for
+        // scene-code and loaded `.babylon` Standard materials.
+        const targetType = state.checker.getNonNullableType(target.object.type);
+        if (
+            name === "backFaceCulling" &&
+            (targetType.aliasSymbol?.name === "StandardMaterialProps" ||
+                targetType.getSymbol()?.name === "StandardMaterialProps")
+        )
+            return;
         // A material's diffuse slot, on one only the run knows.
         if (
             name === "diffuseTexture" &&
@@ -2115,6 +2154,10 @@ export function reachMemberFeature(
         )
             state.storeSpellings.set(value, {
                 kind: STORE_SPELLING_KIND.sceneNodeName,
+            });
+        if (owner === "scene-node" && value.name === "material")
+            state.storeSpellings.set(value, {
+                kind: STORE_SPELLING_KIND.sceneNodeMaterial,
             });
         // A text data's runs are a live one's: every text data is live
         // where its runs are read.
@@ -2855,9 +2898,10 @@ export function entitiesList(
         });
         return;
     }
-    if (owner.asset?.kind !== "gltf")
+    if (owner.asset?.kind !== "gltf" && owner.asset?.kind !== "babylon")
         refuse(read.node, ENTITIES_LIST_REFUSALS.container);
     const lights =
+        owner.asset?.kind === "babylon" ||
         gltfEntitiesSoleRoot(state.gltf, read.node, owner.asset) !== true;
     if (!followedEntitiesRead(state, read, lights))
         refuse(

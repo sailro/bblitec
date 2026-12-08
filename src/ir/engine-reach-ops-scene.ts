@@ -178,6 +178,7 @@ import {
 import {
     bakedPixels,
     bakedTexture,
+    customPostProcessCall,
     customShaderOption,
     postProcessCall,
     screenSpaceCall,
@@ -1581,6 +1582,8 @@ export function operation(
                 lightIdentity: {},
             },
         };
+    if (name === "createCustomPostProcessTask")
+        return customPostProcessCall(state, call);
     if (postProcessEffect(name) || postProcessComposite(name))
         return postProcessCall(state, name, call);
     if (isScreenSpaceIntrinsic(name)) return screenSpaceCall(state, name, call);

@@ -111,6 +111,12 @@ export type StoreSpelling =
           readonly record: SsaoRecord;
           readonly field: SsaoRecordField;
       }
+    /** An SSR task/reduced-resolution/composite setting, read or stored. */
+    | {
+          readonly kind: "ssr-setting";
+          readonly field: string;
+          readonly value: "boolean" | "number";
+      }
     /**
      * An SSAO task's normal input: read, or stored as none, an attachment,
      * or a choice only run time makes between one and none.
@@ -133,6 +139,8 @@ export type StoreSpelling =
     | { readonly kind: "asset-entities" }
     /** A scene node's `name`, which the engine answers (`scene_node_name_value`). */
     | { readonly kind: "scene-node-name" }
+    /** A scene node's `material`, which the engine answers (`scene_node_material_value`). */
+    | { readonly kind: "scene-node-material" }
     /** A material store a recursive walk makes only on a mesh (`recursiveMeshWalkStore`), on that mesh (`scene_node_mesh`). */
     | { readonly kind: "walked-mesh-material" }
     /** The `entities` a proven recursive fill loops over (`recursiveMeshFlattenFill`): its list filled from the container's packaged walk (`walk`, `demandMeshWalk`) in the loop's place. */
@@ -265,12 +273,14 @@ export const STORE_SPELLING_KIND = {
     nativeParticleScalar: "native-particle-scalar",
     screenSpaceSetting: "screen-space-setting",
     ssaoSetting: "ssao-setting",
+    ssrSetting: "ssr-setting",
     ssaoNormal: "ssao-normal",
     auditedStyle: "audited-style",
     animationGroupMask: "animation-group-mask",
     areaLightEmission: "area-light-emission",
     assetEntities: "asset-entities",
     sceneNodeName: "scene-node-name",
+    sceneNodeMaterial: "scene-node-material",
     walkedMeshMaterial: "walked-mesh-material",
     meshWalkFill: "mesh-walk-fill",
     trackedLayerField: "tracked-layer-field",
@@ -319,6 +329,7 @@ export const ENGINE_MEMBER_DISPATCH = {
     currentTime: "currentTime",
     diffuseTexture: "diffuseTexture",
     emissionTexture: "emissionTexture",
+    enabled: "enabled",
     entities: "entities",
     executionEnabled: "executionEnabled",
     height: "height",

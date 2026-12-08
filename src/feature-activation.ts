@@ -1737,6 +1737,21 @@ const runtimeFeatureTable: Record<Feature, RuntimeFeatureEntry> = {
             "src/frame-graph/depth-resolve-task.ts createDepthResolveTask",
         consumers: CMAKE,
     },
+    "renderer:depth-pyramid": {
+        provenance:
+            "src/frame-graph/depth-pyramid.ts createDepthPyramid/createDepthPyramidTask",
+        consumers: CMAKE,
+    },
+    "texture:prefilter-cube": {
+        provenance:
+            "src/texture/prefilter-cube-texture.ts prefilterCubeTexture",
+        consumers: CMAKE,
+    },
+    "renderer:ssr": {
+        provenance:
+            "src/post-process/screen-space-reflections.ts createScreenSpaceReflectionTask",
+        consumers: CMAKE,
+    },
     "frame-graph:color-texture-identity": {
         provenance:
             "src/engine/render-target.ts buildRenderTarget/disposeRenderTarget " +

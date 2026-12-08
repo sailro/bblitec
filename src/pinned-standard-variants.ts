@@ -88,6 +88,7 @@ import {
     standardFeatureRecordSources,
 } from "./lowering/standard-material-record-sources.js";
 import {
+    geometryAttachmentsPbrOnly,
     geometryAttachmentTypes,
     importPinnedModule,
 } from "./pinned-shader-composer.js";
@@ -1872,13 +1873,24 @@ export async function composeSceneStandardVariants(
         );
     }
     for (const asset of input.babylonAssets) {
-        for (const loadTextures of asset.textureModes)
-            materialInputs.push(
-                ...(await pinnedBabylonMaterials(
-                    asset.materials,
-                    loadTextures,
-                )),
+        for (const loadTextures of asset.textureModes) {
+            const loaded = await pinnedBabylonMaterials(
+                asset.materials,
+                loadTextures,
             );
+            materialInputs.push(...loaded);
+            // Scene code may disable backFaceCulling on loaded Standard
+            // materials (e.g. single-sided foliage/wires), flipping
+            // MATERIAL_DOUBLE_SIDED relative to the static `.babylon` JSON.
+            for (const material of loaded) {
+                if (material.backFaceCulling !== false) {
+                    materialInputs.push({
+                        ...material,
+                        backFaceCulling: false,
+                    });
+                }
+            }
+        }
         // A mesh with no resolvable material receives the factory defaults.
         materialInputs.push({});
     }
@@ -2152,6 +2164,7 @@ export async function composeSceneStandardVariants(
                     }
                 }
                 for (const task of input.geometryTasks) {
+                    if (geometryAttachmentsPbrOnly(task.attachments)) continue;
                     for (const [selectorFeatures, vertexAlpha] of [
                         [features, false],
                         ...(alphaReachable

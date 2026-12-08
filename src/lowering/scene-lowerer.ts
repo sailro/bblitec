@@ -2018,8 +2018,10 @@ js::NumericArrayView scene_node_world_matrix_view(Engine& engine, const SceneNod
             return js::NumericArrayView(mesh_world_matrix_array(engine, concrete));
         } else if constexpr (std::is_same_v<Handle, TransformNodeHandle>) {
             return js::NumericArrayView(transform_node_world_matrix_view(engine, concrete));
-        } else {
+        } else if constexpr (std::is_same_v<Handle, AssetHandle>) {
             return js::NumericArrayView(asset_root_world_matrix_array(engine, concrete));
+        } else {
+            throw std::runtime_error("Light SceneNode has no world matrix view.");
         }
     }, node);
 }
@@ -2643,6 +2645,8 @@ void add_to_scene(Scene& scene, const SceneNodeHandle& node) {
                         ? "add_to_scene(scene, concrete);"
                         : 'throw std::runtime_error("No transform-node factory is reached by this scene.");'
                 }
+            } else if constexpr (std::is_same_v<Handle, LightHandle>) {
+                throw std::runtime_error("Adding a light through SceneNodeHandle is not supported.");
             } else {
                 add_to_scene(scene, concrete);
             }

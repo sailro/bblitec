@@ -1828,6 +1828,19 @@
       "sha256": "212458933b5b2070bdcb81dba55dfdd832d1e004306c867834fa75592eb67eda"
     },
     {
+      "id": "scene369",
+      "upstreamPath": "lab/lite/src/lite/scene369.ts",
+      "source": "corpus/babylon-lite/lab/lite/src/lite/scene369.ts",
+      "sha256": "7aef88591fec9c36646f583bcf0cd8b52c81f5bc1f3eda410541095644161157"
+    },
+    {
+      "id": "scene370",
+      "upstreamPath": "lab/lite/src/lite/scene370.ts",
+      "source": "corpus/babylon-lite/lab/lite/src/lite/scene370.ts",
+      "sha256": "a6b13fb509fdaecff76bf295bf6817d59c04b59782e834de68fefc09a81db1f5",
+      "rightHanded": true
+    },
+    {
       "id": "scene372",
       "upstreamPath": "lab/lite/src/lite/scene372.ts",
       "source": "corpus/babylon-lite/lab/lite/src/lite/scene372.ts",
@@ -2278,11 +2291,6 @@
       "sha256": "4f776e4d55c5b02531257ae77bafe6698f4eb91d5a3e948f5c740dd9346f4b70"
     },
     {
-      "upstreamPath": "lab/lite/demo-screen-space-reflections.html",
-      "source": "corpus/babylon-lite/lab/lite/demo-screen-space-reflections.html",
-      "sha256": "8de2aada44a0447855bed9cb3bb23b349aa7102f9b7f5871e8cd4ded978ed11b"
-    },
-    {
       "upstreamPath": "lab/lite/demo-volumetric-fog.html",
       "source": "corpus/babylon-lite/lab/lite/demo-volumetric-fog.html",
       "sha256": "ce6970c3ab3877f988ab36897adde6ad1ed0a62d044cde417cbfae4befd170fe"
@@ -2378,11 +2386,6 @@
       "sha256": "691a23261f63d24ff45f0cf1bcb8be9067c34854258f6436d6ab9a2f347eacfd"
     },
     {
-      "upstreamPath": "lab/lite/src/demos/screen-space-reflections.ts",
-      "source": "corpus/babylon-lite/lab/lite/src/demos/screen-space-reflections.ts",
-      "sha256": "423cf8da6611782ddd9f087f43328e1e76b1eaf553b1ac1762879cada9b5eb83"
-    },
-    {
       "upstreamPath": "lab/lite/src/demos/volumetric-fog.ts",
       "source": "corpus/babylon-lite/lab/lite/src/demos/volumetric-fog.ts",
       "sha256": "b36dbeb1bbef47e92ef1a8387b1411aa2ac5bbf0657a7cb86b9f0990b0b15260"
@@ -2401,16 +2404,6 @@
       "upstreamPath": "lab/lite/src/lite/scene352.ts",
       "source": "corpus/babylon-lite/lab/lite/src/lite/scene352.ts",
       "sha256": "ef2cef65f3821edf3ce53516d8594e6b0000902b0ab9b73658a3e9839b1f7e0c"
-    },
-    {
-      "upstreamPath": "lab/lite/src/lite/scene369.ts",
-      "source": "corpus/babylon-lite/lab/lite/src/lite/scene369.ts",
-      "sha256": "7aef88591fec9c36646f583bcf0cd8b52c81f5bc1f3eda410541095644161157"
-    },
-    {
-      "upstreamPath": "lab/lite/src/lite/scene370.ts",
-      "source": "corpus/babylon-lite/lab/lite/src/lite/scene370.ts",
-      "sha256": "a6b13fb509fdaecff76bf295bf6817d59c04b59782e834de68fefc09a81db1f5"
     },
     {
       "upstreamPath": "lab/lite/src/lite/scene371.ts",
@@ -5989,6 +5982,36 @@
           "upstreamPath": "lab/lite/src/demos/ambient-occlusion-deformation.ts",
           "source": "corpus/babylon-lite/lab/lite/src/demos/ambient-occlusion-deformation.ts",
           "sha256": "a079d9e897dfc7d325ff39420a214efe83143c73bf22a8bb3227995f50feeb58"
+        },
+        {
+          "upstreamPath": "lab/public/brdf-lut.png",
+          "source": "corpus/babylon-lite/lab/lite/src/demos/brdf-lut.png",
+          "sha256": "f10818901fccd58cd708fef7979daa3a37294b0bca53f450dc37e1589419813d"
+        },
+        {
+          "upstreamPath": "lab/lite/src/demos/demo-asset-url.ts",
+          "source": "corpus/babylon-lite/lab/lite/src/demos/demo-asset-url.ts",
+          "sha256": "510bcb4713fbcec8f2eafefd04bba909197063f7a257c1e910bb35d1409e8c06"
+        }
+      ]
+    },
+    {
+      "id": "screen-space-reflections",
+      "entry": "corpus/babylon-lite/lab/lite/src/demos/screen-space-reflections.ts",
+      "reference": {
+        "source": "reference/screen-space-reflections/babylon-lite-golden.png",
+        "sha256": "213c60c7825c36d802d270601d33c98af9ed3d899367df1a00ca618619801088"
+      },
+      "files": [
+        {
+          "upstreamPath": "lab/lite/demo-screen-space-reflections.html",
+          "source": "corpus/babylon-lite/lab/lite/demo-screen-space-reflections.html",
+          "sha256": "8de2aada44a0447855bed9cb3bb23b349aa7102f9b7f5871e8cd4ded978ed11b"
+        },
+        {
+          "upstreamPath": "lab/lite/src/demos/screen-space-reflections.ts",
+          "source": "corpus/babylon-lite/lab/lite/src/demos/screen-space-reflections.ts",
+          "sha256": "423cf8da6611782ddd9f087f43328e1e76b1eaf553b1ac1762879cada9b5eb83"
         },
         {
           "upstreamPath": "lab/public/brdf-lut.png",

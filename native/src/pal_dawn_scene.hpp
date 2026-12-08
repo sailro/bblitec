@@ -18,8 +18,11 @@
 #include <bblite/features/has_pbr_renderer.hpp>
 #include <bblite/features/has_picking.hpp>
 #include <bblite/features/has_post_process.hpp>
+#include <bblite/features/has_depth_pyramid.hpp>
+#include <bblite/features/has_prefilter_cube.hpp>
 #include <bblite/features/has_screen_space.hpp>
 #include <bblite/features/has_ssao.hpp>
+#include <bblite/features/has_ssr.hpp>
 #include <bblite/features/external_renderables.hpp>
 #include <bblite/features/has_splats.hpp>
 #include <bblite/features/has_sprite_renderer.hpp>
@@ -243,6 +246,9 @@ static_assert(mesh_texture_slots == upstream::material_texture_mesh_slots,
 struct DawnState;
 #if BBLITE_HAS_SSAO
 struct DawnSsaoState;
+#endif
+#if BBLITE_HAS_DEPTH_PYRAMID || BBLITE_HAS_PREFILTER_CUBE || BBLITE_HAS_SSR
+struct DawnSsrState;
 #endif
 struct DawnAreaLightEmission;
 
@@ -1245,6 +1251,10 @@ struct DawnState : DawnDevice {
     /** The SSAO plan programs and each task's owned textures (pal_dawn_scene_ssao.cpp). */
     std::shared_ptr<DawnSsaoState> ssao;
 #endif
+#if BBLITE_HAS_DEPTH_PYRAMID || BBLITE_HAS_PREFILTER_CUBE || BBLITE_HAS_SSR
+    /** Depth-pyramid, prefiltered cube, and SSR GPU state (pal_dawn_scene_ssr.cpp). */
+    std::shared_ptr<DawnSsrState> ssr;
+#endif
 #if BBLITE_HAS_POST_PROCESS
     // The pin's own `getBilinearSampler`: linear magnification and
     // minification over WebGPU's defaults, which is clamp addressing and a
@@ -1928,6 +1938,9 @@ struct DawnState : DawnDevice {
 #if BBLITE_HAS_SSAO
         ssao.reset();
 #endif
+#if BBLITE_HAS_DEPTH_PYRAMID || BBLITE_HAS_PREFILTER_CUBE || BBLITE_HAS_SSR
+        ssr.reset();
+#endif
 #if BBLITE_SHADOW_RECEIVERS
         // The receiver group already went with the frame-graph textures it
         // views; what remains is the generator-owned state, which outlives
@@ -2470,7 +2483,7 @@ inline WGPUColor geometry_clear_color(GeometryTextureType type) {
 
 WGPUTexture create_frame_texture(DawnState& state, WGPUTextureFormat format, std::uint32_t samples,
                                  std::uint32_t width, std::uint32_t height, WGPUTextureUsage usage,
-                                 std::uint32_t layers = 1);
+                                 std::uint32_t layers = 1, std::uint32_t mip_levels = 1);
 
 // Mirrors the SDL backend's create_frame_graph_textures: render
 // targets sized per record (or canvas), sampled aliases for
@@ -3792,6 +3805,28 @@ void record_ssao_task(DawnState& state, Engine& engine, TaskHandle handle,
                       WGPUTextureView velocity, std::uint32_t velocity_width,
                       std::uint32_t velocity_height, std::uint32_t width, std::uint32_t height,
                       GpuTaskTimingSequence& timing);
+#endif
+#if BBLITE_HAS_DEPTH_PYRAMID
+void record_depth_pyramid_task(DawnState& state, Engine& engine, TaskHandle handle,
+                               WGPUCommandEncoder encoder, WGPUTextureView depth_view,
+                               std::uint32_t width, std::uint32_t height,
+                               GpuTaskTimingSequence& timing_sequence);
+#endif
+#if BBLITE_HAS_SSR
+void record_ssr_task(DawnState& state, Engine& engine, TaskHandle handle,
+                     WGPUCommandEncoder encoder, WGPUTexture source_tex,
+                     WGPUTextureView source_view, std::uint32_t source_width,
+                     std::uint32_t source_height, WGPUTextureView normal_view,
+                     WGPUTextureView reflectivity_view, GpuTaskTimingSequence& timing_sequence);
+void record_ssr_composite_task(DawnState& state, Engine& engine, TaskHandle handle,
+                               WGPUCommandEncoder encoder, WGPUTextureView color_view,
+                               std::uint32_t width, std::uint32_t height,
+                               WGPUTextureView specular_view, WGPUTextureView normal_view,
+                               WGPUTextureView reflectivity_view, WGPUTextureView reflection_view,
+                               GpuTaskTimingSequence& timing_sequence);
+void record_generate_mipmaps_task(DawnState& state, Engine& engine, TaskHandle handle,
+                                  WGPUCommandEncoder encoder,
+                                  GpuTaskTimingSequence& timing_sequence);
 #endif
 
 /** What a plugin texture its owner resolves binds in a pass, and the version it holds under. */

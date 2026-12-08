@@ -298,6 +298,9 @@ export interface CompileManifest {
      *  potentially reachable. Without one, environment loading fixes the
      *  state and composition emits only that arm. */
     mutableToneMappingEnabled: boolean;
+    /** True when `environment:ibl` is reached conditionally or in a multi-mode
+     *  program so scenes can draw both with and without an environment. */
+    optionalEnvironment?: boolean;
     /** Every shadow generator a scene built, in reach order. */
     shadowGenerators: ShadowGeneratorManifest[];
     /** The `sceneMeshes` entries `mesh.receiveShadows = true` marked. */
@@ -1302,7 +1305,8 @@ export type GeometryTextureTypeName =
     | "VIEW_NORMAL"
     | "WORLD_NORMAL"
     | "ALBEDO"
-    | "LINEAR_VELOCITY";
+    | "LINEAR_VELOCITY"
+    | "ENVIRONMENT_SPECULAR";
 
 /**
  * Every light kind by the pin's own `lightType`, in the order its arms
@@ -1503,6 +1507,17 @@ export interface PostProcessTaskManifest {
      * forwarded whole — the pin decides which of them its text branches on.
      */
     options: Record<string, PostProcessOptionValue>;
+    /** Custom post-process shader parts (`createCustomPostProcessTask`). */
+    custom?: {
+        fragmentWGSL: string;
+        extraTextureWGSL?: string;
+        uniformWGSL?: string;
+        uniformByteLength?: number;
+        vertexOutputWGSL?: string;
+        vertexMainWGSL?: string;
+        fragmentWrapperWGSL?: string;
+        extraTextureCount: number;
+    };
 }
 
 /**
@@ -1759,6 +1774,9 @@ export type ValueKind =
     | "gpu-texture-view"
     | "gpu-sampler"
     | "device-recovery"
+    | "cube-texture"
+    | "depth-pyramid"
+    | "ssr-reduced-resolution"
     | "gpu-environment"
     | "procedural-sky-environment"
     | "gaussian-splat-stream"
@@ -2589,6 +2607,9 @@ export type Feature =
      * pin's own compute and render passes over its owned textures.
      */
     | "renderer:ssao"
+    | "renderer:depth-pyramid"
+    | "texture:prefilter-cube"
+    | "renderer:ssr"
     /**
      * `enableGeometryVelocity`: per-mesh previous-world and previous-pose
      * velocity in a geometry task's PBR views.

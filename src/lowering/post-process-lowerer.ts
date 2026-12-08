@@ -553,6 +553,7 @@ void require_post_process_source(
 
 #include <algorithm>
 #include <cmath>
+#include <span>
 #include <stdexcept>
 #include <utility>
 
@@ -651,6 +652,8 @@ void resolve_post_process_pass_output(
     internal.has_depth = false;
     internal.width = source.width;
     internal.height = source.height;
+    internal.format = source.format;
+    internal.has_format = source.has_format;
     pass.output_target = create_render_target(engine, internal);
 }
 
@@ -940,6 +943,17 @@ ${
             byEffect.set(pass.intrinsic, indices);
         }
         const declared = [...byEffect].map(([intrinsic, indices]) => {
+            const labels = indices
+                .map((index) => `        case ${index}u:`)
+                .join("\n");
+            if (intrinsic === "createCustomPostProcessTask") {
+                return `${labels} {
+            if (task.custom_write_uniforms) {
+                task.custom_write_uniforms(std::span<float>{data, task.custom_uniform_floats});
+            }
+            break;
+        }`;
+            }
             const effect = postProcessEffect(intrinsic);
             if (!effect) {
                 refuseGeneration(
@@ -948,9 +962,6 @@ ${
                     this.featureSites,
                 );
             }
-            const labels = indices
-                .map((index) => `        case ${index}u:`)
-                .join("\n");
             return `${labels} {
 ${this.uniformWriterBody(effect)}
             break;

@@ -29,6 +29,7 @@ import type {
 } from "./compiler/types.js";
 import type { PinnedGeometryTaskRequest } from "./pinned-material-arms.js";
 import {
+    geometryAttachmentsPbrOnly,
     geometryAttachmentTypes,
     importPinnedModule,
     importPinnedModuleWithExports,
@@ -944,6 +945,7 @@ async function composeNodeGeometryViews(
     }
     const composed: ComposedNodeGeometryView[] = [];
     for (const task of tasks) {
+        if (geometryAttachmentsPbrOnly(task.attachments)) continue;
         const viewLabel = `${label} geometry ${task.index}`;
         if (task.emitColor) {
             throw new Error(

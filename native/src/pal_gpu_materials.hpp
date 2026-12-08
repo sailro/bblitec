@@ -474,6 +474,7 @@ struct PinnedVariantKey {
     std::uint32_t light_mode = 0;
     std::string_view single_light_type;
     bool tone_mapping = false;
+    bool has_environment = false;
 #if BBLITE_RECT_AREA_LIGHTS
     /** `scene_rect_area_lighting`: the area arm the scene draws under. */
     std::uint32_t area_lighting = 0;

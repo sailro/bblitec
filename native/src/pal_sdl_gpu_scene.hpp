@@ -14,8 +14,11 @@
 #include <bblite/features/has_pbr_renderer.hpp>
 #include <bblite/features/has_picking.hpp>
 #include <bblite/features/has_post_process.hpp>
+#include <bblite/features/has_depth_pyramid.hpp>
+#include <bblite/features/has_prefilter_cube.hpp>
 #include <bblite/features/has_screen_space.hpp>
 #include <bblite/features/has_ssao.hpp>
+#include <bblite/features/has_ssr.hpp>
 #include <bblite/features/external_renderables.hpp>
 #include <bblite/features/has_splats.hpp>
 #include <bblite/features/has_sprite_renderer.hpp>
@@ -400,6 +403,9 @@ struct GpuState;
 #if BBLITE_HAS_SSAO
 struct GpuSsaoState;
 #endif
+#if BBLITE_HAS_DEPTH_PYRAMID || BBLITE_HAS_PREFILTER_CUBE || BBLITE_HAS_SSR
+struct GpuSsrState;
+#endif
 void release_gpu_mesh_resources(GpuState*, GpuMeshResources&) noexcept;
 using GpuMesh =
     OwnedGpuRecord<GpuMeshResources, std::remove_pointer_t<GpuState*>, release_gpu_mesh_resources>;
@@ -648,6 +654,7 @@ struct GpuRenderTarget {
     SDL_GPUTexture* depth_copy = nullptr;
     std::uint32_t width = 0;
     std::uint32_t height = 0;
+    std::uint32_t color_mips = 1;
     /** What its colour attachment resolved to, for a target that follows it. */
     SDL_GPUTextureFormat color_format = SDL_GPU_TEXTUREFORMAT_INVALID;
     SDL_GPUTextureFormat depth_format = SDL_GPU_TEXTUREFORMAT_INVALID;
@@ -1267,6 +1274,10 @@ struct GpuState : SdlGpuDevice {
 #if BBLITE_HAS_SSAO
     /** The SSAO plan programs and each task's owned textures (pal_sdl_gpu_scene_ssao.cpp). */
     std::shared_ptr<GpuSsaoState> ssao;
+#endif
+#if BBLITE_HAS_DEPTH_PYRAMID || BBLITE_HAS_PREFILTER_CUBE || BBLITE_HAS_SSR
+    /** Depth-pyramid, prefiltered cube, and SSR GPU state (pal_sdl_gpu_scene_ssr.cpp). */
+    std::shared_ptr<GpuSsrState> ssr;
 #endif
 #if BBLITE_PINNED_BACKGROUNDS
     // The arms this run draws (`select_pinned_backgrounds`), one each.
@@ -2484,6 +2495,28 @@ void record_ssao_task(GpuState& state, Engine& engine, TaskHandle handle,
                       SDL_GPUTexture* velocity, std::uint32_t velocity_width,
                       std::uint32_t velocity_height, std::uint32_t width, std::uint32_t height,
                       GpuTaskTimingSequence& timing);
+#endif
+#if BBLITE_HAS_DEPTH_PYRAMID
+void record_depth_pyramid_task(GpuState& state, Engine& engine, TaskHandle handle,
+                               SDL_GPUCommandBuffer* command, SDL_GPUTexture* depth_texture,
+                               std::uint32_t width, std::uint32_t height,
+                               GpuTaskTimingSequence& timing_sequence);
+#endif
+#if BBLITE_HAS_SSR
+void record_ssr_task(GpuState& state, Engine& engine, TaskHandle handle,
+                     SDL_GPUCommandBuffer* command, SDL_GPUTexture* source_tex,
+                     std::uint32_t source_width, std::uint32_t source_height,
+                     std::uint32_t source_mips, SDL_GPUTexture* normal_tex,
+                     SDL_GPUTexture* reflectivity_tex, GpuTaskTimingSequence& timing_sequence);
+void record_ssr_composite_task(GpuState& state, Engine& engine, TaskHandle handle,
+                               SDL_GPUCommandBuffer* command, SDL_GPUTexture* color_tex,
+                               std::uint32_t width, std::uint32_t height,
+                               SDL_GPUTexture* specular_tex, SDL_GPUTexture* normal_tex,
+                               SDL_GPUTexture* reflectivity_tex, SDL_GPUTexture* reflection_tex,
+                               GpuTaskTimingSequence& timing_sequence);
+void record_generate_mipmaps_task(GpuState& state, Engine& engine, TaskHandle handle,
+                                  SDL_GPUCommandBuffer* command,
+                                  GpuTaskTimingSequence& timing_sequence);
 #endif
 
 /** What a plugin texture its owner resolves binds in a pass, and the version it holds under. */

@@ -448,6 +448,7 @@ export async function composeScenePipeline({
         assetJoin.imageBasedLight;
     const loaderLeavesToneMappingOff =
         !hasEnvironment ||
+        result.manifest.optionalEnvironment === true ||
         result.manifest.features.includes("environment:hdr") ||
         result.manifest.features.includes("environment:dds") ||
         result.manifest.features.includes("environment:procedural-sky");
@@ -496,7 +497,10 @@ export async function composeScenePipeline({
         ...(result.manifest.toneMapping
             ? { toneMappingName: result.manifest.toneMapping }
             : {}),
-        environment: hasEnvironment,
+        environment:
+            hasEnvironment && result.manifest.optionalEnvironment
+                ? [false, true]
+                : hasEnvironment,
         fog: result.manifest.features.includes("renderer:fog"),
         ...(rectAreaLightings ? { rectAreaLightings } : {}),
     });

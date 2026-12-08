@@ -1121,6 +1121,12 @@ function buildPropertyRules(): readonly PropertyRule[] {
             nativeOptionalScalar: "bool",
         },
         {
+            owner: "task",
+            property: "enabled",
+            value: "boolean",
+            record: ["frame_tasks", "render_enabled"],
+        },
+        {
             owner: "compute-task",
             property: "executionEnabled",
             value: "boolean",
@@ -1961,6 +1967,7 @@ function buildPropertyRules(): readonly PropertyRule[] {
             [
                 ["baseColorFactor", "base_color_factor"],
                 ["diffuseColor", "diffuse_color"],
+                ["specularColor", "specular_color"],
             ] as const
         ).map(([property, slot]): PropertyRead => ({
             owner: "material",
@@ -1974,13 +1981,19 @@ function buildPropertyRules(): readonly PropertyRule[] {
             helperTakesEngine: true,
             helperArgument: `bbl::MaterialColorSlot::${slot}`,
             helperReturnsFreshData: true,
-            ...(property === "diffuseColor"
+            ...(property === "diffuseColor" || property === "specularColor"
                 ? {
                       knownPresent: (owner: Value) =>
                           owner.standardMaterial === true,
                   }
                 : {}),
         })),
+        {
+            owner: "material",
+            property: "alpha",
+            value: "number",
+            record: ["materials", "alpha"],
+        },
         {
             owner: "material",
             property: "diffuseTexture",
@@ -2279,6 +2292,12 @@ function buildPropertyRules(): readonly PropertyRule[] {
             value: "data",
             dataType: { kind: "string" },
             record: ["meshes", "name"],
+        },
+        {
+            owner: "mesh",
+            property: "hasVertexAlpha",
+            value: "boolean",
+            record: ["meshes", "has_vertex_alpha"],
         },
         {
             // TransformNode is the pin's SceneNode alias and carries the factory name

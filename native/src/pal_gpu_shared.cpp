@@ -1168,6 +1168,7 @@ PinnedVariantKey pinned_variant_key(const Scene& scene, const Engine& engine,
     if (key.light_mode != 1)
         key.single_light_type = "";
     key.tone_mapping = scene.environment.tone_mapping_enabled;
+    key.has_environment = scene.environment.has_irradiance;
 #if BBLITE_RECT_AREA_LIGHTS
     key.area_lighting = upstream::scene_rect_area_lighting(scene);
 #endif
@@ -1182,7 +1183,8 @@ std::string pinned_variant_request(const PinnedVariantKey& key, std::size_t geom
            std::to_string(key.material_view) + ", mesh features " +
            std::to_string(key.mesh_features) + ", light mode " + std::to_string(key.light_mode) +
            ", single light '" + std::string(key.single_light_type) + "'" + ", tone mapping " +
-           (key.tone_mapping ? "on" : "off") +
+           (key.tone_mapping ? "on" : "off") + ", environment " +
+           (key.has_environment ? "on" : "off") +
 #if BBLITE_RECT_AREA_LIGHTS
            ", area lighting " + std::to_string(key.area_lighting) +
 #endif
@@ -1227,7 +1229,7 @@ pinned_variant_for_draw(const Scene& scene, const Engine& engine,
     // the guard missing from the composed fragments, not pass structure.
     const std::size_t variant = upstream::pbr_variant_for(
         key.material_index, key.material_view, static_cast<std::uint32_t>(key.mesh_features),
-        key.light_mode, key.single_light_type, key.tone_mapping,
+        key.light_mode, key.single_light_type, key.tone_mapping, key.has_environment,
 #if BBLITE_RECT_AREA_LIGHTS
         key.area_lighting,
 #endif
@@ -2300,6 +2302,7 @@ TextureFormatClass geometry_format_class(const GeometryTextureDescription& descr
     switch (description.type) {
     case GeometryTextureType::reflectivity:
     case GeometryTextureType::albedo:
+    case GeometryTextureType::environment_specular:
         return TextureFormatClass::rgba8_unorm;
     case GeometryTextureType::view_depth:
         return TextureFormatClass::r32_float;

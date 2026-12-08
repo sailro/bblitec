@@ -242,6 +242,14 @@ inline const std::string& gpu_timing_task_name(const FrameTaskRecord& task) {
         return task.ssao.name;
     case FrameTaskKind::depth_resolve:
         return task.depth_resolve.name;
+    case FrameTaskKind::depth_pyramid:
+        return task.depth_pyramid.name;
+    case FrameTaskKind::ssr:
+        return task.ssr.name;
+    case FrameTaskKind::ssr_composite:
+        return task.ssr_composite.name;
+    case FrameTaskKind::generate_mipmaps:
+        return task.generate_mipmaps.name;
     case FrameTaskKind::compute:
         throw std::logic_error("Compute timing is recorded with its source command list.");
     }

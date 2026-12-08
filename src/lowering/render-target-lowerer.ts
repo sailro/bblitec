@@ -182,7 +182,7 @@ RenderTargetHandle create_render_target(
         throw std::runtime_error(
             "Render target scales from a target that does not exist yet.");
     }
-    return store_render_target_record(engine, RenderTargetRecord{
+    RenderTargetRecord record{
         options.samples == 4 ? 4u : 1u,
         options.has_color,
         options.has_depth,
@@ -205,7 +205,9 @@ RenderTargetHandle create_render_target(
         {},
         options.depth_format,
         options.depth_compare,
-    });
+    };
+    record.mipmapped = options.mipmapped;
+    return store_render_target_record(engine, std::move(record));
 }
 
 RenderTargetTexture create_render_target_texture(

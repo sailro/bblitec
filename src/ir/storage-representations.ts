@@ -345,6 +345,22 @@ export function createRepresentationResolver(
         return structFieldsById.get(struct.id)?.get(name);
     };
 
+    /**
+     * A `GeometryRendererTask`'s published attachment property (`geometryDepthTexture`,
+     * `geometryViewNormalTexture`, `geometryReflectivityTexture`, etc.) is typed
+     * `RenderTarget` in TypeScript, but natively it is a `RenderTextureRef` boxed
+     * as a `Value` rather than a `RenderTargetHandle`.
+     */
+    const isPublishedGeometryTexture = (value: IrExpression): boolean => {
+        const read = unview(value);
+        return (
+            read.kind === "property" &&
+            handleOf(read.object.type) === "task" &&
+            read.name.startsWith("geometry") &&
+            read.name.endsWith("Texture")
+        );
+    };
+
     const representation = (value: IrStored): IrRepresentation => {
         if ("body" in value) {
             const result = representationOf(
@@ -372,7 +388,8 @@ export function createRepresentationResolver(
                               storedNode(value),
                               value.returnType,
                           )) ||
-                      (unboxed(result) && returnsUnchecked(value)
+                      ((unboxed(result) && returnsUnchecked(value)) ||
+                      (result.kind === "handle" && returnsDynamicHandle(value))
                           ? { kind: "dynamic" }
                           : result),
                 absent: "none",
@@ -448,6 +465,7 @@ export function createRepresentationResolver(
                     : nativeField(value.object, name);
             if (field?.kind === "held") return field.representation;
         }
+        if (isPublishedGeometryTexture(value)) return { kind: "dynamic" };
         const checked = produced(
             value.type,
             value.kind === "local"
@@ -497,6 +515,28 @@ export function createRepresentationResolver(
             },
         ).block(fn.body);
         resultUnchecked.set(fn, found);
+        return found;
+    };
+
+    const resultDynamicHandle = new Map<IrFunction, boolean>();
+    const returnsDynamicHandle = (fn: IrFunction): boolean => {
+        const known = resultDynamicHandle.get(fn);
+        if (known !== undefined) return known;
+        resultDynamicHandle.set(fn, false);
+        let found = false;
+        walker(
+            () => undefined,
+            (statement) => {
+                if (
+                    !found &&
+                    statement.kind === "return" &&
+                    statement.value &&
+                    representation(statement.value).kind === "dynamic"
+                )
+                    found = true;
+            },
+        ).block(fn.body);
+        resultDynamicHandle.set(fn, found);
         return found;
     };
 
@@ -645,6 +685,18 @@ export function createRepresentationResolver(
         walkFunction(
             fn,
             (expression) => {
+                if (
+                    expression.kind === "call" &&
+                    expression.callee.kind === "function"
+                ) {
+                    expression.callee.function.parameters.forEach(
+                        (parameter, index) => {
+                            const arg = expression.arguments[index];
+                            if (arg && !arg.spread)
+                                stores.push([parameter.local, arg.value]);
+                        },
+                    );
+                }
                 if (expression.kind === "object")
                     expression.layout.fields.forEach((field, index) =>
                         fieldStores.push([
@@ -680,6 +732,7 @@ export function createRepresentationResolver(
         unchecked.clear();
         uncheckedFields.clear();
         resultUnchecked.clear();
+        resultDynamicHandle.clear();
         for (let changed = true; changed;) {
             changed = false;
             for (const [local, value] of stores) {
@@ -704,6 +757,9 @@ export function createRepresentationResolver(
                           )
                         : held.kind === "handle"
                           ? otherEngineObject(representation(local), value) ||
+                            isPublishedGeometryTexture(value) ||
+                            (held.handle === "render-target" &&
+                                representation(value).kind === "dynamic") ||
                             ["object", "object-members", "array"].includes(
                                 unview(value).kind,
                             )

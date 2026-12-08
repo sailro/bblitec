@@ -140,8 +140,8 @@ export function readsOnlyAnsweredSceneNodes(
     // The type a use holds a node as: its own, or the declared type of the
     // object literal property it initializes (`root: c.entities[0]` where
     // the object's type declares `root: SceneNode`).
-    const held = (expression: ts.Expression): boolean => {
-        if (lights) return false;
+    const held = (expression: ts.Expression, ignoreLights = false): boolean => {
+        if (lights && !ignoreLights) return false;
         const declared =
             valueConsumer(expression).kind === "property"
                 ? checker.getContextualType(expression)
@@ -245,7 +245,10 @@ export function readsOnlyAnsweredSceneNodes(
             case "discarded":
                 return true;
             case "operand":
-                return !consumer.yielded?.has("truthy");
+                return (
+                    !consumer.yielded?.has("truthy") ||
+                    tested(outer(consumer.selection))
+                );
             case "compared":
                 return (
                     nullishComparison(checker, consumer.comparison) !==
@@ -273,9 +276,59 @@ export function readsOnlyAnsweredSceneNodes(
             : ts.isStringLiteralLike(access.argumentExpression)
               ? access.argumentExpression.text
               : undefined;
+    /** Whether `expression` is inside an `if ("material" in sym && ...)` guarding `sym` as a Mesh. */
+    const isGuardedMesh = (
+        expression: ts.Expression,
+        site: ts.Expression,
+    ): boolean => {
+        if (!ts.isIdentifier(expression)) return false;
+        const symbol = declaredSymbol(checker, expression);
+        if (!symbol) return false;
+        // Reject double casts through `unknown`/`any` (`node as unknown as Mesh`).
+        let cur: ts.Node = expression;
+        while (cur !== site && cur.parent) {
+            cur = cur.parent;
+            if (
+                ts.isAsExpression(cur) &&
+                cur !== site &&
+                pinnedHandleKind(checker.getTypeAtLocation(cur)) === undefined
+            )
+                return false;
+        }
+        if (pinnedHandleKind(checker.getTypeAtLocation(site)) !== "mesh")
+            return false;
+        const testsMaterial = (test: ts.Expression): boolean => {
+            if (
+                ts.isBinaryExpression(test) &&
+                test.operatorToken.kind ===
+                    ts.SyntaxKind.AmpersandAmpersandToken
+            )
+                return testsMaterial(test.left) || testsMaterial(test.right);
+            if (
+                ts.isBinaryExpression(test) &&
+                test.operatorToken.kind === ts.SyntaxKind.InKeyword &&
+                ts.isStringLiteralLike(test.left) &&
+                (test.left.text === "material" || test.left.text === "_gpu") &&
+                ts.isIdentifier(test.right)
+            )
+                return declaredSymbol(checker, test.right) === symbol;
+            return false;
+        };
+        for (let node: ts.Node | undefined = site; node; node = node.parent) {
+            if (
+                ts.isIfStatement(node) &&
+                node.thenStatement.pos <= site.pos &&
+                site.end <= node.thenStatement.end &&
+                testsMaterial(node.expression)
+            )
+                return true;
+        }
+        return false;
+    };
     const nodeUse = (expression: ts.Expression): boolean => {
         const site = outer(expression);
-        if (held(site) || tested(site)) return true;
+        if (held(site, isGuardedMesh(expression, site)) || tested(site))
+            return true;
         const consumer = valueConsumer(site);
         if (consumer.kind === "operator")
             return (
@@ -300,7 +353,7 @@ export function readsOnlyAnsweredSceneNodes(
     /** A value the runtime answers whose own members it does not: `_gpu`, `material`, `skeleton`. */
     const opaqueUse = (expression: ts.Expression): boolean => {
         const site = outer(expression);
-        return held(site) || tested(site);
+        return held(site, true) || tested(site);
     };
     const listUse = (expression: ts.Expression): boolean => {
         const site = outer(expression);
@@ -322,7 +375,26 @@ export function readsOnlyAnsweredSceneNodes(
         if (consumer.kind === "member") {
             if (ts.isElementAccessExpression(consumer.access))
                 return nodeUse(consumer.access);
-            return keyOf(consumer.access) === "length";
+            const member = keyOf(consumer.access);
+            if (member === "length") return true;
+            if (
+                member === "filter" &&
+                ts.isCallExpression(consumer.access.parent) &&
+                consumer.access.parent.expression === consumer.access &&
+                consumer.access.parent.arguments.length >= 1
+            ) {
+                const callback = consumer.access.parent.arguments[0]!;
+                if (
+                    ts.isFunctionLike(callback) &&
+                    callback.parameters.length >= 1 &&
+                    ts.isIdentifier(callback.parameters[0]!.name)
+                )
+                    return (
+                        follow(callback.parameters[0]!.name, nodes, nodeUse) &&
+                        listUse(consumer.access.parent)
+                    );
+            }
+            return false;
         }
         return bound(site, lists, listUse);
     };

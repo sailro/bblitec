@@ -487,6 +487,7 @@ struct PlatformGamepadState;
 
 struct LightHandle {
     std::uint32_t value = invalid_handle;
+    [[nodiscard]] bool operator==(const LightHandle&) const = default;
 };
 
 struct CameraHandle {
@@ -527,8 +528,8 @@ struct AssetHandle {
     [[nodiscard]] bool operator==(const AssetHandle&) const = default;
 };
 
-/** The three concrete native representations admitted by SceneNode. */
-using SceneNodeHandle = std::variant<MeshHandle, TransformNodeHandle, AssetHandle>;
+/** The concrete native representations admitted by SceneNode (meshes, transform nodes, asset roots, and lights). */
+using SceneNodeHandle = std::variant<MeshHandle, TransformNodeHandle, AssetHandle, LightHandle>;
 
 struct HierarchyInstancePoolHandle {
     std::uint32_t value = invalid_handle;
@@ -549,6 +550,16 @@ struct TaskHandle {
     std::uint32_t value = invalid_handle;
     std::uint32_t generation = 0;
     [[nodiscard]] bool operator==(const TaskHandle&) const = default;
+};
+
+struct CubeTextureHandle {
+    std::uint32_t value = invalid_handle;
+    [[nodiscard]] bool operator==(const CubeTextureHandle&) const = default;
+};
+
+struct DepthPyramidHandle {
+    std::uint32_t value = invalid_handle;
+    [[nodiscard]] bool operator==(const DepthPyramidHandle&) const = default;
 };
 
 struct SpriteAtlasHandle {
@@ -1074,6 +1085,7 @@ enum class GeometryTextureType {
     world_normal,
     albedo,
     linear_velocity,
+    environment_specular,
 };
 
 enum class GeometryTextureFormat {
@@ -1217,6 +1229,8 @@ struct RenderTargetOptions {
     SurfaceRenderTargetSizeResolver resolve_surface_size = nullptr;
     DepthTextureFormat depth_format = DepthTextureFormat::depth24_plus_stencil8;
     std::optional<DepthCompare> depth_compare{};
+    /** Full mip chain on the single-sample color attachment (`createMipMappedRenderTarget`). */
+    bool mipmapped = false;
 };
 
 enum class TextureFilter {
@@ -1405,6 +1419,8 @@ struct GeometryTaskOptions {
     std::optional<bool> velocity_previous_depth;
     /** `_applyTaaGeometryProjection`'s per-frame TAA sample (`geometry._taaSample`). */
     GeometryTaaSample taa_sample{};
+    /** Optional explicit mesh list (`GeometryRendererTaskConfig.meshes`); absent renders all scene meshes. */
+    std::optional<std::vector<MeshHandle>> meshes;
 };
 
 struct CopyTaskOptions {
@@ -1476,6 +1492,9 @@ struct PostProcessPassOptions {
     RenderTargetHandle output_target{};
     /** Set by `updateUniforms`, cleared when a backend rewrites the block. */
     bool uniforms_dirty = true;
+    /** Custom post-process uniform callback (`createCustomPostProcessTask`). */
+    std::function<void(std::span<float>)> custom_write_uniforms{};
+    std::size_t custom_uniform_floats = 0;
 };
 
 /** Retained scalar state for the pinned TAA execute/record lifecycle. */
@@ -1947,6 +1966,77 @@ enum class FrameTaskKind {
     effect,
     ssao,
     depth_resolve,
+    depth_pyramid,
+    ssr,
+    ssr_composite,
+    generate_mipmaps,
+};
+
+struct CubeTextureRecord {
+    std::array<std::string, 6> face_paths{};
+    bool prefiltered = false;
+    bool gamma_space = true;
+    CubeTextureHandle source_cube{};
+};
+
+enum class DepthPyramidReduce {
+    max,
+    min,
+    nearest_farthest,
+};
+
+struct DepthPyramidRecord {
+    std::uint32_t width = 1;
+    std::uint32_t height = 1;
+    DepthPyramidReduce reduce = DepthPyramidReduce::max;
+    RenderTextureRef source{};
+};
+
+struct DepthPyramidTaskOptions {
+    std::string name = "depth-pyramid";
+    DepthPyramidHandle pyramid{};
+    RenderTextureRef source{};
+};
+
+struct SsrTaskOptions {
+    std::string name = "screen-space-reflections";
+    RenderTextureRef source_texture{};
+    DepthPyramidHandle depth_pyramid{};
+    RenderTextureRef normal_texture{};
+    RenderTextureRef reflectivity_texture{};
+    CameraHandle camera{};
+    RenderTargetHandle output_target{};
+    bool enabled = true;
+    double max_distance = 100.0;
+    double max_steps = 128.0;
+    double thickness = 0.1;
+    double bias = 0.0;
+    double edge_fade = 0.05;
+    double max_roughness = 0.6;
+    double roughness_fade_start = 0.4;
+    double min_reflectance = 0.0;
+    double roughness_blur = 1.0;
+    CubeTextureHandle environment_cube{};
+    bool use_scene_environment = false;
+    double environment_intensity = 1.0;
+    double environment_rotation_y = 0.0;
+    bool reduced_enabled = false;
+    double reduced_scale = 0.5;
+};
+
+struct SsrCompositeTaskOptions {
+    std::string name = "screen-space-reflection-composite";
+    TaskHandle reflections_task{};
+    RenderTextureRef color_texture{};
+    RenderTextureRef specular_texture{};
+    RenderTargetHandle output_target{};
+    double strength = 1.0;
+};
+
+struct GenerateMipMapsTaskOptions {
+    std::string name = "generate-mipmaps";
+    RenderTargetHandle target{};
+    bool tent_filter = false;
 };
 
 /**
@@ -2072,6 +2162,8 @@ struct RenderTargetRecord {
      * task's grab), which the pin's every colour attachment allows.
      */
     bool color_binding = false;
+    /** Full mip chain on the single-sample color attachment (`createMipMappedRenderTarget`). */
+    bool mipmapped = false;
 };
 
 /** The pin's mixed cache tuple, named by its seven identity/value inputs. */
@@ -2157,6 +2249,10 @@ struct FrameTaskRecord {
     ScreenSpaceTaskOptions screen_space;
     SsaoTaskOptions ssao;
     DepthResolveTaskOptions depth_resolve;
+    DepthPyramidTaskOptions depth_pyramid;
+    SsrTaskOptions ssr;
+    SsrCompositeTaskOptions ssr_composite;
+    GenerateMipMapsTaskOptions generate_mipmaps;
     /** The task retains the scene passed to its factory, independent of registration. */
     std::shared_ptr<SceneState> source_scene{};
     /** Allocated only for a source whose retained UBO is reached by TAA. */
@@ -5852,6 +5948,8 @@ struct Engine {
     std::vector<std::uint32_t> free_render_target_slots;
     std::uint64_t render_targets_version = 0;
     std::vector<FrameTaskRecord> frame_tasks;
+    std::vector<CubeTextureRecord> cube_textures;
+    std::vector<DepthPyramidRecord> depth_pyramids;
     /** Retired frame-task slots `append_frame_task` reuses. */
     std::vector<std::uint32_t> free_frame_task_slots;
     std::shared_ptr<pal::ComputeCommandEncoder> current_compute_encoder;
@@ -7464,7 +7562,7 @@ enum class MaterialTextureSlot : std::uint8_t {
     bent_normal,
 };
 
-enum class MaterialColorSlot { base_color_factor, diffuse_color };
+enum class MaterialColorSlot { base_color_factor, diffuse_color, specular_color };
 
 inline void project_material_source_colors(MaterialRecord& material) {
     if (material.source_base_color_factor) {
@@ -7597,6 +7695,15 @@ template <typename Array = js::Array<double>>
 [[nodiscard]] js::Nullable<Array> material_color(const Engine& engine, MaterialHandle material,
                                                  MaterialColorSlot slot) {
     const auto& record = handle_at(engine.materials, material);
+    if (slot == MaterialColorSlot::specular_color) {
+        if (!record.standard_material)
+            return js::Nullable<Array>{};
+        return js::Nullable<Array>{Array{
+            static_cast<double>(record.specular_color.r),
+            static_cast<double>(record.specular_color.g),
+            static_cast<double>(record.specular_color.b),
+        }};
+    }
     const auto& values = slot == MaterialColorSlot::base_color_factor
                              ? record.source_base_color_factor
                              : record.source_diffuse_color;
@@ -8419,6 +8526,46 @@ inline TaskHandle create_depth_resolve_task(Engine& engine, Scene&,
     FrameTaskRecord task;
     task.kind = FrameTaskKind::depth_resolve;
     task.depth_resolve = std::move(options);
+    return append_frame_task(engine, std::move(task));
+}
+
+inline CubeTextureHandle load_cube_texture(Engine& engine, std::array<std::string, 6> face_paths) {
+    CubeTextureRecord record;
+    record.face_paths = std::move(face_paths);
+    const CubeTextureHandle handle{static_cast<std::uint32_t>(engine.cube_textures.size())};
+    engine.cube_textures.push_back(std::move(record));
+    return handle;
+}
+
+inline CubeTextureHandle prefilter_cube_texture(Engine& engine, CubeTextureHandle source,
+                                                bool gamma_space = true) {
+    (void)handle_at(engine.cube_textures, source);
+    CubeTextureRecord record;
+    record.prefiltered = true;
+    record.gamma_space = gamma_space;
+    record.source_cube = source;
+    const CubeTextureHandle handle{static_cast<std::uint32_t>(engine.cube_textures.size())};
+    engine.cube_textures.push_back(std::move(record));
+    return handle;
+}
+
+inline DepthPyramidHandle create_depth_pyramid(Engine& engine, std::uint32_t width,
+                                               std::uint32_t height, DepthPyramidReduce reduce) {
+    DepthPyramidRecord record;
+    record.width = std::max(1u, width);
+    record.height = std::max(1u, height);
+    record.reduce = reduce;
+    const DepthPyramidHandle handle{static_cast<std::uint32_t>(engine.depth_pyramids.size())};
+    engine.depth_pyramids.push_back(record);
+    return handle;
+}
+
+inline TaskHandle create_depth_pyramid_task(Engine& engine, Scene&,
+                                            DepthPyramidTaskOptions options) {
+    (void)handle_at(engine.depth_pyramids, options.pyramid);
+    FrameTaskRecord task;
+    task.kind = FrameTaskKind::depth_pyramid;
+    task.depth_pyramid = std::move(options);
     return append_frame_task(engine, std::move(task));
 }
 
@@ -9754,6 +9901,60 @@ CameraHandle enable_orthographic_camera(Engine& engine, CameraHandle camera, dou
                                         std::optional<double> top = {});
 
 RenderTargetHandle create_render_target(Engine& engine, RenderTargetOptions options);
+
+inline TaskHandle create_ssr_task(Engine& engine, Scene&, SsrTaskOptions options) {
+    (void)handle_at(engine.depth_pyramids, options.depth_pyramid);
+    RenderTargetOptions output_desc;
+    output_desc.samples = 1;
+    output_desc.has_color = true;
+    output_desc.has_depth = false;
+    output_desc.format = TextureFormatClass::rgba16_float;
+    output_desc.has_format = true;
+    output_desc.scale_source = options.source_texture.target;
+    output_desc.width_ratio = 1.0;
+    output_desc.height_ratio = 1.0;
+    options.output_target = create_render_target(engine, output_desc);
+    FrameTaskRecord task;
+    task.kind = FrameTaskKind::ssr;
+    task.ssr = std::move(options);
+    return append_frame_task(engine, std::move(task));
+}
+
+inline TaskHandle create_ssr_composite_task(Engine& engine, Scene&,
+                                            SsrCompositeTaskOptions options) {
+    RenderTargetOptions output_desc;
+    output_desc.samples = 1;
+    output_desc.has_color = true;
+    output_desc.has_depth = false;
+    output_desc.format = TextureFormatClass::rgba16_float;
+    output_desc.has_format = true;
+    output_desc.scale_source = options.color_texture.target;
+    output_desc.width_ratio = 1.0;
+    output_desc.height_ratio = 1.0;
+    options.output_target = create_render_target(engine, output_desc);
+    FrameTaskRecord task;
+    task.kind = FrameTaskKind::ssr_composite;
+    task.ssr_composite = std::move(options);
+    return append_frame_task(engine, std::move(task));
+}
+
+inline TaskHandle create_generate_mipmaps_task(Engine& engine, Scene&,
+                                               GenerateMipMapsTaskOptions options) {
+    (void)handle_at(engine.render_targets, options.target);
+    FrameTaskRecord task;
+    task.kind = FrameTaskKind::generate_mipmaps;
+    task.generate_mipmaps = std::move(options);
+    return append_frame_task(engine, std::move(task));
+}
+
+inline TaskHandle enable_ssr_reduced_resolution(Engine& engine, TaskHandle task) {
+    FrameTaskRecord& record = handle_at(engine.frame_tasks, task);
+    if (!record.ssr.reduced_enabled) {
+        record.ssr.reduced_enabled = true;
+        record.ssr.reduced_scale = 0.5;
+    }
+    return task;
+}
 RenderTargetTexture create_render_target_texture(Engine& engine, RenderTargetOptions options,
                                                  bool surface_sized = false);
 std::uint32_t render_target_dimension(double value);

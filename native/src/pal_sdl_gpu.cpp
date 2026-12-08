@@ -139,6 +139,9 @@ void release(GpuState& state) {
 #if BBLITE_HAS_SSAO
     state.ssao.reset();
 #endif
+#if BBLITE_HAS_DEPTH_PYRAMID || BBLITE_HAS_PREFILTER_CUBE || BBLITE_HAS_SSR
+    state.ssr.reset();
+#endif
     for (GpuState::StorageBuffer& storage : state.storage_buffers) {
         if (storage.buffer && !storage.borrowed_owner) {
             SDL_ReleaseGPUBuffer(state.device, storage.buffer);
@@ -3649,6 +3652,77 @@ public:
                                 task.ssao.normal ? source_texture(*task.ssao.normal) : nullptr,
                                 task.ssao.velocity ? source_texture(*task.ssao.velocity) : nullptr,
                                 width, height, width, height, timing_sequence);
+                            continue;
+                        }
+#endif
+#if BBLITE_HAS_DEPTH_PYRAMID
+                        if (task.kind == FrameTaskKind::depth_pyramid) {
+                            SDL_GPUTexture* depth_tex =
+                                task.depth_pyramid.source.source ==
+                                        RenderTextureSource::render_target
+                                    ? target_texture(task.depth_pyramid.source.target, true, true)
+                                    : task_depth_texture(task.depth_pyramid.source);
+                            std::uint32_t dw = width;
+                            std::uint32_t dh = height;
+                            if (task.depth_pyramid.source.source ==
+                                RenderTextureSource::render_target) {
+                                const GpuRenderTarget& rt = pal::resolve_gpu_target(
+                                    engine, state.render_targets, task.depth_pyramid.source.target,
+                                    target_user);
+                                dw = rt.width;
+                                dh = rt.height;
+                            }
+                            record_depth_pyramid_task(state, engine, handle, command, depth_tex, dw,
+                                                      dh, timing_sequence);
+                            continue;
+                        }
+#endif
+#if BBLITE_HAS_SSR
+                        if (task.kind == FrameTaskKind::ssr) {
+                            std::uint32_t sw = width;
+                            std::uint32_t sh = height;
+                            std::uint32_t smips = 1u;
+                            if (task.ssr.source_texture.source ==
+                                RenderTextureSource::render_target) {
+                                const GpuRenderTarget& rt = pal::resolve_gpu_target(
+                                    engine, state.render_targets, task.ssr.source_texture.target,
+                                    target_user);
+                                sw = rt.width;
+                                sh = rt.height;
+                                smips = rt.color_mips;
+                            }
+                            record_ssr_task(state, engine, handle, command,
+                                            source_texture(task.ssr.source_texture), sw, sh, smips,
+                                            source_texture(task.ssr.normal_texture),
+                                            source_texture(task.ssr.reflectivity_texture),
+                                            timing_sequence);
+                            continue;
+                        }
+                        if (task.kind == FrameTaskKind::ssr_composite) {
+                            const FrameTaskRecord& ssr_rec =
+                                handle_at(engine.frame_tasks, task.ssr_composite.reflections_task);
+                            std::uint32_t cw = width;
+                            std::uint32_t ch = height;
+                            if (task.ssr_composite.color_texture.source ==
+                                RenderTextureSource::render_target) {
+                                const GpuRenderTarget& rt = pal::resolve_gpu_target(
+                                    engine, state.render_targets,
+                                    task.ssr_composite.color_texture.target, target_user);
+                                cw = rt.width;
+                                ch = rt.height;
+                            }
+                            record_ssr_composite_task(
+                                state, engine, handle, command,
+                                source_texture(task.ssr_composite.color_texture), cw, ch,
+                                source_texture(task.ssr_composite.specular_texture),
+                                source_texture(ssr_rec.ssr.normal_texture),
+                                source_texture(ssr_rec.ssr.reflectivity_texture),
+                                target_texture(ssr_rec.ssr.output_target, true), timing_sequence);
+                            continue;
+                        }
+                        if (task.kind == FrameTaskKind::generate_mipmaps) {
+                            record_generate_mipmaps_task(state, engine, handle, command,
+                                                         timing_sequence);
                             continue;
                         }
 #endif

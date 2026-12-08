@@ -259,23 +259,37 @@ void apply_geometry_color_targets(SDL_GPUGraphicsPipelineCreateInfo& info,
                                   const GpuState& state, const FrameTaskRecord& task,
                                   std::size_t entry_color_target_count, const char* family,
                                   const SDL_GPUColorTargetBlendState* blend) {
+    const SDL_GPUTextureFormat color_format =
+        (task.geometry.target.value != invalid_handle &&
+         task.geometry.target.value < state.render_targets.size() &&
+         state.render_targets[task.geometry.target.value].color_format !=
+             SDL_GPU_TEXTUREFORMAT_INVALID)
+            ? state.render_targets[task.geometry.target.value].color_format
+            : state.frame_color_format;
     const std::vector<SDL_GPUTextureFormat> formats =
         geometry_color_target_formats<SDL_GPUTextureFormat>(
             task, entry_color_target_count, family,
             [](TextureFormatClass format_class) { return texture_format(format_class); },
-            state.frame_color_format);
+            color_format);
+    const std::size_t attachment_count = task.geometry.attachments.size();
     targets.reserve(formats.size());
-    for (const SDL_GPUTextureFormat format : formats) {
+    for (std::size_t i = 0; i < formats.size(); ++i) {
         SDL_GPUColorTargetDescription target{};
-        target.format = format;
-        if (blend)
-            target.blend_state = *blend;
+        target.format = formats[i];
+        if (blend) {
+            if (i < attachment_count) {
+                target.blend_state.enable_color_write_mask = true;
+                target.blend_state.color_write_mask = 0;
+            } else {
+                target.blend_state = *blend;
+            }
+        }
         targets.push_back(target);
     }
     info.target_info.color_target_descriptions = targets.data();
     info.target_info.num_color_targets = static_cast<Uint32>(targets.size());
     info.multisample_state.sample_count = task_sample_count(state, task.geometry.samples);
-    info.depth_stencil_state.enable_depth_write = true;
+    info.depth_stencil_state.enable_depth_write = (blend == nullptr);
 }
 #endif
 
