@@ -290,8 +290,9 @@
             "id": "scene145",
             "sourceSha256": "36cb53f1f2c7fb956ea0ad4a22e988a34f298c38612ac271bb986e86af7a0832",
             "reference": "reference/scene145/babylon-lite-golden.png",
-            "referenceSha256": "4a5ec563cb5390f4e5026744cb7eb52df4787cd7f42ce41806ed0abe45fa6161",
-            "moduleSha256": "b857dfad608f17c811b87afcc06690be033427daafdd20fcffe8f5dfd766373d"
+            "referenceSha256": "aa6b2de0c72cadf35c3e02d1bb0a59f59b226bfcad06731893072dde444a909f",
+            "moduleSha256": "b857dfad608f17c811b87afcc06690be033427daafdd20fcffe8f5dfd766373d",
+            "capturedAt": "2026-12-08T08:33:13.091Z"
         },
         {
             "id": "scene146",

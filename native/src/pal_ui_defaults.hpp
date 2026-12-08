@@ -61,7 +61,7 @@ inline constexpr std::string_view ui_user_agent_css =
     // ratio (Arial, 2355/2048); left unset it would inherit the document
     // root's line-height policy.
     "button{display:inline-block;box-sizing:border-box;"
-    "padding:1px 6px;border-width:1px;border-style:solid;border-color:#767676;border-radius:2px;"
+    "padding:1px 6px;border-width:1px;border-style:solid;border-color:#767676;"
     "background-color:#efefef;color:#000000;"
     "font-family:sans-serif;font-size:13.333333px;font-weight:normal;"
     "font-style:normal;line-height:1.1499;"
@@ -74,7 +74,7 @@ inline constexpr std::string_view ui_user_agent_css =
     // Press/release must resolve to the button, not separate label/icon nodes.
     "button *{focus:none;}\n"
     "input[type=number]{display:inline-block;box-sizing:content-box;padding:1px 2px;"
-    "border-width:1px;border-style:solid;border-color:#767676;border-radius:2px;"
+    "border-width:1px;border-style:solid;border-color:#767676;"
     "background-color:#ffffff;color:#000000;font-family:sans-serif;font-size:13.333333px;"
     "font-weight:normal;font-style:normal;line-height:1.1499;tab-index:auto;pointer-events:auto;}\n"
     "input[type=number]:where(:bbl-dark-scheme){border-color:#858585;background-color:#3b3b3b;"

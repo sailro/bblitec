@@ -139,7 +139,7 @@ include Bullet/Havok solver differences ([contract](fidelity.md#physics-contract
 | 142 | <img src="images/scenes/scene142.png" alt="Scene 142 rendering" width="160"> | pixel‑perfect | pixel‑perfect | Post-Process Viewports |
 | 143 | <img src="images/scenes/scene143.png" alt="Scene 143 rendering" width="160"> | pixel‑perfect | pixel‑perfect | Post-Process Chain |
 | 144 | <img src="images/scenes/scene144.png" alt="Scene 144 rendering" width="160"> | pixel‑perfect | pixel‑perfect | Bloom |
-| 145 | <img src="images/scenes/scene145.png" alt="Scene 145 rendering" width="160"> | 0.016/0.015 | 0.010/0.009 | Standard Geometry Outputs |
+| 145 | <img src="images/scenes/scene145.png" alt="Scene 145 rendering" width="160"> | 0.007/0.007 | 0.001/0.001 | Standard Geometry Outputs |
 | 146 | <img src="images/scenes/scene146.png" alt="Scene 146 rendering" width="160"> | 0.001/0.001 | 0.001/0.001 | PBR Geometry Outputs |
 | 147 | <img src="images/scenes/scene147.png" alt="Scene 147 rendering" width="160"> | pixel‑perfect | pixel‑perfect | Circle of Confusion |
 | 148 | <img src="images/scenes/scene148.png" alt="Scene 148 rendering" width="160"> | pixel‑perfect | pixel‑perfect | Depth of Field |
@@ -313,7 +313,7 @@ include Bullet/Havok solver differences ([contract](fidelity.md#physics-contract
 | 368 | <img src="images/scenes/scene368.png" alt="Scene 368 rendering" width="160"> | 0.000/0.000 | 0.000/0.000 | Standard and Node Soft Transparent Shadows |
 | 369 | <img src="images/scenes/scene369.png" alt="Scene 369 rendering" width="160"> | 0.006/0.006 | pixel‑perfect | Screen-Space Reflections |
 | 370 | <img src="images/scenes/scene370.png" alt="Scene 370 rendering" width="160"> | 0.006/0.006 | pixel‑perfect | Screen-Space Reflections (Right-Handed) |
-| 371 | <img src="images/scenes/scene371.png" alt="Scene 371 rendering" width="160"> | $\color{#cf222e}{\textsf{2.846}} / \color{#cf222e}{\textsf{2.494}}$ | $\color{#cf222e}{\textsf{2.846}} / \color{#cf222e}{\textsf{2.494}}$ | Volumetric Fog Matrix; live ESM/PCF/CSM shadow switching, ray-distance/temporal fog, fog volumes, transmission, retained controls. UI panel residual; canvas-only MAD: 0.007/0.009 on both backends. |
+| 371 | <img src="images/scenes/scene371.png" alt="Scene 371 rendering" width="160"> | $\color{#cf222e}{\textsf{2.845}} / \color{#cf222e}{\textsf{2.491}}$ | $\color{#cf222e}{\textsf{2.845}} / \color{#cf222e}{\textsf{2.491}}$ | Volumetric Fog Matrix; live ESM/PCF/CSM shadow switching, ray-distance/temporal fog, fog volumes, transmission, retained controls. UI panel residual; canvas-only MAD: 0.007/0.009 on both backends. |
 | 372 | <img src="images/scenes/scene372.png" alt="Scene 372 rendering" width="160"> | pixel‑perfect | pixel‑perfect | NPE Lifecycle and Core Updates |
 
 ## Upstream application gates
