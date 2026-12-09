@@ -26,6 +26,12 @@
 
 namespace bbl::js {
 
+#if defined(BBLITE_SEPARATE_RUNTIME_UNITS)
+#define BBLITE_GC_INLINE
+#else
+#define BBLITE_GC_INLINE inline
+#endif
+
 class TraceVisitor;
 namespace gc {
 struct Node;
@@ -35,6 +41,9 @@ struct Registry {
      * it, so values reference counting already freed do not bring the next collection forward. */
     std::size_t nodes_after_collection = 0;
     std::size_t total_allocations = 0;
+    std::size_t total_detachments = 0;
+    std::size_t allocations_after_collection = 0;
+    std::size_t detachments_after_collection = 0;
     std::size_t collections = 0;
     unsigned frames_since_collection = 0;
     bool collecting = false;
@@ -66,6 +75,7 @@ struct Node {
         registry.nodes[registry_index]->registry_index = registry_index;
         registry.nodes.pop_back();
         linked = false;
+        ++registry.total_detachments;
     }
     virtual ~Node() { detach(); }
     Node(const Node&) = delete;
@@ -80,16 +90,10 @@ struct Node {
 };
 using SharedNodes = std::vector<std::pair<std::weak_ptr<const void>, Node*>>;
 
-inline Node* find_shared_node(const SharedNodes& shared, const std::weak_ptr<const void>& owner) {
-    const std::owner_less<> less;
-    const auto found = std::lower_bound(
-        shared.begin(), shared.end(), owner,
-        [less](const auto& entry, const auto& key) { return less(entry.first, key); });
-    // lower_bound already establishes !less(found->first, owner).
-    return found != shared.end() && !less(owner, found->first) ? found->second : nullptr;
-}
-inline std::size_t collect_ephemerons();
-inline std::size_t collect_strong_cycles();
+BBLITE_GC_INLINE Node* find_shared_node(const SharedNodes& shared,
+                                        const std::weak_ptr<const void>& owner);
+BBLITE_GC_INLINE std::size_t collect_ephemerons();
+BBLITE_GC_INLINE std::size_t collect_strong_cycles();
 } // namespace gc
 
 /** Enumerates owning edges; traversing a reference never traverses its payload. */
@@ -265,32 +269,6 @@ struct Traceable<std::unordered_set<K, H, E, A>> : Traceable<K> {};
 
 template <typename T>
 inline constexpr bool gc_traceable = gc::Traceable<std::remove_cv_t<T>>::value;
-
-inline gc::Registry::~Registry() noexcept {
-    // Pin the complete registry before clearing cycles; payload destruction
-    // can publish more nodes, which join the same teardown.
-    collecting = true;
-    std::size_t pinned = 0;
-    std::size_t cleared = 0;
-    for (;;) {
-        while (pinned < nodes.size()) {
-            nodes[pinned]->pin();
-            ++pinned;
-        }
-        while (cleared < pinned) {
-            nodes[cleared]->clear();
-            ++cleared;
-        }
-        if (pinned == nodes.size())
-            break;
-    }
-    // Longer-lived invalid roots must not touch a destroyed thread registry.
-    while (!nodes.empty()) {
-        auto* node = nodes.back();
-        node->detach();
-        node->unpin();
-    }
-}
 
 namespace gc {
 template <typename T> struct SharedBlock final : Node {
@@ -480,107 +458,15 @@ template <typename T> [[nodiscard]] auto make_gc_cell(T&& value) {
 
 /** Collect unreachable cycles at a control-thread boundary. Acyclic values
  * still die immediately through their existing reference-count operations. */
-inline std::size_t collect_cycles() {
-    auto& registry = gc::registry;
-    if (registry.collecting || registry.nodes.empty())
-        return 0;
-    const auto collected =
-        registry.weak_maps != 0 ? gc::collect_ephemerons() : gc::collect_strong_cycles();
-    // Unreachable nodes left the registry as the collection released its pins.
-    registry.nodes_after_collection = registry.nodes.size();
-    registry.frames_since_collection = 0;
-    ++registry.collections;
-    return collected;
-}
+BBLITE_GC_INLINE std::size_t collect_cycles();
 
-namespace gc {
-/** The strong-reference pass of `collect_cycles`, with no weak map to trace. */
-inline std::size_t collect_strong_cycles() {
-    const auto nodes = registry.nodes;
-    gc::SharedNodes shared;
-    for (auto* node : nodes) {
-        auto identity = node->shared_owner();
-        if (!identity.expired())
-            shared.emplace_back(std::move(identity), node);
-    }
-    std::sort(shared.begin(), shared.end(), [](const auto& left, const auto& right) {
-        return std::owner_less<>{}(left.first, right.first);
-    });
-    // Finish allocating before pinning nodes or invoking any payload visitor.
-    std::vector<gc::Node*> pending;
-    pending.reserve(nodes.size());
-    registry.collecting = true;
-    struct Collection {
-        const std::vector<gc::Node*>& nodes;
-        ~Collection() {
-            for (auto* node : nodes)
-                node->unpin();
-            gc::registry.collecting = false;
-        }
-    } collection{nodes};
-    for (auto* node : nodes) {
-        node->pin();
-        node->incoming = 0;
-        node->reachable = false;
-    }
-    const TraceVisitor count(shared, [](gc::Node* node, void*) { ++node->incoming; });
-    for (const auto* node : nodes)
-        node->trace(count);
-    const TraceVisitor mark(
-        shared,
-        [](gc::Node* node, void* state) {
-            if (node->reachable)
-                return;
-            node->reachable = true;
-            static_cast<std::vector<gc::Node*>*>(state)->push_back(node);
-        },
-        &pending);
-    for (auto* node : nodes) {
-        // Every counted edge is one owner, and the pin taken above is
-        // another, so a node reporting fewer owners than edges has a tracer
-        // that enumerated one edge twice. Clearing it would free a live
-        // value, so the collector refuses instead.
-        if (node->owners() < node->incoming + 1) {
-            throw std::logic_error("A gc_trace over-reports the edges into a managed node: " +
-                                   std::to_string(node->incoming) + " incoming edge(s) against " +
-                                   std::to_string(node->owners()) + " owner(s).");
-        }
-        if (node->owners() > node->incoming + 1)
-            mark.edge(node);
-    }
-    while (!pending.empty()) {
-        auto* node = pending.back();
-        pending.pop_back();
-        node->trace(mark);
-    }
-    std::size_t collected = 0;
-    for (auto* node : nodes) {
-        if (node->reachable)
-            continue;
-        node->clear();
-        ++collected;
-    }
-    return collected;
-}
-} // namespace gc
-
-inline std::size_t managed_node_count() noexcept { return gc::registry.nodes.size(); }
+BBLITE_GC_INLINE std::size_t managed_node_count() noexcept;
 
 /**
- * Every 60 frames, or after 8 once the registry has grown by 1024 nodes since the last
- * collection; the bounded cadence also handles dropping the last root without allocating.
+ * Periodically collects unreachable cycles at a frame boundary using a heap-scaled
+ * growth threshold and bounded cadence.
  */
-inline void collect_at_frame_boundary() {
-    auto& registry = gc::registry;
-    if (registry.nodes.empty())
-        return;
-    ++registry.frames_since_collection;
-    if (registry.frames_since_collection >= 60 ||
-        (registry.frames_since_collection >= 8 &&
-         registry.nodes.size() >= registry.nodes_after_collection + 1024)) {
-        collect_cycles();
-    }
-}
+BBLITE_GC_INLINE void collect_at_frame_boundary();
 
 /** Declare before generated locals so collection follows their normal teardown.
  * Exhausted memory leaves acyclic owners to process teardown; a refused

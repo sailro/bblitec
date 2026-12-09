@@ -1258,3 +1258,38 @@ test("spells window storage listeners reading StorageEvent fields", () => {
     assert.match(cpp, /event\.new_value\.has_value\(\)/);
     assert.match(cpp, /event\.old_value\.has_value\(\)/);
 });
+
+test("Node.prototype.contains and HTMLElement focus/blur tolerate boxed DOM targets", () => {
+    const { cpp } = compileIrSource(
+        engineProgram(`    const dialog = document.createElement("div");
+    let inside = false;
+    window.addEventListener("pointerdown", (event) => {
+        const target = event.target as Node | null;
+        if (target && dialog.contains(target)) {
+            inside = true;
+        }
+        const active = document.activeElement as HTMLElement | null;
+        if (active) {
+            active.focus();
+            active.blur();
+        }
+    });
+    console.log(inside);`),
+        { fileName: "dom-target-contains-focus.ts" },
+    );
+    assert.match(cpp, /bbl::ir::is_engine<bbl::DomEventTargetValue>\(/);
+    assert.match(cpp, /bbl::ui_contains\(/);
+    assert.match(cpp, /bbl::ui_focus\(/);
+    assert.match(cpp, /bbl::ui_blur\(/);
+});
+
+test("lowers CSS mask properties in retained stylesheets", () => {
+    const { cpp } = compileIrSource(
+        engineProgram(`    const style = document.createElement("style");
+    style.textContent = ".badge { background-color: #ffffff; -webkit-mask: var(--img) center / contain no-repeat; mask: var(--img) center / contain no-repeat; }";
+    document.head.appendChild(style);`),
+        { fileName: "ui-css-mask.ts" },
+    );
+    assert.match(cpp, /mask:var\(--img\) center \/ contain no-repeat/);
+    assert.match(cpp, /-webkit-mask:var\(--img\) center \/ contain no-repeat/);
+});

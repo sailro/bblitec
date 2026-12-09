@@ -18,6 +18,7 @@
 #include "pal_window.hpp"
 #include "pal_gpu_dispatch.hpp"
 #include "pal_file_io.hpp"
+#include "pal_ui_packaged_mirror.hpp"
 #if BBLITE_HAS_AUDIO
 #include <bblite/pal_audio.hpp>
 #endif
@@ -1541,6 +1542,7 @@ void render_window_document() {
 } // namespace
 
 void update_window_document(bool wait) {
+    sync_ui_packaged_responses();
     publish_window_document(wait ? DocumentPublication::await_display : DocumentPublication::post);
 }
 namespace {

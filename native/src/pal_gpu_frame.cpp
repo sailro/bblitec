@@ -200,7 +200,12 @@ void finish_frame(Engine& engine) {
 #if BBLITE_DEVICE_RECOVERY
     complete_device_recovery(engine);
 #endif
+    const double gc_start = monotonic_milliseconds();
     js::collect_at_frame_boundary();
+    const double gc_ms = monotonic_milliseconds() - gc_start;
+    if (gc_ms >= 2.0 && environment_variable("BBLITE_CPU_PROFILE") == "1") {
+        std::cerr << "[cpu][gc] ms=" << gc_ms << " nodes=" << js::managed_node_count() << '\n';
+    }
     if (!engine.animation_turn_conducted)
         finish_animation_turn(engine);
 }

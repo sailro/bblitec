@@ -1792,7 +1792,7 @@ function uiRows(): [string, Speller][] {
                         held: "boolean",
                     };
                 return {
-                    cpp: `[&](const bbl::UiElementHandle anc, const bbl::ir::Value& node) -> bool { if (bbl::ir::is_nullish(node)) return false; return bbl::ui_contains(${eng}, anc, bbl::ir::unbox_engine<bbl::UiElementHandle>(node, "a DOM node")); }(${parent}, ${spelling.convert(other!, "value")})`,
+                    cpp: `[&](const bbl::UiElementHandle anc, const bbl::ir::Value& node) -> bool { if (bbl::ir::is_nullish(node)) return false; if (const auto handle = bbl::ir::engine_handle_if<bbl::UiElementHandle>(node)) return bbl::ui_contains(${eng}, anc, *handle); if (bbl::ir::is_engine<bbl::DomEventTargetValue>(node)) return false; return bbl::ui_contains(${eng}, anc, bbl::ir::unbox_engine<bbl::UiElementHandle>(node, "a DOM node")); }(${parent}, ${spelling.convert(other!, "value")})`,
                     held: "boolean",
                 };
             },
@@ -2161,19 +2161,24 @@ function uiRows(): [string, Speller][] {
             "HTMLOrSVGElement.prototype.focus",
             (call, spelling) => {
                 plainArguments(call, spelling, 0, 1);
+                const engine = domEngine(spelling);
+                if (
+                    spelling.receiverInterface() === "HTMLCanvasElement" &&
+                    !spelling.realm()
+                ) {
+                    return { cpp: canvasFocusCpp(engine), held: "void" };
+                }
+                if (call.receiver?.held === "value") {
+                    return {
+                        cpp: `[&](const bbl::ir::Value& bbl_target) { if (const auto bbl_el = bbl::ir::engine_handle_if<bbl::UiElementHandle>(bbl_target)) { ${uiFocusCpp(engine, "*bbl_el")}; } }(${call.receiver.cpp})`,
+                        held: "void",
+                    };
+                }
                 return {
-                    cpp:
-                        spelling.receiverInterface() === "HTMLCanvasElement" &&
-                        !spelling.realm()
-                            ? canvasFocusCpp(domEngine(spelling))
-                            : uiFocusCpp(
-                                  domEngine(spelling),
-                                  element(
-                                      call.receiver,
-                                      spelling,
-                                      "A focused element",
-                                  ),
-                              ),
+                    cpp: uiFocusCpp(
+                        engine,
+                        element(call.receiver, spelling, "A focused element"),
+                    ),
                     held: "void",
                 };
             },
@@ -2182,8 +2187,15 @@ function uiRows(): [string, Speller][] {
             "HTMLOrSVGElement.prototype.blur",
             (call, spelling) => {
                 plainArguments(call, spelling, 0, 0);
+                const engine = domEngine(spelling);
+                if (call.receiver?.held === "value") {
+                    return {
+                        cpp: `[&](const bbl::ir::Value& bbl_target) { if (const auto bbl_el = bbl::ir::engine_handle_if<bbl::UiElementHandle>(bbl_target)) { bbl::ui_blur(${engine}, *bbl_el); } }(${call.receiver.cpp})`,
+                        held: "void",
+                    };
+                }
                 return {
-                    cpp: `bbl::ui_blur(${domEngine(spelling)}, ${element(call.receiver, spelling, "A blurred element")})`,
+                    cpp: `bbl::ui_blur(${engine}, ${element(call.receiver, spelling, "A blurred element")})`,
                     held: "void",
                 };
             },

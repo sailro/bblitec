@@ -13,7 +13,6 @@
 // and a baked readback's pixels are spelled here too, as is the atlas of a
 // SpriteAtlas the program built as data (`sprite_atlas_of`).
 
-#include <bblite/features/has_frame_graph_renderer.hpp>
 #include <bblite/features/has_gamepad.hpp>
 #include <bblite/features/has_image_decoder.hpp>
 #include <bblite/features/has_ui.hpp>
@@ -40,6 +39,12 @@ inline void add_to_scene(Scene&, CameraHandle) {}
 
 namespace bbl::ir {
 
+#if defined(BBLITE_SEPARATE_RUNTIME_UNITS)
+#define BBLITE_IR_ENGINE_INLINE
+#else
+#define BBLITE_IR_ENGINE_INLINE inline
+#endif
+
 /**
  * A pick's `pickedMesh` as a program value: the mesh or splat mesh it hit,
  * null for a miss and for a billboard sprite (the pin hangs that on
@@ -47,7 +52,7 @@ namespace bbl::ir {
  */
 [[nodiscard]] inline Value picked_node(const PickingInfo& info) {
     if (info.picked_kind == PickedNodeKind::mesh)
-        return box_engine(picked_mesh(info));
+        return box_engine(MeshHandle{info.picked_index});
     if (info.picked_kind == PickedNodeKind::splat_mesh)
         return box_engine(SplatMeshHandle{info.picked_index});
     return Value(js::Null{});
@@ -85,6 +90,52 @@ namespace bbl::ir {
 }
 
 namespace detail {
+[[nodiscard]] inline WeakEngine& reads_engine();
+
+/**
+ * Widens a DOM event target (`DomEventTargetValue`) referencing an element,
+ * canvas, or text node to its `UiElementHandle` so dynamic event handlers
+ * (`event.target`) interoperate seamlessly with element/node APIs.
+ */
+template <> struct HandleUnion<UiElementHandle> : std::true_type {
+    static std::optional<UiElementHandle> widen(const EngineObject& object) {
+        const auto* target = object.get_if<DomEventTargetValue>();
+        if (!target || !target->engine || target->owner_lifetime.expired())
+            return std::nullopt;
+        const Engine& engine = *target->engine;
+        const UiElementHandle element = target->target.kind == DomEventTargetKind::Element
+                                            ? ui_element_handle_at(engine, target->target.element)
+                                        : target->target.kind == DomEventTargetKind::Canvas
+                                            ? engine.primary_canvas
+                                            : UiElementHandle{};
+        const auto* record = handle_find(engine.ui_elements, element);
+        if (!record || record->retired)
+            return std::nullopt;
+        return element;
+    }
+};
+
+/**
+ * Widens a `UiElementHandle` to `DomEventTargetValue` so dynamic DOM element
+ * values interoperate seamlessly with event-target APIs (`Node.contains`,
+ * `EventTarget`, `MutationObserver`, etc.).
+ */
+template <> struct HandleUnion<DomEventTargetValue> : std::true_type {
+    static std::optional<DomEventTargetValue> widen(const EngineObject& object) {
+        const auto* ui = object.get_if<UiElementHandle>();
+        if (!ui || ui->value == invalid_handle)
+            return std::nullopt;
+#if BBLITE_HAS_UI && BBLITE_WORKERS
+        Engine* engine = &pal::window_document_engine();
+#else
+        Engine* engine = reads_engine().try_get();
+#endif
+        if (!engine)
+            return std::nullopt;
+        return dom_target_value(*engine, DomEventTarget::node(ui->value));
+    }
+};
+
 /** A data SpriteAtlas record's `[x, y]` lane pair named `key`. */
 [[nodiscard]] inline Vec2d data_atlas_lanes(const Value& record, std::string_view key,
                                             PropertyCache& cache) {
@@ -402,791 +453,18 @@ namespace detail {
     return js::realm_scratch<Slot>().engine;
 }
 
-/** The scene node an engine object is, where it is one. */
-[[nodiscard]] inline std::optional<SceneNodeHandle> scene_node_of(const EngineObject& object) {
-    if (const auto* scene_node = object.get_if<SceneNodeHandle>())
-        return *scene_node;
-    if (const auto* mesh = object.get_if<MeshHandle>())
-        return SceneNodeHandle(*mesh);
-    if (const auto* node = object.get_if<TransformNodeHandle>())
-        return SceneNodeHandle(*node);
-    if (const auto* asset = object.get_if<AssetHandle>())
-        return SceneNodeHandle(*asset);
-    if (const auto* light = object.get_if<LightHandle>())
-        return SceneNodeHandle(*light);
-    return std::nullopt;
-}
-
-/** A scene node's name: a mesh's, a transform node's, an imported root's own node's, or a light's. */
-[[nodiscard]] inline std::optional<Value> scene_node_name(Engine& engine,
-                                                          const SceneNodeHandle& node) {
-    if (const auto* mesh = std::get_if<MeshHandle>(&node))
-        return Value(handle_at(engine.meshes, *mesh).name);
-    if (const auto* transform = std::get_if<TransformNodeHandle>(&node))
-        return Value(handle_at(engine.transform_nodes, *transform).name);
-    if (std::holds_alternative<LightHandle>(node))
-        return Value(std::string());
-    const AssetRecord& asset = engine.assets.at(std::get<AssetHandle>(node).value);
-    if (asset.root_node.value == invalid_handle)
-        return std::nullopt;
-    return Value(handle_at(engine.transform_nodes, asset.root_node).name);
-}
-
-/**
- * A glTF punctual light or scene light handle's dynamic reads: scene-node keys
- * plus live light parameters (`range`, `intensity`, `position`, `diffuse`).
- */
-[[nodiscard]] inline std::optional<Value> loaded_light_get(Engine& engine, LightHandle handle,
-                                                           std::string_view key) {
-    const auto& rec = handle_at(engine.lights, handle);
-    if (key == "range")
-        return Value(static_cast<double>(rec.range));
-    if (key == "intensity")
-        return Value(rec.intensity);
-    if (key == "position") {
-        Value out = make_literal();
-        const WeakEngine owner{engine};
-        constexpr std::array<const char*, 3> idx_keys{"0", "1", "2"};
-        constexpr std::array<const char*, 3> xyz_keys{"x", "y", "z"};
-        for (std::size_t axis = 0; axis < 3; ++axis) {
-            auto getter = Value(Function(js::make_closure(
-                std::tuple<WeakEngine, LightHandle, std::size_t>{owner, handle, axis},
-                [](auto& env, Value, js::Array<Value>) -> Value {
-                    const auto& [w, h, ax] = env;
-                    const auto& p = handle_at(w->lights, h).position;
-                    return Value(static_cast<double>(ax == 0 ? p.x : ax == 1 ? p.y : p.z));
-                })));
-            auto setter = Value(Function(js::make_closure(
-                std::tuple<WeakEngine, LightHandle, std::size_t>{owner, handle, axis},
-                [](auto& env, Value, js::Array<Value> args) -> Value {
-                    const auto& [w, h, ax] = env;
-                    auto& lr = handle_at(w->lights, h);
-                    const float v = static_cast<float>(to_number(argument(args, 0)));
-                    if (ax == 0)
-                        lr.position.x = v;
-                    else if (ax == 1)
-                        lr.position.y = v;
-                    else
-                        lr.position.z = v;
-                    lr.parameter_version += 1.0;
-                    return Value();
-                })));
-            define_accessor(out, idx_keys[axis], getter, setter);
-            define_accessor(out, xyz_keys[axis], getter, setter);
-        }
-        return out;
-    }
-    if (key == "diffuse")
-        return make_array(
-            {Value(rec.diffuse_color.r), Value(rec.diffuse_color.g), Value(rec.diffuse_color.b)});
-    if (key == "children")
-        return Value(Array<Value>{});
-    if (key == "_gpu" || key == "material" || key == "skeleton" || key == "thinInstances" ||
-        key == "metadata")
-        return Value();
-    if (key == "name")
-        return Value(std::string());
-    return std::nullopt;
-}
-
-/**
- * A thin-instance pool's members (thin-instance.ts): its `matrices`, `colors`,
- * `_capacity`, `_gpuBuffer`, `_colorGpuBuffer`, and active `count`.
- */
-[[nodiscard]] inline std::optional<Value> thin_instance_pool_get(const ThinInstancePoolData& pool,
-                                                                 std::string_view key) {
-    if (key == "matrices") {
-        if (const auto* matrices = std::get_if<js::F32Array>(&pool.matrices))
-            return typed_value(*matrices);
-        return typed_value(std::get<js::F64Array>(pool.matrices));
-    }
-    if (key == "colors")
-        return pool.colors ? typed_value(*pool.colors) : Value(Null{});
-    if (key == "count")
-        return Value(pool.count);
-    if (key == "_capacity")
-        return Value(pool.capacity);
-    if (key == "_gpuBuffer" || key == "_colorGpuBuffer")
-        return Value();
-    return std::nullopt;
-}
-
-[[nodiscard]] inline std::vector<std::string> material_keys(const Engine& engine,
-                                                            MaterialHandle handle) {
-    const MaterialRecord& rec = handle_at(engine.materials, handle);
-    std::vector<std::string> out{"name", "baseColorFactor", "alphaBlend", "alpha", "doubleSided"};
-    if (rec.source_albedo_texture.has_value())
-        out.emplace_back("baseColorTexture");
-    if (rec.source_emissive_texture.has_value())
-        out.emplace_back("emissiveTexture");
-    if (rec.has_alpha_cutoff)
-        out.emplace_back("alphaCutOff");
-    return out;
-}
-
-[[nodiscard]] inline std::optional<Value> material_get(const Engine& engine, MaterialHandle handle,
-                                                       std::string_view key) {
-    const MaterialRecord& rec = handle_at(engine.materials, handle);
-    if (key == "name")
-        return Value(rec.name);
-    if (key == "baseColorTexture")
-        return rec.source_albedo_texture ? box_engine(*rec.source_albedo_texture) : Value();
-    if (key == "emissiveTexture")
-        return rec.source_emissive_texture ? box_engine(*rec.source_emissive_texture) : Value();
-    if (key == "baseColorFactor") {
-        if (rec.source_base_color_factor && rec.source_base_color_factor->size() >= 4) {
-            const auto& f = *rec.source_base_color_factor;
-            return make_array({Value(f[0]), Value(f[1]), Value(f[2]), Value(f[3])});
-        }
-        return make_array({Value(static_cast<double>(rec.base_color_factor.r)),
-                           Value(static_cast<double>(rec.base_color_factor.g)),
-                           Value(static_cast<double>(rec.base_color_factor.b)),
-                           Value(static_cast<double>(rec.base_color_factor.a))});
-    }
-    if (key == "alphaBlend")
-        return Value(rec.alpha_mode == MaterialAlphaMode::blend);
-    if (key == "alphaCutOff")
-        return rec.has_alpha_cutoff ? Value(static_cast<double>(rec.alpha_cutoff)) : Value();
-    if (key == "alpha")
-        return Value(static_cast<double>(rec.alpha));
-    if (key == "doubleSided")
-        return Value(rec.double_sided);
-    if (key == "type")
-        return Value(std::string(rec.shader_material     ? "shader"
-                                 : rec.standard_material ? "standard"
-                                                         : "pbr"));
-    if (key == "plugins")
-        return Value();
-    return std::nullopt;
-}
-
-[[nodiscard]] inline bool material_has(const Engine& engine, MaterialHandle handle,
-                                       std::string_view key) {
-    const MaterialRecord& rec = handle_at(engine.materials, handle);
-    if (key == "name" || key == "baseColorFactor" || key == "alphaBlend" || key == "alpha" ||
-        key == "doubleSided" || key == "type")
-        return true;
-    if (key == "baseColorTexture")
-        return rec.source_albedo_texture.has_value();
-    if (key == "emissiveTexture")
-        return rec.source_emissive_texture.has_value();
-    if (key == "alphaCutOff")
-        return rec.has_alpha_cutoff;
-    return false;
-}
-
-inline bool material_set(Engine& engine, MaterialHandle handle, std::string_view key,
-                         const Value& value) {
-    MaterialRecord& rec = handle_at(engine.materials, handle);
-    if (key == "name") {
-        rec.name = to_string(value);
-        return true;
-    }
-    if (key == "alpha") {
-        rec.alpha = static_cast<float>(to_number(value));
-        ++rec.ubo_version;
-        return true;
-    }
-    if (key == "doubleSided") {
-        rec.double_sided = truthy(value);
-        rec.source_double_sided = rec.double_sided;
-        return true;
-    }
-    if (key == "alphaBlend") {
-        rec.alpha_mode = truthy(value)          ? MaterialAlphaMode::blend
-                         : rec.has_alpha_cutoff ? MaterialAlphaMode::mask
-                                                : MaterialAlphaMode::opaque;
-        return true;
-    }
-    if (key == "alphaCutOff") {
-        if (is_nullish(value)) {
-            rec.has_alpha_cutoff = false;
-            if (rec.alpha_mode == MaterialAlphaMode::mask)
-                rec.alpha_mode = MaterialAlphaMode::opaque;
-        } else {
-            rec.has_alpha_cutoff = true;
-            rec.alpha_cutoff = static_cast<float>(to_number(value));
-            if (rec.alpha_mode == MaterialAlphaMode::opaque)
-                rec.alpha_mode = MaterialAlphaMode::mask;
-        }
-        ++rec.ubo_version;
-        return true;
-    }
-    if (key == "baseColorFactor") {
-        if (!is_nullish(value)) {
-            const auto lanes = tuple_numbers(value, 4);
-            rec.base_color_factor =
-                Color4{static_cast<float>(lanes[0]), static_cast<float>(lanes[1]),
-                       static_cast<float>(lanes[2]), static_cast<float>(lanes[3])};
-            rec.source_base_color_factor = std::make_shared<std::vector<double>>(
-                std::initializer_list<double>{lanes[0], lanes[1], lanes[2], lanes[3]});
-            rec.base_color_factor_written = true;
-            ++rec.ubo_version;
-        }
-        return true;
-    }
-    if (key == "baseColorTexture") {
-        if (is_nullish(value)) {
-            rec.source_albedo_texture.reset();
-            rec.has_public_base_color_texture = false;
-        } else if (const auto tex = engine_handle_if<StoredTexture>(value)) {
-            rec.source_albedo_texture = *tex;
-            rec.has_public_base_color_texture = true;
-        }
-        return true;
-    }
-    if (key == "emissiveTexture") {
-        if (is_nullish(value)) {
-            rec.source_emissive_texture.reset();
-        } else if (const auto tex = engine_handle_if<StoredTexture>(value)) {
-            rec.source_emissive_texture = *tex;
-        }
-        return true;
-    }
-    if (key == "plugins")
-        return true;
-    return false;
-}
-
-[[nodiscard]] inline std::optional<Value> scene_node_get(const EngineObject& object,
-                                                         std::string_view key) {
-    if (const auto* pool = object.get_if<std::shared_ptr<ThinInstancePoolData>>())
-        return thin_instance_pool_get(**pool, key);
-    if (const auto* tex = object.get_if<StoredTexture>()) {
-        if (key == "width")
-            return std::visit([](const auto& t) { return Value(static_cast<double>(t.width)); },
-                              *tex);
-        if (key == "height")
-            return std::visit([](const auto& t) { return Value(static_cast<double>(t.height)); },
-                              *tex);
-        return std::nullopt;
-    }
-    if (const auto* pi = object.get_if<PickingInfo>()) {
-        const auto vec3_opt = [](const std::optional<std::array<double, 3>>& v) -> Value {
-            if (!v)
-                return Value(Null{});
-            return make_array({Value((*v)[0]), Value((*v)[1]), Value((*v)[2])});
-        };
-        if (key == "hit")
-            return Value(pi->hit);
-        if (key == "pickedMesh")
-            return picked_node(*pi);
-        if (key == "pickedPoint")
-            return vec3_opt(pi->picked_point);
-        if (key == "thinInstanceIndex")
-            return Value(pi->thin_instance_index);
-        if (key == "distance")
-            return Value(pi->distance);
-        if (key == "faceId")
-            return Value(pi->face_id);
-        if (key == "bu")
-            return Value(pi->bu);
-        if (key == "bv")
-            return Value(pi->bv);
-        if (key == "pickedNormal")
-            return vec3_opt(pi->picked_normal);
-        if (key == "pickedNormalWorld")
-            return vec3_opt(pi->picked_normal_world);
-        if (key == "pickedFaceNormal")
-            return vec3_opt(pi->picked_face_normal);
-        if (key == "pickedFaceNormalWorld")
-            return vec3_opt(pi->picked_face_normal_world);
-        if (key == "_normalsInvalid")
-            return Value(pi->normals_invalid);
-        if (key == "ray") {
-            if (!pi->ray)
-                return Value(Null{});
-            static const Shape& ray_shape = Shape::literal({"origin", "direction", "length"});
-            return make_object(
-                ray_shape, {make_array({Value(pi->ray->origin[0]), Value(pi->ray->origin[1]),
-                                        Value(pi->ray->origin[2])}),
-                            make_array({Value(pi->ray->direction[0]), Value(pi->ray->direction[1]),
-                                        Value(pi->ray->direction[2])}),
-                            Value(pi->ray->length)});
-        }
-        return std::nullopt;
-    }
-    if (object.get_if<MeshGpu>()) {
-        if (key == "positionBuffer" || key == "normalBuffer" || key == "uvBuffer" ||
-            key == "uv2Buffer" || key == "tangentBuffer" || key == "colorBuffer" ||
-            key == "indexBuffer") {
-            return Value();
-        }
-        return std::nullopt;
-    }
-    if (const auto* gti = object.get_if<GpuTextureIdentity>()) {
-        if (key == "format")
-            return Value(std::string(gti->texels ? "rgba32float" : "rgba8unorm"));
-        if (key == "width")
-            return Value(gti->texels ? static_cast<double>(gti->texels->width) : 0.0);
-        if (key == "height")
-            return Value(gti->texels ? static_cast<double>(gti->texels->height) : 0.0);
-        if (key == "mipLevelCount" || key == "depthOrArrayLayers" || key == "sampleCount")
-            return Value(1.0);
-        return std::nullopt;
-    }
-    if (const auto* sc = object.get_if<Scene>()) {
-        if (key == "surface" && sc->engine)
-            return box_engine(StoredEngine(*sc->engine));
-        return std::nullopt;
-    }
-    if (const auto* se = object.get_if<StoredEngine>()) {
-        auto& e = **se;
-        if (key == "surface")
-            return Value(true);
-        if (key == "scRT") {
-#if BBLITE_HAS_FRAME_GRAPH_RENDERER
-            return box_engine(swapchain_render_target(e));
-#else
-            return e.swapchain_target.value != invalid_handle ? box_engine(e.swapchain_target)
-                                                              : Value();
-#endif
-        }
-        if (key == "canvas")
-            return box_engine(engine_canvas(e));
-        if (key == "width")
-            return Value(static_cast<double>(e.options.width));
-        if (key == "height")
-            return Value(static_cast<double>(e.options.height));
-        if (key == "format")
-            return Value(std::string("bgra8unorm"));
-        if (key == "_renderFn") {
-            auto fn = engine_render_function(e);
-            if (!fn)
-                return Value(Null{});
-            return Value(
-                Function(js::make_closure(std::tuple<js::Callback<void(double)>>{std::move(fn)},
-                                          [](auto& env, Value, js::Array<Value> args) -> Value {
-                                              std::get<0>(env)(to_number(argument(args, 0)));
-                                              return Value();
-                                          })));
-        }
-        return std::nullopt;
-    }
-    Engine* engine = reads_engine().try_get();
-    if (engine) {
-        if (const auto* mat = object.get_if<MaterialHandle>())
-            return material_get(*engine, *mat, key);
-        if (const auto* lh = object.get_if<LightHandle>())
-            return loaded_light_get(*engine, *lh, key);
-        if (const auto* clh = object.get_if<ClusteredLightHandle>()) {
-            const auto& rec = clustered_light_at(*engine, *clh);
-            if (key == "range")
-                return Value(rec.range);
-            if (key == "intensity")
-                return Value(rec.intensity);
-            if (key == "angle")
-                return Value(rec.angle);
-            if (key == "position" || key == "diffuse" || key == "direction") {
-                const int field = key == "position" ? 0 : (key == "diffuse" ? 1 : 2);
-                Value out = make_literal();
-                const WeakEngine owner{*engine};
-                const ClusteredLightHandle light = *clh;
-                constexpr std::array<const char*, 3> idx_keys{"0", "1", "2"};
-                constexpr std::array<const char*, 3> xyz_keys{"x", "y", "z"};
-                for (std::size_t axis = 0; axis < 3; ++axis) {
-                    auto getter = Value(Function(js::make_closure(
-                        std::tuple<WeakEngine, ClusteredLightHandle, int, std::size_t>{owner, light,
-                                                                                       field, axis},
-                        [](auto& env, Value, js::Array<Value>) -> Value {
-                            const auto& [w, h, fld, ax] = env;
-                            const auto& cl = clustered_light_at(*w, h);
-                            const auto& v =
-                                fld == 0 ? cl.position : (fld == 1 ? cl.diffuse : cl.direction);
-                            return Value(v[ax]);
-                        })));
-                    auto setter = Value(Function(js::make_closure(
-                        std::tuple<WeakEngine, ClusteredLightHandle, int, std::size_t>{owner, light,
-                                                                                       field, axis},
-                        [](auto& env, Value, js::Array<Value> args) -> Value {
-                            const auto& [w, h, fld, ax] = env;
-                            auto& cl = clustered_light_at(*w, h);
-                            auto& v =
-                                fld == 0 ? cl.position : (fld == 1 ? cl.diffuse : cl.direction);
-                            v[ax] = to_number(argument(args, 0));
-                            return Value();
-                        })));
-                    define_accessor(out, idx_keys[axis], getter, setter);
-                    define_accessor(out, xyz_keys[axis], getter, setter);
-                }
-                return out;
-            }
-            return std::nullopt;
-        }
-        if (const auto* ch = object.get_if<CameraHandle>()) {
-            const auto& rec = handle_at(engine->cameras, *ch);
-            if (key == "target" || key == "position") {
-                const auto& v = key == "target" ? rec.target : rec.position;
-                static const Shape& v3_shape = Shape::literal({"x", "y", "z", "0", "1", "2"});
-                return make_object(v3_shape, {Value(v.x), Value(v.y), Value(v.z), Value(v.x),
-                                              Value(v.y), Value(v.z)});
-            }
-            if (key == "alpha")
-                return Value(rec.alpha);
-            if (key == "beta")
-                return Value(rec.beta);
-            if (key == "radius")
-                return Value(rec.radius);
-            if (key == "fov")
-                return Value(rec.fov);
-            if (key == "minZ" || key == "near")
-                return Value(rec.near_plane);
-            if (key == "maxZ" || key == "far")
-                return Value(rec.far_plane);
-            if (key == "inertia")
-                return Value(rec.inertia);
-            return std::nullopt;
-        }
-        if (const auto* rth = object.get_if<RenderTargetHandle>()) {
-            auto& rec = handle_at(engine->render_targets, *rth);
-            if (key == "_colorTexture") {
-                if (!rec.has_color || rec.retired)
-                    return Value(Null{});
-                if (rec.allocation == TargetAllocation::record)
-                    return nullable_engine(render_target_color_texture(*engine, *rth));
-                return box_engine(published_attachment(
-                    *engine, rec.eager_color,
-                    rec.allocation == TargetAllocation::surface ? rec.attachment_allocation : 0));
-            }
-            if (key == "_depthTexture") {
-                if (!rec.has_depth || rec.retired)
-                    return Value(Null{});
-                return box_engine(published_attachment(
-                    *engine, rec.eager_depth,
-                    rec.allocation == TargetAllocation::surface ? rec.attachment_allocation : 0));
-            }
-            if (key == "_colorView") {
-                if (!rec.has_color || rec.retired)
-                    return Value(Null{});
-                if (rec.allocation == TargetAllocation::record)
-                    return nullable_engine(render_target_color_view_object(*engine, *rth));
-                const auto tex = published_attachment(
-                    *engine, rec.eager_color,
-                    rec.allocation == TargetAllocation::surface ? rec.attachment_allocation : 0);
-                return box_engine(GpuTextureView{tex, tex.object});
-            }
-            if (key == "_depthView") {
-                if (!rec.has_depth || rec.retired)
-                    return Value(Null{});
-                const auto tex = published_attachment(
-                    *engine, rec.eager_depth,
-                    rec.allocation == TargetAllocation::surface ? rec.attachment_allocation : 0);
-                return box_engine(GpuTextureView{tex, tex.object});
-            }
-            if (key == "_width")
-                return Value(static_cast<double>(rec.swapchain || !rec.width ? engine->options.width
-                                                                             : rec.width));
-            if (key == "_height")
-                return Value(static_cast<double>(
-                    rec.swapchain || !rec.height ? engine->options.height : rec.height));
-            return std::nullopt;
-        }
-        if (const auto* th = object.get_if<TaskHandle>()) {
-            const auto& rec = handle_at(engine->frame_tasks, *th);
-            if (key == "executionEnabled")
-                return rec.execution_enabled.has_value() ? Value(*rec.execution_enabled) : Value();
-            if (key == "enabled")
-                return Value(rec.render_enabled);
-            return std::nullopt;
-        }
-    }
-    const auto node = scene_node_of(object);
-    if (!engine || !node)
-        return std::nullopt;
-    if (const auto* lh = std::get_if<LightHandle>(&*node))
-        return loaded_light_get(*engine, *lh, key);
-    const auto* mesh = std::get_if<MeshHandle>(&*node);
-#if BBLITE_SCENE_NODE_TRANSFORMS
-    // The traversal the node helpers generate (`scene:node-hierarchy`).
-    if (key == "children")
-        return scene_node_children_value(*engine, *node);
-    if (auto lane = scene_node_lane(*engine, *node, key))
-        return lane;
-#endif
-    if (key == "_gpu")
-        return mesh ? box_engine(MeshGpu{*mesh}) : Value();
-    if (key == "material")
-        return mesh ? box_engine(handle_at(engine->meshes, *mesh).material) : Value();
-    // The pin's loader sets it on a skinned node's mesh; attachVat drops it.
-    if (key == "skeleton")
-        return mesh && handle_at(engine->meshes, *mesh).skeleton_attached
-                   ? box_engine(MeshSkeleton{*mesh})
-                   : Value();
-    if (key == "name")
-        return scene_node_name(*engine, *node);
-    if (key == "metadata")
-        return scene_node_metadata_value(*engine, *node);
-    // A mesh's thin-instance pool, undefined until `setThinInstances` sets one.
-    if (key == "thinInstances") {
-        if (!mesh || !handle_at(engine->meshes, *mesh).thin_instances)
-            return Value();
-        return box_engine(handle_at(engine->meshes, *mesh).thin_instances);
-    }
-    if (mesh) {
-        const auto& cs = handle_at(engine->meshes, *mesh).cpu_streams;
-        if (key == "_cpuPositions")
-            return cs && cs->positions ? typed_value(*cs->positions) : Value();
-        if (key == "_cpuNormals")
-            return cs && cs->normals ? typed_value(*cs->normals) : Value();
-        if (key == "_cpuUvs")
-            return cs && cs->uvs ? typed_value(*cs->uvs) : Value();
-        if (key == "_cpuIndices")
-            return cs && cs->indices ? typed_value(*cs->indices) : Value();
-        if (key == "_cpuUv2s" || key == "_cpuTangents" || key == "_cpuColors" ||
-            key == "_cpuGpuIndices")
-            return Value();
-    }
-    return std::nullopt;
-}
-
-/**
- * A scene node's `in` test, `mesh` whether it is a mesh: every scene node
- * (the pin's `SceneNode`) has its `children`, `name` and
- * `rotationQuaternion`; only a mesh carries geometry and a material slot
- * (load-gltf.ts's `buildTightGltfMesh`), a transform node, the imported
- * root and a loaded light (`createLightBase`) neither; only a light has
- * its `lightType`.
- */
-[[nodiscard]] inline std::optional<bool> scene_node_has_key(bool mesh, std::string_view key) {
-    if (key == "children" || key == "name" || key == "rotationQuaternion")
-        return true;
-    if (key == "_gpu" || key == "material")
-        return mesh;
-    if (key == "lightType")
-        return false;
-    return std::nullopt;
-}
-
-[[nodiscard]] inline std::optional<bool> scene_node_has(const EngineObject& object,
-                                                        std::string_view key) {
-    if (object.get_if<StoredTexture>() || object.get_if<FileTexture>() ||
-        object.get_if<PixelsTexture>() || object.get_if<SolidTexture>() ||
-        object.get_if<RenderTexture>() || object.get_if<SpriteRenderTexture>() ||
-        object.get_if<CsmReceiverTexture>())
-        return key == "texture" || key == "view" || key == "sampler" || key == "width" ||
-               key == "height";
-    Engine* engine = reads_engine().try_get();
-    if (engine) {
-        if (const auto* mat = object.get_if<MaterialHandle>())
-            return material_has(*engine, *mat, key);
-        if (object.get_if<LightHandle>()) {
-            if (key == "lightType")
-                return true;
-            if (key == "thinInstances" || key == "metadata")
-                return false;
-            return scene_node_has_key(false, key).value_or(false);
-        }
-    }
-    const auto node = scene_node_of(object);
-    if (!engine || !node) {
-        if (const auto wh = engine_object_reads().worker_has)
-            if (const auto answered = wh(object, key))
-                return answered;
-        return false;
-    }
-    if (key == "metadata")
-        return scene_node_has_metadata(*engine, *node);
-    if (key == "thinInstances") {
-        const auto* mesh = std::get_if<MeshHandle>(&*node);
-        return mesh && handle_at(engine->meshes, *mesh).thin_instances != nullptr;
-    }
-    return scene_node_has_key(std::holds_alternative<MeshHandle>(*node), key).value_or(false);
-}
-
-[[nodiscard]] inline std::optional<std::vector<std::string>>
-scene_node_keys(const EngineObject& object) {
-    Engine* engine = reads_engine().try_get();
-    if (!engine)
-        return std::nullopt;
-    if (const auto* mat = object.get_if<MaterialHandle>())
-        return material_keys(*engine, *mat);
-    return std::nullopt;
-}
-
-inline bool scene_node_set(const EngineObject& object, std::string_view key, const Value& value) {
-    if (const auto* se = object.get_if<StoredEngine>()) {
-        if (key == "_renderFn") {
-            auto& e = **se;
-            if (is_nullish(value)) {
-                set_engine_render_function(e, {});
-            } else {
-                set_engine_render_function(
-                    e, js::Callback<void(double)>(
-                           [cb = ProgramCallback<double>{value}](double now) { cb(now); }));
-            }
-            return true;
-        }
-        return false;
-    }
-    Engine* engine = reads_engine().try_get();
-    if (!engine)
-        return false;
-    if (const auto* th = object.get_if<TaskHandle>()) {
-        auto& rec = handle_at(engine->frame_tasks, *th);
-        if (key == "executionEnabled") {
-            rec.execution_enabled =
-                is_nullish(value) ? std::nullopt : std::optional<bool>(truthy(value));
-            return true;
-        }
-        if (key == "enabled") {
-            rec.render_enabled = truthy(value);
-            return true;
-        }
-        return false;
-    }
-    if (const auto* clh = object.get_if<ClusteredLightHandle>()) {
-        auto& rec = clustered_light_at(*engine, *clh);
-        if (key == "position") {
-            const auto lanes = tuple_numbers(value, 3);
-            rec.position = js::Tuple<3>{lanes[0], lanes[1], lanes[2]};
-            return true;
-        }
-        if (key == "diffuse") {
-            const auto lanes = tuple_numbers(value, 3);
-            rec.diffuse = js::Tuple<3>{lanes[0], lanes[1], lanes[2]};
-            return true;
-        }
-        if (key == "direction") {
-            const auto lanes = tuple_numbers(value, 3);
-            rec.direction = js::Tuple<3>{lanes[0], lanes[1], lanes[2]};
-            return true;
-        }
-        if (key == "range") {
-            rec.range = to_number(value);
-            return true;
-        }
-        if (key == "intensity") {
-            rec.intensity = to_number(value);
-            return true;
-        }
-        if (key == "angle") {
-            rec.angle = to_number(value);
-            return true;
-        }
-        return false;
-    }
-    if (const auto* mat = object.get_if<MaterialHandle>())
-        return material_set(*engine, *mat, key, value);
-#if BBLITE_HAS_UI
-    if (const auto* ui = object.get_if<UiElementHandle>()) {
-        std::string css;
-        css.reserve(key.size() + 4);
-        for (const char ch : key) {
-            if (ch >= 'A' && ch <= 'Z') {
-                css.push_back('-');
-                css.push_back(static_cast<char>(ch - 'A' + 'a'));
-            } else {
-                css.push_back(ch);
-            }
-        }
-#if BBLITE_WORKERS
-        Engine& ui_engine = pal::window_document_engine();
-#else
-        Engine& ui_engine = *engine;
-#endif
-        ui_set_style_property(ui_engine, *ui, std::move(css), to_string(value));
-        return true;
-    }
-#endif
-    const auto node = scene_node_of(object);
-    if (!node)
-        return false;
-    if (const auto* lh = std::get_if<LightHandle>(&*node)) {
-        auto& rec = handle_at(engine->lights, *lh);
-        if (key == "position") {
-            const auto lanes = tuple_numbers(value, 3);
-            rec.position = Vec3{static_cast<float>(lanes[0]), static_cast<float>(lanes[1]),
-                                static_cast<float>(lanes[2])};
-            rec.parameter_version += 1.0;
-            return true;
-        }
-        if (key == "direction") {
-            const auto lanes = tuple_numbers(value, 3);
-            rec.direction = Vec3{static_cast<float>(lanes[0]), static_cast<float>(lanes[1]),
-                                 static_cast<float>(lanes[2])};
-            rec.parameter_version += 1.0;
-            return true;
-        }
-        if (key == "diffuse") {
-            const auto lanes = tuple_numbers(value, 3);
-            rec.diffuse_color = Color3d{lanes[0], lanes[1], lanes[2]};
-            rec.parameter_version += 1.0;
-            return true;
-        }
-        if (key == "specular") {
-            const auto lanes = tuple_numbers(value, 3);
-            rec.specular_color = Color3{static_cast<float>(lanes[0]), static_cast<float>(lanes[1]),
-                                        static_cast<float>(lanes[2])};
-            rec.parameter_version += 1.0;
-            return true;
-        }
-        if (key == "groundColor") {
-            const auto lanes = tuple_numbers(value, 3);
-            rec.ground_color = Color3{static_cast<float>(lanes[0]), static_cast<float>(lanes[1]),
-                                      static_cast<float>(lanes[2])};
-            rec.parameter_version += 1.0;
-            return true;
-        }
-        if (key == "range") {
-            rec.range = static_cast<float>(to_number(value));
-            rec.parameter_version += 1.0;
-            return true;
-        }
-        if (key == "intensity") {
-            rec.intensity = to_number(value);
-            rec.parameter_version += 1.0;
-            return true;
-        }
-    }
-#if BBLITE_SCENE_NODE_TRANSFORMS
-    if (key == "position" || key == "rotation" || key == "scaling") {
-        const auto v3 = vec3_point<Vec3d>(value);
-        if (key == "position") {
-            set_scene_node_position_component(*engine, *node, 0, v3.x);
-            set_scene_node_position_component(*engine, *node, 1, v3.y);
-            set_scene_node_position_component(*engine, *node, 2, v3.z);
-        } else if (key == "rotation") {
-            set_scene_node_rotation_component(*engine, *node, 0, static_cast<float>(v3.x));
-            set_scene_node_rotation_component(*engine, *node, 1, static_cast<float>(v3.y));
-            set_scene_node_rotation_component(*engine, *node, 2, static_cast<float>(v3.z));
-        } else {
-            set_scene_node_scaling_component(*engine, *node, 0, static_cast<float>(v3.x));
-            set_scene_node_scaling_component(*engine, *node, 1, static_cast<float>(v3.y));
-            set_scene_node_scaling_component(*engine, *node, 2, static_cast<float>(v3.z));
-        }
-        return true;
-    }
-#endif
-    if (const auto* mesh = std::get_if<MeshHandle>(&*node)) {
-        if (key == "material") {
-            if (const auto mat = engine_handle_if<MaterialHandle>(value)) {
-                handle_at(engine->meshes, *mesh).material = *mat;
-                return true;
-            }
-            if (value.is<ObjectRef>()) {
-                const MaterialHandle existing = handle_at(engine->meshes, *mesh).material;
-                MaterialRecord cloned =
-                    (existing.value != invalid_handle && existing.value < engine->materials.size())
-                        ? engine->materials[existing.value]
-                        : MaterialRecord{};
-                ++cloned.ubo_version;
-                engine->materials.push_back(std::move(cloned));
-                const MaterialHandle next{static_cast<std::uint32_t>(engine->materials.size() - 1)};
-                each_own_property(value, {}, [&](const std::string& prop, const Value& prop_val) {
-                    static_cast<void>(material_set(*engine, next, prop, prop_val));
-                });
-                handle_at(engine->meshes, *mesh).material = next;
-                return true;
-            }
-        }
-        if (key == "name") {
-            handle_at(engine->meshes, *mesh).name = to_string(value);
-            return true;
-        }
-    }
-    return false;
-}
-
+[[nodiscard]] BBLITE_IR_ENGINE_INLINE std::optional<Value>
+scene_node_name(Engine& engine, const SceneNodeHandle& node);
+[[nodiscard]] BBLITE_IR_ENGINE_INLINE std::optional<bool> scene_node_has_key(bool mesh,
+                                                                             std::string_view key);
+[[nodiscard]] BBLITE_IR_ENGINE_INLINE std::optional<Value>
+scene_node_get(const EngineObject& object, std::string_view key);
+[[nodiscard]] BBLITE_IR_ENGINE_INLINE std::optional<bool> scene_node_has(const EngineObject& object,
+                                                                         std::string_view key);
+[[nodiscard]] BBLITE_IR_ENGINE_INLINE std::optional<std::vector<std::string>>
+scene_node_keys(const EngineObject& object);
+BBLITE_IR_ENGINE_INLINE bool scene_node_set(const EngineObject& object, std::string_view key,
+                                            const Value& value);
 } // namespace detail
 
 /**
@@ -1821,3 +1099,7 @@ inline void set_mesh_parent_value(Engine& engine, MeshHandle mesh, const Value& 
 } // namespace ir
 
 } // namespace bbl
+
+#if !defined(BBLITE_SEPARATE_RUNTIME_UNITS)
+#include <bblite/detail/ir_engine_reads_impl.inl>
+#endif

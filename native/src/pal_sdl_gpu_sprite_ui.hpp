@@ -260,15 +260,19 @@ inline void create_sprite_ui_sdl_gpu_resources(SDL_GPUDevice* device, SDL_GPUTex
     SDL_GPUSamplerCreateInfo sampler{};
     sampler.min_filter = SDL_GPU_FILTER_LINEAR;
     sampler.mag_filter = SDL_GPU_FILTER_LINEAR;
-    sampler.mipmap_mode = SDL_GPU_SAMPLERMIPMAPMODE_NEAREST;
+    sampler.mipmap_mode = SDL_GPU_SAMPLERMIPMAPMODE_LINEAR;
     sampler.address_mode_u = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE;
     sampler.address_mode_v = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE;
     sampler.address_mode_w = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE;
+    sampler.min_lod = 0.0f;
+    sampler.max_lod = 1000.0f;
     ui.sampler = SDL_CreateGPUSampler(device, &sampler);
     if (!ui.sampler)
         gpu_error("SDL_CreateGPUSampler UI");
     sampler.min_filter = SDL_GPU_FILTER_NEAREST;
     sampler.mag_filter = SDL_GPU_FILTER_NEAREST;
+    sampler.mipmap_mode = SDL_GPU_SAMPLERMIPMAPMODE_NEAREST;
+    sampler.max_lod = 0.0f;
     ui.nearest_sampler = SDL_CreateGPUSampler(device, &sampler);
     if (!ui.nearest_sampler)
         gpu_error("SDL_CreateGPUSampler UI nearest");
@@ -432,18 +436,31 @@ inline void render_sprite_ui_sdl_gpu_frame(
     transfers.push_back(upload_sprite_ui_sdl_gpu_buffer(device, copy, ui.indices,
                                                         frame.indices.data(), index_bytes));
     const double geometry_uploaded = cpu_sample ? monotonic_milliseconds() : 0;
+    const bool supports_mipmaps = SDL_GPUTextureSupportsFormat(
+        device, SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, SDL_GPU_TEXTURETYPE_2D,
+        SDL_GPU_TEXTUREUSAGE_SAMPLER | SDL_GPU_TEXTUREUSAGE_COLOR_TARGET);
+    std::vector<SDL_GPUTexture*> mipmap_targets;
     for (const UiRenderTexture& source_texture : frame.textures) {
         if (ui.textures.contains(source_texture.id) || !source_texture.rgba) {
             continue;
         }
+        Uint32 mip_levels = 1;
+        if (supports_mipmaps && source_texture.width > 1 && source_texture.height > 1) {
+            for (Uint32 dim = std::max(source_texture.width, source_texture.height); dim > 1;
+                 dim >>= 1) {
+                ++mip_levels;
+            }
+        }
         SDL_GPUTextureCreateInfo texture_info{};
         texture_info.type = SDL_GPU_TEXTURETYPE_2D;
         texture_info.format = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
-        texture_info.usage = SDL_GPU_TEXTUREUSAGE_SAMPLER;
+        texture_info.usage =
+            mip_levels > 1 ? (SDL_GPU_TEXTUREUSAGE_SAMPLER | SDL_GPU_TEXTUREUSAGE_COLOR_TARGET)
+                           : SDL_GPU_TEXTUREUSAGE_SAMPLER;
         texture_info.width = source_texture.width;
         texture_info.height = source_texture.height;
         texture_info.layer_count_or_depth = 1;
-        texture_info.num_levels = 1;
+        texture_info.num_levels = mip_levels;
         texture_info.sample_count = SDL_GPU_SAMPLECOUNT_1;
         OwnedSdlTexture texture_owner{SDL_CreateGPUTexture(device, &texture_info), {device}};
         auto* texture = texture_owner.get();
@@ -453,6 +470,8 @@ inline void render_sprite_ui_sdl_gpu_frame(
         SdlCopyTextureDestination destination{device, copy, region, transfers};
         SdlGpuWriteDevice{device}.write_texture(destination, *source_texture.rgba, {},
                                                 {source_texture.width, source_texture.height, 1});
+        if (mip_levels > 1)
+            mipmap_targets.push_back(texture);
         ui.textures.emplace(source_texture.id,
                             UiCachedTexture<SDL_GPUTexture*>{texture, source_texture.rgba});
         static_cast<void>(texture_owner.release());
@@ -463,6 +482,8 @@ inline void render_sprite_ui_sdl_gpu_frame(
     }
     const double textures_uploaded = cpu_sample ? monotonic_milliseconds() : 0;
     copy.end();
+    for (SDL_GPUTexture* mip_texture : mipmap_targets)
+        SDL_GenerateMipmapsForGPUTexture(command, mip_texture);
     transfers.clear();
     const double upload_finished = cpu_sample ? monotonic_milliseconds() : 0;
 

@@ -27,7 +27,12 @@ inline void register_ui_background_properties() {
          {std::pair{"bbl-background-image", "none"}, std::pair{"bbl-background-size", "auto"},
           std::pair{"bbl-background-repeat", "repeat"},
           std::pair{"bbl-background-origin", "padding-box"},
-          std::pair{"bbl-background-attachment", "scroll"}})
+          std::pair{"bbl-background-attachment", "scroll"}, std::pair{"mask", "none"},
+          std::pair{"-webkit-mask", "none"}, std::pair{"mask-image", "none"},
+          std::pair{"-webkit-mask-image", "none"}, std::pair{"mask-size", "auto"},
+          std::pair{"-webkit-mask-size", "auto"}, std::pair{"mask-position", "0% 0%"},
+          std::pair{"-webkit-mask-position", "0% 0%"}, std::pair{"mask-repeat", "repeat"},
+          std::pair{"-webkit-mask-repeat", "repeat"}})
         Rml::StyleSheetSpecification::RegisterProperty(name, initial, false).AddParser("string");
     // The position's two offsets, which animations interpolate, set through the shorthand once
     // the projection gives it both (ui_background_offsets).
@@ -178,9 +183,60 @@ struct UiScopedStyleProperty {
     }
 };
 
+/**
+ * Extracts a `url(...)` alpha-mask decorator string (`bbl-mask://<r>,<g>,<b>,<a>/<url>`) from a
+ * CSS `mask` / `-webkit-mask` / `mask-image` value, tinted by `tint`. Returns nullopt if no URL
+ * is present.
+ */
+inline std::optional<Rml::String> ui_mask_decorator(std::string_view mask_value,
+                                                    Rml::Colourb tint) {
+    const auto lower = js::string_lower(std::string(mask_value));
+    const std::size_t url_pos = lower.find("url(");
+    if (url_pos == std::string::npos)
+        return std::nullopt;
+    const std::size_t close_pos = mask_value.find(')', url_pos + 4);
+    if (close_pos == std::string::npos)
+        return std::nullopt;
+    std::string_view url = mask_value.substr(url_pos + 4, close_pos - (url_pos + 4));
+    while (!url.empty() && std::isspace(static_cast<unsigned char>(url.front())))
+        url.remove_prefix(1);
+    while (!url.empty() && std::isspace(static_cast<unsigned char>(url.back())))
+        url.remove_suffix(1);
+    if (url.size() >= 2 && ((url.front() == '"' && url.back() == '"') ||
+                            (url.front() == '\'' && url.back() == '\''))) {
+        url.remove_prefix(1);
+        url.remove_suffix(1);
+    }
+    if (url.empty())
+        return std::nullopt;
+    std::string mode = "contain";
+    if (lower.find("cover") != std::string::npos)
+        mode = "cover";
+    else if (lower.find("contain") != std::string::npos)
+        mode = "contain";
+    else if (lower.find("no-repeat") == std::string::npos &&
+             lower.find("repeat") != std::string::npos)
+        mode = "repeat";
+    std::string position = "50% 50%";
+    if (lower.find("left") != std::string::npos || lower.find("right") != std::string::npos ||
+        lower.find("top") != std::string::npos || lower.find("bottom") != std::string::npos) {
+        const std::string x = lower.find("left") != std::string::npos    ? "0%"
+                              : lower.find("right") != std::string::npos ? "100%"
+                                                                         : "50%";
+        const std::string y = lower.find("top") != std::string::npos      ? "0%"
+                              : lower.find("bottom") != std::string::npos ? "100%"
+                                                                          : "50%";
+        position = x + " " + y;
+    }
+    const std::string source = "bbl-mask://" + std::to_string(tint.red) + "," +
+                               std::to_string(tint.green) + "," + std::to_string(tint.blue) + "," +
+                               std::to_string(tint.alpha) + "/" + std::string(url);
+    return "image(\"" + source + "\" " + mode + " " + position + ") padding-box";
+}
+
 struct UiBackgroundElementState {
     Rml::ObserverPtr<Rml::Element> element;
-    UiScopedStyleProperty image, transform, opacity, pointer_events, display;
+    UiScopedStyleProperty image, background_color, transform, opacity, pointer_events, display;
     Rml::TransformPtr source_transform;
     float source_scale = 1;
 };
@@ -189,17 +245,24 @@ struct UiBackgroundElementState {
 class UiBackgroundStyles {
 public:
     void clear() { states.clear(); }
-    bool sync(Rml::Element& document) {
+    bool sync(Rml::Element& document, bool full_walk = true) {
         bool changed = false;
-        const auto visit = [&](const auto& self, Rml::Element& element, bool clipped) -> void {
-            clipped = clipped || element.GetProperty<float>("bbl-zero-clip") != 0;
+        const auto sync_one = [&](Rml::Element& element, bool clipped) -> void {
             const auto image = element.GetProperty<Rml::String>("bbl-background-image");
+            Rml::String mask = element.GetProperty<Rml::String>("mask");
+            if (mask.empty() || mask == "none")
+                mask = element.GetProperty<Rml::String>("-webkit-mask");
+            if (mask.empty() || mask == "none")
+                mask = element.GetProperty<Rml::String>("mask-image");
+            if (mask.empty() || mask == "none")
+                mask = element.GetProperty<Rml::String>("-webkit-mask-image");
+            const bool has_mask = !mask.empty() && mask != "none";
             const float scale = element.GetProperty<float>("scale");
             const bool transformed =
                 element.GetLocalProperty("bbl-transform") || element.GetLocalProperty("scale");
             const bool shrink_to_fit = element.GetLocalProperty("--bbl-absolute-inline") &&
                                        !element.GetLocalProperty("--bbl-authored-display");
-            if (clipped || image != "none" || transformed || shrink_to_fit ||
+            if (clipped || image != "none" || has_mask || transformed || shrink_to_fit ||
                 states.contains(&element)) {
                 auto& state = states[&element];
                 if (state.element != &element) {
@@ -207,7 +270,25 @@ public:
                     state.element = element.GetObserverPtr();
                 }
                 std::optional<Rml::String> decorator;
-                if (image != "none") {
+                std::optional<Rml::String> masked_background_override;
+                if (has_mask) {
+                    // Read the authored background-color before our transparent override.
+                    Rml::Colourb tint{255, 255, 255, 255};
+                    if (state.background_color.applied) {
+                        if (state.background_color.original &&
+                            state.background_color.original->unit == Rml::Unit::COLOUR)
+                            tint = state.background_color.original->Get<Rml::Colourb>();
+                    } else {
+                        const auto bg = element.GetComputedValues().background_color();
+                        if (bg.alpha > 0)
+                            tint = bg;
+                    }
+                    if (auto masked = ui_mask_decorator(mask, tint)) {
+                        decorator = std::move(*masked);
+                        masked_background_override = "transparent";
+                    }
+                }
+                if (!decorator && image != "none") {
                     const auto size = element.GetProperty<Rml::String>("bbl-background-size");
                     const auto repeat = element.GetProperty<Rml::String>("bbl-background-repeat");
                     if (size == "0px 0px" || size == "0dp 0dp" || size == "0 0")
@@ -243,6 +324,9 @@ public:
                     }
                 }
                 changed = state.image.set_string(element, "decorator", decorator) || changed;
+                changed = state.background_color.set_string(element, "background-color",
+                                                            masked_background_override) ||
+                          changed;
                 changed = state.opacity.set_string(element, "opacity",
                                                    clipped ? std::optional<Rml::String>{"0"}
                                                            : std::nullopt) ||
@@ -293,10 +377,31 @@ public:
                         state.transform.set(element, Rml::PropertyId::Transform, std::nullopt) ||
                         changed;
             }
-            for (int index = 0; index < element.GetNumChildren(true); ++index)
-                self(self, *element.GetChild(index), clipped);
         };
-        visit(visit, document, false);
+        if (full_walk) {
+            const auto visit = [&](const auto& self, Rml::Element& element, bool clipped) -> void {
+                clipped = clipped || element.GetProperty<float>("bbl-zero-clip") != 0;
+                sync_one(element, clipped);
+                for (int index = 0; index < element.GetNumChildren(true); ++index)
+                    self(self, *element.GetChild(index), clipped);
+            };
+            visit(visit, document, false);
+        } else {
+            for (auto& entry : states) {
+                auto& state = entry.second;
+                if (!state.element)
+                    continue;
+                auto& element = *state.element.get();
+                bool clipped = false;
+                for (Rml::Element* cur = &element; cur; cur = cur->GetParentNode()) {
+                    if (cur->GetProperty<float>("bbl-zero-clip") != 0) {
+                        clipped = true;
+                        break;
+                    }
+                }
+                sync_one(element, clipped);
+            }
+        }
         std::erase_if(states, [](const auto& entry) { return !entry.second.element; });
         return changed;
     }

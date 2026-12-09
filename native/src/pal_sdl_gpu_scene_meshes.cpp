@@ -329,6 +329,7 @@ void bind_shader_material_textures(GpuState& state, SDL_GPURenderPass* pass,
                 return resolve(name, declared.storage[packed]);
             });
     };
+    ensure_shader_variant(state, variant);
     bind(state.shader_vertex_slots[variant], state.shader_vertex_texture_slots[variant], false,
          "shader vertex");
     bind(state.shader_fragment_slots[variant], state.shader_fragment_texture_slots[variant], true,
@@ -458,6 +459,7 @@ void upload_shader_material_textures(GpuState& state, const Engine& engine,
             upload_material_slot_texture(state, textures, texture.data);
         }
     } else {
+        ensure_shader_variant(state, material.shader_variant);
         const upstream::ShaderVariantInfo& shader_info =
             upstream::shader_variant_info(material.shader_variant);
         std::unordered_set<std::string> reached;

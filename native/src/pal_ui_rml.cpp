@@ -224,6 +224,19 @@ UiRmlRuntime::UiRmlRuntime(Engine& engine, SDL_Window* window, std::uint32_t wid
                          fallback->face_index != system_regular->face_index)) {
             load_rml_font(*fallback, fallback->family, 400, true);
         }
+#if defined(_WIN32)
+        // Register optional Windows CJK fallback faces so multilingual UI text renders cleanly.
+        for (const auto& candidates :
+             {std::initializer_list<std::string_view>{"Microsoft YaHei UI", "Microsoft YaHei"},
+              std::initializer_list<std::string_view>{"Yu Gothic UI", "Meiryo", "MS Gothic"},
+              std::initializer_list<std::string_view>{"Malgun Gothic"}}) {
+            if (const auto cjk = first_system_font(candidates, 400);
+                cjk && (cjk->path != system_regular->path ||
+                        cjk->face_index != system_regular->face_index)) {
+                load_rml_font(*cjk, cjk->family, 400, true);
+            }
+        }
+#endif
 #if defined(__linux__)
         // Noto's two symbol faces cover complementary Unicode ranges:
         // Symbols 2 omits the ordinary directional arrows in Symbols.
@@ -547,9 +560,14 @@ bool UiRmlRuntime::sync_text_form_metrics() {
 void substitute_css(const Rml::String& property, Rml::String& value) {
     if (!substitution_runtime)
         throw std::runtime_error("CSS variable substitution needs the retained UI runtime.");
-    // Substituted values were projected when set: only math and colours over var() remain.
+    // Substituted values were projected when set: only math, colours, and
+    // percentage scale factors over var() remain.
     constexpr std::string_view pending[] = {"calc(", "min(", "max(", "clamp(", "bbl-css-color("};
-    if (std::none_of(std::begin(pending), std::end(pending), [&](std::string_view token) {
+    const bool has_scale_percent =
+        (property == "transform" || property == "bbl-transform" || property == "scale") &&
+        value.find('%') != Rml::String::npos;
+    if (!has_scale_percent &&
+        std::none_of(std::begin(pending), std::end(pending), [&](std::string_view token) {
             return value.find(token) != Rml::String::npos;
         }))
         return;
@@ -604,12 +622,17 @@ void update_ui_rml_runtime(UiRmlRuntime& runtime, std::uint32_t width, std::uint
         runtime.style_trace_written = false;
     if (cpu.enabled && tree_changed)
         ++cpu.sample.changed;
-    if (tree_changed || viewport_changed)
-        runtime.sync_style_sheet(viewport_changed);
+    const bool style_sheet_changed =
+        viewport_changed || runtime.parameterized_keyframes_dirty ||
+        runtime.projected_style_revision != runtime.engine.ui_style_revision;
+    if (tree_changed || viewport_changed || runtime.parameterized_keyframes_dirty)
+        runtime.sync_style_sheet(viewport_changed || runtime.parameterized_keyframes_dirty);
     const bool media_changed = runtime.sync_media_themes();
     const bool text_only =
         tree_changed && !media_changed && !viewport_changed && runtime.sync_text_updates();
-    if ((tree_changed && !text_only) || media_changed || viewport_changed) {
+    const bool inline_only = tree_changed && !text_only && !media_changed && !viewport_changed &&
+                             !style_sheet_changed && runtime.sync_inline_updates();
+    if ((tree_changed && !text_only && !inline_only) || media_changed || viewport_changed) {
         if (cpu.enabled)
             ++cpu.sample.full;
         runtime.sync_tree();
@@ -662,9 +685,11 @@ void update_ui_rml_runtime(UiRmlRuntime& runtime, std::uint32_t width, std::uint
                 runtime.context->Update();
         }
     }
-    if (runtime.sync_text_wrappers())
+    const bool ui_dirty = tree_changed || media_changed || viewport_changed || root_font_changed ||
+                          focus_changed || hover_changed || containers_changed || generated_changed;
+    if (ui_dirty && runtime.sync_text_wrappers())
         runtime.context->Update();
-    if (runtime.sync_control_states())
+    if (ui_dirty && runtime.sync_control_states())
         runtime.context->Update();
     if (runtime.select_top_layer.sync(*runtime.context))
         runtime.context->Update();
@@ -672,20 +697,24 @@ void update_ui_rml_runtime(UiRmlRuntime& runtime, std::uint32_t width, std::uint
         containers_changed) {
         runtime.invalidate_gradient_text();
     }
-    if (runtime.sync_svg_current_colors()) {
+    if (ui_dirty && runtime.sync_svg_current_colors()) {
         runtime.context->Update();
     }
-    if (runtime.refresh_gradient_text())
+    if (ui_dirty && runtime.refresh_gradient_text())
         runtime.context->Update();
-    if (runtime.background_styles.sync(*runtime.document))
+    if (runtime.background_styles.sync(*runtime.document, ui_dirty))
         runtime.context->Update();
     const bool canvas_layout_changed = std::exchange(runtime.canvas_layout_changed, false);
     const bool layout_changed = canvas_layout_changed || tree_changed || viewport_changed ||
                                 root_font_changed || media_changed || generated_changed ||
                                 containers_changed || hover_changed;
+    const bool intrinsic_changed =
+        canvas_layout_changed || viewport_changed || root_font_changed || media_changed ||
+        generated_changed || containers_changed || hover_changed ||
+        (tree_changed && !text_only && (!inline_only || runtime.inline_touched_intrinsic));
     cpu.split(cpu.sample.decorations, checkpoint);
-    if (layout_changed)
-        runtime.update_intrinsic_widths();
+    if (intrinsic_changed)
+        runtime.update_intrinsic_widths(viewport_changed || root_font_changed);
     cpu.split(cpu.sample.intrinsic, checkpoint);
     // Scrolling needs the settled layout; client rectangles then report the scrolled boxes.
     const bool scrolled = runtime.sync_scroll_requests();
@@ -694,8 +723,9 @@ void update_ui_rml_runtime(UiRmlRuntime& runtime, std::uint32_t width, std::uint
     runtime.sync_client_rects(layout_changed || scrolled);
     cpu.split(cpu.sample.rectangles, checkpoint);
     if (layout_changed || focus_changed) {
-        runtime.sync_outlines(!text_only || focus_changed || hover_changed || containers_changed ||
-                              generated_changed);
+        // Full sync_tree() already populates projected.outline / outline_offset;
+        // only re-evaluate outline rules when post-tree focus/generated states changed.
+        runtime.sync_outlines(focus_changed || generated_changed);
         static_cast<void>(runtime.sync_transform_origins());
         runtime.context->Update();
     }

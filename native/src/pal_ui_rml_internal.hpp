@@ -820,8 +820,10 @@ struct ProjectedUiElement {
     std::string outline;
     std::string outline_offset;
     std::string resolved_transform_origin;
+    UiElementHandle parent{};
     std::vector<UiElementHandle> child_order;
     std::string intrinsic_min_width;
+    std::string intrinsic_width_value;
     std::optional<float> form_spacing;
     bool text_wrapped = false;
     bool markup_content_overridden = false;
@@ -830,6 +832,7 @@ struct ProjectedUiElement {
     std::uint8_t interaction_states = 0;
     bool outline_positioned_parent = false;
     bool click_listener_attached = false;
+    bool had_pointer_listeners = false;
     std::unordered_map<std::string, bool> event_listeners_attached;
 };
 
@@ -1071,10 +1074,12 @@ private:
         Rml::Vector2f v{};
         std::vector<GradientStop> stops;
         Rml::TextureHandle texture{};
+        bool texture_cached = false;
         Rml::Vector2f minimum{};
         Rml::Vector2f extent{};
         Rml::Vector2i dimensions{};
     };
+    std::unordered_map<std::string, Rml::TextureHandle> cached_gradient_textures;
 
     static Rml::ColourbPremultiplied sample_gradient(const GradientShader& shader,
                                                      Rml::Vector2f coordinate);
@@ -1255,7 +1260,19 @@ struct UiRmlRuntime {
         });
     }
 
+    bool style_media_matches(UiOrientation orientation, const UiViewportBounds& viewport,
+                             const UiMediaCondition& media) const;
     bool style_rule_media_matches(const UiStyleRule& rule) const;
+
+    struct CachedPrivateStyleRule {
+        std::size_t rule_order = 0;
+        std::uint32_t specificity = 0;
+        std::string private_declarations;
+        bool declares_pointer_events = false;
+        UiOrientation orientation = UiOrientation::Any;
+        UiViewportBounds viewport{};
+        UiMediaCondition media{};
+    };
 
     /**
      * The media features RmlUi cannot read from the device: reduced motion,
@@ -1426,6 +1443,8 @@ struct UiRmlRuntime {
 
     bool sync_text_updates();
 
+    bool sync_inline_updates();
+
     void sync_tree();
 
     /** A declared width other than auto, its CSS-wide keywords resolved (RmlUi patch 0066). */
@@ -1487,7 +1506,7 @@ struct UiRmlRuntime {
     void sync_outlines(bool styles_changed = true);
     bool sync_transform_origins();
 
-    void update_intrinsic_widths();
+    void update_intrinsic_widths(bool force_remeasure = false);
 
     /**
      * The visible engine canvases a GPU renderer presents beneath this frame:
@@ -1586,6 +1605,8 @@ struct UiRmlRuntime {
     };
     std::vector<PercentageSvgViewport> percentage_viewport_svg_elements;
     std::vector<std::uint32_t> projected_root_order;
+    std::vector<UiElementHandle> projected_root_children;
+    bool inline_touched_intrinsic = false;
     std::uint64_t projected_revision = ~std::uint64_t{0};
     std::uint64_t projected_text_revision = 0;
     std::uint64_t projected_focus_revision = ~std::uint64_t{0};
@@ -1607,6 +1628,19 @@ struct UiRmlRuntime {
 #endif
     std::string projected_style_sheet_source;
     std::uint64_t projected_style_revision = 0;
+    struct ParameterizedKeyframeSpec {
+        std::string name;
+        std::vector<std::string> vars;
+        std::unordered_map<std::string, std::size_t> variants;
+    };
+
+    void sync_parameterized_keyframe_attrs(Rml::Element& raw, const UiElementRecord& record);
+
+    std::vector<CachedPrivateStyleRule> cached_private_style_rules;
+    std::unordered_set<std::string> selector_attribute_names;
+    std::vector<ParameterizedKeyframeSpec> parameterized_keyframes;
+    bool parameterized_keyframes_dirty = false;
+    bool tree_structure_or_selector_changed = false;
     std::size_t projected_container_query_revision = 0;
     float density_ratio = 0.0f;
     /** The safe area env() read, absent until a value of the page uses env(). */

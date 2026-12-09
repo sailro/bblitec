@@ -522,7 +522,8 @@ private:
             // A listener may close the port, releasing the realm's reference.
             const auto port = found->second;
             port->dispatch_next(loop_);
-            js::collect_at_frame_boundary();
+            if (!animation_subscribed_)
+                js::collect_at_frame_boundary();
             return;
         }
         auto* packet = dynamic_cast<worker_detail::Packet*>(external.get());
@@ -563,7 +564,8 @@ private:
                     std::cerr << "Uncaught worker error: " << error->message << '\n';
             }
         }
-        js::collect_at_frame_boundary();
+        if (!animation_subscribed_)
+            js::collect_at_frame_boundary();
     }
 
     EventLoop& loop_;

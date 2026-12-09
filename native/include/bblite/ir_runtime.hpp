@@ -5551,6 +5551,14 @@ void each_own_property(const Value& source, std::initializer_list<std::string_vi
         detail::dynamic_engine_object("own properties");
     }
     if (const auto* reference = source.get_if<ObjectRef>()) {
+        if (const auto* typed = detail::typed_numbers_of((*reference)->internal)) {
+            const std::size_t length = detail::typed_length(*typed);
+            for (std::size_t index = 0; index < length; ++index) {
+                const std::string key = std::to_string(index);
+                if (kept(key))
+                    visit(key, detail::typed_element(*typed, static_cast<double>(index)));
+            }
+        }
         for (const auto& [key, slot] : own_keys(**reference))
             if (kept(key))
                 visit(key, own_value(source, **reference, slot));
@@ -5905,6 +5913,23 @@ inline void construct_error(const Value& self, const Value& message) {
 }
 
 namespace detail {
+/** Read-only array view of an Array or boxed TypedArray (for non-mutating Array methods). */
+[[nodiscard]] inline Array<Value> readable_array_of(const Value& value) {
+    if (const auto* values = value.get_if<Array<Value>>())
+        return *values;
+    if (const auto* object = value.get_if<ObjectRef>()) {
+        if (const auto* typed = typed_numbers_of((*object)->internal)) {
+            const std::size_t length = typed_length(*typed);
+            Array<Value> copy;
+            copy.reserve(length);
+            for (std::size_t index = 0; index < length; ++index)
+                copy.push_back(typed_element(*typed, static_cast<double>(index)));
+            return copy;
+        }
+    }
+    return array_of(value);
+}
+
 inline Array<Value> writable_array(const Value& array, std::string_view operation) {
     auto values = array_of(array);
     if (frozen(values))
@@ -5950,7 +5975,7 @@ namespace detail {
  * started with; a hole, and an index the array no longer has, are skipped.
  */
 template <typename Visit> void each_element(const Value& array, Visit visit) {
-    const auto values = array_of(array);
+    const auto values = readable_array_of(array);
     const std::size_t length = values.size();
     for (std::size_t index = 0; index < length; ++index) {
         if (index >= values.size() || values[index].is<Hole>())
@@ -5967,7 +5992,7 @@ template <typename Visit> void each_element(const Value& array, Visit visit) {
 // the callback may reassign the bindings they were read from.
 /** `map`: the result has the array's length, a hole where the array has one. */
 [[nodiscard]] inline Value array_map(const Value array, const Value callback) {
-    Array<Value> result(array_of(array).size(), Value(Hole{}));
+    Array<Value> result(detail::readable_array_of(array).size(), Value(Hole{}));
     detail::each_element(array, [&](std::size_t index, const Value&, Array<Value> arguments) {
         result[index] = call(callback, Value(), std::move(arguments));
     });
@@ -5990,15 +6015,15 @@ inline void array_for_each(const Value array, const Value callback) {
 }
 
 [[nodiscard]] inline double array_index_of(const Value& array, const Value& search) {
-    return js::array_index_of(array_of(array), search);
+    return js::array_index_of(detail::readable_array_of(array), search);
 }
 [[nodiscard]] inline double array_index_of(const Value& array, const Value& search, double from) {
-    return js::array_index_of(array_of(array), search, from);
+    return js::array_index_of(detail::readable_array_of(array), search, from);
 }
 
 [[nodiscard]] inline std::string array_join(const Value& array,
                                             const std::string& separator = ",") {
-    return array_join(array_of(array), separator);
+    return array_join(detail::readable_array_of(array), separator);
 }
 
 /** `String.prototype.split` with a string separator. */
@@ -6023,7 +6048,7 @@ inline void array_for_each(const Value array, const Value callback) {
 }
 
 [[nodiscard]] inline Value array_slice(const Value& array, double begin, double end) {
-    return Value(js::array_slice(array_of(array), begin, end));
+    return Value(js::array_slice(detail::readable_array_of(array), begin, end));
 }
 
 /** `new WeakRef(target)`: holds a reference to `target` readable via `deref()`. */

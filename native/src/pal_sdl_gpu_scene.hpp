@@ -866,6 +866,17 @@ struct GpuState : SdlGpuDevice {
     std::vector<SDL_GPUGraphicsPipeline*> shader_shadow_pipelines;
     OwnedSdlShader depth_only_fragment_shader;
     std::vector<ShaderTaskPipeline> shader_task_pipelines;
+    // Lazy shader-variant template (`ensure_shader_variant`): variants are
+    // loaded and compiled on first use rather than eagerly at startup.
+    bool shader_materials_enabled = false;
+    bool shader_task_pipelines_enabled = false;
+    SDL_GPUGraphicsPipelineCreateInfo shader_base_pipeline_info{};
+    SDL_GPUColorTargetDescription shader_base_color_target{};
+    std::vector<SDL_GPUVertexBufferDescription> shader_base_vertex_buffers;
+    std::vector<SDL_GPUVertexAttribute> shader_base_attributes;
+    std::vector<bool> shader_shadow_variants_reachable;
+    std::vector<std::uint8_t> shader_variant_loaded;
+    std::unique_ptr<std::mutex> shader_variant_mutex = std::make_unique<std::mutex>();
     // What the compaction pass assigned each shader-material stage, by the
     // caller's own block and sampler names. The stage's contents depend on
     // scene code, so this sidecar -- not the WGSL, and not the reflection
@@ -1305,10 +1316,14 @@ struct GpuState : SdlGpuDevice {
 #endif
 };
 
+/** Ensures a shader-material variant's stages, reflection slots and pipelines are loaded. */
+void ensure_shader_variant(GpuState& state, std::uint32_t variant);
+
 /** A shader draw's pipeline on a task target, at its kind's front face. */
 inline SDL_GPUGraphicsPipeline* shader_task_pipeline(GpuState& state, std::uint32_t variant,
                                                      upstream::RenderPipelineKind kind,
                                                      const ShaderTaskTarget& target) {
+    ensure_shader_variant(state, variant);
     const std::size_t slot = shader_pipeline_slot(variant, kind.clockwise_front_face);
     return state.shader_task_pipelines.at(variant).get(
         state.device, target, pipeline_kind_wants_a2c(kind), kind.clockwise_front_face,

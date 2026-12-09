@@ -806,6 +806,7 @@ public:
 
     // The queue's `submit(commandBuffers)` stays visible beside the batch's own.
     using SdlGpuWriteDevice::submit;
+    std::size_t pending_bytes() const noexcept { return bytes_size_; }
     void submit() {
         if (uploads_.empty() && texture_uploads_.empty())
             return;

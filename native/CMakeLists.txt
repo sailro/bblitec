@@ -281,10 +281,15 @@ endif()
 # static registrations it carries.
 set(
     BBLITE_PAL_COMMON_PATTERN
-    "/src/(pal|pal_sdl|pal_image|pal_ui_rml[^/]*|pal_audio_labsound[^/]*|pal_physics_bullet[^/]*|pal_physics_debug|pal_file|pal_storage|pal_text_layout|pal_gpu_frame|pal_gpu_images|pal_http|pal_compression|pal_meshopt|pal_locale|pal_indexed_db|pal_media_query|pal_web_platform|pal_library_textures)\\.cpp$"
+    "/src/(pal|pal_sdl|pal_image|pal_ui_rml[^/]*|pal_audio_labsound[^/]*|pal_physics_bullet[^/]*|pal_physics_debug|pal_file|pal_storage|pal_text_layout|pal_gpu_frame|pal_gpu_images|pal_http|pal_compression|pal_meshopt|pal_locale|pal_indexed_db|pal_media_query|pal_web_platform|pal_library_textures|js_gc|ir_engine)\\.cpp$"
 )
 set(BBLITE_PAL_COMMON_SOURCES ${BBLITE_RUNTIME_SOURCES})
 list(FILTER BBLITE_PAL_COMMON_SOURCES INCLUDE REGEX "${BBLITE_PAL_COMMON_PATTERN}")
+list(APPEND BBLITE_PAL_COMMON_SOURCES
+    "${BBLITE_NATIVE_ROOT}/src/js_gc.cpp"
+    "${BBLITE_NATIVE_ROOT}/src/ir_engine.cpp"
+)
+list(REMOVE_DUPLICATES BBLITE_PAL_COMMON_SOURCES)
 list(FILTER BBLITE_RUNTIME_SOURCES EXCLUDE REGEX "${BBLITE_PAL_COMMON_PATTERN}")
 
 # The usage requirements every unit of the executable shares -- the
@@ -356,7 +361,7 @@ target_link_libraries(bblite_native PRIVATE bblite_features bblite_pal_common)
 # render_capabilities.hpp. Every macro is always 0/1 and tested with a plain
 # `#if X`; the undefined-macro diagnostic (the warning options below) makes a
 # missing definition a compile error.
-target_compile_definitions(bblite_core INTERFACE BBLITE_CHECKED_HANDLES=$<BOOL:${BBLITE_CHECKED_HANDLES}>)
+target_compile_definitions(bblite_core INTERFACE BBLITE_CHECKED_HANDLES=$<BOOL:${BBLITE_CHECKED_HANDLES}> BBLITE_SEPARATE_RUNTIME_UNITS=1)
 if(NOT EXISTS "${BBLITE_GENERATED_DIR}/upstream/include/bblite/features")
     message(
         FATAL_ERROR

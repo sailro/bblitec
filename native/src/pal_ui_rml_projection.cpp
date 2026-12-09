@@ -346,6 +346,7 @@ void UiRmlRuntime::append_element(Rml::Element& parent, UiElementHandle handle) 
         projected.element =
             parent.AppendChild(create_text_content(record.text, projected.text_wrapped));
         projected.text = record.text;
+        projected.parent = record.parent;
         return;
     }
     Rml::ElementPtr element;
@@ -394,10 +395,13 @@ void UiRmlRuntime::append_element(Rml::Element& parent, UiElementHandle handle) 
     }
     projected.resolved_style = resolved_style_attribute(handle, record);
     projected.intrinsic_min_width = take_intrinsic_min_width(projected.resolved_style);
-    take_projected_outlines(projected.resolved_style);
+    projected.outline = take_css_declaration(projected.resolved_style, "--bbl-outline");
+    projected.outline_offset =
+        take_css_declaration(projected.resolved_style, "--bbl-outline-offset");
     if (!projected.resolved_style.empty()) {
         raw->SetAttribute("style", projected.resolved_style);
     }
+    sync_parameterized_keyframe_attrs(*raw, record);
     for (const auto& name : record.style_property_order) {
         set_projected_property(*raw, name, record.style_properties.at(name));
     }
@@ -419,6 +423,10 @@ void UiRmlRuntime::append_element(Rml::Element& parent, UiElementHandle handle) 
     projected.attributes = record.attributes;
     projected.style_properties = record.style_properties;
     projected.style_property_order = record.style_property_order;
+    projected.parent = record.parent;
+    projected.child_order = record.children;
+    projected.had_pointer_listeners =
+        !record.click_callbacks.empty() || !record.event_callbacks.empty();
     attach_listeners(projected, handle);
     if (record.svg_namespace) {
         sync_svg_element(handle, *raw, true);
@@ -467,10 +475,12 @@ void UiRmlRuntime::mark_reachable(UiElementHandle handle, std::vector<bool>& rea
 
 void UiRmlRuntime::sync_element(Rml::Element& parent, UiElementHandle handle) {
     if (!handle_at(projected_elements, handle).element) {
+        tree_structure_or_selector_changed = true;
         append_element(parent, handle);
         return;
     }
     if (const auto moved = pending_reparents.find(handle.value); moved != pending_reparents.end()) {
+        tree_structure_or_selector_changed = true;
         parent.AppendChild(std::move(moved->second));
         pending_reparents.erase(moved);
     }
@@ -539,6 +549,7 @@ void UiRmlRuntime::update_element(UiElementHandle handle) {
         throw std::runtime_error(
             "Changing a projected input between color and another type is not represented.");
     if (record.tag == "#text") {
+        projected.parent = record.parent;
         const bool wrapped = text_node_wrapped(record);
         if (projected.text != record.text || projected.text_wrapped != wrapped) {
             auto* parent = raw.GetParentNode();
@@ -560,6 +571,8 @@ void UiRmlRuntime::update_element(UiElementHandle handle) {
                    : new_value == record.attributes.end() || old_value->second != new_value->second;
     };
     const bool selector_changed = attribute_changed("class") || attribute_changed("id");
+    if (selector_changed)
+        tree_structure_or_selector_changed = true;
     if ((record.tag == "textarea" || record.tag == "input") &&
         ui_get_attribute(engine, handle, "type") != "file" && attribute_changed("value")) {
         auto* control = rmlui_dynamic_cast<Rml::ElementFormControl*>(&raw);
@@ -612,7 +625,9 @@ void UiRmlRuntime::update_element(UiElementHandle handle) {
     }
     std::string resolved_style = resolved_style_attribute(handle, record);
     const std::string intrinsic_min_width = take_intrinsic_min_width(resolved_style);
-    take_projected_outlines(resolved_style);
+    projected.outline = take_css_declaration(resolved_style, "--bbl-outline");
+    projected.outline_offset = take_css_declaration(resolved_style, "--bbl-outline-offset");
+    projected.parent = record.parent;
     const bool resolved_style_changed =
         projected.resolved_style != resolved_style ||
         (!projected.style_properties.empty() && record.style_properties.empty());
@@ -651,6 +666,7 @@ void UiRmlRuntime::update_element(UiElementHandle handle) {
     }
     projected.intrinsic_min_width = intrinsic_min_width;
     projected.attributes = record.attributes;
+    sync_parameterized_keyframe_attrs(raw, record);
 
     if (resolved_style_changed || projected.style_properties != record.style_properties ||
         projected.style_property_order != record.style_property_order) {
@@ -684,6 +700,8 @@ void UiRmlRuntime::update_element(UiElementHandle handle) {
         animation_changed_elements.push_back(handle);
     projected.style_properties = record.style_properties;
     projected.style_property_order = record.style_property_order;
+    projected.had_pointer_listeners =
+        !record.click_callbacks.empty() || !record.event_callbacks.empty();
 
     if (record.svg_namespace) {
         sync_svg_element(handle, raw, svg_attributes_changed);
@@ -943,6 +961,251 @@ bool UiRmlRuntime::sync_text_updates() {
     return true;
 }
 
+bool UiRmlRuntime::sync_inline_updates() {
+    inline_touched_intrinsic = false;
+    const auto fail = [&](const char* reason, const UiElementRecord* rec = nullptr) {
+        if (::bbl::pal::runtime_trace_enabled() && render_interface.cpu.frame > 1000) {
+            std::cerr << "[inline-fallback] reason=" << reason;
+            if (rec) {
+                std::cerr << " tag=" << rec->tag;
+                if (const auto it = rec->attributes.find("class"); it != rec->attributes.end())
+                    std::cerr << " class=" << it->second;
+            }
+            std::cerr << "\n";
+        }
+        return false;
+    };
+    if (projected_elements.size() != engine.ui_elements.size() ||
+        projected_root_children != engine.ui_root_children) {
+        return fail("size-or-roots");
+    }
+    const auto is_selector_sensitive_attr = [&](const std::string& name) {
+        if (name == "class" || name == "id" || name == "style" || name == "type" ||
+            name == "value" || name == "checked" || name == "selected" || name == "disabled" ||
+            name == "hidden" || name == "tabindex" || name == "href" || name == "for" ||
+            name == "src" || name == "poster" || name == "open") {
+            return true;
+        }
+        return selector_attribute_names.contains(js::string_lower(name));
+    };
+    std::vector<std::uint32_t> dirty_indices;
+    for (std::uint32_t index = 0; index < engine.ui_elements.size(); ++index) {
+        const auto& record = engine.ui_elements[index];
+        const auto& projected = projected_elements[index];
+        if (record.retired) {
+            if (projected.element != nullptr)
+                return fail("retired-element", &record);
+            continue;
+        }
+        if (!projected.element) {
+            if (record.attached_to_root && record.tag != "style")
+                return fail("unprojected-root", &record);
+            continue;
+        }
+        if (record.tag == "style" || projected.parent != record.parent ||
+            projected.child_order != record.children || projected.inner_rml != record.inner_rml ||
+            projected.markup_content_overridden != record.markup_content_overridden) {
+            return fail("structure", &record);
+        }
+        bool attr_changed = false;
+        if (projected.attributes != record.attributes) {
+            if (record.svg_namespace)
+                return fail("svg-attr", &record);
+            for (const auto& [name, old_val] : projected.attributes) {
+                const auto it = record.attributes.find(name);
+                if (it == record.attributes.end() || it->second != old_val) {
+                    if (is_selector_sensitive_attr(name))
+                        return fail("selector-attr-changed", &record);
+                    attr_changed = true;
+                }
+            }
+            for (const auto& [name, new_val] : record.attributes) {
+                if (!projected.attributes.contains(name)) {
+                    if (is_selector_sensitive_attr(name))
+                        return fail("selector-attr-added", &record);
+                    attr_changed = true;
+                }
+            }
+        }
+        const bool style_changed = projected.style_properties != record.style_properties ||
+                                   projected.style_property_order != record.style_property_order;
+        if (!projected.style_properties.empty() && record.style_properties.empty())
+            return fail("style-reset", &record);
+        if (record.svg_namespace && style_changed)
+            return fail("svg-style", &record);
+        if (style_changed && projected.style_properties.contains("pointer-events") !=
+                                 record.style_properties.contains("pointer-events")) {
+            return fail("pointer-events", &record);
+        }
+        const bool has_pointer_listeners =
+            !record.click_callbacks.empty() || !record.event_callbacks.empty();
+        if (projected.had_pointer_listeners != has_pointer_listeners)
+            return fail("pointer-listeners", &record);
+        if (!record.click_callbacks.empty() && !projected.click_listener_attached)
+            return fail("new-click-listener", &record);
+        for (const auto& [event_type, listeners] : record.event_callbacks) {
+            static_cast<void>(listeners);
+            if (!projected.event_listeners_attached.contains(event_type))
+                return fail("new-event-listener", &record);
+        }
+        const bool text_changed = projected.text != record.text;
+        const UiElementHandle handle{index, record.generation};
+        const bool checked_changed =
+            record.tag == "input" &&
+            projected.element->HasAttribute("checked") != ui_get_checked(engine, handle);
+        const bool selected_changed =
+            record.tag == "option" &&
+            projected.element->HasAttribute("selected") != ui_get_selected(engine, handle);
+        if (attr_changed || style_changed || text_changed || checked_changed || selected_changed)
+            dirty_indices.push_back(index);
+    }
+
+    for (const std::uint32_t index : dirty_indices) {
+        const auto& record = engine.ui_elements[index];
+        auto& projected = projected_elements[index];
+        const UiElementHandle handle{index, record.generation};
+        Rml::Element& raw = *projected.element;
+
+        if (record.tag == "#text") {
+            const bool wrapped = text_node_wrapped(record);
+            if (projected.text != record.text || projected.text_wrapped != wrapped) {
+                auto* parent = raw.GetParentNode();
+                if (!parent)
+                    throw std::runtime_error("Native UI text node lost its parent.");
+                projected.element =
+                    parent->InsertBefore(create_text_content(record.text, wrapped), &raw);
+                parent->RemoveChild(&raw);
+                projected.text = record.text;
+                projected.text_wrapped = wrapped;
+            }
+        } else {
+            if (projected.attributes != record.attributes) {
+                for (const auto& [name, old_value] : projected.attributes) {
+                    static_cast<void>(old_value);
+                    const auto projected_name = projected_attribute_name(record, name);
+                    if (name != "style" && projected_name && !record.attributes.contains(name))
+                        raw.RemoveAttribute(*projected_name);
+                }
+                for (const auto& [name, value] : record.attributes) {
+                    const auto projected_name = projected_attribute_name(record, name);
+                    if (name == "style" || !projected_name)
+                        continue;
+                    const auto existing = projected.attributes.find(name);
+                    if (existing == projected.attributes.end() || existing->second != value)
+                        raw.SetAttribute(*projected_name, projected_attribute_value(name, value));
+                }
+                projected.attributes = record.attributes;
+            }
+            if (record.tag == "input" &&
+                raw.HasAttribute("checked") != ui_get_checked(engine, handle)) {
+                if (ui_get_checked(engine, handle))
+                    raw.SetAttribute("checked", "");
+                else
+                    raw.RemoveAttribute("checked");
+            }
+            if (record.tag == "option" &&
+                raw.HasAttribute("selected") != ui_get_selected(engine, handle)) {
+                if (ui_get_selected(engine, handle))
+                    raw.SetAttribute("selected", "");
+                else
+                    raw.RemoveAttribute("selected");
+            }
+            const bool style_changed =
+                projected.style_properties != record.style_properties ||
+                projected.style_property_order != record.style_property_order;
+            if (style_changed) {
+                const auto gradient_changed = [&](const char* name) {
+                    const auto old_it = projected.style_properties.find(name);
+                    const auto new_it = record.style_properties.find(name);
+                    return old_it == projected.style_properties.end()
+                               ? new_it != record.style_properties.end()
+                               : new_it == record.style_properties.end() ||
+                                     old_it->second != new_it->second;
+                };
+                if (gradient_changed("bbl-text-gradient") ||
+                    gradient_changed("bbl-text-gradient-scale")) {
+                    invalidate_gradient_text();
+                }
+                for (const auto& [name, old_value] : projected.style_properties) {
+                    static_cast<void>(old_value);
+                    if (!record.style_properties.contains(name))
+                        raw.SetInlineProperty(name, {});
+                }
+                auto first = record.style_property_order.begin();
+                const auto last = record.style_property_order.end();
+                if (first != last &&
+                    projected.style_property_order == record.style_property_order &&
+                    Rml::StyleSheetSpecification::GetPropertyId(
+                        record.style_property_order.back()) != Rml::PropertyId::Invalid &&
+                    std::all_of(first, std::prev(last), [&](const std::string& name) {
+                        return projected.style_properties.at(name) ==
+                               record.style_properties.at(name);
+                    })) {
+                    first = std::prev(last);
+                }
+                for (; first != last; ++first) {
+                    const auto& name = *first;
+                    set_projected_property(raw, name, record.style_properties.at(name));
+                }
+                const auto animation_written = [](const auto& from, const auto& to) {
+                    return std::any_of(from.begin(), from.end(), [&to](const auto& declaration) {
+                        const auto other = to.find(declaration.first);
+                        return declaration.first.starts_with("animation") &&
+                               (other == to.end() || other->second != declaration.second);
+                    });
+                };
+                if (animation_written(projected.style_properties, record.style_properties) ||
+                    animation_written(record.style_properties, projected.style_properties)) {
+                    animation_changed_elements.push_back(handle);
+                }
+                projected.style_properties = record.style_properties;
+                projected.style_property_order = record.style_property_order;
+            }
+            if (projected.text != record.text) {
+                const Rml::String active_gradient =
+                    raw.GetProperty<Rml::String>("bbl-text-gradient");
+                if (active_gradient.find('|') != Rml::String::npos ||
+                    projected.resolved_style.find("bbl-text-gradient:") != std::string::npos) {
+                    invalidate_gradient_text();
+                }
+                const bool text_wrapped = !record.text.empty() && text_needs_flex_wrapper(raw);
+                auto children = detach_authored_children(raw, record);
+                clear_markup_descendants(handle);
+                while (raw.GetNumChildren() > 0) {
+                    Rml::ElementPtr removed = raw.RemoveChild(raw.GetChild(0));
+                }
+                if (!record.text.empty())
+                    append_text_content(raw, record.text, text_wrapped);
+                projected.text = record.text;
+                projected.text_wrapped = text_wrapped;
+                for (auto& child : children)
+                    raw.AppendChild(std::move(child));
+            }
+        }
+
+        // Only dirty intrinsic-width measurement when a changed element belongs
+        // to an element that actually uses intrinsic width sizing.
+        if (!inline_touched_intrinsic) {
+            UiElementHandle cursor = handle;
+            for (std::size_t depth = 0;
+                 depth < engine.ui_elements.size() && cursor.value < projected_elements.size();
+                 ++depth) {
+                if (!projected_elements[cursor.value].intrinsic_min_width.empty()) {
+                    inline_touched_intrinsic = true;
+                    break;
+                }
+                cursor = engine.ui_elements[cursor.value].parent;
+                if (cursor.value == invalid_handle)
+                    break;
+            }
+        }
+    }
+
+    projected_revision = engine.ui_revision;
+    projected_text_revision = engine.ui_text_revision;
+    return true;
+}
+
 void UiRmlRuntime::sync_tree() {
     ensure_projection_size();
     if (engine.ui_document_roots.active()) {
@@ -1011,6 +1274,7 @@ void UiRmlRuntime::sync_tree() {
             index, index < engine.ui_elements.size() ? engine.ui_elements[index].generation : 0u});
     }
 
+    tree_structure_or_selector_changed = false;
     for (const UiElementHandle handle : engine.ui_root_children) {
         if (handle.value >= engine.ui_elements.size())
             continue;
@@ -1029,16 +1293,20 @@ void UiRmlRuntime::sync_tree() {
     sync_projected_root_order();
     // Materialization, source attributes and reparenting finish before compound
     // private declarations inspect the same completed tree as RmlUi.
-    for (const auto handle : engine.ui_root_children) {
-        if (handle.value < projected_elements.size() && projected_elements[handle.value].element &&
-            handle_at(engine.ui_elements, handle).attached_to_root)
-            update_element(handle);
+    if (tree_structure_or_selector_changed) {
+        for (const auto handle : engine.ui_root_children) {
+            if (handle.value < projected_elements.size() &&
+                projected_elements[handle.value].element &&
+                handle_at(engine.ui_elements, handle).attached_to_root)
+                update_element(handle);
+        }
     }
     refresh_current_color_svg_elements();
     event_targets.clear();
     for (std::uint32_t index = 0; index < projected_elements.size(); ++index)
         if (auto* element = projected_elements[index].element)
             event_targets.emplace(element, DomEventTarget::node(index));
+    projected_root_children = engine.ui_root_children;
     projected_revision = engine.ui_revision;
     projected_text_revision = engine.ui_text_revision;
 }

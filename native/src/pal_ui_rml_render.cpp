@@ -1,6 +1,8 @@
 #include <bblite/features/has_image_decoder.hpp>
 #include <bblite/features/ui_inline_svg.hpp>
 #include <bblite/features/workers.hpp>
+#include <bblite/pal_packaged_responses.hpp>
+#include "pal_ui_packaged_mirror.hpp"
 #include "pal_ui_rml_internal.hpp"
 
 namespace bbl {
@@ -15,6 +17,12 @@ UiRenderRecorder::~UiRenderRecorder() {
         static_cast<void>(key);
         ReleaseTexture(cached.handle);
     }
+    for (const auto& [key, handle] : cached_gradient_textures) {
+        static_cast<void>(key);
+        if (handle)
+            ReleaseTexture(handle);
+    }
+    cached_gradient_textures.clear();
 }
 
 /**
@@ -524,14 +532,61 @@ Rml::TextureHandle UiRenderRecorder::LoadTexture(Rml::Vector2i& texture_dimensio
     }
 #endif
 #if BBLITE_HAS_IMAGE_DECODER || BBLITE_UI_INLINE_SVG
+    std::optional<std::array<int, 4>> mask_tint;
+    Rml::String resolved_source = source;
+    constexpr std::string_view mask_prefix = "bbl-mask://";
+    if (const std::size_t mask_pos = resolved_source.find(mask_prefix);
+        mask_pos != Rml::String::npos) {
+        resolved_source = resolved_source.substr(mask_pos);
+        const std::size_t slash = resolved_source.find('/', mask_prefix.size());
+        if (slash == Rml::String::npos)
+            return {};
+        const std::string rgba_text =
+            resolved_source.substr(mask_prefix.size(), slash - mask_prefix.size());
+        std::array<int, 4> parsed{255, 255, 255, 255};
+        std::size_t pos = 0;
+        for (int channel = 0; channel < 4; ++channel) {
+            const std::size_t comma = rgba_text.find(',', pos);
+            const std::string_view part =
+                comma == std::string::npos ? std::string_view(rgba_text).substr(pos)
+                                           : std::string_view(rgba_text).substr(pos, comma - pos);
+            int val = 255;
+            if (!part.empty()) {
+                auto [ptr, ec] = std::from_chars(part.data(), part.data() + part.size(), val);
+                if (ec == std::errc{} && ptr == part.data() + part.size())
+                    parsed[static_cast<std::size_t>(channel)] = std::clamp(val, 0, 255);
+            }
+            if (comma == std::string::npos)
+                break;
+            pos = comma + 1;
+        }
+        mask_tint = parsed;
+        resolved_source = resolved_source.substr(slash + 1);
+    }
     Rml::FileInterface* files = Rml::GetFileInterface();
-    const std::string path = packaged_url_path(source);
-    Rml::FileHandle file = files->Open(path);
+    const std::string path = packaged_url_path(resolved_source);
+    Rml::FileHandle file{};
+    if (auto packaged = pal::ui_packaged_response(resolved_source);
+        packaged && !packaged->path.empty()) {
+        file = files->Open(packaged->path);
+    }
+    if (!file && path != resolved_source) {
+        if (auto packaged = pal::ui_packaged_response(path); packaged && !packaged->path.empty()) {
+            file = files->Open(packaged->path);
+        }
+    }
+    if (!file) {
+        file = files->Open(path);
+    }
     if (!file && !path.empty() && path.front() != '/' && path.front() != '\\' &&
         path.find("..") == Rml::String::npos && path.find(":") == Rml::String::npos) {
         file = files->Open(asset_path(path));
     }
     if (!file) {
+        if (::bbl::pal::runtime_trace_enabled()) {
+            std::cerr << "[ui-tex-miss] source=" << source << " resolved=" << resolved_source
+                      << " path=" << path << "\n";
+        }
         return {};
     }
     files->Seek(file, 0, SEEK_END);
@@ -541,11 +596,12 @@ Rml::TextureHandle UiRenderRecorder::LoadTexture(Rml::Vector2i& texture_dimensio
     files->Read(encoded.data(), size, file);
     files->Close(file);
 
-    const std::size_t extension_offset = source.rfind('.');
-    const Rml::String extension =
-        extension_offset == Rml::String::npos ? Rml::String{} : source.substr(extension_offset + 1);
+    const std::size_t extension_offset = resolved_source.rfind('.');
+    const Rml::String extension = extension_offset == Rml::String::npos
+                                      ? Rml::String{}
+                                      : resolved_source.substr(extension_offset + 1);
 #if BBLITE_UI_INLINE_SVG
-    if (js::string_lower(extension) == "svg")
+    if (js::string_lower(extension) == "svg" && !mask_tint)
         return svg_texture(texture_dimensions, encoded);
 #endif
 #if BBLITE_HAS_IMAGE_DECODER
@@ -578,11 +634,22 @@ Rml::TextureHandle UiRenderRecorder::LoadTexture(Rml::Vector2i& texture_dimensio
 
     // SDL_image returns straight alpha. RmlUi vertices and every backend
     // consumer use premultiplied-alpha composition.
-    for (std::size_t offset = 0; offset < pixels.size(); offset += 4) {
-        const int alpha = pixels[offset + 3];
-        pixels[offset] = static_cast<Rml::byte>(pixels[offset] * alpha / 255);
-        pixels[offset + 1] = static_cast<Rml::byte>(pixels[offset + 1] * alpha / 255);
-        pixels[offset + 2] = static_cast<Rml::byte>(pixels[offset + 2] * alpha / 255);
+    if (mask_tint) {
+        const auto& tint = *mask_tint;
+        for (std::size_t offset = 0; offset < pixels.size(); offset += 4) {
+            const int alpha = (static_cast<int>(pixels[offset + 3]) * tint[3]) / 255;
+            pixels[offset] = static_cast<Rml::byte>(tint[0] * alpha / 255);
+            pixels[offset + 1] = static_cast<Rml::byte>(tint[1] * alpha / 255);
+            pixels[offset + 2] = static_cast<Rml::byte>(tint[2] * alpha / 255);
+            pixels[offset + 3] = static_cast<Rml::byte>(alpha);
+        }
+    } else {
+        for (std::size_t offset = 0; offset < pixels.size(); offset += 4) {
+            const int alpha = pixels[offset + 3];
+            pixels[offset] = static_cast<Rml::byte>(pixels[offset] * alpha / 255);
+            pixels[offset + 1] = static_cast<Rml::byte>(pixels[offset + 1] * alpha / 255);
+            pixels[offset + 2] = static_cast<Rml::byte>(pixels[offset + 2] * alpha / 255);
+        }
     }
     return GenerateTexture(pixels, texture_dimensions);
 #else
@@ -744,29 +811,58 @@ void UiRenderRecorder::RenderShader(Rml::CompiledShaderHandle shader_handle,
 
     if (!shader.texture || shader.minimum != minimum || shader.extent != extent ||
         shader.dimensions.x != int(width) || shader.dimensions.y != int(height)) {
-        const UiCpuProfile::Timer timer(cpu, cpu.sample.gradient_ms);
-        if (cpu.enabled)
-            ++cpu.sample.gradients;
-        if (shader.texture)
+        std::string cache_key;
+        const auto append_bytes = [&cache_key](const auto& val) {
+            cache_key.append(reinterpret_cast<const char*>(&val), sizeof(val));
+        };
+        const int fn = static_cast<int>(shader.function);
+        append_bytes(fn);
+        append_bytes(shader.repeating);
+        append_bytes(shader.p);
+        append_bytes(shader.v);
+        append_bytes(minimum);
+        append_bytes(extent);
+        append_bytes(width);
+        append_bytes(height);
+        for (const GradientStop& stop : shader.stops) {
+            append_bytes(stop.position);
+            append_bytes(stop.color);
+        }
+        if (shader.texture && !shader.texture_cached)
             ReleaseTexture(shader.texture);
-        std::vector<Rml::byte> pixels(static_cast<std::size_t>(width) * height * 4);
-        for (std::uint32_t y = 0; y < height; ++y) {
-            for (std::uint32_t x = 0; x < width; ++x) {
-                const Rml::Vector2f coordinate{minimum.x + (static_cast<float>(x) + 0.5f) *
-                                                               extent.x / static_cast<float>(width),
-                                               minimum.y + (static_cast<float>(y) + 0.5f) *
-                                                               extent.y /
-                                                               static_cast<float>(height)};
-                const Rml::ColourbPremultiplied color = sample_gradient(shader, coordinate);
-                const std::size_t offset = (static_cast<std::size_t>(y) * width + x) * 4;
-                pixels[offset] = color.red;
-                pixels[offset + 1] = color.green;
-                pixels[offset + 2] = color.blue;
-                pixels[offset + 3] = color.alpha;
+        if (const auto found = cached_gradient_textures.find(cache_key);
+            found != cached_gradient_textures.end()) {
+            shader.texture = found->second;
+            shader.texture_cached = true;
+        } else {
+            const UiCpuProfile::Timer timer(cpu, cpu.sample.gradient_ms);
+            if (cpu.enabled)
+                ++cpu.sample.gradients;
+            std::vector<Rml::byte> pixels(static_cast<std::size_t>(width) * height * 4);
+            for (std::uint32_t y = 0; y < height; ++y) {
+                for (std::uint32_t x = 0; x < width; ++x) {
+                    const Rml::Vector2f coordinate{
+                        minimum.x +
+                            (static_cast<float>(x) + 0.5f) * extent.x / static_cast<float>(width),
+                        minimum.y +
+                            (static_cast<float>(y) + 0.5f) * extent.y / static_cast<float>(height)};
+                    const Rml::ColourbPremultiplied color = sample_gradient(shader, coordinate);
+                    const std::size_t offset = (static_cast<std::size_t>(y) * width + x) * 4;
+                    pixels[offset] = color.red;
+                    pixels[offset + 1] = color.green;
+                    pixels[offset + 2] = color.blue;
+                    pixels[offset + 3] = color.alpha;
+                }
+            }
+            shader.texture = GenerateTexture(
+                pixels, Rml::Vector2i{static_cast<int>(width), static_cast<int>(height)});
+            if (cached_gradient_textures.size() < 128 && width * height <= 65536) {
+                cached_gradient_textures.emplace(std::move(cache_key), shader.texture);
+                shader.texture_cached = true;
+            } else {
+                shader.texture_cached = false;
             }
         }
-        shader.texture = GenerateTexture(
-            pixels, Rml::Vector2i{static_cast<int>(width), static_cast<int>(height)});
         shader.minimum = minimum;
         shader.extent = extent;
         shader.dimensions = {static_cast<int>(width), static_cast<int>(height)};
@@ -786,7 +882,7 @@ void UiRenderRecorder::ReleaseShader(Rml::CompiledShaderHandle shader_handle) {
     auto* shader = reinterpret_cast<GradientShader*>(shader_handle);
     if (!shader)
         return;
-    if (shader->texture)
+    if (shader->texture && !shader->texture_cached)
         ReleaseTexture(shader->texture);
     delete shader;
 }
@@ -903,10 +999,13 @@ const UiRenderFrame& record_ui_rml_frame(UiRmlRuntime& runtime, std::uint32_t wi
     runtime.context->Render();
     const double canvases_finished = started + runtime.canvas_render_ms;
     const double render_finished = cpu.now();
-    if (!runtime.style_trace_written && std::getenv("BBLITE_UI_STYLE_TRACE")) {
+    if (const char* trace_mode = std::getenv("BBLITE_UI_STYLE_TRACE");
+        !runtime.style_trace_written && trace_mode && *trace_mode) {
+        const bool trace_all = std::string_view(trace_mode) == "all";
         Rml::ElementList elements;
         runtime.document->QuerySelectorAll(
-            elements, "button,h1,p,a,div,label,span,input,textarea,bbl-grid-track");
+            elements,
+            trace_all ? "*" : "button,h1,p,a,div,label,span,input,textarea,bbl-grid-track");
         if (!elements.empty()) {
             runtime.style_trace_written = true;
             for (auto* element : elements) {
@@ -917,7 +1016,8 @@ const UiRenderFrame& record_ui_rml_frame(UiRmlRuntime& runtime, std::uint32_t wi
                           << "." << element->GetClassNames()
                           << " hidden=" << element->HasAttribute("hidden")
                           << " display=" << static_cast<int>(style.display())
-                          << " font=" << style.font_family()
+                          << " vis=" << static_cast<int>(style.visibility())
+                          << " op=" << style.opacity() << " font=" << style.font_family()
                           << " weight=" << static_cast<int>(style.font_weight())
                           << " size=" << style.font_size() << " box=" << position.x << ','
                           << position.y << ',' << size.x << ',' << size.y << '\n';

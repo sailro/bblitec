@@ -122,6 +122,16 @@ export const PROJECTED_UI_STYLE_PROPERTIES = new Set<string>([
     "margin-left",
     "margin-right",
     "margin-top",
+    "mask",
+    "-webkit-mask",
+    "mask-image",
+    "-webkit-mask-image",
+    "mask-size",
+    "-webkit-mask-size",
+    "mask-position",
+    "-webkit-mask-position",
+    "mask-repeat",
+    "-webkit-mask-repeat",
     "max-height",
     "max-width",
     "min-height",
@@ -204,14 +214,12 @@ export const INERT_UI_STYLE_PROPERTIES = new Set<string>([
  */
 export const DEGRADED_UI_STYLE_PROPERTIES = new Set<string>([
     "-webkit-backdrop-filter",
-    "-webkit-mask",
     "backdrop-filter",
     "break-inside",
     "column-rule",
     "columns",
     "font-feature-settings",
     "font-variant-numeric",
-    "mask",
     "text-indent",
 ]);
 
