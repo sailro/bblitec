@@ -106,6 +106,7 @@ import {
 import { knownEngineSampleCount } from "../compiler/engine-samples.js";
 import {
     engineCallName,
+    frozenArgument,
     type IrArgument,
     type IrBlock,
     type IrClass,
@@ -1411,6 +1412,11 @@ export function isReadOnlyLiteral(local: IrLocal): boolean {
     return readOnlyLiterals.has(local);
 }
 
+/** Whether the program mutates the array or object a local holds in place (`changedLiterals`). */
+export function isChangedLiteral(local: IrLocal): boolean {
+    return changedLiterals.has(local);
+}
+
 /**
  * A local's value from the expression it holds from its start (its
  * initializer, or the literal a followed call passes it): a primitive's,
@@ -1452,6 +1458,8 @@ export function literalOf(
 ): (IrExpression & { kind: "array" | "object" }) | undefined {
     const read = unview(expression);
     if (read.kind === "array" || read.kind === "object") return read;
+    const frozen = frozenArgument(read);
+    if (frozen) return literalOf(frozen);
     if (read.kind === "local") {
         if (!readOnlyLiterals.has(read.local) || readingLocals.has(read.local))
             return undefined;
@@ -2669,6 +2677,13 @@ function recordLocalInitializers(program: IrProgram): void {
                   })
             : [];
     });
+    for (const fn of program.functions)
+        for (const parameter of fn.parameters)
+            if (!parameter.rest && parameter.initializer)
+                passes.push({
+                    argument: parameter.initializer,
+                    parameter: parameter.local,
+                });
     for (const pass of passes) if (pass) takenBy(pass.argument, pass.parameter);
     for (let passed = true; passed;) {
         passed = false;
@@ -2713,14 +2728,64 @@ function recordLocalInitializers(program: IrProgram): void {
     }
     for (const local of unchangingReads.keys())
         if (unchangedRead(local)) unchangedLocals.add(local);
+    // A never-reassigned local initialized with `Object.freeze` over a direct
+    // literal whose fields/elements are all primitives (or an alias of one)
+    // cannot be mutated at run time regardless of how callers use it.
+    const isPrimitiveType = (value: IrExpression | undefined): boolean =>
+        value !== undefined &&
+        holdsOnly(value.type, [
+            "number",
+            "string",
+            "boolean",
+            "null",
+            "undefined",
+        ]);
+    const isFrozenPrimitiveLiteral = (
+        local: IrLocal,
+        seen = new Set<IrLocal>(),
+    ): boolean => {
+        if (local.reassigned || seen.has(local)) return false;
+        seen.add(local);
+        const initializer = localInitializer(local);
+        if (!initializer) return false;
+        const read = unview(initializer);
+        if (read.kind === "local")
+            return isFrozenPrimitiveLiteral(read.local, seen);
+        const frozen = frozenArgument(read);
+        if (!frozen) return false;
+        const target = unview(frozen);
+        if (target.kind === "object")
+            return target.fields.every((field) => isPrimitiveType(field));
+        if (target.kind === "object-members")
+            return target.members.every((member) => {
+                if (member.kind === "field")
+                    return isPrimitiveType(member.value);
+                if (member.kind !== "spread") return false;
+                const spread = unview(member.value);
+                return (
+                    spread.kind === "local" &&
+                    isFrozenPrimitiveLiteral(spread.local, seen)
+                );
+            });
+        if (target.kind === "array")
+            return target.elements.every(
+                (element) => !element.spread && isPrimitiveType(element.value),
+            );
+        return false;
+    };
+    const frozenPrimitiveLocals = new Set<IrLocal>();
     // The greatest set of locals whose every read reads a literal of them
-    // or is taken by a local of the set.
+    // or is taken by a local of the set (plus frozen primitive literals).
     const candidates = new Set(
         [...reads.keys(), ...[...literalTakers.values()].flat()].filter(
-            (local) =>
-                !local.reassigned &&
-                !stored.has(local) &&
-                (reads.get(local) ?? 0) ===
+            (local) => {
+                if (local.reassigned || stored.has(local)) return false;
+                if (isFrozenPrimitiveLiteral(local)) {
+                    frozenPrimitiveLocals.add(local);
+                    return true;
+                }
+                return (
+                    (reads.get(local) ?? 0) ===
                     (literalReads.get(local) ?? 0) +
                         (literalTakers.get(local)?.length ?? 0) +
                         (elementReads.has(local) &&
@@ -2729,13 +2794,16 @@ function recordLocalInitializers(program: IrProgram): void {
                             assignsAny ? undefined : writtenFields,
                         )
                             ? elementReads.get(local)!
-                            : 0),
+                            : 0)
+                );
+            },
         ),
     );
     for (let changed = true; changed;) {
         changed = false;
         for (const local of candidates)
             if (
+                !frozenPrimitiveLocals.has(local) &&
                 literalTakers
                     .get(local)
                     ?.some((taker) => !candidates.has(taker))
@@ -2873,7 +2941,8 @@ export function generationValue(
             // A primitive of a literal no read changes (`INFO.cellWidthPx`).
             const literal = literalOf(expression.object);
             if (literal) return literalProperty(literal, expression.name);
-            // A member of a decoded document (`json.blocks`), at any depth.
+            // A member of a decoded document (`json.blocks`), at any depth,
+            // or a primitive member of a read-only generation record.
             const owner = generationValue(object);
             if (
                 typeof owner === "object" &&
@@ -2881,6 +2950,17 @@ export function generationValue(
                 documentObjects.has(owner)
             )
                 return documentMember(owner, expression.name);
+            if (isGenerationRecord(owner)) {
+                if (Object.hasOwn(owner, expression.name)) {
+                    const member = owner[expression.name];
+                    return typeof member === "object" && member !== null
+                        ? UNKNOWN_AT_GENERATION
+                        : member;
+                }
+                return expression.name in Object.prototype
+                    ? UNKNOWN_AT_GENERATION
+                    : undefined;
+            }
             return returnedRecordMember(object, expression.name);
         }
         // A chain whose links generation knows: none is null or undefined
@@ -3635,6 +3715,10 @@ function generationCall(
         );
     }
     switch (call.callee.name) {
+        case "Object.freeze":
+            return call.arguments.length === 1
+                ? generationValue(call.arguments[0]!.value)
+                : UNKNOWN_AT_GENERATION;
         case "parseFloat": {
             if (call.arguments.length !== 1) return UNKNOWN_AT_GENERATION;
             const first = generationValue(call.arguments[0]!.value);

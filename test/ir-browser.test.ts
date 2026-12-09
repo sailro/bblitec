@@ -1293,3 +1293,86 @@ test("lowers CSS mask properties in retained stylesheets", () => {
     assert.match(cpp, /mask:var\(--img\) center \/ contain no-repeat/);
     assert.match(cpp, /-webkit-mask:var\(--img\) center \/ contain no-repeat/);
 });
+
+test("folds aliased Object.freeze records and pure helper calls in retained stylesheet templates", () => {
+    const { cpp } = compileIrSource(
+        `
+interface CardMetrics {
+    readonly padding: number;
+    readonly radius: number;
+    readonly border: number;
+    readonly minHeight: number;
+}
+const BASE_METRICS = Object.freeze({ padding: 8, radius: 5 });
+const CARD_METRICS: Readonly<CardMetrics> = Object.freeze({
+    ...BASE_METRICS,
+    border: 14,
+    minHeight: 72,
+});
+function singleLineHeight(metrics: Readonly<CardMetrics> = CARD_METRICS): number {
+    return Math.max(metrics.minHeight, metrics.border * 2 + metrics.padding * 2);
+}
+const CARD = CARD_METRICS;
+const BASE_URL = import.meta.env.BASE_URL;
+function frameCss(opts: { border?: number; radius?: number } = {}): string {
+    const border = opts.border ?? 16;
+    const radius = opts.radius ?? 4;
+    const prefix = BASE_URL.length > 0 ? "solid" : "dashed";
+    return \`border: \${border}px \${prefix} transparent; border-radius: \${radius}px;\`;
+}
+const CARD_CSS = \`
+.notice-card {
+    min-height: \${CARD.minHeight}px;
+    padding: \${CARD.padding}px \${Math.max(CARD.padding, 22 + 4)}px;
+    \${frameCss({ border: CARD.border, radius: CARD.radius })}
+    opacity: 0;
+    visibility: hidden;
+}
+\`;
+function installStyle(id: string, css: string, refresh = false): HTMLStyleElement {
+    let style = document.getElementById(id) as HTMLStyleElement | null;
+    if (!style) {
+        style = document.createElement("style");
+        style.id = id;
+        style.textContent = css;
+        document.head.appendChild(style);
+    } else if (refresh) {
+        style.textContent = css;
+    }
+    return style;
+}
+console.log(singleLineHeight(), CARD_METRICS);
+installStyle("plain", ".plain-card { color: #332211; }");
+installStyle("notice", CARD_CSS);
+`,
+        { fileName: "ui-frozen-record-sheet.ts" },
+    );
+    assert.match(
+        cpp,
+        /ui_add_class_style\([^;]*, "plain-card", "color:#332211;"\)/,
+    );
+    assert.match(
+        cpp,
+        /ui_add_class_style\([^;]*, "notice-card", "min-height:72px;padding:8px 26px;/,
+    );
+    assert.match(cpp, /border:14px solid transparent;border-radius:5px;/);
+    assert.match(cpp, /opacity:0;visibility:hidden;/);
+});
+
+test("does not fold Object.freeze over a previously mutated object literal", () => {
+    assert.throws(
+        () =>
+            compileIrSource(
+                `
+const mutable = { border: 10 };
+mutable.border = 24;
+const frozen = Object.freeze(mutable);
+const style = document.createElement("style");
+style.textContent = \`.mut-card { border-width: \${frozen.border}px; }\`;
+document.head.appendChild(style);
+`,
+                { fileName: "ui-mutated-before-freeze.ts" },
+            ),
+        /A <style> element's text is a sheet generation knows here/,
+    );
+});

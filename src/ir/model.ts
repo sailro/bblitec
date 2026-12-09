@@ -940,6 +940,20 @@ export function unview(expression: IrExpression): IrExpression {
     return expression.kind === "view" ? unview(expression.value) : expression;
 }
 
+/** The sole non-spread argument of `Object.freeze(value)`, or undefined otherwise. */
+export function frozenArgument(
+    expression: IrExpression,
+): IrExpression | undefined {
+    const read = unview(expression);
+    return read.kind === "call" &&
+        read.callee.kind === "intrinsic" &&
+        read.callee.name === "Object.freeze" &&
+        read.arguments.length === 1 &&
+        !read.arguments[0]!.spread
+        ? read.arguments[0]!.value
+        : undefined;
+}
+
 /**
  * The initializers of the locals the program never reassigns after
  * their declaration (`const MODEL_URL = "..."`): a read of one holding a

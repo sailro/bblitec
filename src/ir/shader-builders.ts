@@ -34,11 +34,13 @@ import { valueKindOf } from "../compiler/type-facts.js";
 import { hasEffects } from "./effects.js";
 import { liftWgslNumberHoles, type ShaderStage } from "../shader-ir.js";
 import { CompileError } from "../compiler/compile-error.js";
+import { frozenArgument } from "./model.js";
 import {
     dropUnreachedFunctions,
     engineCallName,
     generationValue,
     hasPathValues,
+    isChangedLiteral,
     isGenerationList,
     isGenerationRecord,
     isPartialRecord,
@@ -391,7 +393,11 @@ function closedPropertyOf(
 ): GenerationValue | typeof UNKNOWN_AT_GENERATION {
     if (depth > 6) return UNKNOWN_AT_GENERATION;
     const read = unview(source);
-    if (read.kind === "local" && !read.local.reassigned) {
+    if (
+        read.kind === "local" &&
+        !read.local.reassigned &&
+        !isChangedLiteral(read.local)
+    ) {
         if (activeSourceLocals.has(read.local)) return UNKNOWN_AT_GENERATION;
         const init = localInitializer(read.local);
         if (!init) return UNKNOWN_AT_GENERATION;
@@ -440,20 +446,8 @@ function closedPropertyOf(
         }
         return undefined;
     }
-    if (
-        read.kind === "call" &&
-        read.callee.kind === "intrinsic" &&
-        read.callee.name === "Object.freeze" &&
-        read.arguments.length === 1 &&
-        !read.arguments[0]!.spread
-    ) {
-        return closedPropertyOf(
-            read.arguments[0]!.value,
-            name,
-            checker,
-            depth + 1,
-        );
-    }
+    const frozen = frozenArgument(read);
+    if (frozen) return closedPropertyOf(frozen, name, checker, depth + 1);
     if (read.kind === "call" && !read.arguments.some((arg) => arg.spread)) {
         const fn = programCallee(read);
         if (!fn || fn.async || fn.generator) return UNKNOWN_AT_GENERATION;
@@ -560,7 +554,11 @@ export function closedGenerationValue(
     const known = generationValue(source);
     if (known !== UNKNOWN_AT_GENERATION) return known;
     const read = unview(source);
-    if (read.kind === "local" && !read.local.reassigned) {
+    if (
+        read.kind === "local" &&
+        !read.local.reassigned &&
+        !isChangedLiteral(read.local)
+    ) {
         const cacheable = !hasPathValues();
         if (cacheable && foldedSourceLocals.has(read.local))
             return foldedSourceLocals.get(read.local)!;
@@ -818,15 +816,8 @@ export function closedGenerationValue(
         }
         return out;
     }
-    if (
-        read.kind === "call" &&
-        read.callee.kind === "intrinsic" &&
-        read.callee.name === "Object.freeze" &&
-        read.arguments.length === 1 &&
-        !read.arguments[0]!.spread
-    ) {
-        return closedGenerationValue(read.arguments[0]!.value, checker);
-    }
+    const frozen = frozenArgument(read);
+    if (frozen) return closedGenerationValue(frozen, checker);
     if (
         read.kind === "call" &&
         read.callee.kind === "intrinsic" &&
