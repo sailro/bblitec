@@ -48,6 +48,76 @@ namespace detail {
 [[nodiscard]] inline Value controller_error_method(const Value& self, Array<Value> arguments);
 [[nodiscard]] inline Value request_init_signal(const Value& self, Array<Value> arguments);
 [[nodiscard]] inline Value request_init_headers(const Value& self, Array<Value> arguments);
+[[nodiscard]] inline Value request_init_method(const Value& self, Array<Value> arguments);
+[[nodiscard]] inline Value request_init_body(const Value& self, Array<Value> arguments);
+[[nodiscard]] inline Value request_init_keepalive(const Value& self, Array<Value> arguments);
+[[nodiscard]] inline Value request_init_credentials(const Value& self, Array<Value> arguments);
+
+/** Append one Blob/BodyInit part's bytes (ArrayBuffer, TypedArray, DataView, Blob, or ToString). */
+inline void append_body_bytes(std::string& out, const Value& part, std::size_t max_bytes,
+                              const char* bound_message) {
+    const auto append = [&](const std::uint8_t* data, std::size_t size) {
+        if (size > max_bytes - out.size())
+            throw std::runtime_error(bound_message);
+        if (size > 0)
+            out.append(reinterpret_cast<const char*>(data), size);
+    };
+    if (const auto* buffer = internal_of<js::ArrayBuffer>(part)) {
+        append(buffer->data(), buffer->byte_length());
+        return;
+    }
+    if (const auto* numbers = typed_values(part)) {
+        std::visit(
+            [&](const auto& values) {
+                const js::ArrayBuffer buffer = values.buffer();
+                append(buffer.data() + values.byte_offset(), values.byte_length());
+            },
+            *numbers);
+        return;
+    }
+    if (const auto* host = internal_of<HostObject>(part)) {
+        if (const auto* blob = host->get_if<js::Blob>()) {
+            append(blob->bytes().data(), blob->bytes().size());
+            return;
+        }
+        if (const auto* view = host->get_if<DataViewState>()) {
+            const js::ArrayBuffer buffer = view->view.buffer();
+            append(buffer.data() + view->view.byte_offset(), view->view.byte_length());
+            return;
+        }
+    }
+    const std::string text = to_string(part);
+    append(reinterpret_cast<const std::uint8_t*>(text.data()), text.size());
+}
+
+/** `HeadersInit` (a Headers object, a sequence of `[name, value]` pairs, or a record). */
+[[nodiscard]] inline pal::HttpHeaders headers_of(const Value& value, std::string_view what) {
+    if (const auto* host = internal_of<HostObject>(value))
+        if (const auto* held = host->get_if<pal::HttpHeaders>())
+            return held->copy();
+    auto headers = pal::HttpHeaders::mutable_list();
+    if (const auto* pairs = value.get_if<Array<Value>>()) {
+        for (const Value& entry : *pairs) {
+            const auto* pair = entry.get_if<Array<Value>>();
+            if (!pair || pair->size() != 2)
+                throw js::NamedError("TypeError",
+                                     std::string(what) + ": invalid Headers sequence entry.");
+            headers.append(to_string((*pair)[0]), to_string((*pair)[1]));
+        }
+        return headers;
+    }
+    if (value.is<ObjectRef>()) {
+        const Value entries = object_entries(value, false);
+        if (const auto* list = entries.get_if<Array<Value>>()) {
+            for (const Value& entry : *list) {
+                if (const auto* pair = entry.get_if<Array<Value>>(); pair && pair->size() == 2)
+                    headers.append(to_string((*pair)[0]), to_string((*pair)[1]));
+            }
+        }
+        return headers;
+    }
+    throw js::NamedError("TypeError", std::string(what) + " called with an invalid HeadersInit.");
+}
 } // namespace detail
 
 inline const Class blob_class{
@@ -90,7 +160,11 @@ inline const Class request_init_class{"RequestInit",
                                       nullptr,
                                       {},
                                       {{"signal", &detail::request_init_signal, nullptr},
-                                       {"headers", &detail::request_init_headers, nullptr}},
+                                       {"headers", &detail::request_init_headers, nullptr},
+                                       {"method", &detail::request_init_method, nullptr},
+                                       {"body", &detail::request_init_body, nullptr},
+                                       {"keepalive", &detail::request_init_keepalive, nullptr},
+                                       {"credentials", &detail::request_init_credentials, nullptr}},
                                       nullptr,
                                       {}};
 inline const Class response_class{"Response",
@@ -112,46 +186,15 @@ inline const Class response_class{"Response",
  * character outside U+0020-U+007E is the empty string, another lowercased.
  */
 [[nodiscard]] inline Value make_blob(const Value& parts, const Value& options) {
-    std::vector<std::uint8_t> bytes;
-    const auto append = [&](const std::uint8_t* data, std::size_t size) {
-        if (size > js::maximum_blob_bytes - bytes.size())
-            throw std::runtime_error("Blob exceeds the native 64 MiB payload bound.");
-        bytes.insert(bytes.end(), data, data + size);
-    };
+    std::string bytes;
     if (!parts.is<Undefined>()) {
         const auto* list = parts.get_if<Array<Value>>();
         if (!list)
             throw js::NamedError("TypeError", "Failed to construct 'Blob': The provided value "
                                               "cannot be converted to a sequence.");
-        for (std::size_t index = 0; index < list->size(); ++index) {
-            const Value& part = (*list)[index];
-            if (const auto* buffer = detail::internal_of<js::ArrayBuffer>(part)) {
-                append(buffer->data(), buffer->byte_length());
-                continue;
-            }
-            if (const auto* numbers = detail::typed_values(part)) {
-                std::visit(
-                    [&](const auto& values) {
-                        const js::ArrayBuffer buffer = values.buffer();
-                        append(buffer.data() + values.byte_offset(), values.byte_length());
-                    },
-                    *numbers);
-                continue;
-            }
-            if (const auto* host = detail::internal_of<HostObject>(part)) {
-                if (const auto* blob = host->get_if<js::Blob>()) {
-                    append(blob->bytes().data(), blob->bytes().size());
-                    continue;
-                }
-                if (const auto* view = host->get_if<DataViewState>()) {
-                    const js::ArrayBuffer buffer = view->view.buffer();
-                    append(buffer.data() + view->view.byte_offset(), view->view.byte_length());
-                    continue;
-                }
-            }
-            const std::string text = to_string(part);
-            append(reinterpret_cast<const std::uint8_t*>(text.data()), text.size());
-        }
+        for (std::size_t index = 0; index < list->size(); ++index)
+            detail::append_body_bytes(bytes, (*list)[index], js::maximum_blob_bytes,
+                                      "Blob exceeds the native 64 MiB payload bound.");
     }
     std::string type;
     if (!is_nullish(options)) {
@@ -160,7 +203,7 @@ inline const Class response_class{"Response",
         if (!given.is<Undefined>())
             type = to_string(given);
     }
-    const std::vector<std::string> whole{std::string(bytes.begin(), bytes.end())};
+    const std::vector<std::string> whole{std::move(bytes)};
     return detail::make_builtin(blob_class, HostObject(js::Blob::from_parts(whole, type)));
 }
 
@@ -193,8 +236,8 @@ inline const Class response_class{"Response",
             init.status = to_number(status);
         if (const Value text = get(options, "statusText"); !text.is<Undefined>())
             init.status_text = to_string(text);
-        if (const Value headers = get(options, "headers"); !headers.is<Undefined>())
-            init.headers = detail::host_of<pal::HttpHeaders>(headers, "Response");
+        if (const Value headers = get(options, "headers"); !is_nullish(headers))
+            init.headers = detail::headers_of(headers, "Response");
     }
     return detail::make_builtin(response_class,
                                 HostObject(pal::make_stream_response(stream, std::move(init))));
@@ -255,7 +298,8 @@ inline const Class response_class{"Response",
 
 /**
  * A fetch's init as the native one: a library's (`request_init_class`), or
- * a record of a `signal` and `headers`; another member is not represented.
+ * a record of `method`, `headers`, `body`, `keepalive`, `credentials` and
+ * `signal`; another member is not represented.
  */
 [[nodiscard]] inline js::Nullable<web_platform::RequestInit> request_init(const Value& init) {
     if (is_nullish(init))
@@ -264,13 +308,25 @@ inline const Class response_class{"Response",
         if (const auto* held = host->get_if<web_platform::RequestInit>())
             return *held;
     web_platform::RequestInit native;
-    for (const char* member : {"method", "body", "credentials", "mode", "cache", "redirect"})
+    for (const char* member : {"mode", "cache", "redirect"})
         if (!get(init, member).is<Undefined>())
             throw Unsupported("A fetch init's " + std::string(member) + " is not represented.");
+    if (const Value method = get(init, "method"); !method.is<Undefined>())
+        native.method = to_string(method);
+    if (const Value body = get(init, "body"); !is_nullish(body)) {
+        std::string payload;
+        detail::append_body_bytes(payload, body, js::maximum_blob_bytes,
+                                  "Fetch body exceeds the native 64 MiB payload bound.");
+        native.body = std::move(payload);
+    }
+    if (const Value keepalive = get(init, "keepalive"); !keepalive.is<Undefined>())
+        native.keepalive = truthy(keepalive);
+    if (const Value credentials = get(init, "credentials"); !credentials.is<Undefined>())
+        native.credentials = to_string(credentials);
     if (const Value signal = get(init, "signal"); !is_nullish(signal))
         native.signal = detail::host_of<js::AbortSignal>(signal, "fetch");
     if (const Value headers = get(init, "headers"); !is_nullish(headers))
-        native.headers = detail::host_of<pal::HttpHeaders>(headers, "fetch");
+        native.headers = detail::headers_of(headers, "fetch");
     return native;
 }
 
@@ -451,6 +507,22 @@ inline Value request_init_signal(const Value& self, Array<Value>) {
 inline Value request_init_headers(const Value& self, Array<Value>) {
     const auto& init = host_of<web_platform::RequestInit>(self, "RequestInit.headers");
     return init.headers ? make_builtin(headers_class, HostObject(*init.headers)) : Value();
+}
+inline Value request_init_method(const Value& self, Array<Value>) {
+    const auto& init = host_of<web_platform::RequestInit>(self, "RequestInit.method");
+    return init.method ? Value(*init.method) : Value();
+}
+inline Value request_init_body(const Value& self, Array<Value>) {
+    const auto& init = host_of<web_platform::RequestInit>(self, "RequestInit.body");
+    return init.body ? Value(*init.body) : Value();
+}
+inline Value request_init_keepalive(const Value& self, Array<Value>) {
+    const auto& init = host_of<web_platform::RequestInit>(self, "RequestInit.keepalive");
+    return Value(init.keepalive);
+}
+inline Value request_init_credentials(const Value& self, Array<Value>) {
+    const auto& init = host_of<web_platform::RequestInit>(self, "RequestInit.credentials");
+    return init.credentials ? Value(*init.credentials) : Value();
 }
 inline Value construct_readable_stream(Array<Value> arguments) {
     return make_readable_stream(argument(arguments, 0));

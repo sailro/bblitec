@@ -4214,44 +4214,104 @@ namespace detail {
     return detail::make_builtin(weak_set_class, Collection(Collection::Kind::weak_set));
 }
 
+namespace detail {
+/**
+ * Dispatches a collection method onto a structural Map/Set/ReadonlyMap/ReadonlySet
+ * object (an ObjectRef without a native Collection slot that defines the method),
+ * returning std::nullopt otherwise so the caller raises the incompatible-receiver TypeError.
+ */
+[[nodiscard]] inline std::optional<Value>
+custom_collection_call(const Value& receiver, const char* method, Array<Value> arguments) {
+    if (!receiver.is<ObjectRef>())
+        return std::nullopt;
+    if (!has_property(receiver, Value(std::string(method))))
+        return std::nullopt;
+    MethodCache cache;
+    return call_method(receiver, method, cache, std::move(arguments));
+}
+} // namespace detail
+
 /** `map.get(key)`. */
 [[nodiscard]] inline Value map_get(const Value& map, const Value& key) {
+    if (auto* held = detail::internal_of<Collection>(map))
+        return held->get(key);
+    if (auto result = detail::custom_collection_call(map, "get", Array<Value>{key}))
+        return *result;
     return detail::receiver_of<Collection>(map, "Map.prototype.get").get(key);
 }
 
 /** `map.set(key, value)`: the map. */
 inline Value map_set(const Value& map, const Value& key, const Value& value) {
+    if (auto* held = detail::internal_of<Collection>(map)) {
+        held->put(key, value);
+        return map;
+    }
+    if (auto result = detail::custom_collection_call(map, "set", Array<Value>{key, value}))
+        return *result;
     detail::receiver_of<Collection>(map, "Map.prototype.set").put(key, value);
     return map;
 }
 
 /** `set.add(value)`: the set. */
 inline Value set_add(const Value& set, const Value& value) {
+    if (auto* held = detail::internal_of<Collection>(set)) {
+        held->put(value, Value());
+        return set;
+    }
+    if (auto result = detail::custom_collection_call(set, "add", Array<Value>{value}))
+        return *result;
     detail::receiver_of<Collection>(set, "Set.prototype.add").put(value, Value());
     return set;
 }
 
 [[nodiscard]] inline bool collection_has(const Value& collection, const Value& key) {
+    if (const auto* held = detail::internal_of<Collection>(collection))
+        return held->has(key);
+    if (auto result = detail::custom_collection_call(collection, "has", Array<Value>{key}))
+        return truthy(*result);
     return detail::receiver_of<Collection>(collection, "has").has(key);
 }
 inline bool collection_delete(const Value& collection, const Value& key) {
+    if (auto* held = detail::internal_of<Collection>(collection))
+        return held->remove(key);
+    if (auto result = detail::custom_collection_call(collection, "delete", Array<Value>{key}))
+        return truthy(*result);
     return detail::receiver_of<Collection>(collection, "delete").remove(key);
 }
 inline void collection_clear(const Value& collection) {
+    if (auto* held = detail::internal_of<Collection>(collection)) {
+        held->clear();
+        return;
+    }
+    if (detail::custom_collection_call(collection, "clear", Array<Value>{}))
+        return;
     detail::receiver_of<Collection>(collection, "clear").clear();
 }
 
-/** `map.forEach(callback)` (value, key, map) and `set.forEach(callback)` (value, value, set). */
-inline void collection_for_each(const Value collection, const Value callback) {
-    IteratorState state(collection, IteratorState::Kind::entries);
-    static_cast<void>(detail::receiver_of<Collection>(collection, "forEach"));
-    while (auto entry = advance(state)) {
-        const auto& pair = *entry->get_if<Array<Value>>();
-        static_cast<void>(call(callback, Value(), Array<Value>{pair[1], pair[0], collection}));
+/** `map.forEach(callback, thisArg)` and `set.forEach(callback, thisArg)`. */
+inline void collection_for_each(const Value collection, const Value callback,
+                                const Value this_arg = Value()) {
+    if (detail::internal_of<Collection>(collection)) {
+        IteratorState state(collection, IteratorState::Kind::entries);
+        while (auto entry = advance(state)) {
+            const auto& pair = *entry->get_if<Array<Value>>();
+            static_cast<void>(call(callback, this_arg, Array<Value>{pair[1], pair[0], collection}));
+        }
+        return;
     }
+    if (detail::custom_collection_call(collection, "forEach", Array<Value>{callback, this_arg}))
+        return;
+    static_cast<void>(detail::receiver_of<Collection>(collection, "forEach"));
 }
 
 [[nodiscard]] inline Value collection_iterator(const Value& collection, IteratorState::Kind kind) {
+    if (detail::internal_of<Collection>(collection))
+        return make_iterator(collection, kind);
+    const char* method = kind == IteratorState::Kind::keys     ? "keys"
+                         : kind == IteratorState::Kind::values ? "values"
+                                                               : "entries";
+    if (auto result = detail::custom_collection_call(collection, method, Array<Value>{}))
+        return *result;
     static_cast<void>(detail::receiver_of<Collection>(collection, "iterator"));
     return make_iterator(collection, kind);
 }
@@ -5018,36 +5078,43 @@ inline Value typed_fill(const Value& typed, double value, double begin, double e
 namespace detail {
 inline Value construct_map(Array<Value> arguments) { return make_map(argument(arguments, 0)); }
 inline Value collection_get_method(const Value& self, Array<Value> arguments) {
-    return map_get(self, argument(arguments, 0));
+    return receiver_of<Collection>(self, "Map.prototype.get").get(argument(arguments, 0));
 }
 inline Value collection_set_method(const Value& self, Array<Value> arguments) {
-    return map_set(self, argument(arguments, 0), argument(arguments, 1));
+    receiver_of<Collection>(self, "Map.prototype.set")
+        .put(argument(arguments, 0), argument(arguments, 1));
+    return self;
 }
 inline Value collection_add_method(const Value& self, Array<Value> arguments) {
-    return set_add(self, argument(arguments, 0));
+    receiver_of<Collection>(self, "Set.prototype.add").put(argument(arguments, 0), Value());
+    return self;
 }
 inline Value collection_has_method(const Value& self, Array<Value> arguments) {
-    return Value(collection_has(self, argument(arguments, 0)));
+    return Value(receiver_of<Collection>(self, "has").has(argument(arguments, 0)));
 }
 inline Value collection_delete_method(const Value& self, Array<Value> arguments) {
-    return Value(collection_delete(self, argument(arguments, 0)));
+    return Value(receiver_of<Collection>(self, "delete").remove(argument(arguments, 0)));
 }
 inline Value collection_clear_method(const Value& self, Array<Value>) {
-    collection_clear(self);
+    receiver_of<Collection>(self, "clear").clear();
     return Value();
 }
 inline Value collection_for_each_method(const Value& self, Array<Value> arguments) {
-    collection_for_each(self, argument(arguments, 0));
+    static_cast<void>(receiver_of<Collection>(self, "forEach"));
+    collection_for_each(self, argument(arguments, 0), argument(arguments, 1));
     return Value();
 }
 inline Value collection_keys_method(const Value& self, Array<Value>) {
-    return collection_iterator(self, IteratorState::Kind::keys);
+    static_cast<void>(receiver_of<Collection>(self, "iterator"));
+    return make_iterator(self, IteratorState::Kind::keys);
 }
 inline Value collection_values_method(const Value& self, Array<Value>) {
-    return collection_iterator(self, IteratorState::Kind::values);
+    static_cast<void>(receiver_of<Collection>(self, "iterator"));
+    return make_iterator(self, IteratorState::Kind::values);
 }
 inline Value collection_entries_method(const Value& self, Array<Value>) {
-    return collection_iterator(self, IteratorState::Kind::entries);
+    static_cast<void>(receiver_of<Collection>(self, "iterator"));
+    return make_iterator(self, IteratorState::Kind::entries);
 }
 inline Value construct_set(Array<Value> arguments) { return make_set(argument(arguments, 0)); }
 inline Value construct_weak_map(Array<Value>) { return make_weak_map(); }

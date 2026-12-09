@@ -5121,7 +5121,7 @@ function collectionRows(): [string, Speller][] {
             ],
             [
                 `${owner}.prototype.forEach`,
-                dynamicFunction("collection_for_each", 1, 1, "void", "value"),
+                dynamicFunction("collection_for_each", 1, 2, "void", "value"),
             ],
             [`${owner}.prototype.keys`, iterator("keys")],
             [`${owner}.prototype.values`, iterator("values")],

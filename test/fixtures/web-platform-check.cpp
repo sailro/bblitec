@@ -5,6 +5,7 @@
 // it prints is one observation the test compares with the web platform's.
 
 #include <bblite/gpu.hpp>
+#include <bblite/ir_web_streams.hpp>
 #include <bblite/js_abort.hpp>
 #include <bblite/pal.hpp>
 #include <bblite/pal_event_loop.hpp>
@@ -137,6 +138,53 @@ js::Promise<js::PromiseVoid> ranges(std::string base, std::vector<std::string>& 
     const auto echoed = co_await web::fetch(base + "/echo", web::RequestInit{{}, sent, "include"});
     const auto echo = co_await web::response_array_buffer(echoed);
     lines.push_back("echo " + std::string(echo.data(), echo.data() + echo.byte_length()));
+    {
+        web::RequestInit post_init;
+        post_init.method = "POST";
+        post_init.headers = web::make_headers();
+        post_init.headers->set("content-type", "application/json");
+        post_init.body = "{\"ok\":true}";
+        post_init.keepalive = true;
+        const auto posted = co_await web::fetch(base + "/submit", post_init);
+        const auto post_body = co_await web::response_array_buffer(posted);
+        lines.push_back("post " +
+                        std::string(post_body.data(), post_body.data() + post_body.byte_length()));
+    }
+    {
+        const auto def = [](const ir::Value& object, const char* key, ir::Value value) {
+            ir::PropertyCache cache;
+            ir::define(object, key, std::move(value), cache);
+        };
+        auto headers_record = ir::make_literal();
+        def(headers_record, "content-type", ir::Value(std::string("application/json")));
+        auto init_object = ir::make_literal();
+        def(init_object, "method", ir::Value(std::string("POST")));
+        def(init_object, "headers", headers_record);
+        def(init_object, "body", ir::Value(std::string("{\"from\":\"ir\"}")));
+        def(init_object, "keepalive", ir::Value(true));
+        def(init_object, "credentials", ir::Value(std::string("omit")));
+        const ir::Value fetch_fn = ir::fetch_function_value();
+        const ir::Value response_promise = ir::call(
+            fetch_fn, ir::Value(), js::Array<ir::Value>{ir::Value(base + "/submit"), init_object});
+        const ir::Value response = co_await ir::awaited(response_promise);
+        const ir::Value text_promise = ir::response_text(response);
+        const ir::Value text = co_await ir::awaited(text_promise);
+        lines.push_back("ir-post " + ir::to_string(text));
+        auto refused_member = [&](const char* member) {
+            auto bad = ir::make_literal();
+            ir::PropertyCache bad_cache;
+            ir::define(bad, member, ir::Value(std::string("x")), bad_cache);
+            try {
+                static_cast<void>(ir::request_init(bad));
+                return 0;
+            } catch (const ir::Unsupported&) {
+                return 1;
+            }
+        };
+        lines.push_back("ir-init-refused mode=" + std::to_string(refused_member("mode")) +
+                        " cache=" + std::to_string(refused_member("cache")) +
+                        " redirect=" + std::to_string(refused_member("redirect")));
+    }
     static const std::string key = base + "/packaged.bin";
     static const std::array<pal::PackagedFetchEntry, 1> entries{
         pal::PackagedFetchEntry{key, key, "packaged.bin"}};

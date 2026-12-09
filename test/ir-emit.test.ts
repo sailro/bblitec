@@ -2012,3 +2012,91 @@ console.log(check(2, 2, false, true));
     assert.match(cpp, /if \(t3 == 1\.0\) t4 = 0;/);
     return expectNodeOutput(t, "precedence", cpp, source);
 });
+
+test("structural ReadonlyMap and ReadonlySet views dispatch methods as Node does", (t) => {
+    const source = `
+const backing = new Map<string, number[]>([["a", [1, 2]], ["b", [3]]]);
+const viewEntries = function* (): IterableIterator<[string, readonly number[]]> {
+    for (const [k, v] of backing) yield [k, Object.freeze([...v])];
+};
+const viewValues = function* (): IterableIterator<readonly number[]> {
+    for (const v of backing.values()) yield Object.freeze([...v]);
+};
+const mapView = Object.freeze({
+    get size() { return backing.size; },
+    get(key: string) {
+        const list = backing.get(key);
+        return list ? Object.freeze([...list]) : undefined;
+    },
+    has(key: string) { return backing.has(key); },
+    keys() { return backing.keys(); },
+    values: viewValues,
+    entries: viewEntries,
+    forEach(
+        cb: (value: readonly number[], key: string, map: ReadonlyMap<string, readonly number[]>) => void,
+        thisArg?: unknown,
+    ) {
+        for (const [k, v] of viewEntries()) cb.call(thisArg, v, k, mapView);
+    },
+    [Symbol.iterator]: viewEntries,
+}) as ReadonlyMap<string, readonly number[]>;
+
+class CustomSetView {
+    readonly #items: string[];
+    constructor(items: string[]) { this.#items = items; }
+    get size() { return this.#items.length; }
+    has(value: string) { return this.#items.includes(value); }
+    *keys(): SetIterator<string> { for (const x of this.#items) yield x; }
+    *values(): SetIterator<string> { for (const x of this.#items) yield x; }
+    *entries(): SetIterator<[string, string]> { for (const x of this.#items) yield [x, x]; }
+    forEach(cb: (value: string, key: string, set: ReadonlySet<string>) => void, thisArg?: unknown) {
+        for (const x of this.#items) cb.call(thisArg, x, x, this as unknown as ReadonlySet<string>);
+    }
+}
+
+const setView = new CustomSetView(["x", "y"]) as unknown as ReadonlySet<string>;
+console.log(
+    mapView.size,
+    mapView.has("a"),
+    mapView.has("z"),
+    mapView.get("a")?.join(","),
+    mapView.get("z"),
+    [...mapView.keys()].join("|"),
+    [...mapView.values()].map((v) => v.join("+")).join("|"),
+    [...mapView.entries()].map(([k, v]) => k + ":" + v.length).join("|"),
+    [...mapView].map(([k, v]) => k + "=" + v[0]).join("|"),
+);
+const log: string[] = [];
+const ctx = { tag: "ctx" };
+mapView.forEach(function (this: { tag: string }, v, k) {
+    log.push(this.tag + ":" + k + ":" + v.length);
+}, ctx);
+const real = new Map<string, number>([["m", 7]]);
+real.forEach(function (this: { tag: string }, v, k) {
+    log.push(this.tag + ":" + k + "=" + v);
+}, ctx);
+console.log(log.join(","));
+console.log(
+    setView.size,
+    setView.has("x"),
+    setView.has("w"),
+    [...setView.keys()].join(","),
+    [...setView.values()].join(","),
+    [...setView.entries()].map(([a, b]) => a + "/" + b).join(","),
+);
+const setLog: string[] = [];
+setView.forEach((v, k) => setLog.push(k + ":" + v));
+console.log(setLog.join(","));
+try {
+    const fn = backing.get;
+    fn.call({} as Map<string, number[]>, "a");
+    console.log("brand-missed");
+} catch (error) {
+    console.log("brand", (error as Error).name);
+}
+`;
+    const { cpp } = compileIrSource(source, {
+        fileName: "structural-collections.ts",
+    });
+    return expectNodeOutput(t, "structural-collections", cpp, source);
+});

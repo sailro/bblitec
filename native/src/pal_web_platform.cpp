@@ -64,8 +64,15 @@ Response response_of(const pal::HttpResponse& response) {
 js::Promise<pal::HttpResponse> fetch_response(std::string url,
                                               const js::Nullable<RequestInit>& init) {
     pal::HttpRequest request;
-    if (init && init->headers)
-        request.headers = init->headers->entries();
+    if (init) {
+        if (init->method && !init->method->empty())
+            request.method = *init->method;
+        if (init->headers)
+            request.headers = init->headers->entries();
+        if (init->body)
+            request.body = *init->body;
+        request.keepalive = init->keepalive;
+    }
     return pal::fetch_deployed(std::move(url), std::move(request),
                                init ? init->signal : js::AbortSignal{});
 }
