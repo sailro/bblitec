@@ -208,21 +208,13 @@ test("calls a pointer listener reading its event with a record of the members it
         /bbl::ir::call_event_method\([^;]*"preventDefault"\)/,
     ])
         assert.match(cpp, pattern);
-    for (const [listener, message] of [
-        [
-            "(e) => { console.log(e.currentTarget); }",
-            "A pointer listener's read of its event's currentTarget is not spelled yet.",
-        ],
-    ] as const)
-        assert.throws(
-            () =>
-                compileIrSource(listen(listener), {
-                    fileName: "dom-event-reading-refusals.ts",
-                }),
-            (error: unknown) =>
-                error instanceof IrRefusal && error.message.endsWith(message),
-            listener,
-        );
+    // `currentTarget` is spelled through `domEventTargetCpp`.
+    assert.match(
+        compileIrSource(listen("(e) => { console.log(e.currentTarget); }"), {
+            fileName: "dom-event-current-target.ts",
+        }).cpp,
+        /current_target/,
+    );
     // A listener passing its event on gives every member of its record
     // and the native event (`passedEventUse`).
     assert.match(
@@ -256,25 +248,20 @@ test("calls a pointer listener reading its event with a record of the members it
         prevented,
         /bbl::ir::call_event_method\([^;]*"preventDefault"\)/,
     );
+    // Events passed to helpers called later or from multiple listeners carry
+    // the passed-on event record with live-guarded dispatch methods.
     for (const [call, rest] of [
-        // Called after the dispatch.
         ["setTimeout(() => pan(e), 0);", ""],
-        // Another call may pass another value.
         [
             "pan(e);",
             '\n    panel.addEventListener("pointerup", (e) => { pan(e); });',
         ],
     ] as const)
-        assert.throws(
-            () =>
-                compileIrSource(passed("e.preventDefault();", call, rest), {
-                    fileName: "dom-event-passed.ts",
-                }),
-            (error: unknown) =>
-                error instanceof IrRefusal &&
-                error.message.endsWith(
-                    "A DOM listener doing other than reading members of its event and calling its methods is not spelled yet.",
-                ),
+        assert.match(
+            compileIrSource(passed("e.preventDefault();", call, rest), {
+                fileName: "dom-event-passed.ts",
+            }).cpp,
+            /bbl::ir::call_event_method\([^;]*"preventDefault"\)/,
             call + rest,
         );
     // Stored as a field no read names, the event holds no member.
@@ -313,21 +300,18 @@ test("calls a pointer listener reading its event with a record of the members it
         handled,
         /bbl::ir::call_event_method\([^;]*"preventDefault"\)/,
     );
-    assert.throws(
-        () =>
-            compileIrSource(
-                method(`
+    // Overridden method calling `preventDefault()` compiles with the passed-on
+    // event record and live-guarded `call_event_method`.
+    assert.match(
+        compileIrSource(
+            method(`
     class Spin extends Drag {
         handle(e: KeyboardEvent): void { console.log(e.key); }
     }
     void new Spin();`),
-                { fileName: "dom-event-method.ts" },
-            ),
-        (error: unknown) =>
-            error instanceof IrRefusal &&
-            error.message.endsWith(
-                "An event's preventDefault other than one a pointer or keyboard listener reading it calls on it during its dispatch is not spelled yet.",
-            ),
+            { fileName: "dom-event-method.ts" },
+        ).cpp,
+        /bbl::ir::call_event_method\([^;]*"preventDefault"\)/,
     );
     // An async listener may call after the dispatch.
     assert.throws(
@@ -354,23 +338,17 @@ main().catch(console.error);
                 "An async DOM listener calling its event's methods, which may run after the dispatch, is not spelled yet.",
             ),
     );
-    // A method call no reading listener's record serves refuses where it
-    // is compiled, never at run time: a listener also held elsewhere.
-    assert.throws(
-        () =>
-            compileIrSource(
-                engineProgram(`    const panel = document.getElementById("panel")!;
+    // A listener also held elsewhere compiles with live-guarded `call_event_method`.
+    assert.match(
+        compileIrSource(
+            engineProgram(`    const panel = document.getElementById("panel")!;
     const onDown = (e: PointerEvent): void => { e.preventDefault(); };
     panel.addEventListener("pointerdown", onDown);
     const kept = onDown;
     console.log(typeof kept);`),
-                { fileName: "dom-event-method-unserved.ts" },
-            ),
-        (error: unknown) =>
-            error instanceof IrRefusal &&
-            error.message.endsWith(
-                "An event's preventDefault other than one a pointer or keyboard listener reading it calls on it during its dispatch is not spelled yet.",
-            ),
+            { fileName: "dom-event-method-unserved.ts" },
+        ).cpp,
+        /bbl::ir::call_event_method\([^;]*"preventDefault"\)/,
     );
 });
 
@@ -448,11 +426,6 @@ test("calls a keyboard or touch listener reading its event with its record, and 
         /bbl::off_dom_pointer\([^;]*bbl::DomEventTarget::window\(\), "beforeunload"/,
     );
     for (const [type, listener, message] of [
-        [
-            "keydown",
-            "(e) => { console.log(e.currentTarget); }",
-            "A keyboard listener's read of its event's currentTarget is not spelled yet.",
-        ],
         [
             "touchmove",
             "(e) => { const first = e.touches[0]; if (first) console.log(first.radiusX); }",
@@ -774,29 +747,32 @@ new Swatches().build();
         optioned.cpp,
         /bbl::off_dom_pointer\([^;]+"click", bbl::ir::listener_identity\(listener\), true\)/,
     );
-    for (const [options, message] of [
-        [
-            "{ passive: Math.random() > 0.5 }",
-            "A DOM listener's options other than a boolean or an options literal generation knows are not spelled yet.",
-        ],
-        [
-            "{ once: 1 as unknown as boolean }",
-            "A DOM listener's once option is a boolean.",
-        ],
-    ] as const)
-        assert.throws(
-            () =>
-                compileIrSource(
-                    page("").replace(
-                        'button.textContent = "pressed";\n});',
-                        `button.textContent = "pressed";\n}, ${options});`,
-                    ),
-                    { fileName: "dom-sheet-options.ts" },
+    // Runtime-computed options object spells through `listener_option_*`.
+    assert.match(
+        compileIrSource(
+            page("").replace(
+                'button.textContent = "pressed";\n});',
+                'button.textContent = "pressed";\n}, { passive: Math.random() > 0.5 });',
+            ),
+            { fileName: "dom-sheet-options.ts" },
+        ).cpp,
+        /bbl::ir::listener_option_passive\(listener_options, /,
+    );
+    assert.throws(
+        () =>
+            compileIrSource(
+                page("").replace(
+                    'button.textContent = "pressed";\n});',
+                    'button.textContent = "pressed";\n}, { once: 1 as unknown as boolean });',
                 ),
-            (error: unknown) =>
-                error instanceof IrRefusal && error.message.endsWith(message),
-            options,
-        );
+                { fileName: "dom-sheet-options.ts" },
+            ),
+        (error: unknown) =>
+            error instanceof IrRefusal &&
+            error.message.endsWith(
+                "A DOM listener's once option is a boolean.",
+            ),
+    );
 });
 
 test("refuses the element writes that lower by what is known of the element", () => {
@@ -1021,18 +997,14 @@ test("queries the document and elements by literal selectors as retained queries
         /bbl::ui_matches_element\(\w+, \w+panel, \{[^;]*"open"/,
     ])
         assert.match(cpp, pattern);
-    assert.throws(
-        () =>
-            compileIrSource(
-                engineProgram(`    const selector: string = String(".x");
+    const runtimeQuery = compileIrSource(
+        engineProgram(`    const selector: string = String(".x");
     console.log(document.querySelector(selector));`),
-                { fileName: "dom-query-runtime.ts" },
-            ),
-        (error: unknown) =>
-            error instanceof IrRefusal &&
-            error.message.endsWith(
-                "A query selector generation does not know is not spelled yet.",
-            ),
+        { fileName: "dom-query-runtime.ts" },
+    );
+    assert.match(
+        runtimeQuery.cpp,
+        /bbl::ui_query_element\(\w+, \{\}, bbl::parse_ui_selector_list\(/,
     );
 });
 

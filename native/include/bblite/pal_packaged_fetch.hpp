@@ -14,7 +14,7 @@ js::Promise<HttpResponse> fetch_packaged(const std::string& key,
                                          const std::array<PackagedFetchEntry, Count>& entries) {
     try {
         for (const auto& entry : entries)
-            if (entry.key == key)
+            if (entry.key == key || entry.url == key)
                 return entry.output.empty()
                            ? fetch_not_packaged(std::string(entry.url))
                            : fetch_packaged(std::string(entry.url),

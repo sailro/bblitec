@@ -1990,6 +1990,7 @@ export type ValueKind =
     // engine record; `audio-context` is the `BaseAudioContext` it hands
     // back, which every reached demo builds its own graph on.
     | "audio-engine"
+    | "audio-engine-media-stream"
     | "audio-source"
     | "static-sound"
     | "audio-bus"

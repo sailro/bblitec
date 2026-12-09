@@ -698,7 +698,11 @@ export type Reached =
 export const THIN_INSTANCE_OPERATIONS: ReadonlySet<string> = new Set([
     "setThinInstances",
     "setThinInstanceColors",
+    "setThinInstanceColor",
     "setThinInstanceCount",
+    "setThinInstanceDrawCount",
+    "enableThinInstanceDynamicDrawCount",
+    "setThinInstanceCullBoundsPad",
     "setThinInstanceMatrix",
     "flushThinInstances",
     "enableThinInstanceGpuCulling",
@@ -782,6 +786,7 @@ export const SHADER_MATERIAL_OPTIONS_REACHED: readonly string[] = [
     "defines",
     "needAlphaBlending",
     "blendMode",
+    "blend",
     "needAlphaTesting",
     "backFaceCulling",
     "depthWrite",
@@ -1186,6 +1191,7 @@ export function ssaoReachedRecord(
  */
 export interface IrEngineCreation extends EngineCreationOptions {
     readonly limitsAtRunTime?: readonly string[];
+    readonly samplesAtRunTime?: true;
 }
 
 /** A storage buffer's data: a byte length, or a typed array of an engine operation's element. */
@@ -1716,6 +1722,7 @@ export class ReachState {
     >;
     /** The strings an expression may be (`stringAlternatives`), made once. */
     alternatives: ReturnType<typeof stringAlternatives> | undefined;
+    urlAlternatives: ReturnType<typeof stringAlternatives> | undefined;
     /** The calls an await takes whole, found once. */
     awaited: Set<IrExpression> | undefined;
     /** Whether the program calls an engine operation making a mesh of its own. */
@@ -2160,6 +2167,7 @@ export class ReachState {
             { index: number; node: ts.Node; runs: Set<string | undefined> }
         >();
         this.alternatives = undefined;
+        this.urlAlternatives = undefined;
         this.awaited = undefined;
         this.ownMeshes = undefined;
         this.depth = undefined;
@@ -2759,7 +2767,9 @@ export function recordEngineMsaaSamples(
     if (read.name !== ENGINE_MEMBER_DISPATCH.msaaSamples) return;
     let samples: 1 | 4 | undefined;
     if (owner?.kind === "engine") {
-        samples = owner.samples ?? 4;
+        samples =
+            owner.samples ??
+            (state.engineCreation?.samplesAtRunTime ? undefined : 4);
     } else if (engineHandleKind(read.object.type) === "engine") {
         const known = generationValue(read);
         if (known === 1 || known === 4) samples = known;

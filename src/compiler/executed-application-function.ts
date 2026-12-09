@@ -142,6 +142,11 @@ export interface ExecutedFunctionContext {
             readonly message: string;
         }
     >;
+    /**
+     * Live stand-in arguments passed directly into the realm without a JSON
+     * round trip (e.g. a collector object or callback model), by parameter index.
+     */
+    readonly standInArguments?: ReadonlyMap<number, unknown>;
 }
 
 /**
@@ -336,7 +341,7 @@ function runApplicationFunction(
         realm,
     );
     const freeze: unknown = vm.runInContext(
-        "(function freeze(value) { if (typeof value === 'object' && value !== null) { Object.freeze(value); for (const key of Object.keys(value)) freeze(value[key]); } return value; })",
+        "(function freeze(value) { if (typeof value === 'object' && value !== null) { Object.freeze(value); for (const key of Object.keys(value)) { const desc = Object.getOwnPropertyDescriptor(value, key); if (!desc || !desc.get) freeze(value[key]); } } return value; })",
         realm,
     );
     if (
@@ -356,9 +361,9 @@ function runApplicationFunction(
         value: ExecutedArgument | undefined,
         index: number,
     ): unknown => {
-        const crossed: unknown = context.readOnlyArguments
-            ? Reflect.apply(freeze, undefined, [inRealm(value)])
-            : inRealm(value);
+        if (context.standInArguments?.has(index))
+            return context.standInArguments.get(index);
+        const crossed: unknown = inRealm(value);
         const numbers = context.unreadNumbers?.get(index);
         if (numbers)
             for (const lane of numbers.lanes)
@@ -367,7 +372,9 @@ function runApplicationFunction(
                     lane,
                     numbers.message,
                 ]);
-        return crossed;
+        return context.readOnlyArguments
+            ? Reflect.apply(freeze, undefined, [crossed])
+            : crossed;
     };
     let result: unknown;
     try {
@@ -425,6 +432,20 @@ function runApplicationFunction(
         isPlain: (value) => Reflect.apply(plain, undefined, [value]) === true,
         parse: (text): unknown => Reflect.apply(parse, undefined, [text]),
     };
+}
+
+/**
+ * Runs an application function in its closed generation realm and returns the
+ * raw settled result without requiring it to be plain JSON (for callers that
+ * inspect structured objects or side-effects on stand-in arguments).
+ */
+export function runApplicationModel(
+    context: ExecutedFunctionContext,
+    target: ExecutedTarget,
+    args: readonly (ExecutedArgument | undefined)[],
+    label: string,
+): ExecutedResult {
+    return runApplicationFunction(context, target, args, label);
 }
 
 /**

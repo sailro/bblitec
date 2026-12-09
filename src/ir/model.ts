@@ -32,7 +32,7 @@ export interface IrProgram {
     functions: readonly IrFunction[];
     readonly classes: readonly IrClass[];
     /** Every object layout a creation site defines: literals, classes, closures' environments. */
-    readonly layouts: readonly IrLayout[];
+    layouts: IrLayout[];
     /**
      * The browser expressions the frontend lowered to nothing (an erased
      * browser helper's call, its result's method calls), which the
@@ -836,6 +836,8 @@ export interface IrNativeStruct {
          * none, which no store gives, stands for not set (a spread skips it).
          */
         readonly unset?: true;
+        /** Whether no literal, store or spread ever writes the field (always undefined). */
+        readonly neverSet?: true;
     }[];
     /** A tuple's (its fields its indices): the length its literals share. */
     readonly length?: number;

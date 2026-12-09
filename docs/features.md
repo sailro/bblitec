@@ -26,7 +26,7 @@ Rules:
 - **Evaluation order**: operands evaluate left to right; any operand a later one may mutate spills to a temporary first.
 - **Generation folds**: `const` literals, settled conditionals, inlined helper arguments, and generation-evaluated module constants fold at generation; folds reaching host APIs, clock, `Math.random`, or locale refuse.
 - **Engine expando properties**: properties undeclared by a material, mesh, or transform node's pinned type are stored per object identity in its engine (absent until written; supports read, write, `in`, `delete`).
-- **Module metadata**: `import.meta.url` is the package public root (`new URL(path, import.meta.url)` names a packaged file); `import.meta.env` refuses.
+- **Module metadata**: `import.meta.url` is the package public root (`new URL(path, import.meta.url)` names a packaged file); `import.meta.env` holds production values (`BASE_URL: "/"`, `MODE: "production"`, `PROD: true`, `DEV: false`, `SSR: false`; other keys `undefined`); `import.meta.hot` is `undefined`.
 - **Scheduling**: without a realm, timers and microtasks need no engine; RAF requires a Window repaint source.
 - **Refusals**: unsupported constructs refuse at their site; list an entry's refusals with [`tools/ir-inventory.mjs`](development.md#sizing-a-capability-before-implementing-it).
 

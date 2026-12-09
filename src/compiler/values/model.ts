@@ -83,16 +83,26 @@ export function isPbrMaterialValue(value: {
     );
 }
 
-/** `isPbrMaterial(material)` where generation knows the material's family; undefined where it does not. */
-export function knownPbrMaterial(value: {
+/** The material family generation knows for a material value, or undefined where it does not. */
+export type MaterialFamily = "pbr" | "standard" | "shader" | "node";
+
+export function knownMaterialFamily(value: {
     readonly scenePbrMaterialIndex?: number | undefined;
     readonly assetPbrMaterial?: true | undefined;
     readonly standardMaterial?: unknown;
-}): boolean | undefined {
-    if (isPbrMaterialValue(value)) return true;
-    return value.standardMaterial ? false : undefined;
+    readonly nodeMaterialIndex?: number | undefined;
+    readonly shaderVariant?: string | undefined;
+    readonly sceneShaderVariant?: string | undefined;
+    readonly possibleSceneShaderVariants?: readonly string[] | undefined;
+}): MaterialFamily | undefined {
+    if (isPbrMaterialValue(value)) return "pbr";
+    if (value.standardMaterial) return "standard";
+    if (value.nodeMaterialIndex !== undefined) return "node";
+    if (
+        value.shaderVariant !== undefined ||
+        value.sceneShaderVariant !== undefined ||
+        (value.possibleSceneShaderVariants?.length ?? 0) > 0
+    )
+        return "shader";
+    return undefined;
 }
-
-/** Why `isPbrMaterial` of a material generation does not know the family of refuses. */
-export const UNKNOWN_MATERIAL_FAMILY =
-    "isPbrMaterial requires a material whose family is known at generation.";

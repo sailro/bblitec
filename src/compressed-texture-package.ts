@@ -77,3 +77,17 @@ export function isKtx2(bytes: Uint8Array): boolean {
         ktx2Identifier.every((value, index) => bytes[index] === value)
     );
 }
+
+/**
+ * Pixel dimensions (`pixelWidth`, `pixelHeight`) read from a KTX 2.0 header
+ * (Khronos KTX File Format 2.0, section 3.1: uint32 LE at byte offsets 20 and 24).
+ */
+export function ktx2Dimensions(
+    bytes: Uint8Array,
+): { readonly width: number; readonly height: number } | undefined {
+    if (!isKtx2(bytes) || bytes.length < 28) return undefined;
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const width = view.getUint32(20, true);
+    const height = view.getUint32(24, true);
+    return width > 0 && height > 0 ? { width, height } : undefined;
+}

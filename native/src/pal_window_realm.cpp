@@ -1413,6 +1413,44 @@ namespace {
 enum class DocumentPublication { post, await_display, render, query };
 
 /** Publish the document's changes, stamped with the realm's fixed capture time. */
+void apply_host_layout(WindowDocument& doc, const std::shared_ptr<const LayoutSnapshot>& layout) {
+    if (doc.layout == layout || !layout)
+        return;
+    doc.layout = layout;
+    for (std::size_t index = 0;
+         index < layout->elements.size() && index < doc.engine.ui_elements.size(); ++index) {
+        const auto& laid = layout->elements[index];
+        auto& record = doc.engine.ui_elements[index];
+        record.client_rect = laid.rectangle;
+        record.content_box = laid.content_box;
+        record.computed_style = laid.style;
+        for (auto* lengths : {&record.computed_style.padding, &record.computed_style.border_width})
+            for (double& length : *lengths)
+                length /= layout->pixel_ratio;
+    }
+    for (const auto& [index, canvas] : doc.canvases) {
+        if (index >= layout->elements.size())
+            continue;
+        const auto& box = layout->elements[index].rectangle;
+        const auto target = doc.input_targets.find(index);
+        const auto engine =
+            target != doc.input_targets.end() ? target->second.engine.lock() : nullptr;
+        if (engine) {
+            if (target->second.engine_canvas) {
+                engine->canvas_client_width = box.width / layout->pixel_ratio;
+                engine->canvas_client_height = box.height / layout->pixel_ratio;
+                // Keep the engine canvas backing store and `canvas.width`/`height`
+                // synchronized immediately so DOM `resize` listeners observe the new size.
+                if (engine->resize_surface)
+                    engine->resize_surface(*engine);
+            }
+        } else if (box.width > 0 && box.height > 0) {
+            canvas->resize_layout(static_cast<std::uint32_t>(std::round(box.width)),
+                                  static_cast<std::uint32_t>(std::round(box.height)));
+        }
+    }
+}
+
 void publish_window_document(DocumentPublication mode) {
     auto& doc = current_document();
     auto& host = *doc.host;
@@ -1487,40 +1525,7 @@ void publish_window_document(DocumentPublication mode) {
     }
     const auto layout = host.layout;
     lock.unlock();
-    if (doc.layout != layout && layout) {
-        doc.layout = layout;
-        for (std::size_t index = 0;
-             index < layout->elements.size() && index < doc.engine.ui_elements.size(); ++index) {
-            const auto& laid = layout->elements[index];
-            auto& record = doc.engine.ui_elements[index];
-            record.client_rect = laid.rectangle;
-            record.content_box = laid.content_box;
-            record.computed_style = laid.style;
-            for (auto* lengths :
-                 {&record.computed_style.padding, &record.computed_style.border_width})
-                for (double& length : *lengths)
-                    length /= layout->pixel_ratio;
-        }
-        for (const auto& [index, canvas] : doc.canvases) {
-            if (index >= layout->elements.size())
-                continue;
-            const auto& box = layout->elements[index].rectangle;
-            const auto target = doc.input_targets.find(index);
-            const auto engine =
-                target != doc.input_targets.end() ? target->second.engine.lock() : nullptr;
-            if (engine) {
-                // The engine's next frame head resizes its backing store
-                // from its own canvas's client box (`resizeSurface`).
-                if (target->second.engine_canvas) {
-                    engine->canvas_client_width = box.width / layout->pixel_ratio;
-                    engine->canvas_client_height = box.height / layout->pixel_ratio;
-                }
-            } else if (box.width > 0 && box.height > 0) {
-                canvas->resize_layout(static_cast<std::uint32_t>(std::round(box.width)),
-                                      static_cast<std::uint32_t>(std::round(box.height)));
-            }
-        }
-    }
+    apply_host_layout(doc, layout);
 }
 
 /**
@@ -1912,6 +1917,9 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                             return;
                         }
                         if (const auto* event = dynamic_cast<WindowDomEvent*>(packet.get())) {
+                            // Adopt any newer display layout (and resize engine backing stores)
+                            // before DOM listeners such as `window` `resize` read canvas sizes.
+                            apply_host_layout(current_document(), window_host_layout());
                             event->batch->dispatch(window_document_engine(),
                                                    [](auto& callback, const auto& payload) {
                                                        EventLoop::current().dispatch_callback(

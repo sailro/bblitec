@@ -361,7 +361,22 @@ export function createRepresentationResolver(
         );
     };
 
+    const representationCache = new Map<IrStored, IrRepresentation>();
+    const uncheckedCache = new Map<IrExpression, boolean>();
+    const clearRepresentationMemo = (): void => {
+        representationCache.clear();
+        uncheckedCache.clear();
+    };
+
     const representation = (value: IrStored): IrRepresentation => {
+        const cached = representationCache.get(value);
+        if (cached !== undefined) return cached;
+        const result = computeRepresentation(value);
+        representationCache.set(value, result);
+        return result;
+    };
+
+    const computeRepresentation = (value: IrStored): IrRepresentation => {
         if ("body" in value) {
             const result = representationOf(
                 checker,
@@ -567,6 +582,14 @@ export function createRepresentationResolver(
      * value is never held unboxed.
      */
     const mayBeUnchecked = (value: IrExpression): boolean => {
+        const cached = uncheckedCache.get(value);
+        if (cached !== undefined) return cached;
+        const result = computeMayBeUnchecked(value);
+        uncheckedCache.set(value, result);
+        return result;
+    };
+
+    const computeMayBeUnchecked = (value: IrExpression): boolean => {
         // What a part passes on: a value that may be unchecked, whatever its
         // type (`last && same(last)` returns an absent `last`), or one held
         // dynamic though its checked type is unboxed.
@@ -738,6 +761,7 @@ export function createRepresentationResolver(
         uncheckedFields.clear();
         resultUnchecked.clear();
         resultDynamicHandle.clear();
+        clearRepresentationMemo();
         for (let changed = true; changed;) {
             changed = false;
             for (const [local, value] of stores) {
@@ -777,6 +801,7 @@ export function createRepresentationResolver(
                             ) && mayBeUnchecked(value)
                 ) {
                     unchecked.add(local);
+                    clearRepresentationMemo();
                     changed = true;
                 }
             }
@@ -788,6 +813,7 @@ export function createRepresentationResolver(
                     representation(value).kind === "dynamic"
                 ) {
                     uncheckedFields.add(name);
+                    clearRepresentationMemo();
                     changed = true;
                 }
         }

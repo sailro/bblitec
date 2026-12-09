@@ -40,6 +40,8 @@ export function isOpaqueEngineObject(
 }
 
 export function isPinnedType(type: ts.Type, names: readonly string[]): boolean {
+    if (type.isIntersection())
+        return type.types.some((member) => isPinnedType(member, names));
     return [type.aliasSymbol, type.symbol].some(
         (symbol) =>
             symbol !== undefined &&

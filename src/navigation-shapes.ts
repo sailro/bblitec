@@ -26,12 +26,29 @@ export const NAVIGATION_CPP = {
         parameters: string,
     ): string =>
         `bbl::upstream::create_nav_mesh(${engine}, ${plugin}, std::vector<${handleCppType("mesh")}>{${meshes.join(", ")}}, ${parameters})`,
+    navMeshFromSources: (
+        plugin: string,
+        sources: string,
+        parametersAndFlag: string,
+    ): string =>
+        `bbl::upstream::create_nav_mesh_from_sources(${plugin}, ${sources}, ${parametersAndFlag})`,
     debugGeometry: (plugin: string): string =>
         `bbl::upstream::create_debug_nav_mesh_geometry(${plugin})`,
     raycast: (plugin: string, start: string, end: string): string =>
         `bbl::upstream::nav_raycast(${plugin}, ${start}, ${end})`,
     closestPoint: (plugin: string, position: string): string =>
         `bbl::upstream::nav_closest_point(${plugin}, ${position})`,
+    closestPointWithinInto: (
+        plugin: string,
+        position: string,
+        halfExtents: string,
+        out: string,
+    ): string =>
+        `[&](const bbl::ir::Value& out_val) -> bool { bbl::Vec3d out_vec{}; if (!bbl::upstream::nav_closest_point_within_into(${plugin}, ${position}, ${halfExtents}, out_vec)) return false; bbl::ir::set_vec3(out_val, out_vec.x, out_vec.y, out_vec.z); return true; }(${out})`,
+    rayBlockedFast: (plugin: string, start: string, end: string): string =>
+        `bbl::upstream::nav_ray_blocked_fast(${plugin}, ${start}, ${end})`,
+    disposePlugin: (plugin: string): string =>
+        `bbl::upstream::dispose_navigation_plugin(${plugin})`,
     crowd: (
         plugin: string,
         maxAgents: string,

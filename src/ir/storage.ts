@@ -102,20 +102,33 @@ export function analyzeStorage(
         bakedVideos,
     );
 
+    // Pre-index group members once to avoid O(N^2) scans over layouts and groups.
+    const arraySitesByGroup = new Map<Allocation, ArraySite[]>();
+    for (const [member, group] of natives.groups) {
+        if (!isArraySite(member)) continue;
+        let list = arraySitesByGroup.get(group);
+        if (!list) arraySitesByGroup.set(group, (list = []));
+        list.push(member);
+    }
+    const layoutsByGroup = new Map<Allocation, IrLayout[]>();
+    for (const layout of program.layouts) {
+        const group = natives.groups.get(layout);
+        if (!group) continue;
+        let list = layoutsByGroup.get(group);
+        if (!list) layoutsByGroup.set(group, (list = []));
+        list.push(layout);
+    }
+
     // A tuple struct's length, its literals' own where they share one.
     const tupleLengths = new Map<number, number>();
     for (const [root, layout] of natives.tuples) {
         const sizes = new Set(
-            [...natives.groups]
-                .filter(
-                    ([member, group]) => group === root && isArraySite(member),
-                )
-                .map(([member]) => {
-                    const node = (member as ArraySite).node;
-                    return ts.isArrayLiteralExpression(node)
-                        ? node.elements.length
-                        : layout.fields.length;
-                }),
+            (arraySitesByGroup.get(root) ?? []).map((member) => {
+                const node = member.node;
+                return ts.isArrayLiteralExpression(node)
+                    ? node.elements.length
+                    : layout.fields.length;
+            }),
         );
         tupleLengths.set(
             layout.id,
@@ -132,8 +145,7 @@ export function analyzeStorage(
     /** The absent value a struct group's field admits, across its layouts. */
     const slotAbsent = (root: IrLayout, name: string): Absent => {
         const kinds = new Set(
-            program.layouts
-                .filter((layout) => natives.groups.get(layout) === root)
+            (layoutsByGroup.get(root) ?? [])
                 .flatMap((layout) =>
                     layout.fields
                         .filter((each) => each.name === name)
@@ -221,27 +233,32 @@ export function analyzeStorage(
                 ...(tupleLengths.has(root.id)
                     ? { length: tupleLengths.get(root.id)! }
                     : {}),
-                fields: slots.map((slot) => ({
-                    name: slot.name,
-                    ...(program.layouts.some(
+                fields: slots.map((slot) => {
+                    const unset = (layoutsByGroup.get(root) ?? []).some(
                         (layout) =>
-                            natives.groups.get(layout) === root &&
                             !layout.fields.some(
                                 (each) => each.name === slot.name,
                             ),
-                    )
-                        ? { unset: true as const }
-                        : {}),
-                    representation:
-                        slot.kind === "group"
-                            ? placeRepresentation(
-                                  groupRepresentation(slot.group),
-                                  slotAbsent(root, slot.name),
-                              )
-                            : slot.kind === "value"
-                              ? ({ kind: "dynamic" } as const)
-                              : fieldRepresentation(slot.representation),
-                })),
+                    );
+                    return {
+                        name: slot.name,
+                        ...(unset ? { unset: true as const } : {}),
+                        ...(unset &&
+                        slot.kind === "value" &&
+                        slot.stores.length === 0
+                            ? { neverSet: true as const }
+                            : {}),
+                        representation:
+                            slot.kind === "group"
+                                ? placeRepresentation(
+                                      groupRepresentation(slot.group),
+                                      slotAbsent(root, slot.name),
+                                  )
+                                : slot.kind === "value"
+                                  ? ({ kind: "dynamic" } as const)
+                                  : fieldRepresentation(slot.representation),
+                    };
+                }),
             })),
         field: (value) => {
             const [layout, ...others] = [

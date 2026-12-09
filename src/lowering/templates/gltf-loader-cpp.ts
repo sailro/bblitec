@@ -162,6 +162,10 @@ function gltfNodeHierarchyCpp(): string {
         }
         asset.root_node = create_node(root, "__root__");
         ${recordAt("engine.transform_nodes", "asset.root_node")}.gltf_scaffolding_root = true;
+        if (const auto* gltf_asset = optional(document, "asset"); gltf_asset && gltf_asset->is_object()) {
+            if (const auto* extras = optional(gltf_asset->as_object(), "extras"))
+                ${recordAt("engine.transform_nodes", "asset.root_node")}.gltf_extras_json = extras->stringify();
+        }
         const auto& planned_nodes = required(hierarchy, "nodes").as_array();
         if (planned_nodes.size() != node_json.size())
             throw std::runtime_error("Invalid glTF node hierarchy storage.");
@@ -171,6 +175,8 @@ function gltfNodeHierarchyCpp(): string {
             const auto& planned_node = planned_nodes[index].as_object();
             asset.nodes[index] = create_node(planned_node, required(planned_node, "name").as_string());
             TransformNodeRecord& node = ${recordAt("engine.transform_nodes", "asset.nodes[index]")};
+            if (const auto* extras = optional(node_json[index].as_object(), "extras"))
+                node.gltf_extras_json = extras->stringify();
             if (const auto* matrix = optional(planned_node, "matrix")) {
                 const auto& storage = accessors.at(unsigned_value(*matrix));
                 if (storage.type != "VEC4" || storage.component_type != 5126 || storage.count != 4)
@@ -762,6 +768,25 @@ ${options.cpuGeometry ? `            record.cpu_streams = read_gltf_cpu_streams(
             // mesh.skeleton / mesh.morphTargets upstream, as plain facts.
             record.skeleton_attached = planned_skin != nullptr;
             record.morph_targets_attached = planned_morph != nullptr;
+            // gltf-feature-extras.ts#applyMesh: primitive.extras ?? gltfMesh.extras ?? node.extras.
+            {
+                const ts::JsonValue* extras = nullptr;
+                if (const auto* mesh_idx_val = optional(node, "mesh")) {
+                    const auto* meshes_val = optional(document, "meshes");
+                    const auto mesh_idx = unsigned_value(*mesh_idx_val);
+                    if (meshes_val && meshes_val->is_array() && mesh_idx < meshes_val->as_array().size()) {
+                        const auto& gltf_mesh = meshes_val->as_array()[mesh_idx].as_object();
+                        const auto prim_idx = unsigned_value(required(planned, "primitive"));
+                        if (const auto* prims = optional(gltf_mesh, "primitives");
+                            prims && prims->is_array() && prim_idx < prims->as_array().size()) {
+                            extras = optional(prims->as_array()[prim_idx].as_object(), "extras");
+                        }
+                        if (!extras) extras = optional(gltf_mesh, "extras");
+                    }
+                }
+                if (!extras) extras = optional(node, "extras");
+                if (extras) record.gltf_extras_json = extras->stringify();
+            }
             record.authored_sign = -1;
             record.gltf_cpu_colors_retained = engine.device_recovery != nullptr;
 ${containerProfiles ? "            store_next_mesh_with_profile(engine, mesh_profile + static_cast<std::uint32_t>(gltf_mesh_counter));\n" : ""}            const MeshHandle mesh_handle =

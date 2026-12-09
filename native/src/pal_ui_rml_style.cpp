@@ -356,6 +356,85 @@ std::string rml_css_time_longhand_resets(std::string_view source) {
     return result;
 }
 
+/**
+ * Drops CSS custom-property (`--*`) items from a `transition` shorthand value,
+ * returning `"none"` if all items targeted custom properties. RmlUi's
+ * transition parser only accepts built-in properties; custom properties snap.
+ */
+std::string rml_css_transition_value(std::string_view value) {
+    if (value.find("--") == std::string_view::npos)
+        return std::string(value);
+    std::vector<std::string_view> kept;
+    bool stripped = false;
+    int depth = 0;
+    std::size_t start = 0;
+    auto push_item = [&](std::size_t end) {
+        const std::string_view item = trim_css_token(value.substr(start, end - start));
+        if (item.empty())
+            return;
+        const std::size_t sep = item.find_first_of(" \t\r\n");
+        const std::string_view head = sep == std::string_view::npos ? item : item.substr(0, sep);
+        if (head.starts_with("--")) {
+            stripped = true;
+            return;
+        }
+        kept.push_back(item);
+    };
+    for (std::size_t i = 0; i < value.size(); ++i) {
+        if (value[i] == '(')
+            ++depth;
+        else if (value[i] == ')' && depth > 0)
+            --depth;
+        else if (value[i] == ',' && depth == 0) {
+            push_item(i);
+            start = i + 1;
+        }
+    }
+    push_item(value.size());
+    if (!stripped)
+        return std::string(value);
+    if (kept.empty())
+        return "none";
+    std::string out;
+    for (std::size_t i = 0; i < kept.size(); ++i) {
+        if (i > 0)
+            out += ", ";
+        out.append(kept[i]);
+    }
+    return out;
+}
+
+std::string rml_css_transitions(std::string_view source) {
+    if (source.find("--") == std::string_view::npos)
+        return std::string(source);
+    std::string result;
+    std::size_t copied = 0;
+    for_each_css_declaration(
+        source,
+        [&](std::string_view declaration, std::size_t end) {
+            const std::size_t colon = declaration.find(':');
+            if (colon == std::string_view::npos)
+                return;
+            const auto name = trim_css_token(declaration.substr(0, colon));
+            if (!ascii_iequals(name, "transition"))
+                return;
+            const auto [declared, important] = split_css_important(declaration.substr(colon + 1));
+            const std::string rewritten = rml_css_transition_value(trim_css_token(declared));
+            if (rewritten == trim_css_token(declared))
+                return;
+            const std::size_t start = static_cast<std::size_t>(declaration.data() - source.data());
+            result.append(source.substr(copied, start - copied));
+            result += "transition:";
+            result += rewritten;
+            if (important)
+                result += " !important";
+            copied = end;
+        },
+        true);
+    result.append(source.substr(copied));
+    return result;
+}
+
 std::string rml_css_filter_arguments(std::string value) {
     // RmlUi's drop-shadow shorthand is ordered: its color precedes lengths.
     // Browser CSS also permits a trailing color, including in live style writes.
@@ -911,9 +990,11 @@ std::string UiRmlRuntime::project_css(std::string value, std::string_view proper
         return value;
     if (property.empty())
         return project_css_outside_filters(
-            rml_css_time_longhand_resets(
-                with_specified_custom_properties(rml_css_background_positions(value))),
+            rml_css_time_longhand_resets(rml_css_transitions(
+                with_specified_custom_properties(rml_css_background_positions(value)))),
             [this](std::string part) { return project_css_fragment(std::move(part), {}); });
+    if (property == "transition")
+        value = rml_css_transition_value(value);
     if (property == "bbl-background-position")
         value = ui_background_offsets(value);
     return project_css_fragment(std::move(value), property);
@@ -980,10 +1061,27 @@ void UiRmlRuntime::set_projected_property(Rml::Element& element, const std::stri
         element.SetInlineProperty(name, {});
         if (name == "display")
             element.RemoveProperty("--bbl-authored-display");
+        if (name == "transform-origin")
+            element.RemoveProperty("--bbl-transform-origin");
         return;
     }
     if (name == "display")
         element.SetProperty("--bbl-authored-display", "1");
+    if (name == "transform-origin") {
+        const bool percentage_math =
+            value.find('%') != std::string::npos &&
+            (value.find("calc(") != std::string::npos || value.find("min(") != std::string::npos ||
+             value.find("max(") != std::string::npos || value.find("clamp(") != std::string::npos);
+        if (percentage_math) {
+            const std::string projected_origin = project_css(value, "--bbl-transform-origin");
+            if (important)
+                set_important_inline_property(element, "--bbl-transform-origin", projected_origin);
+            else
+                element.SetInlineProperty("--bbl-transform-origin", projected_origin);
+            return;
+        }
+        element.RemoveProperty("--bbl-transform-origin");
+    }
     const bool checked = name == "float" || name == "clear" || name == "object-fit" ||
                          name == "filter" || name == "overflow-wrap" || name == "word-break" ||
                          name == "flex" || name.starts_with("flex-") || name == "align-self" ||
@@ -1335,6 +1433,56 @@ void UiRmlRuntime::sync_outlines(bool styles_changed) {
                                    Rml::Vector2f(0)),
                     Rml::Unit::PX));
     }
+}
+
+bool UiRmlRuntime::sync_transform_origins() {
+    bool changed = false;
+    for (std::uint32_t index = 0; index < projected_elements.size(); ++index) {
+        auto& projected = projected_elements[index];
+        auto* element = projected.element;
+        if (!element)
+            continue;
+        const Rml::Property* prop = element->GetLocalProperty("--bbl-transform-origin");
+        if (!prop) {
+            if (!projected.resolved_transform_origin.empty()) {
+                projected.resolved_transform_origin.clear();
+                element->RemoveProperty("transform-origin");
+                changed = true;
+            }
+            continue;
+        }
+        const std::string raw = prop->ToString();
+        if (raw.empty())
+            continue;
+        const Rml::Vector2f border = element->GetBox().GetSize(Rml::BoxArea::Border);
+        const float ratio = Rml::ElementUtilities::GetDensityIndependentPixelRatio(element);
+        const double box_w = ratio > 0.0f ? static_cast<double>(border.x / ratio) : 0.0;
+        const double box_h = ratio > 0.0f ? static_cast<double>(border.y / ratio) : 0.0;
+        Rml::StringList tokens;
+        Rml::StringUtilities::ExpandString(tokens, raw, ' ', '(', ')', true);
+        std::string resolved;
+        for (std::size_t i = 0; i < tokens.size(); ++i) {
+            if (i > 0)
+                resolved += ' ';
+            const std::string& token = tokens[i];
+            const std::string lower = js::string_lower(token);
+            if (lower.starts_with("calc(") || lower.starts_with("min(") ||
+                lower.starts_with("max(") || lower.starts_with("clamp(")) {
+                const double ref = i == 0 ? box_w : i == 1 ? box_h : 0.0;
+                UiLengthMath math(lower, viewport_width / density_ratio,
+                                  viewport_height / density_ratio, root_font_size, true);
+                resolved += detail::css_serialized_number(math.resolve_against(ref)) + "dp";
+            } else {
+                resolved += rml_css_density_units(token);
+            }
+        }
+        if (resolved != projected.resolved_transform_origin) {
+            projected.resolved_transform_origin = resolved;
+            element->SetProperty("transform-origin", resolved);
+            changed = true;
+        }
+    }
+    return changed;
 }
 
 void UiRmlRuntime::update_intrinsic_widths() {

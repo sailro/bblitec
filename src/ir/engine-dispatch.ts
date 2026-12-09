@@ -188,7 +188,10 @@ export type StoreSpelling =
           readonly statements: (
               engine: string,
               element: string,
+              text?: string,
           ) => readonly string[];
+          /** True when `statements` already emits `ui_set_text` with the evaluated text. */
+          readonly includesSetText?: true;
       }
     /** `registerScene` through the scene's default render task (`DEFAULT_TASK_SCENE_REGISTRATION`). */
     | { readonly kind: "default-task-scene-registration" }
@@ -256,7 +259,9 @@ export type StoreSpelling =
     | {
           readonly kind: "engine-msaa-samples";
           readonly samples: 1 | 4;
-      };
+      }
+    /** Runtime HTML/SVG fragment parsed into retained child elements (`ui_set_inner_html`). */
+    | { readonly kind: "runtime-inner-html" };
 
 /** A query of an element's known markup (`StoreSpelling`). */
 export type MarkupQuerySpelling = Extract<
@@ -323,6 +328,7 @@ export const STORE_SPELLING_KIND = {
     selectorAlternatives: "selector-alternatives",
     packagedFetch: "packaged-fetch",
     engineMsaaSamples: "engine-msaa-samples",
+    runtimeInnerHtml: "runtime-inner-html",
 } as const satisfies Record<string, StoreSpelling["kind"]>;
 
 // Compile-time check: every StoreSpelling["kind"] variant must appear in STORE_SPELLING_KIND.

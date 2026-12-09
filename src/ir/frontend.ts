@@ -2,6 +2,7 @@ import ts from "typescript";
 import { openEvaluationSite } from "./module-evaluation.js";
 import { declarationEvaluatesNothing } from "../compiler/module-namespaces.js";
 import { dynamicImportSpecifier } from "../typescript-module-specifiers.js";
+import { hoistNestedAwaits } from "./hoist-awaits.js";
 import type { NativeHostUi, PageLoaderProgram } from "../compiler/types.js";
 import {
     PAGE_ENTRY_IMPORT_MISPLACED,
@@ -197,7 +198,13 @@ export function lowerProgram(
     startup: readonly ts.SourceFile[] = [],
     loader?: PageLoaderProgram,
 ): IrProgram {
-    return new Frontend(program, checker, hostUi).lower(entry, startup, loader);
+    const lowered = new Frontend(program, checker, hostUi).lower(
+        entry,
+        startup,
+        loader,
+    );
+    hoistNestedAwaits(lowered, checker);
+    return lowered;
 }
 
 type FunctionLike =
@@ -534,52 +541,13 @@ class Frontend {
     private moduleOrder(entry: ts.SourceFile): ts.SourceFile[] {
         const order: ts.SourceFile[] = [];
         const seen = new Set<ts.SourceFile>();
-        const visit = (file: ts.SourceFile): void => {
+        const dynamicQueue: {
+            readonly node: ts.Node;
+            readonly module: ts.SourceFile;
+        }[] = [];
+        const visitStatic = (file: ts.SourceFile): void => {
             if (seen.has(file)) return;
             seen.add(file);
-            // A module a dynamic import loads, which evaluates closed
-            // (`openEvaluationSite`): with the program's, before this one;
-            // the import a settled promise of its namespace (`namespace`).
-            for (const node of sourceFileNodes(file)) {
-                const specifier = dynamicImportSpecifier(node);
-                const module =
-                    specifier &&
-                    declaredSymbol(this.checker, specifier)?.valueDeclaration;
-                if (
-                    !module ||
-                    !ts.isSourceFile(module) ||
-                    seen.has(module) ||
-                    !loweredSourceFile(module) ||
-                    !this.program.getSourceFile(module.fileName)
-                )
-                    continue;
-                const before = order.length;
-                visit(module);
-                const site = openEvaluationSite(
-                    this.checker,
-                    order.slice(before),
-                );
-                if (site)
-                    refusalUnit(
-                        node,
-                        () =>
-                            this.fail(
-                                site,
-                                "a dynamically imported module whose evaluation reaches the document, the engine or code the program does not declare",
-                            ),
-                        () => undefined,
-                    );
-                for (const exported of this.checker.getExportsOfModule(
-                    declaredSymbol(this.checker, specifier)!,
-                )) {
-                    const declaration = aliasTarget(
-                        this.checker,
-                        exported,
-                    ).valueDeclaration;
-                    if (declaration && ts.isFunctionDeclaration(declaration))
-                        this.functionValues.add(declaration);
-                }
-            }
             for (const statement of file.statements)
                 if (
                     (ts.isImportDeclaration(statement) ||
@@ -593,16 +561,63 @@ class Frontend {
                         () => this.importedModule(specifier),
                         () => undefined,
                     );
-                    if (module) visit(module);
+                    if (module) visitStatic(module);
                     else
                         for (const pinned of this.pinnedProgramModules(
                             statement,
                         ))
-                            visit(pinned);
+                            visitStatic(pinned);
                 }
+            for (const node of sourceFileNodes(file)) {
+                const specifier = dynamicImportSpecifier(node);
+                const moduleSymbol =
+                    specifier && declaredSymbol(this.checker, specifier);
+                const module = moduleSymbol?.valueDeclaration;
+                if (
+                    !moduleSymbol ||
+                    !module ||
+                    !ts.isSourceFile(module) ||
+                    !loweredSourceFile(module) ||
+                    !this.program.getSourceFile(module.fileName)
+                )
+                    continue;
+                for (const exported of this.checker.getExportsOfModule(
+                    moduleSymbol,
+                )) {
+                    const declaration = aliasTarget(
+                        this.checker,
+                        exported,
+                    ).valueDeclaration;
+                    if (declaration && ts.isFunctionDeclaration(declaration))
+                        this.functionValues.add(declaration);
+                }
+                dynamicQueue.push({ node, module });
+            }
             order.push(file);
         };
-        visit(entry);
+        visitStatic(entry);
+        // Visit dynamic imports after the static import graph so modules that
+        // are already statically imported are not attributed to dynamic
+        // imports, while keeping `entry` last.
+        const entryFile = order.pop()!;
+        for (let index = 0; index < dynamicQueue.length; index++) {
+            const { node, module } = dynamicQueue[index]!;
+            if (seen.has(module)) continue;
+            const before = order.length;
+            visitStatic(module);
+            const site = openEvaluationSite(this.checker, order.slice(before));
+            if (site)
+                refusalUnit(
+                    node,
+                    () =>
+                        this.fail(
+                            site,
+                            "a dynamically imported module whose evaluation reaches the document, the engine or code the program does not declare",
+                        ),
+                    () => undefined,
+                );
+        }
+        order.push(entryFile);
         return order;
     }
 
@@ -754,16 +769,16 @@ class Frontend {
     }
 
     /**
-     * The namespace object of the module a dynamic import loads, which the
-     * program evaluates with its own (`moduleOrder`): each value it
-     * exports, read where the import runs; undefined for another import.
+     * The namespace object of a lowered program module: each value export
+     * read as a field of an object literal. Used for both dynamic `import()`
+     * and reified `import * as ns` bindings.
      */
-    private namespace(node: ts.CallExpression): IrExpression | undefined {
-        const specifier = dynamicImportSpecifier(node);
-        const symbol = specifier && declaredSymbol(this.checker, specifier);
-        const module = symbol?.valueDeclaration;
+    private moduleNamespaceObject(
+        node: ts.Node,
+        symbol: ts.Symbol,
+    ): IrExpression | undefined {
+        const module = symbol.valueDeclaration;
         if (
-            !symbol ||
             !module ||
             !ts.isSourceFile(module) ||
             !loweredSourceFile(module) ||
@@ -775,9 +790,23 @@ class Frontend {
         for (const exported of this.checker.getExportsOfModule(symbol)) {
             const target = aliasTarget(this.checker, exported);
             if (!(target.flags & ts.SymbolFlags.Value)) continue;
-            const name =
-                target.valueDeclaration &&
-                ts.getNameOfDeclaration(target.valueDeclaration);
+            const declaration = target.valueDeclaration;
+            if (declaration && ts.isExportAssignment(declaration)) {
+                const local = this.locals.get(declaration);
+                if (!local)
+                    this.fail(
+                        node,
+                        "a module export that is no named binding",
+                        exported.name,
+                    );
+                fields.push({
+                    name: exported.name,
+                    type: this.checker.getTypeOfSymbol(target),
+                });
+                values.push(this.read(local, declaration));
+                continue;
+            }
+            const name = declaration && ts.getNameOfDeclaration(declaration);
             if (!name || !ts.isIdentifier(name))
                 this.fail(
                     node,
@@ -799,6 +828,17 @@ class Frontend {
             },
             this.checker.getTypeOfSymbol(symbol),
         );
+    }
+
+    /**
+     * The namespace object of the module a dynamic import loads, which the
+     * program evaluates with its own (`moduleOrder`): each value it
+     * exports, read where the import runs; undefined for another import.
+     */
+    private namespace(node: ts.CallExpression): IrExpression | undefined {
+        const specifier = dynamicImportSpecifier(node);
+        const symbol = specifier && declaredSymbol(this.checker, specifier);
+        return symbol ? this.moduleNamespaceObject(node, symbol) : undefined;
     }
 
     /** Every function declaration a program file reads as a value (`xs.map(f)`), not only calls. */
@@ -825,10 +865,28 @@ class Frontend {
                 directCallOf(node)
             )
                 continue;
-            const declaration = resolvedSymbol(
-                this.checker,
-                node,
-            )?.valueDeclaration;
+            const target = resolvedSymbol(this.checker, node);
+            const declaration = target?.valueDeclaration;
+            if (
+                target &&
+                declaration &&
+                ts.isSourceFile(declaration) &&
+                loweredSourceFile(declaration) &&
+                !(
+                    ts.isPropertyAccessExpression(node.parent) &&
+                    node.parent.expression === node
+                )
+            )
+                for (const exported of this.checker.getExportsOfModule(
+                    target,
+                )) {
+                    const exportedDecl = aliasTarget(
+                        this.checker,
+                        exported,
+                    ).valueDeclaration;
+                    if (exportedDecl && ts.isFunctionDeclaration(exportedDecl))
+                        this.functionValues.add(exportedDecl);
+                }
             if (
                 declaration &&
                 ts.isFunctionDeclaration(declaration) &&
@@ -1332,7 +1390,34 @@ class Frontend {
             if (!hasDeclareModifier(statement))
                 this.fail(statement, "a namespace");
         } else if (ts.isExportAssignment(statement)) {
-            this.fail(statement, "an export assignment");
+            if (statement.isExportEquals)
+                this.fail(statement, "a CommonJS export assignment");
+            const inner = unwrapExpression(statement.expression);
+            const existing = ts.isIdentifier(inner)
+                ? (() => {
+                      const decl = valueSymbolOf(
+                          this.checker,
+                          inner,
+                      )?.valueDeclaration;
+                      return decl ? this.locals.get(decl) : undefined;
+                  })()
+                : undefined;
+            if (existing) {
+                this.locals.set(statement, existing);
+            } else {
+                const local = this.newLocal(
+                    "default",
+                    statement,
+                    this.checker.getTypeAtLocation(statement.expression),
+                    false,
+                );
+                this.locals.set(statement, local);
+                out.push({
+                    kind: "declare",
+                    local,
+                    initializer: this.expression(statement.expression),
+                });
+            }
         } else if (!(
             ts.isFunctionDeclaration(statement) ||
             ts.isInterfaceDeclaration(statement) ||
@@ -1622,13 +1707,20 @@ class Frontend {
                 source.type,
                 read.key,
             );
+            const indexType =
+                !member && !iterated && !array
+                    ? this.checker.getIndexTypeOfType(
+                          this.checker.getNonNullableType(source.type),
+                          ts.IndexKind.String,
+                      )
+                    : undefined;
             const type = member
                 ? this.checker.getTypeOfSymbol(member)
                 : iterated
                   ? this.checker.getTypeAtLocation(slot.element)
                   : array
                     ? arrayElementType(this.checker, source.type)
-                    : undefined;
+                    : indexType;
             if (!type)
                 this.fail(
                     slot.element,
@@ -2895,18 +2987,56 @@ class Frontend {
         if (!isTopLevelWindow(name)) return { kind: "global", name };
         const ownMember = (read: ts.Node): boolean => {
             const outer = outermostWrapper(read);
-            return (
-                ts.isPropertyAccessExpression(outer.parent) &&
-                outer.parent.expression === outer &&
+            if (
+                !ts.isPropertyAccessExpression(outer.parent) ||
+                outer.parent.expression !== outer
+            )
+                return false;
+            const access = outer.parent;
+            if (
                 !declaredInDefaultLibrary(
-                    accessedPropertySymbol(this.checker, outer.parent),
+                    accessedPropertySymbol(this.checker, access),
                 )
+            )
+                return true;
+            // `window.addEventListener` / `window.removeEventListener` called
+            // through a `const` alias (e.g. `options.target ?? window`).
+            return (
+                (access.name.text === "addEventListener" ||
+                    access.name.text === "removeEventListener") &&
+                ts.isCallExpression(access.parent) &&
+                access.parent.expression === access
             );
         };
-        const outer = outermostWrapper(node);
+        let outer: ts.Node = outermostWrapper(node);
+        while (
+            (ts.isBinaryExpression(outer.parent) &&
+                outer.parent.right === outer &&
+                (outer.parent.operatorToken.kind ===
+                    ts.SyntaxKind.QuestionQuestionToken ||
+                    outer.parent.operatorToken.kind ===
+                        ts.SyntaxKind.BarBarToken)) ||
+            (ts.isConditionalExpression(outer.parent) &&
+                (outer.parent.whenTrue === outer ||
+                    outer.parent.whenFalse === outer))
+        ) {
+            outer = outermostWrapper(outer.parent);
+        }
+        const ownAsType = (n: ts.Node): boolean => {
+            let cur: ts.Node = n;
+            while (ts.isParenthesizedExpression(cur.parent)) cur = cur.parent;
+            if (!ts.isAsExpression(cur.parent)) return false;
+            const target = this.checker.getTypeFromTypeNode(cur.parent.type);
+            const props = target.getProperties();
+            return (
+                props.length > 0 &&
+                props.every((prop) => !declaredInDefaultLibrary(prop))
+            );
+        };
         const alias = outer.parent;
         const own =
             ownMember(node) ||
+            ownAsType(node) ||
             (ts.isVariableDeclaration(alias) &&
                 alias.initializer === outer &&
                 ts.isIdentifier(alias.name) &&
@@ -2954,19 +3084,39 @@ class Frontend {
         }
         const irClass = this.namedClass(node);
         if (irClass) return this.at(node, { kind: "class", class: irClass });
-        if (declaration && ts.isSourceFile(declaration))
+        if (declaration && ts.isSourceFile(declaration) && symbol) {
+            const reified = this.moduleNamespaceObject(node, symbol);
+            if (reified) return reified;
             this.fail(node, "a namespace import", node.text);
+        }
         if (declaration && ts.isEnumDeclaration(declaration))
             this.fail(node, "a const enum read as a value", node.text);
-        if (declaration && ts.isFunctionExpression(declaration))
+        if (declaration && ts.isFunctionExpression(declaration)) {
+            const fn = this.functionsByDeclaration.get(declaration);
+            if (fn && fn === this.current.ir)
+                return this.at(node, { kind: "closure", function: fn });
             this.fail(
                 node,
                 "a named function expression read by its own name",
                 node.text,
             );
+        }
         // The checker's own `arguments` binding declares nothing.
-        if (!symbol?.declarations?.length && node.text === "arguments")
+        if (!symbol?.declarations?.length && node.text === "arguments") {
+            if (
+                this.current.parent !== undefined &&
+                !ts.isArrowFunction(this.current.ir.declaration) &&
+                this.current.ir.parameters.some((parameter) => parameter.rest)
+            )
+                return this.at(node, {
+                    kind: "array",
+                    elements: this.current.ir.parameters.map((parameter) => ({
+                        value: this.read(parameter.local, node),
+                        spread: parameter.rest,
+                    })),
+                });
             this.fail(node, "the arguments object");
+        }
         // So does its `globalThis`: the global object.
         if (!symbol?.declarations?.length && node.text === "globalThis")
             return this.at(node, this.globalRead(node, "globalThis"));
@@ -3252,11 +3402,46 @@ class Frontend {
         if (
             ts.isPropertyAccessExpression(node) &&
             node.name.text === "hot" &&
-            ts.isMetaProperty(node.expression) &&
-            node.expression.keywordToken === ts.SyntaxKind.ImportKeyword &&
-            node.expression.name.text === "meta"
+            isImportMeta(node.expression)
         )
             return this.constant(node, undefined);
+        // `import.meta.env` and `import.meta.env.<key>`: production AOT values
+        // matching the packaged root (`capture-suite-reference.ts`).
+        if (isImportMetaEnv(node.expression)) {
+            const key = ts.isPropertyAccessExpression(node)
+                ? node.name.text
+                : ts.isStringLiteralLike(node.argumentExpression)
+                  ? node.argumentExpression.text
+                  : undefined;
+            if (key !== undefined)
+                return this.constant(
+                    node,
+                    Object.hasOwn(IMPORT_META_ENV, key)
+                        ? IMPORT_META_ENV[key]
+                        : undefined,
+                );
+        }
+        if (isImportMetaEnv(node)) {
+            const entries = Object.entries(IMPORT_META_ENV);
+            const values = entries.map(([, value]) =>
+                this.constant(node, value),
+            );
+            return this.at(
+                node,
+                {
+                    kind: "object",
+                    layout: this.literalLayout(
+                        node,
+                        entries.map(([name], index) => ({
+                            name,
+                            type: values[index]!.type,
+                        })),
+                    ),
+                    fields: values,
+                },
+                this.checker.getTypeAtLocation(node),
+            );
+        }
         const math = mathConstantAccess(node, globals, members);
         if (math) return this.constant(node, math.value);
         const number = numberConstant(node, globals);
@@ -3659,7 +3844,9 @@ class Frontend {
             const typings = declarations.filter(
                 (declaration) =>
                     !declarationInDefaultLibrary(declaration) &&
-                    declaration.getSourceFile().isDeclarationFile,
+                    (declaration.getSourceFile().isDeclarationFile ||
+                        ts.isMethodSignature(declaration) ||
+                        ts.isPropertySignature(declaration)),
             );
             if (library.length + typings.length !== declarations.length)
                 this.fail(
@@ -4009,6 +4196,32 @@ function pinnedApiName(symbol: ts.Symbol): string | undefined {
         (entry?.modulePath === module && entry.importedName === symbol.name)
         ? `${PINNED_PACKAGE}#${symbol.name}`
         : `${module}#${symbol.name}`;
+}
+
+const IMPORT_META_ENV: Readonly<Record<string, string | boolean>> = {
+    BASE_URL: "/",
+    MODE: "production",
+    PROD: true,
+    DEV: false,
+    SSR: false,
+};
+
+function isImportMeta(node: ts.Expression): boolean {
+    const inner = unwrapExpression(node);
+    return (
+        ts.isMetaProperty(inner) &&
+        inner.keywordToken === ts.SyntaxKind.ImportKeyword &&
+        inner.name.text === "meta"
+    );
+}
+
+function isImportMetaEnv(node: ts.Expression): boolean {
+    const inner = unwrapExpression(node);
+    return (
+        ts.isPropertyAccessExpression(inner) &&
+        inner.name.text === "env" &&
+        isImportMeta(inner.expression)
+    );
 }
 
 function syntaxName(node: ts.Node): string {

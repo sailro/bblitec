@@ -94,6 +94,7 @@ export interface NativeUsesContext {
 
 export interface NativeUsesResult {
     readonly typedCopies: readonly [IrExpression, IrExpression][];
+    readonly equalityPairs: readonly [IrExpression, IrExpression][];
     readonly indexedRecords: ReadonlySet<IrLayout>;
     readonly notTuples: Set<ArraySite>;
     readonly lengthReads: ReadonlySet<ArraySite>;
@@ -131,6 +132,9 @@ export function checkNativeUses(context: NativeUsesContext): NativeUsesResult {
     // The typed arrays copied one into the other (`target.set(source)`):
     // native together, or dynamic together.
     const typedCopies: [IrExpression, IrExpression][] = [];
+    // Equality comparisons (`===`, `!==`, `==`, `!=`): a native allocation
+    // compared against a dynamic value escapes so reference equality boxes cleanly.
+    const equalityPairs: [IrExpression, IrExpression][] = [];
     // The uses native code spells, by the expression used.
     const uses = new Map<IrExpression, (value: Allocation) => boolean>();
     const use = (
@@ -192,6 +196,27 @@ export function checkNativeUses(context: NativeUsesContext): NativeUsesResult {
         });
     };
 
+    // Candidate layouts grouped by union-find root (both `isCandidate` and
+    // `find` are immutable after `unite`), plus the union of their field names.
+    const candidateLayoutsByRoot = new Map<Allocation, IrLayout[]>();
+    const candidateFieldNamesByRoot = new Map<Allocation, Set<string>>();
+    for (const layout of program.layouts) {
+        if (!isCandidate(layout)) continue;
+        const root = find(layout);
+        let group = candidateLayoutsByRoot.get(root);
+        if (!group) {
+            group = [];
+            candidateLayoutsByRoot.set(root, group);
+        }
+        group.push(layout);
+        let names = candidateFieldNamesByRoot.get(root);
+        if (!names) {
+            names = new Set();
+            candidateFieldNamesByRoot.set(root, names);
+        }
+        for (const fieldName of fieldsOf(layout)) names.add(fieldName);
+    }
+
     const hasField = (name: string) => (native: Allocation) =>
         isDictionarySite(native) ||
         (isLayout(native)
@@ -200,12 +225,8 @@ export function checkNativeUses(context: NativeUsesContext): NativeUsesResult {
                   native.class.accessors.has(name)
                 : // A literal's struct has every field of the literals
                   // held with it.
-                  program.layouts.some(
-                      (layout) =>
-                          isCandidate(layout) &&
-                          find(layout) === find(native) &&
-                          fieldsOf(layout).includes(name),
-                  )
+                  (candidateFieldNamesByRoot.get(find(native))?.has(name) ??
+                  false)
             : nativeContainerProperty(
                   isMapSite(native) || isSetSite(native)
                       ? "collection"
@@ -222,16 +243,10 @@ export function checkNativeUses(context: NativeUsesContext): NativeUsesResult {
     const fixedFields = (native: Allocation): boolean =>
         isLayout(native) &&
         native.kind === "literal" &&
-        program.layouts
-            .filter(
-                (layout) =>
-                    isCandidate(layout) && find(layout) === find(native),
-            )
-            .every(
-                (layout) =>
-                    lacking(layout).length === 0 &&
-                    keys(layout) === keys(native),
-            );
+        (candidateLayoutsByRoot.get(find(native)) ?? []).every(
+            (layout) =>
+                lacking(layout).length === 0 && keys(layout) === keys(native),
+        );
 
     // A literal of a group some of whose literals lack a field, where
     // every store of such a field is seen and gives no undefined: its
@@ -243,9 +258,7 @@ export function checkNativeUses(context: NativeUsesContext): NativeUsesResult {
         into: IrExpression & { kind: "object-members" },
     ): boolean => {
         if (!isLayout(native) || native.kind !== "literal") return false;
-        const group = program.layouts.filter(
-            (layout) => isCandidate(layout) && find(layout) === find(native),
-        );
+        const group = candidateLayoutsByRoot.get(find(native)) ?? [];
         const members = new Set(
             into.members.flatMap((member) =>
                 member.kind === "field"
@@ -621,11 +634,8 @@ export function checkNativeUses(context: NativeUsesContext): NativeUsesResult {
                             for (const held of holds(keyedValue))
                                 if (isCandidate(held) && isLayout(held)) {
                                     const root = find(held);
-                                    const layouts = program.layouts.filter(
-                                        (layout) =>
-                                            isCandidate(layout) &&
-                                            find(layout) === root,
-                                    );
+                                    const layouts =
+                                        candidateLayoutsByRoot.get(root) ?? [];
                                     const lists = new Set(layouts.map(keys));
                                     if (
                                         lists.size > 1 ||
@@ -764,6 +774,7 @@ export function checkNativeUses(context: NativeUsesContext): NativeUsesResult {
                         ) {
                             use(value.left);
                             use(value.right);
+                            equalityPairs.push([value.left, value.right]);
                         }
                         // A dictionary's own keys and inherited members.
                         else if (value.operator === "in")
@@ -850,6 +861,7 @@ export function checkNativeUses(context: NativeUsesContext): NativeUsesResult {
 
     return {
         typedCopies,
+        equalityPairs,
         indexedRecords,
         notTuples,
         lengthReads,

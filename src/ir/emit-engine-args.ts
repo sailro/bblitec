@@ -3,6 +3,9 @@
  * (`src/ir/emit-engine*.ts`).
  */
 import ts from "typescript";
+
+/** Sentinel engine expression for programs reaching engineless operations (e.g. Recast navigation in a worker) without `createEngine`. */
+export const NO_ENGINE_CPP = "\0bbl-no-engine\0";
 import { pinnedMatrix } from "../compiler/data-types.js";
 import type { EngineObjectKind } from "../compiler/data-types/handles.js";
 import type { TaskTexture } from "../compiler/intrinsics/geometry-task-options.js";
@@ -180,6 +183,8 @@ export interface EngineEmission {
     heldTexture(value: string): string;
     /** The declarations the reach lowered for the call `setAttribute("style", known)`; undefined for another call. */
     styleAttribute(call: IrExpression): string | undefined;
+    /** Whether the reach audited a style property call (`setProperty`). */
+    auditedStyle?(call: IrExpression): boolean;
     /** The elements of known markup the query `call` finds (the reach's); undefined for another call. */
     markupQuery(call: IrExpression): MarkupQuerySpelling | undefined;
     /** The authored-markup alternatives for `insertAdjacentHTML`; undefined for another call. */
@@ -203,6 +208,11 @@ export interface EngineEmission {
     /** A `Texture2D` of GPU parts (`TEXTURE2D_PARTS`), each part by name. */
     partsTexture(
         part: (name: string) => EngineOperand,
+        node: ts.Node,
+    ): EngineSpelled;
+    /** A `Texture2D` wrapping a `RenderTarget`'s color attachment (`retained_render_texture`). */
+    renderTargetColorTexture(
+        target: EngineOperand,
         node: ts.Node,
     ): EngineSpelled;
     /** `object.<method>(...)` on a handle-held object, as a statement. */
@@ -258,6 +268,8 @@ export interface EngineOperand {
     readonly entry?: (name: string) => EngineOperand | undefined;
     /** An array literal operand's elements, spelled when asked. */
     readonly elements?: () => readonly EngineOperand[];
+    /** One non-spread element of an array literal operand (including arrays with spreads). */
+    readonly elementAt?: (index: number) => EngineOperand | undefined;
     /**
      * The first `count` elements of an array-valued operand as native
      * doubles, the operand evaluated once; undefined when it is not
@@ -383,13 +395,28 @@ export class NativeDefinitions {
         return name;
     }
 
+    /** Their named definitions, in insertion order. */
+    entries(): readonly [string, NativeDefinition][] {
+        return [...this.definitions.entries()];
+    }
+
+    /** Their prototypes. */
+    prototypes(): string[] {
+        return [...this.definitions.values()].map(
+            (definition) => definition.prototype,
+        );
+    }
+
+    /** Their definitions. */
+    bodies(): string[] {
+        return [...this.definitions.values()].flatMap(
+            (definition) => definition.lines,
+        );
+    }
+
     /** Their prototypes, then their definitions. */
     cpp(): string[] {
-        const definitions = [...this.definitions.values()];
-        return [
-            ...definitions.map((definition) => definition.prototype),
-            ...definitions.flatMap((definition) => definition.lines),
-        ];
+        return [...this.prototypes(), ...this.bodies()];
     }
 }
 
@@ -618,9 +645,11 @@ export function recordBoolean(
 
 /** The light kind a light's static type names (`DirectionalLight`). */
 export function lightKind(expression: IrExpression): LightKind | undefined {
-    const name = expression.type.getSymbol()?.getName();
-    return lightKinds.find(
-        (kind) => lightKindFacts[kind].interfaceName === name,
+    const names = expression.type.isIntersection()
+        ? expression.type.types.map((t) => t.getSymbol()?.getName())
+        : [expression.type.getSymbol()?.getName()];
+    return lightKinds.find((kind) =>
+        names.includes(lightKindFacts[kind].interfaceName),
     );
 }
 
@@ -739,20 +768,21 @@ export function spellArgument(
             if (lanes)
                 return `bbl::Color4{${lanes.map(floatLiteral).join(", ")}}`;
             // An `{ r, g, b, a }` literal whose lanes the run computes,
-            // each read once, in its source order.
+            // each read once, in its source order; else a runtime colour object.
             const names = [...(objectFields(operand.expression)?.keys() ?? [])];
             const fields = names.map((name) => operand.field?.(name));
-            if (names.join() !== "r,g,b,a" || fields.some((field) => !field))
-                return refuse(
-                    node,
-                    `${operation} takes an { r, g, b, a } colour generation knows, or a literal of those four in that order, here.`,
-                );
-            return `bbl::Color4{${fields
-                .map(
-                    (field) =>
-                        `static_cast<float>(${field!.asNumber?.() ?? field!.cpp})`,
-                )
-                .join(", ")}}`;
+            if (names.join() === "r,g,b,a" && !fields.some((field) => !field))
+                return `bbl::Color4{${fields
+                    .map(
+                        (field) =>
+                            `static_cast<float>(${field!.asNumber?.() ?? field!.cpp})`,
+                    )
+                    .join(", ")}}`;
+            if (operand.boxed) return `bbl::ir::color4_of(${operand.boxed()})`;
+            return refuse(
+                node,
+                `${operation} takes an { r, g, b, a } colour generation knows, or a literal of those four in that order, here.`,
+            );
         }
         case "vec2":
         case "vec3":
@@ -892,7 +922,7 @@ export function spelledField(
     operation: string,
     callback?: (value: EngineOperand, member: BagCallback) => string,
 ): SpelledField {
-    const { elements, lanes, entry } = operand;
+    const { elements, elementAt, lanes, entry } = operand;
     const field = operand.field ?? operand.record?.field;
     const fields = objectFields(operand.expression);
     const names = fields ? [...fields.keys()] : operand.record?.names;
@@ -909,6 +939,12 @@ export function spelledField(
         ...(generationValue(operand.expression) === null
             ? { isNull: true as const }
             : {}),
+        ...(() => {
+            const known = generationValue(operand.expression);
+            return typeof known === "string" || typeof known === "number"
+                ? { knownPrimitive: known }
+                : {};
+        })(),
         ...(operand.handle ? { handle: operand.handle } : {}),
         ...(operand.asOptionalHandle
             ? { optionalHandle: operand.asOptionalHandle }
@@ -959,6 +995,14 @@ export function spelledField(
                       elements().map((element) =>
                           spelledField(element, operation),
                       ),
+              }
+            : {}),
+        ...(elementAt
+            ? {
+                  elementAt: (index: number) => {
+                      const element = elementAt(index);
+                      return element && spelledField(element, operation);
+                  },
               }
             : {}),
         ...(lanes ? { lanes } : {}),

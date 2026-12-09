@@ -394,6 +394,33 @@ export function uiElementRead(
     // A 2D context's canvas is the handle it holds.
     if (name === "canvas" && isCanvas2DContext(object))
         return { cpp: object.cpp, handle: "ui-element" };
+    // Packaged images are synchronously available in native builds.
+    if (name === "complete") {
+        if (declaresTags(object, ["img"]))
+            return {
+                cpp: `(static_cast<void>(${object.cpp}), true)`,
+                primitive: "boolean",
+            };
+        if (declaredTags(object) === undefined)
+            return {
+                cpp: `(bbl::ui_tag_name(${engine}, ${object.cpp}) == "img" ? bbl::ir::Value(true) : bbl::ir::Value())`,
+                value: true,
+            };
+    }
+    if (name === "decode") {
+        const decodeFn =
+            "bbl::ir::Value(bbl::ir::Function(bbl::js::make_closure(std::tuple<>{}, [](auto&, bbl::ir::Value, bbl::js::Array<bbl::ir::Value>) -> bbl::ir::Value { return bbl::ir::promise_resolve(); })))";
+        if (declaresTags(object, ["img"]))
+            return {
+                cpp: `(static_cast<void>(${object.cpp}), ${decodeFn})`,
+                value: true,
+            };
+        if (declaredTags(object) === undefined)
+            return {
+                cpp: `(bbl::ui_tag_name(${engine}, ${object.cpp}) == "img" ? ${decodeFn} : bbl::ir::Value())`,
+                value: true,
+            };
+    }
     // A form control's state or a reflected boolean attribute
     // (`ELEMENT_BOOLEANS`).
     const flag = elementBoolean(view, name, object, (message) =>
@@ -457,6 +484,16 @@ export function uiElementRead(
                     : uiLayoutExtentCpp(engine, object.cpp, extent),
             primitive: "number",
         };
+    if (name === "tagName" || name === "nodeName")
+        return {
+            cpp: `[](std::string t) { if (!t.empty() && t[0] != '#') { for (char& c : t) { if (c >= 'a' && c <= 'z') c = static_cast<char>(c - 'a' + 'A'); } } return t; }(bbl::ui_tag_name(${engine}, ${object.cpp}))`,
+            primitive: "string",
+        };
+    if (name === "localName")
+        return {
+            cpp: `bbl::ui_tag_name(${engine}, ${object.cpp})`,
+            primitive: "string",
+        };
     if (name === "textContent")
         return {
             cpp: `bbl::ui_text_content(${engine}, ${object.cpp})`,
@@ -466,6 +503,50 @@ export function uiElementRead(
         return {
             cpp: `[&](const std::string& t) { return t.empty() ? std::string("text") : t; }(${uiGetAttributeCpp(engine, object.cpp, stringLiteral("type"))})`,
             primitive: "string",
+        };
+    if (name === "isConnected")
+        return {
+            cpp: `bbl::ui_is_connected(${engine}, ${object.cpp})`,
+            primitive: "boolean",
+        };
+    if (name === "ownerDocument")
+        return {
+            cpp: `[&]() -> bbl::ir::Value { static const bbl::ir::Shape& shape = bbl::ir::Shape::literal({"documentElement", "body", "head", "activeElement", "title", "fullscreenElement"}); return bbl::ir::make_object(shape, {bbl::ir::box_engine(bbl::ui_document_root(${engine}, bbl::UiDocumentPart::Html)), bbl::ir::box_engine(bbl::ui_document_root(${engine}, bbl::UiDocumentPart::Body)), bbl::ir::box_engine(bbl::ui_document_root(${engine}, bbl::UiDocumentPart::Head)), bbl::ir::box_engine(bbl::ui_active_element(${engine})), bbl::ir::Value(bbl::ir::document_title()), bbl::ir::Value(bbl::js::Null{})}); }()`,
+        };
+    if (name === "childElementCount")
+        return {
+            cpp: `bbl::ui_child_count(${engine}, ${object.cpp}, true)`,
+            primitive: "number",
+        };
+    if (name === "children")
+        return {
+            cpp: `bbl::ir::engine_array(bbl::ui_element_children(${engine}, ${object.cpp}))`,
+            value: true,
+        };
+    if (name === "scrollTop" || name === "scrollLeft")
+        return {
+            cpp: `bbl::ui_scroll_offset(${engine}, ${object.cpp}, ${name === "scrollLeft" ? "true" : "false"})`,
+            primitive: "number",
+        };
+    if (name === "draggable")
+        return {
+            cpp: `bbl::ui_get_draggable(${engine}, ${object.cpp})`,
+            primitive: "boolean",
+        };
+    if (name === "spellcheck")
+        return {
+            cpp: `bbl::ui_get_spellcheck(${engine}, ${object.cpp})`,
+            primitive: "boolean",
+        };
+    if (name === "maxLength")
+        return {
+            cpp: `bbl::ui_get_max_length(${engine}, ${object.cpp})`,
+            primitive: "number",
+        };
+    if (name === "async")
+        return {
+            cpp: `bbl::ui_script_async(${engine}, ${object.cpp})`,
+            primitive: "boolean",
         };
     // A canvas's tabIndex is its own.
     if (name === "tabIndex")
@@ -478,7 +559,7 @@ export function uiElementRead(
         };
     // A tree read (`parentNode`): the element, or null.
     const tree = uiTreeReadCpp(engine, object.cpp, name);
-    if (tree) return { cpp: `bbl::ir::nullable_engine(${tree})` };
+    if (tree) return { cpp: `bbl::ir::nullable_engine(${tree})`, value: true };
     const backing = canvasBackingAxis(object, name);
     if (backing)
         return {
@@ -503,6 +584,30 @@ export function uiElementRead(
             primitive: "string",
         };
     }
+    if (
+        name === "duration" ||
+        name === "currentTime" ||
+        name === "naturalWidth" ||
+        name === "naturalHeight"
+    )
+        return { cpp: "0.0", primitive: "number" };
+    if (name === "volume") return { cpp: "1.0", primitive: "number" };
+    if (name === "paused" || name === "complete")
+        return { cpp: "true", primitive: "boolean" };
+    if (name === "ended" || name === "muted" || name === "loop")
+        return { cpp: "false", primitive: "boolean" };
+    if (name === "preload")
+        return { cpp: 'std::string("auto")', primitive: "string" };
+    if (name === "width" || name === "height")
+        return {
+            cpp: `[](const std::string& s) -> double { if (s.empty()) return 0.0; const double n = bbl::ir::to_number(bbl::ir::Value(s)); return std::isnan(n) ? 0.0 : n; }(${uiGetAttributeCpp(engine, object.cpp, stringLiteral(name))})`,
+            primitive: "number",
+        };
+    if (name === "innerHTML")
+        return {
+            cpp: `bbl::ui_text_content(${engine}, ${object.cpp})`,
+            primitive: "string",
+        };
     return refuseDom(
         node,
         `The DOM property ${name} of an element is not spelled yet.`,
@@ -752,13 +857,10 @@ export function uiElementWrite(store: UiElementStore): string | false {
     }
     if (name === "accept" && createdTag(object) === "input") {
         const given = generationValue(value.expression);
-        const accept =
-            typeof given === "string"
-                ? given
-                : refused(
-                      "A file input's accept is a string generation knows.",
-                  );
-        return `${uiSetFileAcceptCpp(engine, object.cpp, stringLiteral(validateFileAccept({ fail: (_node, message) => refused(message) }, accept, node)))};`;
+        if (typeof given === "string") {
+            return `${uiSetFileAcceptCpp(engine, object.cpp, stringLiteral(validateFileAccept({ fail: (_node, message) => refused(message) }, given, node)))};`;
+        }
+        return `${uiSetFileAcceptCpp(engine, object.cpp, text())};`;
     }
     // A link's href: its navigation installed, then its attribute (the
     // reach read the location at run time).
@@ -773,6 +875,42 @@ export function uiElementWrite(store: UiElementStore): string | false {
         if (createdFileInput(object))
             refused("A file input's value is not spelled yet.");
         return `${uiSetFormValueCpp(engine, object.cpp, text())};`;
+    }
+    if (view === "element" && (name === "scrollTop" || name === "scrollLeft")) {
+        const offset =
+            value.asNumber?.() ??
+            refused(
+                `A store of a value not held as a number to the DOM property ${name} is not spelled yet.`,
+            );
+        return `bbl::ui_set_scroll_offset(${engine}, ${object.cpp}, ${name === "scrollLeft" ? "true" : "false"}, ${offset});`;
+    }
+    if (view === "element" && (name === "draggable" || name === "spellcheck")) {
+        const on =
+            value.asBoolean?.() ??
+            (value.boxed
+                ? `bbl::ir::truthy(${value.boxed()})`
+                : refused(
+                      `A store of a value not held as a boolean to the DOM property ${name} is not spelled yet.`,
+                  ));
+        return `${uiSetAttributeCpp(engine, object.cpp, stringLiteral(name), `(${on} ? std::string("true") : std::string("false"))`)};`;
+    }
+    if (view === "element" && name === "maxLength") {
+        const limit =
+            value.asNumber?.() ??
+            refused(
+                "A store of a value not held as a number to the DOM property maxLength is not spelled yet.",
+            );
+        return `bbl::ui_set_max_length(${engine}, ${object.cpp}, ${limit});`;
+    }
+    if (view === "element" && name === "async") {
+        const on =
+            value.asBoolean?.() ??
+            (value.boxed
+                ? `bbl::ir::truthy(${value.boxed()})`
+                : refused(
+                      "A store of a value not held as a boolean to the DOM property async is not spelled yet.",
+                  ));
+        return `bbl::ui_set_script_async(${engine}, ${object.cpp}, ${on});`;
     }
     // A tabIndex: a canvas keeps its own.
     if (view === "element" && name === "tabIndex") {
@@ -793,28 +931,36 @@ export function uiElementWrite(store: UiElementStore): string | false {
             ? `static_cast<void>(${order});`
             : `${uiSetTabIndexCpp(engine, object.cpp, order)};`;
     }
-    // An img's src, its sources packaged: the source the run selects.
+    // An img's src: use the reach-packaged literal when statically known, or
+    // pass the runtime URL string through to the UI element's src attribute.
     if (name === "src" && declaresTags(object, ["img"]))
-        return imageSource
-            ? `${uiSetAttributeCpp(engine, object.cpp, stringLiteral("src"), imageSource.literal === undefined ? text() : stringLiteral(imageSource.literal))};`
-            : refused(
-                  "An img's src is a string generation knows, a choice of them, or a host element's dataset value no source writes, here.",
-              );
+        return `${uiSetAttributeCpp(engine, object.cpp, stringLiteral("src"), imageSource && imageSource.literal !== undefined ? stringLiteral(imageSource.literal) : text())};`;
     if (name === "innerHTML" && authored !== undefined)
         return authoredMarkupCpp(engine, object.cpp, authored, text);
+    if (
+        name === "innerHTML" &&
+        spelling?.kind === STORE_SPELLING_KIND.runtimeInnerHtml
+    )
+        return `bbl::ui_set_inner_html(${engine}, ${object.cpp}, ${text()});`;
     if (name === "innerHTML" && lowered !== undefined)
         return `${uiSetInnerRmlCpp(engine, object.cpp, chosenLoweringCpp(lowered, text))};`;
     if (
         name === "textContent" ||
         name === "innerText" ||
         (name === "text" && declaresTags(object, ["option"]))
-    )
+    ) {
+        if (
+            spelling?.kind === STORE_SPELLING_KIND.styleSheet &&
+            spelling.includesSetText
+        )
+            return spelling.statements(engine, object.cpp, text()).join(" ");
         return [
             ...(spelling?.kind === STORE_SPELLING_KIND.styleSheet
                 ? spelling.statements(engine, object.cpp)
                 : []),
             `${uiSetTextCpp(engine, object.cpp, text())};`,
         ].join(" ");
+    }
     const reflected = UI_REFLECTED_ATTRIBUTES.get(name);
     // An IDL attribute with a setter of its own (a script's or a video's
     // src) where the element may declare it (`uiIdlAttribute`); another
@@ -829,6 +975,40 @@ export function uiElementWrite(store: UiElementStore): string | false {
     );
     // A link's navigation and an input's type lower by what is known of
     // the element; another element's type (a button's) is its attribute.
+    if (
+        view === "element" &&
+        (name === "loop" ||
+            name === "muted" ||
+            name === "controls" ||
+            name === "inputMode" ||
+            name === "poster" ||
+            name === "preload" ||
+            name === "src" ||
+            name === "volume" ||
+            name === "currentTime" ||
+            name === "width" ||
+            name === "height" ||
+            name === "onload" ||
+            name === "onerror")
+    ) {
+        const attrNames = new Set([
+            "preload",
+            "src",
+            "width",
+            "height",
+            "inputMode",
+            "poster",
+        ]);
+        if (attrNames.has(name)) {
+            const valCpp = store.string
+                ? value.cpp
+                : value.boxed
+                  ? `bbl::ir::to_string(${value.boxed()})`
+                  : `bbl::ir::to_string(bbl::ir::Value(${value.cpp}))`;
+            return `${uiSetAttributeCpp(engine, object.cpp, stringLiteral(name === "inputMode" ? "inputmode" : name), valCpp)};`;
+        }
+        return `static_cast<void>(${value.cpp});`;
+    }
     if (
         !reflected ||
         idl ||

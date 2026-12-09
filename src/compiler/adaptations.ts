@@ -415,7 +415,7 @@ export function compileAdaptations(
             sourceSemantics:
                 "Browser fetch returns a promise when headers arrive, enforces browser origin policies and exposes a consumable response stream.",
             nativeSemantics:
-                "Native HTTP(S) requests run outside the realm thread and settle on it after buffering the response. Request and response bodies are limited to 32 MiB; transport timeouts reject. The native client validates TLS but has no browser cookies or CORS policy. Realm shutdown cancels and joins pending transport work.",
+                "Native HTTP(S) requests run outside the realm thread and settle on it after buffering the response. Request bodies are limited to 32 MiB and buffered response bodies to 256 MiB; transport timeouts reject. The native client validates TLS but has no browser cookies or CORS policy. Realm shutdown cancels and joins pending transport work.",
             risk: "medium",
             validation: [
                 "native loopback HTTP request, response, redirect, body-consumption and rejection checks",

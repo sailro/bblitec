@@ -181,6 +181,26 @@ window.__transcodeBasis = async () => {
 `;
 }
 
+/** Bounds simultaneous WebGPU tabs in the shared Chromium instance during bulk KTX2/Basis transcoding. */
+const MAX_CONCURRENT_BROWSER_TRANSCODES = 4;
+let activeBrowserTranscodes = 0;
+const browserTranscodeWaiters: Array<() => void> = [];
+
+async function withBrowserTranscodeSlot<T>(run: () => Promise<T>): Promise<T> {
+    if (activeBrowserTranscodes >= MAX_CONCURRENT_BROWSER_TRANSCODES) {
+        await new Promise<void>((resolve) =>
+            browserTranscodeWaiters.push(resolve),
+        );
+    }
+    activeBrowserTranscodes++;
+    try {
+        return await run();
+    } finally {
+        activeBrowserTranscodes--;
+        browserTranscodeWaiters.shift()?.();
+    }
+}
+
 async function transcodeTexture(
     loader: PinnedTranscodeLoader,
     url: string,
@@ -204,28 +224,29 @@ async function transcodeTexture(
                 : {},
             inputs: [bytes, ...Object.values(decoder?.resources ?? {})],
         },
-        async () => {
-            // The pin fetches the file itself, so it is served back from
-            // the loopback origin: the bytes come from the same download
-            // cache every other asset uses, and the CDN is asked only
-            // for the transcoder.
-            const server = createSuiteSceneServer(
-                transcodeModule(loader, loader.servedPath, decoder),
-                {
-                    virtualAssets: {
-                        [loader.servedPath]: bytes,
-                        ...decoder?.resources,
+        () =>
+            withBrowserTranscodeSlot(async () => {
+                // The pin fetches the file itself, so it is served back from
+                // the loopback origin: the bytes come from the same download
+                // cache every other asset uses, and the CDN is asked only
+                // for the transcoder.
+                const server = createSuiteSceneServer(
+                    transcodeModule(loader, loader.servedPath, decoder),
+                    {
+                        virtualAssets: {
+                            [loader.servedPath]: bytes,
+                            ...decoder?.resources,
+                        },
                     },
-                },
-            );
-            return (await runPageGlobal(server, "__transcodeBasis", {
-                serverName: "basis transcode server",
-                shared: true,
-                browserRequirement:
-                    "Transcoding a Basis Universal texture requires Chrome or Edge.",
-                browserArgs: webgpuComputeBrowserArgs,
-            })) as CapturedTranscode;
-        },
+                );
+                return (await runPageGlobal(server, "__transcodeBasis", {
+                    serverName: "basis transcode server",
+                    shared: true,
+                    browserRequirement:
+                        "Transcoding a Basis Universal texture requires Chrome or Edge.",
+                    browserArgs: webgpuComputeBrowserArgs,
+                })) as CapturedTranscode;
+            }),
     );
     if (captured.mips.length === 0) {
         throw new Error(

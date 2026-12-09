@@ -532,6 +532,7 @@ export const UI_REFLECTED_ATTRIBUTES: ReadonlyMap<
     ["title", { attribute: "title", readable: true }],
     // ARIA reflection: the `role` content attribute.
     ["role", { attribute: "role", readable: true }],
+    ["inputMode", { attribute: "inputmode", readable: true }],
     ["type", { attribute: "type", readable: false }],
     ...["min", "max", "step", "pattern"].map(
         (name): [string, UiReflectedAttribute] => [

@@ -343,6 +343,8 @@ UiRmlRuntime::UiRmlRuntime(Engine& engine, SDL_Window* window, std::uint32_t wid
             context->Update();
         }
         update_intrinsic_widths();
+        if (sync_transform_origins())
+            context->Update();
 #if BBLITE_HAS_DOM_INPUT
         auto& input = dom_input(engine);
         input.hit_path = [this](double x, double y) {
@@ -398,7 +400,24 @@ UiRmlRuntime::UiRmlRuntime(Engine& engine, SDL_Window* window, std::uint32_t wid
             // A shape takes the keys its root's element holds focus for.
             if (const auto shape = delegated_focus())
                 return dom_ui_path(this->engine, *shape);
-            return event_path(context->GetFocusElement());
+            Rml::Element* focused = context->GetFocusElement();
+            if (!focused || focused == document || focused == document_body ||
+                focused == context->GetRootElement()) {
+                Rml::Element* primary_canvas = nullptr;
+                std::size_t canvas_count = 0;
+                const std::size_t limit =
+                    std::min(this->engine.ui_elements.size(), projected_elements.size());
+                for (std::size_t i = 0; i < limit; ++i) {
+                    const auto& rec = this->engine.ui_elements[i];
+                    if (rec.external_gpu_canvas && projected_elements[i].element) {
+                        primary_canvas = projected_elements[i].element;
+                        ++canvas_count;
+                    }
+                }
+                if (canvas_count == 1 && primary_canvas)
+                    return event_path(primary_canvas);
+            }
+            return event_path(focused);
         };
         input.can_activate = [this](DomEventTarget target) {
             if (target.kind != DomEventTargetKind::Element)
@@ -677,6 +696,7 @@ void update_ui_rml_runtime(UiRmlRuntime& runtime, std::uint32_t width, std::uint
     if (layout_changed || focus_changed) {
         runtime.sync_outlines(!text_only || focus_changed || hover_changed || containers_changed ||
                               generated_changed);
+        static_cast<void>(runtime.sync_transform_origins());
         runtime.context->Update();
     }
     if (runtime.update_gradient_text())

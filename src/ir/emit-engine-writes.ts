@@ -4,6 +4,7 @@
  * `particleColumnWrite`, `childPush`).
  */
 import type ts from "typescript";
+import { isNullable } from "../compiler/type-facts.js";
 import {
     directPropertyPrecision,
     gltfGroupFieldStore,
@@ -798,22 +799,28 @@ export function emitEngineWrite(
                         "A light's parent other than a mesh, a transform node, an imported root or null is not spelled.",
                     ),
         );
-    // A mesh's, transform node's, or scene node's parent (`PARENT_STORE`).
+    // A mesh's, transform node's, or scene node's parent (`PARENT_STORE`),
+    // or a mesh's dynamic parent / IWorldMatrixProvider (`set_mesh_parent_value`).
     if (
         PARENT_STORE.isChild(object.handle) &&
         name === ENGINE_MEMBER_DISPATCH.parent &&
         operator === undefined
     ) {
         const isNull = generationValue(value.expression) === null;
-        const row =
-            PARENT_STORE.row(object.handle, isNull ? null : value.handle) ??
-            refuse(node, PARENT_STORE.refusal(object.handle));
-        return PARENT_STORE.cpp(
-            row,
-            options.engine,
-            object.cpp,
-            isNull ? undefined : value.cpp,
+        const row = PARENT_STORE.row(
+            object.handle,
+            isNull ? null : value.handle,
         );
+        if (row)
+            return PARENT_STORE.cpp(
+                row,
+                options.engine,
+                object.cpp,
+                isNull ? undefined : value.cpp,
+            );
+        if (object.handle === "mesh" && value.boxed)
+            return `bbl::ir::set_mesh_parent_value(${options.engine}, ${object.cpp}, ${value.boxed()});`;
+        return refuse(node, PARENT_STORE.refusal(object.handle));
     }
     // A mesh's or a splat cloud's name, its record's.
     if (
@@ -1132,6 +1139,13 @@ export function emitEngineWrite(
         object.handle === "mesh" &&
         name === ENGINE_MEMBER_DISPATCH.renderOrder
     ) {
+        if (
+            generationValue(value.expression) !== undefined &&
+            isNullable(value.expression.type)
+        ) {
+            const valCpp = value.boxed ? value.boxed() : value.cpp;
+            return `[&](const bbl::ir::Value& v) { auto& m = ${recordAt(`${options.engine}.meshes`, object.cpp)}; if (bbl::ir::is_nullish(v)) { m.has_render_order = false; m.render_order = 0.0; } else { m.has_render_order = true; m.render_order = bbl::ir::to_number(v); } }(${valCpp});`;
+        }
         const order = optionalStored(value, "mesh", name, node, () =>
             spellDouble(value, name),
         );
@@ -1140,6 +1154,22 @@ export function emitEngineWrite(
             order ?? "0.0",
             String(order !== undefined),
         ).join(" ");
+    }
+    if (object.handle === "mesh" && name === "renderOnTop") {
+        return `${recordAt(`${options.engine}.meshes`, object.cpp)}.render_on_top = ${recordBoolean(value, name, node)};`;
+    }
+    if (object.handle === "task" && (name === "dispose" || name === "record")) {
+        const field =
+            name === "dispose" ? "dispose_override" : "record_override";
+        const valCpp = value.boxed ? value.boxed() : value.cpp;
+        return `${recordAt(`${options.engine}.frame_tasks`, object.cpp)}.${field} = bbl::ir::void_callback(${valCpp});`;
+    }
+    if (object.handle === "task" && name === "scissor") {
+        const valCpp = value.boxed ? value.boxed() : value.cpp;
+        return `[&](const bbl::ir::Value& v) { auto& t = ${recordAt(`${options.engine}.frame_tasks`, object.cpp)}; if (bbl::ir::is_nullish(v)) { t.effect_scissor = std::nullopt; } else { bbl::ir::PropertyCache c1, c2, c3, c4; bbl::NormalizedViewport vp{}; vp.x = bbl::ir::to_number(bbl::ir::get(v, "x", c1)); vp.y = bbl::ir::to_number(bbl::ir::get(v, "y", c2)); vp.width = bbl::ir::to_number(bbl::ir::get(v, "width", c3)); vp.height = bbl::ir::to_number(bbl::ir::get(v, "height", c4)); t.effect_scissor = vp; } }(${valCpp});`;
+    }
+    if (object.handle === "gpu-texture" && name === "destroy") {
+        return `static_cast<void>(${value.cpp});`;
     }
     // A field its helper answers itself (`helperStoreCpp`).
     const helperStore = object.handle && helperStoreCpp(object.handle, name);
@@ -1256,6 +1286,35 @@ export function emitEngineWrite(
             spelledField(value, name),
         );
     if (libraryStore) return libraryStore;
+    if (object.handle === "material" && name === "_shadowCasterMaterial") {
+        const casterCpp =
+            value.handle === "material"
+                ? value.cpp
+                : `bbl::ir::is_nullish(${value.boxed ? value.boxed() : value.cpp}) ? bbl::MaterialHandle{} : bbl::ir::unbox_engine<bbl::MaterialHandle>(${value.boxed ? value.boxed() : value.cpp}, "a material")`;
+        return `bbl::set_shadow_caster_material(${options.engine}, ${object.cpp}, ${casterCpp});`;
+    }
+    if (object.handle === "message-port" && name === "onmessage") {
+        const valCpp = value.boxed ? value.boxed() : value.cpp;
+        return `bbl::ir::set_message_port_onmessage(${object.cpp}, ${valCpp});`;
+    }
+    if (object.handle === "message-port" && name === "onmessageerror") {
+        const valCpp = value.boxed ? value.boxed() : value.cpp;
+        return `static_cast<void>(${valCpp});`;
+    }
+    if (object.handle === "clustered-light") {
+        if (name === "intensity" || name === "range" || name === "angle") {
+            const num = spellDouble(value, name);
+            return `bbl::clustered_light_at(${options.engine}, ${object.cpp}).${name} = ${num};`;
+        }
+        if (name === "position" || name === "diffuse" || name === "direction") {
+            const vec = spellArgument(
+                { kind: "vec3", precision: "double" },
+                value,
+                name,
+            );
+            return `{ const auto v = ${vec}; bbl::clustered_light_at(${options.engine}, ${object.cpp}).${name} = bbl::js::Tuple<3>{v.x, v.y, v.z}; }`;
+        }
+    }
     const location =
         object.handle &&
         fieldLocation(object.handle, name, object.cpp, options.engine);
@@ -1327,6 +1386,21 @@ export function emitEngineVectorComponentWrite(
                 viewField,
                 spellDouble(value, component),
             ),
+        ];
+    }
+    if (
+        object.handle === "clustered-light" &&
+        (vector === "position" ||
+            vector === "diffuse" ||
+            vector === "direction") &&
+        (component === "0" || component === "1" || component === "2")
+    ) {
+        const num = spellDouble(value, component);
+        const ref = `bbl::clustered_light_at(${options.engine}, ${object.cpp}).${vector}[${component}]`;
+        return [
+            operator === undefined
+                ? `${ref} = ${num};`
+                : `${ref} = ${ref} ${arithmetic(operator, node)} (${num});`,
         ];
     }
     // A text layer's position lane, the previous value read first
@@ -1569,6 +1643,17 @@ export function emitEngineVectorComponentWrite(
                 : "density_mask_offset";
         return [
             `${recordAt(`${options.engine}.fog_volumes`, object.cpp)}.${field} = ${spellArgument({ kind: "vec3", precision: "float" }, value, component)};`,
+        ];
+    }
+    if (
+        object.handle === "mesh" &&
+        (vector === "boundMin" || vector === "boundMax") &&
+        (component === "0" || component === "1" || component === "2") &&
+        operator === undefined
+    ) {
+        const isMax = vector === "boundMax" ? "true" : "false";
+        return [
+            `bbl::set_mesh_bound_component(${options.engine}, ${object.cpp}, ${isMax}, ${component}u, static_cast<float>(${spellDouble(value, `${vector}[${component}]`)}));`,
         ];
     }
     return refuse(

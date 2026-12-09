@@ -39,6 +39,25 @@ namespace bbl::ir {
                                            to_number(get(clip, "frameCount", frame_count)),
                                            to_number(get(clip, "fps", fps))});
     }
+    const auto read_bone_capture =
+        [&](const char* field_name) -> js::Nullable<js::Dictionary<double, js::F32Array>> {
+        PropertyCache cap_cache;
+        const Value capture = get(record, field_name, cap_cache);
+        if (is_nullish(capture))
+            return {};
+        js::Dictionary<double, js::F32Array> dict;
+        for (const Value& key : array_of(object_keys(capture))) {
+            const std::string key_str = to_string(key);
+            PropertyCache entry_cache;
+            const Value entry = get(capture, key_str, entry_cache);
+            if (!is_nullish(entry)) {
+                dict.set(to_number(key), typed_array<float>(entry, "A prepared VAT bone capture"));
+            }
+        }
+        return js::Nullable<js::Dictionary<double, js::F32Array>>{std::move(dict)};
+    };
+    payload.bone_origins = read_bone_capture("boneOrigins");
+    payload.bone_matrices = read_bone_capture("boneMatrices");
     return payload;
 }
 

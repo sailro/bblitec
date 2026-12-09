@@ -1308,6 +1308,12 @@ function buildPropertyRules(): readonly PropertyRule[] {
                 dataType: { kind: "string" },
             }),
         ),
+        {
+            owner: "audio-engine-media-stream",
+            property: "stream",
+            value: "media-stream",
+            access: (record) => `${record}->stream`,
+        },
         // A lowered streaming sound's getters, over its changing playback.
         ...(
             [
@@ -1494,6 +1500,14 @@ function buildPropertyRules(): readonly PropertyRule[] {
             property: "_device",
             value: "gpu-device",
             helper: "bbl::gpu_device_identity",
+            impure: true,
+        },
+        {
+            owner: "engine",
+            property: "gpuFrameTimeMs",
+            value: "number",
+            helper: "bbl::pal::gpu_frame_time_ms",
+            feature: "engine:gpu-task-timing",
             impure: true,
         },
         // The GPU resources device recovery rebuilds, as identities a program

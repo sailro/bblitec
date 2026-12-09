@@ -50,6 +50,7 @@ export interface ShaderSourceHole {
     readonly lane: readonly string[];
     readonly format: NumberFormat;
     readonly digits: number | undefined;
+    readonly affine?: { readonly scale: number; readonly offset: number };
 }
 
 /**
@@ -83,17 +84,33 @@ export interface ShaderSourceContext {
  */
 const SHADER_SOURCE_REPRESENTATIVES = [1.2109375, 3804.6875] as const;
 
+/** The two run spellings locating a hole at `index` (`liftWgslNumberHoles`). */
+export function shaderSourceHoleSpellings(
+    format: NumberFormat,
+    digits: number | undefined,
+    index: number,
+): readonly [string, string] {
+    return [
+        foldNumberFormat(
+            format,
+            SHADER_SOURCE_REPRESENTATIVES[0] * 10 ** index,
+            digits,
+        )!,
+        foldNumberFormat(
+            format,
+            SHADER_SOURCE_REPRESENTATIVES[1] * 10 ** index,
+            digits,
+        )!,
+    ];
+}
+
 /** The literal run `run` spells the hole at `index` with. */
 function shaderSourceSpelling(
     hole: ShaderSourceHole,
     index: number,
     run: 0 | 1,
 ): string {
-    return foldNumberFormat(
-        hole.format,
-        SHADER_SOURCE_REPRESENTATIVES[run] * 10 ** index,
-        hole.digits,
-    )!;
+    return shaderSourceHoleSpellings(hole.format, hole.digits, index)[run];
 }
 
 /** The material uniform a stage's hole at `index` reads. */
@@ -126,7 +143,7 @@ export function runShaderSourceBuilder(
 ): unknown {
     state.admitted = true;
     const spellings = new Map<ts.Node, string>();
-    const reads = shaderSourceReads(context, declaration, unread);
+    const reads = shaderSourceReads(context, runContext, declaration, unread);
     for (const found of reads.formatters) {
         let index = state.holes.findIndex(
             (hole) => hole.call === call && hole.formatter === found.formatter,
@@ -180,6 +197,9 @@ export function runShaderSourceBuilder(
  */
 function shaderSourceReads(
     context: ShaderSourceContext,
+    runContext: (
+        more: Pick<ExecutedFunctionContext, "standInText" | "unreadNumbers">,
+    ) => ExecutedFunctionContext,
     declaration: SupportedFunction,
     unread: UnreadLanes,
 ): {
@@ -213,6 +233,7 @@ function shaderSourceReads(
                 if (ts.isCallExpression(node)) {
                     const found = shaderSourceFormatter(
                         context,
+                        runContext,
                         node,
                         boundOf,
                         unread,
@@ -279,29 +300,147 @@ function shaderSourceReads(
     return { formatters, ...(stray ? { stray } : {}) };
 }
 
+/** Numeric literal (with optional unary +/-). */
+function numericLiteralValue(node: ts.Expression): number | undefined {
+    const at = unwrapExpression(node);
+    if (ts.isNumericLiteral(at)) return Number(at.text);
+    if (
+        ts.isPrefixUnaryExpression(at) &&
+        (at.operator === ts.SyntaxKind.MinusToken ||
+            at.operator === ts.SyntaxKind.PlusToken)
+    ) {
+        const inner = numericLiteralValue(at.operand);
+        if (inner === undefined) return undefined;
+        return at.operator === ts.SyntaxKind.MinusToken ? -inner : inner;
+    }
+    return undefined;
+}
+
 /**
- * A library number formatter call spelling a number generation does not
- * know of an argument a parameter `boundOf` stands for:
- * `<parameter>[.<key>]*.toFixed(<digits>)` or `.toExponential(<digits>?)`,
- * with literal digits, so the text is a float literal for every number.
+ * Matches `<param>[.<key>]*` or a simple affine expression (`c +/- x`, `c * x`, `-x`, `x / c`)
+ * over an unread parameter lane.
  */
-function shaderSourceFormatter(
+function linearParameterExpr(
     context: ShaderSourceContext,
-    node: ts.CallExpression,
+    node: ts.Expression,
     boundOf: (node: ts.Node) => number | undefined,
     unread: UnreadLanes,
-): Omit<ShaderSourceHole, "call"> | undefined {
-    if (
-        node.questionDotToken ||
-        !isLibraryNumberFormatter(context.checker, node)
-    )
+):
+    | {
+          readonly parameter: number;
+          readonly lane: readonly string[];
+          readonly scale: number;
+          readonly offset: number;
+      }
+    | undefined {
+    const at = unwrapExpression(node);
+    if (ts.isPrefixUnaryExpression(at)) {
+        if (at.operator === ts.SyntaxKind.PlusToken)
+            return linearParameterExpr(context, at.operand, boundOf, unread);
+        if (at.operator === ts.SyntaxKind.MinusToken) {
+            const inner = linearParameterExpr(
+                context,
+                at.operand,
+                boundOf,
+                unread,
+            );
+            return (
+                inner && {
+                    ...inner,
+                    scale: -inner.scale,
+                    offset: -inner.offset,
+                }
+            );
+        }
         return undefined;
-    const member = namedMember(
-        context.checker,
-        unwrapExpression(node.expression),
-    )!;
+    }
+    if (ts.isBinaryExpression(at)) {
+        const op = at.operatorToken.kind;
+        const lc = numericLiteralValue(at.left);
+        const rc = numericLiteralValue(at.right);
+        if (op === ts.SyntaxKind.PlusToken) {
+            if (lc !== undefined) {
+                const r = linearParameterExpr(
+                    context,
+                    at.right,
+                    boundOf,
+                    unread,
+                );
+                return r && { ...r, offset: r.offset + lc };
+            }
+            if (rc !== undefined) {
+                const l = linearParameterExpr(
+                    context,
+                    at.left,
+                    boundOf,
+                    unread,
+                );
+                return l && { ...l, offset: l.offset + rc };
+            }
+            return undefined;
+        }
+        if (op === ts.SyntaxKind.MinusToken) {
+            if (lc !== undefined) {
+                const r = linearParameterExpr(
+                    context,
+                    at.right,
+                    boundOf,
+                    unread,
+                );
+                return r && { ...r, scale: -r.scale, offset: lc - r.offset };
+            }
+            if (rc !== undefined) {
+                const l = linearParameterExpr(
+                    context,
+                    at.left,
+                    boundOf,
+                    unread,
+                );
+                return l && { ...l, offset: l.offset - rc };
+            }
+            return undefined;
+        }
+        if (op === ts.SyntaxKind.AsteriskToken) {
+            if (lc !== undefined && lc !== 0) {
+                const r = linearParameterExpr(
+                    context,
+                    at.right,
+                    boundOf,
+                    unread,
+                );
+                return (
+                    r && {
+                        ...r,
+                        scale: r.scale * lc,
+                        offset: r.offset * lc,
+                    }
+                );
+            }
+            if (rc !== undefined && rc !== 0) {
+                const l = linearParameterExpr(
+                    context,
+                    at.left,
+                    boundOf,
+                    unread,
+                );
+                return (
+                    l && {
+                        ...l,
+                        scale: l.scale * rc,
+                        offset: l.offset * rc,
+                    }
+                );
+            }
+            return undefined;
+        }
+        if (op === ts.SyntaxKind.SlashToken && rc !== undefined && rc !== 0) {
+            const l = linearParameterExpr(context, at.left, boundOf, unread);
+            return l && { ...l, scale: l.scale / rc, offset: l.offset / rc };
+        }
+        return undefined;
+    }
     const lane: string[] = [];
-    let receiver = unwrapExpression(member.expression);
+    let receiver = at;
     for (
         let access = namedMember(context.checker, receiver);
         access && !ts.isOptionalChain(access.access);
@@ -316,34 +455,174 @@ function shaderSourceFormatter(
         !unread.get(parameter)?.some((known) => sameKeys(known, lane))
     )
         return undefined;
-    const format = numberFormatOf(member.name)!;
-    const written = node.arguments[0]
-        ? unwrapExpression(node.arguments[0])
-        : undefined;
-    const digits =
-        written && ts.isNumericLiteral(written)
-            ? Number(written.text)
+    return { parameter, lane, scale: 1, offset: 0 };
+}
+
+/** Cache of verified identity number-to-float-literal helper formatters (e.g. `wgslF`). */
+const pureNumberFormatters = new WeakMap<ts.Node, boolean>();
+
+export function isPureNumberFormatter(
+    runContext: (
+        more: Pick<ExecutedFunctionContext, "standInText" | "unreadNumbers">,
+    ) => ExecutedFunctionContext,
+    target: SupportedFunction,
+): boolean {
+    const cached = pureNumberFormatters.get(target);
+    if (cached !== undefined) return cached;
+    if (
+        !target.body ||
+        target.parameters.length !== 1 ||
+        target.parameters[0]!.dotDotDotToken
+    ) {
+        pureNumberFormatters.set(target, false);
+        return false;
+    }
+    const probes = [1.2109375, 3804.6875, -0.375, 2];
+    try {
+        const ctx = runContext({
+            standInText: () => undefined,
+            unreadNumbers: new Map(),
+        });
+        for (const v of probes) {
+            const out = executeApplicationFunction(
+                ctx,
+                target,
+                [v],
+                "Number formatter",
+            );
+            if (typeof out !== "string") {
+                pureNumberFormatters.set(target, false);
+                return false;
+            }
+            const trimmed = out.trim();
+            const parsed = Number(trimmed);
+            if (
+                !/^-?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/.test(trimmed) ||
+                !Number.isFinite(parsed) ||
+                Math.abs(parsed - v) > 1e-5 * Math.max(1, Math.abs(v))
+            ) {
+                pureNumberFormatters.set(target, false);
+                return false;
+            }
+        }
+        pureNumberFormatters.set(target, true);
+        return true;
+    } catch {
+        pureNumberFormatters.set(target, false);
+        return false;
+    }
+}
+
+/**
+ * A library number formatter call spelling a number generation does not
+ * know of an argument a parameter `boundOf` stands for:
+ * `<parameter>[.<key>]*.toFixed(<digits>)` or `.toExponential(<digits>?)`,
+ * with literal digits, or a pure single-argument number formatter helper
+ * (`isPureNumberFormatter`) called on a linear expression of an unread
+ * parameter, so the text is a float literal for every number.
+ */
+function shaderSourceFormatter(
+    context: ShaderSourceContext,
+    runContext: (
+        more: Pick<ExecutedFunctionContext, "standInText" | "unreadNumbers">,
+    ) => ExecutedFunctionContext,
+    node: ts.CallExpression,
+    boundOf: (node: ts.Node) => number | undefined,
+    unread: UnreadLanes,
+): Omit<ShaderSourceHole, "call"> | undefined {
+    if (node.questionDotToken) return undefined;
+    if (isLibraryNumberFormatter(context.checker, node)) {
+        const member = namedMember(
+            context.checker,
+            unwrapExpression(node.expression),
+        )!;
+        const linear = linearParameterExpr(
+            context,
+            member.expression,
+            boundOf,
+            unread,
+        );
+        if (!linear) return undefined;
+        const format = numberFormatOf(member.name)!;
+        const written = node.arguments[0]
+            ? unwrapExpression(node.arguments[0])
             : undefined;
-    if (
-        (written && digits === undefined) ||
-        (digits !== undefined &&
-            foldNumberFormat(format, 0, digits) === undefined)
-    ) {
-        context.fail(
-            node,
-            `A shader source's run-time number formatted by '${node.getText()}' requires literal ${format} digits.`,
-        );
+        const digits =
+            written && ts.isNumericLiteral(written)
+                ? Number(written.text)
+                : undefined;
+        if (
+            (written && digits === undefined) ||
+            (digits !== undefined &&
+                foldNumberFormat(format, 0, digits) === undefined)
+        ) {
+            context.fail(
+                node,
+                `A shader source's run-time number formatted by '${node.getText()}' requires literal ${format} digits.`,
+            );
+        }
+        if (
+            format === "toPrecision" ||
+            (format === "toFixed" && !(digits !== undefined && digits >= 1))
+        ) {
+            context.fail(
+                node,
+                `A shader source's run-time number formatted by '${node.getText()}' spells an integer literal for some numbers, whose WGSL type its position decides; toFixed with one or more digits and toExponential spell a float.`,
+            );
+        }
+        return {
+            formatter: node,
+            parameter: linear.parameter,
+            lane: linear.lane,
+            format,
+            digits,
+            ...(linear.scale !== 1 || linear.offset !== 0
+                ? { affine: { scale: linear.scale, offset: linear.offset } }
+                : {}),
+        };
     }
     if (
-        format === "toPrecision" ||
-        (format === "toFixed" && !(digits !== undefined && digits >= 1))
+        node.arguments.length === 1 &&
+        !ts.isSpreadElement(node.arguments[0]!)
     ) {
-        context.fail(
-            node,
-            `A shader source's run-time number formatted by '${node.getText()}' spells an integer literal for some numbers, whose WGSL type its position decides; toFixed with one or more digits and toExponential spell a float.`,
+        const callee = unwrapExpression(node.expression);
+        if (!ts.isIdentifier(callee)) return undefined;
+        const linear = linearParameterExpr(
+            context,
+            node.arguments[0]!,
+            boundOf,
+            unread,
         );
+        if (!linear) return undefined;
+        let target: SupportedFunction | undefined;
+        try {
+            target = resolveFunctionDeclaration(
+                context.checker,
+                callee,
+                (at, message) => context.fail(at, message),
+            );
+        } catch {
+            return undefined;
+        }
+        if (target && isPureNumberFormatter(runContext, target)) {
+            return {
+                formatter: node,
+                parameter: linear.parameter,
+                lane: linear.lane,
+                format: "toExponential",
+                digits: undefined,
+                ...(linear.scale !== 1 || linear.offset !== 0
+                    ? {
+                          affine: {
+                              scale: linear.scale,
+                              offset: linear.offset,
+                          },
+                      }
+                    : {}),
+            };
+        }
     }
-    return { formatter: node, parameter, lane, format, digits };
+    return undefined;
 }
 
 /**

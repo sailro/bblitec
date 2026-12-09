@@ -24,7 +24,7 @@ import {
     isImportMetaUrlSyntax,
     moduleRelativeAssetHelper,
 } from "../compiler/module-relative-assets.js";
-import { definesAccessors, hasEffects } from "./effects.js";
+import { definesAccessors, hasEffects, type AccessorReads } from "./effects.js";
 import { splitCreationCases } from "./case-split.js";
 import {
     closedRunContext,
@@ -1294,6 +1294,7 @@ const readingLocals = new Set<IrLocal>();
 type PathValue =
     { readonly value: GenerationValue } | { readonly literal: IrExpression };
 const pathValues = new Map<IrLocal, PathValue>();
+const expressionPathValues = new Map<IrExpression, GenerationValue>();
 
 /**
  * What the walk of the current path holds a local at (`pathValues`), or a
@@ -1324,11 +1325,15 @@ export function holdsPathValue(local: IrLocal): boolean {
  */
 export function withoutPathValues<T>(run: () => T): T {
     const saved = [...pathValues];
+    const savedExprs = [...expressionPathValues];
     pathValues.clear();
+    expressionPathValues.clear();
     try {
         return run();
     } finally {
         for (const [local, value] of saved) pathValues.set(local, value);
+        for (const [expr, value] of savedExprs)
+            expressionPathValues.set(expr, value);
     }
 }
 
@@ -1336,10 +1341,15 @@ export function withoutPathValues<T>(run: () => T): T {
  * Runs `run` with generation reading each local of `bound` at its value,
  * and each of `literals` at the literal its argument is (`pathValues`).
  */
+export function hasPathValues(): boolean {
+    return pathValues.size > 0 || expressionPathValues.size > 0;
+}
+
 export function withPathValues<T>(
     bound: ReadonlyMap<IrLocal, GenerationValue>,
     run: () => T,
     literals: ReadonlyMap<IrLocal, IrExpression> = new Map(),
+    expressions: ReadonlyMap<IrExpression, GenerationValue> = new Map(),
 ): T {
     const held = [
         ...[...bound].map(([local, value]) => [local, { value }] as const),
@@ -1350,13 +1360,26 @@ export function withPathValues<T>(
     const outer = held.map(
         ([local]) => [local, pathValues.get(local)] as const,
     );
+    const outerExprs = [...expressions].map(
+        ([expr]) =>
+            [
+                expr,
+                expressionPathValues.has(expr),
+                expressionPathValues.get(expr),
+            ] as const,
+    );
     for (const [local, value] of held) pathValues.set(local, value);
+    for (const [expr, value] of expressions)
+        expressionPathValues.set(expr, value);
     try {
         return run();
     } finally {
         for (const [local, value] of outer)
             if (value) pathValues.set(local, value);
             else pathValues.delete(local);
+        for (const [expr, had, value] of outerExprs)
+            if (had) expressionPathValues.set(expr, value);
+            else expressionPathValues.delete(expr);
     }
 }
 /**
@@ -1796,11 +1819,10 @@ function recordParameterArguments(
     program: IrProgram,
     checker: ts.TypeChecker,
 ): void {
+    knownArgumentCache = new WeakMap();
+    const direct = directCalls(program);
     // A function a local holds, called only through it, as a declared one.
-    for (const [fn, list] of [
-        ...directCalls(program),
-        ...localCalledFunctions(program),
-    ]) {
+    for (const [fn, list] of [...direct, ...localCalledFunctions(program)]) {
         const declaration = fn.declaration;
         if (!isEffectFunction(declaration)) continue;
         fn.parameters.forEach((parameter, index) => {
@@ -1827,16 +1849,35 @@ function recordParameterArguments(
                 }
                 return;
             }
-            const passed = list.map((call) =>
-                call.kind === "call" &&
-                ts.isCallExpression(call.node) &&
-                call.arguments
-                    .slice(0, index + 1)
-                    .every((each) => !each.spread) &&
-                passedArgument(checker, call.node, declaration, source)
-                    ? call.arguments[index]?.value
-                    : undefined,
-            );
+            const passed = list.map((call) => {
+                if (
+                    call.kind !== "call" ||
+                    !ts.isCallExpression(call.node) ||
+                    !call.arguments
+                        .slice(0, index + 1)
+                        .every((each) => !each.spread)
+                )
+                    return undefined;
+                if (call.arguments[index]) {
+                    return passedArgument(
+                        checker,
+                        call.node,
+                        declaration,
+                        source,
+                    )
+                        ? call.arguments[index].value
+                        : undefined;
+                }
+                if (source.questionToken) {
+                    return {
+                        node: call.node,
+                        type: checker.getUndefinedType(),
+                        kind: "constant" as const,
+                        value: undefined,
+                    };
+                }
+                return undefined;
+            });
             if (passed.every((argument) => argument !== undefined))
                 parameterArguments.set(parameter.local, passed);
             // Object literals each call passes a parameter its function
@@ -1855,7 +1896,7 @@ function recordParameterArguments(
                 passedRecords.set(parameter.local, records as IrExpression[]);
         });
     }
-    recordEngineHandedArguments(program);
+    recordEngineHandedArguments(program, direct);
 }
 
 /**
@@ -1894,12 +1935,15 @@ function writesThrough(fn: IrFunction, local: IrLocal): boolean {
  */
 const engineHandedArguments = new WeakMap<IrLocal, readonly IrExpression[]>();
 
-function recordEngineHandedArguments(program: IrProgram): void {
-    const direct = directCalls(program);
+function recordEngineHandedArguments(
+    program: IrProgram,
+    direct: ReadonlyMap<IrFunction, readonly IrExpression[]>,
+): void {
+    const heldIndex = buildHeldValueIndex(program, direct);
     for (const [fn, list] of [
         ...direct,
-        ...heldClosureCalls(program, direct),
-        ...objectMethodCalls(program),
+        ...heldClosureCalls(program, heldIndex),
+        ...objectMethodCalls(program, direct, heldIndex),
     ])
         fn.parameters.forEach((parameter, index) => {
             const passed =
@@ -1963,9 +2007,10 @@ function handedToEngineOnly(fn: IrFunction, local: IrLocal): boolean {
  */
 function objectMethodCalls(
     program: IrProgram,
+    direct: ReadonlyMap<IrFunction, readonly IrExpression[]>,
+    heldIndex: HeldValueIndex,
 ): Map<IrFunction, IrExpression[]> {
     const calls = new Map<IrFunction, IrExpression[]>();
-    const direct = directCalls(program);
     const initialized = new Map<IrExpression, IrLocal>();
     for (const fn of program.functions)
         walkFunction(
@@ -2001,7 +2046,7 @@ function objectMethodCalls(
                     : undefined;
             const found =
                 holders && !readsThis([...methods.values()])
-                    ? holderMethodCalls(program, holders, methods, direct)
+                    ? holderMethodCalls(heldIndex, holders, methods)
                     : undefined;
             for (const [method, list] of found ?? []) calls.set(method, list);
         });
@@ -2021,6 +2066,9 @@ function objectHolders(
 ): ReadonlySet<IrLocal> | undefined {
     const own = initialized.get(object);
     if (own) return new Set([own]);
+    const sites = direct.get(fn);
+    if (fn.async || fn.generator || !sites || sites.length === 0)
+        return undefined;
     const returns: IrExpression[] = [];
     let others = 0;
     walkFunction(
@@ -2033,16 +2081,7 @@ function objectHolders(
             else others++;
         },
     );
-    const sites = direct.get(fn);
-    if (
-        returns.length !== 1 ||
-        others > 0 ||
-        fn.async ||
-        fn.generator ||
-        !sites ||
-        sites.length === 0
-    )
-        return undefined;
+    if (returns.length !== 1 || others > 0) return undefined;
     const holders = new Set<IrLocal>();
     for (const site of sites) {
         const local = initialized.get(site);
@@ -2064,53 +2103,47 @@ function readsThis(methods: readonly IrFunction[]): boolean {
 
 /**
  * The calls of an object's methods through the locals holding it
- * (`heldValueUses`): each read a call's receiver or a read of a field no
+ * (`HeldValueIndex`): each read a call's receiver or a read of a field no
  * method holds; undefined where a read is any other use.
  */
 function holderMethodCalls(
-    program: IrProgram,
+    index: HeldValueIndex,
     roots: ReadonlySet<IrLocal>,
     methods: ReadonlyMap<string, IrFunction>,
-    direct: ReadonlyMap<IrFunction, readonly IrExpression[]>,
 ): Map<IrFunction, IrExpression[]> | undefined {
+    const holders = closeHeldLocals(index, roots);
     const calls = new Map<IrFunction, IrExpression[]>();
-    const complete = heldValueUses(
-        program,
-        roots,
-        direct,
-        (expression, held) => {
-            if (
-                expression.kind === "call" &&
-                expression.callee.kind === "method" &&
-                held(expression.callee.receiver)
-            ) {
-                const method = methods.get(expression.callee.name);
-                if (method)
-                    calls.set(method, [
-                        ...(calls.get(method) ?? []),
-                        expression,
-                    ]);
-                return method !== undefined;
-            }
-            return (
-                expression.kind === "property" &&
-                held(expression.object) &&
-                !methods.has(expression.name)
-            );
-        },
-    );
-    return complete ? calls : undefined;
+    let reads = 0;
+    let allowed = 0;
+    for (const local of holders) {
+        reads += index.reads.get(local) ?? 0;
+        const passed = index.directArgPasses.get(local);
+        if (passed)
+            for (const [param, count] of passed)
+                if (holders.has(param)) allowed += count;
+        for (const { name, call } of index.methodCalls.get(local) ?? []) {
+            const method = methods.get(name);
+            if (!method) continue;
+            const list = calls.get(method);
+            if (list) list.push(call);
+            else calls.set(method, [call]);
+            allowed++;
+        }
+        for (const name of index.propertyReads.get(local) ?? [])
+            if (!methods.has(name)) allowed++;
+    }
+    return reads === allowed ? calls : undefined;
 }
 
 /**
  * The calls of each closure a local it initializes alone holds (`const
  * create = async (options) => ...`), through that local and the
- * parameters it is passed to (`heldValueUses`), where every read calls it
+ * parameters it is passed to (`HeldValueIndex`), where every read calls it
  * or hands it on so; a closure a read takes otherwise is left out.
  */
 function heldClosureCalls(
     program: IrProgram,
-    direct: ReadonlyMap<IrFunction, readonly IrExpression[]>,
+    index: HeldValueIndex,
 ): Map<IrFunction, IrExpression[]> {
     const calls = new Map<IrFunction, IrExpression[]>();
     for (const fn of program.functions)
@@ -2128,21 +2161,25 @@ function heldClosureCalls(
                     statement.local.reassigned
                 )
                     return;
-                const sites: IrExpression[] = [];
-                const complete = heldValueUses(
-                    program,
+                const holders = closeHeldLocals(
+                    index,
                     new Set([statement.local]),
-                    direct,
-                    (expression, held) => {
-                        const called =
-                            expression.kind === "call" &&
-                            expression.callee.kind === "value" &&
-                            held(expression.callee.value);
-                        if (called) sites.push(expression);
-                        return called;
-                    },
                 );
-                if (complete && sites.length > 0)
+                const sites: IrExpression[] = [];
+                let reads = 0;
+                let allowed = 0;
+                for (const local of holders) {
+                    reads += index.reads.get(local) ?? 0;
+                    const passed = index.directArgPasses.get(local);
+                    if (passed)
+                        for (const [param, count] of passed)
+                            if (holders.has(param)) allowed += count;
+                    for (const call of index.valueCalls.get(local) ?? []) {
+                        sites.push(call);
+                        allowed++;
+                    }
+                }
+                if (reads === allowed && sites.length > 0)
                     calls.set(closure.function, sites);
             },
         );
@@ -2150,83 +2187,170 @@ function heldClosureCalls(
 }
 
 /**
- * Whether a value the `roots` alone hold stays within uses the program
- * shows: closed over parameters -- a parameter of a function the program
- * only calls directly holds it where every call passes a holder there --,
- * every read of a holder either handed to such a parameter or a use `own`
- * accepts (`held` telling whether an expression reads a holder).
+ * Single-pass index of local reads, calls, property reads and direct-call
+ * parameter forwarding for `heldClosureCalls` and `objectMethodCalls`.
  */
-function heldValueUses(
+interface HeldValueIndex {
+    readonly reads: ReadonlyMap<IrLocal, number>;
+    readonly valueCalls: ReadonlyMap<IrLocal, readonly IrExpression[]>;
+    readonly methodCalls: ReadonlyMap<
+        IrLocal,
+        readonly { readonly name: string; readonly call: IrExpression }[]
+    >;
+    readonly propertyReads: ReadonlyMap<IrLocal, readonly string[]>;
+    readonly directArgPasses: ReadonlyMap<
+        IrLocal,
+        ReadonlyMap<IrLocal, number>
+    >;
+    readonly paramArgLocals: ReadonlyMap<IrLocal, ReadonlySet<IrLocal>>;
+    readonly argToParams: ReadonlyMap<IrLocal, readonly IrLocal[]>;
+}
+
+function buildHeldValueIndex(
     program: IrProgram,
-    roots: ReadonlySet<IrLocal>,
     direct: ReadonlyMap<IrFunction, readonly IrExpression[]>,
-    own: (
-        expression: IrExpression,
-        held: (value: IrExpression) => boolean,
-    ) => boolean,
-): boolean {
-    const holders = new Set(roots);
-    const held = (value: IrExpression): boolean => {
-        const read = unview(value);
-        return read.kind === "local" && holders.has(read.local);
-    };
-    // A parameter every call passes a holder holds the value too.
-    for (let grown = true; grown;) {
-        grown = false;
-        for (const [fn, sites] of direct)
-            fn.parameters.forEach((parameter, index) => {
+): HeldValueIndex {
+    const paramArgLocals = new Map<IrLocal, Set<IrLocal>>();
+    const argToParams = new Map<IrLocal, IrLocal[]>();
+    for (const [fn, sites] of direct) {
+        if (sites.length === 0) continue;
+        fn.parameters.forEach((parameter, index) => {
+            if (
+                parameter.rest ||
+                parameter.initializer ||
+                parameter.local.reassigned
+            )
+                return;
+            const required = new Set<IrLocal>();
+            for (const site of sites) {
                 if (
-                    holders.has(parameter.local) ||
-                    parameter.rest ||
-                    parameter.initializer ||
-                    parameter.local.reassigned ||
-                    sites.length === 0 ||
-                    !sites.every((site) => {
-                        const argument =
-                            site.kind === "call"
-                                ? site.arguments[index]
-                                : undefined;
-                        return (
-                            site.kind === "call" &&
-                            site.arguments
-                                .slice(0, index + 1)
-                                .every((each) => !each.spread) &&
-                            argument !== undefined &&
-                            held(argument.value)
-                        );
-                    })
+                    site.kind !== "call" ||
+                    site.arguments.length <= index ||
+                    site.arguments
+                        .slice(0, index + 1)
+                        .some((each) => each.spread)
                 )
                     return;
-                holders.add(parameter.local);
-                grown = true;
-            });
+                const read = unview(site.arguments[index]!.value);
+                if (read.kind !== "local") return;
+                required.add(read.local);
+            }
+            paramArgLocals.set(parameter.local, required);
+            for (const arg of required) {
+                const list = argToParams.get(arg);
+                if (list) list.push(parameter.local);
+                else argToParams.set(arg, [parameter.local]);
+            }
+        });
     }
-    let reads = 0;
-    let allowed = 0;
+    const reads = new Map<IrLocal, number>();
+    const valueCalls = new Map<IrLocal, IrExpression[]>();
+    const methodCalls = new Map<
+        IrLocal,
+        { readonly name: string; readonly call: IrExpression }[]
+    >();
+    const propertyReads = new Map<IrLocal, string[]>();
+    const directArgPasses = new Map<IrLocal, Map<IrLocal, number>>();
     for (const fn of program.functions)
         walkFunction(fn, (expression) => {
-            if (expression.kind === "local" && holders.has(expression.local))
-                reads++;
-            if (own(expression, held)) allowed++;
-            else if (
-                expression.kind === "call" &&
+            if (expression.kind === "local") {
+                reads.set(
+                    expression.local,
+                    (reads.get(expression.local) ?? 0) + 1,
+                );
+                return;
+            }
+            if (expression.kind === "property") {
+                const object = unview(expression.object);
+                if (object.kind === "local") {
+                    const list = propertyReads.get(object.local);
+                    if (list) list.push(expression.name);
+                    else propertyReads.set(object.local, [expression.name]);
+                }
+                return;
+            }
+            if (expression.kind !== "call") return;
+            if (expression.callee.kind === "value") {
+                const callee = unview(expression.callee.value);
+                if (callee.kind === "local") {
+                    const list = valueCalls.get(callee.local);
+                    if (list) list.push(expression);
+                    else valueCalls.set(callee.local, [expression]);
+                }
+            } else if (expression.callee.kind === "method") {
+                const receiver = unview(expression.callee.receiver);
+                if (receiver.kind === "local") {
+                    const entry = {
+                        name: expression.callee.name,
+                        call: expression,
+                    };
+                    const list = methodCalls.get(receiver.local);
+                    if (list) list.push(entry);
+                    else methodCalls.set(receiver.local, [entry]);
+                }
+            } else if (
                 expression.callee.kind === "function" &&
                 direct.has(expression.callee.function)
             ) {
                 const parameters = expression.callee.function.parameters;
                 expression.arguments.forEach((argument, index) => {
                     const parameter = parameters[index];
-                    if (
-                        !argument.spread &&
-                        held(argument.value) &&
-                        parameter !== undefined &&
-                        holders.has(parameter.local)
-                    )
-                        allowed++;
+                    if (argument.spread || parameter === undefined) return;
+                    const read = unview(argument.value);
+                    if (read.kind !== "local") return;
+                    let counts = directArgPasses.get(read.local);
+                    if (!counts)
+                        directArgPasses.set(
+                            read.local,
+                            (counts = new Map<IrLocal, number>()),
+                        );
+                    counts.set(
+                        parameter.local,
+                        (counts.get(parameter.local) ?? 0) + 1,
+                    );
                 });
             }
         });
-    return reads === allowed;
+    return {
+        reads,
+        valueCalls,
+        methodCalls,
+        propertyReads,
+        directArgPasses,
+        paramArgLocals,
+        argToParams,
+    };
+}
+
+/**
+ * The transitive closure of `roots` over direct-call parameters whose
+ * every call site passes a local in the set.
+ */
+function closeHeldLocals(
+    index: HeldValueIndex,
+    roots: ReadonlySet<IrLocal>,
+): Set<IrLocal> {
+    const holders = new Set(roots);
+    const queue = [...roots];
+    for (let head = 0; head < queue.length; head++) {
+        const local = queue[head]!;
+        for (const param of index.argToParams.get(local) ?? []) {
+            if (holders.has(param)) continue;
+            const required = index.paramArgLocals.get(param);
+            if (!required) continue;
+            let allHeld = true;
+            for (const arg of required)
+                if (!holders.has(arg)) {
+                    allHeld = false;
+                    break;
+                }
+            if (allHeld) {
+                holders.add(param);
+                queue.push(param);
+            }
+        }
+    }
+    return holders;
 }
 
 /** Each local's stored `type`s (`input.type = "file"`), as generation knows them (`recordLocalInitializers`). */
@@ -2242,6 +2366,7 @@ export function storedInputTypes(
 }
 
 function recordLocalInitializers(program: IrProgram): void {
+    knownArgumentCache = new WeakMap();
     const reads = new Map<IrLocal, number>();
     storedTypes = new Map();
     storedMembers = new Map();
@@ -2668,6 +2793,8 @@ export function generationDocument(
 export function generationValue(
     expression: IrExpression,
 ): GenerationValue | typeof UNKNOWN_AT_GENERATION {
+    if (expressionPathValues.has(expression))
+        return expressionPathValues.get(expression)!;
     switch (expression.kind) {
         case "constant":
             return decodedDocuments.has(expression)
@@ -2680,7 +2807,8 @@ export function generationValue(
             if (onPath && "value" in onPath)
                 return typeof onPath.value === "object" &&
                     onPath.value !== null &&
-                    partialRecordValues.has(onPath.value)
+                    (partialRecordValues.has(onPath.value) ||
+                        presentScalarValues.has(onPath.value))
                     ? UNKNOWN_AT_GENERATION
                     : onPath.value;
             // The literal a followed call passes the parameter on this path.
@@ -2733,7 +2861,15 @@ export function generationValue(
             }
             // A member of a record a path holds a local at, at any depth.
             const onPath = pathMember(object);
-            if (onPath) return recordMember(onPath.value, expression.name);
+            if (onPath) {
+                if (
+                    expression.optional &&
+                    (onPath.value === undefined || onPath.value === null)
+                )
+                    return undefined;
+                const member = recordMember(onPath.value, expression.name);
+                return isPartialRecord(member) ? UNKNOWN_AT_GENERATION : member;
+            }
             // A primitive of a literal no read changes (`INFO.cellWidthPx`).
             const literal = literalOf(expression.object);
             if (literal) return literalProperty(literal, expression.name);
@@ -2766,9 +2902,17 @@ export function generationValue(
                 if (native) return native;
             }
             const operand = generationValue(expression.operand);
+            if (expression.operator === "typeof")
+                return operand === UNKNOWN_AT_GENERATION
+                    ? isPathPartialRecord(expression.operand)
+                        ? "object"
+                        : operand
+                    : typeof operand;
             if (expression.operator === "!")
                 return operand === UNKNOWN_AT_GENERATION
-                    ? operand
+                    ? isPathPartialRecord(expression.operand)
+                        ? false
+                        : operand
                     : !generationTruthy(operand);
             if (typeof operand !== "number") return UNKNOWN_AT_GENERATION;
             return expression.operator === "-"
@@ -2803,6 +2947,22 @@ export function generationValue(
                 primitive(right)
             )
                 return (left === right) === (expression.operator === "===");
+            if (
+                (expression.operator === "===" ||
+                    expression.operator === "!==" ||
+                    expression.operator === "==" ||
+                    expression.operator === "!=") &&
+                ((left === UNKNOWN_AT_GENERATION &&
+                    isPathNonNullish(expression.left) &&
+                    (right === undefined || right === null)) ||
+                    (right === UNKNOWN_AT_GENERATION &&
+                        isPathNonNullish(expression.right) &&
+                        (left === undefined || left === null)))
+            )
+                return (
+                    expression.operator === "!==" ||
+                    expression.operator === "!="
+                );
             if (typeof left !== "number" || typeof right !== "number")
                 return UNKNOWN_AT_GENERATION;
             switch (expression.operator) {
@@ -2845,17 +3005,21 @@ export function generationValue(
         // The branch a known test takes.
         case "conditional": {
             const test = generationValue(expression.test);
-            return test === UNKNOWN_AT_GENERATION
-                ? test
-                : generationValue(
-                      generationTruthy(test)
-                          ? expression.then
-                          : expression.otherwise,
-                  );
+            if (test === UNKNOWN_AT_GENERATION)
+                return isPathPartialRecord(expression.test)
+                    ? generationValue(expression.then)
+                    : test;
+            return generationValue(
+                generationTruthy(test) ? expression.then : expression.otherwise,
+            );
         }
         case "logical": {
             const left = generationValue(expression.left);
-            if (left === UNKNOWN_AT_GENERATION) return left;
+            if (left === UNKNOWN_AT_GENERATION)
+                return expression.operator === "&&" &&
+                    isPathPartialRecord(expression.left)
+                    ? generationValue(expression.right)
+                    : left;
             const takesRight =
                 expression.operator === "||"
                     ? !left
@@ -2869,11 +3033,15 @@ export function generationValue(
         case "array": {
             const elements: GenerationValue[] = [];
             for (const element of expression.elements) {
-                const value = element.spread
-                    ? UNKNOWN_AT_GENERATION
-                    : generationValue(element.value);
-                if (value === UNKNOWN_AT_GENERATION) return value;
-                elements.push(value);
+                if (element.spread) {
+                    const spread = generationValue(element.value);
+                    if (!isGenerationList(spread)) return UNKNOWN_AT_GENERATION;
+                    elements.push(...spread);
+                } else {
+                    const value = generationValue(element.value);
+                    if (value === UNKNOWN_AT_GENERATION) return value;
+                    elements.push(value);
+                }
             }
             return elements;
         }
@@ -2886,6 +3054,25 @@ export function generationValue(
                     : UNKNOWN_AT_GENERATION;
                 if (value === UNKNOWN_AT_GENERATION) return value;
                 fields[field.name] = value;
+            }
+            return fields;
+        }
+        case "object-members": {
+            const fields: Record<string, GenerationValue> = {};
+            for (const member of expression.members) {
+                if (member.kind === "field") {
+                    const value = generationValue(member.value);
+                    if (value === UNKNOWN_AT_GENERATION) return value;
+                    fields[expression.layout.fields[member.field]!.name] =
+                        value;
+                } else if (member.kind === "spread") {
+                    const spread = generationValue(member.value);
+                    if (!isGenerationRecord(spread))
+                        return UNKNOWN_AT_GENERATION;
+                    Object.assign(fields, spread);
+                } else {
+                    return UNKNOWN_AT_GENERATION;
+                }
             }
             return fields;
         }
@@ -2915,17 +3102,54 @@ export function nativeTypeof(operand: IrExpression): "function" | undefined {
  * What a path holds a local at (`withPathValues`), or a member chain of it
  * (`opts.tone`); undefined for another expression.
  */
-function pathMember(
+/** Whether `expression` is a local or path member currently bound to a partial generation record (`partialRecordValues`). */
+function isPathPartialRecord(expression: IrExpression): boolean {
+    const onPath = pathMember(expression);
+    return Boolean(onPath && isPartialRecord(onPath.value));
+}
+
+/** Whether `expression` is a local or path member currently bound to a partial generation record or present scalar. */
+function isPathNonNullish(
+    expression: IrExpression,
+    seen: ReadonlySet<IrLocal> = new Set(),
+): boolean {
+    const onPath = pathMember(expression);
+    if (
+        onPath &&
+        (isPartialRecord(onPath.value) || isPresentScalar(onPath.value))
+    )
+        return true;
+    const read = unview(expression);
+    if (
+        read.kind === "local" &&
+        !read.local.reassigned &&
+        !seen.has(read.local)
+    ) {
+        const init = localInitializer(read.local);
+        if (init) {
+            const next = new Set(seen);
+            next.add(read.local);
+            return isPathNonNullish(init, next);
+        }
+    }
+    return false;
+}
+
+export function pathMember(
     expression: IrExpression,
 ): { readonly value: GenerationValue } | undefined {
-    if (expression.kind === "local") {
-        const held = pathValues.get(expression.local);
+    const read = unview(expression);
+    if (read.kind === "optional-chain") return pathMember(read.value);
+    if (read.kind === "local") {
+        const held = pathValues.get(read.local);
         return held && "value" in held ? held : undefined;
     }
-    if (expression.kind !== "property") return undefined;
-    const owner = pathMember(unview(expression.object));
+    if (read.kind !== "property") return undefined;
+    const owner = pathMember(read.object);
     if (!owner) return undefined;
-    const value = recordMember(owner.value, expression.name);
+    if (read.optional && (owner.value === undefined || owner.value === null))
+        return { value: undefined };
+    const value = recordMember(owner.value, read.name);
     return value === UNKNOWN_AT_GENERATION ? undefined : { value };
 }
 
@@ -2958,7 +3182,12 @@ export function elementCreation(
 export function isGenerationRecord(
     value: unknown,
 ): value is { readonly [key: string]: GenerationValue } {
-    return typeof value === "object" && value !== null && !Array.isArray(value);
+    return (
+        typeof value === "object" &&
+        value !== null &&
+        !Array.isArray(value) &&
+        !presentScalarValues.has(value)
+    );
 }
 
 /**
@@ -3172,12 +3401,13 @@ export function recordMember(
         documentObjects.has(record)
     )
         return documentMember(record, name);
-    return typeof record === "object" &&
-        record !== null &&
-        !Array.isArray(record) &&
-        Object.hasOwn(record, name)
-        ? (record as { readonly [key: string]: GenerationValue })[name]!
-        : UNKNOWN_AT_GENERATION;
+    if (typeof record !== "object" || record === null || Array.isArray(record))
+        return UNKNOWN_AT_GENERATION;
+    if (Object.hasOwn(record, name))
+        return (record as { readonly [key: string]: GenerationValue })[name]!;
+    return isPartialRecord(record) || name in Object.prototype
+        ? UNKNOWN_AT_GENERATION
+        : undefined;
 }
 
 /** The program functions whose return `returnedValue` is evaluating. */
@@ -3194,13 +3424,15 @@ const evaluatingFunctions = new Set<IrFunction>();
 function returnedValue(
     fn: IrFunction,
     args: readonly IrArgument[],
-    values: readonly (GenerationValue | typeof UNKNOWN_AT_GENERATION)[],
+    evaluateArg: (
+        index: number,
+    ) => GenerationValue | typeof UNKNOWN_AT_GENERATION,
 ): GenerationValue | typeof UNKNOWN_AT_GENERATION {
     if (
         fn.async ||
         fn.generator ||
         fn.owner ||
-        values.length > fn.parameters.length ||
+        args.length > fn.parameters.length ||
         evaluatingFunctions.has(fn)
     )
         return UNKNOWN_AT_GENERATION;
@@ -3220,8 +3452,8 @@ function returnedValue(
             continue;
         }
         const value =
-            index < values.length
-                ? values[index]!
+            index < args.length
+                ? evaluateArg(index)
                 : parameter.initializer
                   ? generationValue(parameter.initializer)
                   : undefined;
@@ -3331,84 +3563,143 @@ function generationCall(
     if (call.arguments.some((argument) => argument.spread))
         return UNKNOWN_AT_GENERATION;
     const called = programCallee(call);
-    const arguments_ = () =>
-        call.arguments.map((argument) => generationValue(argument.value));
-    // A function generation evaluates for a scalar takes its arguments as
-    // JavaScript formats them.
-    const values =
-        called && holdsOnly(called.returnType, ["number", "string", "boolean"])
-            ? withFormattedMath(arguments_)
-            : arguments_();
-    // A regular expression literal a string method takes (`replace`).
-    const first_ = call.arguments[0] && unview(call.arguments[0].value);
-    const pattern = first_?.kind === "regexp" ? regExpOf(first_) : undefined;
-    if (call.callee.kind === "method" && call.callee.receiver)
-        return knownMethodCall(
-            receiverValue(call.callee.receiver, call.callee.name),
-            call.callee.name,
-            values,
-            pattern,
+    if (call.callee.kind === "method" && call.callee.receiver) {
+        const name = call.callee.name;
+        if (
+            name !== "replace" &&
+            name !== "replaceAll" &&
+            !numberFormatOf(name) &&
+            !PURE_STRING_METHODS.has(name)
+        )
+            return UNKNOWN_AT_GENERATION;
+        const receiver = receiverValue(call.callee.receiver, name);
+        if (receiver === UNKNOWN_AT_GENERATION) return UNKNOWN_AT_GENERATION;
+        const values = call.arguments.map((argument) =>
+            generationValue(argument.value),
         );
-    if (called) return returnedValue(called, call.arguments, values);
+        const first_ = call.arguments[0] && unview(call.arguments[0].value);
+        const pattern =
+            first_?.kind === "regexp" ? regExpOf(first_) : undefined;
+        return knownMethodCall(receiver, name, values, pattern);
+    }
+    if (called) {
+        const format = holdsOnly(called.returnType, [
+            "number",
+            "string",
+            "boolean",
+        ]);
+        const evalArg = (index: number) =>
+            format
+                ? withFormattedMath(() =>
+                      generationValue(call.arguments[index]!.value),
+                  )
+                : generationValue(call.arguments[index]!.value);
+        return returnedValue(called, call.arguments, evalArg);
+    }
     if (call.callee.kind !== "intrinsic") return UNKNOWN_AT_GENERATION;
-    const [first, second] = values;
     const method = /^(?:Number|String)\.prototype\.(\w+)$/.exec(
         call.callee.name,
     );
-    if (method && call.callee.receiver)
-        return knownMethodCall(
-            receiverValue(call.callee.receiver, method[1]!),
-            method[1]!,
-            values,
-            pattern,
+    if (method && call.callee.receiver) {
+        const name = method[1]!;
+        if (
+            name !== "replace" &&
+            name !== "replaceAll" &&
+            !numberFormatOf(name) &&
+            !PURE_STRING_METHODS.has(name)
+        )
+            return UNKNOWN_AT_GENERATION;
+        const receiver = receiverValue(call.callee.receiver, name);
+        if (receiver === UNKNOWN_AT_GENERATION) return UNKNOWN_AT_GENERATION;
+        const values = call.arguments.map((argument) =>
+            generationValue(argument.value),
         );
+        const first_ = call.arguments[0] && unview(call.arguments[0].value);
+        const pattern =
+            first_?.kind === "regexp" ? regExpOf(first_) : undefined;
+        return knownMethodCall(receiver, name, values, pattern);
+    }
     // A `Math` member of numbers generation knows (`foldMathCall`, the one
     // table).
     const math = /^Math\.(\w+)$/.exec(call.callee.name);
     if (math) {
-        const numbers = values.filter(
-            (value): value is number => typeof value === "number",
-        );
+        const numbers: number[] = [];
+        for (const argument of call.arguments) {
+            const value = generationValue(argument.value);
+            if (typeof value !== "number") return UNKNOWN_AT_GENERATION;
+            numbers.push(value);
+        }
         return (
-            (numbers.length === values.length
-                ? foldMathCall(math[1]!, numbers, formattedMath)
-                : undefined) ?? UNKNOWN_AT_GENERATION
+            foldMathCall(math[1]!, numbers, formattedMath) ??
+            UNKNOWN_AT_GENERATION
         );
     }
     switch (call.callee.name) {
-        case "parseFloat":
-            return values.length === 1 && typeof first === "string"
+        case "parseFloat": {
+            if (call.arguments.length !== 1) return UNKNOWN_AT_GENERATION;
+            const first = generationValue(call.arguments[0]!.value);
+            return typeof first === "string"
                 ? parseFloat(first)
                 : UNKNOWN_AT_GENERATION;
+        }
         // ToNumber of a primitive generation knows.
-        case "Number":
-            return values.length === 0
-                ? 0
-                : values.length === 1 &&
-                    (first === null ||
-                        first === undefined ||
-                        ["number", "string", "boolean"].includes(typeof first))
-                  ? Number(first)
-                  : UNKNOWN_AT_GENERATION;
-        case "Number.isFinite":
-            return values.length === 1 && first !== UNKNOWN_AT_GENERATION
+        case "Number": {
+            if (call.arguments.length === 0) return 0;
+            if (call.arguments.length !== 1) return UNKNOWN_AT_GENERATION;
+            const first = generationValue(call.arguments[0]!.value);
+            return first === null ||
+                first === undefined ||
+                ["number", "string", "boolean"].includes(typeof first)
+                ? Number(first)
+                : UNKNOWN_AT_GENERATION;
+        }
+        case "Number.isFinite": {
+            if (call.arguments.length !== 1) return UNKNOWN_AT_GENERATION;
+            const first = generationValue(call.arguments[0]!.value);
+            return first !== UNKNOWN_AT_GENERATION
                 ? Number.isFinite(first)
                 : UNKNOWN_AT_GENERATION;
+        }
+        case "RegExp.prototype.test": {
+            if (!call.callee.receiver || call.arguments.length !== 1)
+                return UNKNOWN_AT_GENERATION;
+            const raw = unview(call.callee.receiver);
+            const receiver =
+                raw.kind === "local" ? localInitializer(raw.local) : raw;
+            if (!receiver || receiver.kind !== "regexp")
+                return UNKNOWN_AT_GENERATION;
+            const pattern = regExpOf(receiver);
+            const first = generationValue(call.arguments[0]!.value);
+            if (
+                !pattern ||
+                typeof first !== "string" ||
+                pattern.global ||
+                pattern.sticky
+            )
+                return UNKNOWN_AT_GENERATION;
+            return pattern.test(first);
+        }
         case "URLSearchParams.prototype.get":
         case "URLSearchParams.prototype.has": {
             const query =
                 call.callee.receiver && generationQuery(call.callee.receiver);
-            if (query === undefined || typeof first !== "string")
+            if (query === undefined || call.arguments.length === 0)
                 return UNKNOWN_AT_GENERATION;
+            const first = generationValue(call.arguments[0]!.value);
+            if (typeof first !== "string") return UNKNOWN_AT_GENERATION;
             if (call.callee.name.endsWith(".get"))
-                return values.length === 1
+                return call.arguments.length === 1
                     ? foldedSearchParamGet(query, first)
                     : UNKNOWN_AT_GENERATION;
-            return values.length === 1
-                ? foldedSearchParamHas(query, first)
-                : values.length === 2 && typeof second === "string"
-                  ? foldedSearchParamHas(query, first, second)
-                  : UNKNOWN_AT_GENERATION;
+            if (call.arguments.length === 1)
+                return foldedSearchParamHas(query, first);
+            if (call.arguments.length === 2) {
+                const second = generationValue(call.arguments[1]!.value);
+                return typeof second === "string"
+                    ? foldedSearchParamHas(query, first, second)
+                    : UNKNOWN_AT_GENERATION;
+            }
+            return UNKNOWN_AT_GENERATION;
         }
         default:
             return UNKNOWN_AT_GENERATION;
@@ -3422,7 +3713,7 @@ function generationCall(
  * `replace` or `replaceAll` of a string by a string. A call JavaScript
  * throws for (a digit count out of range) is unknown.
  */
-function knownMethodCall(
+export function knownMethodCall(
     receiver: GenerationValue | typeof UNKNOWN_AT_GENERATION,
     name: string,
     values: readonly (GenerationValue | typeof UNKNOWN_AT_GENERATION)[],
@@ -3480,7 +3771,7 @@ function knownMethodCall(
 }
 
 /** A regular expression literal's object (a fresh one, as each evaluation makes); undefined for one generation cannot make. */
-function regExpOf(
+export function regExpOf(
     literal: IrExpression & { kind: "regexp" },
 ): RegExp | undefined {
     try {
@@ -4922,6 +5213,20 @@ function inlineHelpers(program: IrProgram, checker: ts.TypeChecker): boolean {
                 assigns.set(fn, (known = assignsParameter(fn)));
             return known;
         };
+        // Whether a helper passes a parameter directly to `createShaderMaterial`,
+        // once per pass (so wrappers like `createSilhouetteMaterial(options)`
+        // inline all call sites including the last, and from `return` statements).
+        const forwardsShader = new Map<IrFunction, boolean>();
+        const forwards = (fn: IrFunction): boolean => {
+            let known = forwardsShader.get(fn);
+            if (known === undefined)
+                forwardsShader.set(fn, (known = forwardsShaderOptions(fn)));
+            return known;
+        };
+        const forwardingShader = (call: IrExpression | undefined): boolean =>
+            call?.kind === "call" &&
+            call.callee.kind === "function" &&
+            forwards(call.callee.function);
         // An async helper only where its call is awaited, handing back no
         // promise: its awaits then run in the caller's, the awaited value
         // the one it returns.
@@ -4940,9 +5245,11 @@ function inlineHelpers(program: IrProgram, checker: ts.TypeChecker): boolean {
             return helper &&
                 helper !== caller &&
                 (helper.async ? awaited : !awaited) &&
-                // A copying helper's last call too: its argument is the
-                // literal its stores spell.
-                ((sites.get(helper) ?? 0) > 1 || copies(helper)) &&
+                // A copying or shader-options-forwarding helper's last call too:
+                // its argument is the literal its stores/creation spell.
+                ((sites.get(helper) ?? 0) > 1 ||
+                    copies(helper) ||
+                    forwards(helper)) &&
                 call?.kind === "call" &&
                 passesEach(call, helper) &&
                 inlinedHelper(
@@ -4967,7 +5274,7 @@ function inlineHelpers(program: IrProgram, checker: ts.TypeChecker): boolean {
                 return passed
                     ? !parameter.initializer ||
                           !admitsUndefined(passed.value.type)
-                    : parameter.initializer !== undefined;
+                    : true;
             });
         const records = (type: ts.Type) => holdsEngineRecord(type, checker);
         const engineObject = (type: ts.Type) =>
@@ -5005,7 +5312,7 @@ function inlineHelpers(program: IrProgram, checker: ts.TypeChecker): boolean {
             const hoisted = hoistCalls(
                 fn,
                 (call) =>
-                    assigning(call) &&
+                    (assigning(call) || forwardingShader(call)) &&
                     statementHelper(call, fn, false) !== undefined,
                 () => nextId++,
                 reads,
@@ -5386,6 +5693,26 @@ function assignsParameter(fn: IrFunction): boolean {
             assigns = true;
     });
     return assigns;
+}
+
+/** Whether `fn` passes one of its own parameters directly to `createShaderMaterial`. */
+function forwardsShaderOptions(fn: IrFunction): boolean {
+    const parameters = new Set(fn.parameters.map(({ local }) => local));
+    let forwards = false;
+    walkFunction(fn, (expression) => {
+        if (
+            forwards ||
+            expression.kind !== "call" ||
+            engineCallName(expression) !== "createShaderMaterial"
+        )
+            return;
+        const first = expression.arguments[0];
+        if (!first || first.spread) return;
+        const read = unview(first.value);
+        if (read.kind === "local" && parameters.has(read.local))
+            forwards = true;
+    });
+    return forwards;
 }
 
 /**
@@ -7269,10 +7596,13 @@ function generationTruthy(value: GenerationValue): boolean {
  */
 export function settledTest(
     test: IrExpression,
-    reads: boolean,
+    reads: AccessorReads,
     known?: KnownTruthiness,
 ): boolean | undefined {
-    if (hasEffects(test, reads)) return undefined;
+    if (
+        hasEffects(test, reads, (prop) => pathMember(prop.object) !== undefined)
+    )
+        return undefined;
     return settledTruthiness(test, new Set(), known);
 }
 
@@ -7302,16 +7632,39 @@ function settledTruthiness(
     const read = unview(expression);
     switch (read.kind) {
         case "object":
+        case "object-members":
         case "array":
         case "closure":
             return true;
         case "local": {
+            const held = pathHeld(read.local);
+            if (
+                held &&
+                "value" in held &&
+                typeof held.value === "object" &&
+                held.value !== null &&
+                partialRecordValues.has(held.value)
+            )
+                return true;
             const answered = known?.(read.local);
             if (answered !== undefined) return answered;
             const initializer = localInitializer(read.local);
             if (read.local.reassigned || seen.has(read.local) || !initializer)
                 return undefined;
             return settle(initializer, new Set([...seen, read.local]));
+        }
+        case "property": {
+            const onPath = pathMember(unview(read.object));
+            if (onPath) {
+                const member = recordMember(onPath.value, read.name);
+                if (
+                    typeof member === "object" &&
+                    member !== null &&
+                    partialRecordValues.has(member)
+                )
+                    return true;
+            }
+            return undefined;
         }
         case "unary": {
             const operand =
@@ -7544,23 +7897,45 @@ export function passedArguments(
  * be the same part of a decoded document (`documentObjects`): the first
  * of them; undefined otherwise.
  */
+let knownArgumentCache = new WeakMap<IrLocal, IrExpression | null>();
+
 function knownArgument(parameter: IrLocal): IrExpression | undefined {
     const passed = passedArguments(parameter);
     if (!passed || passed.length === 0 || readingLocals.has(parameter))
         return undefined;
+    const cacheable =
+        readingLocals.size === 0 &&
+        pathValues.size === 0 &&
+        !formattedMath &&
+        evaluatingFunctions.size === 0;
+    if (cacheable) {
+        const cached = knownArgumentCache.get(parameter);
+        if (cached !== undefined) return cached ?? undefined;
+    }
     readingLocals.add(parameter);
+    let result: IrExpression | undefined;
     try {
-        const [first, ...rest] = passed.map(generationValue);
-        return first !== UNKNOWN_AT_GENERATION &&
+        const first = generationValue(passed[0]!);
+        if (
+            first !== UNKNOWN_AT_GENERATION &&
             (typeof first !== "object" ||
                 first === null ||
-                documentObjects.has(first)) &&
-            rest.every((value) => Object.is(value, first))
-            ? passed[0]
-            : undefined;
+                documentObjects.has(first))
+        ) {
+            let same = true;
+            for (let i = 1; i < passed.length; i++) {
+                if (!Object.is(generationValue(passed[i]!), first)) {
+                    same = false;
+                    break;
+                }
+            }
+            if (same) result = passed[0];
+        }
     } finally {
         readingLocals.delete(parameter);
     }
+    if (cacheable) knownArgumentCache.set(parameter, result ?? null);
+    return result;
 }
 
 /**
@@ -7576,6 +7951,13 @@ export function possibleValues(
     const known = generationValue(expression);
     if (known !== UNKNOWN_AT_GENERATION) return [known];
     const read = unview(expression);
+    if (read.kind === "conditional") {
+        const thenValues = possibleValues(read.then);
+        const elseValues = possibleValues(read.otherwise);
+        return thenValues && elseValues
+            ? [...thenValues, ...elseValues]
+            : undefined;
+    }
     if (read.kind !== "local" || readingLocals.has(read.local))
         return undefined;
     const iterable = read.local.reassigned
@@ -7748,6 +8130,75 @@ export function conditionalOptionLiteral(
  * split's resolved spreads), the last setting a name winning; undefined
  * for another value.
  */
+/**
+ * A Texture2D facade object wrapping a `RenderTarget`'s color attachment
+ * (`{ get view() { return rt._colorView!; }, sampler, _sampleType } as unknown as Texture2D`):
+ * returns the underlying `RenderTarget` expression, or undefined for another expression.
+ */
+export function renderTargetColorWrap(
+    expression: IrExpression,
+    visible?: ReadonlySet<IrLocal>,
+): IrExpression | undefined {
+    const object = unview(expression);
+    const allowed = new Set(["view", "texture", "sampler", "_sampleType"]);
+    let viewExpr: IrExpression | undefined;
+    if (object.kind === "object") {
+        for (const [index, field] of object.layout.fields.entries()) {
+            if (!allowed.has(field.name)) return undefined;
+            if (field.name === "view") viewExpr = object.fields[index];
+        }
+    } else if (object.kind === "object-members") {
+        for (const member of object.members) {
+            if (member.kind === "field") {
+                const name = object.layout.fields[member.field]?.name;
+                if (!name || !allowed.has(name)) return undefined;
+                if (name === "view") viewExpr = member.value;
+            } else if (member.kind === "accessor") {
+                const name = object.layout.fields[member.field]?.name;
+                if (!name || !allowed.has(name) || member.set) return undefined;
+                if (name === "view" && member.get) {
+                    const [only, ...rest] = member.get.body.statements;
+                    if (
+                        rest.length === 0 &&
+                        only?.kind === "return" &&
+                        only.value
+                    )
+                        viewExpr = only.value;
+                }
+            } else {
+                return undefined;
+            }
+        }
+    } else {
+        return undefined;
+    }
+    if (!viewExpr) return undefined;
+    const prop = unview(viewExpr);
+    if (prop.kind !== "property" || prop.name !== "_colorView")
+        return undefined;
+    const owner = unview(prop.object);
+    if (pinnedHandleKind(owner.type) === "render-target") return owner;
+    if (owner.kind === "local" && !owner.local.reassigned) {
+        const init = localInitializer(owner.local);
+        if (init) {
+            const target = unview(init);
+            if (pinnedHandleKind(target.type) === "render-target") {
+                if (
+                    !visible ||
+                    target.kind !== "local" ||
+                    visible.has(target.local)
+                )
+                    return target;
+                return owner;
+            }
+        }
+        // A helper parameter typed as a RenderTarget internals interface
+        // exposing `_colorView` (e.g. `(ri: RenderTargetInternals) => ...`).
+        if (owner.type.getProperty("_colorView") !== undefined) return owner;
+    }
+    return undefined;
+}
+
 export function objectFields(
     expression: IrExpression,
 ): ReadonlyMap<string, IrExpression> | undefined {
@@ -7759,15 +8210,26 @@ export function objectFields(
                 object.fields[index]!,
             ]),
         );
-    if (
-        object.kind !== "object-members" ||
-        object.members.some((member) => member.kind !== "field")
-    )
-        return undefined;
+    if (object.kind !== "object-members") return undefined;
     const fields = new Map<string, IrExpression>();
-    for (const member of object.members)
-        if (member.kind === "field")
+    for (const member of object.members) {
+        if (member.kind === "field") {
             fields.set(object.layout.fields[member.field]!.name, member.value);
+            continue;
+        }
+        if (member.kind !== "spread") return undefined;
+        const spread = unview(member.value);
+        let spreadFields: ReadonlyMap<string, IrExpression> | undefined;
+        if (spread.kind === "conditional") {
+            const test = generationValue(spread.test);
+            if (test === UNKNOWN_AT_GENERATION) return undefined;
+            spreadFields = objectFields(test ? spread.then : spread.otherwise);
+        } else {
+            spreadFields = objectFields(spread);
+        }
+        if (!spreadFields) return undefined;
+        for (const [key, value] of spreadFields) fields.set(key, value);
+    }
     return fields;
 }
 
@@ -7844,6 +8306,38 @@ export function knownLoopElements(
  * missing a field the run holds.
  */
 const partialRecordValues = new WeakSet<object>();
+const presentScalarValues = new WeakSet<object>();
+
+/** Marks a non-nullish runtime scalar sentinel: `generationValue` stays unknown, `=== undefined`/`== null` settle to false. */
+export function markPresentScalar(): GenerationValue {
+    const sentinel = {};
+    presentScalarValues.add(sentinel);
+    return sentinel;
+}
+
+/** Whether `value` is a marked present-scalar sentinel (`markPresentScalar`). */
+function isPresentScalar(value: unknown): boolean {
+    return (
+        typeof value === "object" &&
+        value !== null &&
+        presentScalarValues.has(value)
+    );
+}
+
+/** Marks `record` as a partial generation record: its known members resolve, its whole read stays unknown, and its truthiness is `true`. */
+export function markPartialRecord<T extends object>(record: T): T {
+    partialRecordValues.add(record);
+    return record;
+}
+
+/** Whether `value` is a marked partial generation record (`markPartialRecord`). */
+export function isPartialRecord(value: unknown): boolean {
+    return (
+        typeof value === "object" &&
+        value !== null &&
+        partialRecordValues.has(value)
+    );
+}
 
 /**
  * An array literal of object literals as the partial records generation
@@ -8347,6 +8841,7 @@ function settleAwaitedHelpers(
             };
         });
     }
+    const asyncCalls = buildAsyncCallIndex(program);
     for (let changed = true; changed;) {
         changed = false;
         for (const fn of program.functions) {
@@ -8354,11 +8849,11 @@ function settleAwaitedHelpers(
                 !fn.async ||
                 fn.generator ||
                 fn === program.entry ||
+                returnsPromise(fn, checker) ||
                 !(
-                    onlyAwaited(program, fn) ||
-                    (started && startedAtOnce(program, fn, started))
-                ) ||
-                returnsPromise(fn, checker)
+                    asyncCalls.onlyAwaited(fn) ||
+                    (started && asyncCalls.startedAtOnce(fn, started))
+                )
             )
                 continue;
             const awaited = checker.getAwaitedType(fn.returnType);
@@ -8372,6 +8867,194 @@ function settleAwaitedHelpers(
         }
     }
     return settled;
+}
+
+/**
+ * Single-pass index of async function holders, calls, awaited calls and
+ * statement-level starts, replacing per-function whole-program walks in
+ * `onlyAwaited` and `startedAtOnce`.
+ */
+function buildAsyncCallIndex(program: IrProgram): {
+    onlyAwaited(fn: IrFunction): boolean;
+    startedAtOnce(fn: IrFunction, order: ReactionOrderContext): boolean;
+} {
+    const candidates = new Set(
+        program.functions.filter(
+            (fn) => fn.async && !fn.generator && fn !== program.entry,
+        ),
+    );
+    const holderOwner = new Map<IrLocal, IrFunction>();
+    const holderInits = new Set<IrExpression>();
+    const closureCount = new Map<IrFunction, number>();
+    const holderReadCount = new Map<IrFunction, number>();
+    const directCallsCount = new Map<IrFunction, number>();
+    const valueCallsCount = new Map<IrFunction, number>();
+    const holderCallsCount = new Map<IrFunction, number>();
+    const awaitedCount = new Map<IrFunction, number>();
+    const startedList = new Map<IrFunction, IrExpression[]>();
+    const startedHolderCalls = new Map<IrFunction, number>();
+    const inc = (map: Map<IrFunction, number>, fn: IrFunction) =>
+        map.set(fn, (map.get(fn) ?? 0) + 1);
+
+    // Pass 1: collect non-reassigned locals initialized with a candidate closure.
+    for (const each of program.functions)
+        walkFunction(
+            each,
+            () => undefined,
+            (statement) => {
+                if (statement.kind !== "declare" || !statement.initializer)
+                    return;
+                const value = unview(statement.initializer);
+                if (
+                    value.kind === "closure" &&
+                    candidates.has(value.function) &&
+                    !statement.local.reassigned
+                ) {
+                    holderOwner.set(statement.local, value.function);
+                    holderInits.add(value);
+                }
+            },
+        );
+
+    const calleeFn = (value: IrExpression): IrFunction | undefined => {
+        if (value.kind !== "call") return undefined;
+        if (
+            value.callee.kind === "function" &&
+            candidates.has(value.callee.function)
+        )
+            return value.callee.function;
+        if (value.callee.kind === "value") {
+            const target = unview(value.callee.value);
+            if (target.kind === "closure" && candidates.has(target.function))
+                return target.function;
+            if (target.kind === "local") return holderOwner.get(target.local);
+        }
+        return undefined;
+    };
+
+    // Pass 2: count all occurrences, calls, awaited calls and statement starts.
+    for (const each of program.functions)
+        walkFunction(
+            each,
+            (expression) => {
+                if (
+                    expression.kind === "closure" &&
+                    candidates.has(expression.function) &&
+                    !holderInits.has(expression)
+                )
+                    inc(closureCount, expression.function);
+                else if (expression.kind === "local") {
+                    const owner = holderOwner.get(expression.local);
+                    if (owner) inc(holderReadCount, owner);
+                } else if (expression.kind === "call") {
+                    if (
+                        expression.callee.kind === "function" &&
+                        candidates.has(expression.callee.function)
+                    ) {
+                        inc(directCallsCount, expression.callee.function);
+                    } else if (expression.callee.kind === "value") {
+                        const target = unview(expression.callee.value);
+                        if (
+                            target.kind === "closure" &&
+                            candidates.has(target.function)
+                        )
+                            inc(valueCallsCount, target.function);
+                        else if (target.kind === "local") {
+                            const owner = holderOwner.get(target.local);
+                            if (owner) inc(holderCallsCount, owner);
+                        }
+                    }
+                } else if (expression.kind === "await") {
+                    const operand = unview(expression.value);
+                    const direct = calleeFn(operand);
+                    if (direct) inc(awaitedCount, direct);
+                    const list =
+                        operand.kind === "call" &&
+                        operand.callee.kind === "intrinsic" &&
+                        operand.callee.name === "Promise.all" &&
+                        operand.callee.receiver === undefined &&
+                        operand.arguments.length === 1 &&
+                        !operand.arguments[0]!.spread
+                            ? operand.arguments[0]!.value
+                            : undefined;
+                    if (list?.kind === "array")
+                        for (const element of list.elements) {
+                            if (element.spread) continue;
+                            const elemFn = calleeFn(element.value);
+                            if (elemFn) inc(awaitedCount, elemFn);
+                        }
+                }
+            },
+            (statement) => {
+                if (statement.kind !== "expression") return;
+                const value = unview(statement.value);
+                const call =
+                    value.kind === "unary" && value.operator === "void"
+                        ? unview(value.operand)
+                        : value;
+                if (call.kind !== "call") return;
+                let owner: IrFunction | undefined;
+                if (
+                    call.callee.kind === "function" &&
+                    candidates.has(call.callee.function)
+                ) {
+                    owner = call.callee.function;
+                } else if (call.callee.kind === "value") {
+                    const target = unview(call.callee.value);
+                    if (target.kind === "local") {
+                        owner = holderOwner.get(target.local);
+                        if (owner) inc(startedHolderCalls, owner);
+                    }
+                }
+                if (owner) {
+                    const list = startedList.get(owner);
+                    if (list) list.push(call);
+                    else startedList.set(owner, [call]);
+                }
+            },
+        );
+
+    return {
+        onlyAwaited(fn: IrFunction): boolean {
+            const direct = directCallsCount.get(fn) ?? 0;
+            const immediate = valueCallsCount.get(fn) ?? 0;
+            const viaHolder = holderCallsCount.get(fn) ?? 0;
+            const totalCalls = direct + immediate + viaHolder;
+            if (totalCalls === 0) return false;
+            // Every non-init closure must be an immediate call; every holder
+            // read must be a call through that holder.
+            if ((closureCount.get(fn) ?? 0) !== immediate) return false;
+            if ((holderReadCount.get(fn) ?? 0) !== viaHolder) return false;
+            return totalCalls === (awaitedCount.get(fn) ?? 0);
+        },
+        startedAtOnce(fn: IrFunction, order: ReactionOrderContext): boolean {
+            const declaration = fn.declaration;
+            if (!isSupportedFunction(declaration)) return false;
+            const started = startedList.get(fn);
+            if (!started || started.length === 0) return false;
+            // No non-init closure reads, every holder read accounted for by a
+            // started call, and every call is one of the started calls.
+            if ((closureCount.get(fn) ?? 0) !== 0) return false;
+            const totalCalls =
+                (directCallsCount.get(fn) ?? 0) +
+                (holderCallsCount.get(fn) ?? 0);
+            if (totalCalls !== started.length) return false;
+            if (
+                (holderReadCount.get(fn) ?? 0) !==
+                (startedHolderCalls.get(fn) ?? 0)
+            )
+                return false;
+            return started.every(
+                (call) =>
+                    ts.isCallExpression(call.node) &&
+                    activationOrderIsUnobservable(
+                        order,
+                        call.node,
+                        declaration,
+                    ),
+            );
+        },
+    };
 }
 
 /** A store on an engine object (a mesh's material), which the reach records where it knows the object. */
@@ -8418,172 +9101,6 @@ export function functionsRunningEngine(program: IrProgram): Set<IrFunction> {
             }
     }
     return running;
-}
-
-/**
- * Whether the program calls `fn` by name at one site at least, each awaited,
- * and takes it as a value nowhere. A call that is an element of an awaited
- * `Promise.all([...])` is awaited too: that input runs in order, each
- * element to completion (an ordered setup input).
- */
-function onlyAwaited(program: IrProgram, fn: IrFunction): boolean {
-    const holders = new Set<IrLocal>();
-    const holderInits = new Set<IrExpression>();
-    for (const each of program.functions)
-        rewriteBlocks(each.body, (statement) => {
-            if (statement.kind !== "declare" || !statement.initializer)
-                return undefined;
-            const value = unview(statement.initializer);
-            if (
-                value.kind === "closure" &&
-                value.function === fn &&
-                !statement.local.reassigned
-            ) {
-                holders.add(statement.local);
-                holderInits.add(value);
-            }
-            return undefined;
-        });
-    const callCallees = new Set<IrExpression>();
-    const callsFn = (value: IrExpression): boolean => {
-        if (value.kind !== "call") return false;
-        if (value.callee.kind === "function" && value.callee.function === fn)
-            return true;
-        if (value.callee.kind === "value") {
-            const target = unview(value.callee.value);
-            if (
-                (target.kind === "closure" && target.function === fn) ||
-                (target.kind === "local" && holders.has(target.local))
-            ) {
-                callCallees.add(target);
-                return true;
-            }
-        }
-        return false;
-    };
-    let calls = 0;
-    let awaited = 0;
-    for (const each of program.functions)
-        walkFunction(each, (expression) => {
-            if (callsFn(expression)) calls++;
-            const operand =
-                expression.kind === "await"
-                    ? unview(expression.value)
-                    : undefined;
-            if (operand && callsFn(operand)) awaited++;
-            const list =
-                operand?.kind === "call" &&
-                operand.callee.kind === "intrinsic" &&
-                operand.callee.name === "Promise.all" &&
-                operand.callee.receiver === undefined &&
-                operand.arguments.length === 1 &&
-                !operand.arguments[0]!.spread
-                    ? operand.arguments[0]!.value
-                    : undefined;
-            if (list?.kind === "array")
-                for (const element of list.elements)
-                    if (!element.spread && callsFn(element.value)) awaited++;
-        });
-    for (const each of program.functions)
-        walkFunction(each, (expression) => {
-            if (
-                expression.kind === "closure" &&
-                expression.function === fn &&
-                !holderInits.has(expression) &&
-                !callCallees.has(expression)
-            )
-                calls = Number.POSITIVE_INFINITY;
-            if (
-                expression.kind === "local" &&
-                holders.has(expression.local) &&
-                !callCallees.has(expression)
-            )
-                calls = Number.POSITIVE_INFINITY;
-        });
-    return calls > 0 && calls === awaited;
-}
-
-/**
- * Whether every call of `fn` is a statement (`void f()` included), called
- * by name or through a local its closure initializes and every read of
- * which calls it, whose activation may run to its end where it starts
- * (`activationOrderIsUnobservable`): what it runs
- * after its first await and what JavaScript runs before that touch
- * disjoint state.
- */
-function startedAtOnce(
-    program: IrProgram,
-    fn: IrFunction,
-    order: ReactionOrderContext,
-): boolean {
-    const declaration = fn.declaration;
-    if (!isSupportedFunction(declaration)) return false;
-    // The locals its closure initializes.
-    const holders = new Set<IrLocal>();
-    for (const each of program.functions)
-        rewriteBlocks(each.body, (statement) => {
-            if (statement.kind !== "declare" || !statement.initializer)
-                return undefined;
-            const value = unview(statement.initializer);
-            if (
-                value.kind === "closure" &&
-                value.function === fn &&
-                !statement.local.reassigned
-            )
-                holders.add(statement.local);
-            return undefined;
-        });
-    const held = (value: IrExpression): boolean =>
-        value.kind === "local" && holders.has(value.local);
-    const calls = (value: IrExpression): boolean =>
-        value.kind === "call" &&
-        ((value.callee.kind === "function" && value.callee.function === fn) ||
-            (value.callee.kind === "value" &&
-                held(unview(value.callee.value))));
-    // Each statement's call, and the closure and reads the calls and the
-    // holders account for.
-    const started: IrExpression[] = [];
-    const accounted = new Set<IrExpression>();
-    for (const each of program.functions)
-        rewriteBlocks(each.body, (statement) => {
-            if (
-                statement.kind === "declare" &&
-                statement.initializer &&
-                holders.has(statement.local)
-            )
-                accounted.add(unview(statement.initializer));
-            if (statement.kind !== "expression") return undefined;
-            const value = unview(statement.value);
-            const call =
-                value.kind === "unary" && value.operator === "void"
-                    ? unview(value.operand)
-                    : value;
-            if (call.kind !== "call" || !calls(call)) return undefined;
-            started.push(call);
-            if (call.callee.kind === "value")
-                accounted.add(unview(call.callee.value));
-            return undefined;
-        });
-    let other = false;
-    for (const each of program.functions)
-        walkFunction(each, (expression) => {
-            if (accounted.has(expression)) return;
-            if (
-                (expression.kind === "closure" && expression.function === fn) ||
-                held(expression) ||
-                (calls(expression) && !started.includes(expression))
-            )
-                other = true;
-        });
-    return (
-        !other &&
-        started.length > 0 &&
-        started.every(
-            (call) =>
-                ts.isCallExpression(call.node) &&
-                activationOrderIsUnobservable(order, call.node, declaration),
-        )
-    );
 }
 
 /** Whether a return of `fn`'s own body hands back a value its awaiter would unwrap. */
@@ -8788,8 +9305,10 @@ function settleEntryWrapper(
             uncaught?.kind === "call" &&
             uncaught.callee.kind === "intrinsic" &&
             uncaught.callee.name === "Promise.prototype.then" &&
-            uncaught.arguments.length === 1 &&
-            !uncaught.arguments[0]!.spread
+            (uncaught.arguments.length === 1 ||
+                uncaught.arguments.length === 2) &&
+            !uncaught.arguments[0]!.spread &&
+            !uncaught.arguments[1]?.spread
         ) {
             const onFulfilled = unview(uncaught.arguments[0]!.value);
             if (
@@ -8800,6 +9319,14 @@ function settleEntryWrapper(
             ) {
                 call = uncaught.callee.receiver;
                 fulfilled = onFulfilled.function;
+            } else if (
+                !settle ||
+                (uncaught.arguments.length === 2 &&
+                    onFulfilled.kind === "constant" &&
+                    (onFulfilled.value === undefined ||
+                        onFulfilled.value === null))
+            ) {
+                call = uncaught.callee.receiver;
             }
         }
         const calleeValue =
@@ -11504,22 +12031,29 @@ function fieldOwner(type: ts.Type): ts.Symbol | undefined {
  * program, is a plain store of a closure of that one function
  * (`this.onKey = (e) => {...}`); undefined otherwise, or with no owner.
  */
-function fieldClosure(
+const fieldClosureIndexCache = new WeakMap<
+    IrProgram,
+    Map<ts.Symbol, Map<string, Set<IrFunction | undefined>>>
+>();
+
+function fieldClosureIndex(
     program: IrProgram,
-    name: string,
-    owner: ts.Symbol | undefined,
-): IrFunction | undefined {
-    if (!owner) return undefined;
-    const stored = new Set<IrFunction | undefined>();
+): Map<ts.Symbol, Map<string, Set<IrFunction | undefined>>> {
+    const cached = fieldClosureIndexCache.get(program);
+    if (cached) return cached;
+    const index = new Map<
+        ts.Symbol,
+        Map<string, Set<IrFunction | undefined>>
+    >();
     for (const fn of program.functions)
         walkFunction(fn, (expression) => {
             if (
                 (expression.kind === "assign" ||
                     expression.kind === "update") &&
-                expression.target.kind === "property" &&
-                expression.target.name === name &&
-                fieldOwner(expression.target.object.type) === owner
+                expression.target.kind === "property"
             ) {
+                const owner = fieldOwner(expression.target.object.type);
+                if (!owner) return;
                 const value =
                     expression.kind === "assign" &&
                     expression.operator === undefined
@@ -11532,11 +12066,33 @@ function fieldClosure(
                     (value.value === undefined || value.value === null)
                 )
                     return;
+                let byName = index.get(owner);
+                if (!byName) {
+                    byName = new Map();
+                    index.set(owner, byName);
+                }
+                let stored = byName.get(expression.target.name);
+                if (!stored) {
+                    stored = new Set();
+                    byName.set(expression.target.name, stored);
+                }
                 stored.add(
                     value?.kind === "closure" ? value.function : undefined,
                 );
             }
         });
+    fieldClosureIndexCache.set(program, index);
+    return index;
+}
+
+function fieldClosure(
+    program: IrProgram,
+    name: string,
+    owner: ts.Symbol | undefined,
+): IrFunction | undefined {
+    if (!owner) return undefined;
+    const stored = fieldClosureIndex(program).get(owner)?.get(name);
+    if (!stored) return undefined;
     const [held, ...others] = stored;
     return others.length === 0 ? held : undefined;
 }

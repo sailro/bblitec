@@ -180,6 +180,14 @@ export const INERT_UI_STYLE_PROPERTIES = new Set<string>([
     "-webkit-user-drag",
     "list-style",
     "list-style-type",
+    "scroll-behavior",
+    "scroll-padding",
+    "scroll-padding-block",
+    "scroll-padding-bottom",
+    "scroll-padding-inline",
+    "scroll-padding-left",
+    "scroll-padding-right",
+    "scroll-padding-top",
     "scroll-snap-align",
     "scroll-snap-type",
     "touch-action",
@@ -196,9 +204,15 @@ export const INERT_UI_STYLE_PROPERTIES = new Set<string>([
  */
 export const DEGRADED_UI_STYLE_PROPERTIES = new Set<string>([
     "-webkit-backdrop-filter",
+    "-webkit-mask",
     "backdrop-filter",
+    "break-inside",
+    "column-rule",
+    "columns",
     "font-feature-settings",
     "font-variant-numeric",
+    "mask",
+    "text-indent",
 ]);
 
 /**

@@ -44,11 +44,12 @@ import {
     engineOptionsCpp,
     sceneRegistrationDefinition,
 } from "../engine-operations.js";
-import { emitProgram, type EngineProgram } from "./emit-cpp.js";
+import { emitProgramUnits, type EngineProgram } from "./emit-cpp.js";
 import { uiElementDelete, uiElementRead, uiElementWrite } from "./emit-dom.js";
 import {
     engineEmission,
     NativeDefinitions,
+    NO_ENGINE_CPP,
     type EngineEmission,
     type EngineEmissionOptions,
 } from "./emit-engine.js";
@@ -77,6 +78,8 @@ import {
     type RecordedRefusal,
 } from "./refusal.js";
 import { analyzeStorage } from "./storage.js";
+import { registerSourceFiles } from "./shader-builders.js";
+import { hasWindowNavigationInIr } from "./engine-reach-ui.js";
 
 /** An entry through the IR pipeline before spelling: its program, storage, and result parts. */
 export interface IrCompilation {
@@ -135,14 +138,24 @@ function lowerIrProgram(
     options: CompileOptions,
     workers?: WorkerCompilation,
 ): IrCompilation {
-    return withRuntimeLocation((runtimeLocation) =>
-        lowerIr(
-            compiler,
-            frontendProgram(compiler, options),
-            options,
-            runtimeLocation,
-            workers,
-        ),
+    const firstIr = frontendProgram(compiler, options);
+    const initialRuntimeLocation = hasWindowNavigationInIr(
+        firstIr,
+        compiler.checker,
+        options.hostPage?.hostUi,
+    );
+    return withRuntimeLocation(
+        (runtimeLocation) =>
+            lowerIr(
+                compiler,
+                runtimeLocation === initialRuntimeLocation
+                    ? firstIr
+                    : frontendProgram(compiler, options),
+                options,
+                runtimeLocation,
+                workers,
+            ),
+        initialRuntimeLocation,
     );
 }
 
@@ -152,11 +165,15 @@ function lowerIrProgram(
  * the stage meeting a navigation throws): then lowered again from the
  * start.
  */
-function withRuntimeLocation<T>(lower: (runtimeLocation: boolean) => T): T {
+function withRuntimeLocation<T>(
+    lower: (runtimeLocation: boolean) => T,
+    initial = false,
+): T {
     try {
-        return lower(false);
+        return lower(initial);
     } catch (error) {
-        if (!(error instanceof RuntimeSearchParamsRequired)) throw error;
+        if (initial || !(error instanceof RuntimeSearchParamsRequired))
+            throw error;
         return lower(true);
     }
 }
@@ -196,6 +213,7 @@ function lowerIr(
     runtimeLocation: boolean,
     workers?: WorkerCompilation,
 ): IrCompilation {
+    registerSourceFiles(checker, program.getSourceFiles());
     const fileName = entryFileName(options);
     const resolved: IrEntryOptions = {
         ...entryOptions(options, fileName),
@@ -365,12 +383,19 @@ function compileIrProgram(
     const collected = withRuntimeLocation((runtimeLocation) =>
         collectRefusals(() => {
             reached.ir = frontendProgram(compiler, options);
+            const useRuntimeLocation =
+                runtimeLocation ||
+                hasWindowNavigationInIr(
+                    reached.ir,
+                    compiler.checker,
+                    options.hostPage?.hostUi,
+                );
             return compileLowered(
                 lowerIr(
                     compiler,
                     reached.ir,
                     options,
-                    runtimeLocation,
+                    useRuntimeLocation,
                     workers,
                 ),
             );
@@ -396,7 +421,7 @@ function compileLowered(lowered: IrCompilation): CompileResult {
     const result = projectCompileResult({
         ...lowered.parts,
         render: (features) => {
-            const cpp = emitProgram(
+            const emitted = emitProgramUnits(
                 lowered.ir,
                 lowered.storage,
                 // A realm program without an engine (a page) runs in the
@@ -404,13 +429,12 @@ function compileLowered(lowered: IrCompilation): CompileResult {
                 lowered.facts.engine || lowered.facts.realm
                     ? engineProgram(lowered, features)
                     : undefined,
+                lowered.parts.source,
             );
             return {
-                cpp,
-                files: new Map([["main.cpp", cpp]]),
-                sourceUnits: [
-                    { source: lowered.parts.source, path: "main.cpp" },
-                ],
+                cpp: emitted.cpp,
+                files: emitted.files,
+                sourceUnits: [...emitted.sourceUnits],
             };
         },
     });
@@ -428,6 +452,25 @@ function engineOriginated(
 ): EngineEmission {
     const emission = engineEmission(options);
     const engine = <T>(run: () => T): T => refusalOrigin("engine", run);
+    const noEngine = options.engine === NO_ENGINE_CPP;
+    const guardEngine = <T>(value: T, site: ts.Node): T => {
+        if (!noEngine || value === undefined || value === null) return value;
+        const hits = (item: unknown): boolean => {
+            if (typeof item === "string") return item.includes(NO_ENGINE_CPP);
+            if (Array.isArray(item)) return item.some(hits);
+            if (typeof item === "object" && item !== null) {
+                const record = item as {
+                    readonly cpp?: unknown;
+                    readonly statements?: unknown;
+                };
+                return hits(record.cpp) || hits(record.statements);
+            }
+            return false;
+        };
+        if (hits(value))
+            refuse(site, "An engine program without createEngine.");
+        return value;
+    };
     // A realm application's document is the window's.
     const documentEngine = options.realm
         ? WINDOW_DOCUMENT_ENGINE_CPP
@@ -435,18 +478,32 @@ function engineOriginated(
     return {
         handleType: (handle) => engine(() => emission.handleType(handle)),
         call: (name, args, node, expression) =>
-            engine(() => emission.call(name, args, node, expression)),
-        inTest: (object, key) => engine(() => emission.inTest(object, key)),
+            guardEngine(
+                engine(() => emission.call(name, args, node, expression)),
+                node,
+            ),
+        inTest: (object, key) =>
+            guardEngine(
+                engine(() => emission.inTest(object, key)),
+                object.expression.node,
+            ),
         read: (object, name, site) =>
-            uiElementRead(
-                object,
-                name,
-                documentEngine,
-                options.realm,
+            guardEngine(
+                uiElementRead(
+                    object,
+                    name,
+                    documentEngine,
+                    options.realm,
+                    site.node,
+                    options.location.documentUrl,
+                ) ?? engine(() => emission.read(object, name, site)),
                 site.node,
-                options.location.documentUrl,
-            ) ?? engine(() => emission.read(object, name, site)),
-        remove: (object, name) => uiElementDelete(object, name, documentEngine),
+            ),
+        remove: (object, name) =>
+            guardEngine(
+                uiElementDelete(object, name, documentEngine),
+                object.expression.node,
+            ),
         write: (object, name, value, site, operator) => {
             const written = uiElementWrite({
                 object,
@@ -461,15 +518,21 @@ function engineOriginated(
                 node: site.node,
                 compound: operator !== undefined,
             });
-            return written === false
-                ? engine(() =>
-                      emission.write(object, name, value, site, operator),
-                  )
-                : written;
+            return guardEngine(
+                written === false
+                    ? engine(() =>
+                          emission.write(object, name, value, site, operator),
+                      )
+                    : written,
+                site.node,
+            );
         },
         vectorComponentRead: (object, vector, component) =>
-            engine(() =>
-                emission.vectorComponentRead(object, vector, component),
+            guardEngine(
+                engine(() =>
+                    emission.vectorComponentRead(object, vector, component),
+                ),
+                object.expression.node,
             ),
         vectorComponentWrite: (
             object,
@@ -479,42 +542,81 @@ function engineOriginated(
             site,
             operator,
         ) =>
-            engine(() =>
-                emission.vectorComponentWrite(
-                    object,
-                    vector,
-                    component,
-                    value,
-                    site,
-                    operator,
+            guardEngine(
+                engine(() =>
+                    emission.vectorComponentWrite(
+                        object,
+                        vector,
+                        component,
+                        value,
+                        site,
+                        operator,
+                    ),
                 ),
+                site.node,
             ),
         vectorSet: (object, vector, args, node) =>
-            engine(() => emission.vectorSet(object, vector, args, node)),
+            guardEngine(
+                engine(() => emission.vectorSet(object, vector, args, node)),
+                node,
+            ),
         colorField: (object, name, kind) =>
-            engine(() => emission.colorField(object, name, kind)),
+            guardEngine(
+                engine(() => emission.colorField(object, name, kind)),
+                object.expression.node,
+            ),
         taskTexture: (object, site) =>
-            engine(() => emission.taskTexture(object, site)),
+            guardEngine(
+                engine(() => emission.taskTexture(object, site)),
+                site.node,
+            ),
         heldTexture: (value) => engine(() => emission.heldTexture(value)),
         nativeParticleStore: (site, value) =>
-            engine(() => emission.nativeParticleStore(site, value)),
+            guardEngine(
+                engine(() => emission.nativeParticleStore(site, value)),
+                site.node,
+            ),
         wholeRead: (site, index) =>
-            engine(() => emission.wholeRead(site, index)),
+            guardEngine(
+                engine(() => emission.wholeRead(site, index)),
+                site.node,
+            ),
         valueMethod: (object, method, args, node) =>
-            engine(() => emission.valueMethod(object, method, args, node)),
+            guardEngine(
+                engine(() => emission.valueMethod(object, method, args, node)),
+                node,
+            ),
         partsTexture: (part, node) =>
-            engine(() => emission.partsTexture(part, node)),
+            guardEngine(
+                engine(() => emission.partsTexture(part, node)),
+                node,
+            ),
+        renderTargetColorTexture: (target, node) =>
+            guardEngine(
+                engine(() => emission.renderTargetColorTexture(target, node)),
+                node,
+            ),
         styleAttribute: (call) => emission.styleAttribute(call),
+        auditedStyle: (call) => emission.auditedStyle?.(call) === true,
         markupQuery: (call) => emission.markupQuery(call),
         authoredMarkup: (call) => emission.authoredMarkup(call),
         selectorAlternatives: (call) => emission.selectorAlternatives(call),
         packagedFetch: (call) => emission.packagedFetch(call),
         method: (object, method, args, node) =>
-            engine(() => emission.method(object, method, args, node)),
+            guardEngine(
+                engine(() => emission.method(object, method, args, node)),
+                node,
+            ),
         childPush: (node, child, site) =>
-            engine(() => emission.childPush(node, child, site)),
+            guardEngine(
+                engine(() => emission.childPush(node, child, site)),
+                site,
+            ),
         particleColumnWrite: (site, value) =>
-            engine(() => emission.particleColumnWrite(site, value)),
+            guardEngine(
+                engine(() => emission.particleColumnWrite(site, value)),
+                site.node,
+            ),
     };
 }
 
@@ -634,7 +736,9 @@ function engineProgram(
                                   workers: {
                                       namespace: lowered.workers?.namespace,
                                       declarations: "",
-                                      hasEngine: lowered.facts.engine,
+                                      hasEngine:
+                                          lowered.facts.engineLocal !==
+                                          undefined,
                                   },
                               }
                             : {}),
@@ -657,8 +761,10 @@ function engineProgram(
                     ...calledOperationHeaders(called),
                 ].join("\n");
             },
-            scene: [
-                ...(lowered.facts.engine
+            scene:
+                lowered.facts.engine &&
+                lowered.facts.engineLocal &&
+                !lowered.workers?.namespace
                     ? [
                           "namespace bblscene {",
                           "",
@@ -668,12 +774,11 @@ function engineProgram(
                           "",
                           "}  // namespace bblscene",
                           "",
-                      ]
-                    : []),
-                ...(lowered.materialFunctions
-                    ? [lowered.materialFunctions, ""]
-                    : []),
-            ].join("\n"),
+                      ].join("\n")
+                    : "",
+            ...(lowered.materialFunctions
+                ? { materialFunctions: lowered.materialFunctions }
+                : {}),
             ...(lowered.workers?.namespace
                 ? { namespace: lowered.workers.namespace }
                 : {}),

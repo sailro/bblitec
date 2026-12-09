@@ -4,20 +4,6 @@ import {
     type EffectManifest,
 } from "../types.js";
 
-/**
- * `setEffectTexture`'s binding key (`bbl::EffectBindingKey`): a binding
- * number, or a name or number as text (`matchesBinding`), from the C++ of
- * a value held as that kind.
- */
-export function effectBindingKeyCpp(
-    kind: "number" | "string",
-    cpp: string,
-): string {
-    return kind === "number"
-        ? `bbl::EffectBindingKey{static_cast<double>(${cpp})}`
-        : `bbl::EffectBindingKey{std::string(${cpp})}`;
-}
-
 /** The pin's own align4 on a uniform binding's declared byte length. */
 function align4(value: number): number {
     return (value + 3) & ~3;

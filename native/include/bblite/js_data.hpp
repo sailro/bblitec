@@ -6104,6 +6104,7 @@ public:
     [[nodiscard]] std::size_t size() const { return owner_ ? owner_->size() : 0; }
     [[nodiscard]] const void* identity() const { return owner_ ? owner_->identity() : nullptr; }
     [[nodiscard]] double load(std::size_t index) const { return owner_->load(index); }
+    [[nodiscard]] double operator[](std::size_t index) const { return load(index); }
     void store(std::size_t index, double value) { owner_->store(index, value); }
     [[nodiscard]] double read(double index, const char* site) const {
         if (!array_has_index(*this, index))

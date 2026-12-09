@@ -123,6 +123,7 @@ export interface EnvironmentLoadOptions {
     readonly skyboxSize: string;
     readonly brdfUrl: string;
     readonly brdfPathCpp?: string;
+    readonly environmentPathCpp?: string;
     readonly skipSkybox: boolean;
     readonly skipGround: boolean;
 }
@@ -319,7 +320,7 @@ export function environmentLoad(
         features,
         hasEnvironmentSkybox,
         initializer:
-            `${assetPathCpp(environmentAsset.output)}, ` +
+            `${options.environmentPathCpp ?? assetPathCpp(environmentAsset.output)}, ` +
             `${path(groundAsset)}, ` +
             `${path(skyboxAsset)}, ` +
             `${options.skyboxSize}, ` +

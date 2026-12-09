@@ -155,6 +155,8 @@ std::optional<DomEventTarget> ui_element_from_point(Engine& engine, double x, do
 std::string ui_computed_style(Engine& engine, UiElementHandle element, std::string_view property);
 void ui_set_text(Engine& engine, UiElementHandle element, std::string text);
 void ui_set_inner_rml(Engine& engine, UiElementHandle element, std::string markup);
+/** Parse an HTML/SVG fragment at runtime into retained child elements. */
+void ui_set_inner_html(Engine& engine, UiElementHandle element, std::string_view html);
 UiElementHandle ui_query_markup(Engine& engine, UiElementHandle owner, std::uint32_t node_id,
                                 std::string_view tag);
 struct UiMarkupNode {
@@ -168,6 +170,8 @@ js::Array<UiElementHandle> ui_query_markup_all(Engine&, UiElementHandle,
                                                std::initializer_list<UiMarkupNode>,
                                                const UiSelectorTest&);
 std::string ui_get_attribute(Engine& engine, UiElementHandle element, std::string_view name);
+/** The element's lowercase tag name (e.g. "div", "img", "#text"). */
+std::string ui_tag_name(Engine& engine, UiElementHandle element);
 /** A URL-reflecting attribute: its value parsed against `base`, the value if that fails, else "". */
 std::string ui_get_url_attribute(Engine& engine, UiElementHandle element, std::string_view name,
                                  std::string_view base);

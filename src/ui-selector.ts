@@ -33,6 +33,7 @@ const UI_SELECTOR_TESTS = {
     is: "Is",
     where: "Where",
     has: "Has",
+    lang: "Lang",
 } as const;
 type UiSelectorTestKind = keyof typeof UI_SELECTOR_TESTS;
 interface UiSelectorTest {
@@ -149,6 +150,21 @@ export function parseUiSelectorSequence(
                                 ? "nth-of-type"
                                 : "nth-last-of-type";
                     tests.push({ kind, name: "", value: "", a: 0, b: 1 });
+                } else if (name === "lang") {
+                    const parameter = uiSelectorFunction(rest);
+                    if (!parameter) return undefined;
+                    rest = parameter.rest;
+                    const body = parameter.body.trim();
+                    const quoted =
+                        /^"([^"\\]+)"$/.exec(body)?.[1] ??
+                        /^'([^'\\]+)'$/.exec(body)?.[1] ??
+                        (/^[A-Za-z0-9-]+$/.test(body) ? body : undefined);
+                    if (!quoted) return undefined;
+                    tests.push({
+                        kind: "lang",
+                        name: "",
+                        value: quoted.toLowerCase(),
+                    });
                 } else if (isUiSelectorList(name) || isUiNthSelector(name)) {
                     const parameter = uiSelectorFunction(rest);
                     if (!parameter) return undefined;
@@ -354,6 +370,8 @@ export function uiSelectorSequenceCss(
                         case "nth-of-type":
                         case "nth-last-of-type":
                             return `:${test.kind}(${test.a === 0 ? test.b : `${test.a}n${test.b! < 0 ? test.b : `+${test.b}`}`})`;
+                        case "lang":
+                            return `:lang(${test.value})`;
                         // A stylesheet has no scoping element: `:scope` is the root.
                         case "scope":
                             return ":root";

@@ -188,19 +188,16 @@ export function analyzeNativeAllocations(
                     (closureReads.get(value.local) ?? 0) + 1,
                 );
         });
+    const calleeReadCounts = new Map<IrLocal, number>();
+    for (const read of calleeReads)
+        if (read.kind === "local")
+            calleeReadCounts.set(
+                read.local,
+                (calleeReadCounts.get(read.local) ?? 0) + 1,
+            );
     const calledLocals = new Set<IrLocal>();
-    for (const read of calleeReads)
-        if (read.kind === "local") calledLocals.add(read.local);
-    for (const read of calleeReads)
-        if (
-            read.kind === "local" &&
-            closureReads.get(read.local) !==
-                [...calleeReads].filter(
-                    (each) =>
-                        each.kind === "local" && each.local === read.local,
-                ).length
-        )
-            calledLocals.delete(read.local);
+    for (const [local, count] of calleeReadCounts)
+        if (closureReads.get(local) === count) calledLocals.add(local);
     for (const local of calledLocals) {
         const closure = unview(localInitializer(local)!);
         if (closure.kind === "closure") callbacks.add(closure.function);
@@ -353,6 +350,33 @@ export function analyzeNativeAllocations(
     const holds = (value: object): readonly Allocation[] => [
         ...(nodes.get(value)?.values ?? []),
     ];
+    // A place given a value the analysis does not follow (a library
+    // result, an untracked parameter) holds a dynamic object then.
+    const absent = (value: IrExpression): boolean => {
+        const read = unview(value);
+        return (
+            read.kind === "constant" &&
+            (read.value === null || read.value === undefined)
+        );
+    };
+    // Whether a stored value may be one the analysis does not follow:
+    // each value a conditional or logical expression may give.
+    const untracked = (value: IrExpression): boolean => {
+        const read = unview(value);
+        switch (read.kind) {
+            case "conditional":
+                return untracked(read.then) || untracked(read.otherwise);
+            case "logical":
+                return untracked(read.left) || untracked(read.right);
+            default:
+                return (
+                    !absent(read) &&
+                    holds(read).length === 0 &&
+                    representationOf(checker, read.type, bakedVideos).kind !==
+                        "number"
+                );
+        }
+    };
     // The places, and what each holds together. A value only a test
     // reads (`if (mt && mt.indices)`) holds nothing together.
     const untested = <Key>(places: ReadonlyMap<Key, FlowNode>): FlowNode[] =>
@@ -417,6 +441,7 @@ export function analyzeNativeAllocations(
                         for (const set of sets) spreadSets.push([target, set]);
                     else if (
                         sources.length === 0 ||
+                        untracked(spread.value) ||
                         !sources.every(
                             (source) =>
                                 isArraySite(source) && isCandidate(source),
@@ -440,7 +465,9 @@ export function analyzeNativeAllocations(
         for (const layout of program.layouts)
             if (isCandidate(layout)) {
                 const root = find(layout);
-                layoutsOf.set(root, [...(layoutsOf.get(root) ?? []), layout]);
+                let list = layoutsOf.get(root);
+                if (!list) layoutsOf.set(root, (list = []));
+                list.push(layout);
             }
         for (const layouts of layoutsOf.values())
             for (const name of fieldNames(layouts)) {
@@ -686,54 +713,32 @@ export function analyzeNativeAllocations(
                 );
         });
 
-    const { typedCopies, indexedRecords, notTuples, lengthReads } =
-        checkNativeUses({
-            program,
-            checker,
-            flow,
-            bakedVideos,
-            representation,
-            nativeClasses,
-            dynamicFunctions,
-            directLocal,
-            readsThis,
-            isCandidate,
-            find,
-            escape,
-            holds,
-            fieldNames,
-            lacked,
-            keys,
-            viewedBuffers,
-        });
+    const {
+        typedCopies,
+        equalityPairs,
+        indexedRecords,
+        notTuples,
+        lengthReads,
+    } = checkNativeUses({
+        program,
+        checker,
+        flow,
+        bakedVideos,
+        representation,
+        nativeClasses,
+        dynamicFunctions,
+        directLocal,
+        readsThis,
+        isCandidate,
+        find,
+        escape,
+        holds,
+        fieldNames,
+        lacked,
+        keys,
+        viewedBuffers,
+    });
 
-    // A place given a value the analysis does not follow (a library
-    // result, an untracked parameter) holds a dynamic object then.
-    const absent = (value: IrExpression): boolean => {
-        const read = unview(value);
-        return (
-            read.kind === "constant" &&
-            (read.value === null || read.value === undefined)
-        );
-    };
-    // Whether a stored value may be one the analysis does not follow:
-    // each value a conditional or logical expression may give.
-    const untracked = (value: IrExpression): boolean => {
-        const read = unview(value);
-        switch (read.kind) {
-            case "conditional":
-                return untracked(read.then) || untracked(read.otherwise);
-            case "logical":
-                return untracked(read.left) || untracked(read.right);
-            default:
-                return (
-                    !absent(read) &&
-                    holds(read).length === 0 &&
-                    representationOf(checker, read.type, bakedVideos).kind !==
-                        "number"
-                );
-        }
-    };
     // A typed array the analysis does not follow, stored where native
     // typed arrays of its elements are, is unboxed into a native handle
     // sharing its elements: each value a conditional or logical
@@ -867,6 +872,16 @@ export function analyzeNativeAllocations(
                                     value.arguments[index]?.value,
                                 ),
                             );
+                        else if (value.callee.kind === "value")
+                            for (const held of holds(value.callee.value))
+                                if (isFunction(held))
+                                    held.parameters.forEach(
+                                        (parameter, index) =>
+                                            stored(
+                                                nodes.get(parameter.local),
+                                                value.arguments[index]?.value,
+                                            ),
+                                    );
                         const map = mapMethodCall(value);
                         if (map?.name === "set")
                             for (const held of holds(map.receiver))
@@ -1274,6 +1289,43 @@ export function analyzeNativeAllocations(
             nativeReceiver(callee.receiver)
         );
     };
+    // A layout native code never holds (a class's, a reshaped
+    // literal's) holds its fields dynamically.
+    // Its fields are every key stored into it, declared or added.
+    const fieldsByLayoutId = new Map<
+        number,
+        (typeof fields extends ReadonlyMap<string, infer V> ? V : never)[]
+    >();
+    for (const [key, place] of fields) {
+        const dot = key.indexOf(".");
+        if (dot <= 0) continue;
+        const id = Number(key.slice(0, dot));
+        let list = fieldsByLayoutId.get(id);
+        if (!list) fieldsByLayoutId.set(id, (list = []));
+        list.push(place);
+    }
+    for (const layout of program.layouts) {
+        if (!candidate(layout)) {
+            const list = fieldsByLayoutId.get(layout.id);
+            if (!list) continue;
+            const why = `held by ${describeAllocation(layout)}: ${layoutIneligibility(layout)}`;
+            for (const place of list) escapeAll(place.values, why);
+        }
+    }
+    const allRoots = [...new Set(all.map(find))];
+    // A struct's field is one place across its group's layouts: a
+    // value the analysis does not follow in one slot is in all.
+    for (const native of all)
+        if (isLayout(native) && !escaped.has(find(native)))
+            for (const name of fieldsOf(native))
+                if (untrackedPlaces.has(fields.get(`${native.id}.${name}`)!))
+                    for (const layout of members(find(native)).filter(isLayout))
+                        escapeAll(
+                            fields.get(`${layout.id}.${name}`)?.values ?? [],
+                            `field ${name} is given a value the analysis does not follow`,
+                        );
+    const propagatedEscaped = new Set<Native>();
+    const nonSelfReaching = new Set<IrFunction>();
     // An escaped allocation's fields and elements are written by dynamic
     // code: what they hold escapes too; an array whose elements are not
     // of one native kind, or of an escaped group, escapes; to a fixed
@@ -1310,22 +1362,6 @@ export function analyzeNativeAllocations(
         }
         // A record read by index holds one native group in all its
         // fields, which a read gives (none where it lacks the index).
-        // A struct's field is one place across its group's layouts: a
-        // value the analysis does not follow in one slot is in all.
-        for (const native of all)
-            if (isLayout(native) && !escaped.has(find(native)))
-                for (const name of fieldsOf(native))
-                    if (
-                        untrackedPlaces.has(fields.get(`${native.id}.${name}`)!)
-                    )
-                        for (const layout of members(find(native)).filter(
-                            isLayout,
-                        ))
-                            escapeAll(
-                                fields.get(`${layout.id}.${name}`)?.values ??
-                                    [],
-                                `field ${name} is given a value the analysis does not follow`,
-                            );
         for (const layout of indexedRecords) {
             if (escaped.has(find(layout))) continue;
             const values = members(find(layout))
@@ -1386,6 +1422,7 @@ export function analyzeNativeAllocations(
                 isCandidate(target) &&
                 !escaped.has(find(target)) &&
                 (sources.length === 0 ||
+                    untracked(source) ||
                     sources.some(
                         (each) => !isCandidate(each) || escaped.has(find(each)),
                     ))
@@ -1394,11 +1431,51 @@ export function analyzeNativeAllocations(
                     target,
                     `given a spread of an object held dynamically at ${site(source.node)}`,
                 );
-            if (!isCandidate(target) || escaped.has(find(target)))
+            if (!isCandidate(target) || escaped.has(find(target))) {
                 escapeAll(
                     sources,
                     `spread into an object held dynamically at ${site(target.site)}`,
                 );
+            } else {
+                // When a spread source's field has stores and is held dynamically
+                // (e.g. escaped because some literal of the source lacks it), the
+                // target's field receiving that copy cannot stay a native group.
+                const targetLayouts = members(find(target)).filter(isLayout);
+                for (const from of sources) {
+                    if (!isLayout(from) || escaped.has(find(from))) continue;
+                    const fromLayouts = members(find(from)).filter(isLayout);
+                    for (const name of fieldNames(fromLayouts)) {
+                        const fromSlots = fromLayouts
+                            .map((layout) => fields.get(`${layout.id}.${name}`))
+                            .filter(
+                                (slot): slot is FlowNode => slot !== undefined,
+                            );
+                        const hasStore = fromSlots.some(
+                            (slot) =>
+                                (placeStores.get(slot)?.length ?? 0) > 0 ||
+                                (spreadCopies.get(slot)?.length ?? 0) > 0,
+                        );
+                        if (!hasStore) continue;
+                        const fromValues = fromSlots.flatMap((slot) => [
+                            ...slot.values,
+                        ]);
+                        const fromNative =
+                            fromValues.length > 0 &&
+                            fromValues.every(
+                                (each) =>
+                                    isCandidate(each) &&
+                                    !escaped.has(find(each)),
+                            );
+                        if (!fromNative)
+                            for (const layout of targetLayouts)
+                                escapeAll(
+                                    fields.get(`${layout.id}.${name}`)
+                                        ?.values ?? [],
+                                    `field ${name} receives a dynamic spread copy at ${site(source.node)}`,
+                                );
+                    }
+                }
+            }
         }
         // A set spread into an array: dynamic together.
         for (const [target, set] of spreadSets) {
@@ -1427,11 +1504,52 @@ export function analyzeNativeAllocations(
                     "a typed array copied to or from a dynamic one",
                 );
         }
+        const isDynamicValueSide = (expr: IrExpression): boolean => {
+            const kind = representation(expr).kind;
+            if (
+                kind === "number" ||
+                kind === "string" ||
+                kind === "boolean" ||
+                kind === "bigint" ||
+                kind === "void"
+            )
+                return false;
+            const at = expr.kind === "view" ? expr.value : expr;
+            if (
+                at.kind === "constant" &&
+                (at.value === null || at.value === undefined)
+            )
+                return false;
+            const held = holds(expr);
+            return (
+                held.length === 0 ||
+                held.some(
+                    (each) => !isCandidate(each) || escaped.has(find(each)),
+                )
+            );
+        };
+        for (const [left, right] of equalityPairs) {
+            const leftHeld = holds(left);
+            const rightHeld = holds(right);
+            if (leftHeld.length > 0 && isDynamicValueSide(right))
+                escapeAll(
+                    leftHeld,
+                    `a native allocation compared against a dynamic value at ${site(left.node)}`,
+                );
+            if (rightHeld.length > 0 && isDynamicValueSide(left))
+                escapeAll(
+                    rightHeld,
+                    `a native allocation compared against a dynamic value at ${site(right.node)}`,
+                );
+        }
         for (const fn of closureCandidates)
             if (escaped.has(find(fn)))
                 calledDynamically(fn, "a closure held dynamically");
-            else if (reachesItself(fn))
-                escape(fn, "a closure its own cells hold");
+            else if (!nonSelfReaching.has(fn)) {
+                if (reachesItself(fn))
+                    escape(fn, "a closure its own cells hold");
+                else nonSelfReaching.add(fn);
+            }
         // A callback an operation spelled generically calls is called
         // dynamically: what it takes and returns is dynamic.
         for (const [call, callback] of callbackCalls) {
@@ -1456,19 +1574,10 @@ export function analyzeNativeAllocations(
                         escapeAll(holds(argument.value), why);
             }
         }
-        // A layout native code never holds (a class's, a reshaped
-        // literal's) holds its fields dynamically.
-        // Its fields are every key stored into it, declared or added.
-        for (const layout of program.layouts)
-            if (!candidate(layout))
-                for (const [key, place] of fields)
-                    if (key.startsWith(`${layout.id}.`))
-                        escapeAll(
-                            place.values,
-                            `held by ${describeAllocation(layout)}: ${layoutIneligibility(layout)}`,
-                        );
         for (const native of all) {
-            if (!escaped.has(find(native))) continue;
+            if (!escaped.has(find(native)) || propagatedEscaped.has(native))
+                continue;
+            propagatedEscaped.add(native);
             const holder = `held by ${describeAllocation(find(native))}, held dynamically`;
             if (
                 isArraySite(native) ||
@@ -1477,14 +1586,13 @@ export function analyzeNativeAllocations(
                 isTypedSite(native)
             )
                 escapeAll(native.element.values, holder);
-            else if (isLayout(native))
-                for (const name of fieldsOf(native))
-                    escapeAll(
-                        fields.get(`${native.id}.${name}`)?.values ?? [],
-                        holder,
-                    );
+            else if (isLayout(native)) {
+                const list = fieldsByLayoutId.get(native.id);
+                if (list)
+                    for (const place of list) escapeAll(place.values, holder);
+            }
         }
-        for (const root of new Set(all.map(find)))
+        for (const root of allRoots)
             if (isElementSite(root) && !escaped.has(root)) {
                 const element = elementKind(root);
                 if (!element) {

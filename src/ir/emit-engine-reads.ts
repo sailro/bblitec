@@ -75,6 +75,8 @@ export function emitEngineInTest(
         return `std::holds_alternative<bbl::MeshHandle>(bbl::SceneNodeHandle(${object.cpp}))`;
     if (key === "children" && isSceneNodeHandle(object.handle)) return "true";
     if (key === "children" && object.handle === "light") return "false";
+    if (key === "metadata" && isSceneNodeHandle(object.handle))
+        return `bbl::ir::scene_node_has_metadata(${options.engine}, bbl::SceneNodeHandle(${object.cpp}))`;
     return undefined;
 }
 
@@ -229,8 +231,14 @@ export function emitEngineRead(
     if (object.handle === "material" && name === "plugins") {
         return { cpp: "bbl::ir::Value()", value: true };
     }
-    if (object.handle === "mesh" && name === "metadata") {
-        return { cpp: "bbl::ir::Value()", value: true };
+    if (isSceneNodeHandle(object.handle) && name === "metadata") {
+        return {
+            cpp:
+                object.handle === "mesh"
+                    ? `bbl::ir::mesh_metadata_value(${options.engine}, ${object.cpp})`
+                    : `bbl::ir::scene_node_metadata_value(${options.engine}, bbl::SceneNodeHandle(${object.cpp}))`,
+            value: true,
+        };
     }
     if (object.handle === "task") {
         if (name === "resetVersion") {
@@ -273,11 +281,13 @@ export function emitEngineRead(
         };
     if (
         object.handle === "engine" &&
-        name === ENGINE_MEMBER_DISPATCH.msaaSamples &&
-        spelling?.kind === STORE_SPELLING_KIND.engineMsaaSamples
+        name === ENGINE_MEMBER_DISPATCH.msaaSamples
     )
         return {
-            cpp: doubleLiteral(spelling.samples),
+            cpp:
+                spelling?.kind === STORE_SPELLING_KIND.engineMsaaSamples
+                    ? doubleLiteral(spelling.samples)
+                    : `static_cast<double>(${object.cpp}.options.msaa_samples > 0u ? ${object.cpp}.options.msaa_samples : 4u)`,
             primitive: "number",
         };
     // A glTF container's entities, its synthetic root alone, which
@@ -419,6 +429,171 @@ export function emitEngineRead(
             cpp: `bbl::ir::Value(bbl::ir::Array<bbl::ir::Value>(bbl::handle_at(${options.engine}.clustered_light_containers, ${object.cpp}).${field}.size()))`,
             value: true,
         };
+    }
+    if (object.handle === "material" && name === "needAlphaBlending") {
+        return {
+            cpp: `(${recordAt(`${options.engine}.materials`, object.cpp)}.alpha_mode == bbl::MaterialAlphaMode::blend)`,
+            primitive: "boolean",
+        };
+    }
+    if (object.handle === "material" && name === "depthWrite") {
+        return {
+            cpp: `${recordAt(`${options.engine}.materials`, object.cpp)}.shader_depth_write`,
+            primitive: "boolean",
+        };
+    }
+    if (object.handle === "material") {
+        const rec = recordAt(`${options.engine}.materials`, object.cpp);
+        if (name === "uniformDecls") {
+            return {
+                cpp: `[&](const bbl::MaterialRecord& m) { bbl::ir::Array<bbl::ir::Value> out; if (m.shader_meta) { static const bbl::ir::Shape& s = bbl::ir::Shape::literal({"name", "type"}); for (const auto& d : m.shader_meta->uniform_decls) out.push_back(bbl::ir::make_object(s, {bbl::ir::Value(d.name), bbl::ir::Value(d.type)})); } return bbl::ir::Value(out); }(${rec})`,
+                value: true,
+            };
+        }
+        if (name === "storageBufferDecls") {
+            return {
+                cpp: `[&](const bbl::MaterialRecord& m) { bbl::ir::Array<bbl::ir::Value> out; if (m.shader_meta) { static const bbl::ir::Shape& s = bbl::ir::Shape::literal({"name", "type"}); for (const auto& d : m.shader_meta->storage_buffer_decls) out.push_back(bbl::ir::make_object(s, {bbl::ir::Value(d.name), bbl::ir::Value(d.type)})); } return bbl::ir::Value(out); }(${rec})`,
+                value: true,
+            };
+        }
+        if (name === "samplerDecls") {
+            return {
+                cpp: `[&](const bbl::MaterialRecord& m) { bbl::ir::Array<bbl::ir::Value> out; if (m.shader_meta) { static const bbl::ir::Shape& s = bbl::ir::Shape::literal({"name", "sampleType", "viewDimension"}); for (const auto& d : m.shader_meta->sampler_decls) out.push_back(bbl::ir::make_object(s, {bbl::ir::Value(d.name), bbl::ir::Value(d.sample_type), bbl::ir::Value(d.view_dimension)})); } return bbl::ir::Value(out); }(${rec})`,
+                value: true,
+            };
+        }
+        if (name === "attributes") {
+            return {
+                cpp: `[&](const bbl::MaterialRecord& m) { bbl::ir::Array<bbl::ir::Value> out; if (m.shader_meta) { for (const auto& a : m.shader_meta->attributes) out.push_back(bbl::ir::Value(a)); } return bbl::ir::Value(out); }(${rec})`,
+                value: true,
+            };
+        }
+        if (name === "vertexSource") {
+            return {
+                cpp: `(${rec}.shader_meta ? ${rec}.shader_meta->vertex_source : std::string{})`,
+                primitive: "string",
+            };
+        }
+        if (name === "fragmentSource") {
+            return {
+                cpp: `(${rec}.shader_meta ? ${rec}.shader_meta->fragment_source : std::string{})`,
+                primitive: "string",
+            };
+        }
+        if (
+            name === "_uniformValues" ||
+            name === "_storageBufferSlots" ||
+            name === "_textureSlots"
+        ) {
+            return { cpp: "bbl::ir::make_map()", value: true };
+        }
+        if (
+            name === "_uniformVersion" ||
+            name === "_resourceVersion" ||
+            name === "_uboVersion"
+        ) {
+            return {
+                cpp: `static_cast<double>(${rec}.ubo_version)`,
+                primitive: "number",
+            };
+        }
+    }
+    if (object.handle === "texture" && name === "texture") {
+        return {
+            cpp: `bbl::stored_texture_gpu_texture(${options.engine}, ${object.cpp})`,
+            handle: "gpu-texture",
+        };
+    }
+    if (object.handle === "gpu-texture") {
+        if (name === "label")
+            return { cpp: 'std::string("")', primitive: "string" };
+        if (name === "destroy")
+            return {
+                cpp: "bbl::ir::Value(bbl::ir::Function(bbl::js::make_closure(std::tuple<>{}, [](auto&, bbl::ir::Value, bbl::js::Array<bbl::ir::Value>) -> bbl::ir::Value { return bbl::ir::Value(); })))",
+                value: true,
+            };
+    }
+    if (object.handle === "gpu-device" && name === "limits") {
+        return {
+            cpp: `[&]() -> bbl::ir::Value { static const bbl::ir::Shape& s = bbl::ir::Shape::literal({"maxTextureDimension1D", "maxTextureDimension2D", "maxTextureDimension3D", "maxTextureArrayLayers", "maxBindGroups", "maxStorageBufferBindingSize", "maxUniformBufferBindingSize", "maxBufferSize"}); return bbl::ir::make_object(s, {bbl::ir::Value(8192.0), bbl::ir::Value(8192.0), bbl::ir::Value(2048.0), bbl::ir::Value(256.0), bbl::ir::Value(4.0), bbl::ir::Value(134217728.0), bbl::ir::Value(65536.0), bbl::ir::Value(268435456.0)}); }()`,
+            value: true,
+        };
+    }
+    if (object.handle === "scene" && name === "surface") {
+        return {
+            cpp: `bbl::Surface{${object.cpp}.engine, ${object.cpp}.surface_canvas.value_or(bbl::UiElementHandle{})}`,
+            handle: "surface",
+        };
+    }
+    if (object.handle === "surface" && name === "canvas") {
+        return { cpp: `${object.cpp}.canvas`, handle: "ui-element" };
+    }
+    if (object.handle === "shadow-generator" && name === "_config") {
+        return {
+            cpp: "bbl::ir::make_object(bbl::ir::Shape::literal({}), {})",
+            value: true,
+        };
+    }
+    if (object.handle === "frame-graph" && name === "_tasks") {
+        return { cpp: "bbl::ir::make_array({})", value: true };
+    }
+    if (object.handle === "mesh") {
+        const rec = recordAt(`${options.engine}.meshes`, object.cpp);
+        if (name === "vat") {
+            return {
+                cpp: `[&](const bbl::MeshRecord& m) -> bbl::ir::Value { if (!m.has_vat) return bbl::ir::Value(); static const bbl::ir::Shape& s = bbl::ir::Shape::literal({"joints1Buffer"}); return bbl::ir::make_object(s, {bbl::ir::Value(bbl::js::Null{})}); }(${rec})`,
+                value: true,
+            };
+        }
+        if (name === "skeleton") {
+            return {
+                cpp: `[&](const bbl::MeshRecord& m) -> bbl::ir::Value { if (!m.skeleton_attached) return bbl::ir::Value(bbl::js::Null{}); static const bbl::ir::Shape& s = bbl::ir::Shape::literal({}); return bbl::ir::make_object(s, {}); }(${rec})`,
+                value: true,
+            };
+        }
+    }
+    if (object.handle === "task" && (name === "dispose" || name === "record")) {
+        const field =
+            name === "dispose" ? "dispose_override" : "record_override";
+        return {
+            cpp: `[&](const bbl::FrameTaskRecord& t) -> bbl::ir::Value { return t.${field} ? bbl::ir::callback_value(t.${field}) : bbl::ir::Value(bbl::ir::Function(bbl::js::make_closure(std::tuple<>{}, [](auto&, bbl::ir::Value, bbl::js::Array<bbl::ir::Value>) -> bbl::ir::Value { return bbl::ir::Value(); }))); }(${recordAt(`${options.engine}.frame_tasks`, object.cpp)})`,
+            value: true,
+        };
+    }
+    if (
+        object.handle === "vat-bake" &&
+        (name === "boneMatrices" || name === "boneOrigins")
+    ) {
+        return { cpp: "bbl::ir::Value()", value: true };
+    }
+    if (object.handle === "audio-engine-media-stream" && name === "stream") {
+        return {
+            cpp: `[&]() -> bbl::ir::Value { static const bbl::ir::Shape& s = bbl::ir::Shape::literal({"getTracks", "getAudioTracks", "getVideoTracks", "addTrack"}); auto empty_arr = bbl::ir::Value(bbl::ir::Function(bbl::js::make_closure(std::tuple<>{}, [](auto&, bbl::ir::Value, bbl::js::Array<bbl::ir::Value>) -> bbl::ir::Value { return bbl::ir::make_array({}); }))); auto noop = bbl::ir::Value(bbl::ir::Function(bbl::js::make_closure(std::tuple<>{}, [](auto&, bbl::ir::Value, bbl::js::Array<bbl::ir::Value>) -> bbl::ir::Value { return bbl::ir::Value(); }))); return bbl::ir::make_object(s, {empty_arr, empty_arr, empty_arr, noop}); }()`,
+            value: true,
+        };
+    }
+    if (
+        object.handle === "message-channel" &&
+        (name === "port1" || name === "port2")
+    ) {
+        return {
+            cpp: `(${object.cpp})->${name}()`,
+            handle: "message-port",
+        };
+    }
+    if (object.handle === "clustered-light") {
+        if (name === "intensity" || name === "range" || name === "angle") {
+            return {
+                cpp: `bbl::clustered_light_at(${options.engine}, ${object.cpp}).${name}`,
+                primitive: "number",
+            };
+        }
+        if (name === "position" || name === "diffuse" || name === "direction") {
+            return {
+                cpp: `[&](const auto& v) { return bbl::ir::make_array({bbl::ir::Value(v[0]), bbl::ir::Value(v[1]), bbl::ir::Value(v[2])}); }(bbl::clustered_light_at(${options.engine}, ${object.cpp}).${name})`,
+                value: true,
+            };
+        }
     }
     const location =
         object.handle &&
@@ -580,6 +755,16 @@ export function emitEngineStyleAttribute(
     return spelling?.kind === STORE_SPELLING_KIND.styleAttribute
         ? spelling.declarations
         : undefined;
+}
+
+export function emitEngineAuditedStyle(
+    options: EngineEmissionOptions,
+    call: IrExpression,
+): boolean {
+    return (
+        options.storeSpellings.get(call)?.kind ===
+        STORE_SPELLING_KIND.auditedStyle
+    );
 }
 
 /** Reads a recorded known-markup query (`EngineEmission.markupQuery`). */

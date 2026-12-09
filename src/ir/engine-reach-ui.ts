@@ -2,12 +2,17 @@
  * DOM/UI markup lowering, host-page binding, and URL/fetch helpers for
  * engine reach (`src/ir/engine-reach.ts`).
  */
-import { resolve as resolvePath } from "node:path";
+import { readdirSync } from "node:fs";
+import { join, relative, resolve as resolvePath, sep } from "node:path";
 import ts from "typescript";
+import { resolveBundledAsset } from "../compiler/assets.js";
 import { packagedFiles } from "../compiler/asset-url-domain.js";
 import { engineCanvasIds } from "../compiler/browser-erasure.js";
 import { isUiElementHandleType } from "../compiler/data-types/dom-handles.js";
-import { packagedModuleUrl } from "../compiler/deployment.js";
+import {
+    deploymentAssetSource,
+    packagedModuleUrl,
+} from "../compiler/deployment.js";
 import { domInstanceOfCpp } from "../compiler/dom-targets.js";
 import {
     hostDatasetSource,
@@ -22,6 +27,7 @@ import {
     packagedFetchCandidate,
     packagedResponseEntries,
     packagedResponsesRegistrationCpp,
+    readablePackagedAsset,
 } from "../compiler/static-fetch.js";
 import { libraryName } from "../compiler/symbols.js";
 import { unwrapExpression } from "../compiler/syntax.js";
@@ -82,6 +88,8 @@ import {
     irPrimaryCanvasContext,
     isGenerationRecord,
     localInitializer,
+    objectFields,
+    passedArguments,
     programCallee,
     returnedLast,
     UNKNOWN_AT_GENERATION,
@@ -92,13 +100,13 @@ import {
 import { IR_DOCUMENT_ROOTS } from "./intrinsics.js";
 import type { IrExpression, IrFunction, IrLocal, IrProgram } from "./model.js";
 import { refusalUnit, refuse } from "./refusal.js";
-import { closedCallValue } from "./shader-builders.js";
+import { closedCallValue, closedGenerationValue } from "./shader-builders.js";
 import { engineHandleKind } from "./storage.js";
 import {
     STRING_ALTERNATIVE_LIMIT,
     stringAlternatives,
 } from "./string-alternatives.js";
-import { walkFunction } from "./walk.js";
+import { walker, walkFunction } from "./walk.js";
 
 /**
  * The tag, in lower case, of the element a local never reassigned holds
@@ -124,15 +132,21 @@ function creationTag(expression: IrExpression): string | undefined {
  * (`null`, `undefined`), whose text store throws as the browser's does;
  * undefined otherwise.
  */
-function fieldElementTag(program: IrProgram, name: string): string | undefined {
-    const tags = new Set<string | undefined>();
+/**
+ * Pre-index, in a single pass over `program`, every property name whose stores
+ * all create one element tag (ignoring `null`/`undefined`), replacing per-site
+ * whole-program scans (`O(N^2)` → `O(N)`).
+ */
+function buildFieldElementTags(
+    program: IrProgram,
+): ReadonlyMap<string, string> {
+    const tagsByName = new Map<string, Set<string | undefined>>();
     for (const fn of program.functions)
         walkFunction(fn, (expression) => {
             if (
                 (expression.kind === "assign" ||
                     expression.kind === "update") &&
-                expression.target.kind === "property" &&
-                expression.target.name === name
+                expression.target.kind === "property"
             ) {
                 const stored =
                     expression.kind === "assign" &&
@@ -144,6 +158,9 @@ function fieldElementTag(program: IrProgram, name: string): string | undefined {
                     (stored.value === null || stored.value === undefined)
                 )
                     return;
+                const name = expression.target.name;
+                let tags = tagsByName.get(name);
+                if (!tags) tagsByName.set(name, (tags = new Set()));
                 tags.add(
                     expression.kind === "assign" &&
                         expression.operator === undefined
@@ -152,8 +169,14 @@ function fieldElementTag(program: IrProgram, name: string): string | undefined {
                 );
             }
         });
-    const [tag, ...others] = tags;
-    return others.length === 0 ? tag : undefined;
+    const result = new Map<string, string>();
+    for (const [name, tags] of tagsByName) {
+        if (tags.size === 1) {
+            const [tag] = tags;
+            if (tag !== undefined) result.set(name, tag);
+        }
+    }
+    return result;
 }
 
 /** Whether a value of `type` is an element, where it may be absent too (a store to it stores to the element, or throws). */
@@ -285,6 +308,7 @@ function retainedSubtrees(
             : identity(holder);
     });
     return (element) => {
+        if (holders.length === 0) return true;
         if (unknown) return false;
         const root = identity(element);
         if (!root && pageElementId(element) === undefined) return false;
@@ -578,6 +602,68 @@ function reachInnerMarkup(
             chosen: boolean;
         }
     >();
+    // Determine whether this realm program performs general element queries
+    // outside directly-owned static innerHTML locals: when it does, parse
+    // innerHTML stores into retained DOM elements (`ui_set_inner_html`) so
+    // every query walks the full retained tree at run time.
+    const directInnerHtmlOwners = new Set<IrLocal>();
+    for (const store of stores) {
+        if (store.target.kind !== "property") continue;
+        const owner = ownerOf(store.target.object);
+        if (owner) directInnerHtmlOwners.add(owner);
+    }
+    let needsRetainedTree = false;
+    if (location.realm) {
+        for (const fn of program.functions) {
+            if (needsRetainedTree) break;
+            walkFunction(fn, (expression) => {
+                if (
+                    needsRetainedTree ||
+                    expression.kind !== "call" ||
+                    expression.callee.kind !== "intrinsic" ||
+                    !ELEMENT_QUERIES.has(expression.callee.name)
+                )
+                    return;
+                const owner = expression.callee.receiver
+                    ? ownerOf(expression.callee.receiver)
+                    : undefined;
+                if (!owner || !directInnerHtmlOwners.has(owner))
+                    needsRetainedTree = true;
+            });
+        }
+    }
+    const reachRuntimeInnerHtmlFeatures = (
+        store: IrExpression & { kind: "assign" },
+    ): void => {
+        if (store.target.kind !== "property") return;
+        const ctx = lowering(store, 0);
+        const receiverTag =
+            createdElementTag(store.target.object) ??
+            elementTypeTag(
+                checker.getNonNullableType(store.target.object.type),
+            );
+        let hasSvg = receiverTag === "svg";
+        let hasSvgImage = false;
+        const scanText = (text: string): void => {
+            if (
+                /<(?:svg|path|rect|circle|line|ellipse|polyline|polygon|text|image)[\s/>]/i.test(
+                    text,
+                )
+            )
+                hasSvg = true;
+            if (/<image[\s/>]/i.test(text)) hasSvgImage = true;
+        };
+        walker((expr) => {
+            if (expr.kind === "constant" && typeof expr.value === "string")
+                scanText(expr.value);
+            else if (expr.kind === "template") {
+                for (const s of expr.strings) scanText(s);
+            }
+        }).expression(store.value);
+        for (const html of markups.get(store) ?? []) scanText(html);
+        if (hasSvg) ctx.reachFeature("ui:inline-svg");
+        if (hasSvgImage) ctx.reachFeature("ui:svg-image");
+    };
     for (const store of stores)
         refusalUnit(
             store.node,
@@ -585,6 +671,29 @@ function reachInnerMarkup(
                 if (store.target.kind !== "property") return;
                 const flat = flats.get(store);
                 const owner = ownerOf(store.target.object);
+                const knownMarkup = markups.get(store);
+                if (
+                    knownMarkup &&
+                    knownMarkup.length === 1 &&
+                    knownMarkup[0] === ""
+                ) {
+                    storeSpellings.set(store, {
+                        kind: STORE_SPELLING_KIND.loweredAlternatives,
+                        alternatives: [{ source: "", lowered: "" }],
+                    });
+                    return;
+                }
+                if (
+                    needsRetainedTree ||
+                    (location.realm && !flat && knownMarkup === undefined)
+                ) {
+                    reachRuntimeInnerHtmlFeatures(store);
+                    storeSpellings.set(store, {
+                        kind: STORE_SPELLING_KIND.runtimeInnerHtml,
+                    });
+                    if (owner) authored.add(owner);
+                    return;
+                }
                 if (flat && !createsFormControls(flat.source)) {
                     const known = owner && owners.get(owner);
                     const lowered = lowerUiStaticMarkup(
@@ -606,8 +715,16 @@ function reachInnerMarkup(
                     });
                     return;
                 }
+                if (flat && location.realm) {
+                    reachRuntimeInnerHtmlFeatures(store);
+                    storeSpellings.set(store, {
+                        kind: STORE_SPELLING_KIND.runtimeInnerHtml,
+                    });
+                    if (owner) authored.add(owner);
+                    return;
+                }
                 const markup =
-                    markups.get(store) ??
+                    knownMarkup ??
                     refuse(
                         store.value.node,
                         `An innerHTML store of markup generation does not know, or of more than ${STRING_ALTERNATIVE_LIMIT} markups it knows, is not reached yet.`,
@@ -1162,10 +1279,85 @@ export function patternUrls(
         : undefined;
 }
 
-export function stringsOf(state: ReachState, expression: IrExpression) {
+/** Cached packaged public-dir URLs by reach state and asset family. */
+const publicDirUrlCache = new WeakMap<
+    ReachState,
+    Map<"texture" | "gltf" | "env" | "fetch", readonly string[] | undefined>
+>();
+
+/**
+ * In a realm program with `--public-dir` configured, the closed set of
+ * packaged public-directory URLs matching `kind` (`"texture"`, `"gltf"`, or
+ * `"fetch"`). Returns undefined when no public directory is configured.
+ */
+/** Recursively list all files under `rootDir` (sorted for deterministic output). */
+function listPublicDirFiles(rootDir: string): string[] {
+    const found: string[] = [];
+    const stack: string[] = [rootDir];
+    while (stack.length > 0) {
+        const dir = stack.pop()!;
+        let entries;
+        try {
+            entries = readdirSync(dir, { withFileTypes: true });
+        } catch {
+            continue;
+        }
+        for (const entry of entries) {
+            const full = join(dir, entry.name);
+            if (entry.isDirectory()) stack.push(full);
+            else if (entry.isFile()) found.push(full);
+        }
+    }
+    return found.sort();
+}
+
+export function publicDirUrls(
+    state: ReachState,
+    kind: "texture" | "gltf" | "env" | "fetch",
+    allowWindow = false,
+): readonly string[] | undefined {
+    if ((!allowWindow && !state.facts.realm) || !state.options.publicDir)
+        return undefined;
+    let byKind = publicDirUrlCache.get(state);
+    if (!byKind) {
+        byKind = new Map();
+        publicDirUrlCache.set(state, byKind);
+    }
+    if (byKind.has(kind)) return byKind.get(kind);
+    const accepts =
+        kind === "texture"
+            ? (source: string) =>
+                  /\.(?:png|jpe?g|webp|ktx2|basis)$/i.test(source)
+            : kind === "gltf"
+              ? (source: string) => /\.(?:glb|gltf)$/i.test(source)
+              : kind === "env"
+                ? (source: string) => /\.env$/i.test(source)
+                : () => true;
+    const root = resolvePath(state.options.publicDir);
+    const urls = listPublicDirFiles(root)
+        .filter(accepts)
+        .map((file) => `/${relative(root, file).split(sep).join("/")}`);
+    const result = urls.length > 0 ? urls : undefined;
+    byKind.set(kind, result);
+    return result;
+}
+
+/** Higher bound for packaged asset URL alternatives (e.g. sound banks, asset tables). */
+const URL_ALTERNATIVE_LIMIT = 256;
+
+function stringsOf(state: ReachState, expression: IrExpression) {
     return (state.alternatives ??= stringAlternatives(
         state.program,
         (call, values) => closedCallValue(call, state.checker, values),
+    ))(expression);
+}
+
+/** String alternatives for packaged asset URLs (`fetch`, `loadTexture2D`), with a higher asset-table bound. */
+export function urlStringsOf(state: ReachState, expression: IrExpression) {
+    return (state.urlAlternatives ??= stringAlternatives(
+        state.program,
+        (call, values) => closedCallValue(call, state.checker, values),
+        URL_ALTERNATIVE_LIMIT,
     ))(expression);
 }
 
@@ -1179,10 +1371,25 @@ export function selectedUrls(
     state: ReachState,
     url: IrExpression | undefined,
 ): readonly string[] | undefined {
-    return url &&
-        typeof withoutPathValues(() => generationValue(url)) !== "string"
-        ? stringsOf(state, url)
-        : undefined;
+    const raw =
+        url &&
+        typeof withoutPathValues(() => generationUrl(state, url)) !== "string"
+            ? (urlStringsOf(state, url) ?? patternUrls(state, url))
+            : undefined;
+    if (!raw || raw.length <= 1) return raw;
+    const filtered = raw.filter((each) => {
+        const logical = packagedModuleUrl(each);
+        const source = resolveBundledAsset(
+            logical,
+            state.options.fileName,
+            state.options,
+        );
+        return !(
+            deploymentAssetSource(logical, state.options) === source &&
+            !readablePackagedAsset({ options: state.options }, source)
+        );
+    });
+    return filtered.length > 0 ? filtered : raw;
 }
 
 export function awaitedCalls(state: ReachState): Set<IrExpression> {
@@ -1335,6 +1542,49 @@ export function fetchedBytesFiles(
  * style attributes, `innerHTML` markup lowering, gamepad member checks,
  * `instanceof` DOM checks, and host-page markup binding.
  */
+/**
+ * Fast pre-check over lowered IR: whether the program performs a window
+ * navigation (`windowNavigation`) that requires `runtimeLocationSearch`, so
+ * `lowerIrProgram` starts with `runtimeLocation: true` instead of running
+ * `frontendProgram` and `engineStage` twice.
+ */
+export function hasWindowNavigationInIr(
+    program: IrProgram,
+    checker: ts.TypeChecker,
+    hostUi: Parameters<typeof hostUiTags>[0],
+): boolean {
+    const hostTags = hostUiTags(hostUi);
+    let found = false;
+    for (const fn of program.functions) {
+        if (found) break;
+        walkFunction(fn, (expression) => {
+            if (found) return;
+            if (
+                windowNavigation(expression, checker, (object) =>
+                    hostTags.get(pageElementId(object) ?? ""),
+                )
+            )
+                found = true;
+        });
+    }
+    return found;
+}
+
+/**
+ * Fast pre-check before `reachOnce`: whether a realm program performs a window
+ * navigation (`windowNavigation`) that requires `runtimeLocationSearch`, so
+ * `withRuntimeLocation` restarts immediately instead of after the full reach.
+ */
+export function hasWindowNavigationInRealm(state: ReachState): boolean {
+    if (!state.facts.realm || state.options.runtimeLocationSearch === true)
+        return false;
+    return hasWindowNavigationInIr(
+        state.program,
+        state.checker,
+        state.options.hostPage?.hostUi,
+    );
+}
+
 export function reachUiPostPasses(state: ReachState): {
     readonly lines: string[];
     readonly surface: boolean;
@@ -1342,14 +1592,13 @@ export function reachUiPostPasses(state: ReachState): {
     // A created <style> element's text is its sheet, lowered at generation
     // (`UiStyleLowering`): the element held
     // in a local from its creation, or in a field every store of which
-    // creates one (`fieldElementTag`), which its text's stores name.
+    // creates one (`buildFieldElementTags`), which its text's stores name.
+    const fieldTags = buildFieldElementTags(state.program);
     const heldCreations = new Set<IrExpression>();
-    /** The tag of the element a field read holds (`fieldElementTag`). */
+    /** The tag of the element a field read holds (`buildFieldElementTags`). */
     const heldFieldTag = (object: IrExpression): string | undefined => {
         const read = unview(object);
-        return read.kind === "property"
-            ? fieldElementTag(state.program, read.name)
-            : undefined;
+        return read.kind === "property" ? fieldTags.get(read.name) : undefined;
     };
     for (const fn of state.program.functions)
         walkFunction(
@@ -1358,8 +1607,17 @@ export function reachUiPostPasses(state: ReachState): {
                 if (
                     expression.kind === "assign" &&
                     expression.target.kind === "property" &&
-                    fieldElementTag(state.program, expression.target.name) !==
-                        undefined
+                    fieldTags.has(expression.target.name)
+                )
+                    heldCreations.add(unview(expression.value));
+                if (
+                    expression.kind === "assign" &&
+                    expression.target.kind === "local" &&
+                    elementTypeTag(
+                        state.checker.getNonNullableType(
+                            expression.target.local.type,
+                        ),
+                    ) === "style"
                 )
                     heldCreations.add(unview(expression.value));
             },
@@ -1373,174 +1631,338 @@ export function reachUiPostPasses(state: ReachState): {
             },
         );
     for (const fn of state.program.functions)
-        walkFunction(fn, (expression) => {
-            if (
-                creationTag(expression) === "style" &&
-                !heldCreations.has(expression)
-            )
-                refuse(
-                    expression.node,
-                    "A created <style> element held other than in a local from its creation is not reached yet.",
-                );
-            // A known style attribute (`lowerUiAttributeLiteral`).
-            if (
-                expression.kind === "call" &&
-                expression.callee.kind === "intrinsic" &&
-                expression.callee.name === "Element.prototype.setAttribute"
-            ) {
-                const [name, value] = expression.arguments;
-                const attribute =
-                    name && !name.spread
-                        ? generationValue(name.value)
-                        : undefined;
-                const known =
-                    value && !value.spread
-                        ? generationValue(value.value)
-                        : undefined;
-                if (
-                    typeof attribute === "string" &&
-                    attribute.toLowerCase() === "style" &&
-                    typeof known === "string"
-                )
-                    state.storeSpellings.set(expression, {
-                        kind: STORE_SPELLING_KIND.styleAttribute,
-                        declarations: state.uiStyles.lowerUiAttributeLiteral(
-                            "style",
-                            known,
-                            value!.value.node,
-                        ),
-                    });
-                return;
-            }
-            if (
-                expression.kind !== "assign" ||
-                expression.target.kind !== "property"
-            )
-                return;
-            // A style's `cssText`, the element's style attribute: each string
-            // generation knows it may store, lowered as a known one is.
-            if (
-                domViewOf(expression.target.object) === "style" &&
-                expression.target.name === "cssText" &&
-                expression.operator === undefined
-            ) {
-                const sources = stringsOf(state, expression.value);
-                if (sources)
-                    state.storeSpellings.set(expression, {
-                        kind: STORE_SPELLING_KIND.loweredAlternatives,
-                        alternatives: sources.map((source) => ({
-                            source,
-                            lowered: state.uiStyles.lowerUiAttributeLiteral(
-                                "style",
-                                source,
-                                expression.value.node,
-                            ),
-                        })),
-                    });
-                // A template of run-time operands: its known text lowered
-                // with a hole for each (`lowerUiStyleTemplate`).
-                const flat =
-                    sources === undefined
-                        ? flatString(
-                              expression.value,
-                              UiStyleLowering.uiStyleHole,
-                          )
-                        : undefined;
-                if (flat)
-                    state.storeSpellings.set(expression, {
-                        kind: STORE_SPELLING_KIND.loweredFlat,
-                        style: true,
-                        chunks: state.uiStyles.lowerUiStyleTemplate(
-                            flat.source,
-                            new Set(
-                                flat.substitutions.flatMap((each, index) =>
-                                    holdsOnly(each.type, ["number"])
-                                        ? [index]
-                                        : [],
+        walkFunction(fn, (expression) =>
+            refusalUnit(
+                undefined,
+                () => {
+                    if (
+                        creationTag(expression) === "style" &&
+                        !heldCreations.has(expression)
+                    )
+                        refuse(
+                            expression.node,
+                            "A created <style> element held other than in a local from its creation is not reached yet.",
+                        );
+                    // A known style attribute (`lowerUiAttributeLiteral`).
+                    if (
+                        expression.kind === "call" &&
+                        expression.callee.kind === "intrinsic" &&
+                        expression.callee.name ===
+                            "Element.prototype.setAttribute"
+                    ) {
+                        const [name, value] = expression.arguments;
+                        const attribute =
+                            name && !name.spread
+                                ? generationValue(name.value)
+                                : undefined;
+                        const known =
+                            value && !value.spread
+                                ? generationValue(value.value)
+                                : undefined;
+                        if (
+                            typeof attribute === "string" &&
+                            attribute.toLowerCase() === "style" &&
+                            typeof known === "string"
+                        )
+                            state.storeSpellings.set(expression, {
+                                kind: STORE_SPELLING_KIND.styleAttribute,
+                                declarations:
+                                    state.uiStyles.lowerUiAttributeLiteral(
+                                        "style",
+                                        known,
+                                        value!.value.node,
+                                    ),
+                            });
+                        return;
+                    }
+                    if (
+                        expression.kind === "call" &&
+                        expression.callee.kind === "intrinsic" &&
+                        expression.callee.name === "Object.assign"
+                    ) {
+                        const [target, source] = expression.arguments;
+                        if (
+                            target &&
+                            !target.spread &&
+                            source &&
+                            !source.spread &&
+                            domViewOf(target.value) === "style"
+                        ) {
+                            const fields = objectFields(source.value);
+                            if (fields) {
+                                let auditedAny = false;
+                                for (const [propName, fieldExpr] of fields) {
+                                    const native =
+                                        nativeUiStyleProperty(propName);
+                                    const known = generationValue(fieldExpr);
+                                    if (
+                                        auditsUiStyleValue(native) &&
+                                        typeof known === "string" &&
+                                        known !== ""
+                                    ) {
+                                        state.uiStyles.auditUiStyleDeclarations(
+                                            `${native}:${known}`,
+                                            fieldExpr.node,
+                                        );
+                                        auditedAny = true;
+                                    }
+                                }
+                                if (auditedAny)
+                                    state.storeSpellings.set(expression, {
+                                        kind: STORE_SPELLING_KIND.auditedStyle,
+                                    });
+                            }
+                        }
+                        return;
+                    }
+                    if (
+                        expression.kind === "call" &&
+                        expression.callee.kind === "intrinsic" &&
+                        expression.callee.name ===
+                            "CSSStyleDeclaration.prototype.setProperty"
+                    ) {
+                        const [nameArg, valueArg] = expression.arguments;
+                        if (
+                            nameArg &&
+                            !nameArg.spread &&
+                            valueArg &&
+                            !valueArg.spread
+                        ) {
+                            const knownName = generationValue(nameArg.value);
+                            const knownValue = generationValue(valueArg.value);
+                            if (
+                                typeof knownName === "string" &&
+                                typeof knownValue === "string" &&
+                                knownValue !== ""
+                            ) {
+                                const native = nativeUiStyleProperty(knownName);
+                                if (auditsUiStyleValue(native)) {
+                                    state.uiStyles.auditUiStyleDeclarations(
+                                        `${native}:${knownValue}`,
+                                        valueArg.value.node,
+                                    );
+                                    state.storeSpellings.set(expression, {
+                                        kind: STORE_SPELLING_KIND.auditedStyle,
+                                    });
+                                }
+                            }
+                        }
+                        return;
+                    }
+                    if (
+                        expression.kind !== "assign" ||
+                        expression.target.kind !== "property"
+                    )
+                        return;
+                    // A style's `cssText`, the element's style attribute: each string
+                    // generation knows it may store, lowered as a known one is.
+                    if (
+                        domViewOf(expression.target.object) === "style" &&
+                        expression.target.name === "cssText" &&
+                        expression.operator === undefined
+                    ) {
+                        const sources = stringsOf(state, expression.value);
+                        if (sources)
+                            state.storeSpellings.set(expression, {
+                                kind: STORE_SPELLING_KIND.loweredAlternatives,
+                                alternatives: sources.map((source) => ({
+                                    source,
+                                    lowered:
+                                        state.uiStyles.lowerUiAttributeLiteral(
+                                            "style",
+                                            source,
+                                            expression.value.node,
+                                        ),
+                                })),
+                            });
+                        // A template of run-time operands: its known text lowered
+                        // with a hole for each (`lowerUiStyleTemplate`).
+                        const flat =
+                            sources === undefined
+                                ? flatString(
+                                      expression.value,
+                                      UiStyleLowering.uiStyleHole,
+                                  )
+                                : undefined;
+                        if (flat)
+                            state.storeSpellings.set(expression, {
+                                kind: STORE_SPELLING_KIND.loweredFlat,
+                                style: true,
+                                chunks: state.uiStyles.lowerUiStyleTemplate(
+                                    flat.source,
+                                    new Set(
+                                        flat.substitutions.flatMap(
+                                            (each, index) =>
+                                                holdsOnly(each.type, ["number"])
+                                                    ? [index]
+                                                    : [],
+                                        ),
+                                    ),
+                                    expression.value.node,
                                 ),
-                            ),
+                                substitutions: flat.substitutions,
+                            });
+                        return;
+                    }
+                    // A known value of a style property generation audits
+                    // (`auditsUiStyleValue`).
+                    if (domViewOf(expression.target.object) === "style") {
+                        const native = nativeUiStyleProperty(
+                            expression.target.name,
+                        );
+                        const known =
+                            expression.operator === undefined
+                                ? generationValue(expression.value)
+                                : undefined;
+                        if (
+                            auditsUiStyleValue(native) &&
+                            typeof known === "string" &&
+                            known !== ""
+                        ) {
+                            state.uiStyles.auditUiStyleDeclarations(
+                                `${native}:${known}`,
+                                expression.value.node,
+                            );
+                            state.storeSpellings.set(expression, {
+                                kind: STORE_SPELLING_KIND.auditedStyle,
+                            });
+                        }
+                        return;
+                    }
+                    // An img's src: every source the store may select packaged; the
+                    // store sets the source the run selects. A store whose sources
+                    // generation cannot find is refused where it is spelled.
+                    const sources =
+                        expression.target.name === "src" &&
+                        expression.operator === undefined &&
+                        elementTypeTag(expression.target.object.type) === "img"
+                            ? imageSources(state, expression.value)
+                            : undefined;
+                    if (sources) {
+                        for (const source of sources)
+                            state.assetRegistry.registerImageSource(source);
+                        const known = generationValue(expression.value);
+                        state.storeSpellings.set(expression, {
+                            kind: STORE_SPELLING_KIND.imageSource,
+                            ...(typeof known === "string"
+                                ? {
+                                      literal:
+                                          state.uiStyles.lowerUiAttributeLiteral(
+                                              "src",
+                                              known,
+                                              expression.value.node,
+                                          ),
+                                  }
+                                : {}),
+                        });
+                        return;
+                    }
+                    if (
+                        (expression.target.name !== "textContent" &&
+                            expression.target.name !== "innerText") ||
+                        (createdElementTag(expression.target.object) ??
+                            heldFieldTag(expression.target.object) ??
+                            elementTypeTag(
+                                state.checker.getNonNullableType(
+                                    expression.target.object.type,
+                                ),
+                            )) !== "style"
+                    )
+                        return;
+                    const sheet =
+                        expression.operator === undefined
+                            ? closedGenerationValue(
+                                  expression.value,
+                                  state.checker,
+                              )
+                            : undefined;
+                    if (typeof sheet === "string") {
+                        const lowered = state.uiStyles.lowerUiStyleSheet(
+                            sheet,
+                            expression.node,
+                        );
+                        state.storeSpellings.set(expression, {
+                            kind: STORE_SPELLING_KIND.styleSheet,
+                            statements: (engine, element) =>
+                                state.uiStyles.uiStyleSheetCpp(
+                                    engine,
+                                    element,
+                                    lowered,
+                                ),
+                        });
+                        return;
+                    }
+                    const sheets =
+                        expression.operator === undefined
+                            ? (urlStringsOf(state, expression.value) ??
+                              (() => {
+                                  if (!state.facts.realm) return undefined;
+                                  const read = unview(expression.value);
+                                  if (
+                                      read.kind !== "local" ||
+                                      read.local.reassigned
+                                  )
+                                      return undefined;
+                                  const passed = passedArguments(read.local);
+                                  if (!passed || passed.length === 0)
+                                      return undefined;
+                                  const found = new Set<string>();
+                                  for (const arg of passed) {
+                                      const direct = closedGenerationValue(
+                                          arg,
+                                          state.checker,
+                                      );
+                                      if (typeof direct === "string") {
+                                          found.add(direct);
+                                          continue;
+                                      }
+                                      for (const alt of urlStringsOf(
+                                          state,
+                                          arg,
+                                      ) ?? [])
+                                          found.add(alt);
+                                  }
+                                  return found.size > 0
+                                      ? [...found]
+                                      : undefined;
+                              })())
+                            : undefined;
+                    if (!sheets || sheets.length === 0)
+                        refuse(
                             expression.value.node,
-                        ),
-                        substitutions: flat.substitutions,
+                            "A <style> element's text is a sheet generation knows here, stored whole.",
+                        );
+                    const loweredSheets = sheets.flatMap((source) => {
+                        const lowered = refusalUnit(
+                            expression.value.node,
+                            () =>
+                                state.uiStyles.lowerUiStyleSheet(
+                                    source,
+                                    expression.node,
+                                ),
+                            () => undefined,
+                        );
+                        return lowered ? [{ source, lowered }] : [];
                     });
-                return;
-            }
-            // A known value of a style property generation audits
-            // (`auditsUiStyleValue`).
-            if (domViewOf(expression.target.object) === "style") {
-                const native = nativeUiStyleProperty(expression.target.name);
-                const known =
-                    expression.operator === undefined
-                        ? generationValue(expression.value)
-                        : undefined;
-                if (
-                    auditsUiStyleValue(native) &&
-                    typeof known === "string" &&
-                    known !== ""
-                ) {
-                    state.uiStyles.auditUiStyleDeclarations(
-                        `${native}:${known}`,
-                        expression.value.node,
-                    );
                     state.storeSpellings.set(expression, {
-                        kind: STORE_SPELLING_KIND.auditedStyle,
+                        kind: STORE_SPELLING_KIND.styleSheet,
+                        includesSetText: true,
+                        statements: (engine, element, text) => {
+                            const branches = loweredSheets
+                                .map(
+                                    ({ source, lowered }, index) =>
+                                        `${index === 0 ? "if" : "else if"} (bbl_css == ${stringLiteral(source)}) { ${state.uiStyles.uiStyleSheetCpp(engine, element, lowered).join(" ")} }`,
+                                )
+                                .join(" ");
+                            return [
+                                `[&](const std::string& bbl_css) { ${branches} bbl::ui_set_text(${engine}, ${element}, bbl_css); }(${text ?? '""'});`,
+                            ];
+                        },
                     });
-                }
-                return;
-            }
-            // An img's src: every source the store may select packaged; the
-            // store sets the source the run selects. A store whose sources
-            // generation cannot find is refused where it is spelled.
-            const sources =
-                expression.target.name === "src" &&
-                expression.operator === undefined &&
-                elementTypeTag(expression.target.object.type) === "img"
-                    ? imageSources(state, expression.value)
-                    : undefined;
-            if (sources) {
-                for (const source of sources)
-                    state.assetRegistry.registerImageSource(source);
-                const known = generationValue(expression.value);
-                state.storeSpellings.set(expression, {
-                    kind: STORE_SPELLING_KIND.imageSource,
-                    ...(typeof known === "string"
-                        ? {
-                              literal: state.uiStyles.lowerUiAttributeLiteral(
-                                  "src",
-                                  known,
-                                  expression.value.node,
-                              ),
-                          }
-                        : {}),
-                });
-                return;
-            }
-            if (
-                (expression.target.name !== "textContent" &&
-                    expression.target.name !== "innerText") ||
-                (createdElementTag(expression.target.object) ??
-                    heldFieldTag(expression.target.object)) !== "style"
-            )
-                return;
-            const sheet =
-                expression.operator === undefined
-                    ? generationValue(expression.value)
-                    : undefined;
-            if (typeof sheet !== "string")
-                refuse(
-                    expression.value.node,
-                    "A <style> element's text is a sheet generation knows here, stored whole.",
-                );
-            const lowered = state.uiStyles.lowerUiStyleSheet(
-                sheet,
-                expression.node,
-            );
-            state.storeSpellings.set(expression, {
-                kind: STORE_SPELLING_KIND.styleSheet,
-                statements: (engine, element) =>
-                    state.uiStyles.uiStyleSheetCpp(engine, element, lowered),
-            });
-        });
+                },
+                () => undefined,
+            ),
+        );
     // A gamepad's snapshot (`gamepad_value`) holds the members the
     // platform answers: a read of another refuses.
     for (const fn of state.program.functions)
@@ -1551,9 +1973,14 @@ export function reachUiPostPasses(state: ReachState): {
             );
             const members = owner ? GAMEPAD_MEMBERS.get(owner) : undefined;
             if (members && !members.includes(expression.name))
-                refuse(
+                refusalUnit(
                     expression.node,
-                    `A ${owner}'s ${expression.name} is not read yet: its snapshot holds ${members.join(", ")}.`,
+                    () =>
+                        refuse(
+                            expression.node,
+                            `A ${owner}'s ${expression.name} is not read yet: its snapshot holds ${members.join(", ")}.`,
+                        ),
+                    () => undefined,
                 );
         });
     // A node or element interface's `instanceof` tests a native DOM target
@@ -1736,9 +2163,14 @@ export function reachUiPostPasses(state: ReachState): {
                 state.sceneManifest.cloneScenePbrWithoutEmissive(stamp.index);
                 continue;
             }
-            refuse(
+            refusalUnit(
                 stamp.node,
-                `${name.split("\0")[0]} on one of the PBR materials a creation at run time makes is not reached yet: their record is the profile they all share.`,
+                () =>
+                    refuse(
+                        stamp.node,
+                        `${name.split("\0")[0]} on one of the PBR materials a creation at run time makes is not reached yet: their record is the profile they all share.`,
+                    ),
+                () => undefined,
             );
         }
     }

@@ -45,11 +45,23 @@ export function decideCopyTask(descriptor: TaskDescriptor): DecidedCopyTask {
                 "Reached copy tasks support name, sourceTexture, targetTexture, resolveTexture, viewport, and ownsTargetTexture.",
             );
     const named = descriptor.property("name");
-    const name = named ? descriptor.knownString("name") : "copy-task";
-    // A name computed from what each path folds differently (a loop's
-    // element) is spelled from its run-time value; the manifest records
-    // what generation folds on each path.
-    const computed = named !== undefined && !ts.isStringLiteralLike(named);
+    let name = "copy-task";
+    let computed = false;
+    if (named) {
+        if (descriptor.generationString) {
+            const gen = descriptor.generationString("name");
+            if (gen !== undefined) {
+                name = gen;
+                computed = !ts.isStringLiteralLike(named);
+            } else {
+                name = "copy-task";
+                computed = true;
+            }
+        } else {
+            name = descriptor.knownString("name");
+            computed = !ts.isStringLiteralLike(named);
+        }
+    }
     if (!descriptor.property("sourceTexture"))
         descriptor.fail(
             descriptor.site,

@@ -233,6 +233,7 @@ export interface SpelledField {
         keys: readonly (string | number)[],
     ) => readonly string[] | undefined;
     readonly elements?: () => readonly SpelledField[];
+    readonly elementAt?: (index: number) => SpelledField | undefined;
     /**
      * The first `count` elements of an array value as native doubles, the
      * value evaluated once; `check` gets the C++ of its element count and
@@ -281,6 +282,8 @@ export interface SpelledField {
     }[];
     /** Whether generation knows the value is null. */
     readonly isNull?: true;
+    /** The string or number generation knows this field holds, when constant. */
+    readonly knownPrimitive?: string | number;
     /** The engine object it is, whose handle `cpp` spells (`EngineOperand.handle`). */
     readonly handle?: EngineObjectKind;
     /** A value that may be an engine object of `kind` or undefined, as its handle or the one naming none. */
@@ -1854,11 +1857,13 @@ export const BOX_OPTIONS: EngineOptions<[string, string, string]> = {
     initializer: joinedFields,
 };
 
-/** The pinned mesh-data factories' native calls, over their options' fields (`BOX_OPTIONS`, `SPHERE_OPTIONS`). */
+/** The pinned mesh-data factories' native calls, over their options' fields (`BOX_OPTIONS`, `SPHERE_OPTIONS`, `CYLINDER_OPTIONS`). */
 const MESH_DATA_CPP = {
     box: (fields: string): string => `bbl::create_box_data(${fields})`,
     sphere: (fields: string): string =>
         `bbl::create_sphere_data(bbl::SphereOptions{${fields}})`,
+    cylinder: (fields: string): string =>
+        `bbl::create_cylinder_data(bbl::CylinderOptions{${fields}})`,
 } as const;
 
 /**
@@ -2415,6 +2420,23 @@ export const THIN_INSTANCE_UPDATES = {
     /** One instance removed, the last moved into its place. */
     removeCpp: (engine: string, mesh: string, index: string): string =>
         `bbl::remove_thin_instance(${engine}, ${mesh}, ${index})`,
+    /** Opt a pool into stable indirect draw arguments before its count changes. */
+    enableDynamicDrawCountCpp: (engine: string, mesh: string): string =>
+        `bbl::enable_thin_instance_dynamic_draw_count(${engine}, ${mesh})`,
+    /** Per-instance culling bounding-radius pad. */
+    cullBoundsPadCpp: (engine: string, mesh: string, pad: string): string =>
+        `bbl::set_thin_instance_cull_bounds_pad(${engine}, ${mesh}, ${pad})`,
+    /** Update one instance's RGBA color in place. */
+    colorCpp: (
+        engine: string,
+        mesh: string,
+        index: string,
+        r: string,
+        g: string,
+        b: string,
+        a: string,
+    ): string =>
+        `bbl::set_thin_instance_color(${engine}, ${mesh}, ${index}, ${r}, ${g}, ${b}, ${a})`,
 } as const;
 
 /**
@@ -2565,6 +2587,15 @@ function meshGeometryResizeCpp(
     return `bbl::${shared ? "resize_shared_retained_mesh_geometry" : "resize_retained_mesh_geometry"}(${[engine, meshes, ...streams].join(",")})`;
 }
 
+/** The four optional CPU vertex streams (`uvs`, `uvs2`, `tangents`, `colors`) passed to mesh geometry resize/update calls. */
+function optionalGeometryStreams(name: string): EngineArgument[] {
+    return Array.from({ length: 4 }, (): EngineArgument => ({
+        kind: "bag",
+        spell: (stream) =>
+            `bbl::ir::optional_typed_array<float>(${stream.boxed?.() ?? stream.fail(`${name}'s optional streams are held as values here.`)}, "${name}")`,
+    }));
+}
+
 /** `resizeMeshGeometry` or, `shared`, `resizeSharedMeshGeometry`: every stream read at run time, an optional one possibly undefined. */
 function meshGeometryResize(shared: boolean): EngineOperation {
     const name = shared ? "resizeSharedMeshGeometry" : "resizeMeshGeometry";
@@ -2578,11 +2609,7 @@ function meshGeometryResize(shared: boolean): EngineOperation {
             { kind: "typed-array", element: "f32" },
             { kind: "typed-array", element: "f32" },
             { kind: "typed-array", element: "u32" },
-            ...Array.from({ length: 4 }, (): EngineArgument => ({
-                kind: "bag",
-                spell: (stream) =>
-                    `bbl::ir::optional_typed_array<float>(${stream.boxed?.() ?? stream.fail(`${name}'s optional streams are held as values here.`)}, "${name}")`,
-            })),
+            ...optionalGeometryStreams(name),
         ],
         required: 5,
         spell: (_engine, [engine, meshes, ...streams]) =>
@@ -5024,6 +5051,12 @@ function renderTaskOptionsFromBag(options: SpelledField): string {
     const clearColor = field("clrColor");
     const camera = field("cam");
     const depth = field("depth");
+    const resolve = field("rst");
+    const resolveCpp = !resolve
+        ? "bbl::RenderTargetHandle{}"
+        : resolve.handle === "render-target"
+          ? resolve.cpp
+          : `([](const bbl::ir::Value& v) -> bbl::RenderTargetHandle { return bbl::ir::is_nullish(v) ? bbl::RenderTargetHandle{} : bbl::ir::unbox_engine<bbl::RenderTargetHandle>(v, "a render target"); }(${resolve.boxed?.() ?? resolve.cpp}))`;
     return renderTaskOptionsCpp({
         name: field("name")?.cpp ?? '"render-task"',
         target,
@@ -5034,7 +5067,7 @@ function renderTaskOptionsFromBag(options: SpelledField): string {
         canvasSize: field("cs")?.cpp ?? "false",
         autoMirror: field("autoMirror")?.cpp ?? "true",
         depth: depth ? renderTextureFieldCpp(depth) : "bbl::RenderTextureRef{}",
-        resolve: field("rst")?.cpp ?? "bbl::RenderTargetHandle{}",
+        resolve: resolveCpp,
         depthClear: field("depthClear")?.cpp,
         sharedTarget: field("sharedRt")?.cpp,
     });
@@ -5086,12 +5119,27 @@ function editGizmoArgumentsFromBag(
  * rest left absent for the generated plan's own defaults, and the
  * off-mesh connections packed at run time (`bbl::ir::off_mesh_connections`).
  */
-function navMeshBuildParamsFromBag(options: SpelledField): string {
+function navMeshBuildParamsFromBag(
+    options: SpelledField,
+    allowWinding = false,
+): string {
+    if (options.names === undefined && allowWinding) {
+        const boxed =
+            options.boxed?.() ??
+            options.fail(
+                "createNavMeshFromSources's params are held as a value here.",
+            );
+        const reads = [...NAV_MESH_BUILD_PARAM_FIELDS].map(
+            ([name, field], i) =>
+                `bbl::ir::PropertyCache c${i}; const bbl::ir::Value f${i} = bbl::ir::get(v, ${stringLiteral(name)}, c${i}); if (!bbl::ir::is_nullish(f${i})) parameters.${field} = bbl::ir::to_number(f${i});`,
+        );
+        return `([](const bbl::ir::Value& v) -> bbl::pal::NavMeshBuildParams { bbl::pal::NavMeshBuildParams parameters{}; ${reads.join(" ")} bbl::ir::PropertyCache cc; const bbl::ir::Value conn = bbl::ir::get(v, "offMeshConnections", cc); if (!bbl::ir::is_nullish(conn)) parameters.off_mesh_connections = bbl::ir::off_mesh_connections<bbl::pal::NavOffMeshConnection>(conn); return parameters; }(${boxed}))`;
+    }
     const names = options.names ?? [];
     for (const name of names) {
         if (!NAV_MESH_PARAM_NAMES.includes(name))
             options.fail(NAV_MESH_PARAM_REFUSAL);
-        if (name === "doNotReverseIndices")
+        if (name === "doNotReverseIndices" && !allowWinding)
             options.fail(NAV_MESH_WINDING_REFUSAL);
     }
     const valueOf = (name: string): SpelledField =>
@@ -5441,24 +5489,234 @@ function soundSourceDisposalCpp(source: string): string {
     return `bbl::dispose_sound_source(${source})`;
 }
 
+/** Field kind for an audio options struct whose fields are `bbl::js::Nullable<T>`. */
+type AudioOptionKind = "bool" | "number" | "string" | "vec3" | "vec4";
+
+/** Spells an audio option bag into its lowered C++ struct (`StaticSoundOptions`, `SpatialSoundOptions`, etc.). */
+function audioOptionsBag(
+    structName: string,
+    fields: readonly (readonly [
+        tsName: string,
+        cppName: string,
+        kind: AudioOptionKind,
+    ])[],
+    optionalStruct = false,
+): EngineArgument {
+    return {
+        kind: "bag",
+        spell: (bag) => {
+            const boxed =
+                bag.boxed?.() ??
+                bag.fail(`${structName} options are held as a value here.`);
+            const reads = fields.map(([tsName, cppName, kind], i) => {
+                const read = `const bbl::ir::Value f${i} = bbl::ir::get(v, ${stringLiteral(tsName)}, c${i});`;
+                const assign =
+                    kind === "bool"
+                        ? `o.${cppName} = bbl::ir::truthy(f${i});`
+                        : kind === "number"
+                          ? `o.${cppName} = bbl::ir::to_number(f${i});`
+                          : kind === "string"
+                            ? `o.${cppName} = bbl::ir::to_string(f${i});`
+                            : kind === "vec3"
+                              ? `o.${cppName} = bbl::ir::vec3_point<bbl::Vec3d>(f${i});`
+                              : `o.${cppName} = bbl::ir::vec4_point<bbl::Vec4d>(f${i});`;
+                return `bbl::ir::PropertyCache c${i}; ${read} if (!bbl::ir::is_nullish(f${i})) { ${assign} }`;
+            });
+            if (optionalStruct)
+                return `([](const bbl::ir::Value& v) -> bbl::js::Nullable<${structName}> { if (bbl::ir::is_nullish(v)) return std::nullopt; ${structName} o{}; ${reads.join(" ")} return o; }(${boxed}))`;
+            return `([](const bbl::ir::Value& v) -> ${structName} { ${structName} o{}; if (bbl::ir::is_nullish(v)) return o; ${reads.join(" ")} return o; }(${boxed}))`;
+        },
+    };
+}
+
+/** Spells `createSoundAsync`'s `SoundSource` (`string | string[] | ArrayBuffer | AudioBuffer | SoundBuffer`) into its lowered `std::variant`. */
+function soundSourceArg(): EngineArgument {
+    return {
+        kind: "bag",
+        spell: (source) => {
+            const variant =
+                "std::variant<std::string, bbl::js::Array<std::string>, bbl::js::ArrayBuffer, bbl::pal::AudioBufferHandle, std::shared_ptr<bbl::SoundBuffer>>";
+            if (source.handle === "audio-buffer")
+                return `${variant}{${source.cpp}}`;
+            if (source.handle === "sound-buffer")
+                return `${variant}{${source.cpp}}`;
+            const boxed =
+                source.boxed?.() ??
+                source.fail(
+                    "createSoundAsync's source is held as a value here.",
+                );
+            return `([](const bbl::ir::Value& v) -> ${variant} { if (const auto* s = v.get_if<std::string>()) return *s; if (const auto ab = bbl::ir::engine_handle_if<bbl::pal::AudioBufferHandle>(v)) return *ab; if (const auto sb = bbl::ir::engine_handle_if<std::shared_ptr<bbl::SoundBuffer>>(v)) return *sb; if (const auto* buf = bbl::ir::detail::internal_of<bbl::js::ArrayBuffer>(v)) return *buf; if (const auto* arr = v.get_if<bbl::ir::Array<bbl::ir::Value>>()) { bbl::js::Array<std::string> urls; for (const auto& item : *arr) urls.push_back(bbl::ir::to_string(item)); return urls; } throw std::runtime_error("Unsupported createSoundAsync source."); }(${boxed}))`;
+        },
+    };
+}
+
 /**
- * The Lite audio engine a realm program opens, a source over a node it
- * built, and the engine's unlock (`realmAudioEngineCpp`, `soundSourceCpp`,
- * `audioEngineUnlockCpp`): an
- * engine opened on the program's audio session, each promise boxed. Their
- * options are not spelled yet.
+ * The Lite audio engine a realm program opens, static/spatial sounds,
+ * sound sources, media streams and unlock: lowered from `src/audio/*.ts`
+ * (`static-sound-library.ts`).
  */
 function audioEngineOperations(): Record<string, EngineOperation> {
+    const staticSoundOptions = audioOptionsBag("bbl::StaticSoundOptions", [
+        ["autoplay", "autoplay", "bool"],
+        ["duration", "duration", "number"],
+        ["loop", "loop", "bool"],
+        ["loopEnd", "loop_end", "number"],
+        ["loopStart", "loop_start", "number"],
+        ["maxInstances", "max_instances", "number"],
+        ["pitch", "pitch", "number"],
+        ["playbackRate", "playback_rate", "number"],
+        ["startOffset", "start_offset", "number"],
+        ["volume", "volume", "number"],
+        ["skipCodecCheck", "skip_codec_check", "bool"],
+    ]);
+    const playOptions = audioOptionsBag("bbl::StaticSoundPlayOptions", [
+        ["duration", "duration", "number"],
+        ["loop", "loop", "bool"],
+        ["loopEnd", "loop_end", "number"],
+        ["loopStart", "loop_start", "number"],
+        ["pitch", "pitch", "number"],
+        ["playbackRate", "playback_rate", "number"],
+        ["startOffset", "start_offset", "number"],
+        ["volume", "volume", "number"],
+        ["waitTime", "wait_time", "number"],
+    ]);
+    const stopOptions = audioOptionsBag("bbl::StaticSoundStopOptions", [
+        ["waitTime", "wait_time", "number"],
+    ]);
+    const rampOptions = audioOptionsBag(
+        "bbl::RampOptions",
+        [
+            ["duration", "duration", "number"],
+            ["shape", "shape", "string"],
+        ],
+        true,
+    );
+    const spatialOptions = audioOptionsBag("bbl::SpatialSoundOptions", [
+        ["position", "position", "vec3"],
+        ["orientation", "orientation", "vec3"],
+        ["rotationQuaternion", "rotation_quaternion", "vec4"],
+        ["panningEnabled", "panning_enabled", "bool"],
+        ["panningModel", "panning_model", "string"],
+        ["distanceModel", "distance_model", "string"],
+        ["minDistance", "min_distance", "number"],
+        ["maxDistance", "max_distance", "number"],
+        ["rolloffFactor", "rolloff_factor", "number"],
+        ["coneInnerAngle", "cone_inner_angle", "number"],
+        ["coneOuterAngle", "cone_outer_angle", "number"],
+        ["coneOuterVolume", "cone_outer_volume", "number"],
+        ["attachmentType", "attachment_type", "string"],
+    ]);
     return {
         createAudioEngineAsync: {
             features: ["audio:pinned-engine"],
             audioLibraryRoot: true,
-            parameters: [],
+            parameters: [
+                {
+                    kind: "bag",
+                    spell: () => "0",
+                },
+            ],
             required: 0,
             spell: (engine) =>
                 `bbl::ir::promise_boxed(${realmAudioEngineCpp(`${engine}.audio_session`, "bbl::AudioEngineOptions{}")})`,
             value: true,
             synchronous: false,
+        },
+        createSoundAsync: {
+            features: ["audio:static-sound"],
+            audioLibraryRoot: true,
+            parameters: [
+                handle("audio-engine"),
+                soundSourceArg(),
+                staticSoundOptions,
+            ],
+            required: 2,
+            spell: (_engine, [engine, source, options]) =>
+                `bbl::ir::promise_boxed(bbl::create_sound_async(${engine ?? ""}, ${source ?? ""}, ${options ?? "bbl::StaticSoundOptions{}"}))`,
+            value: true,
+            synchronous: false,
+        },
+        playSound: {
+            features: ["audio:static-sound"],
+            audioLibraryRoot: true,
+            parameters: [handle("static-sound"), playOptions],
+            required: 1,
+            spell: (_engine, [sound, options]) =>
+                `bbl::play_sound(${sound ?? ""}${options ? `, ${options}` : ""})`,
+            synchronous: true,
+        },
+        stopSound: {
+            features: ["audio:static-sound"],
+            audioLibraryRoot: true,
+            parameters: [handle("static-sound"), stopOptions],
+            required: 1,
+            spell: (_engine, [sound, options]) =>
+                `bbl::stop_sound(${sound ?? ""}${options ? `, ${options}` : ""})`,
+            synchronous: true,
+        },
+        setSoundVolume: {
+            features: ["audio:static-sound"],
+            audioLibraryRoot: true,
+            parameters: [
+                handle("static-sound"),
+                { kind: "number", precision: "double" },
+                rampOptions,
+            ],
+            required: 2,
+            spell: (_engine, [sound, value, options]) =>
+                `bbl::set_sound_volume(${sound ?? ""}, ${value ?? ""}${options ? `, ${options}` : ""})`,
+            synchronous: true,
+        },
+        disposeSound: {
+            features: ["audio:static-sound"],
+            audioLibraryRoot: true,
+            parameters: [handle("static-sound")],
+            required: 1,
+            spell: (_engine, [sound]) => `bbl::dispose_sound(${sound ?? ""})`,
+            synchronous: true,
+        },
+        enableSpatial: {
+            features: ["audio:spatial-sound"],
+            audioLibraryRoot: true,
+            parameters: [handle("static-sound"), spatialOptions],
+            required: 1,
+            spell: (_engine, [host, options]) =>
+                `bbl::enable_spatial(${host ?? ""}${options ? `, ${options}` : ""})`,
+            synchronous: true,
+        },
+        setSpatialPosition: {
+            features: ["audio:spatial-sound"],
+            audioLibraryRoot: true,
+            parameters: [
+                handle("static-sound"),
+                { kind: "vec3", precision: "double" },
+            ],
+            required: 2,
+            spell: (_engine, [host, position]) =>
+                `bbl::set_spatial_position(${host ?? ""}, ${position ?? ""})`,
+            synchronous: true,
+        },
+        setSpatialListenerPosition: {
+            features: ["audio:spatial-sound"],
+            audioLibraryRoot: true,
+            parameters: [
+                handle("audio-engine"),
+                { kind: "vec3", precision: "double" },
+            ],
+            required: 2,
+            spell: (_engine, [engine, position]) =>
+                `bbl::set_spatial_listener_position(${engine ?? ""}, ${position ?? ""})`,
+            synchronous: true,
+        },
+        createAudioEngineMediaStream: {
+            features: ["audio:engine-media-stream"],
+            audioLibraryRoot: true,
+            parameters: [handle("audio-engine")],
+            required: 1,
+            spell: (_engine, [engine]) =>
+                `bbl::create_audio_engine_media_stream(${engine ?? ""})`,
+            result: "audio-engine-media-stream",
+            synchronous: true,
         },
         createSoundSourceAsync: {
             features: ["audio:pinned-engine"],
@@ -6880,12 +7138,11 @@ export const ENGINE_OPERATIONS = operations({
     },
     /**
      * GPU task timing switched on or off: a promise of the next timing
-     * snapshot, which an application realm's loop settles. The engine reach
-     * takes only a program that never reads the snapshot: the promise
-     * fulfils with undefined.
+     * snapshot, which an application realm's loop settles.
      */
     setRenderTaskGpuTimingEnabled: {
         features: ["backend:sdl", "engine:gpu-task-timing", "platform:workers"],
+        irHeader: "ir_gpu_task_timing.hpp",
         parameters: [
             handle("engine"),
             {
@@ -6897,7 +7154,42 @@ export const ENGINE_OPERATIONS = operations({
         ],
         required: 2,
         spell: (_engine, [engine, enabled]) =>
-            `bbl::ir::promise_void(bbl::set_render_task_gpu_timing_enabled(${gpuTaskTimingStateCpp(engine ?? "")}, ${enabled}))`,
+            `bbl::ir::set_render_task_gpu_timing_enabled_value(${gpuTaskTimingStateCpp(engine ?? "")}, ${enabled})`,
+        value: true,
+        synchronous: false,
+    },
+    setGpuTimingEnabled: {
+        features: ["backend:sdl", "engine:gpu-task-timing", "platform:workers"],
+        parameters: [
+            handle("engine"),
+            {
+                kind: "bag",
+                spell: (enabled) =>
+                    enabled.boolean?.() ??
+                    enabled.fail(
+                        "GPU frame timing's switch is a boolean here.",
+                    ),
+            },
+        ],
+        required: 2,
+        spell: (_engine, [engine, enabled]) =>
+            `bbl::set_gpu_timing_enabled(${gpuTaskTimingStateCpp(engine ?? "")}, ${enabled})`,
+        synchronous: true,
+    },
+    measureRenderTaskOverdrawCost: {
+        features: ["backend:sdl", "engine:gpu-task-timing"],
+        irHeader: "ir_gpu_task_timing.hpp",
+        parameters: [
+            handle("engine"),
+            handle("task"),
+            {
+                kind: "bag",
+                spell: (options) => options.boxed?.() ?? options.cpp,
+            },
+        ],
+        required: 2,
+        spell: (_engine, [engine, task, options]) =>
+            `bbl::ir::measure_render_task_overdraw_cost(${engine ?? ""}, ${task ?? ""}${options ? `, ${options}` : ""})`,
         value: true,
         synchronous: false,
     },
@@ -7033,7 +7325,11 @@ export const ENGINE_OPERATIONS = operations({
         ],
         required: 3,
         spell: (engine, [camera, , scene, options]) =>
-            attachControlCpp(engine, camera ?? "", scene ?? "", options),
+            detachFunctionCpp(
+                attachControlCpp(engine, camera ?? "", scene ?? "", options),
+            ),
+        value: true,
+        detach: true,
         synchronous: true,
     },
     /** An additional surface over a canvas element of the page (`ADDITIONAL_SURFACE`). */
@@ -7132,7 +7428,10 @@ export const ENGINE_OPERATIONS = operations({
                         )
                         .join(", "),
             },
-            { kind: "bag", spell: navMeshBuildParamsFromBag },
+            {
+                kind: "bag",
+                spell: (options) => navMeshBuildParamsFromBag(options),
+            },
         ],
         required: 3,
         spell: (engine, [plugin, meshes, parameters]) =>
@@ -7141,6 +7440,47 @@ export const ENGINE_OPERATIONS = operations({
                 plugin ?? "",
                 meshes ? [meshes] : [],
                 parameters ?? "",
+            ),
+        synchronous: true,
+    },
+    /** `createNavMeshFromSources(plugin, sources, params)`: merges CPU sources and builds the navmesh. */
+    createNavMeshFromSources: {
+        features: [NAVIGATION_FEATURE],
+        parameters: [
+            handle("navigation"),
+            {
+                kind: "bag",
+                spell: (sources) => {
+                    const boxed =
+                        sources.boxed?.() ??
+                        sources.fail(
+                            "createNavMeshFromSources's sources are held as a value here.",
+                        );
+                    return `([](const bbl::ir::Value& v) -> std::vector<bbl::upstream::NavMeshSource> { std::vector<bbl::upstream::NavMeshSource> out; bbl::ir::PropertyCache cl, cp, ci; const auto len = static_cast<std::size_t>(bbl::ir::to_number(bbl::ir::get(v, "length", cl))); out.reserve(len); for (std::size_t i = 0; i < len; ++i) { const bbl::ir::Value item = bbl::ir::element(v, static_cast<double>(i)); out.push_back(bbl::upstream::NavMeshSource{bbl::ir::nav_numeric_view(bbl::ir::get(item, "positions", cp), "createNavMeshFromSources positions"), bbl::ir::nav_numeric_view(bbl::ir::get(item, "indices", ci), "createNavMeshFromSources indices")}); } return out; }(${boxed}))`;
+                },
+            },
+            {
+                kind: "bag",
+                spell: (options) => {
+                    const params = navMeshBuildParamsFromBag(options, true);
+                    const boxed =
+                        options.boxed?.() ?? `bbl::ir::Value(${options.cpp})`;
+                    const flag = options.field?.("doNotReverseIndices")
+                        ? (options.field("doNotReverseIndices")!.boolean?.() ??
+                          `bbl::ir::truthy(${options.field("doNotReverseIndices")!.cpp})`)
+                        : options.names !== undefined
+                          ? "false"
+                          : `([](const bbl::ir::Value& v) -> bool { bbl::ir::PropertyCache c; const bbl::ir::Value f = bbl::ir::get(v, "doNotReverseIndices", c); const auto* b = f.get_if<bool>(); return b && *b; }(${boxed}))`;
+                    return `${params}, ${flag}`;
+                },
+            },
+        ],
+        required: 3,
+        spell: (_engine, [plugin, sources, paramsAndFlag]) =>
+            NAVIGATION_CPP.navMeshFromSources(
+                plugin ?? "",
+                sources ?? "",
+                paramsAndFlag ?? "",
             ),
         synchronous: true,
     },
@@ -7176,6 +7516,50 @@ export const ENGINE_OPERATIONS = operations({
         spell: (_engine, [plugin, position]) =>
             `bbl::ir::vec3_value(${NAVIGATION_CPP.closestPoint(plugin ?? "", position ?? "")})`,
         value: true,
+        synchronous: true,
+    },
+    findClosestPointWithinInto: {
+        features: [],
+        parameters: [
+            handle("navigation"),
+            { kind: "vec3", precision: "double" },
+            { kind: "vec3", precision: "double" },
+            VEC3_OPERAND.out,
+        ],
+        required: 4,
+        spell: (_engine, [plugin, position, halfExtents, out]) =>
+            `bbl::ir::Value(${NAVIGATION_CPP.closestPointWithinInto(
+                plugin ?? "",
+                position ?? "",
+                halfExtents ?? "",
+                out ?? "",
+            )})`,
+        value: true,
+        synchronous: true,
+    },
+    navRayBlockedFast: {
+        features: [],
+        parameters: [
+            handle("navigation"),
+            { kind: "vec3", precision: "double" },
+            { kind: "vec3", precision: "double" },
+        ],
+        required: 3,
+        spell: (_engine, [plugin, start, end]) =>
+            `bbl::ir::Value(${NAVIGATION_CPP.rayBlockedFast(
+                plugin ?? "",
+                start ?? "",
+                end ?? "",
+            )})`,
+        value: true,
+        synchronous: true,
+    },
+    disposeNavigationPlugin: {
+        features: [],
+        parameters: [handle("navigation")],
+        required: 1,
+        spell: (_engine, [plugin]) =>
+            NAVIGATION_CPP.disposePlugin(plugin ?? ""),
         synchronous: true,
     },
     createNavCrowd: {
@@ -7577,7 +7961,11 @@ export const ENGINE_OPERATIONS = operations({
         parameters: [handle("camera"), { kind: "surface" }, handle("scene")],
         required: 3,
         spell: (engine, [camera, , scene]) =>
-            GEOSPATIAL_CAMERA.attachControls(engine, camera ?? "", scene ?? ""),
+            detachFunctionCpp(
+                `bbl::js::Callback<void()>(${GEOSPATIAL_CAMERA.attachControls(engine, camera ?? "", scene ?? "")})`,
+            ),
+        value: true,
+        detach: true,
         synchronous: true,
     },
     createGpuPicker: {
@@ -7595,6 +7983,7 @@ export const ENGINE_OPERATIONS = operations({
             handle("gpu-picker"),
             { kind: "number", precision: "double" },
             { kind: "number", precision: "double" },
+            { kind: "bag", spell: () => "0" },
         ],
         required: 3,
         spell: (engine, [picker, x, y]) =>
@@ -7630,8 +8019,32 @@ export const ENGINE_OPERATIONS = operations({
         value: true,
         synchronous: true,
     },
-    /** The family generation knows, the engine reach's answer. */
+    /** The family generation knows or checks at run time, the engine reach's answer. */
     isPbrMaterial: {
+        features: [],
+        parameters: [{ kind: "prepared", anywhere: true }],
+        required: 1,
+        spell: () => "",
+        value: true,
+        synchronous: true,
+    },
+    isStandardMaterial: {
+        features: [],
+        parameters: [{ kind: "prepared", anywhere: true }],
+        required: 1,
+        spell: () => "",
+        value: true,
+        synchronous: true,
+    },
+    isShaderMaterial: {
+        features: [],
+        parameters: [{ kind: "prepared", anywhere: true }],
+        required: 1,
+        spell: () => "",
+        value: true,
+        synchronous: true,
+    },
+    isNodeMaterial: {
         features: [],
         parameters: [{ kind: "prepared", anywhere: true }],
         required: 1,
@@ -8056,6 +8469,80 @@ export const ENGINE_OPERATIONS = operations({
         result: "material",
         synchronous: true,
     },
+    /** A Shader material's no-color view (`create_shader_no_color_material_view`). */
+    createShaderNoColorMaterialView: {
+        features: [
+            "material:no-color-view",
+            "material:shader",
+            "renderer:scene",
+        ],
+        parameters: [handle("material")],
+        required: 1,
+        spell: (engine, [material]) =>
+            `bbl::create_shader_no_color_material_view(${engine}, ${material})`,
+        result: "material",
+        synchronous: true,
+    },
+    /** `createMaterialView(source, { features: 0 })` over a ShaderMaterial (`create_shader_material_view`). */
+    createMaterialView: {
+        features: ["material:shader-view", "material:shader", "renderer:scene"],
+        parameters: [
+            handle("material"),
+            {
+                kind: "bag",
+                spell: (renderFeatures) => {
+                    const features = renderFeatures.field?.("features");
+                    const features2 = renderFeatures.field?.("features2");
+                    if (
+                        !features ||
+                        Number(features.number?.()) !== 0 ||
+                        (features2 !== undefined &&
+                            Number(features2.number?.()) !== 0)
+                    )
+                        return renderFeatures.fail(
+                            "createMaterialView currently lowers `{ features: 0 }` over a ShaderMaterial.",
+                        );
+                    return "";
+                },
+            },
+        ],
+        required: 2,
+        spell: (engine, [source]) =>
+            `bbl::create_shader_material_view(${engine}, ${source ?? ""})`,
+        result: "material",
+        synchronous: true,
+    },
+    /** `enableMaterialTracking(material)`: subscribes the material to per-frame observable color tracking. */
+    enableMaterialTracking: {
+        features: ["material:ubo-dirty", "renderer:scene"],
+        parameters: [handle("material")],
+        required: 1,
+        spell: (engine, [material]) =>
+            `(bbl::enable_material_tracking(${engine}, ${material ?? ""}), bbl::ir::promise_resolve())`,
+        value: true,
+        synchronous: true,
+    },
+    /** `captureScreenshot(surface)`: resolves on the next rendered frame with `{ width, height, data }`. */
+    captureScreenshot: {
+        features: ["engine:screenshot", "renderer:scene", "platform:workers"],
+        irHeader: "ir_screenshot.hpp",
+        parameters: [
+            {
+                kind: "bag",
+                spell: (surface) =>
+                    surface.handle === "engine"
+                        ? surface.cpp
+                        : surface.fail(
+                              "captureScreenshot currently captures the primary engine surface here.",
+                          ),
+            },
+        ],
+        required: 1,
+        spell: (_engine, [engine]) =>
+            `bbl::ir::capture_screenshot(${engine ?? ""})`,
+        value: true,
+        synchronous: false,
+    },
     /** A line material of the permutation its flags settle (`lineMaterialCreationCpp`). */
     createLineMaterial: {
         features: ["mesh:lines", "material:shader", "renderer:scene"],
@@ -8413,6 +8900,42 @@ export const ENGINE_OPERATIONS = operations({
             THIN_INSTANCE_UPDATES.countCpp(engine, mesh ?? "", count ?? ""),
         synchronous: true,
     },
+    /** A pool's draw count without re-uploading matrices (`THIN_INSTANCE_UPDATES`). */
+    setThinInstanceDrawCount: {
+        features: THIN_INSTANCE_UPDATES.features,
+        parameters: [handle("mesh"), { kind: "number", precision: "double" }],
+        required: 2,
+        spell: (engine, [mesh, count]) =>
+            THIN_INSTANCE_UPDATES.countCpp(
+                engine,
+                mesh ?? "",
+                count ?? "",
+                true,
+            ),
+        synchronous: true,
+    },
+    /** Stable indirect draw arguments for dynamic thin-instance counts (`THIN_INSTANCE_UPDATES`). */
+    enableThinInstanceDynamicDrawCount: {
+        features: THIN_INSTANCE_UPDATES.features,
+        parameters: [handle("mesh")],
+        required: 1,
+        spell: (engine, [mesh]) =>
+            THIN_INSTANCE_UPDATES.enableDynamicDrawCountCpp(engine, mesh ?? ""),
+        synchronous: true,
+    },
+    /** Per-instance culling bounds padding (`THIN_INSTANCE_UPDATES`). */
+    setThinInstanceCullBoundsPad: {
+        features: ["mesh:thin-instances"],
+        parameters: [handle("mesh"), { kind: "number", precision: "double" }],
+        required: 2,
+        spell: (engine, [mesh, pad]) =>
+            THIN_INSTANCE_UPDATES.cullBoundsPadCpp(
+                engine,
+                mesh ?? "",
+                pad ?? "",
+            ),
+        synchronous: true,
+    },
     /** A pool's matrices published (`THIN_INSTANCE_UPDATES`). */
     flushThinInstances: {
         features: THIN_INSTANCE_UPDATES.features,
@@ -8484,6 +9007,30 @@ export const ENGINE_OPERATIONS = operations({
         required: 2,
         spell: (engine, [mesh, colors]) =>
             `bbl::set_thin_instance_colors(${engine}, ${mesh}, ${colors})`,
+        synchronous: true,
+    },
+    /** Update one instance's RGBA color in place (`THIN_INSTANCE_UPDATES`). */
+    setThinInstanceColor: {
+        features: ["mesh:thin-instance-colors"],
+        parameters: [
+            handle("mesh"),
+            { kind: "number", precision: "double" },
+            { kind: "number", precision: "double" },
+            { kind: "number", precision: "double" },
+            { kind: "number", precision: "double" },
+            { kind: "number", precision: "double" },
+        ],
+        required: 6,
+        spell: (engine, [mesh, index, r, g, b, a]) =>
+            THIN_INSTANCE_UPDATES.colorCpp(
+                engine,
+                mesh ?? "",
+                index ?? "",
+                r ?? "",
+                g ?? "",
+                b ?? "",
+                a ?? "",
+            ),
         synchronous: true,
     },
     /**
@@ -8991,10 +9538,13 @@ export const ENGINE_OPERATIONS = operations({
             {
                 kind: "bag",
                 spell: (limits) => {
-                    if (!limits.names || !limits.field)
+                    if (!limits.names || !limits.field) {
+                        if (limits.boxed)
+                            return `__RUNTIME_LIMITS__:${limits.boxed()}`;
                         return limits.fail(
                             "setCameraLimits takes its limits as an object literal.",
                         );
+                    }
                     const field = limits.field;
                     return cameraLimitsCpp(
                         CAMERA_LIMIT_PROPERTIES.map((name) => {
@@ -9008,7 +9558,9 @@ export const ENGINE_OPERATIONS = operations({
         ],
         required: 2,
         spell: (engine, [camera, limits]) =>
-            cameraLimitsWrite(engine, camera ?? "", limits ?? ""),
+            limits?.startsWith("__RUNTIME_LIMITS__:")
+                ? `bbl::ir::write_camera_limits_value(${limits.slice("__RUNTIME_LIMITS__:".length)}, [&](unsigned int present, const std::array<std::optional<double>, 6>& values) { bbl::write_camera_limits(${engine}, ${camera ?? ""}, present, values); })`
+                : cameraLimitsWrite(engine, camera ?? "", limits ?? ""),
         synchronous: true,
     },
     /** The free camera's control with its key lists and fast multiplier (`CONFIGURABLE_FREE_CONTROL`). */
@@ -9342,15 +9894,24 @@ export const ENGINE_OPERATIONS = operations({
     setEffectUniforms: effectUniforms,
     setUniformEffectUniforms: effectUniforms,
     /**
-     * Its binding a name or number generation knows (`effectBindingKeyCpp`,
-     * prepared); its texture held as Texture2D storage, whose solid or
-     * render-target facade the native setter binds as its source.
+     * Its binding a name or number (`bbl::ir::effect_binding_key`); its
+     * texture held as Texture2D storage, whose solid, pixels, render-target
+     * or CSM receiver facade the native setter binds as its source.
      */
     setEffectTexture: {
         features: [],
         parameters: [
             handle("effect-wrapper"),
-            { kind: "prepared" },
+            {
+                kind: "bag",
+                spell: (key) => {
+                    if (typeof key.knownPrimitive === "string")
+                        return `bbl::EffectBindingKey{std::string(${stringLiteral(key.knownPrimitive)})}`;
+                    if (typeof key.knownPrimitive === "number")
+                        return `bbl::EffectBindingKey{static_cast<double>(${doubleLiteral(key.knownPrimitive)})}`;
+                    return `bbl::ir::effect_binding_key(${key.boxed?.() ?? key.fail("setEffectTexture's binding key is held as a value here.")})`;
+                },
+            },
             handle("texture"),
         ],
         required: 3,
@@ -9428,16 +9989,27 @@ export const ENGINE_OPERATIONS = operations({
             handle("mesh"),
             {
                 kind: "bag",
-                spell: (options) =>
-                    options.field?.("material")?.cpp ??
-                    options.fail(
+                spell: (options) => {
+                    const mat = options.field?.("material")?.cpp;
+                    if (mat !== undefined) return mat;
+                    if (options.boxed)
+                        return `__RUNTIME_OPTIONS__:${options.boxed()}`;
+                    return options.fail(
                         "Reached RenderTask.addMesh requires only a material override.",
-                    ),
+                    );
+                },
             },
         ],
         required: 2,
         spell: (engine, [task, mesh, material]) =>
-            renderTaskMeshAddCpp(engine, task ?? "", mesh ?? "", material),
+            material?.startsWith("__RUNTIME_OPTIONS__:")
+                ? `bbl::ir::add_render_task_mesh_options(${engine}, ${task ?? ""}, ${mesh ?? ""}, ${material.slice("__RUNTIME_OPTIONS__:".length)})`
+                : renderTaskMeshAddCpp(
+                      engine,
+                      task ?? "",
+                      mesh ?? "",
+                      material,
+                  ),
         synchronous: true,
     },
     removeMeshFromTask: {
@@ -9463,6 +10035,249 @@ export const ENGINE_OPERATIONS = operations({
         spell: () => "",
         synchronous: true,
     },
+    /** Browser KTX2 decoder setup and WebGPU pipeline/uniform caching hints: native packages KTX2 and compiles pipelines ahead of time. */
+    setKtx2DecoderUrl: {
+        inert: true,
+        features: [],
+        parameters: [{ kind: "absorbed" }, { kind: "absorbed" }],
+        required: 1,
+        spell: () => "",
+        synchronous: true,
+    },
+    enableKtx2WorkerDecoding: {
+        inert: true,
+        features: [],
+        parameters: [{ kind: "absorbed" }],
+        required: 0,
+        spell: () => "",
+        synchronous: true,
+    },
+    enableAsyncShaderPipelineCompilation: {
+        inert: true,
+        features: [],
+        parameters: [handle("engine")],
+        required: 1,
+        spell: () => "",
+        synchronous: true,
+    },
+    enableShaderMaterialPipelineSharing: {
+        inert: true,
+        features: [],
+        parameters: [],
+        required: 0,
+        spell: () => "",
+        synchronous: true,
+    },
+    enableShaderMaterialUniformCaching: {
+        inert: true,
+        features: [],
+        parameters: [],
+        required: 0,
+        spell: () => "",
+        synchronous: true,
+    },
+    /** Browser WebGPU pipeline warm-up hint: native builds pipelines ahead of time, so this resolves immediately. */
+    prepareShaderMaterialPipelineForTask: {
+        features: [],
+        parameters: [
+            { kind: "bag", spell: () => "" },
+            { kind: "bag", spell: () => "" },
+            { kind: "bag", spell: () => "" },
+            { kind: "bag", spell: () => "" },
+        ],
+        required: 3,
+        spell: () => `bbl::ir::promise_resolve()`,
+        value: true,
+        synchronous: true,
+    },
+    /** `getCsmReceiverTexture(sg)`: the CSM generator's depth-array texture facade in `StoredTexture`. */
+    getCsmReceiverTexture: {
+        features: ["shadow:csm"],
+        parameters: [handle("shadow-generator")],
+        required: 1,
+        spell: (engine, [generator]) =>
+            `bbl::StoredTexture{bbl::CsmReceiverTexture{bbl::get_csm_receiver_texture(${engine}, ${generator})}}`,
+        result: "texture",
+        synchronous: true,
+    },
+    /** `setMeshVisible(mesh, visible)`: toggles a mesh's visibility directly. */
+    setMeshVisible: {
+        features: ["mesh:visible"],
+        parameters: [
+            handle("mesh"),
+            {
+                kind: "bag",
+                spell: (visible) =>
+                    visible.boolean?.() ?? `bbl::ir::truthy(${visible.cpp})`,
+            },
+        ],
+        required: 2,
+        spell: (engine, [mesh, visible]) =>
+            `bbl::set_mesh_visible(${engine}, ${mesh}, ${visible})`,
+        synchronous: true,
+    },
+    /** `enableShaderUniformRangeUpdates(scene, material)`: enables dirty-range UBO writes. */
+    enableShaderUniformRangeUpdates: {
+        features: ["material:shader", "material:shader-uniform-ranges"],
+        parameters: [handle("scene"), handle("material")],
+        required: 2,
+        spell: (engine, [scene, material]) =>
+            `bbl::enable_shader_uniform_range_updates(${engine}, ${scene}, ${material})`,
+        synchronous: true,
+    },
+    /** `getShaderUniform(material, name)`: reads a declared uniform's current scalar or Float32Array. */
+    getShaderUniform: {
+        features: ["material:shader"],
+        parameters: [
+            handle("material"),
+            {
+                kind: "bag",
+                spell: (name) => spelledText(name, "getShaderUniform's name"),
+            },
+        ],
+        required: 2,
+        spell: (engine, [material, name]) =>
+            `bbl::ir::shader_uniform_value(bbl::get_shader_uniform(${engine}, ${material}, ${name}))`,
+        value: true,
+        synchronous: true,
+    },
+    /** `updateMeshGeometry(engine, mesh, positions, normals, indices, uvs?, uvs2?, tangents?, colors?)`. */
+    updateMeshGeometry: {
+        features: ["mesh:update-geometry", "renderer:scene"],
+        parameters: [
+            handle("engine"),
+            handle("mesh"),
+            { kind: "typed-array", element: "f32" },
+            { kind: "typed-array", element: "f32" },
+            { kind: "typed-array", element: "u32" },
+            ...optionalGeometryStreams("updateMeshGeometry"),
+        ],
+        required: 5,
+        spell: (
+            _engine,
+            [engine, mesh, pos, norm, idx, uvs, uvs2, tangents, colors],
+        ) =>
+            `bbl::update_mesh_geometry(${engine}, ${mesh}, ${pos}, ${norm}, ${idx}, ${uvs ?? "std::nullopt"}, ${uvs2 ?? "std::nullopt"}, ${tangents ?? "std::nullopt"}, ${colors ?? "std::nullopt"})`,
+        synchronous: true,
+    },
+    /** `updateMeshGeometryCapacity(engine, mesh, positions, normals, indices, uvs?, uvs2?, tangents?, colors?, reserveFactor?, ranges?)`. */
+    updateMeshGeometryCapacity: {
+        features: ["mesh:update-geometry", "renderer:scene"],
+        parameters: [
+            handle("engine"),
+            handle("mesh"),
+            { kind: "typed-array", element: "f32" },
+            { kind: "typed-array", element: "f32" },
+            { kind: "typed-array", element: "u32" },
+            ...optionalGeometryStreams("updateMeshGeometryCapacity"),
+            {
+                kind: "bag",
+                spell: (factor) =>
+                    `([](const bbl::ir::Value& v) -> std::optional<double> { return v.is<bbl::ir::Undefined>() ? std::nullopt : std::optional<double>(bbl::ir::to_number(v)); }(${factor.boxed?.() ?? `bbl::ir::Value(${factor.cpp})`}))`,
+            },
+            {
+                kind: "bag",
+                spell: (ranges) =>
+                    `([](const bbl::ir::Value& v) -> std::optional<bbl::MeshGeometryRanges> { if (bbl::ir::is_nullish(v)) return std::nullopt; bbl::MeshGeometryRanges out{}; bbl::ir::PropertyCache cv, ci, co, cc; auto read_list = [&](const bbl::ir::Value& list, bbl::js::Array<bbl::MeshGeometryRange>& dst) { if (bbl::ir::is_nullish(list)) return; const auto len = static_cast<std::size_t>(bbl::ir::to_number(bbl::ir::get(list, "length", cc))); for (std::size_t i = 0; i < len; ++i) { const bbl::ir::Value item = bbl::ir::element(list, static_cast<double>(i)); dst.push_back(bbl::MeshGeometryRange{bbl::ir::to_number(bbl::ir::get(item, "offset", co)), bbl::ir::to_number(bbl::ir::get(item, "count", cc))}); } }; read_list(bbl::ir::get(v, "vertices", cv), out.vertices); read_list(bbl::ir::get(v, "indices", ci), out.indices); return out; }(${ranges.boxed?.() ?? `bbl::ir::Value(${ranges.cpp})`}))`,
+            },
+        ],
+        required: 5,
+        spell: (
+            _engine,
+            [
+                engine,
+                mesh,
+                pos,
+                norm,
+                idx,
+                uvs,
+                uvs2,
+                tangents,
+                colors,
+                reserve,
+                ranges,
+            ],
+        ) =>
+            `([&]() -> bbl::ir::Value { const bbl::MeshGeometryUpdateResult r = bbl::update_mesh_geometry_capacity(${engine}, ${mesh}, ${pos}, ${norm}, ${idx}, ${uvs ?? "std::nullopt"}, ${uvs2 ?? "std::nullopt"}, ${tangents ?? "std::nullopt"}, ${colors ?? "std::nullopt"}, ${reserve ?? "std::nullopt"}, ${ranges ?? "std::nullopt"}); static const bbl::ir::Shape& s = bbl::ir::Shape::literal({"stable", "vertexCapacity", "indexCapacity"}); return bbl::ir::make_object(s, {bbl::ir::Value(r.stable), bbl::ir::Value(r.vertexCapacity), bbl::ir::Value(r.indexCapacity)}); }())`,
+        value: true,
+        synchronous: true,
+    },
+    /** `createDepthResolveTask(config, engine, scene)`: resolves MSAA depth sample 0 into a single-sample depth target. */
+    createDepthResolveTask: {
+        features: ["frame-graph:depth-resolve", "renderer:frame-graph"],
+        parameters: [
+            {
+                kind: "bag",
+                spell: (config) => {
+                    const boxed =
+                        config.boxed?.() ??
+                        config.fail(
+                            "createDepthResolveTask takes a config object.",
+                        );
+                    return `[&](const bbl::ir::Value& cfg) -> bbl::DepthResolveTaskOptions { bbl::DepthResolveTaskOptions opts{}; bbl::ir::PropertyCache c_name, c_src, c_dst; const bbl::ir::Value name = bbl::ir::get(cfg, "name", c_name); if (!name.is<bbl::ir::Undefined>()) { opts.name = bbl::ir::to_string(name); opts.named = true; } opts.source = bbl::ir::unbox_engine<bbl::RenderTargetHandle>(bbl::ir::get(cfg, "sourceTexture", c_src), "a render target"); opts.target = bbl::ir::unbox_engine<bbl::RenderTargetHandle>(bbl::ir::get(cfg, "targetTexture", c_dst), "a render target"); return opts; }(${boxed})`;
+                },
+            },
+            handle("engine"),
+            handle("scene"),
+        ],
+        required: 3,
+        spell: (_engine, [config, engine, scene]) =>
+            `bbl::create_depth_resolve_task(${engine}, ${scene}, ${config})`,
+        result: "task",
+        synchronous: true,
+    },
+    /** `computeDeformedPositionToRef(mesh, vertexIndex, out)`: evaluates CPU morph/skin/VAT vertex position into `out`. */
+    computeDeformedPositionToRef: {
+        features: ["mesh:deformed-position"],
+        parameters: [
+            handle("mesh"),
+            { kind: "number", precision: "double" },
+            {
+                kind: "bag",
+                spell: (out) =>
+                    out.boxed?.() ??
+                    out.fail(
+                        "computeDeformedPositionToRef's out vector is held as a value here.",
+                    ),
+            },
+        ],
+        required: 3,
+        spell: (engine, [mesh, vertexIndex, out]) =>
+            `([&]() -> bbl::ir::Value { const bbl::ir::Value out_val = ${out}; bbl::ir::PropertyCache cx, cy, cz; const bbl::Vec3d initial{bbl::ir::to_number(bbl::ir::get(out_val, "x", cx)), bbl::ir::to_number(bbl::ir::get(out_val, "y", cy)), bbl::ir::to_number(bbl::ir::get(out_val, "z", cz))}; const bbl::DeformedPosition result = bbl::compute_deformed_position(${engine}, ${mesh}, ${vertexIndex}, initial); bbl::ir::set(out_val, "x", bbl::ir::Value(result.position.x), cx); bbl::ir::set(out_val, "y", bbl::ir::Value(result.position.y), cy); bbl::ir::set(out_val, "z", bbl::ir::Value(result.position.z), cz); return bbl::ir::Value(result.found); }())`,
+        value: true,
+        synchronous: true,
+    },
+    releaseMaterialViewGpu: {
+        features: ["material:view-gpu-release"],
+        parameters: [handle("engine"), handle("material")],
+        required: 2,
+        spell: (_engine, [engine, view]) =>
+            `bbl::release_material_view_gpu(${engine}, ${view})`,
+        synchronous: true,
+    },
+    disposeRenderTargetTexture: {
+        features: ["frame-graph:target-disposal"],
+        parameters: [handle("render-target-texture")],
+        required: 1,
+        spell: (engine, [result]) =>
+            `bbl::dispose_render_target_texture(${engine}, ${result})`,
+        synchronous: true,
+    },
+    disposeEffectWrapper: {
+        features: ["effect:wrapper-disposal"],
+        parameters: [handle("effect-wrapper")],
+        required: 1,
+        spell: (engine, [wrapper]) =>
+            `bbl::dispose_effect_wrapper(${engine}, ${wrapper})`,
+        synchronous: true,
+    },
+    disposeMeshGpu: {
+        features: ["mesh:dispose-gpu"],
+        parameters: [handle("mesh")],
+        required: 1,
+        spell: (engine, [mesh]) => `bbl::dispose_mesh_gpu(${engine}, ${mesh})`,
+        synchronous: true,
+    },
     /**
      * Its pixels are a scene module's zero-argument producer's, baked at
      * generation (the packaged asset's path), or a run-time Uint8Array;
@@ -9482,6 +10297,23 @@ export const ENGINE_OPERATIONS = operations({
         required: 4,
         spell: (_engine, [engine, pixels, width, height, options]) =>
             `bbl::create_texture_2d_from_pixels(${engine}, ${pixels}, ${width}, ${height}${options ? `, ${options}` : ""})`,
+        result: "texture",
+        synchronous: true,
+    },
+    /** `createTexture3DFromPixels(engine, data, width, height, depth, options?)`: 3D RGBA8 pixel volume. */
+    createTexture3DFromPixels: {
+        features: ["texture:pixels", "texture:pixels-3d"],
+        parameters: [
+            handle("engine"),
+            { kind: "pixels" },
+            { kind: "number", precision: "double" },
+            { kind: "number", precision: "double" },
+            { kind: "number", precision: "double" },
+            { kind: "prepared", anywhere: true },
+        ],
+        required: 5,
+        spell: (_engine, [engine, pixels, width, height, depth, options]) =>
+            `bbl::create_texture_3d_from_pixels(${engine}, ${pixels}, ${width}, ${height}, ${depth}${options ? `, ${options}` : ""})`,
         result: "texture",
         synchronous: true,
     },
@@ -9720,6 +10552,21 @@ export const ENGINE_OPERATIONS = operations({
     createIdentityMat4: mat4FactoryOperation("createIdentityMat4"),
     createTranslationMat4: mat4FactoryOperation("createTranslationMat4"),
     composeMat4: mat4FactoryOperation("composeMat4"),
+    invertMat4: {
+        features: ["math:mat4-create"],
+        parameters: [
+            {
+                kind: "bag",
+                spell: (matrix) =>
+                    `bbl::ir::numeric_view(${matrix.cpp}, "invertMat4")`,
+            },
+        ],
+        required: 1,
+        spell: (_engine, [matrix]) =>
+            `bbl::ir::nullable_typed_value(bbl::upstream::invert_mat4(${matrix ?? ""}))`,
+        value: true,
+        synchronous: true,
+    },
     /** Its options and limits as `physicsConstraintCpp` spells them; the engine reach checks their shape. */
     createPhysicsConstraint: {
         features: ["physics:constraints"],
@@ -9999,6 +10846,29 @@ export const ENGINE_OPERATIONS = operations({
         required: 3,
         spell: (_engine, [engine, mesh, seconds]) =>
             `bbl::set_vat_time(${engine}, ${mesh}, ${seconds})`,
+        synchronous: true,
+    },
+    /** `setVatInstanceStorage(engine, mesh, buffer | null)`: attaches or clears a VAT instance storage buffer. */
+    setVatInstanceStorage: {
+        features: ["mesh:vat", "mesh:vat-instance-storage"],
+        parameters: [
+            handle("engine"),
+            handle("mesh"),
+            {
+                kind: "bag",
+                spell: (buffer) => {
+                    const boxed =
+                        buffer.boxed?.() ??
+                        buffer.fail(
+                            "setVatInstanceStorage's buffer is held as a value here.",
+                        );
+                    return `([&](const bbl::ir::Value& buf) -> std::optional<bbl::StorageBufferHandle> { if (bbl::ir::is_nullish(buf)) return std::nullopt; return bbl::ir::unbox_engine<bbl::StorageBufferHandle>(buf, "a storage buffer"); }(${boxed}))`;
+                },
+            },
+        ],
+        required: 3,
+        spell: (_engine, [engine, mesh, buffer]) =>
+            `bbl::set_vat_instance_storage(${engine}, ${mesh}, ${buffer})`,
         synchronous: true,
     },
     /** Its call is `SSAO_CALLS.task`'s over the task the engine reach decided (`decideSsaoTask`). */
@@ -12010,6 +12880,7 @@ export const ENGINE_OPERATIONS = operations({
     setShaderUniform: shaderUniformWrite(),
     setShaderFloat: shaderUniformWrite(),
     setShaderVector3: shaderUniformWrite(),
+    setShaderMatrix: shaderUniformWrite(),
     /**
      * Its sampler by name: the slot the material's program declares it at
      * where the engine reach knows the program and the name (prepared,
@@ -12744,6 +13615,18 @@ export const ENGINE_OPERATIONS = operations({
         required: 0,
         spell: (_engine, [options]) =>
             `bbl::ir::mesh_data_value(${MESH_DATA_CPP.box(options ?? defaultOptionFields(BOX_OPTIONS, "double"))})`,
+        value: true,
+        synchronous: true,
+    },
+    /** A cylinder's streams and counts, a fresh object of typed arrays (`bbl::ir::mesh_data_value`). */
+    createCylinderData: {
+        features: ["mesh:cylinder"],
+        parameters: [
+            { kind: "options", options: cylinderOptions, precision: "double" },
+        ],
+        required: 0,
+        spell: (_engine, [options]) =>
+            `bbl::ir::mesh_data_value(${MESH_DATA_CPP.cylinder(options ?? defaultOptionFields(CYLINDER_OPTIONS, "double"))})`,
         value: true,
         synchronous: true,
     },

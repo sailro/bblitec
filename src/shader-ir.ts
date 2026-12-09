@@ -3022,7 +3022,8 @@ export function lowerWgslShaderProgram(
                 if (
                     !shaderTypes.has(member.type as ShaderType) &&
                     scalar !== "i32" &&
-                    scalar !== "u32"
+                    scalar !== "u32" &&
+                    scalar !== "bool"
                 ) {
                     throw new Error(
                         `Unsupported WGSL shader type '${member.type}' in struct '${structure.name}'.`,

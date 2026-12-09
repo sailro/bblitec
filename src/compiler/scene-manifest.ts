@@ -227,6 +227,10 @@ export class SceneManifestRecorder {
         number,
         Set<string>
     >();
+    /** Multi-variant shader material choices assigned to a mesh with no known scene profile. */
+    private readonly runtimeUnknownMeshShaderVariants = new Set<string>();
+    /** True when thin-instance calls land on meshes whose scene-mesh index is untracked at generation. */
+    private unknownThinInstanceMesh = false;
     private standardMaterialUnknownMesh = false;
     private readonly runtimeMaterialProfiles = new Set<number>();
     private runtimeMeshProfileCount = 0;
@@ -483,6 +487,7 @@ export class SceneManifestRecorder {
                 this.sceneMeshes,
                 this.reachedShaderPrograms,
                 (message) => this.context.failAtFile(message),
+                this.unknownThinInstanceMesh,
             );
             const knownLayouts = new Map<string, SceneMeshManifest>();
             for (const mesh of this.sceneMeshes)
@@ -597,6 +602,13 @@ export class SceneManifestRecorder {
         for (const variant of [...drawVariants]) {
             const caster = this.shadowCasterShaderVariants.get(variant);
             if (caster !== undefined) drawVariants.add(caster);
+        }
+        for (const variant of this.runtimeUnknownMeshShaderVariants) {
+            const program = this.reachedShaderProgram(
+                variant,
+                this.context.sourceFile,
+            );
+            writable(program).runtimeInstanceLayoutCheck = true;
         }
         for (const [name, site] of this.shaderMaterialSources) {
             const program = this.reachedShaderProgram(name, site);
@@ -1205,6 +1217,7 @@ export class SceneManifestRecorder {
             this.sceneMeshes,
             this.reachedShaderPrograms,
             (message) => this.context.failAtFile(message),
+            this.unknownThinInstanceMesh,
         )) {
             const program = this.reachedShaderProgram(
                 variant,
@@ -1245,8 +1258,14 @@ export class SceneManifestRecorder {
         const variants = draws.get(meshIndex) ?? new Set<string>();
         if (material.sceneShaderVariant !== undefined)
             variants.add(material.sceneShaderVariant);
-        for (const variant of material.possibleSceneShaderVariants ?? [])
+        for (const variant of material.possibleSceneShaderVariants ?? []) {
             variants.add(variant);
+            if (
+                meshIndex === undefined &&
+                (material.possibleSceneShaderVariants?.length ?? 0) > 1
+            )
+                this.runtimeUnknownMeshShaderVariants.add(variant);
+        }
         if (variants.size > 0) draws.set(meshIndex, variants);
     }
 
@@ -1539,9 +1558,25 @@ export class SceneManifestRecorder {
      * first frame (the engine reach refuses a pool attached out of run order).
      */
     public recordThinInstanceMesh(sceneMeshIndex: number | undefined): void {
-        if (sceneMeshIndex === undefined) return;
+        if (sceneMeshIndex === undefined) {
+            this.unknownThinInstanceMesh = true;
+            return;
+        }
         const mesh = this.sceneMeshes[sceneMeshIndex];
         if (mesh) writable(mesh).thinInstances = "always";
+    }
+
+    /** Records that a known scene mesh may acquire a thin-instance pool at run time. */
+    public recordPossibleThinInstanceMesh(
+        sceneMeshIndex: number | undefined,
+    ): void {
+        if (sceneMeshIndex === undefined) {
+            this.unknownThinInstanceMesh = true;
+            return;
+        }
+        const mesh = this.sceneMeshes[sceneMeshIndex];
+        if (mesh && mesh.thinInstances === undefined)
+            writable(mesh).thinInstances = "possible";
     }
 
     /**
@@ -1700,11 +1735,13 @@ export class SceneManifestRecorder {
     public recordPostProcessComposite(
         manifest: PostProcessCompositeManifest,
         site: ts.Node,
+        deferredWalk = false,
     ): void {
         // The factory gives its source the retained scene UBO a temporal
         // frame packs (`create_persistent_scene_uniforms`), so a task created
         // after frames ran starts from the block the source would pack.
         if (
+            !deferredWalk &&
             manifest.intrinsic === "createTaaPostProcessTask" &&
             this.context.hasRegisteredScene()
         ) {

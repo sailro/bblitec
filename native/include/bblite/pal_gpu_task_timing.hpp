@@ -166,6 +166,38 @@ struct GpuFrameTimer {
     std::vector<std::shared_ptr<GpuTimestampReadback>> pending;
     double last_ms = 0;
     double in_flight = 0;
+
+    [[nodiscard]] GpuTimestampWrite begin_write() const { return {query_set, 0, true}; }
+    [[nodiscard]] GpuTimestampWrite end_write() const { return {query_set, 1, false}; }
+
+    void resolve(const std::shared_ptr<OffscreenDevice>& device, double max_in_flight,
+                 double max_valid_ms, double prev_weight, double sample_weight) {
+        for (auto it = pending.begin(); it != pending.end();) {
+            try {
+                if (const auto raw = (*it)->poll()) {
+                    if (raw->size() >= 2) {
+                        const auto delta = static_cast<std::int64_t>((*raw)[1] - (*raw)[0]);
+                        const double ms = static_cast<double>(delta) / 1e6;
+                        if (ms >= 0.0 && ms < max_valid_ms)
+                            last_ms =
+                                last_ms > 0.0 ? last_ms * prev_weight + ms * sample_weight : ms;
+                    }
+                    in_flight = std::max(0.0, in_flight - 1.0);
+                    it = pending.erase(it);
+                    continue;
+                }
+            } catch (...) {
+                in_flight = std::max(0.0, in_flight - 1.0);
+                it = pending.erase(it);
+                continue;
+            }
+            ++it;
+        }
+        if (!device || in_flight > max_in_flight)
+            return;
+        pending.push_back(device->resolve_gpu_timestamps(query_set, 2));
+        in_flight += 1.0;
+    }
 };
 
 struct GpuTaskTimingState {
@@ -193,6 +225,14 @@ struct GpuTaskTimingState {
         return std::make_shared<GpuTaskTimer>(device, capacity, max_in_flight);
     }
 
+    std::shared_ptr<GpuFrameTimer> create_frame_timer() const {
+        if (!device || !supported)
+            return nullptr;
+        auto timer = std::make_shared<GpuFrameTimer>();
+        timer->query_set = device->create_gpu_timestamp_query_set(2);
+        return timer;
+    }
+
     std::function<void()> install_timer(const std::shared_ptr<GpuTaskTimer>& installed,
                                         GpuTaskTimingPublisher publisher) {
         installed->publish = std::move(publisher);
@@ -216,6 +256,10 @@ inline std::shared_ptr<GpuTaskTimingState> gpu_task_timing_state(Engine& engine)
         engine.gpu_task_timing = std::move(state);
     }
     return engine.gpu_task_timing;
+}
+
+inline double gpu_frame_time_ms(const Engine& engine) {
+    return engine.gpu_task_timing ? engine.gpu_task_timing->gpu_frame_time_ms : 0.0;
 }
 
 inline std::shared_ptr<GpuTaskTimer> active_gpu_task_timer(const Engine& engine) {
@@ -466,4 +510,5 @@ std::shared_ptr<pal::GpuTaskTimingSnapshot>
 get_render_task_gpu_timings(std::shared_ptr<pal::GpuTaskTimingState> engine);
 js::Promise<std::shared_ptr<pal::GpuTaskTimingSnapshot>>
 set_render_task_gpu_timing_enabled(std::shared_ptr<pal::GpuTaskTimingState> engine, bool enabled);
+void set_gpu_timing_enabled(std::shared_ptr<pal::GpuTaskTimingState> engine, bool enabled);
 } // namespace bbl

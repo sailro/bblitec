@@ -104,6 +104,11 @@ import {
     propertyAnimationGroupOptions,
     propertyAnimationTargetsCpp,
 } from "../compiler/property-animation.js";
+import { packagedModuleUrl } from "../compiler/deployment.js";
+import {
+    packagedAssetLookupCpp,
+    packagedAssetTableCpp,
+} from "../compiler/static-fetch.js";
 import { valueSymbolOf } from "../compiler/symbols.js";
 import { unwrapExpression } from "../compiler/syntax.js";
 import { tableEntry } from "../compiler/table-options.js";
@@ -217,9 +222,13 @@ import {
     spelledOperand,
 } from "./engine-reach-state.js";
 import {
+    generationUrl,
     knownString,
     libraryUrlSources,
+    patternUrls,
+    publicDirUrls,
     retainedClearColor,
+    selectedUrls,
 } from "./engine-reach-ui.js";
 import {
     bakedVideoOf,
@@ -1658,16 +1667,18 @@ export function operation(
             return { kind: "scene-skeleton" };
         // The build arm its options' gates select (`navMeshBuildArm`):
         // a gate generation does not know leaves the arm to the run.
-        case "createNavMesh": {
+        case "createNavMesh":
+        case "createNavMeshFromSources": {
             const options = argument(call, 2);
-            const fields =
-                (options && objectFields(options)) ??
+            const fields = options ? objectFields(options) : undefined;
+            if (!fields && name === "createNavMesh")
                 refuse(
                     call.node,
                     "createNavMesh's options are an object literal here.",
                 );
-            const gate = (name: string): number | undefined => {
-                const value = fields.get(name);
+            const gate = (fieldName: string): number | undefined => {
+                if (!fields) return undefined;
+                const value = fields.get(fieldName);
                 if (!value) return 0;
                 const known = generationValue(value);
                 return typeof known === "number" ? known : undefined;
@@ -1675,12 +1686,13 @@ export function operation(
             const arm = navMeshBuildArm({
                 obstacles: gate("maxObstacles"),
                 tiles: gate("tileSize"),
-                tileSize: fields.has("tileSize"),
-                connections: () => fields.has("offMeshConnections"),
+                tileSize: fields ? fields.has("tileSize") : true,
+                connections: () =>
+                    fields ? fields.has("offMeshConnections") : false,
             });
             if ("refusal" in arm)
                 refuse(
-                    (fields.get(arm.at) ?? options ?? call).node,
+                    (fields?.get(arm.at) ?? options ?? call).node,
                     arm.refusal,
                 );
             for (const feature of arm.features)
@@ -1747,6 +1759,59 @@ export function operation(
             reachFeature(state, "loader:gltf", call.node);
             if (state.unorderedDepth > 0) {
                 state.sceneManifest.recordProfiledGltfLoads();
+            }
+            const urls =
+                fetchedGltfUrl === undefined && sourceArg
+                    ? (selectedUrls(state, sourceArg) ??
+                      (typeof generationUrl(state, sourceArg) !== "string"
+                          ? (patternUrls(state, sourceArg) ??
+                            publicDirUrls(state, "gltf"))
+                          : undefined))
+                    : undefined;
+            if (urls && sourceArg) {
+                const withCameras = state.features.has("loader:gltf-cameras");
+                const table = packagedAssetTableCpp(
+                    urls.map((entry) => ({
+                        key: entry,
+                        output: readingAsset(call.node, () =>
+                            registerGltfContainer(
+                                state.gltf,
+                                call.node,
+                                packagedModuleUrl(entry),
+                            ),
+                        ).asset.output,
+                    })),
+                    stringLiteral,
+                );
+                state.preparedCalls.set(
+                    call,
+                    preparedCall(
+                        preparedKey(name, "table", withCameras, table),
+                        (engine, operands) =>
+                            gltfLoadCpp(
+                                engine,
+                                packagedAssetLookupCpp(
+                                    table,
+                                    spelledOperand(
+                                        call,
+                                        name,
+                                        operands,
+                                    )(1).text?.() ??
+                                        refuse(
+                                            sourceArg.node,
+                                            "loadGltf's URL is a string here.",
+                                        ),
+                                ),
+                                withCameras,
+                            ),
+                        {
+                            features: withCameras
+                                ? ["loader:gltf-cameras"]
+                                : [],
+                        },
+                    ),
+                );
+                return undefined;
             }
             const { value, url } =
                 fetchedGltfUrl !== undefined && sourceArg
@@ -2166,31 +2231,40 @@ export function operation(
             const prepared = argument(call, 1);
             const list = prepared && unview(prepared);
             if (
-                list?.kind !== "array" ||
-                list.elements.some((each) => each.spread)
-            )
-                return refuse(
-                    prepared?.node ?? call.node,
-                    "createVatBakeResults takes an array literal of its prepared records here.",
-                );
-            for (const element of list.elements) {
-                const record = unview(element.value);
-                const called = programCallee(record);
-                const returned = called && returnedLast(called)?.returned;
-                const fields =
-                    objectFields(record) ??
-                    (returned && objectFields(returned));
-                if (!fields)
-                    refuse(
-                        element.value.node,
-                        "A prepared VAT record is an object literal, or a function's returned one, here.",
-                    );
-                for (const capture of Object.keys(VAT_BONE_CAPTURE_FIELDS))
-                    if (fields.has(capture))
+                list?.kind === "array" &&
+                !list.elements.some((each) => each.spread)
+            ) {
+                for (const element of list.elements) {
+                    const record = unview(element.value);
+                    const called = programCallee(record);
+                    const returned = called && returnedLast(called)?.returned;
+                    const fields =
+                        objectFields(record) ??
+                        (returned && objectFields(returned));
+                    if (!fields)
                         refuse(
                             element.value.node,
-                            `A prepared VAT record's ${capture} is not reached yet.`,
+                            "A prepared VAT record is an object literal, or a function's returned one, here.",
                         );
+                    for (const capture of Object.keys(VAT_BONE_CAPTURE_FIELDS))
+                        if (fields.has(capture))
+                            refuse(
+                                element.value.node,
+                                `A prepared VAT record's ${capture} is not reached yet.`,
+                            );
+                }
+            } else {
+                const elementType = prepared
+                    ? state.checker.getIndexTypeOfType(
+                          state.checker.getNonNullableType(prepared.type),
+                          ts.IndexKind.Number,
+                      )
+                    : undefined;
+                if (!prepared || !elementType || !state.facts.realm)
+                    return refuse(
+                        prepared?.node ?? call.node,
+                        "createVatBakeResults takes an array literal of its prepared records here.",
+                    );
             }
             state.preparedCalls.set(
                 call,
@@ -2835,7 +2909,11 @@ export function operation(
         // the mesh without it is the run's) is not reached yet.
         case "setThinInstances":
         case "setThinInstanceColors":
+        case "setThinInstanceColor":
         case "setThinInstanceCount":
+        case "setThinInstanceDrawCount":
+        case "enableThinInstanceDynamicDrawCount":
+        case "setThinInstanceCullBoundsPad":
         case "setThinInstanceMatrix":
         case "flushThinInstances":
         case "addThinInstance":
@@ -2859,7 +2937,10 @@ export function operation(
                 name !== "enableThinInstanceGpuCulling" &&
                 attachesPools(state)
             ) {
-                if (name === "setThinInstanceColors")
+                if (
+                    name === "setThinInstanceColors" ||
+                    name === "setThinInstanceColor"
+                )
                     state.sceneManifest.recordThinInstanceColorMesh(undefined);
                 return undefined;
             }
@@ -2880,21 +2961,46 @@ export function operation(
                     );
                 return undefined;
             }
-            if (mesh?.kind !== "mesh")
+            if (mesh?.kind !== "mesh") {
+                if (state.facts.realm) {
+                    state.sceneManifest.recordPossibleThinInstanceMesh(
+                        undefined,
+                    );
+                    if (
+                        name === "setThinInstanceColors" ||
+                        name === "setThinInstanceColor"
+                    )
+                        state.sceneManifest.recordThinInstanceColorMesh(
+                            undefined,
+                        );
+                    return undefined;
+                }
                 return refuse(
                     call.node,
                     `${name} takes a mesh the engine reach knows.`,
                 );
+            }
             if (name === "setThinInstances") {
                 // Out of run order, on a mesh its synchronous function
-                // made before: no frame draws the mesh without it.
-                if (atRunTime && !madeInSegment(args[0] && argument(call, 0)))
+                // made before: no frame draws the mesh without it. In a realm
+                // application, mark the mesh profile as possibly instanced.
+                if (atRunTime && !madeInSegment(args[0] && argument(call, 0))) {
+                    if (state.facts.realm) {
+                        state.sceneManifest.recordPossibleThinInstanceMesh(
+                            mesh.sceneMeshIndex,
+                        );
+                        return undefined;
+                    }
                     refuse(
                         call.node,
                         "A thin-instance pool attached out of run order is not reached yet.",
                     );
+                }
                 state.sceneManifest.recordThinInstanceMesh(mesh.sceneMeshIndex);
-            } else if (name === "setThinInstanceColors")
+            } else if (
+                name === "setThinInstanceColors" ||
+                name === "setThinInstanceColor"
+            )
                 state.sceneManifest.recordThinInstanceColorMesh(
                     mesh.sceneMeshIndex,
                 );
@@ -2902,6 +3008,9 @@ export function operation(
             // the run updates it (`THIN_INSTANCE_UPDATES`).
             else if (
                 name === "setThinInstanceCount" ||
+                name === "setThinInstanceDrawCount" ||
+                name === "enableThinInstanceDynamicDrawCount" ||
+                name === "setThinInstanceCullBoundsPad" ||
                 name === "setThinInstanceMatrix" ||
                 name === "flushThinInstances" ||
                 name === "addThinInstance" ||
@@ -3839,10 +3948,12 @@ export function operation(
                 (resource === undefined && lightTyped)
             ) {
                 state.sceneManifest.addDynamicSceneLight();
-                if (scene?.kind === "scene" && resource?.kind === "light") {
+                if (resource?.kind === "light") {
                     recordSceneLight(
                         state.sceneManifest,
-                        scene.value,
+                        scene?.kind === "scene"
+                            ? scene.value
+                            : { kind: "scene", cpp: "__deferred_scene__" },
                         resource.value,
                     );
                 }

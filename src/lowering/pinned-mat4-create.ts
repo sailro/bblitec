@@ -1,5 +1,5 @@
 import type { LoweringContext } from "./context.js";
-import type ts from "typescript";
+import ts from "typescript";
 import type { PinnedNumericLowerer } from "./pinned-numeric-lowerer.js";
 import { lowerPinnedFunction } from "./pinned-function-lowerer.js";
 import { pinnedHeader } from "./pinned-header.js";
@@ -138,8 +138,61 @@ export function pinnedMat4CreateHeader(context: LoweringContext): string {
             ],
         },
     );
+    const invert = lowerPinnedFunction(
+        context,
+        "src/math/invert-mat4.ts",
+        "invertMat4",
+        [
+            {
+                pinned: "input",
+                cpp: "input",
+                kind: "mat4Const",
+                cppType: "js::NumericArrayView",
+                binding: { cpp: "input", type: "f64-buffer" },
+            },
+        ],
+        {
+            cppName: "invert_mat4",
+            inline: true,
+            returns: {
+                type: "js::Nullable<js::F32Array>",
+                value: (
+                    _lowerer: PinnedNumericLowerer,
+                    expression: ts.Expression | undefined,
+                ): string => {
+                    if (!expression)
+                        return context.contractError(
+                            allocate,
+                            "Expected a nullable matrix result.",
+                        );
+                    const unwrapped = context.unwrapExpression(expression);
+                    if (unwrapped.kind === ts.SyntaxKind.NullKeyword)
+                        return "std::nullopt";
+                    context.assertExpressionShape(
+                        expression,
+                        "out",
+                        "Inverted matrix result identity",
+                    );
+                    return "out";
+                },
+            },
+            localStorage: [
+                {
+                    pinned: "m",
+                    initializer: "input",
+                    binding: { cpp: "input", type: "f64-buffer" },
+                },
+                {
+                    pinned: "out",
+                    initializer: "allocateMat4()",
+                    binding: { cpp: "out", type: "f32" },
+                    declaration: "js::F32Array out(16);",
+                },
+            ],
+        },
+    );
     return pinnedHeader(
         ["<bblite/js_data.hpp>"],
-        [writer, identity, compose, translation].join("\n\n"),
+        [writer, identity, compose, translation, invert].join("\n\n"),
     );
 }

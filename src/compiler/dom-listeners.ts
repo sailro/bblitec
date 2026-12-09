@@ -28,6 +28,7 @@ const pointerNames = new Set([
     "focusout",
     "contextmenu",
     "resize",
+    "scroll",
     "beforeinput",
     "input",
     "change",

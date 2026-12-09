@@ -819,6 +819,7 @@ struct ProjectedUiElement {
     std::string resolved_style;
     std::string outline;
     std::string outline_offset;
+    std::string resolved_transform_origin;
     std::vector<UiElementHandle> child_order;
     std::string intrinsic_min_width;
     std::optional<float> form_spacing;
@@ -1484,6 +1485,7 @@ struct UiRmlRuntime {
     bool sync_focus_within();
 
     void sync_outlines(bool styles_changed = true);
+    bool sync_transform_origins();
 
     void update_intrinsic_widths();
 

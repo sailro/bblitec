@@ -1635,10 +1635,6 @@ try { inner.return(undefined); } catch (error) { console.log(error === failure);
             "function* g(): Generator<number, void, number> { const x = yield 1; console.log(x); }\nconsole.log([...g()]);",
             "The value of a yield (what next(v) passes in) is not spelled yet.",
         ],
-        [
-            "async function* g(): AsyncGenerator<number> { yield 1; }\nconsole.log(typeof g);",
-            "An async generator function is not spelled yet.",
-        ],
     ] as const)
         assert.throws(
             () => compileIrSource(use, { fileName: "generator-refusals.ts" }),
@@ -1722,7 +1718,7 @@ test("emission refuses what it does not spell at the IR node's site", () => {
         );
     refuses(
         `
-async function* wait(): AsyncGenerator<number> { yield 1; }
+function* wait(): Generator<number, number> { yield 1; return 2; }
 const value = Math.cbrt(8);
 const later = Date();
 `,
@@ -1732,12 +1728,12 @@ const later = Date();
     );
     refuses(
         `
-async function* wait(): AsyncGenerator<number> { yield 1; }
+function* wait(): Generator<number, number> { yield 1; return 2; }
 wait();
 `,
-        "An async generator function is not spelled yet.",
+        "A generator's return value (its done result's value) is not spelled yet.",
         2,
-        1,
+        55,
     );
 });
 

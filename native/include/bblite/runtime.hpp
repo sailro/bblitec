@@ -2328,6 +2328,7 @@ struct RenderTargetRecord {
      */
     mutable std::uint64_t attachment_allocation = 0;
     PublishedAttachment eager_color{};
+    PublishedAttachment eager_depth{};
     TargetAllocation allocation = TargetAllocation::record;
     /**
      * A shader reads the depth attachment without a sampled facade (a
@@ -3029,6 +3030,16 @@ struct SpriteRenderTexture {
     bool uv_invert_y = false;
 };
 
+/** A CSM shadow generator's receiver depth-array texture (`getCsmReceiverTexture`). */
+struct CsmReceiverTexture {
+    ShadowGeneratorHandle generator{};
+    std::uint32_t width = 0;
+    std::uint32_t height = 0;
+    std::uint64_t identity = 0;
+    TextureUvTransform uv_transform{};
+    bool uv_invert_y = false;
+};
+
 /**
  * The 1x1 rgba8unorm texture record a `SolidTexture` uploads as: four rounded
  * channels sampled through `getBilinearSampler` (linear min/mag, no mipmap,
@@ -3079,11 +3090,15 @@ inline bool operator==(const SpriteRenderTexture& left, const SpriteRenderTextur
     return left.identity == right.identity;
 }
 
+inline bool operator==(const CsmReceiverTexture& left, const CsmReceiverTexture& right) {
+    return left.generator.value == right.generator.value;
+}
+
 // Texture2D is one upstream interface with multiple reached producers. Plain
 // data records therefore keep each source as its own alternative without
 // changing the source type.
-using StoredTexture =
-    std::variant<FileTexture, PixelsTexture, SolidTexture, RenderTexture, SpriteRenderTexture>;
+using StoredTexture = std::variant<FileTexture, PixelsTexture, SolidTexture, RenderTexture,
+                                   SpriteRenderTexture, CsmReceiverTexture>;
 
 struct LightCookieOptions {
     StoredTexture texture{};
@@ -3190,6 +3205,12 @@ struct FogVolumeRecord {
 stored_sprite_render_texture(const StoredTexture& texture) {
     const auto* target = std::get_if<SpriteRenderTexture>(&texture);
     return target ? &target->handle : nullptr;
+}
+
+[[nodiscard]] inline const ShadowGeneratorHandle*
+stored_csm_receiver_texture(const StoredTexture& texture) {
+    const auto* csm = std::get_if<CsmReceiverTexture>(&texture);
+    return csm ? &csm->generator : nullptr;
 }
 
 /** Normalizes a `SolidTexture` to its 1x1 `FileTexture` upload record with identity preserved. */
@@ -3533,6 +3554,8 @@ struct TransformNodeRecord {
     bool import_linked = false;
     /** Whether this node is the glTF loader's synthetic conversion root (`_gltfScaffolding === "root"`). */
     bool gltf_scaffolding_root = false;
+    /** Raw JSON of `node.extras` (or `asset.extras` for root), for `ExtrasAsMetadata`. */
+    std::optional<std::string> gltf_extras_json;
     /** Whether `reclaim_transform_nodes` reclaimed this record. */
     bool retired = false;
     std::string name;
@@ -3757,6 +3780,8 @@ struct MeshRecord {
      */
     bool skeleton_attached = false;
     bool morph_targets_attached = false;
+    /** Raw JSON of `primitive.extras ?? gltfMesh.extras ?? node.extras`, for `ExtrasAsMetadata`. */
+    std::optional<std::string> gltf_extras_json;
     /**
      * Whether scene code attached morph targets (`createMorphTargets`):
      * deformation picking keys its morph projection on the attachment.
@@ -4105,6 +4130,27 @@ struct ShaderSlotRead {
     std::uint32_t slot = invalid_handle;
 };
 
+struct ShaderMaterialMeta {
+    struct UniformDecl {
+        std::string name;
+        std::string type;
+    };
+    struct StorageDecl {
+        std::string name;
+        std::string type;
+    };
+    struct SamplerDecl {
+        std::string name;
+        std::string sample_type;
+        std::string view_dimension;
+    };
+    std::vector<UniformDecl> uniform_decls;
+    std::vector<StorageDecl> storage_buffer_decls;
+    std::vector<SamplerDecl> sampler_decls;
+    std::vector<std::string> attributes;
+    std::string vertex_source;
+    std::string fragment_source;
+};
 struct MaterialRecord {
     std::uint32_t generation = 0;
     bool retired = false;
@@ -4396,6 +4442,7 @@ struct MaterialRecord {
     // material, `upstream::node_variants`. Ids are assigned in reach order
     // by the compiler and drive pipeline selection and uniform layout.
     std::uint32_t shader_variant = 0;
+    std::shared_ptr<ShaderMaterialMeta> shader_meta;
     js::Nullable<double> shader_thin_instance_colors;
     std::shared_ptr<ShaderUniformState> shader_uniforms;
     mutable std::shared_ptr<ShaderUniformUploadState> shader_uniform_upload;
@@ -5227,6 +5274,7 @@ enum class UiSelectorTestKind : std::uint8_t {
     Has,
     /** The element a query runs on; the root where none does. */
     Scope,
+    Lang,
 };
 enum class UiSelectorRelation : std::uint8_t { Self, Descendant, Child, Next, Following };
 struct UiSelectorStep;
@@ -5241,6 +5289,200 @@ struct UiSelectorStep {
     UiSelectorRelation relation;
     std::vector<UiSelectorTest> tests;
 };
+/** Parses a CSS selector list (comma-separated compound selectors with combinators, tag/id/class/attribute/pseudo tests) at run time. */
+inline std::vector<std::vector<UiSelectorStep>> parse_ui_selector_list(const std::string& raw) {
+    std::vector<std::vector<UiSelectorStep>> out;
+    const std::size_t n = raw.size();
+    std::size_t i = 0;
+    auto skip_ws = [&]() {
+        while (i < n && (raw[i] == ' ' || raw[i] == '\t' || raw[i] == '\n' || raw[i] == '\r' ||
+                         raw[i] == '\f')) {
+            ++i;
+        }
+    };
+    auto is_ident = [](char c) {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+               c == '-' || c == '_' || static_cast<unsigned char>(c) >= 0x80;
+    };
+    auto read_ident = [&]() {
+        std::string s;
+        while (i < n && is_ident(raw[i])) {
+            s.push_back(raw[i++]);
+        }
+        return s;
+    };
+    auto to_lower = [](std::string s) {
+        for (char& c : s) {
+            if (c >= 'A' && c <= 'Z')
+                c = static_cast<char>(c - 'A' + 'a');
+        }
+        return s;
+    };
+    while (i < n) {
+        skip_ws();
+        if (i >= n)
+            break;
+        std::vector<UiSelectorStep> chain;
+        UiSelectorRelation next_rel = UiSelectorRelation::Self;
+        while (i < n && raw[i] != ',') {
+            UiSelectorStep step{next_rel, {}};
+            bool consumed_any = false;
+            while (i < n && raw[i] != ',' && raw[i] != ' ' && raw[i] != '\t' && raw[i] != '\n' &&
+                   raw[i] != '\r' && raw[i] != '>' && raw[i] != '+' && raw[i] != '~') {
+                const char c = raw[i];
+                if (c == '*') {
+                    ++i;
+                    consumed_any = true;
+                } else if (c == '#') {
+                    ++i;
+                    step.tests.push_back(UiSelectorTest{UiSelectorTestKind::Id, read_ident(), {}});
+                    consumed_any = true;
+                } else if (c == '.') {
+                    ++i;
+                    step.tests.push_back(
+                        UiSelectorTest{UiSelectorTestKind::Class, read_ident(), {}});
+                    consumed_any = true;
+                } else if (c == '[') {
+                    ++i;
+                    skip_ws();
+                    std::string attr = to_lower(read_ident());
+                    skip_ws();
+                    if (i < n && raw[i] == '=') {
+                        ++i;
+                        skip_ws();
+                        std::string val;
+                        if (i < n && (raw[i] == '"' || raw[i] == '\'')) {
+                            const char q = raw[i++];
+                            while (i < n && raw[i] != q) {
+                                if (raw[i] == '\\' && i + 1 < n) {
+                                    ++i;
+                                }
+                                val.push_back(raw[i++]);
+                            }
+                            if (i < n && raw[i] == q)
+                                ++i;
+                        } else {
+                            while (i < n && raw[i] != ']' && raw[i] != ' ' && raw[i] != '\t') {
+                                val.push_back(raw[i++]);
+                            }
+                        }
+                        skip_ws();
+                        if (i < n && raw[i] == ']')
+                            ++i;
+                        step.tests.push_back(UiSelectorTest{UiSelectorTestKind::Equals,
+                                                            std::move(attr), std::move(val)});
+                    } else {
+                        while (i < n && raw[i] != ']')
+                            ++i;
+                        if (i < n && raw[i] == ']')
+                            ++i;
+                        step.tests.push_back(
+                            UiSelectorTest{UiSelectorTestKind::Attribute, std::move(attr), {}});
+                    }
+                    consumed_any = true;
+                } else if (c == ':') {
+                    ++i;
+                    if (i < n && raw[i] == ':')
+                        ++i;
+                    const std::string pseudo = to_lower(read_ident());
+                    std::string arg;
+                    if (i < n && raw[i] == '(') {
+                        int depth = 1;
+                        ++i;
+                        while (i < n && depth > 0) {
+                            if (raw[i] == '(')
+                                ++depth;
+                            else if (raw[i] == ')')
+                                --depth;
+                            if (depth > 0)
+                                arg.push_back(raw[i]);
+                            ++i;
+                        }
+                    }
+                    if (pseudo == "hover")
+                        step.tests.push_back(UiSelectorTest{UiSelectorTestKind::Hover, {}, {}});
+                    else if (pseudo == "active")
+                        step.tests.push_back(UiSelectorTest{UiSelectorTestKind::Active, {}, {}});
+                    else if (pseudo == "focus")
+                        step.tests.push_back(UiSelectorTest{UiSelectorTestKind::Focus, {}, {}});
+                    else if (pseudo == "focus-visible")
+                        step.tests.push_back(
+                            UiSelectorTest{UiSelectorTestKind::FocusVisible, {}, {}});
+                    else if (pseudo == "focus-within")
+                        step.tests.push_back(
+                            UiSelectorTest{UiSelectorTestKind::FocusWithin, {}, {}});
+                    else if (pseudo == "disabled")
+                        step.tests.push_back(UiSelectorTest{UiSelectorTestKind::Disabled, {}, {}});
+                    else if (pseudo == "checked")
+                        step.tests.push_back(UiSelectorTest{UiSelectorTestKind::Checked, {}, {}});
+                    else if (pseudo == "root")
+                        step.tests.push_back(UiSelectorTest{UiSelectorTestKind::Root, {}, {}});
+                    else if (pseudo == "empty")
+                        step.tests.push_back(UiSelectorTest{UiSelectorTestKind::Empty, {}, {}});
+                    else if (pseudo == "scope")
+                        step.tests.push_back(UiSelectorTest{UiSelectorTestKind::Scope, {}, {}});
+                    else if (pseudo == "only-child")
+                        step.tests.push_back(UiSelectorTest{UiSelectorTestKind::OnlyChild, {}, {}});
+                    else if (pseudo == "only-of-type")
+                        step.tests.push_back(
+                            UiSelectorTest{UiSelectorTestKind::OnlyOfType, {}, {}});
+                    else if (pseudo == "first-child")
+                        step.tests.push_back(
+                            UiSelectorTest{UiSelectorTestKind::NthChild, {}, {}, {}, 0, 1});
+                    else if (pseudo == "last-child")
+                        step.tests.push_back(
+                            UiSelectorTest{UiSelectorTestKind::NthLastChild, {}, {}, {}, 0, 1});
+                    else if (pseudo == "not")
+                        step.tests.push_back(UiSelectorTest{
+                            UiSelectorTestKind::Not, {}, {}, parse_ui_selector_list(arg)});
+                    else if (pseudo == "is")
+                        step.tests.push_back(UiSelectorTest{
+                            UiSelectorTestKind::Is, {}, {}, parse_ui_selector_list(arg)});
+                    else if (pseudo == "where")
+                        step.tests.push_back(UiSelectorTest{
+                            UiSelectorTestKind::Where, {}, {}, parse_ui_selector_list(arg)});
+                    consumed_any = true;
+                } else if (is_ident(c)) {
+                    step.tests.push_back(
+                        UiSelectorTest{UiSelectorTestKind::Tag, to_lower(read_ident()), {}});
+                    consumed_any = true;
+                } else {
+                    ++i;
+                    break;
+                }
+            }
+            if (consumed_any)
+                chain.push_back(std::move(step));
+            const bool saw_ws =
+                i < n && (raw[i] == ' ' || raw[i] == '\t' || raw[i] == '\n' || raw[i] == '\r');
+            skip_ws();
+            if (i >= n || raw[i] == ',')
+                break;
+            if (raw[i] == '>') {
+                next_rel = UiSelectorRelation::Child;
+                ++i;
+                skip_ws();
+            } else if (raw[i] == '+') {
+                next_rel = UiSelectorRelation::Next;
+                ++i;
+                skip_ws();
+            } else if (raw[i] == '~') {
+                next_rel = UiSelectorRelation::Following;
+                ++i;
+                skip_ws();
+            } else if (saw_ws) {
+                next_rel = UiSelectorRelation::Descendant;
+            } else {
+                break;
+            }
+        }
+        if (!chain.empty())
+            out.push_back(std::move(chain));
+        if (i < n && raw[i] == ',')
+            ++i;
+    }
+    return out;
+}
 enum class UiGeneratedPart : std::uint8_t { None, Before, After, Placeholder };
 enum class UiContentPartKind : std::uint8_t { Text, Attribute };
 struct UiContentPart {
@@ -6446,6 +6688,15 @@ engine_object_identity(const TransformNodeHandle& node) noexcept {
     return UiElementHandle{index, engine.ui_elements[index].generation};
 }
 
+[[nodiscard]] inline ClusteredLight& clustered_light_at(Engine& engine,
+                                                        ClusteredLightHandle handle) {
+    auto& container = handle_at(engine.clustered_light_containers, handle.container);
+    auto& list = handle.spot ? container.spot_lights : container.point_lights;
+    if (handle.value >= list.size())
+        throw std::out_of_range("Native clustered-light handle exceeds record count");
+    return list[handle.value];
+}
+
 namespace detail {
 
 struct GenerationalSlot {
@@ -7142,6 +7393,34 @@ inline GpuTextureIdentity render_texture_gpu_texture(Engine& engine, const Store
         throw std::runtime_error("Only a render target's Texture2D represents the GPUTexture "
                                  "behind it.");
     return render_texture_gpu_texture(engine, *reference);
+}
+/** `texture.texture` on any Texture2D: returns its live render-target GPUTexture identity when available, or a stable identity for file/pixel/solid textures without throwing. */
+inline GpuTextureIdentity stored_texture_gpu_texture(Engine& engine, const StoredTexture& texture) {
+    if (const RenderTextureRef* reference = stored_render_texture(texture)) {
+        if (reference->source == RenderTextureSource::transmission_depth)
+            return render_texture_gpu_texture(engine, *reference);
+        if (reference->source == RenderTextureSource::render_target) {
+            auto& record = handle_at(engine.render_targets, reference->target);
+            if (!reference->depth_only && record.has_color) {
+                if (record.allocation == TargetAllocation::record) {
+                    const js::Nullable<GpuTextureIdentity> built =
+                        render_target_color_texture(engine, reference->target);
+                    return built ? *built : GpuTextureIdentity{};
+                }
+                return published_attachment(engine, record.eager_color,
+                                            record.allocation == TargetAllocation::surface
+                                                ? record.attachment_allocation
+                                                : 0);
+            }
+            return published_attachment(
+                engine, record.eager_depth,
+                record.allocation == TargetAllocation::surface ? record.attachment_allocation : 0);
+        }
+    }
+    GpuTextureIdentity id{};
+    id.generation = engine.device_generation;
+    id.object = static_cast<std::uint64_t>(texture.index() + 1u);
+    return id;
 }
 /**
  * `rt._colorView`: the one view `buildRenderTarget` creates with each
@@ -7960,6 +8239,16 @@ inline void project_tracked_material_colors(Engine& engine) {
         record.diffuse_color = next;
         ++record.ubo_version;
     }
+}
+
+/** `enableMaterialTracking`: subscribes a material's source handle to per-frame color tracking. */
+inline void enable_material_tracking(Engine& engine, MaterialHandle material) {
+    const MaterialRecord& record = handle_at(engine.materials, material);
+    const MaterialHandle source =
+        record.source_material.value == invalid_handle ? material : record.source_material;
+    if (std::find(engine.tracked_materials.begin(), engine.tracked_materials.end(), source) ==
+        engine.tracked_materials.end())
+        engine.tracked_materials.push_back(source);
 }
 
 template <typename Array = js::Array<double>>
@@ -10366,6 +10655,7 @@ inline TaskHandle create_msaa_resolve_task(Engine& engine, Scene&, MsaaResolveTa
     color_desc.height_ratio = 1.0;
     options.output_target = create_render_target(engine, color_desc);
     if (options.resolve_depth) {
+        require_render_target_depth_binding(engine, options.source_texture);
         RenderTargetOptions depth_desc;
         depth_desc.samples = 1;
         depth_desc.has_color = false;
@@ -11565,6 +11855,26 @@ struct MeshCpuGeometry {
 [[nodiscard]] js::Array<double> mesh_bound_min_array(const Engine& engine, MeshHandle mesh);
 [[nodiscard]] js::Array<double> mesh_bound_max_array(const Engine& engine, MeshHandle mesh);
 
+inline void set_mesh_bound_component(Engine& engine, MeshHandle mesh, bool is_max, std::size_t axis,
+                                     float value) {
+    auto& record = handle_at(engine.meshes, mesh);
+    auto& side = is_max ? record.bounds_max_override : record.bounds_min_override;
+    Vec3 bound{};
+    if (const auto existing = read_mesh_bound_override(side)) {
+        bound = *existing;
+    } else if (record.geometry != invalid_handle && record.geometry < engine.geometries.size()) {
+        const auto& geometry = engine.geometries[record.geometry];
+        bound = is_max ? geometry.bounds_max : geometry.bounds_min;
+    }
+    if (axis == 0)
+        bound.x = value;
+    else if (axis == 1)
+        bound.y = value;
+    else if (axis == 2)
+        bound.z = value;
+    side = bound;
+}
+
 /** `createGpuPicker(scene)`. */
 GpuPickerHandle create_gpu_picker(Scene& scene);
 /** `PickingInfo.pickedMesh.name`, read where the scene asks for it. */
@@ -11690,5 +12000,11 @@ template <> struct std::hash<bbl::RenderTexture> {
 template <> struct std::hash<bbl::SpriteRenderTexture> {
     [[nodiscard]] std::size_t operator()(const bbl::SpriteRenderTexture& texture) const noexcept {
         return std::hash<std::uint64_t>{}(texture.identity);
+    }
+};
+
+template <> struct std::hash<bbl::CsmReceiverTexture> {
+    [[nodiscard]] std::size_t operator()(const bbl::CsmReceiverTexture& texture) const noexcept {
+        return std::hash<std::uint32_t>{}(texture.generator.value);
     }
 };

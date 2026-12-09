@@ -835,6 +835,285 @@ void ui_set_inner_rml(Engine& engine, UiElementHandle element, std::string marku
 }
 
 namespace {
+
+void append_utf8_codepoint(std::string& out, std::uint32_t cp) {
+    if (cp == 0 || cp > 0x10FFFFu)
+        return;
+    if (cp <= 0x7Fu) {
+        out.push_back(static_cast<char>(cp));
+    } else if (cp <= 0x7FFu) {
+        out.push_back(static_cast<char>(0xC0u | (cp >> 6)));
+        out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+    } else if (cp <= 0xFFFFu) {
+        out.push_back(static_cast<char>(0xE0u | (cp >> 12)));
+        out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+        out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+    } else {
+        out.push_back(static_cast<char>(0xF0u | (cp >> 18)));
+        out.push_back(static_cast<char>(0x80u | ((cp >> 12) & 0x3Fu)));
+        out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+        out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+    }
+}
+
+std::string decode_html_entities(std::string_view input) {
+    std::string out;
+    out.reserve(input.size());
+    for (std::size_t i = 0; i < input.size();) {
+        if (input[i] != '&') {
+            out.push_back(input[i++]);
+            continue;
+        }
+        const auto semi = input.find(';', i + 1);
+        if (semi == std::string_view::npos || semi - i > 12) {
+            out.push_back(input[i++]);
+            continue;
+        }
+        const std::string_view ent = input.substr(i + 1, semi - i - 1);
+        if (ent == "amp") {
+            out.push_back('&');
+        } else if (ent == "lt") {
+            out.push_back('<');
+        } else if (ent == "gt") {
+            out.push_back('>');
+        } else if (ent == "quot") {
+            out.push_back('"');
+        } else if (ent == "apos") {
+            out.push_back('\'');
+        } else if (ent == "nbsp") {
+            append_utf8_codepoint(out, 0x00A0u);
+        } else if (ent == "mdash") {
+            append_utf8_codepoint(out, 0x2014u);
+        } else if (ent == "ndash") {
+            append_utf8_codepoint(out, 0x2013u);
+        } else if (ent == "rsquo") {
+            append_utf8_codepoint(out, 0x2019u);
+        } else if (ent == "lsquo") {
+            append_utf8_codepoint(out, 0x2018u);
+        } else if (ent == "rdquo") {
+            append_utf8_codepoint(out, 0x201Du);
+        } else if (ent == "ldquo") {
+            append_utf8_codepoint(out, 0x201Cu);
+        } else if (ent == "copy") {
+            append_utf8_codepoint(out, 0x00A9u);
+        } else if (ent == "hellip") {
+            append_utf8_codepoint(out, 0x2026u);
+        } else if (ent == "times") {
+            append_utf8_codepoint(out, 0x00D7u);
+        } else if (ent == "middot") {
+            append_utf8_codepoint(out, 0x00B7u);
+        } else if (ent.size() >= 2 && ent[0] == '#') {
+            std::uint32_t cp = 0;
+            bool ok = false;
+            if (ent[1] == 'x' || ent[1] == 'X') {
+                ok = ent.size() > 2;
+                for (std::size_t k = 2; ok && k < ent.size(); ++k) {
+                    const char c = ent[k];
+                    if (c >= '0' && c <= '9')
+                        cp = (cp << 4) | static_cast<std::uint32_t>(c - '0');
+                    else if (c >= 'a' && c <= 'f')
+                        cp = (cp << 4) | static_cast<std::uint32_t>(10 + c - 'a');
+                    else if (c >= 'A' && c <= 'F')
+                        cp = (cp << 4) | static_cast<std::uint32_t>(10 + c - 'A');
+                    else
+                        ok = false;
+                }
+            } else {
+                ok = true;
+                for (std::size_t k = 1; ok && k < ent.size(); ++k) {
+                    const char c = ent[k];
+                    if (c >= '0' && c <= '9')
+                        cp = cp * 10u + static_cast<std::uint32_t>(c - '0');
+                    else
+                        ok = false;
+                }
+            }
+            if (ok) {
+                append_utf8_codepoint(out, cp);
+            } else {
+                out.append(input.substr(i, semi - i + 1));
+            }
+        } else {
+            out.append(input.substr(i, semi - i + 1));
+        }
+        i = semi + 1;
+    }
+    return out;
+}
+
+bool is_html_void_tag(std::string_view lower_tag) {
+    return lower_tag == "area" || lower_tag == "base" || lower_tag == "br" || lower_tag == "col" ||
+           lower_tag == "embed" || lower_tag == "hr" || lower_tag == "img" ||
+           lower_tag == "input" || lower_tag == "link" || lower_tag == "meta" ||
+           lower_tag == "param" || lower_tag == "source" || lower_tag == "track" ||
+           lower_tag == "wbr";
+}
+
+bool is_retained_svg_tag(std::string_view tag) {
+    return tag == "svg" || tag == "path" || tag == "rect" || tag == "circle" || tag == "line" ||
+           tag == "ellipse" || tag == "polyline" || tag == "polygon" || tag == "text" ||
+           tag == "textPath" || tag == "image";
+}
+
+std::string to_ascii_lower(std::string_view s) {
+    std::string out(s);
+    for (char& c : out) {
+        if (c >= 'A' && c <= 'Z')
+            c = static_cast<char>(c - 'A' + 'a');
+    }
+    return out;
+}
+
+} // namespace
+
+void ui_set_inner_html(Engine& engine, UiElementHandle element, std::string_view html) {
+    {
+        UiElementRecord& record = ui_element(engine, element);
+        (void)ui_prepare_content_replacement(engine, record);
+        if (!record.children.empty())
+            ui_replace_children(engine, element);
+        record.inner_rml.clear();
+        record.text.clear();
+        mark_ui_changed(engine, record);
+    }
+    if (html.empty())
+        return;
+
+    struct Frame {
+        UiElementHandle handle;
+        std::string lower_tag;
+        bool svg;
+    };
+    const auto& root_rec = ui_element(engine, element);
+    std::vector<Frame> stack;
+    stack.push_back(
+        {element, to_ascii_lower(root_rec.tag), root_rec.svg_namespace || root_rec.tag == "svg"});
+
+    std::size_t pos = 0;
+    const std::size_t n = html.size();
+    while (pos < n) {
+        const auto lt = html.find('<', pos);
+        if (lt == std::string_view::npos) {
+            const std::string text = decode_html_entities(html.substr(pos));
+            if (!text.empty())
+                ui_append_text(engine, stack.back().handle, text);
+            break;
+        }
+        if (lt > pos) {
+            const std::string text = decode_html_entities(html.substr(pos, lt - pos));
+            if (!text.empty())
+                ui_append_text(engine, stack.back().handle, text);
+        }
+        if (html.substr(lt).starts_with("<!--")) {
+            const auto end = html.find("-->", lt + 4);
+            pos = end == std::string_view::npos ? n : end + 3;
+            continue;
+        }
+        if (lt + 1 < n && html[lt + 1] == '/') {
+            const auto gt = html.find('>', lt + 2);
+            if (gt == std::string_view::npos)
+                break;
+            std::string_view raw_close = html.substr(lt + 2, gt - (lt + 2));
+            while (!raw_close.empty() && (raw_close.back() == ' ' || raw_close.back() == '\t' ||
+                                          raw_close.back() == '\n' || raw_close.back() == '\r'))
+                raw_close.remove_suffix(1);
+            const std::string close_tag = to_ascii_lower(raw_close);
+            for (std::size_t k = stack.size(); k > 1; --k) {
+                if (stack[k - 1].lower_tag == close_tag) {
+                    stack.resize(k - 1);
+                    break;
+                }
+            }
+            pos = gt + 1;
+            continue;
+        }
+        // Opening tag
+        std::size_t cur = lt + 1;
+        while (cur < n &&
+               (html[cur] == ' ' || html[cur] == '\t' || html[cur] == '\n' || html[cur] == '\r'))
+            ++cur;
+        const std::size_t name_start = cur;
+        while (cur < n && html[cur] != ' ' && html[cur] != '\t' && html[cur] != '\n' &&
+               html[cur] != '\r' && html[cur] != '/' && html[cur] != '>')
+            ++cur;
+        if (cur == name_start) {
+            pos = lt + 1;
+            continue;
+        }
+        const std::string_view raw_tag = html.substr(name_start, cur - name_start);
+        const std::string lower_tag = to_ascii_lower(raw_tag);
+        const bool child_svg = stack.back().svg || lower_tag == "svg";
+        std::string svg_tag = lower_tag == "textpath" ? std::string("textPath") : lower_tag;
+        UiElementHandle child{};
+        if (child_svg && is_retained_svg_tag(svg_tag)) {
+            child = ui_create_svg_element(engine, svg_tag);
+        } else {
+            child = ui_create_element(engine, lower_tag);
+            if (child_svg)
+                ui_element(engine, child).svg_namespace = true;
+        }
+        bool self_closing = false;
+        while (cur < n) {
+            while (cur < n && (html[cur] == ' ' || html[cur] == '\t' || html[cur] == '\n' ||
+                               html[cur] == '\r'))
+                ++cur;
+            if (cur >= n)
+                break;
+            if (html[cur] == '>') {
+                ++cur;
+                break;
+            }
+            if (html[cur] == '/' && cur + 1 < n && html[cur + 1] == '>') {
+                self_closing = true;
+                cur += 2;
+                break;
+            }
+            const std::size_t a_start = cur;
+            while (cur < n && html[cur] != '=' && html[cur] != ' ' && html[cur] != '\t' &&
+                   html[cur] != '\n' && html[cur] != '\r' && html[cur] != '/' && html[cur] != '>')
+                ++cur;
+            if (cur == a_start) {
+                ++cur;
+                continue;
+            }
+            const std::string_view raw_attr = html.substr(a_start, cur - a_start);
+            const std::string attr_name =
+                child_svg ? std::string(raw_attr) : to_ascii_lower(raw_attr);
+            std::string attr_val;
+            while (cur < n && (html[cur] == ' ' || html[cur] == '\t' || html[cur] == '\n' ||
+                               html[cur] == '\r'))
+                ++cur;
+            if (cur < n && html[cur] == '=') {
+                ++cur;
+                while (cur < n && (html[cur] == ' ' || html[cur] == '\t' || html[cur] == '\n' ||
+                                   html[cur] == '\r'))
+                    ++cur;
+                if (cur < n && (html[cur] == '"' || html[cur] == '\'')) {
+                    const char quote = html[cur++];
+                    const std::size_t v_start = cur;
+                    while (cur < n && html[cur] != quote)
+                        ++cur;
+                    attr_val = decode_html_entities(html.substr(v_start, cur - v_start));
+                    if (cur < n)
+                        ++cur;
+                } else {
+                    const std::size_t v_start = cur;
+                    while (cur < n && html[cur] != ' ' && html[cur] != '\t' && html[cur] != '\n' &&
+                           html[cur] != '\r' && html[cur] != '>')
+                        ++cur;
+                    attr_val = decode_html_entities(html.substr(v_start, cur - v_start));
+                }
+            }
+            ui_set_attribute(engine, child, attr_name, std::move(attr_val));
+        }
+        (void)ui_append_child(engine, stack.back().handle, child);
+        if (!self_closing && (child_svg || !is_html_void_tag(lower_tag)))
+            stack.push_back({child, lower_tag, child_svg});
+        pos = cur;
+    }
+}
+
+namespace {
 bool ui_markup_replaced(Engine& engine, UiElementHandle owner, std::size_t position) {
     for (const auto child : ui_element(engine, owner).markup_children) {
         const auto& record = ui_element(engine, child);
@@ -1293,6 +1572,10 @@ void ui_set_max_length(Engine& engine, UiElementHandle element, double value) {
         throw js::make_dom_exception(
             "The value provided (" + std::to_string(length) + ") is negative.", "IndexSizeError");
     ui_set_attribute(engine, element, "maxlength", std::to_string(length));
+}
+
+std::string ui_tag_name(Engine& engine, UiElementHandle element) {
+    return ui_element(engine, element).tag;
 }
 
 void ui_set_declared_attribute(Engine& engine, UiElementHandle element,

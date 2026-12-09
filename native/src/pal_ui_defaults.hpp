@@ -69,9 +69,10 @@ inline constexpr std::string_view ui_user_agent_css =
     "font-style:normal;line-height:normal;"
     "text-align:center;tab-index:auto;}\n"
     "button:where(:bbl-dark-scheme){border-color:#6b6b6b;background-color:#6b6b6b;color:#ffffff;}\n"
-    "button:disabled{background-color:rgba(239,239,239,0.4);border-color:rgba(118,118,118,0.6);"
+    // :where keeps UA state rules at tag specificity (0,0,1) so author `button` rules win.
+    "button:where(:disabled){background-color:rgba(239,239,239,0.4);border-color:rgba(118,118,118,0.6);"
     "color:rgba(16,16,16,0.3);}\n"
-    "button:disabled:where(:bbl-dark-scheme){background-color:rgba(107,107,107,0.3);"
+    "button:where(:disabled):where(:bbl-dark-scheme){background-color:rgba(107,107,107,0.3);"
     "border-color:rgba(107,107,107,0.3);color:rgba(255,255,255,0.3);}\n"
     // Press/release must resolve to the button, not separate label/icon nodes.
     "button *{focus:none;}\n"
@@ -81,7 +82,7 @@ inline constexpr std::string_view ui_user_agent_css =
     "font-weight:normal;font-style:normal;line-height:normal;tab-index:auto;pointer-events:auto;}\n"
     "input[type=number]:where(:bbl-dark-scheme){border-color:#858585;background-color:#3b3b3b;"
     "color:#ffffff;}\n"
-    "input[type=number]:disabled{opacity:0.45;}\n"
+    "input:where([type=number]:disabled){opacity:0.45;}\n"
     "input[type=checkbox]{display:inline-block;width:13px;height:13px;margin:3px 3px 3px 4px;"
     "padding:0;border-width:1px;border-style:solid;border-color:#767676;border-radius:2px;background-color:#ffffff;"
     "box-sizing:border-box;tab-index:auto;pointer-events:auto;}\n"
@@ -92,12 +93,12 @@ inline constexpr std::string_view ui_user_agent_css =
     "border-color:#99c8ff;}\n"
     "input[type=checkbox]:checked:where(:bbl-accent){background-color:var(--bbl-accent);"
     "border-color:var(--bbl-accent);}\n"
-    "input[type=checkbox]:disabled{opacity:0.45;}\n"
+    "input:where([type=checkbox]:disabled){opacity:0.45;}\n"
     "input[type=color]{display:inline-block;width:50px;height:27px;box-sizing:border-box;"
     "padding:1px 2px;border-width:1px;border-style:solid;border-color:#767676;border-radius:2px;background-color:#efefef;"
     "tab-index:auto;pointer-events:auto;cursor:pointer;}\n"
     "input[type=color]:where(:bbl-dark-scheme){border-color:#6b6b6b;background-color:#6b6b6b;}\n"
-    "input[type=color]:disabled{opacity:0.45;}\n"
+    "input:where([type=color]:disabled){opacity:0.45;}\n"
     // Chromium's search field: border-box sizing, and its cancel button after the text, shown
     // while an enabled field is focused or hovered and has text (RmlUi hides it while empty).
     "input:where([type=search]){box-sizing:border-box;}\n"

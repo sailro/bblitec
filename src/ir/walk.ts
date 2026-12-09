@@ -4,6 +4,7 @@ import type {
     IrCallee,
     IrExpression,
     IrFunction,
+    IrLocal,
     IrObjectMember,
     IrProgram,
     IrPlace,
@@ -594,4 +595,22 @@ export function rewriter(
         });
     };
     return { expression, block };
+}
+
+/**
+ * Replaces every read of a local in `locals` inside `expression` with a
+ * shallow copy of its mapped expression, without mutating the original IR.
+ */
+export function substituteLocals(
+    expression: IrExpression,
+    locals: ReadonlyMap<IrLocal, IrExpression>,
+): IrExpression {
+    if (locals.size === 0) return expression;
+    return rewriter((node) => {
+        if (node.kind === "local") {
+            const replacement = locals.get(node.local);
+            return replacement ? { ...replacement } : undefined;
+        }
+        return undefined;
+    }).expression(expression);
 }

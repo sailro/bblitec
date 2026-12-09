@@ -7,6 +7,7 @@
 import { engineObjectCppType } from "../compiler/data-types/handles.js";
 import { renderTextureValueCpp } from "../engine-operations.js";
 import {
+    NO_ENGINE_CPP,
     NativeDefinitions,
     type EngineEmission,
     type EngineEmissionOptions,
@@ -17,9 +18,11 @@ import {
     emitEngineCall,
     emitEngineMethod,
     emitEnginePartsTexture,
+    emitEngineRenderTargetColorTexture,
     emitEngineValueMethod,
 } from "./emit-engine-calls.js";
 import {
+    emitEngineAuditedStyle,
     emitEngineAuthoredMarkup,
     emitEngineSelectorAlternatives,
     emitEngineColorField,
@@ -42,6 +45,7 @@ import {
 } from "./emit-engine-writes.js";
 
 export {
+    NO_ENGINE_CPP,
     NativeDefinitions,
     type EngineEmission,
     type EngineEmissionOptions,
@@ -89,6 +93,7 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
             emitEngineTaskTexture(options, object, site),
         heldTexture: renderTextureValueCpp,
         styleAttribute: (call) => emitEngineStyleAttribute(options, call),
+        auditedStyle: (call) => emitEngineAuditedStyle(options, call),
         markupQuery: (call) => emitEngineMarkupQuery(options, call),
         authoredMarkup: (call) => emitEngineAuthoredMarkup(options, call),
         selectorAlternatives: (call) =>
@@ -102,6 +107,8 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
             emitEngineValueMethod(options, object, method, args, node),
         partsTexture: (part, node) =>
             emitEnginePartsTexture(options, part, node),
+        renderTargetColorTexture: (target, node) =>
+            emitEngineRenderTargetColorTexture(options, target, node),
         method: (object, method, args, node) =>
             emitEngineMethod(options, object, method, args, node),
     };

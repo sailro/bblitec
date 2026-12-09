@@ -560,6 +560,7 @@ export function shaderThinInstanceLanes(
     meshes: readonly SceneMeshManifest[],
     programs: readonly CompiledShaderProgram[],
     fail: (message: string) => never,
+    unknownThinInstanceMesh = false,
 ): ReadonlyMap<string, boolean> {
     // The pin appends the colour lane for a coloured pool whether or not the
     // source reads it, but a lane the source never reads changes nothing it
@@ -597,7 +598,10 @@ export function shaderThinInstanceLanes(
             // a mesh that may acquire its pool later draws it once it has,
             // and on one that never has a pool its stage cannot compile.
             if (source?.readsLanes) {
-                if (mesh.thinInstances === undefined)
+                if (
+                    mesh.thinInstances === undefined &&
+                    !unknownThinInstanceMesh
+                )
                     fail(
                         `Shader material '${variant}' is drawn on meshes that ` +
                             "disagree about thin instances; its vertex source " +

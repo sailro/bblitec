@@ -443,6 +443,15 @@ export function assetRecord(
  * expression is not a module binding at all, which each caller reads as "not
  * my shape" rather than as an error.
  */
+export function hasExecutedModuleRoot(
+    context: Pick<ExecutedModuleReferenceContext, "options">,
+): boolean {
+    return (
+        enclosingRepositoryRoot(dirname(resolve(context.options.fileName))) !==
+        undefined
+    );
+}
+
 export function executedModuleReference(
     context: ExecutedModuleReferenceContext,
     identifier: ts.Expression,

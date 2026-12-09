@@ -107,7 +107,8 @@ export function supportedUiGridTracks(
     value: string,
     implicit = false,
 ): boolean {
-    if (value.trim().toLowerCase() === "none") return !implicit;
+    const normalized = value.trim().toLowerCase();
+    if (normalized === "none" || normalized === "subgrid") return !implicit;
     const length = new RegExp(
         `^${uiCssLength(["px", "em", "rem", "vw", "vh"])}$`,
     );

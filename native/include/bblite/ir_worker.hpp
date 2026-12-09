@@ -8,6 +8,7 @@
  */
 
 #include <bblite/ir_runtime.hpp>
+#include <bblite/pal_async_engine.hpp>
 #include <bblite/pal_canvas.hpp>
 #include <bblite/pal_worker.hpp>
 
@@ -100,6 +101,7 @@ namespace bbl::ir {
 
 /** A Worker the program holds (`new Worker`), as an engine object. */
 using WorkerRef = std::shared_ptr<pal::Worker>;
+using MessagePortRef = std::shared_ptr<pal::MessagePort>;
 
 /** A worker module's global (`self`), as an engine object: its realm's messaging target. */
 struct WorkerGlobal {
@@ -127,12 +129,19 @@ struct WorkerGlobal {
             throw Unsupported("A transfer list other than an array is not represented.");
         for (const Value& entry : *list) {
             const auto* object = entry.get_if<EngineObject>();
-            const auto* canvas =
-                object ? object->get_if<std::shared_ptr<pal::OffscreenCanvas>>() : nullptr;
-            if (!canvas || !*canvas)
-                throw Unsupported(
-                    "A transfer of other than an OffscreenCanvas is not represented.");
-            transfers.push_back(canvas->get());
+            if (const auto* canvas =
+                    object ? object->get_if<std::shared_ptr<pal::OffscreenCanvas>>() : nullptr;
+                canvas && *canvas) {
+                transfers.push_back(canvas->get());
+                continue;
+            }
+            if (const auto* port = object ? object->get_if<MessagePortRef>() : nullptr;
+                port && *port) {
+                transfers.push_back(port->get());
+                continue;
+            }
+            throw Unsupported(
+                "A transfer of other than an OffscreenCanvas or MessagePort is not represented.");
         }
     }
     try {
@@ -142,19 +151,40 @@ struct WorkerGlobal {
     }
 }
 
-/** `worker.postMessage(message, transfer)`, or the worker global's (`is_worker_global`). */
+/** `worker.postMessage(message, transfer)`, `port.postMessage`, or the worker global's (`is_worker_global`). */
 inline void post_message(const Value& target, const Value& message, const Value& transfer) {
     auto serialized = serialized_message(message, transfer);
-    if (is_worker_global(target))
+    if (is_worker_global(target)) {
         pal::WorkerRealm::current().post_message(std::move(serialized));
-    else
-        unbox_engine<WorkerRef>(target, "a Worker")->post_message(std::move(serialized));
+        return;
+    }
+    if (const auto* object = target.get_if<EngineObject>()) {
+        if (const auto* port = object->get_if<MessagePortRef>(); port && *port) {
+            (*port)->post_message(std::move(serialized));
+            return;
+        }
+    }
+    unbox_engine<WorkerRef>(target, "a Worker")->post_message(std::move(serialized));
 }
 
 /** A message event as the program reads it: its `data`, the message received. */
 [[nodiscard]] inline Value message_event_value(const pal::WorkerMessage& message) {
     static const Shape& shape = Shape::literal({"data"});
     return make_object(shape, {message->data<Value>()});
+}
+
+/** `port.onmessage = listener`: installs or clears the message handler and starts the port. */
+inline void set_message_port_onmessage(const MessagePortRef& port, Value listener) {
+    if (!port)
+        return;
+    if (is_nullish(listener)) {
+        port->set_message_handler({});
+        return;
+    }
+    auto callback = event_reading_listener<pal::WorkerMessage>(
+        std::move(listener),
+        [](const pal::WorkerMessage& message) { return message_event_value(message); });
+    port->set_message_handler(std::move(callback));
 }
 
 /** A worker's error event as the program reads it: its message and location. */

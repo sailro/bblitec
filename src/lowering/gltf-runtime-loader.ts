@@ -559,6 +559,8 @@ ${seed}
         engine, "__root__", Vec3d{0.0, 0.0, 0.0}, Vec4{0.0f, 0.0f, 0.0f, 1.0f},
         Vec3{kRightHanded ? 1.0f : -1.0f, 1.0f, 1.0f});
     engine.transform_nodes[asset.root_node.value].gltf_scaffolding_root = true;
+    if (doc.contains("asset") && doc["asset"].is_object() && doc["asset"].contains("extras"))
+        engine.transform_nodes[asset.root_node.value].gltf_extras_json = doc["asset"]["extras"].dump();
 
     const std::size_t node_count =
         (doc.contains("nodes") && doc["nodes"].is_array()) ? doc["nodes"].size() : 0;
@@ -589,6 +591,8 @@ ${seed}
                      node["scale"][2].get<float>()};
         }
         const TransformNodeHandle tn = create_transform_node(engine, name, t, q, s);
+        if (node.contains("extras"))
+            engine.transform_nodes[tn.value].gltf_extras_json = node["extras"].dump();
         if (node.contains("matrix") && node["matrix"].is_array() && node["matrix"].size() == 16) {
             js::F32Array mat_arr(16);
             for (std::size_t k = 0; k < 16; ++k) {
@@ -821,6 +825,12 @@ ${seed}
             record.runtime_attribute_features = true;
             record.authored_clockwise_front_face = (source_clockwise != mirrored_world);
             record.clockwise_front_face = source_clockwise;
+            if (prim.contains("extras"))
+                record.gltf_extras_json = prim["extras"].dump();
+            else if (mesh_def.contains("extras"))
+                record.gltf_extras_json = mesh_def["extras"].dump();
+            else if (node.contains("extras"))
+                record.gltf_extras_json = node["extras"].dump();
 
             if (!morph_weights.empty()) {
                 record.morph_targets_attached = true;

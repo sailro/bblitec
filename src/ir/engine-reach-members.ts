@@ -179,14 +179,24 @@ import {
 } from "./engine.js";
 import {
     appendedMaterialPlugins,
+    type FoldedMaterialPlugins,
+    foldExecutedMaterialPlugins,
     foldMaterialPluginElements,
     foldMaterialPluginList,
     MATERIAL_PLUGIN_FAMILY_REFUSAL,
+    type MaterialPluginFamily,
     materialPluginFamily,
     materialPluginFold,
     recordMaterialPluginList,
     runTimePluginMembers,
 } from "./material-plugins.js";
+import {
+    runApplicationModel,
+    type ExecutedArgument,
+} from "../compiler/executed-application-function.js";
+import { ktx2Dimensions } from "../compressed-texture-package.js";
+import { glbEmbeddedImages } from "../gltf-document.js";
+import { closedRunContext } from "./shader-builders.js";
 import type {
     IrClass,
     IrExpression,
@@ -761,7 +771,7 @@ function runTimeTexture(
         value === undefined &&
         engineHandleKind(state.checker.getNonNullableType(stored.type)) ===
             "texture" &&
-        !makesOtherTextures(state)
+        (!makesOtherTextures(state) || state.facts.realm)
     );
 }
 
@@ -1152,13 +1162,13 @@ export function store(
         (owner === undefined || owner.kind === "material") &&
         state.guardedSlotStores.has(node)
     ) {
-        if (value?.kind !== "texture")
+        if (value?.kind === "texture") state.boundTextures.add(value);
+        else if (!runTimeTexture(state, value, stored))
             return refuse(
                 node,
                 `A PBR ${name} the engine reach does not know as a texture is not reached yet.`,
             );
         reachFeature(state, "material:pbr", node);
-        state.boundTextures.add(value);
         state.storeSpellings.set(site, {
             kind: STORE_SPELLING_KIND.pbrTexture,
             slot: slotProp.slot,
@@ -1271,12 +1281,23 @@ export function store(
         // What run order knows, else the materials the run may hold
         // (`valueChoices`).
         const materials = value ? [value] : state.walk.valueChoices(stored);
+        const targetProfile =
+            owner.kind === "mesh" ? owner.sceneMeshIndex : undefined;
+        let recordedAny = false;
         for (const material of materials) {
-            if (material?.kind !== "material")
+            if (material?.kind !== "material") {
+                if (state.facts.realm) {
+                    state.sceneManifest.recordUnknownSceneMaterialAssignment(
+                        targetProfile,
+                    );
+                    recordedAny = true;
+                    continue;
+                }
                 return refuse(
                     node,
                     "A mesh material the engine reach does not know.",
                 );
+            }
             recordMeshMaterialStore(
                 { sceneManifest: state.sceneManifest },
                 owner.kind === "mesh"
@@ -1285,11 +1306,17 @@ export function store(
                       ? { possibleSceneMeshProfiles: owner.meshes }
                       : {},
                 material.value,
-                (reason) => refuse(node, reason),
             );
+            recordedAny = true;
         }
-        if (materials.length === 0)
-            refuse(node, "A mesh material the engine reach does not know.");
+        if (!recordedAny) {
+            if (state.facts.realm)
+                state.sceneManifest.recordUnknownSceneMaterialAssignment(
+                    targetProfile,
+                );
+            else
+                refuse(node, "A mesh material the engine reach does not know.");
+        }
     } else if (owner?.kind === "runtime-mesh" && name !== "name")
         refuse(
             node,
@@ -1897,11 +1924,15 @@ export function recordedStore(
             if (value?.kind === "material")
                 state.meshMaterials.set(owner.sceneMeshIndex, value);
         } else {
-            if (state.readMeshMaterials.has(owner.sceneMeshIndex))
+            if (
+                state.readMeshMaterials.has(owner.sceneMeshIndex) &&
+                !state.facts.realm
+            )
                 refuse(
                     stored.node,
                     "A mesh's material, read in run order, stored out of run order too, is not reached yet.",
                 );
+            state.meshMaterials.delete(owner.sceneMeshIndex);
             state.unorderedMeshMaterials.add(owner.sceneMeshIndex);
         }
     }
@@ -2091,6 +2122,162 @@ export function assetRootWrite(
 }
 
 /**
+ * Executes an enclosing MaterialPlugin installer function in a closed
+ * generation realm when static AST folding refuses (e.g. a multi-statement
+ * factory parameterized by packaged GLB JSON and `loadKtx2Texture2D` metadata).
+ */
+function tryFoldExecutedMaterialPlugins(
+    state: ReachState,
+    value: IrExpression & { kind: "assign" },
+    family: MaterialPluginFamily,
+    resolveGlbJson: (expr: IrExpression) =>
+        | {
+              readonly url: string;
+              readonly bytes: Uint8Array;
+              readonly value: unknown;
+          }
+        | undefined,
+): FoldedMaterialPlugins | undefined {
+    // Find the innermost IrFunction containing this `material.plugins = ...` store.
+    const targetFile = value.node.getSourceFile();
+    let enclosing: IrFunction | undefined;
+    for (const fn of state.program.functions) {
+        const decl = fn.declaration;
+        if (decl.getSourceFile() !== targetFile) continue;
+        if (decl.pos <= value.node.pos && value.node.end <= decl.end) {
+            if (
+                !enclosing ||
+                decl.end - decl.pos <
+                    enclosing.declaration.end - enclosing.declaration.pos
+            ) {
+                enclosing = fn;
+            }
+        }
+    }
+    const targetDecl = enclosing?.declaration;
+    if (
+        !enclosing ||
+        !targetDecl ||
+        (!ts.isFunctionDeclaration(targetDecl) &&
+            !ts.isFunctionExpression(targetDecl) &&
+            !ts.isArrowFunction(targetDecl) &&
+            !ts.isMethodDeclaration(targetDecl))
+    )
+        return undefined;
+    // Locate call sites of `enclosing` across the program; require a single
+    // definite call site so the folded WGSL describes every run.
+    const calls: (IrExpression & { kind: "call" })[] = [];
+    for (const fn of state.program.functions) {
+        walkFunction(fn, (expr) => {
+            if (expr.kind === "call" && programCallee(expr) === enclosing) {
+                calls.push(expr);
+            }
+        });
+    }
+    if (calls.length !== 1) return undefined;
+    const call = calls[0]!;
+    const materialCollector: { plugins?: unknown[] } = { plugins: [] };
+    let hasMaterialParam = false;
+    let glbBytes: Uint8Array | undefined;
+    const args: (ExecutedArgument | undefined)[] = [];
+    const standIns = new Map<number, unknown>();
+    for (let i = 0; i < enclosing.parameters.length; i++) {
+        const param = enclosing.parameters[i]!;
+        const arg = call.arguments[i];
+        if (!arg || arg.spread || param.rest) return undefined;
+        const handle = engineHandleKind(param.local.type);
+        if (handle === "engine") {
+            standIns.set(i, {});
+            args.push(undefined);
+            continue;
+        }
+        if (handle === "material") {
+            hasMaterialParam = true;
+            standIns.set(i, materialCollector);
+            args.push(undefined);
+            continue;
+        }
+        if (
+            state.checker.getSignaturesOfType(
+                param.local.type,
+                ts.SignatureKind.Call,
+            ).length > 0
+        ) {
+            standIns.set(i, (name: string) => name);
+            args.push(undefined);
+            continue;
+        }
+        const glb = resolveGlbJson(arg.value);
+        if (glb !== undefined) {
+            glbBytes = glb.bytes;
+            args.push(glb.value as ExecutedArgument);
+            continue;
+        }
+        const known = generationValue(arg.value);
+        if (known !== UNKNOWN_AT_GENERATION) {
+            args.push(known as ExecutedArgument);
+            continue;
+        }
+        return undefined;
+    }
+    if (!hasMaterialParam || !glbBytes) return undefined;
+    const imagesByName = new Map<string, Uint8Array>();
+    for (const image of glbEmbeddedImages(glbBytes)) {
+        if (image.name !== undefined) imagesByName.set(image.name, image.bytes);
+    }
+    const pinnedStandIns = new Map<string, unknown>([
+        [
+            "loadKtx2Texture2D",
+            (_engine: unknown, name: string) => {
+                const bytes = imagesByName.get(name);
+                const dims = bytes ? ktx2Dimensions(bytes) : undefined;
+                if (!dims) {
+                    throw new Error(
+                        `KTX2 image '${name}' is absent from the packaged GLB.`,
+                    );
+                }
+                // Pinned `ktx2-loader.js` uploads KTX2 textures with `invertY: true`.
+                // Return plain data synchronously so the VM realm's `Promise.allSettled`
+                // settles it inside `microtaskMode: "afterEvaluate"`.
+                return {
+                    width: dims.width,
+                    height: dims.height,
+                    invertY: true,
+                };
+            },
+        ],
+        ["markMaterialUboDirty", () => undefined],
+        ["releaseTexture", () => undefined],
+    ]);
+    try {
+        runApplicationModel(
+            {
+                ...closedRunContext(state.checker),
+                model: true,
+                pinnedStandIn: (name) => pinnedStandIns.get(name),
+                standInArguments: standIns,
+            },
+            targetDecl,
+            args,
+            enclosing.name || "MaterialPlugin installer",
+        );
+    } catch {
+        return undefined;
+    }
+    if (
+        !Array.isArray(materialCollector.plugins) ||
+        materialCollector.plugins.length === 0
+    ) {
+        return undefined;
+    }
+    return foldExecutedMaterialPlugins(
+        materialCollector.plugins,
+        value.node,
+        family,
+    );
+}
+
+/**
  * `material.plugins = [...]`: the list folded at generation
  * (`foldMaterialPluginList`, `materialPluginFold`), the records it
  * composes made (`recordMaterialPluginList`), and the store spelled as
@@ -2100,6 +2287,13 @@ export function materialPluginsStore(
     state: ReachState,
     value: IrExpression & { kind: "assign" },
     owner: Reached | undefined,
+    resolveGlbJson?: (expr: IrExpression) =>
+        | {
+              readonly url: string;
+              readonly bytes: Uint8Array;
+              readonly value: unknown;
+          }
+        | undefined,
 ): void {
     const node = value.node;
     if (
@@ -2154,14 +2348,40 @@ export function materialPluginsStore(
             members = runTimePluginMembers(foldedAppended);
         } catch (error) {
             if (error instanceof IrRefusal) {
-                state.storeSpellings.set(value, {
-                    kind: STORE_SPELLING_KIND.materialPlugins,
-                    signature: -1,
-                    members: [],
-                });
-                return;
+                const executed =
+                    resolveGlbJson &&
+                    tryFoldExecutedMaterialPlugins(
+                        state,
+                        value,
+                        family,
+                        resolveGlbJson,
+                    );
+                if (executed) {
+                    const existing =
+                        owner.value.scenePbrMaterialIndex !== undefined
+                            ? (state.sceneManifest.scenePbrMaterials[
+                                  owner.value.scenePbrMaterialIndex
+                              ]?.plugins ?? [])
+                            : [];
+                    plugins = {
+                        manifests: [...existing, ...executed.manifests],
+                        writesUniforms: [
+                            ...existing.map(() => false),
+                            ...executed.writesUniforms,
+                        ],
+                    };
+                    members = runTimePluginMembers(executed);
+                } else {
+                    state.storeSpellings.set(value, {
+                        kind: STORE_SPELLING_KIND.materialPlugins,
+                        signature: -1,
+                        members: [],
+                    });
+                    return;
+                }
+            } else {
+                throw error;
             }
-            throw error;
         }
     } else {
         plugins = foldMaterialPluginList(fold, node.right, family);
@@ -2405,6 +2625,10 @@ export function reachMemberFeature(
         if (row)
             for (const feature of row.features)
                 reachFeature(state, feature, value.node);
+        else if (childKind === "mesh") {
+            reachFeature(state, "mesh:parenting", value.node);
+            reachFeature(state, "mesh:world-matrix-provider", value.node);
+        }
     } else if (meshField?.feature)
         reachFeature(state, meshField.feature, value.node);
     else if (

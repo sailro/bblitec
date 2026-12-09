@@ -3841,6 +3841,107 @@ public:
                             continue;
                         }
 #endif
+                        if (task.kind == FrameTaskKind::msaa_resolve) {
+                            const MsaaResolveTaskOptions& resolve = task.msaa_resolve;
+                            const RenderTargetRecord& src_rec = pal::resolve_render_target(
+                                engine, resolve.source_texture, target_user);
+                            const GpuRenderTarget& src_gpu = pal::resolve_gpu_target(
+                                engine, state.render_targets, resolve.source_texture, target_user);
+                            const auto resolve_timing =
+                                sdl_timed_pass(command, timing_sequence.pass());
+                            if (target_sample_count(state, src_rec) == SDL_GPU_SAMPLECOUNT_1) {
+                                SDL_GPUCopyPass* copy_pass = SDL_BeginGPUCopyPass(command);
+                                SDL_GPUTextureLocation src_loc{};
+                                src_loc.texture = target_texture(resolve.source_texture, false);
+                                SDL_GPUTextureLocation dst_loc{};
+                                dst_loc.texture = target_texture(resolve.output_target, false);
+                                SDL_CopyGPUTextureToTexture(copy_pass, &src_loc, &dst_loc,
+                                                            src_gpu.width, src_gpu.height, 1,
+                                                            false);
+                                SDL_EndGPUCopyPass(copy_pass);
+                            } else {
+                                SDL_GPUColorTargetInfo color_target{};
+                                color_target.texture =
+                                    target_texture(resolve.source_texture, false);
+                                color_target.load_op = SDL_GPU_LOADOP_LOAD;
+                                color_target.store_op = SDL_GPU_STOREOP_RESOLVE_AND_STORE;
+                                color_target.resolve_texture =
+                                    target_texture(resolve.output_target, false);
+                                SdlRenderPass pass{
+                                    SDL_BeginGPURenderPass(command, &color_target, 1, nullptr)};
+                            }
+                            if (resolve.resolve_depth &&
+                                resolve.depth_target.value != invalid_handle) {
+                                if (target_sample_count(state, src_rec) == SDL_GPU_SAMPLECOUNT_1) {
+                                    SDL_GPUCopyPass* copy_pass = SDL_BeginGPUCopyPass(command);
+                                    SDL_GPUTextureLocation src_loc{};
+                                    src_loc.texture = target_texture(resolve.source_texture, true);
+                                    SDL_GPUTextureLocation dst_loc{};
+                                    dst_loc.texture = target_texture(resolve.depth_target, true);
+                                    SDL_CopyGPUTextureToTexture(copy_pass, &src_loc, &dst_loc,
+                                                                src_gpu.width, src_gpu.height, 1,
+                                                                false);
+                                    SDL_EndGPUCopyPass(copy_pass);
+                                }
+#if BBLITE_DEPTH_RESOLVE_TASK
+                                else {
+                                    FrameTaskRecord depth_task{};
+                                    depth_task.kind = FrameTaskKind::depth_resolve;
+                                    depth_task.depth_resolve.name = resolve.name + "-depth";
+                                    depth_task.depth_resolve.named = true;
+                                    depth_task.depth_resolve.source = resolve.source_texture;
+                                    depth_task.depth_resolve.target = resolve.depth_target;
+                                    encode_depth_resolve(state, engine, command, depth_task);
+                                }
+#endif
+                            }
+                            continue;
+                        }
+                        if (task.kind == FrameTaskKind::linear_image_processing) {
+#if BBLITE_RENDERER_TRANSMISSION || BBLITE_RENDERER_VOLUMETRIC_FOG
+                            const RenderTargetHandle linear_handle =
+                                graph_scene.state->linear_scene_tasks &&
+                                        graph_scene.state->linear_scene_tasks->source.value !=
+                                            invalid_handle
+                                    ? graph_scene.state->linear_scene_tasks->source
+                                    : (graph_scene.state->default_render_task_handle.value !=
+                                               invalid_handle
+                                           ? handle_at(
+                                                 engine.frame_tasks,
+                                                 graph_scene.state->default_render_task_handle)
+                                                 .render.target
+                                           : RenderTargetHandle{});
+                            if (linear_handle.value != invalid_handle) {
+                                const GpuRenderTarget& linear_source = pal::resolve_gpu_target(
+                                    engine, state.render_targets, linear_handle, target_user);
+                                create_processed_color(state, swapchain_format, width, height);
+                                auto present_timing =
+                                    sdl_timed_pass(command, timing_sequence.pass());
+                                encode_sdl_image_processing(state, command, graph_scene,
+                                                            linear_source.color);
+                                present_timing.run();
+                                capture_texture = state.processed_color;
+                                SDL_GPUBlitInfo present_blit{};
+                                present_blit.source = SDL_GPUBlitRegion{
+                                    state.processed_color, 0, 0, 0, 0, width, height};
+                                present_blit.destination =
+                                    SDL_GPUBlitRegion{swapchain, 0, 0, 0, 0, width, height};
+                                present_blit.load_op = SDL_GPU_LOADOP_DONT_CARE;
+                                present_blit.flip_mode = SDL_FLIP_NONE;
+                                present_blit.filter = SDL_GPU_FILTER_NEAREST;
+                                SDL_BlitGPUTexture(command, &present_blit);
+                                continue;
+                            }
+#endif
+                            timing_sequence.passless();
+                            continue;
+                        }
+                        if (task.kind == FrameTaskKind::linear_after_opaque ||
+                            task.kind == FrameTaskKind::linear_transparent ||
+                            task.kind == FrameTaskKind::volumetric_fog_dust) {
+                            timing_sequence.passless();
+                            continue;
+                        }
                         const CopyTaskOptions& copy = task.copy;
                         if (frame_options.skip_copy_task(copy)) {
                             timing_sequence.passless();

@@ -19,6 +19,7 @@ interface MeshFeatureBits {
     MSH_RECEIVE_SHADOWS: number;
     MSH_HAS_TANGENTS: number;
     MSH_HAS_SKELETON: number;
+    MSH_HAS_SKELETON_8: number;
     MSH_VAT: number;
     MSH_HAS_MORPH_TARGETS: number;
     MSH_HAS_UV2: number;
@@ -234,4 +235,21 @@ export async function pinnedVatMeshFeatures(
             ? (word & ~bit.MSH_HAS_SKELETON) | bit.MSH_VAT
             : word,
     );
+}
+
+/**
+ * Strips mesh-feature bits that the Standard material pipeline ignores
+ * (`MSH_VAT`, and `MSH_HAS_SKELETON | MSH_HAS_SKELETON_8` when
+ * `enableStandardSkeleton()` was not reached), matching pinned
+ * `standard-renderable.ts`.
+ */
+export async function pinnedStandardMeshFeatures(
+    features: readonly number[],
+    skeletonEnabled: boolean,
+): Promise<number[]> {
+    const bit = await meshFeatureBits();
+    const mask =
+        bit.MSH_VAT |
+        (skeletonEnabled ? 0 : bit.MSH_HAS_SKELETON | bit.MSH_HAS_SKELETON_8);
+    return features.map((word) => word & ~mask);
 }

@@ -1123,6 +1123,12 @@ void set_shader_pixels_texture(
                 if (!stored.source)
                     throw std::runtime_error("Stored render textures require a render-target owner.");
                 set_shader_render_texture(engine, material, slot, stored.source->reference);
+            } else if constexpr (std::is_same_v<T, CsmReceiverTexture>) {
+#if BBLITE_SHADOWS_CSM
+                set_shader_csm_texture(engine, material, slot, stored.generator);
+#else
+                throw std::runtime_error("CSM receiver textures require CSM shadows.");
+#endif
             } else {
                 throw std::runtime_error(
                     "Sprite render textures bind to sprite atlases and renderers, not shader material slots.");

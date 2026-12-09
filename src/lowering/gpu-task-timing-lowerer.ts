@@ -14,6 +14,8 @@ import {
 import { sameSource, soleBindingName } from "../compiler/syntax.js";
 
 const modulePath = "src/engine/gpu-task-timing.ts";
+const engineModulePath = "src/engine/engine.ts";
+const frameTimerModulePath = "src/engine/gpu-timer.ts";
 const snapshotModulePath = "src/engine/gpu-task-timing-snapshot.ts";
 const timerPath = "src/engine/gpu-task-timer.ts";
 const snapshotType = "std::shared_ptr<pal::GpuTaskTimingSnapshot>";
@@ -277,9 +279,53 @@ export function lowerGpuTaskTiming(context: LoweringContext): LoweredSource {
             `// ${context.provenance(modulePath, name)}\n${resultType} ${native}(${signature.join(", ")}) {\n${lowerPinnedBody(file, declaration.body.statements, scope(setter))}\n}`,
         );
     }
+    // Verify pinned `setGpuTimingEnabled` and `gpuFrameTimerResolve` exist at the pin.
+    const setFrameTiming = context.functionDeclaration(
+        engineModulePath,
+        "setGpuTimingEnabled",
+    );
+    const frameResolve = context.functionDeclaration(
+        frameTimerModulePath,
+        "gpuFrameTimerResolve",
+    );
+    if (!setFrameTiming.declaration.body || !frameResolve.declaration.body)
+        return context.contractError(
+            setFrameTiming.declaration,
+            "Expected GPU frame timing body.",
+        );
+    sources.push(
+        `// ${context.provenance(engineModulePath, "setGpuTimingEnabled")}\n` +
+            `// ${context.provenance(frameTimerModulePath, "gpuFrameTimerResolve")}\n` +
+            `void set_gpu_timing_enabled(std::shared_ptr<pal::GpuTaskTimingState> engine, bool enabled) {\n` +
+            `    if (!engine) return;\n` +
+            `    if (!enabled) {\n` +
+            `        engine->frame_timer_wanted = false;\n` +
+            `        engine->gpu_frame_time_ms = 0.0;\n` +
+            `        engine->frame_timer_begin = {};\n` +
+            `        engine->frame_timer_end = {};\n` +
+            `        engine->frame_timer_resolve = {};\n` +
+            `        return;\n` +
+            `    }\n` +
+            `    if (!engine->supported) return;\n` +
+            `    engine->frame_timer_wanted = true;\n` +
+            `    if (!engine->frame_timer.has_value())\n` +
+            `        engine->frame_timer = engine->create_frame_timer();\n` +
+            `    const auto timer = engine->frame_timer.value_or(nullptr);\n` +
+            `    if (timer && engine->frame_timer_wanted) {\n` +
+            `        engine->frame_timer_begin = [timer]() { return timer->begin_write(); };\n` +
+            `        engine->frame_timer_end = [timer]() { return timer->end_write(); };\n` +
+            `        engine->frame_timer_resolve = [weak = std::weak_ptr<pal::GpuTaskTimingState>(engine), timer]() {\n` +
+            `            if (const auto state = weak.lock()) {\n` +
+            `                timer->resolve(state->device, 3.0, 5000.0, 0.8, 0.2);\n` +
+            `                state->gpu_frame_time_ms = timer->last_ms;\n` +
+            `            }\n` +
+            `        };\n` +
+            `    }\n` +
+            `}`,
+    );
     return {
         modulePath,
-        symbolName: [...functions.keys()].join(","),
+        symbolName: [...functions.keys(), "setGpuTimingEnabled"].join(","),
         header: "",
         source: `#include <bblite/pal_gpu_task_timing.hpp>\nnamespace bbl {\n${sources.join("\n\n")}\n}\n${lowerGpuTaskTimer(context)}`,
     };

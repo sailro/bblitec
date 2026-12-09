@@ -28,7 +28,7 @@ import {
 import {
     uiBackgroundLayer,
     uiBackgroundLonghands,
-    uiGradientBackground,
+    uiGradientBackgroundParts,
     uiGradientImageList,
 } from "../ui-gradient-background.js";
 import { uiCssMathRefusal } from "../ui-css-math.js";
@@ -60,6 +60,7 @@ import {
     stripUiCssComments,
     uiCssBlockEnd,
     uiCssSyntaxIndices,
+    uiCssValueTokens,
 } from "../ui-css-syntax.js";
 import {
     parseUiGeneratedContent,
@@ -662,17 +663,40 @@ export class UiStyleLowering {
                     "only nonnegative literal border widths are represented",
                 );
             }
-            if (
-                property === "transform-origin" &&
-                !/^(?:(?:left|center|right|top|bottom)|(?:0|[+-]?\d+(?:\.\d+)?(?:px|em|rem|%))|(?:left|center|right|0|[+-]?\d+(?:\.\d+)?(?:px|em|rem|%))\s+(?:top|center|bottom|0|[+-]?\d+(?:\.\d+)?(?:px|em|rem|%))(?:\s+(?:0|[+-]?\d+(?:\.\d+)?(?:px|em|rem)))?)$/.test(
+            if (property === "transform-origin") {
+                const originTokens = uiCssValueTokens(
                     canonicalUiTransformOrigin(literalValue),
-                )
-            ) {
-                this.uiStyleRefusal(
-                    site,
-                    property,
-                    "only literal horizontal/vertical origins with an optional depth are represented",
                 );
+                const mathToken = /^(?:calc|min|max|clamp)\(.*\)$/i;
+                const lengthOrPercent =
+                    /^(?:0|[+-]?\d+(?:\.\d+)?(?:px|em|rem|%))$/;
+                const depthToken = /^(?:0|[+-]?\d+(?:\.\d+)?(?:px|em|rem))$/;
+                const validOrigin =
+                    originTokens !== undefined &&
+                    originTokens.length >= 1 &&
+                    originTokens.length <= 3 &&
+                    (originTokens.length === 1
+                        ? /^(?:left|center|right|top|bottom)$/.test(
+                              originTokens[0]!,
+                          ) ||
+                          lengthOrPercent.test(originTokens[0]!) ||
+                          mathToken.test(originTokens[0]!)
+                        : (/^(?:left|center|right)$/.test(originTokens[0]!) ||
+                              lengthOrPercent.test(originTokens[0]!) ||
+                              mathToken.test(originTokens[0]!)) &&
+                          (/^(?:top|center|bottom)$/.test(originTokens[1]!) ||
+                              lengthOrPercent.test(originTokens[1]!) ||
+                              mathToken.test(originTokens[1]!)) &&
+                          (originTokens.length < 3 ||
+                              depthToken.test(originTokens[2]!) ||
+                              mathToken.test(originTokens[2]!)));
+                if (!validOrigin) {
+                    this.uiStyleRefusal(
+                        site,
+                        property,
+                        "only literal horizontal/vertical origins with an optional depth are represented",
+                    );
+                }
             }
             if (
                 property === "object-fit" &&
@@ -833,13 +857,6 @@ export class UiStyleLowering {
                     "only vertical or none form-control resizing is represented",
                 );
             if (property === "mix-blend-mode") {
-                if (literalValue !== "difference") {
-                    this.uiStyleRefusal(
-                        site,
-                        property,
-                        "only the reached difference-mode crosshair is accepted as a recorded degradation",
-                    );
-                }
                 this.uiDegradedStyleProperties.add(property);
                 return;
             }
@@ -1396,8 +1413,8 @@ export class UiStyleLowering {
                 (declaration: string, background: string) => {
                     if (!/(?:linear|radial|conic)-gradient\(/i.test(background))
                         return declaration;
-                    const decorators = uiGradientBackground(background);
-                    if (decorators === undefined)
+                    const parts = uiGradientBackgroundParts(background);
+                    if (parts === undefined)
                         return this.uiStyleRefusal(
                             site,
                             "background",
@@ -1405,7 +1422,7 @@ export class UiStyleLowering {
                         );
                     // The layers are the background image the PAL's
                     // background cascade paints, as a longhand's are.
-                    return `${UiStyleLowering.uiShorthandResetStyle("background")}background-color:transparent;background-image:${decorators};`;
+                    return `${UiStyleLowering.uiShorthandResetStyle("background")}background-color:${parts.color ?? "transparent"};background-image:${parts.decorators};`;
                 },
             )
             // A browser background can combine a fallback colour with a
@@ -1577,6 +1594,12 @@ export class UiStyleLowering {
                 literal = "1";
             } else if (property === "transition") {
                 literal = literal.replace(/\btransform\b/g, "bbl-transform");
+            } else if (
+                property === "transform-origin" &&
+                /(?:calc|min|max|clamp)\(/i.test(literal) &&
+                literal.includes("%")
+            ) {
+                nativeProperty = "--bbl-transform-origin";
             } else if (property === "--bbl-outline") {
                 literal = UI_ZERO_LENGTH.test(literal.trim())
                     ? "none"
@@ -1948,6 +1971,50 @@ export class UiStyleLowering {
                             width,
                         ),
                     });
+                    continue;
+                }
+                if (/^@property\b/i.test(header)) {
+                    const propMatch = /^@property\s+(--[A-Za-z0-9_-]+)$/i.exec(
+                        header,
+                    );
+                    if (
+                        !propMatch ||
+                        UiStyleLowering.uiStyleContainsBlock(body)
+                    )
+                        refuseSelector(header);
+                    let initialValue: string | undefined;
+                    UiStyleLowering.forEachUiStyleDeclaration(
+                        body,
+                        (declaration) => {
+                            const trimmed = declaration.trim();
+                            if (!trimmed) return;
+                            const colon = trimmed.indexOf(":");
+                            if (colon < 0) refuseSelector(header);
+                            const desc = trimmed
+                                .slice(0, colon)
+                                .trim()
+                                .toLowerCase();
+                            const val = trimmed.slice(colon + 1).trim();
+                            if (desc === "initial-value") initialValue = val;
+                            else if (desc !== "syntax" && desc !== "inherits")
+                                refuseSelector(header);
+                        },
+                    );
+                    if (initialValue) {
+                        const rootSeq =
+                            parseUiSelectorSequence(":where(:root)");
+                        if (rootSeq)
+                            rules.push({
+                                kind: "sequence",
+                                primary: ":where(:root)",
+                                sequence: rootSeq,
+                                hover: false,
+                                style: `${propMatch![1]!}: ${initialValue};`,
+                                selector: ":where(:root)",
+                                ...inherited,
+                                ...(site ? { site } : {}),
+                            });
+                    }
                     continue;
                 }
                 if (header.startsWith("@")) refuseSelector(header);

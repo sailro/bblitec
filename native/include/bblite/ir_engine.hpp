@@ -47,6 +47,37 @@ namespace bbl::ir {
     return Value(js::Null{});
 }
 
+/** `ExtrasAsMetadata` (`{ gltf: { extras } }`) when a glTF node/mesh carries extras, else undefined. */
+[[nodiscard]] inline Value gltf_metadata_value(const std::optional<std::string>& extras_json) {
+    if (!extras_json)
+        return Value();
+    static const Shape& gltf_shape = Shape::literal({"extras"});
+    static const Shape& metadata_shape = Shape::literal({"gltf"});
+    return make_object(metadata_shape, {make_object(gltf_shape, {json_parse(*extras_json)})});
+}
+
+[[nodiscard]] inline Value mesh_metadata_value(const Engine& engine, MeshHandle mesh) {
+    return gltf_metadata_value(handle_at(engine.meshes, mesh).gltf_extras_json);
+}
+
+[[nodiscard]] inline Value scene_node_metadata_value(const Engine& engine,
+                                                     const SceneNodeHandle& node) {
+    if (const auto* mesh = std::get_if<MeshHandle>(&node))
+        return mesh_metadata_value(engine, *mesh);
+    if (const auto* transform = std::get_if<TransformNodeHandle>(&node))
+        return gltf_metadata_value(handle_at(engine.transform_nodes, *transform).gltf_extras_json);
+    return Value();
+}
+
+[[nodiscard]] inline bool scene_node_has_metadata(const Engine& engine,
+                                                  const SceneNodeHandle& node) {
+    if (const auto* mesh = std::get_if<MeshHandle>(&node))
+        return handle_at(engine.meshes, *mesh).gltf_extras_json.has_value();
+    if (const auto* transform = std::get_if<TransformNodeHandle>(&node))
+        return handle_at(engine.transform_nodes, *transform).gltf_extras_json.has_value();
+    return false;
+}
+
 namespace detail {
 /** A data SpriteAtlas record's `[x, y]` lane pair named `key`. */
 [[nodiscard]] inline Vec2d data_atlas_lanes(const Value& record, std::string_view key,
@@ -392,7 +423,8 @@ namespace detail {
 [[nodiscard]] inline std::optional<Value> loaded_light_get(std::string_view key) {
     if (key == "children")
         return Value(Array<Value>{});
-    if (key == "_gpu" || key == "material" || key == "skeleton")
+    if (key == "_gpu" || key == "material" || key == "skeleton" || key == "thinInstances" ||
+        key == "metadata")
         return Value();
     if (key == "name")
         return Value(std::string());
@@ -445,6 +477,8 @@ namespace detail {
                    : Value();
     if (key == "name")
         return scene_node_name(*engine, *node);
+    if (key == "metadata")
+        return scene_node_metadata_value(*engine, *node);
     // A mesh's thin-instance pool, undefined until `setThinInstances` sets one.
     if (key == "thinInstances") {
         if (!mesh || !handle_at(engine->meshes, *mesh).thin_instances)
@@ -475,26 +509,47 @@ namespace detail {
 [[nodiscard]] inline std::optional<bool> scene_node_has(const EngineObject& object,
                                                         std::string_view key) {
     Engine* engine = reads_engine().try_get();
-    if (engine && object.get_if<LightHandle>())
-        return key == "lightType" ? std::optional<bool>(true) : scene_node_has_key(false, key);
+    if (engine && object.get_if<LightHandle>()) {
+        if (key == "lightType")
+            return true;
+        if (key == "thinInstances" || key == "metadata")
+            return false;
+        return scene_node_has_key(false, key);
+    }
     const auto node = scene_node_of(object);
     if (!engine || !node)
         return std::nullopt;
+    if (key == "metadata")
+        return scene_node_has_metadata(*engine, *node);
+    if (key == "thinInstances") {
+        const auto* mesh = std::get_if<MeshHandle>(&*node);
+        return mesh && handle_at(engine->meshes, *mesh).thin_instances != nullptr;
+    }
     return scene_node_has_key(std::holds_alternative<MeshHandle>(*node), key);
 }
 
 } // namespace detail
 
-/** The engine that dynamic reads answer through, until its scope ends (`install_engine_object_reads`). */
+/**
+ * The engine that dynamic reads answer through (`install_engine_object_reads`).
+ * While the installed engine remains alive (e.g. held by `stored_engine` past a
+ * `try` block or async startup coroutine in a realm app), dynamic reads continue
+ * answering through it; once the engine is destroyed, `WeakEngine` expires
+ * automatically and teardown restores any previous live engine.
+ */
 class EngineObjectReadsScope {
 public:
     explicit EngineObjectReadsScope(Engine& engine) noexcept
-        : previous_(std::exchange(detail::reads_engine(), WeakEngine{engine})) {}
+        : installed_(engine), previous_(std::exchange(detail::reads_engine(), installed_)) {}
     EngineObjectReadsScope(const EngineObjectReadsScope&) = delete;
     EngineObjectReadsScope& operator=(const EngineObjectReadsScope&) = delete;
-    ~EngineObjectReadsScope() { detail::reads_engine() = previous_; }
+    ~EngineObjectReadsScope() {
+        if (!installed_.live() && detail::reads_engine() == installed_)
+            detail::reads_engine() = previous_;
+    }
 
 private:
+    WeakEngine installed_;
     WeakEngine previous_;
 };
 
@@ -591,6 +646,10 @@ struct TextureUvRecord {
 }
 
 [[nodiscard]] inline TextureUvRecord texture_uv_record(SpriteRenderTexture& texture) {
+    return {texture.uv_transform, texture.uv_invert_y};
+}
+
+[[nodiscard]] inline TextureUvRecord texture_uv_record(CsmReceiverTexture& texture) {
     return {texture.uv_transform, texture.uv_invert_y};
 }
 
@@ -898,6 +957,72 @@ inline void set_fog_volume_options_distance_fade(FogVolumeOptions& o, const ir::
     o.distance_fade[1] = ir::unbox<double>(ir::get(v, "1"));
 }
 
+/** Populate `FogVolumeOptions` from a dynamic/spread JS options object at runtime. */
+inline void populate_fog_volume_options_from_value(FogVolumeOptions& o, const ir::Value& b) {
+    if (ir::is_nullish(b))
+        return;
+    auto read_vec3 = [](const ir::Value& v) -> Vec3 {
+        const auto lanes = ir::tuple_numbers(v, 3);
+        return Vec3{static_cast<float>(lanes[0]), static_cast<float>(lanes[1]),
+                    static_cast<float>(lanes[2])};
+    };
+    auto read_color3 = [](const ir::Value& v) -> Color3 {
+        const auto lanes = ir::tuple_numbers(v, 3);
+        return Color3{static_cast<float>(lanes[0]), static_cast<float>(lanes[1]),
+                      static_cast<float>(lanes[2])};
+    };
+    if (const auto v = ir::get(b, "name"); !ir::is_nullish(v))
+        o.name = ir::to_string(v);
+    if (const auto v = ir::get(b, "shape"); !ir::is_nullish(v))
+        o.shape = ir::to_string(v);
+    if (const auto v = ir::get(b, "size"); !ir::is_nullish(v))
+        o.size = read_vec3(v);
+    if (const auto v = ir::get(b, "space"); !ir::is_nullish(v))
+        o.space = ir::to_string(v);
+    if (const auto v = ir::get(b, "enabled"); !ir::is_nullish(v))
+        o.enabled = ir::truthy(v);
+    const auto density = ir::get(b, "density");
+    if (!ir::is_nullish(density))
+        o.density = ir::to_number(density);
+    const auto max_density = ir::get(b, "maxDensity");
+    o.max_density = !ir::is_nullish(max_density) ? ir::to_number(max_density) : o.density;
+    if (const auto v = ir::get(b, "albedo"); !ir::is_nullish(v))
+        o.albedo = read_color3(v);
+    if (const auto v = ir::get(b, "height"); !ir::is_nullish(v))
+        o.height = ir::to_number(v);
+    if (const auto v = ir::get(b, "heightFalloff"); !ir::is_nullish(v))
+        o.height_falloff = ir::to_number(v);
+    if (const auto v = ir::get(b, "edgeFade"); !ir::is_nullish(v))
+        o.edge_fade = ir::to_number(v);
+    if (const auto v = ir::get(b, "blendMode"); !ir::is_nullish(v))
+        o.blend_mode = ir::to_string(v);
+    if (const auto v = ir::get(b, "distanceFade"); !ir::is_nullish(v))
+        set_fog_volume_options_distance_fade(o, v);
+    if (const auto bounds = ir::get(b, "bounds"); !ir::is_nullish(bounds)) {
+        const auto mn = ir::get(bounds, "min");
+        const auto mx = ir::get(bounds, "max");
+        if (!ir::is_nullish(mn) && !ir::is_nullish(mx)) {
+            o.has_bounds = true;
+            o.bounds_min = read_vec3(mn);
+            o.bounds_max = read_vec3(mx);
+        }
+    }
+    if (const auto mask = ir::get(b, "densityMask"); !ir::is_nullish(mask)) {
+        const auto tex = ir::get(mask, "texture");
+        if (!ir::is_nullish(tex)) {
+            o.density_mask_texture = ir::unbox_engine<StoredTexture>(tex, "a Texture3D");
+            if (const auto til = ir::get(mask, "tiling"); !ir::is_nullish(til))
+                o.density_mask_tiling = read_vec3(til);
+            else
+                o.density_mask_tiling = Vec3{1.0f, 1.0f, 1.0f};
+            if (const auto off = ir::get(mask, "offset"); !ir::is_nullish(off))
+                o.density_mask_offset = read_vec3(off);
+            else
+                o.density_mask_offset = Vec3{0.0f, 0.0f, 0.0f};
+        }
+    }
+}
+
 inline void set_fog_volume_options_distance_fade(FogVolumeOptions& o, const js::Array<double>& v) {
     o.has_distance_fade = v.size() >= 2;
     if (o.has_distance_fade) {
@@ -928,5 +1053,108 @@ inline void set_fog_volume_distance_fade(Engine& engine, FogVolumeHandle volume,
         rec.distance_fade[1] = v[1];
     }
 }
+
+namespace ir {
+
+[[nodiscard]] inline Color4 color4_of(const Value& value) {
+    PropertyCache rc, gc, bc, ac;
+    const Value a = get(value, "a", ac);
+    return Color4{
+        static_cast<float>(to_number(get(value, "r", rc))),
+        static_cast<float>(to_number(get(value, "g", gc))),
+        static_cast<float>(to_number(get(value, "b", bc))),
+        a.is<Undefined>() ? 1.0f : static_cast<float>(to_number(a)),
+    };
+}
+
+inline void add_render_task_mesh_options(Engine& engine, TaskHandle task, MeshHandle mesh,
+                                         const Value& options) {
+    if (!is_nullish(options)) {
+        PropertyCache mat_cache;
+        const Value mat = get(options, "material", mat_cache);
+        if (!is_nullish(mat)) {
+            add_render_task_mesh(engine, task, mesh,
+                                 unbox_engine<MaterialHandle>(mat, "a material"), true);
+            return;
+        }
+    }
+    add_render_task_mesh(engine, task, mesh, handle_at(engine.meshes, mesh).material, false);
+}
+
+template <typename WriteFn>
+inline void write_camera_limits_value(const Value& limits, WriteFn&& write_fn) {
+    static constexpr std::array<const char*, 6> names = {
+        "lowerAlphaLimit", "upperAlphaLimit",  "lowerBetaLimit",
+        "upperBetaLimit",  "lowerRadiusLimit", "upperRadiusLimit",
+    };
+    unsigned int present = 0;
+    std::array<std::optional<double>, 6> values{};
+    if (!is_nullish(limits)) {
+        for (std::size_t i = 0; i < names.size(); ++i) {
+            if (has_property(limits, Value(std::string(names[i])))) {
+                present |= (1u << i);
+                PropertyCache cache;
+                const Value v = get(limits, names[i], cache);
+                if (!is_nullish(v))
+                    values[i] = to_number(v);
+            }
+        }
+    }
+    write_fn(present, values);
+}
+
+inline void set_mesh_parent_value(Engine& engine, MeshHandle mesh, const Value& parent) {
+    if (is_nullish(parent)) {
+        set_mesh_parent(engine, mesh, MeshHandle{});
+        return;
+    }
+    if (const auto m = engine_handle_if<MeshHandle>(parent)) {
+        set_mesh_parent(engine, mesh, *m);
+        return;
+    }
+    if (const auto tn = engine_handle_if<TransformNodeHandle>(parent)) {
+        set_mesh_parent(engine, mesh, *tn);
+        return;
+    }
+    if (const auto sn = engine_handle_if<SceneNodeHandle>(parent)) {
+        if (const auto* m = std::get_if<MeshHandle>(&*sn)) {
+            set_mesh_parent(engine, mesh, *m);
+            return;
+        }
+        if (const auto* tn = std::get_if<TransformNodeHandle>(&*sn)) {
+            set_mesh_parent(engine, mesh, *tn);
+            return;
+        }
+    }
+    const void* identity = nullptr;
+    if (const auto* obj = parent.get_if<ObjectRef>())
+        identity = obj->get();
+    set_mesh_world_matrix_provider(
+        engine, mesh, identity,
+        [provider = parent]() -> std::array<float, 16> {
+            PropertyCache wm_cache;
+            const Value wm = get(provider, "worldMatrix", wm_cache);
+            if (const auto* wm_obj = wm.get_if<ObjectRef>()) {
+                if (const auto* typed = detail::typed_numbers_of((*wm_obj)->internal)) {
+                    std::array<float, 16> matrix{};
+                    for (std::size_t i = 0; i < 16; ++i)
+                        matrix[i] = static_cast<float>(
+                            to_number(detail::typed_element(*typed, static_cast<double>(i))));
+                    return matrix;
+                }
+            }
+            std::array<float, 16> matrix{};
+            for (std::size_t i = 0; i < 16; ++i)
+                matrix[i] =
+                    static_cast<float>(to_number(element(wm, Value(static_cast<double>(i)))));
+            return matrix;
+        },
+        [provider = parent]() -> double {
+            PropertyCache ver_cache;
+            return to_number(get(provider, "worldMatrixVersion", ver_cache));
+        });
+}
+
+} // namespace ir
 
 } // namespace bbl

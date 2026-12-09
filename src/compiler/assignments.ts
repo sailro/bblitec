@@ -893,7 +893,6 @@ export function recordMeshMaterialStore(
     context: Pick<LoweringServices, "sceneManifest">,
     target: Pick<Value, "sceneMeshIndex" | "possibleSceneMeshProfiles">,
     material: Value,
-    fail: (reason: string) => never,
 ): void {
     // The pair the caster list resolves against. Upstream reads
     // `mesh.material` when the shadow pass builds, so a scene may
@@ -901,14 +900,6 @@ export function recordMeshMaterialStore(
     // why the mesh's own Value does not carry the graph: this map is
     // the one producer of the pair.
     const meshProfile = target.sceneMeshIndex;
-    if (
-        meshProfile === undefined &&
-        !target.possibleSceneMeshProfiles?.length &&
-        (material.possibleSceneShaderVariants?.length ?? 0) > 1
-    )
-        fail(
-            "A runtime ShaderMaterial choice requires a known mesh composition profile.",
-        );
     if (meshProfile !== undefined)
         recordMeshMaterial(context.sceneManifest, meshProfile, material);
     if (

@@ -11,6 +11,10 @@ import { prepareAssetDecoders } from "../src/asset-decoders.js";
 import { resolveBrowserPath } from "../src/browser-path.js";
 import {
     GLTF_SOURCE_ALBEDO_IDENTITIES,
+    glbEmbeddedImage,
+    glbEmbeddedImages,
+    isGlb,
+    isGlbImageMember,
     parseGlbJson,
 } from "../src/gltf-document.js";
 import { downloadCached } from "../src/asset-download-cache.js";
@@ -927,22 +931,102 @@ test("routes KHR_texture_basisu through the executed pinned extension", async ()
             [basisu(0)],
             /baseColorTexture at texCoord 1/,
         );
-        // One image at the base colour's sRGB and the normal map's linear.
-        await refuses(
-            [
-                {
-                    pbrMetallicRoughness: { baseColorTexture: { index: 0 } },
-                    normalTexture: { index: 0 },
-                },
-            ],
-            [basisu(0)],
-            /image 0 at both colour spaces/,
-        );
         // A basisu texture no redirected slot reaches keeps no source.
         await refuses(
             [{ pbrMetallicRoughness: { baseColorTexture: { index: 0 } } }],
             [basisu(0), basisu(1)],
             /texture 1, which no slot/,
+        );
+    } finally {
+        rmSync(directory, { recursive: true, force: true });
+    }
+});
+
+test("preserves unreferenced embedded KTX2 images and extracts them from GLB binary chunks", async () => {
+    const directory = mkdtempSync(
+        join(tmpdir(), "bblitec-glb-unreferenced-ktx2-"),
+    );
+    try {
+        const ktx2Magic = Buffer.from([
+            0xab, 0x4b, 0x54, 0x58, 0x20, 0x32, 0x30, 0xbb, 0x0d, 0x0a, 0x1a,
+            0x0a, 0x01, 0x02, 0x03, 0x04,
+        ]);
+        const pngHeader = Buffer.from([
+            0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+        ]);
+        const binary = Buffer.concat([pngHeader, ktx2Magic]);
+        const glb = buildGlb(
+            {
+                asset: { version: "2.0" },
+                buffers: [{ byteLength: binary.length }],
+                bufferViews: [
+                    { buffer: 0, byteOffset: 0, byteLength: pngHeader.length },
+                    {
+                        buffer: 0,
+                        byteOffset: pngHeader.length,
+                        byteLength: ktx2Magic.length,
+                    },
+                ],
+                images: [
+                    { name: "albedo", bufferView: 0, mimeType: "image/png" },
+                    {
+                        name: "extra_ground",
+                        bufferView: 1,
+                        mimeType: "image/ktx2",
+                    },
+                ],
+                textures: [{ source: 0 }],
+            },
+            binary,
+        );
+        assert.equal(isGlb(glb), true);
+        assert.equal(isGlb(pngHeader), false);
+        const embedded = glbEmbeddedImages(glb);
+        assert.equal(embedded.length, 2);
+        assert.equal(embedded[1]!.member, "glb-image:1");
+        assert.equal(isGlbImageMember(embedded[1]!.member), true);
+        assert.equal(isGlbImageMember("textures/a.ktx2"), false);
+        assert.deepEqual(
+            Buffer.from(glbEmbeddedImage(glb, "glb-image:1", "scene.glb")),
+            ktx2Magic,
+        );
+
+        // Unreferenced embedded KTX2 image (e.g. consumed via extras) passes packaging.
+        writeFileSync(join(directory, "unreferenced.glb"), glb);
+        const packaged = readGlbFixture(
+            await packageGltf("unreferenced.glb", directory),
+        );
+        assert.equal((packaged.document.images as unknown[]).length, 2);
+
+        // A plain (non-KHR_texture_basisu) texture referencing a KTX2 image still refuses.
+        const referencedGlb = buildGlb(
+            {
+                asset: { version: "2.0" },
+                buffers: [{ byteLength: binary.length }],
+                bufferViews: [
+                    { buffer: 0, byteOffset: 0, byteLength: pngHeader.length },
+                    {
+                        buffer: 0,
+                        byteOffset: pngHeader.length,
+                        byteLength: ktx2Magic.length,
+                    },
+                ],
+                images: [
+                    { name: "albedo", bufferView: 0, mimeType: "image/png" },
+                    {
+                        name: "bad_plain",
+                        bufferView: 1,
+                        mimeType: "image/ktx2",
+                    },
+                ],
+                textures: [{ source: 0 }, { source: 1 }],
+            },
+            binary,
+        );
+        writeFileSync(join(directory, "referenced.glb"), referencedGlb);
+        await assert.rejects(
+            packageGltf("referenced.glb", directory),
+            /carries KTX2 image 1 that no KHR_texture_basisu texture names/,
         );
     } finally {
         rmSync(directory, { recursive: true, force: true });

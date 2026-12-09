@@ -8,12 +8,14 @@ import ts from "typescript";
 import {
     assetPathCpp,
     executedModuleReference,
+    hasExecutedModuleRoot,
     registerUiImageAsset,
 } from "../compiler/assets.js";
 import { storedDiffuseOperand } from "../compiler/assignments.js";
 import { blendStateOf } from "../compiler/blend-state.js";
 import { bakedTextureCreation } from "../compiler/browser-texture-function.js";
 import { recordAt } from "../compiler/record-access.js";
+import { isPinnedType } from "../compiler/data-types.js";
 import { pinnedHandleKind } from "../compiler/data-types/pinned-handles.js";
 import {
     DDS_ENVIRONMENT_OPTION_NAMES,
@@ -79,9 +81,11 @@ import {
     RENDER_TARGET_OPTION_NAMES,
     RENDER_TARGET_OPTIONS_REFUSAL,
     renderTargetColorFormat,
+    renderTargetColorFormatRuntimeCpp,
     renderTargetDepthCompare,
     renderTargetDepthFormat,
     renderTargetOptionsCpp,
+    renderTargetSamplesRuntimeCpp,
 } from "../compiler/render-target-options.js";
 import { SceneManifestRecorder } from "../compiler/scene-manifest.js";
 import {
@@ -230,6 +234,7 @@ import {
     generationDocument,
     generationValue,
     type GenerationValue,
+    isGenerationList,
     isGenerationRecord,
     isReadOnlyLiteral,
     knownOptionRecord,
@@ -257,12 +262,14 @@ import {
 } from "./material-plugins.js";
 import type { IrBlock, IrExpression, IrLocal, IrStatement } from "./model.js";
 import { refuse } from "./refusal.js";
-import { liftedUniformName } from "./shader-builders.js";
+import { closedGenerationValue, liftedUniformName } from "./shader-builders.js";
 import { walker } from "./walk.js";
 
 /** A typed uniform of a shader material whose default only the run knows (`sceneShaderMaterial`). */
 export interface RuntimeShaderDefault {
     readonly index: number;
+    /** When set, `index` names a spread element whose runtime list holds the uniform at `spreadIndex`. */
+    readonly spreadIndex?: number;
     readonly name: string;
     readonly components: number;
     readonly lifted: boolean;
@@ -275,10 +282,37 @@ export interface RuntimeShaderDefault {
  * buffers, an explicit blend) refuse.
  */
 
+/** Whether evaluating `expression` reads any property whose type declares a getter, or an element / super property. */
+function mayInvokeGetter(
+    checker: ts.TypeChecker,
+    expression: IrExpression,
+): boolean {
+    let getter = false;
+    walker((value) => {
+        if (getter) return;
+        if (value.kind === "element" || value.kind === "super-property") {
+            getter = true;
+            return;
+        }
+        if (value.kind === "property") {
+            const owner = checker.getNonNullableType(value.object.type);
+            const symbol = checker.getPropertyOfType(owner, value.name);
+            if (
+                !symbol ||
+                symbol.declarations?.some(ts.isGetAccessorDeclaration)
+            )
+                getter = true;
+        }
+    }).expression(expression);
+    return getter;
+}
+
 export function sceneShaderMaterial(
     sceneManifest: SceneManifestRecorder,
     value: IrExpression,
     reads: boolean,
+    checker: ts.TypeChecker,
+    call?: IrExpression,
 ): {
     readonly name: string;
     readonly id: number;
@@ -291,36 +325,45 @@ export function sceneShaderMaterial(
     readonly runtimeDefaults: readonly RuntimeShaderDefault[];
 } {
     const site = value.node;
-    const object = unview(value);
-    if (object.kind !== "object")
+    const rawOptions = unview(value);
+    const optionsSource =
+        rawOptions.kind === "local" && !rawOptions.local.reassigned
+            ? ((call ? callSiteArgument(call, rawOptions.local) : undefined) ??
+              localInitializer(rawOptions.local) ??
+              value)
+            : value;
+    const fields = objectFields(optionsSource);
+    if (!fields)
         return refuse(
             site,
             "createShaderMaterial's options are an object literal here.",
         );
     const fail = (message: string): never => refuse(site, message);
     const known: Record<string, GenerationValue> = {};
-    /** The uniforms literal's entries whose `defaultValue` only the run knows. */
-    const runtimeDefaultEntries = new Set<number>();
+    /** The uniforms literal's entries whose `defaultValue` only the run knows (flattened index -> original element location). */
+    const runtimeDefaultEntries = new Map<
+        number,
+        { readonly index: number; readonly spreadIndex?: number }
+    >();
     /** Those of them that are a lifted uniform's value (`liftedUniformName`). */
     const liftedEntries = new Set<number>();
-    for (const [index, field] of object.layout.fields.entries()) {
-        const part = object.fields[index];
-        if (!part) continue;
-        if (!SHADER_MATERIAL_OPTIONS_REACHED.includes(field.name))
-            fail(`createShaderMaterial's '${field.name}' is not reached yet.`);
+    for (const [fieldName, part] of fields) {
+        if (!SHADER_MATERIAL_OPTIONS_REACHED.includes(fieldName))
+            fail(`createShaderMaterial's '${fieldName}' is not reached yet.`);
         const uniforms =
-            field.name === "uniforms"
+            fieldName === "uniforms"
                 ? runtimeDefaultUniforms(
                       part,
                       runtimeDefaultEntries,
                       liftedEntries,
+                      checker,
                   )
                 : undefined;
         if (uniforms) {
-            known[field.name] = uniforms;
+            known[fieldName] = uniforms;
             continue;
         }
-        const knownPart = generationValue(part);
+        const knownPart = closedGenerationValue(part, checker);
         // The pin carries a name onto the material without reading it
         // back: one generation does not know names the program by its
         // position (`reachSceneShaderProgram`), its evaluation, which the
@@ -328,16 +371,17 @@ export function sceneShaderMaterial(
         // accessors).
         if (
             knownPart === UNKNOWN_AT_GENERATION &&
-            field.name === "name" &&
-            !hasEffects(part, reads)
+            fieldName === "name" &&
+            !hasEffects(part, false) &&
+            (!reads || !mayInvokeGetter(checker, part))
         )
             continue;
         if (knownPart === UNKNOWN_AT_GENERATION)
             return refuse(
                 part.node,
-                `createShaderMaterial's ${field.name} is not a value generation knows here.`,
+                `createShaderMaterial's ${fieldName} is not a value generation knows here.`,
             );
-        known[field.name] = knownPart;
+        known[fieldName] = knownPart;
     }
     const text = (name: string): string | undefined => {
         const field = known[name];
@@ -390,7 +434,8 @@ export function sceneShaderMaterial(
         );
         if (typeof name !== "string" || typeof type !== "string")
             return fail("Typed shader uniforms require name and type.");
-        const runtimeDefault = runtimeDefaultEntries.has(index);
+        const runtimeLocation = runtimeDefaultEntries.get(index);
+        const runtimeDefault = runtimeLocation !== undefined;
         const { signature, components } = typedShaderUniform(
             name,
             type,
@@ -399,7 +444,10 @@ export function sceneShaderMaterial(
         );
         if (runtimeDefault)
             runtimeDefaults.push({
-                index,
+                index: runtimeLocation.index,
+                ...(runtimeLocation.spreadIndex !== undefined
+                    ? { spreadIndex: runtimeLocation.spreadIndex }
+                    : {}),
                 name,
                 components,
                 lifted: liftedEntries.has(index),
@@ -529,7 +577,11 @@ export function sceneShaderMaterial(
             return { name, value: define };
         }),
     );
-    const needAlphaBlending = flag("needAlphaBlending", false);
+    const blend =
+        known.blend !== undefined
+            ? knownBlendState(known.blend, fail)
+            : undefined;
+    const needAlphaBlending = flag("needAlphaBlending", blend !== undefined);
     const blendMode = text("blendMode") ?? "alpha";
     if (blendMode !== "alpha" && blendMode !== "additive")
         fail(
@@ -573,6 +625,7 @@ export function sceneShaderMaterial(
             defines,
             needAlphaBlending,
             blendMode: blendMode === "additive" ? "additive" : "alpha",
+            ...(blend ? { blend } : {}),
             needAlphaTesting: flag("needAlphaTesting", false),
             backFaceCulling: flag("backFaceCulling", true),
             depthWrite: flag("depthWrite", !needAlphaBlending),
@@ -601,6 +654,80 @@ export function sceneShaderMaterial(
 }
 
 /**
+ * Resolve a spread expression inside a `uniforms` literal to the array literal
+ * it returns, unwrapping non-reassigned locals, known conditionals, and simple
+ * zero-argument helper calls (e.g. `...elevationUniformDecls()`).
+ */
+function spreadUniformArray(
+    value: IrExpression,
+    checker: ts.TypeChecker,
+    depth = 0,
+): (IrExpression & { kind: "array" }) | undefined {
+    if (depth > 4) return undefined;
+    const node = unview(value);
+    if (node.kind === "array") return node;
+    if (node.kind === "local" && !node.local.reassigned) {
+        const init = localInitializer(node.local);
+        return init ? spreadUniformArray(init, checker, depth + 1) : undefined;
+    }
+    if (node.kind === "conditional") {
+        const test = closedGenerationValue(node.test, checker);
+        if (test === UNKNOWN_AT_GENERATION) return undefined;
+        return spreadUniformArray(
+            test ? node.then : node.otherwise,
+            checker,
+            depth + 1,
+        );
+    }
+    if (node.kind === "call") {
+        const called = programCallee(node);
+        const last = called?.body.statements.at(-1);
+        let returns = 0;
+        if (called)
+            walker(
+                () => undefined,
+                (statement) => {
+                    if (statement.kind === "return") returns++;
+                },
+            ).block(called.body);
+        if (
+            called &&
+            !called.generator &&
+            !called.async &&
+            returns === 1 &&
+            last?.kind === "return" &&
+            last.value
+        )
+            return spreadUniformArray(last.value, checker, depth + 1);
+    }
+    return undefined;
+}
+
+/**
+ * Extract a typed uniform descriptor whose `defaultValue` is runtime-only
+ * while all other fields (`name`, `type`) are known at generation.
+ */
+function runtimeDefaultUniformObject(
+    expression: IrExpression,
+    checker: ts.TypeChecker,
+): Record<string, GenerationValue> | undefined {
+    const entry = unview(expression);
+    if (entry.kind !== "object") return undefined;
+    const fields: Record<string, GenerationValue> = {};
+    for (const [at, field] of entry.layout.fields.entries()) {
+        const part = entry.fields[at];
+        if (!part) continue;
+        if (field.name === "defaultValue") continue;
+        const val = closedGenerationValue(part, checker);
+        if (val === UNKNOWN_AT_GENERATION) return undefined;
+        fields[field.name] = val;
+    }
+    if (!entry.layout.fields.some((field) => field.name === "defaultValue"))
+        return undefined;
+    return fields;
+}
+
+/**
  * A `uniforms` array literal generation knows but for typed entries'
  * `defaultValue`, which the run gives (each index added to `runtime`):
  * its entries, those typed ones without their default; undefined when
@@ -608,44 +735,72 @@ export function sceneShaderMaterial(
  */
 function runtimeDefaultUniforms(
     value: IrExpression,
-    runtime: Set<number>,
+    runtime: Map<
+        number,
+        { readonly index: number; readonly spreadIndex?: number }
+    >,
     lifted: Set<number>,
+    checker: ts.TypeChecker,
 ): GenerationValue | undefined {
     const list = unview(value);
     if (
         list.kind !== "array" ||
-        list.elements.some((element) => element.spread) ||
-        generationValue(list) !== UNKNOWN_AT_GENERATION
+        closedGenerationValue(list, checker) !== UNKNOWN_AT_GENERATION
     )
         return undefined;
     const entries: GenerationValue[] = [];
-    for (const [index, element] of list.elements.entries()) {
-        const known = generationValue(element.value);
+    for (const [originalIndex, element] of list.elements.entries()) {
+        if (element.spread) {
+            const spread = closedGenerationValue(element.value, checker);
+            if (isGenerationList(spread)) {
+                entries.push(...spread);
+                continue;
+            }
+            const spreadArray = spreadUniformArray(element.value, checker);
+            if (!spreadArray) return undefined;
+            for (const [
+                innerIndex,
+                innerElement,
+            ] of spreadArray.elements.entries()) {
+                if (innerElement.spread) return undefined;
+                const innerKnown = closedGenerationValue(
+                    innerElement.value,
+                    checker,
+                );
+                if (innerKnown !== UNKNOWN_AT_GENERATION) {
+                    entries.push(innerKnown);
+                    continue;
+                }
+                const fields = runtimeDefaultUniformObject(
+                    innerElement.value,
+                    checker,
+                );
+                if (!fields) return undefined;
+                const flatIndex = entries.length;
+                runtime.set(flatIndex, {
+                    index: originalIndex,
+                    spreadIndex: innerIndex,
+                });
+                entries.push(fields);
+            }
+            continue;
+        }
+        const known = closedGenerationValue(element.value, checker);
         if (known !== UNKNOWN_AT_GENERATION) {
             entries.push(known);
             continue;
         }
+        const flatIndex = entries.length;
         const liftedName = liftedUniformName(element.value);
         if (liftedName !== undefined) {
-            runtime.add(index);
-            lifted.add(index);
+            runtime.set(flatIndex, { index: originalIndex });
+            lifted.add(flatIndex);
             entries.push({ name: liftedName, type: "f32" });
             continue;
         }
-        const entry = unview(element.value);
-        if (entry.kind !== "object") return undefined;
-        const fields: Record<string, GenerationValue> = {};
-        for (const [at, field] of entry.layout.fields.entries()) {
-            const part = entry.fields[at];
-            if (!part) continue;
-            if (field.name === "defaultValue") continue;
-            const value = generationValue(part);
-            if (value === UNKNOWN_AT_GENERATION) return undefined;
-            fields[field.name] = value;
-        }
-        if (!entry.layout.fields.some((field) => field.name === "defaultValue"))
-            return undefined;
-        runtime.add(index);
+        const fields = runtimeDefaultUniformObject(element.value, checker);
+        if (!fields) return undefined;
+        runtime.set(flatIndex, { index: originalIndex });
         entries.push(fields);
     }
     return entries;
@@ -687,18 +842,58 @@ export function selectedMaterial(
  * knows (`effectWrapperRecord`, `effectBindings`); an explicit blend and a
  * custom vertex stage refuse.
  */
-export function effectWrapperDescriptor(value: IrExpression) {
+export function effectWrapperDescriptor(
+    value: IrExpression,
+    checker: ts.TypeChecker,
+) {
     const site = value.node;
     const fail = (message: string): never => refuse(site, message);
-    const known = knownOptionRecord(
-        generationValue(value),
-        ["name", "fragmentWGSL", "bindings", "blend"],
-        () =>
-            fail(
+    const allowed = ["name", "fragmentWGSL", "bindings", "blend"] as const;
+    let known: Record<string, GenerationValue>;
+    const whole = closedGenerationValue(value, checker);
+    if (isGenerationRecord(whole)) {
+        known = knownOptionRecord(
+            whole,
+            allowed,
+            () =>
+                fail(
+                    "createEffectWrapper's descriptor is not an object generation knows here.",
+                ),
+            (name) =>
+                fail(`createEffectWrapper's '${name}' is not reached yet.`),
+        );
+    } else {
+        const raw = unview(value);
+        const source =
+            raw.kind === "local" && !raw.local.reassigned
+                ? (localInitializer(raw.local) ?? value)
+                : value;
+        const fields = objectFields(source);
+        if (!fields)
+            return fail(
                 "createEffectWrapper's descriptor is not an object generation knows here.",
-            ),
-        (name) => fail(`createEffectWrapper's '${name}' is not reached yet.`),
-    );
+            );
+        known = {};
+        for (const [fieldName, part] of fields) {
+            if (!allowed.includes(fieldName as (typeof allowed)[number]))
+                fail(
+                    `createEffectWrapper's '${fieldName}' is not reached yet.`,
+                );
+            const knownPart = closedGenerationValue(part, checker);
+            if (
+                knownPart === UNKNOWN_AT_GENERATION &&
+                fieldName === "name" &&
+                !hasEffects(part, false)
+            )
+                continue;
+            if (knownPart === UNKNOWN_AT_GENERATION)
+                return refuse(
+                    part.node,
+                    `createEffectWrapper's ${fieldName} is not a value generation knows here.`,
+                );
+            known[fieldName] = knownPart;
+        }
+    }
     const { name, fragmentWGSL } = known;
     const bindings = knownList(known.bindings ?? []);
     if (name !== undefined && typeof name !== "string")
@@ -983,6 +1178,16 @@ export function sceneDefaultRenderTask(
 ): boolean | undefined {
     if (!options) return true;
     const object = unview(options);
+    if (object.kind === "constant" && object.value === undefined) return true;
+    if (object.kind === "local" && !object.local.reassigned) {
+        const init = localInitializer(object.local);
+        if (init) return sceneDefaultRenderTask(init);
+    }
+    if (object.kind === "conditional") {
+        const left = sceneDefaultRenderTask(object.then);
+        const right = sceneDefaultRenderTask(object.otherwise);
+        return left !== undefined && left === right ? left : undefined;
+    }
     if (object.kind !== "object")
         return refuse(
             options.node,
@@ -1058,6 +1263,10 @@ export function reachedTaskDescriptor(
                       value.node,
                       `A frame-graph task's ${name} is a string generation knows here.`,
                   );
+        },
+        generationString: (name) => {
+            const text = known(name).known;
+            return typeof text === "string" ? text : undefined;
         },
         knownNumber: (name, label) => {
             const { value, known: number } = known(name);
@@ -1902,8 +2111,46 @@ export function uniformSlotWrite(
                 lanes ?? null,
                 typedLanes,
             ),
-            (engine, [target, , value]) =>
-                shaderUniformSlotWriteCpp(
+            (engine, [target, , value]) => {
+                if (
+                    !lanes &&
+                    value &&
+                    slot.count > 1 &&
+                    !value.elements?.() &&
+                    (!typedLanes || !value.lanes)
+                ) {
+                    const fallback = value.lanes?.(slot.count) ?? undefined;
+                    if (fallback) {
+                        return shaderUniformSlotWriteCpp(
+                            engine,
+                            target?.cpp ?? "",
+                            sceneMaterialSlot,
+                            slot.offset,
+                            fallback.map(
+                                (lane) => `static_cast<float>(${lane})`,
+                            ),
+                        );
+                    }
+                    const listCpp =
+                        value.numberList?.(slot.count) ??
+                        (value.boxed
+                            ? `bbl::ir::number_list(${value.boxed()}, ${slot.count}, "a ${slot.count}-lane shader uniform")`
+                            : undefined);
+                    if (listCpp) {
+                        const laneExprs = Array.from(
+                            { length: slot.count },
+                            (_, i) => `static_cast<float>(_bbl_u[${i}])`,
+                        );
+                        return `[&](const auto& _bbl_u) { ${shaderUniformSlotWriteCpp(
+                            engine,
+                            target?.cpp ?? "",
+                            sceneMaterialSlot,
+                            slot.offset,
+                            laneExprs,
+                        )}; }(${listCpp})`;
+                    }
+                }
+                return shaderUniformSlotWriteCpp(
                     engine,
                     target?.cpp ?? "",
                     sceneMaterialSlot,
@@ -1919,7 +2166,8 @@ export function uniformSlotWrite(
                                   ).map((lane) => `static_cast<float>(${lane})`)
                                 : uniformComponentsFromBag(value, slot.count)
                             : refuse(call.node, `${setter} takes a value.`)),
-                ),
+                );
+            },
         ),
     );
 }
@@ -1973,15 +2221,24 @@ export function textureSlotWrite(
 export function pixelsTexture(
     state: ReachState,
     call: IrExpression,
+    volume = false,
 ): PixelsTextureSource | undefined {
+    const opName = volume
+        ? "createTexture3DFromPixels"
+        : "createTexture2DFromPixels";
     const pixels = argument(call, 1);
-    if (!pixels)
-        return refuse(call.node, "createTexture2DFromPixels takes its pixels.");
+    if (!pixels) return refuse(call.node, `${opName} takes its pixels.`);
     const produced = unview(pixels);
-    // A zero-argument producer generation runs; one taking arguments
-    // runs with the program, as its run-time pixels.
+    const isRuntimePixels =
+        libraryName(state.checker.getNonNullableType(pixels.type)) ===
+        "Uint8Array";
+    // A zero-argument producer generation runs when the program lies inside
+    // the repository; otherwise, or when taking arguments, a Uint8Array
+    // producer runs with the program as its run-time pixels.
     const reference =
-        produced.kind === "call" && produced.arguments.length === 0
+        produced.kind === "call" &&
+        produced.arguments.length === 0 &&
+        (hasExecutedModuleRoot(state.moduleReferences) || !isRuntimePixels)
             ? executedModule(state, produced)
             : undefined;
     // A baked producer's source and the size generation knows, which a
@@ -2001,7 +2258,7 @@ export function pixelsTexture(
     )
         refuse(
             pixels.node,
-            "createTexture2DFromPixels takes a scene module's pixel producer generation runs or a Uint8Array.",
+            `${opName} takes a scene module's pixel producer generation runs or a Uint8Array.`,
         );
     const [width, height] = [2, 3].map((index) => {
         const size = argument(call, index);
@@ -2019,13 +2276,13 @@ export function pixelsTexture(
                   options: named,
               }
             : undefined;
-    const options = argument(call, 4);
+    const options = argument(call, volume ? 5 : 4);
     if (!options) return source({});
     const known = generationValue(options);
     if (known === null || typeof known !== "object" || Array.isArray(known))
         return refuse(
             options.node,
-            "createTexture2DFromPixels's options are not an object generation knows here.",
+            `${opName}'s options are not an object generation knows here.`,
         );
     const fail = (message: string): never => refuse(options.node, message);
     const named = pixelsTextureNamedOptions(
@@ -2039,7 +2296,7 @@ export function pixelsTexture(
                 ] as const,
         ),
         fail,
-        "createTexture2DFromPixels",
+        opName,
     );
     state.prepared.set(options, pixelsTextureOptionsCpp(named, fail));
     return source(named);
@@ -2206,7 +2463,11 @@ export function renderTextureSlot(
 ): void {
     slotTarget(state, value);
     const texture = taskTexture(state, value);
-    if (!texture && pinnedHandleKind(value.type) !== "render-target")
+    if (
+        !texture &&
+        pinnedHandleKind(state.checker.getNonNullableType(value.type)) !==
+            "render-target"
+    )
         refuse(
             value.node,
             `${describe} is a render target or a texture a task publishes here.`,
@@ -2230,7 +2491,8 @@ export function renderTargetSlot(
 ): void {
     slotTarget(state, value);
     if (
-        pinnedHandleKind(value.type) !== "render-target" ||
+        pinnedHandleKind(state.checker.getNonNullableType(value.type)) !==
+            "render-target" ||
         taskTexture(state, value)
     )
         refuse(value.node, `${describe} is a render target.`);
@@ -2262,16 +2524,23 @@ export function namedTargets(
  * extents or the engine's surface, and a sample count of 1 or 4 generation knows, a colour format
  * named or the engine's own (`engine.format`), a depth format.
  */
+export interface RenderTargetRuntimeSpellings {
+    readonly extent?: (name: "width" | "height") => string;
+    readonly samples?: () => string;
+    readonly colorFormat?: () => string;
+}
+
 export function renderTargetDescriptor(
     state: ReachState,
     bag: IrExpression,
-    runTimeExtent?: (name: "width" | "height") => string,
+    runTime?: RenderTargetRuntimeSpellings,
     mipmapped = false,
 ): {
     cpp: string;
     signature: RenderTargetSignature;
     surfaceSized: boolean;
     runTimeSized: boolean;
+    runTimeDynamic: boolean;
 } {
     const object = unview(bag);
     if (object.kind !== "object")
@@ -2307,7 +2576,24 @@ export function renderTargetDescriptor(
             clear.node,
             "Render targets require the pinned default depthClearValue.",
         );
-    const count = knownSampleCount(state, field("samples"), bag.node);
+    const samplesField = field("samples");
+    const samplesKnown = samplesField
+        ? generationValue(samplesField)
+        : undefined;
+    let runTimeDynamic = false;
+    let count: 1 | 4 = 1;
+    let samplesCpp: string;
+    if (
+        samplesField &&
+        samplesKnown === UNKNOWN_AT_GENERATION &&
+        runTime?.samples
+    ) {
+        runTimeDynamic = true;
+        samplesCpp = runTime.samples();
+    } else {
+        count = knownSampleCount(state, samplesField, bag.node);
+        samplesCpp = `${count}u`;
+    }
     const size = field("size");
     const sized = size && unview(size);
     const fixed =
@@ -2317,12 +2603,38 @@ export function renderTargetDescriptor(
         );
     // The engine itself sizes a target to its surface: no extents of
     // its own.
+    const isSurfaceMember = (member: ts.Type): boolean => {
+        if (
+            pinnedHandleKind(member) === "engine" ||
+            isPinnedType(member, ["SurfaceContext"])
+        )
+            return true;
+        const surfaceProp = state.checker.getPropertyOfType(member, "surface");
+        if (!surfaceProp) return false;
+        const propType = state.checker.getNonNullableType(
+            state.checker.getTypeOfSymbolAtLocation(surfaceProp, bag.node),
+        );
+        return (
+            pinnedHandleKind(propType) === "engine" ||
+            isPinnedType(propType, ["SurfaceContext"])
+        );
+    };
     const surfaceSized =
         sized !== undefined &&
         ((sized.kind === "local" &&
             state.values.get(sized.local)?.kind === "engine") ||
-            pinnedHandleKind(sized.type) === "engine");
+            state.walk.runtimeValue(sized)?.kind === "engine" ||
+            state.walk.runtimeValue(sized)?.kind === "surface" ||
+            (() => {
+                const nonNull = state.checker.getNonNullableType(sized.type);
+                const members = nonNull.isUnion() ? nonNull.types : [nonNull];
+                return members.length > 0 && members.every(isSurfaceMember);
+            })());
     let runTimeSized = false;
+    const sizeType =
+        sized && !surfaceSized
+            ? state.checker.getNonNullableType(sized.type)
+            : undefined;
     const extent = (name: "width" | "height"): string => {
         if (surfaceSized) return "0u";
         const lane = fixed && size ? objectField(size, name) : undefined;
@@ -2330,11 +2642,31 @@ export function renderTargetDescriptor(
         if (
             lane &&
             value === UNKNOWN_AT_GENERATION &&
-            runTimeExtent &&
+            runTime?.extent &&
             holdsOnly(lane.type, ["number"])
         ) {
             runTimeSized = true;
-            return runTimeExtent(name);
+            return runTime.extent(name);
+        }
+        if (
+            !lane &&
+            size &&
+            runTime?.extent &&
+            sizeType &&
+            (sizeType.isUnion() ? sizeType.types : [sizeType]).some(
+                (member) =>
+                    state.checker.getPropertyOfType(member, name) !==
+                        undefined ||
+                    state.checker.getPropertyOfType(member, "canvas") !==
+                        undefined ||
+                    state.checker.getPropertyOfType(member, "surface") !==
+                        undefined ||
+                    pinnedHandleKind(member) === "engine" ||
+                    isPinnedType(member, ["SurfaceContext"]),
+            )
+        ) {
+            runTimeSized = true;
+            return runTime.extent(name);
         }
         if (
             typeof value !== "number" ||
@@ -2358,12 +2690,32 @@ export function renderTargetDescriptor(
         owner !== undefined &&
         ((owner.kind === "local" &&
             state.values.get(owner.local)?.kind === "engine") ||
+            state.walk.runtimeValue(owner)?.kind === "engine" ||
             pinnedHandleKind(owner.type) === "engine");
-    const color = format && !surfaceFormat ? text("format") : undefined;
+    let colorFormatCpp: string | undefined;
+    if (format && !surfaceFormat) {
+        const formatKnown = generationValue(format);
+        if (typeof formatKnown === "string") {
+            colorFormatCpp = tableEntry(
+                tables,
+                renderTargetColorFormat,
+                formatKnown,
+                format.node,
+            );
+        } else if (runTime?.colorFormat) {
+            runTimeDynamic = true;
+            colorFormatCpp = runTime.colorFormat();
+        } else {
+            refuse(
+                format.node,
+                "A render target's format is a string generation knows here.",
+            );
+        }
+    }
     const depth = text("dFormat");
     return {
         cpp: renderTargetOptionsCpp({
-            samples: `${count}u`,
+            samples: samplesCpp,
             hasColor: format !== undefined,
             hasDepth: depth !== undefined,
             width: extent("width"),
@@ -2376,14 +2728,7 @@ export function renderTargetDescriptor(
                     compare.key,
                     compare.node,
                 ),
-            colorFormat:
-                color &&
-                tableEntry(
-                    tables,
-                    renderTargetColorFormat,
-                    color.key,
-                    color.node,
-                ),
+            colorFormat: colorFormatCpp,
             depthFormat:
                 depth &&
                 tableEntry(
@@ -2400,10 +2745,13 @@ export function renderTargetDescriptor(
             samples: count,
         },
         surfaceSized,
-        // Read after \`cpp\` spelled the extents.
+        // Read after `cpp` spelled the extents.
         runTimeSized,
+        runTimeDynamic: runTimeDynamic || runTimeSized,
     };
 }
+
+export { renderTargetColorFormatRuntimeCpp, renderTargetSamplesRuntimeCpp };
 
 /**
  * A post-process pass or composite of the pin's effect tables
@@ -2433,6 +2781,14 @@ export function postProcessCall(
             if (f && generationValue(f) === UNKNOWN_AT_GENERATION) {
                 runtimeCompositeScalars.add(key);
             }
+        }
+    }
+    let runtimeTaaFactor = false;
+    if (name === "createTaaPostProcessTask") {
+        const f = objectField(options, "factor");
+        if (f && generationValue(f) === UNKNOWN_AT_GENERATION) {
+            runtimeCompositeScalars.add("factor");
+            runtimeTaaFactor = true;
         }
     }
     const descriptor = reachedTaskDescriptor(
@@ -2480,7 +2836,11 @@ export function postProcessCall(
         name,
         state.sceneManifest.postProcessComposites.length,
     );
-    state.sceneManifest.recordPostProcessComposite(decided.manifest, call.node);
+    state.sceneManifest.recordPostProcessComposite(
+        decided.manifest,
+        call.node,
+        state.facts.realm,
+    );
     const runtimeAccessors =
         runtimeCompositeScalars.size > 0
             ? compositeScalarAccessors(name, [...runtimeCompositeScalars])
@@ -2506,7 +2866,8 @@ export function postProcessCall(
                     decided.manifest.compositeIndex,
                     decided.cpp(spellings(operands)),
                 );
-                if (runtimeAccessors.length === 0) return createCpp;
+                if (runtimeAccessors.length === 0 && !runtimeTaaFactor)
+                    return createCpp;
                 const bag = spelledOperand(call, name, operands)(0);
                 const sets: string[] = [];
                 for (const accessor of runtimeAccessors) {
@@ -2514,6 +2875,14 @@ export function postProcessCall(
                     if (f) {
                         sets.push(
                             `${compositeScalarCpp(decided.manifest.compositeIndex, accessor.property, engine, "t", spelledNumber(f, accessor.property))};`,
+                        );
+                    }
+                }
+                if (runtimeTaaFactor) {
+                    const f = bag.field?.("factor");
+                    if (f) {
+                        sets.push(
+                            `${recordAt(`${engine}.frame_tasks`, "t")}.post_process.taa->factor = ${spelledNumber(f, "factor")};`,
                         );
                     }
                 }
