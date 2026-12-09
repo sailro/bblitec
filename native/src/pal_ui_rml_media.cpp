@@ -1,5 +1,7 @@
 #include <bblite/features/has_image_decoder.hpp>
 #include <bblite/features/workers.hpp>
+#include <bblite/js_search_params.hpp>
+#include <bblite/pal_packaged_responses.hpp>
 #include "pal_ui_rml_internal.hpp"
 
 namespace bbl {
@@ -30,6 +32,33 @@ std::string packaged_image_path(std::string path) {
         throw std::runtime_error("Image source is outside packaged assets.");
     return path;
 }
+
+/** Reads encoded image bytes from a data: URL, registered packaged response, or packaged asset path. */
+std::vector<std::uint8_t> read_image_source_bytes(const std::string& source) {
+    if (source.starts_with("data:")) {
+        const auto comma = source.find(',');
+        if (comma == std::string::npos)
+            throw std::runtime_error("Invalid data: image URL.");
+        const std::string_view header(source.data(), comma);
+        if (header.find(";base64") != std::string_view::npos) {
+            const std::u16string units =
+                js::string_code_units(js::string_from_base64(source.substr(comma + 1)));
+            std::vector<std::uint8_t> bytes(units.size());
+            for (std::size_t i = 0; i < units.size(); ++i)
+                bytes[i] = static_cast<std::uint8_t>(units[i] & 0xFFu);
+            return bytes;
+        }
+        throw std::runtime_error("Non-base64 data: image URL is unsupported.");
+    }
+    if (auto packaged = pal::packaged_response(source); packaged && !packaged->path.empty())
+        return pal::read_binary_file(packaged->path);
+    const std::string stripped = packaged_url_path(source);
+    if (stripped != source) {
+        if (auto packaged = pal::packaged_response(stripped); packaged && !packaged->path.empty())
+            return pal::read_binary_file(packaged->path);
+    }
+    return pal::read_binary_file(asset_path(packaged_image_path(source)));
+}
 #endif
 } // namespace
 
@@ -55,8 +84,7 @@ std::shared_ptr<UiImageRequest> image_request(Engine& engine, UiElementHandle el
                 return;
             try {
 #if BBLITE_HAS_IMAGE_DECODER
-                auto bytes =
-                    pal::read_binary_file(asset_path(packaged_image_path(request->source)));
+                auto bytes = read_image_source_bytes(request->source);
                 const auto image = pal::decode_image(js::ArrayBuffer(std::move(bytes)));
                 request->width = image.width;
                 request->height = image.height;
@@ -599,12 +627,11 @@ namespace {
 std::shared_ptr<const UiElementRecord::CanvasBitmap>
 canvas_image_bitmap(Engine& engine, const std::string& source) {
 #if BBLITE_HAS_IMAGE_DECODER
-    const std::string path = packaged_image_path(source);
-    auto& cached = engine.ui_canvas_bitmaps[path];
+    auto& cached = engine.ui_canvas_bitmaps[source];
     if (auto bitmap = cached.lock())
         return bitmap;
-    auto bitmap = pal::canvas_bitmap(
-        pal::decode_image(js::ArrayBuffer(pal::read_binary_file(asset_path(path)))));
+    auto bitmap =
+        pal::canvas_bitmap(pal::decode_image(js::ArrayBuffer(read_image_source_bytes(source))));
     cached = bitmap;
     return bitmap;
 #else

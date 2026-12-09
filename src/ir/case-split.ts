@@ -353,10 +353,11 @@ function splitCallSites(
     mode: "direct" | "forwarding" = "direct",
 ): Map<IrFunction, ForwardedCallSiteInfo> {
     const info = new Map<IrFunction, ForwardedCallSiteInfo>();
-    const sites = new Map([
+    let sites = new Map([
         ...directCalls(program),
         ...localCalledFunctions(program),
     ]);
+    const candidates = [...sites.keys()];
     const taken = takenAsMaterial(program);
     let next =
         Math.max(
@@ -366,7 +367,9 @@ function splitCallSites(
                 ...fn.parameters.map((parameter) => parameter.local.id),
             ]),
         ) + 1;
-    for (const [fn, calls] of sites) {
+    for (const fn of candidates) {
+        const calls = sites.get(fn);
+        if (!calls) continue;
         if (
             fn.async ||
             fn.generator ||
@@ -526,6 +529,10 @@ function splitCallSites(
             callSiteSelections.add(selected);
             return selected;
         });
+        sites = new Map([
+            ...directCalls(program),
+            ...localCalledFunctions(program),
+        ]);
     }
     return info;
 }
@@ -5222,11 +5229,14 @@ function splitCreationsByCallSites(
 
     for (let pass = 0; pass < 2; pass++) {
         let changed = false;
-        const sites = new Map([
+        let sites = new Map([
             ...directCalls(program),
             ...localCalledFunctions(program),
         ]);
-        for (const [fn, calls] of sites) {
+        const candidates = [...sites.keys()];
+        for (const fn of candidates) {
+            const calls = sites.get(fn);
+            if (!calls) continue;
             if (
                 fn.generator ||
                 wrappers.has(fn) ||
@@ -6357,6 +6367,10 @@ function splitCreationsByCallSites(
                     );
                 });
             }
+            sites = new Map([
+                ...directCalls(program),
+                ...localCalledFunctions(program),
+            ]);
         }
         if (!changed) break;
     }

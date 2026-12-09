@@ -218,7 +218,15 @@ import {
     STORED_ENGINE_CPP,
     STORED_ENGINE_HANDLE_CPP,
 } from "./engine-dispatch.js";
-import { FILE_INPUT_SELECTION_HEADER, fileInputSelection } from "./emit-dom.js";
+import {
+    domViewOf,
+    FILE_INPUT_SELECTION_HEADER,
+    fileInputSelection,
+} from "./emit-dom.js";
+import {
+    nativeUiStyleProperty,
+    uiGetStylePropertyCpp,
+} from "../compiler/ui-style-properties.js";
 import {
     accessorNames,
     definesAccessors,
@@ -3352,7 +3360,15 @@ class ProgramEmitter {
         scope: Scope,
     ): Spelled | undefined {
         const object = unview(expression.object);
-        const kind = presentEngineHandleKind(object.type);
+        const kind =
+            presentEngineHandleKind(object.type) ??
+            (this.engineProgram &&
+            (expression.name === "_cpuPositions" ||
+                expression.name === "_cpuNormals" ||
+                expression.name === "_cpuUvs" ||
+                expression.name === "_cpuIndices")
+                ? "mesh"
+                : undefined);
         if (!kind) return undefined;
         const node = expression.node;
         const value = this.temporary();
@@ -5682,6 +5698,13 @@ class ProgramEmitter {
             }
             case "declare": {
                 const local = statement.local;
+                if (
+                    !local.reassigned &&
+                    statement.initializer &&
+                    this.nonDynamicEngineHandleObject(statement.initializer)
+                ) {
+                    this.probeHandleLocals.add(local);
+                }
                 // A closure every read calls directly holds no value, nor a
                 // static method's no read takes, whose promise no value
                 // holds (`IrStorage.settled`).
@@ -6844,6 +6867,38 @@ class ProgramEmitter {
                 if (lane) return lane;
                 const target = this.renderTaskTargetRead(expression, scope);
                 if (target) return target;
+                // A dynamic CSSStyleDeclaration (e.g. `getComputedStyle(el)` or
+                // a parameter accepting either `el.style` or a computed style):
+                // dispatch between retained element inline style and JS object read.
+                if (
+                    domViewOf(expression.object) === "style" &&
+                    this.heldOf(expression.object) === "value"
+                ) {
+                    const styleVal = this.expression(
+                        expression.object,
+                        "value",
+                        scope,
+                    );
+                    const engineCpp = this.intrinsicSpelling(
+                        node,
+                        scope,
+                    ).engine();
+                    const cssProp = stringLiteral(
+                        nativeUiStyleProperty(expression.name),
+                    );
+                    const jsProp = stringLiteral(expression.name);
+                    const cache = this.cache("PropertyCache");
+                    if (engineCpp) {
+                        return {
+                            cpp: `[&](const bbl::ir::Value& s) -> std::string { if (const auto h = bbl::ir::engine_handle_if<bbl::UiElementHandle>(s)) return ${uiGetStylePropertyCpp(engineCpp, "*h", cssProp)}; return bbl::ir::to_string(bbl::ir::get(s, ${jsProp}, ${cache})); }(${styleVal})`,
+                            held: "string",
+                        };
+                    }
+                    return {
+                        cpp: `bbl::ir::to_string(bbl::ir::get(${styleVal}, ${jsProp}, ${cache}))`,
+                        held: "string",
+                    };
+                }
                 // An engine object's property is the engine's.
                 if (this.engineTypeOf(expression.object, true))
                     return this.engineResult(
@@ -7400,12 +7455,38 @@ class ProgramEmitter {
                 numeric: `bbl::ir::field_number(${receiver}, ${field}, ${key}, ${cache})`,
                 checked: `bbl::ir::field_number_checked(${receiver}, ${field}, ${key}, ${cache})`,
             };
+        if (site && this.nonDynamicEngineHandleObject(site.object)) {
+            return {
+                cpp: `[&](const bbl::ir::Value& obj) -> bbl::ir::Value { return obj.is<bbl::ir::EngineObject>() ? bbl::ir::Value() : bbl::ir::get(obj, ${key}, ${cache}); }(${receiver})`,
+                held: "value",
+            };
+        }
         return {
             cpp: `bbl::ir::get(${receiver}, ${key}, ${cache})`,
             held: "value",
             borrowed: `bbl::ir::get_in(${receiver}, ${key}, ${cache})`,
             numeric: `bbl::ir::number_or_nan(bbl::ir::get_in(${receiver}, ${key}, ${cache}))`,
         };
+    }
+
+    private readonly probeHandleLocals = new Set<IrLocal>();
+
+    /**
+     * Whether an unspelled property read's receiver originates from a boxed
+     * audio-context handle cast to a JS interface for optional browser feature
+     * detection (e.g. `ctx.setSinkId`), which `scene_node_get` never serves.
+     */
+    private nonDynamicEngineHandleObject(object: IrExpression): boolean {
+        const isProbeHandle = (type: ts.Type): boolean => {
+            const handle = presentEngineHandleKind(type);
+            if (handle === "audio-context") return true;
+            if (type.isIntersection() || type.isUnion())
+                return type.types.some(isProbeHandle);
+            return false;
+        };
+        const raw = unview(object);
+        if (isProbeHandle(raw.type)) return true;
+        return raw.kind === "local" && this.probeHandleLocals.has(raw.local);
     }
 
     /**
@@ -9712,18 +9793,28 @@ class ProgramEmitter {
                 );
                 continue;
             }
-            // A defaulted parameter given a dynamic value takes its default where it is undefined.
+            // A defaulted parameter given a dynamic or optional-undefined value takes its default where it is undefined.
+            const argHeld = this.heldOf(argument.value);
+            const argOptional = optionalOf(argHeld);
+            const matchingOptional =
+                parameter.initializer !== undefined &&
+                argOptional !== undefined &&
+                argOptional.absent === "undefined" &&
+                heldEquals(argOptional.value, kind);
             const dynamic =
                 parameter.initializer !== undefined &&
-                this.heldOf(argument.value) === "value" &&
+                !matchingOptional &&
+                (argHeld === "value" ||
+                    (argOptional !== undefined &&
+                        argOptional.absent === "undefined")) &&
                 !(constant !== undefined && constant.value === null);
             const index = take(
                 argument,
-                dynamic ? "value" : kind,
+                matchingOptional ? argHeld : dynamic ? "value" : kind,
                 this.referenceParameter(parameter),
             );
             slots.push((values) =>
-                !parameter.initializer
+                !parameter.initializer || matchingOptional
                     ? values[index]!
                     : dynamic
                       ? this.presentArgument(values[index]!, kind, node)
@@ -10027,6 +10118,26 @@ class ProgramEmitter {
                         scope,
                         expression,
                     );
+                // Structural EventTarget interfaces (e.g. `{ addEventListener(...) }`)
+                // in a realm program may receive `window`, `document`, a `UiElementHandle`,
+                // or a plain JS mock object: dispatch through EventTarget.prototype.*
+                // which checks for a JS own method first and falls back to native DOM targets.
+                if (
+                    this.engineProgram?.facts.realm &&
+                    (callee.name === "addEventListener" ||
+                        callee.name === "removeEventListener") &&
+                    expression.arguments.length >= 2 &&
+                    expression.arguments.length <= 3 &&
+                    !expression.arguments.some((a) => a.spread)
+                ) {
+                    return this.intrinsicCall(
+                        `EventTarget.prototype.${callee.name}`,
+                        this.receiverOperand(callee.receiver, scope),
+                        expression.arguments,
+                        scope,
+                        expression,
+                    );
+                }
                 this.dynamicReceiver(callee.receiver, "A method call", node);
                 return this.methodCall(
                     this.operand(callee.receiver, scope),
@@ -11093,6 +11204,25 @@ class ProgramEmitter {
                             callee.receiver,
                             callee.optional,
                         );
+                        if (
+                            !link.optional &&
+                            this.engineProgram?.facts.realm &&
+                            (callee.name === "addEventListener" ||
+                                callee.name === "removeEventListener") &&
+                            link.arguments.length >= 2 &&
+                            link.arguments.length <= 3 &&
+                            !link.arguments.some((a) => a.spread)
+                        ) {
+                            return as(
+                                this.intrinsicCall(
+                                    `EventTarget.prototype.${callee.name}`,
+                                    receiver,
+                                    link.arguments,
+                                    scope,
+                                    link,
+                                ),
+                            );
+                        }
                         if (!link.optional)
                             return as(
                                 this.methodCall(

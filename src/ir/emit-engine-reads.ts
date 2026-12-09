@@ -425,8 +425,9 @@ export function emitEngineRead(
         (name === "pointLights" || name === "spotLights")
     ) {
         const field = name === "pointLights" ? "point_lights" : "spot_lights";
+        const isSpot = name === "spotLights" ? "true" : "false";
         return {
-            cpp: `bbl::ir::Value(bbl::ir::Array<bbl::ir::Value>(bbl::handle_at(${options.engine}.clustered_light_containers, ${object.cpp}).${field}.size()))`,
+            cpp: `[&](const bbl::ClusteredLightContainerHandle c) -> bbl::ir::Value { const auto n = bbl::handle_at(${options.engine}.clustered_light_containers, c).${field}.size(); bbl::js::Array<bbl::ir::Value> out; out.reserve(n); for (std::size_t i = 0; i < n; ++i) out.push_back(bbl::ir::box_engine<bbl::ClusteredLightHandle>(bbl::ClusteredLightHandle{static_cast<std::uint32_t>(i), c, ${isSpot}})); return bbl::ir::Value(std::move(out)); }(${object.cpp})`,
             value: true,
         };
     }
@@ -530,7 +531,7 @@ export function emitEngineRead(
     }
     if (object.handle === "shadow-generator" && name === "_config") {
         return {
-            cpp: "bbl::ir::make_object(bbl::ir::Shape::literal({}), {})",
+            cpp: `[&](bbl::Engine& e, bbl::ShadowGeneratorHandle h) -> bbl::ir::Value { auto obj = bbl::ir::make_object(bbl::ir::Shape::literal({}), {}); bbl::ir::define_accessor(obj, "_forceRefreshEveryFrame", bbl::ir::Value(bbl::ir::Function(bbl::js::make_closure(std::tuple<bbl::Engine*, bbl::ShadowGeneratorHandle>{&e, h}, [](auto& env, bbl::ir::Value, bbl::js::Array<bbl::ir::Value>) -> bbl::ir::Value { return bbl::ir::Value(bbl::handle_at(std::get<0>(env)->shadow_generators, std::get<1>(env)).force_refresh_every_frame); }))), bbl::ir::Value(bbl::ir::Function(bbl::js::make_closure(std::tuple<bbl::Engine*, bbl::ShadowGeneratorHandle>{&e, h}, [](auto& env, bbl::ir::Value, bbl::js::Array<bbl::ir::Value> args) -> bbl::ir::Value { bbl::handle_at(std::get<0>(env)->shadow_generators, std::get<1>(env)).force_refresh_every_frame = bbl::ir::truthy(bbl::ir::argument(args, 0)); return bbl::ir::Value(); })))); return obj; }(${options.engine}, ${object.cpp})`,
             value: true,
         };
     }
@@ -564,7 +565,12 @@ export function emitEngineRead(
         object.handle === "vat-bake" &&
         (name === "boneMatrices" || name === "boneOrigins")
     ) {
-        return { cpp: "bbl::ir::Value()", value: true };
+        const field =
+            name === "boneMatrices" ? "bone_matrices" : "bone_origins";
+        return {
+            cpp: `[&](const auto& cap) -> bbl::ir::Value { if (!cap) return bbl::ir::Value(); bbl::ir::Value out = bbl::ir::make_literal(); for (const auto& [k, v] : *cap) { bbl::ir::PropertyCache c; bbl::ir::define(out, bbl::ir::to_string(bbl::ir::Value(k)), bbl::ir::typed_value(v), c); } return out; }(bbl::handle_at(${options.engine}.vat_bakes, ${object.cpp}).${field})`,
+            value: true,
+        };
     }
     if (object.handle === "audio-engine-media-stream" && name === "stream") {
         return {

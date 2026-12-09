@@ -1458,7 +1458,7 @@ function renderTargetRuntimeExtent(
             return renderTargetDimensionCpp(canvasDirect);
         const boxed = size?.boxed?.();
         if (boxed !== undefined)
-            return `([](const bbl::ir::Value& s) -> std::uint32_t { if (bbl::ir::is_engine<bbl::Engine*>(s) || bbl::ir::is_engine<bbl::Surface>(s)) return 0u; bbl::ir::PropertyCache c0; const auto sv = bbl::ir::get(s, "surface", c0); if (!sv.is<bbl::ir::Undefined>() && !sv.is<bbl::ir::Null>()) return 0u; bbl::ir::PropertyCache c1; const auto cv = bbl::ir::get(s, "canvas", c1); bbl::ir::PropertyCache c2; const auto raw = (!cv.is<bbl::ir::Undefined>() && !cv.is<bbl::ir::Null>()) ? bbl::ir::get(cv, ${stringLiteral(axis)}, c2) : bbl::ir::get(s, ${stringLiteral(axis)}, c2); const double n = bbl::ir::to_number(raw); return n > 0.0 ? static_cast<std::uint32_t>(n) : 1u; }(${boxed}))`;
+            return `([](const bbl::ir::Value& s) -> std::uint32_t { if (bbl::ir::is_engine<bbl::Engine*>(s) || bbl::ir::is_engine<bbl::StoredEngine>(s) || bbl::ir::is_engine<bbl::Surface>(s)) return 0u; bbl::ir::PropertyCache c0; const auto sv = bbl::ir::get(s, "surface", c0); if (!sv.is<bbl::ir::Undefined>() && !sv.is<bbl::ir::Null>()) return 0u; bbl::ir::PropertyCache c1; const auto cv = bbl::ir::get(s, "canvas", c1); bbl::ir::PropertyCache c2; const auto raw = (!cv.is<bbl::ir::Undefined>() && !cv.is<bbl::ir::Null>()) ? bbl::ir::get(cv, ${stringLiteral(axis)}, c2) : bbl::ir::get(s, ${stringLiteral(axis)}, c2); const double n = bbl::ir::to_number(raw); return n > 0.0 ? static_cast<std::uint32_t>(n) : 1u; }(${boxed}))`;
         return refuse(site, `A render target's ${axis} is a number here.`);
     };
 }

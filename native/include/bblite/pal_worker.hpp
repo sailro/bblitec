@@ -217,6 +217,20 @@ public:
         return create(std::move(payload.pair), payload.side);
     }
 
+    /** A pre-serialized message to the entangled port. */
+    void post_message(SerializedMessage message) {
+        require_owner();
+        if (!pair_)
+            return;
+        std::lock_guard lock(pair_->mutex);
+        if (!pair_->entangled)
+            return;
+        auto& peer = pair_->sides[1 - side_];
+        peer.queue.push_back(std::move(message));
+        if (peer.receiver)
+            worker_detail::wake(*peer.receiver);
+    }
+
     /** A message to the entangled port; one sent while that port is transferred waits in its queue. */
     template <typename T>
     void post_message(const T& value, std::span<Transferable* const> transfers = {}) {
@@ -232,13 +246,7 @@ public:
         auto message = js::serialize_message(value, transfers);
         if (doomed || !pair_)
             return;
-        std::lock_guard lock(pair_->mutex);
-        if (!pair_->entangled)
-            return;
-        auto& peer = pair_->sides[1 - side_];
-        peer.queue.push_back(std::move(message));
-        if (peer.receiver)
-            worker_detail::wake(*peer.receiver);
+        post_message(std::move(message));
     }
     void start();
     void close();

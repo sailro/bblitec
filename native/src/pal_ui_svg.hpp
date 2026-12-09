@@ -75,9 +75,10 @@ inline void ui_validate_svg_attribute(const UiElementRecord& record, std::string
     };
     const bool common =
         one_of({"id", "class", "fill", "stroke", "stroke-width", "stroke-linecap",
-                "stroke-linejoin", "stroke-opacity", "fill-opacity", "paint-order", "opacity"});
-    const bool root =
-        record.tag == "svg" && one_of({"viewBox", "width", "height", "xmlns", "style", "hidden"});
+                "stroke-linejoin", "stroke-opacity", "fill-opacity", "paint-order", "opacity",
+                "transform", "fill-rule", "clip-rule", "stroke-dasharray", "stroke-dashoffset"});
+    const bool root = record.tag == "svg" && one_of({"viewBox", "width", "height", "xmlns", "style",
+                                                     "hidden", "preserveAspectRatio"});
     const bool path = record.tag == "path" && name == "d";
     const bool rectangle =
         record.tag == "rect" && one_of({"x", "y", "width", "height", "rx", "ry"});
@@ -480,72 +481,111 @@ inline UiSvgMarkup ui_svg_markup(const Engine& engine, UiElementHandle root_hand
                          },
                          std::move(hit)});
     };
-    for (const auto handle : root.children) {
-        const auto& child = handle_at(engine.ui_elements, handle);
-        if (!ui_svg_shape(child) || (!child.children.empty() && child.tag != "text") ||
-            child.tag == "textPath")
-            throw std::runtime_error("A retained SVG requires direct shape and text children.");
-        validate_content(child);
-        const Presentation values = presentation_of(handle, child, inherited);
-        if (child.tag == "text") {
-            text_of(handle, child, values, typography_of(handle, child, root_typography));
-            continue;
+    std::function<void(const UiElementRecord&, const Presentation&, const Typography&,
+                       const std::string&, const std::string&)>
+        visit_children;
+    visit_children = [&](const UiElementRecord& container, const Presentation& parent_pres,
+                         const Typography& parent_typo, const std::string& parent_pointer,
+                         const std::string& parent_transform) {
+        for (const auto handle : container.children) {
+            const auto& child = handle_at(engine.ui_elements, handle);
+            if (!ui_svg_shape(child) || child.tag == "textPath")
+                throw std::runtime_error("A retained SVG requires direct shape and text children.");
+            if (child.tag == "g") {
+                validate_content(child);
+                const Presentation group_values = presentation_of(handle, child, parent_pres);
+                const Typography group_typo = typography_of(handle, child, parent_typo);
+                const auto [group_pointer, group_takes_pointer] =
+                    takes_pointer(handle, child, parent_pointer);
+                static_cast<void>(group_takes_pointer);
+                std::string group_transform = parent_transform;
+                if (const auto tf = child.attributes.find("transform");
+                    tf != child.attributes.end() && !tf->second.empty()) {
+                    if (!group_transform.empty())
+                        group_transform += " ";
+                    group_transform += tf->second;
+                }
+                visit_children(child, group_values, group_typo, group_pointer, group_transform);
+                continue;
+            }
+            if (!child.children.empty() && child.tag != "text")
+                throw std::runtime_error("A retained SVG requires direct shape and text children.");
+            validate_content(child);
+            const Presentation values = presentation_of(handle, child, parent_pres);
+            if (child.tag == "text") {
+                text_of(handle, child, values, typography_of(handle, child, parent_typo));
+                continue;
+            }
+            // Stable XML avoids regenerating the plugin image when only container storage moved.
+            std::string geometry;
+            std::vector<std::string> names;
+            names.reserve(child.attributes.size());
+            bool has_own_transform = false;
+            for (const auto& [name, value] : child.attributes) {
+                static_cast<void>(value);
+                if (name == "transform")
+                    has_own_transform = true;
+                if (!ui_svg_shape_style_property(name))
+                    names.push_back(name);
+            }
+            std::sort(names.begin(), names.end());
+            const std::string tag = child.tag;
+            const bool raster = tag == "image";
+            if (raster &&
+                !(child.attributes.contains("href") && child.attributes.contains("width") &&
+                  child.attributes.contains("height")))
+                throw std::runtime_error(
+                    "A retained SVG <image> requires an href, width and height.");
+            // The UI PAL inlines a packaged image's bytes where `data-bbl-href` names it.
+            for (const auto& name : names) {
+                std::string attr_val = child.attributes.at(name);
+                if (name == "transform" && !parent_transform.empty())
+                    attr_val = parent_transform + " " + attr_val;
+                geometry += " " + (raster && name == "href" ? std::string("data-bbl-href") : name) +
+                            "=\"" + ui_escape_rml(attr_val) + "\"";
+            }
+            if (!has_own_transform && !parent_transform.empty())
+                geometry += " transform=\"" + ui_escape_rml(parent_transform) + "\"";
+            // Painted geometry: a fill area (a line has none) and a stroke band of its width.
+            UiSvgHitShape hit;
+            hit.target = handle;
+            hit.pointer = takes_pointer(handle, child, parent_pointer).second;
+            auto outline = ui_svg_shape_outline(child, [&](std::string_view name) {
+                const auto found = child.attributes.find(std::string(name));
+                return found == child.attributes.end() ? 0.0 : ui_svg_pixels(found->second, name);
+            });
+            if (!outline && hit.pointer)
+                throw std::runtime_error("A retained SVG <" + tag +
+                                         "> taking the pointer needs geometry its hit test "
+                                         "flattens (M/L/H/V/A/C/S/Q/T/Z paths, numeric points).");
+            hit.outline = std::move(outline).value_or(UiSvgPolylines{});
+            if (raster) {
+                hit.fill = true;
+                // Of the presentation properties, only opacity applies to an image.
+                const auto& opacity = values[8];
+                drawn.push_back({values,
+                                 [geometry, opacity](const std::string&) {
+                                     return "<image" + geometry +
+                                            (opacity.empty()
+                                                 ? ""
+                                                 : " opacity=\"" + ui_escape_rml(opacity) + "\"") +
+                                            "/>";
+                                 },
+                                 std::move(hit), true});
+                continue;
+            }
+            hit.fill = tag != "line" && ui_svg_paint_keyword(values[0]) != "none";
+            if (ui_svg_paint_keyword(values[1]) != "none")
+                hit.stroke_width =
+                    values[2].empty() ? 1.0 : ui_svg_pixels(values[2], "stroke-width");
+            drawn.push_back({values,
+                             [tag, geometry](const std::string& presentation) {
+                                 return "<" + tag + geometry + presentation + "/>";
+                             },
+                             std::move(hit)});
         }
-        // Stable XML avoids regenerating the plugin image when only container storage moved.
-        std::string geometry;
-        std::vector<std::string> names;
-        names.reserve(child.attributes.size());
-        for (const auto& [name, value] : child.attributes) {
-            static_cast<void>(value);
-            if (!ui_svg_shape_style_property(name))
-                names.push_back(name);
-        }
-        std::sort(names.begin(), names.end());
-        const std::string tag = child.tag;
-        const bool raster = tag == "image";
-        if (raster && !(child.attributes.contains("href") && child.attributes.contains("width") &&
-                        child.attributes.contains("height")))
-            throw std::runtime_error("A retained SVG <image> requires an href, width and height.");
-        // The UI PAL inlines a packaged image's bytes where `data-bbl-href` names it.
-        for (const auto& name : names)
-            geometry += " " + (raster && name == "href" ? std::string("data-bbl-href") : name) +
-                        "=\"" + ui_escape_rml(child.attributes.at(name)) + "\"";
-        // Painted geometry: a fill area (a line has none) and a stroke band of its width.
-        UiSvgHitShape hit;
-        hit.target = handle;
-        hit.pointer = takes_pointer(handle, child, root_pointer).second;
-        auto outline = ui_svg_shape_outline(child, [&](std::string_view name) {
-            const auto found = child.attributes.find(std::string(name));
-            return found == child.attributes.end() ? 0.0 : ui_svg_pixels(found->second, name);
-        });
-        if (!outline && hit.pointer)
-            throw std::runtime_error("A retained SVG <" + tag +
-                                     "> taking the pointer needs geometry its hit test "
-                                     "flattens (M/L/H/V/A/C/S/Q/T/Z paths, numeric points).");
-        hit.outline = std::move(outline).value_or(UiSvgPolylines{});
-        if (raster) {
-            hit.fill = true;
-            // Of the presentation properties, only opacity applies to an image.
-            const auto& opacity = values[8];
-            drawn.push_back(
-                {values,
-                 [geometry, opacity](const std::string&) {
-                     return "<image" + geometry +
-                            (opacity.empty() ? "" : " opacity=\"" + ui_escape_rml(opacity) + "\"") +
-                            "/>";
-                 },
-                 std::move(hit), true});
-            continue;
-        }
-        hit.fill = tag != "line" && ui_svg_paint_keyword(values[0]) != "none";
-        if (ui_svg_paint_keyword(values[1]) != "none")
-            hit.stroke_width = values[2].empty() ? 1.0 : ui_svg_pixels(values[2], "stroke-width");
-        drawn.push_back({values,
-                         [tag, geometry](const std::string& presentation) {
-                             return "<" + tag + geometry + presentation + "/>";
-                         },
-                         std::move(hit)});
-    }
+    };
+    visit_children(root, inherited, root_typography, root_pointer, {});
     bool current = false;
     bool literal = false;
     for (const Drawn& item : drawn)

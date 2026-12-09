@@ -1215,3 +1215,46 @@ test("runs an engine program's window timers on the engine's queues, as its glob
     assert.match(cpp, /bbl::clear_timeout\(/);
     assert.doesNotMatch(cpp, /bbl::ir::set_timer/);
 });
+
+test("registers image load/error listeners and reads natural dimensions and canvas image data", () => {
+    const { cpp } = compileIrSource(
+        engineProgram(`    const img = document.createElement("img");
+    let loaded = 0;
+    const onErr = () => {
+        loaded = -1;
+    };
+    img.onload = () => {
+        loaded = img.naturalWidth + img.naturalHeight;
+    };
+    img.onerror = onErr;
+    const buffer = document.createElement("canvas");
+    const ctx = buffer.getContext("2d");
+    if (ctx) {
+        const pixels = ctx.getImageData(0, 0, 2, 2);
+        console.log(loaded, pixels.data.length);
+    }`),
+        { fileName: "image-load-and-pixels.ts" },
+    );
+    assert.match(cpp, /bbl::on_dom_pointer\([^;]*, "load",/);
+    assert.match(cpp, /bbl::on_dom_pointer\([^;]*, "error",/);
+    assert.match(cpp, /bbl::ui_image_natural_width\(/);
+    assert.match(cpp, /bbl::ui_image_natural_height\(/);
+    assert.match(cpp, /bbl::ui_canvas_get_image_data\(/);
+});
+
+test("spells window storage listeners reading StorageEvent fields", () => {
+    const { cpp } = compileIrSource(
+        engineProgram(`    let lastKey = "";
+    window.addEventListener("storage", (event) => {
+        if (event.key !== null && event.newValue !== event.oldValue) {
+            lastKey = event.key + event.url;
+        }
+    });
+    console.log(lastKey);`),
+        { fileName: "window-storage-event.ts" },
+    );
+    assert.match(cpp, /bbl::PlatformStorageEvent/);
+    assert.match(cpp, /event\.key\.has_value\(\)/);
+    assert.match(cpp, /event\.new_value\.has_value\(\)/);
+    assert.match(cpp, /event\.old_value\.has_value\(\)/);
+});

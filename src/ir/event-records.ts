@@ -90,7 +90,14 @@ export function eventMethodCalled(
  */
 export function passedEventUse(family: RecordEventFamily): EventParameterUse {
     return {
-        members: ["target", "type", ...RECORD_EVENTS[family].members.keys()],
+        members: [
+            "target",
+            "type",
+            ...RECORD_EVENTS[family].members.keys(),
+            ...(family === "storage"
+                ? ["key", "oldValue", "newValue", "storageArea"]
+                : []),
+        ],
         methods: [...DOM_EVENT_METHODS.keys()],
         methodCalls: new Set(),
         async: false,
@@ -426,6 +433,12 @@ const RECORD_EVENTS = {
             ["propertyName", { field: "property_name", kind: "string" }],
         ]),
     },
+    storage: {
+        cpp: "bbl::PlatformStorageEvent",
+        members: new Map<string, PlatformEventMember>([
+            ["url", { field: "url", kind: "string" }],
+        ]),
+    },
 } as const;
 
 /** The event families whose listeners and predicates a record serves. */
@@ -517,6 +530,20 @@ export function eventRecordCpp(
                 return "bbl::ir::Value(bbl::ir::Function(bbl::js::make_closure(std::tuple<>{}, [](auto&, bbl::ir::Value, bbl::js::Array<bbl::ir::Value>) -> bbl::ir::Value { return bbl::ir::make_array({}); })))";
             if (family === "gamepad" && name === "gamepad")
                 return "bbl::ir::gamepad_value(*engine, event.gamepad)";
+            if (
+                family === "storage" &&
+                (name === "key" || name === "oldValue" || name === "newValue")
+            ) {
+                const field =
+                    name === "key"
+                        ? "key"
+                        : name === "oldValue"
+                          ? "old_value"
+                          : "new_value";
+                return `(event.${field}.has_value() ? bbl::ir::Value(*event.${field}) : bbl::ir::Value(bbl::js::Null{}))`;
+            }
+            if (family === "storage" && name === "storageArea")
+                return "bbl::ir::Value(bbl::js::Null{})";
             const member: PlatformEventMember | undefined =
                 RECORD_EVENTS[family].members.get(name);
             return member

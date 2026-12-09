@@ -197,11 +197,26 @@ UiComputedStyle ui_serialized_computed_style(Rml::Element& element,
         style.padding[side] = box.GetEdge(Rml::BoxArea::Padding, edge);
         style.border_width[side] = box.GetEdge(Rml::BoxArea::Border, edge);
     }
-    // An undefined custom property computes to nothing: an empty read.
+    // Requested custom properties and additional standard computed CSS properties.
     for (const std::string& name : custom_properties) {
-        const Rml::Property* value = element.GetProperty(specified_custom_property(name));
-        style.custom_properties.emplace_back(
-            name, value ? std::string(trim_css_token(value->Get<Rml::String>())) : std::string{});
+        if (name.starts_with("--")) {
+            const Rml::Property* value = element.GetProperty(specified_custom_property(name));
+            style.custom_properties.emplace_back(
+                name,
+                value ? std::string(trim_css_token(value->Get<Rml::String>())) : std::string{});
+        } else if (name == "font-family") {
+            style.custom_properties.emplace_back(name, std::string(computed.font_family()));
+        } else if (name == "font-size") {
+            style.custom_properties.emplace_back(
+                name, pal::detail::css_serialized_number(computed.font_size()) + "px");
+        } else if (name == "font-weight") {
+            style.custom_properties.emplace_back(
+                name, std::to_string(static_cast<int>(computed.font_weight())));
+        } else {
+            const Rml::Property* value = element.GetProperty(name);
+            style.custom_properties.emplace_back(name, value ? std::string(value->ToString())
+                                                             : std::string{});
+        }
     }
     return style;
 }
@@ -432,6 +447,64 @@ std::string rml_css_transitions(std::string_view source) {
         },
         true);
     result.append(source.substr(copied));
+    return result;
+}
+
+std::string rml_css_grid_baseline_fallback(std::string_view declarations) {
+    // RmlUi's grid formatter refuses `baseline` alignment on grid containers;
+    // degrade only grid rules' `baseline` alignment to `flex-start` while
+    // leaving flex `align-items: baseline` intact.
+    bool is_grid = false;
+    bool has_baseline = false;
+    for_each_css_declaration(
+        declarations,
+        [&](std::string_view declaration, std::size_t) {
+            const auto colon = declaration.find(':');
+            if (colon == std::string_view::npos)
+                return;
+            const auto name = trim_css_token(declaration.substr(0, colon));
+            const auto [declared, _] = split_css_important(declaration.substr(colon + 1));
+            const auto value = trim_css_token(declared);
+            if (ascii_iequals(name, "display") &&
+                (ascii_iequals(value, "grid") || ascii_iequals(value, "inline-grid"))) {
+                is_grid = true;
+            } else if ((ascii_iequals(name, "align-items") ||
+                        ascii_iequals(name, "justify-items") || ascii_iequals(name, "align-self") ||
+                        ascii_iequals(name, "justify-self")) &&
+                       ascii_iequals(value, "baseline")) {
+                has_baseline = true;
+            }
+        },
+        false);
+    if (!is_grid || !has_baseline)
+        return std::string(declarations);
+    std::string result;
+    result.reserve(declarations.size());
+    std::size_t copied = 0;
+    for_each_css_declaration(
+        declarations,
+        [&](std::string_view declaration, std::size_t end) {
+            const auto colon = declaration.find(':');
+            if (colon == std::string_view::npos)
+                return;
+            const auto name = trim_css_token(declaration.substr(0, colon));
+            if (!ascii_iequals(name, "align-items") && !ascii_iequals(name, "justify-items") &&
+                !ascii_iequals(name, "align-self") && !ascii_iequals(name, "justify-self"))
+                return;
+            const auto [declared, important] = split_css_important(declaration.substr(colon + 1));
+            if (!ascii_iequals(trim_css_token(declared), "baseline"))
+                return;
+            const std::size_t start =
+                static_cast<std::size_t>(declaration.data() - declarations.data());
+            result.append(declarations.substr(copied, start - copied));
+            result += name;
+            result += ":flex-start";
+            if (important)
+                result += " !important";
+            copied = end;
+        },
+        false);
+    result.append(declarations.substr(copied));
     return result;
 }
 
@@ -1203,7 +1276,8 @@ void UiRmlRuntime::sync_style_sheet(bool viewport_changed) {
             observes_focus_within ||
             ui_selector_uses_test(rule.sequence, UiSelectorTestKind::FocusWithin);
         observes_generated_content = observes_generated_content || rule.content.has_value();
-        const std::string public_style = filter_private_ui_declarations(rule.style, false);
+        const std::string public_style =
+            rml_css_grid_baseline_fallback(filter_private_ui_declarations(rule.style, false));
         require_parsed_motion(public_style);
         // Empty conditional nodes still register thresholds used by native
         // presentation adaptations and content-only generated parts.

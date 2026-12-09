@@ -956,13 +956,13 @@ if(BBLITE_MINSIZE)
         )
         target_link_options(bblite_native PRIVATE -Wl,--gc-sections)
     endif()
-    if(MSVC)
-        # Lowered static data can create a large initializer frame. Reserve
-        # virtual address space explicitly instead of relying on Windows'
-        # 1 MiB default; pages remain demand-committed. One option for both
-        # Microsoft-ABI compilers, whose linker is the same.
-        target_link_options(bblite_native PRIVATE /STACK:8388608)
-    endif()
+endif()
+if(MSVC)
+    # Lowered static data and deep scene builders can exceed Windows'
+    # 1 MiB default stack (Linux/macOS default to 8 MiB). Reserve virtual
+    # address space explicitly; pages remain demand-committed. One option
+    # for both Microsoft-ABI compilers, whose linker is the same.
+    target_link_options(bblite_native PRIVATE /STACK:8388608)
 endif()
 
 # Every prebuilt dependency artifact this tree consumes must carry the source

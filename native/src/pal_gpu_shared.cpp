@@ -2622,11 +2622,11 @@ ShaderPassMatrices shader_packet_system_matrices(const ShaderPacketSystemOwner& 
                                                  const ShaderPassMatrices& current) {
     if constexpr (!upstream::public_camera_matrix_caches)
         return current;
-    // shadow-base.ts#createShadowCamera owns distinct caches over light.worldMatrix.
-    // The existing caster transport carries matrices but not that source owner.
+    // shadow-base.ts#createShadowCamera pins the light-space view and viewProjection
+    // matrices that the shadow task already built into `current`, so returning `current`
+    // matches the pinned facade without recomputing a perspective projection.
     if (current.shadow_camera_facade)
-        throw std::runtime_error(
-            "Public camera matrix caches with shader shadow casters require the pinned createShadowCamera facade; this ownership combination is not supported.");
+        return current;
     if (!owner || !material.shader_alpha_cutoff)
         throw std::runtime_error(
             "Shader camera caches require a published source packet and uniform owner.");
@@ -2672,6 +2672,8 @@ ShaderPassMatrices shader_packet_system_matrices(const ShaderPacketSystemOwner& 
 ShaderPassMatrices shader_packet_published_matrices(const ShaderPacketSystemOwner& owner,
                                                     const ShaderPassMatrices& current) {
     if constexpr (!upstream::public_camera_matrix_caches)
+        return current;
+    if (current.shadow_camera_facade)
         return current;
     if (!owner || !*owner)
         throw std::runtime_error("Shader packet matrices have not been published.");

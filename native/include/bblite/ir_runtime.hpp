@@ -204,6 +204,11 @@ private:
 struct EngineObjectReads {
     std::optional<Value> (*get)(const EngineObject& object, std::string_view key) = nullptr;
     std::optional<bool> (*has)(const EngineObject& object, std::string_view key) = nullptr;
+    std::optional<std::vector<std::string>> (*keys)(const EngineObject& object) = nullptr;
+    bool (*set)(const EngineObject& object, std::string_view key, const Value& value) = nullptr;
+    std::optional<bool> (*worker_has)(const EngineObject& object, std::string_view key) = nullptr;
+    bool (*worker_set)(const EngineObject& object, std::string_view key,
+                       const Value& value) = nullptr;
 };
 
 /** Registers a realm-scoped cleanup callback invoked before GC on `RealmScope` teardown. */
@@ -1425,41 +1430,6 @@ template <typename T> [[nodiscard]] Value box_engine(T handle) {
     }
 }
 
-/** An engine operation's tuple argument's element count; a TypeError for another value. */
-[[nodiscard]] inline double tuple_size(const Value& tuple) {
-    if (const auto* values = tuple.get_if<Array<Value>>())
-        return static_cast<double>(values->size());
-    throw js::NamedError("TypeError", type_of(tuple) + " is not an array");
-}
-
-/** Element `index` of an engine operation's tuple argument, a number lane; a TypeError otherwise. */
-[[nodiscard]] inline double tuple_number(const Value& tuple, std::size_t index) {
-    const auto* values = tuple.get_if<Array<Value>>();
-    if (!values)
-        throw js::NamedError("TypeError", type_of(tuple) + " is not an array");
-    const auto* number = index < values->size() ? (*values)[index].get_if<double>() : nullptr;
-    if (!number)
-        throw js::NamedError("TypeError",
-                             "Lane " + std::to_string(index) + " of a tuple is not a number");
-    return *number;
-}
-
-/**
- * A tuple argument's first `count` number lanes, the tuple read once (a
- * colour array a store copies); a TypeError as `tuple_number` raises it.
- */
-[[nodiscard]] inline js::Array<double> tuple_numbers(const Value& tuple, std::size_t count) {
-    js::Array<double> lanes;
-    for (std::size_t index = 0; index < count; ++index)
-        lanes.push_back(tuple_number(tuple, index));
-    return lanes;
-}
-
-/** A tuple argument's number lanes, all of them (a native library call's list). */
-[[nodiscard]] inline js::Array<double> number_list(const Value& tuple) {
-    return tuple_numbers(tuple, static_cast<std::size_t>(tuple_size(tuple)));
-}
-
 /**
  * A native library result of numbers (a Havok call's `[status, value]`):
  * a number, or fresh arrays of the lanes of its lists and products.
@@ -2656,8 +2626,15 @@ inline void set(const Value& object, std::string_view key, const Value& value, P
                              target.shape->is_dictionary() ? nullptr : &cache);
         return;
     }
-    if (object.is<EngineObject>())
+    if (const auto* engine_object = object.get_if<EngineObject>()) {
+        if (const auto write = engine_object_reads().set)
+            if (write(*engine_object, key, value))
+                return;
+        if (const auto write = engine_object_reads().worker_set)
+            if (write(*engine_object, key, value))
+                return;
         detail::dynamic_engine_object("property write of '" + std::string(key) + "'");
+    }
     if (is_nullish(object))
         detail::nullish_property(object, key, "set");
     if (const auto* values = object.get_if<Array<Value>>()) {
@@ -3302,6 +3279,9 @@ inline void set_element(const Value& object, const Value& key, const Value& valu
         if (const auto has = engine_object_reads().has)
             if (const auto answered = has(*engine_object, name))
                 return *answered;
+        if (const auto has = engine_object_reads().worker_has)
+            if (const auto answered = has(*engine_object, name))
+                return *answered;
         detail::dynamic_engine_object("`in` test");
     }
     throw js::NamedError("TypeError", "Cannot use 'in' operator to search for '" + name + "' in " +
@@ -3695,6 +3675,62 @@ template <typename T> [[nodiscard]] T& receiver_of(const Value& value, const cha
 [[nodiscard]] inline std::size_t typed_length(const TypedNumbers& numbers) {
     return std::visit([](const auto& values) { return values.size(); }, numbers);
 }
+
+} // namespace detail
+
+/** An engine operation's tuple argument's element count (array or TypedArray); TypeError otherwise. */
+[[nodiscard]] inline double tuple_size(const Value& tuple) {
+    if (const auto* values = tuple.get_if<Array<Value>>())
+        return static_cast<double>(values->size());
+    if (const auto* ref = tuple.get_if<ObjectRef>()) {
+        if (const auto* typed = detail::typed_numbers_of((*ref)->internal))
+            return static_cast<double>(detail::typed_length(*typed));
+    }
+    throw js::NamedError("TypeError", type_of(tuple) + " is not an array");
+}
+
+/** Element `index` of an engine operation's tuple argument (array, TypedArray, or indexed object). */
+[[nodiscard]] inline double tuple_number(const Value& tuple, std::size_t index) {
+    if (const auto* values = tuple.get_if<Array<Value>>()) {
+        const auto* number = index < values->size() ? (*values)[index].get_if<double>() : nullptr;
+        if (!number)
+            throw js::NamedError("TypeError",
+                                 "Lane " + std::to_string(index) + " of a tuple is not a number");
+        return *number;
+    }
+    if (const auto* ref = tuple.get_if<ObjectRef>()) {
+        if (const auto* typed = detail::typed_numbers_of((*ref)->internal)) {
+            if (index >= detail::typed_length(*typed))
+                throw js::NamedError("TypeError", "Lane " + std::to_string(index) +
+                                                      " of a tuple is not a number");
+            return to_number(detail::typed_element(*typed, static_cast<double>(index)));
+        }
+        const Value lane = element(tuple, static_cast<double>(index));
+        if (const auto* number = lane.get_if<double>())
+            return *number;
+        throw js::NamedError("TypeError",
+                             "Lane " + std::to_string(index) + " of a tuple is not a number");
+    }
+    throw js::NamedError("TypeError", type_of(tuple) + " is not an array");
+}
+
+/**
+ * A tuple argument's first `count` number lanes, the tuple read once (a
+ * colour array a store copies); a TypeError as `tuple_number` raises it.
+ */
+[[nodiscard]] inline js::Array<double> tuple_numbers(const Value& tuple, std::size_t count) {
+    js::Array<double> lanes;
+    for (std::size_t index = 0; index < count; ++index)
+        lanes.push_back(tuple_number(tuple, index));
+    return lanes;
+}
+
+/** A tuple argument's number lanes, all of them (a native library call's list). */
+[[nodiscard]] inline js::Array<double> number_list(const Value& tuple) {
+    return tuple_numbers(tuple, static_cast<std::size_t>(tuple_size(tuple)));
+}
+
+namespace detail {
 
 [[nodiscard]] inline std::optional<Value> internal_get(const Object& target, std::string_view key) {
     namespace keys = shared::accessor_keys;
@@ -5493,11 +5529,27 @@ own_keys(const Object& object);
 template <typename Visit>
 void each_own_property(const Value& source, std::initializer_list<std::string_view> excluded,
                        Visit visit) {
-    if (source.is<EngineObject>())
-        detail::dynamic_engine_object("own properties");
     const auto kept = [&](std::string_view key) {
         return std::find(excluded.begin(), excluded.end(), key) == excluded.end();
     };
+    if (const auto* engine_object = source.get_if<EngineObject>()) {
+        if (const auto list = engine_object_reads().keys) {
+            if (const auto names = list(*engine_object)) {
+                const auto read = engine_object_reads().get;
+                for (const std::string& key : *names) {
+                    if (!kept(key))
+                        continue;
+                    Value val;
+                    if (read)
+                        if (auto answered = read(*engine_object, key))
+                            val = *std::move(answered);
+                    visit(key, val);
+                }
+                return;
+            }
+        }
+        detail::dynamic_engine_object("own properties");
+    }
     if (const auto* reference = source.get_if<ObjectRef>()) {
         for (const auto& [key, slot] : own_keys(**reference))
             if (kept(key))
@@ -6426,8 +6478,17 @@ own_keys(const Object& object) {
 
 /** `Object.keys`. */
 [[nodiscard]] inline Value object_keys(const Value& value) {
-    if (value.is<EngineObject>())
+    if (const auto* engine_object = value.get_if<EngineObject>()) {
+        if (const auto list = engine_object_reads().keys) {
+            if (const auto names = list(*engine_object)) {
+                Array<Value> result;
+                for (const std::string& key : *names)
+                    result.push_back(Value(key));
+                return Value(std::move(result));
+            }
+        }
         detail::dynamic_engine_object("keys");
+    }
     Array<Value> keys;
     if (const auto* reference = value.get_if<ObjectRef>()) {
         // A typed array's elements are its own index keys, before its properties.
@@ -6480,6 +6541,21 @@ own_keys(const Object& object) {
 /** `Object.defineProperty(target, key, descriptor)`: defines a data or accessor property and returns `target`. */
 inline Value object_define_property(const Value& target, const Value& key,
                                     const Value& descriptor) {
+    if (const auto* engine_object = target.get_if<EngineObject>()) {
+        if (!descriptor.is<ObjectRef>())
+            throw js::NamedError("TypeError", "Property description must be an object");
+        const std::string name = property_key(key);
+        const Value val_key(std::string("value"));
+        if (has_property(descriptor, val_key)) {
+            PropertyCache val_cache;
+            const Value val = get(descriptor, "value", val_cache);
+            if (const auto write = engine_object_reads().set)
+                static_cast<void>(write(*engine_object, name, val));
+            else if (const auto write = engine_object_reads().worker_set)
+                static_cast<void>(write(*engine_object, name, val));
+        }
+        return target;
+    }
     if (!target.is<ObjectRef>())
         throw js::NamedError("TypeError", "Object.defineProperty called on non-object");
     if (!descriptor.is<ObjectRef>())
@@ -6506,7 +6582,7 @@ inline Value object_define_property(const Value& target, const Value& key,
 
 /** `Object.defineProperties(target, descriptors)`: defines each own enumerable property descriptor and returns `target`. */
 inline Value object_define_properties(const Value& target, const Value& descriptors) {
-    if (!target.is<ObjectRef>())
+    if (!target.is<ObjectRef>() && !target.is<EngineObject>())
         throw js::NamedError("TypeError", "Object.defineProperties called on non-object");
     if (is_nullish(descriptors))
         throw js::NamedError("TypeError", "Cannot convert undefined or null to object");

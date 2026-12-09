@@ -567,15 +567,21 @@ std::string ui_computed_style(Engine& engine, UiElementHandle element, std::stri
     if (pal::ui_svg_shape(ui_element(engine, element)))
         throw std::runtime_error("SVG shape computed styles require SVG DOM layout.");
     UiElementRecord& record = ui_element(engine, element);
-    const bool custom = property.starts_with("--");
     const bool transform = property == "transform";
-    const bool named = custom ? std::find(record.computed_custom_properties.begin(),
-                                          record.computed_custom_properties.end(),
-                                          property) != record.computed_custom_properties.end()
-                              : !transform || record.computed_transform_requested;
+    const bool builtin =
+        property == "display" || property == "opacity" || transform || property == "visibility" ||
+        property == "z-index" || property == "box-sizing" || property == "padding-top" ||
+        property == "padding-right" || property == "padding-bottom" || property == "padding-left" ||
+        property == "border-top-width" || property == "border-right-width" ||
+        property == "border-bottom-width" || property == "border-left-width";
+    const bool dynamic_prop = !builtin;
+    const bool named = dynamic_prop ? std::find(record.computed_custom_properties.begin(),
+                                                record.computed_custom_properties.end(),
+                                                property) != record.computed_custom_properties.end()
+                                    : !transform || record.computed_transform_requested;
     if (!record.computed_style_requested || !named) {
         record.computed_style_requested = true;
-        if (custom && !named)
+        if (dynamic_prop && !named)
             record.computed_custom_properties.emplace_back(property);
         record.computed_transform_requested = record.computed_transform_requested || transform;
         // A Window display learns of the request through the next document snapshot.
@@ -609,13 +615,10 @@ std::string ui_computed_style(Engine& engine, UiElementHandle element, std::stri
                    engine.ui_measure_element ? length : length * ui_layout_css_scale(engine)) +
                "px";
     }
-    if (custom) {
-        for (const auto& [name, value] : style.custom_properties)
-            if (name == property)
-                return value;
-        return {};
-    }
-    throw std::runtime_error("Unsupported computed style property: " + std::string(property));
+    for (const auto& [name, value] : style.custom_properties)
+        if (name == property)
+            return value;
+    return {};
 }
 
 std::string ui_get_form_value(Engine& engine, UiElementHandle element) {

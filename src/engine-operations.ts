@@ -6462,14 +6462,14 @@ function surfaceDisposalCpp(surface: string): string {
     return `bbl::dispose_surface(${surface})`;
 }
 
-/** A shader material's texture slot by its sampler's name, a CSM receiver's (`csm`) or another's. */
+/** A shader material's texture slot by its sampler's name, a depth/CSM receiver's or another's. */
 function shaderTextureSlotByNameCpp(
     engine: string,
     material: string,
     name: string,
-    csm: boolean,
+    isDepth: string,
 ): string {
-    return `bbl::shader_texture_slot_by_name(${engine}, ${material}, ${name}, ${csm})`;
+    return `bbl::shader_texture_slot_by_name(${engine}, ${material}, ${name}, ${isDepth})`;
 }
 
 /** A shader material's storage buffer bound at its slot, or by its name (`byName`). */
@@ -12896,7 +12896,7 @@ export const ENGINE_OPERATIONS = operations({
         ],
         required: 3,
         spell: (engine, [material, name, texture]) =>
-            `[&](const bbl::MaterialHandle material) { ${shaderStoredTextureCpp(engine, "material", shaderTextureSlotByNameCpp(engine, "material", name ?? "", false), texture ?? "")}; }(${material})`,
+            `[&](const bbl::MaterialHandle material, const std::string& name, const bbl::StoredTexture& texture) { const bool is_depth = bbl::stored_csm_receiver_texture(texture) != nullptr || (std::holds_alternative<bbl::RenderTexture>(texture) && std::get<bbl::RenderTexture>(texture).source && std::get<bbl::RenderTexture>(texture).source->reference.depth_only); ${shaderStoredTextureCpp(engine, "material", shaderTextureSlotByNameCpp(engine, "material", "name", "is_depth"), "texture")}; }(${material}, ${name ?? ""}, ${texture ?? ""})`,
         synchronous: true,
     },
     /**
@@ -12913,7 +12913,7 @@ export const ENGINE_OPERATIONS = operations({
         ],
         required: 3,
         spell: (engine, [material, name, generator]) =>
-            `[&](const bbl::MaterialHandle material) { bbl::set_shader_csm_texture(${engine}, material, ${shaderTextureSlotByNameCpp(engine, "material", name ?? "", true)}, ${generator}); }(${material})`,
+            `[&](const bbl::MaterialHandle material) { bbl::set_shader_csm_texture(${engine}, material, ${shaderTextureSlotByNameCpp(engine, "material", name ?? "", "true")}, ${generator}); }(${material})`,
         synchronous: true,
     },
     /** Its slot found by its name at run time (`shaderStorageBufferCpp`). */

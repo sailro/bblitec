@@ -414,6 +414,17 @@ void release(GpuState& state) {
 
 namespace bbl::pal {
 #if BBLITE_HAS_PBR_RENDERER
+namespace {
+[[nodiscard]] sdl_scene::ShaderTaskTarget shadow_shader_task_target() {
+    return sdl_scene::ShaderTaskTarget{
+        SDL_GPU_TEXTUREFORMAT_INVALID,
+        SDL_GPU_TEXTUREFORMAT_D32_FLOAT,
+        SDL_GPU_SAMPLECOUNT_1,
+        pass_depth_compare(true),
+    };
+}
+} // namespace
+
 class SdlSceneRun {
 
     struct Resources {
@@ -677,10 +688,16 @@ class SdlSceneRun {
 #endif
             },
             [&](auto&& prepare, std::size_t variant) {
-                if (target)
+                if (target) {
                     prepare([&state, variant, kind = ctx.kind, target] {
                         static_cast<void>(shader_task_pipeline(state, variant, kind, *target));
                     });
+                } else if (ctx.shadow_pass) {
+                    prepare([&state, variant, kind = ctx.kind] {
+                        static_cast<void>(shader_task_pipeline(state, variant, kind,
+                                                               shadow_shader_task_target()));
+                    });
+                }
             });
     }
 
@@ -1223,9 +1240,8 @@ public:
                         gpu_error("SDL_CreateGPUGraphicsPipeline alpha to coverage");
                     }
                 }
-                if (!variant_fragment_shader)
-                    continue;
-                if (scenes_run_frame_graphs(active_registered_scenes)) {
+                if (scenes_run_frame_graphs(active_registered_scenes) ||
+                    use_shader_shadow_material) {
                     state.shader_task_pipelines[variant] = ShaderTaskPipeline{
                         std::move(shader_vertex_shaders[variant]),
                         std::move(shader_fragment_shaders[variant]), shader_pipeline_info,
@@ -2440,8 +2456,15 @@ public:
                                  shader_target->samples != state.sample_count))
                                 throw std::runtime_error(
                                     "Grid task pipelines require the frame attachment formats and sample count.");
-                            return secondary_pipeline_for(secondary, kind, shader_variant,
-                                                          "task dispatch");
+                            SDL_GPUGraphicsPipeline* pipeline = secondary_pipeline_for(
+                                secondary, kind, shader_variant, "task dispatch");
+                            if (!pipeline && shadow_generator &&
+                                pipeline_kind_traits(kind).family ==
+                                    upstream::RenderMaterialKind::shader) {
+                                return shader_task_pipeline(state, shader_variant, kind,
+                                                            shadow_shader_task_target());
+                            }
+                            return pipeline;
                         };
 #if BBLITE_PINNED_MATERIALS
                         // The pass's scene and lights blocks, once per pass

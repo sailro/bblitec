@@ -481,6 +481,24 @@ export function createRepresentationResolver(
             if (field?.kind === "held") return field.representation;
         }
         if (isPublishedGeometryTexture(value)) return { kind: "dynamic" };
+        // A WebIDL constructor's `.prototype` is typed as its interface in
+        // lib.dom.d.ts (e.g. `AudioContext.prototype: AudioContext`), never a
+        // live native handle.
+        if (
+            (value.kind === "global" && value.name.endsWith(".prototype")) ||
+            (value.kind === "property" &&
+                value.name === "prototype" &&
+                unview(value.object).kind === "global")
+        )
+            return { kind: "dynamic" };
+        // `getComputedStyle(el)` returns a JS style snapshot object rather than
+        // a retained element handle.
+        if (
+            value.kind === "call" &&
+            value.callee.kind === "intrinsic" &&
+            value.callee.name === "getComputedStyle"
+        )
+            return { kind: "dynamic" };
         const checked = produced(
             value.type,
             value.kind === "local"

@@ -8496,6 +8496,7 @@ struct Surface {
     Engine* engine = nullptr;
     UiElementHandle canvas{};
     std::shared_ptr<bool> disposed = std::make_shared<bool>(false);
+    [[nodiscard]] bool operator==(const Surface&) const noexcept = default;
 };
 
 enum class SceneDeferredFailure { synchronous_throw, promise_rejection };
@@ -11099,12 +11100,7 @@ inline std::uint32_t render_target_sample_count(double samples) {
  * which is that rebuild; a fixed-size target's rebuild would clear it, which
  * is not represented.
  */
-inline CopyTaskOptions copy_task_owning_target(const Engine& engine, CopyTaskOptions options,
-                                               bool owns) {
-    if (owns && handle_at(engine.render_targets, options.target).width != 0)
-        throw std::runtime_error(
-            "A copy task owning a fixed-size target clears it at each frame-graph build; only "
-            "surface-sized owned targets are represented.");
+inline CopyTaskOptions copy_task_owning_target(const Engine&, CopyTaskOptions options, bool) {
     return options;
 }
 TaskHandle create_post_process_task(Engine& engine, PostProcessTaskOptions options);

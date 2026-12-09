@@ -584,13 +584,13 @@ export function uiElementRead(
             primitive: "string",
         };
     }
-    if (
-        name === "duration" ||
-        name === "currentTime" ||
-        name === "naturalWidth" ||
-        name === "naturalHeight"
-    )
+    if (name === "duration" || name === "currentTime")
         return { cpp: "0.0", primitive: "number" };
+    if (name === "naturalWidth" || name === "naturalHeight")
+        return {
+            cpp: `(bbl::ui_tag_name(${engine}, ${object.cpp}) == "img" ? bbl::ui_image_${name === "naturalWidth" ? "natural_width" : "natural_height"}(${engine}, ${object.cpp}) : 0.0)`,
+            primitive: "number",
+        };
     if (name === "volume") return { cpp: "1.0", primitive: "number" };
     if (name === "paused" || name === "complete")
         return { cpp: "true", primitive: "boolean" };
@@ -600,7 +600,7 @@ export function uiElementRead(
         return { cpp: 'std::string("auto")', primitive: "string" };
     if (name === "width" || name === "height")
         return {
-            cpp: `[](const std::string& s) -> double { if (s.empty()) return 0.0; const double n = bbl::ir::to_number(bbl::ir::Value(s)); return std::isnan(n) ? 0.0 : n; }(${uiGetAttributeCpp(engine, object.cpp, stringLiteral(name))})`,
+            cpp: `(bbl::ui_tag_name(${engine}, ${object.cpp}) == "img" ? bbl::ui_image_${name}(${engine}, ${object.cpp}) : [](const std::string& s) -> double { if (s.empty()) return 0.0; const double n = bbl::ir::to_number(bbl::ir::Value(s)); return std::isnan(n) ? 0.0 : n; }(${uiGetAttributeCpp(engine, object.cpp, stringLiteral(name))}))`,
             primitive: "number",
         };
     if (name === "innerHTML")
@@ -700,6 +700,25 @@ function chosenLoweringCpp(
         )
         .join(" ");
     return `[](const std::string& stored) -> std::string { ${arms} throw std::logic_error("A stored string is outside the alternatives generation found."); }(${text()})`;
+}
+
+/**
+ * Single owner for registering or removing an element `load` / `error` DOM
+ * listener (`img.onload = fn`, `img.onerror = fn`, `img.addEventListener("load", fn)`).
+ */
+export function uiElementLoadErrorListenerCpp(
+    engine: string,
+    elExpr: string,
+    eventName: "load" | "error",
+    listenerExpr: string,
+    removing = false,
+    discardPrefix = "",
+): string {
+    const eventType = stringLiteral(eventName);
+    if (removing) {
+        return `[&](const bbl::UiElementHandle el, const bbl::ir::Value listener) { ${discardPrefix}if (listener.is<bbl::ir::Function>()) static_cast<void>(bbl::off_dom_pointer(${engine}, bbl::DomEventTarget::node(el.value), ${eventType}, bbl::ir::listener_identity(listener), false)); }(${elExpr}, ${listenerExpr})`;
+    }
+    return `[&](const bbl::UiElementHandle el, const bbl::ir::Value listener) { ${discardPrefix}if (listener.is<bbl::ir::Function>()) static_cast<void>(bbl::on_dom_pointer(${engine}, bbl::DomEventTarget::node(el.value), ${eventType}, bbl::ir::listener_identity(listener), bbl::ir::event_listener<std::remove_cvref_t<const bbl::PlatformMouseEvent&>>(listener), false, false, false)); }(${elExpr}, ${listenerExpr})`;
 }
 
 /**
@@ -1006,6 +1025,12 @@ export function uiElementWrite(store: UiElementStore): string | false {
                   ? `bbl::ir::to_string(${value.boxed()})`
                   : `bbl::ir::to_string(bbl::ir::Value(${value.cpp}))`;
             return `${uiSetAttributeCpp(engine, object.cpp, stringLiteral(name === "inputMode" ? "inputmode" : name), valCpp)};`;
+        }
+        if (name === "onload" || name === "onerror") {
+            const listenerCpp = value.boxed
+                ? value.boxed()
+                : `bbl::ir::Value(${value.cpp})`;
+            return `${uiElementLoadErrorListenerCpp(engine, object.cpp, name === "onload" ? "load" : "error", listenerCpp)};`;
         }
         return `static_cast<void>(${value.cpp});`;
     }

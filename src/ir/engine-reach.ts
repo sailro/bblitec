@@ -12,6 +12,8 @@ import {
     packagedFetchCandidate,
     packagedFetchCpp,
     packagedFetchedFile,
+    packagedResponseEntries,
+    packagedResponsesRegistrationCpp,
 } from "../compiler/static-fetch.js";
 import { unionMembers } from "../compiler/type-facts.js";
 import { stringLiteral } from "../cpp-literals.js";
@@ -938,6 +940,47 @@ function reachOnce(
             builder.programId = variants[0]?.programId ?? 0;
         }
     }
+    const hostUiLines = [...hostPageMarkup.lines];
+    if (
+        state.facts.realm &&
+        state.options.publicDir &&
+        (state.features.has("platform:http") ||
+            state.features.has("audio:static-sound") ||
+            state.features.has("audio:streaming-sound"))
+    ) {
+        const urls = publicDirUrls(state, "fetch");
+        if (urls && urls.length > 0) {
+            const candidates = urls
+                .map((requested) => ({
+                    logicalSource: requested,
+                    output: packagedFetchCandidate(
+                        {
+                            assetRegistry: state.assetRegistry,
+                            options: state.options,
+                        },
+                        packagedModuleUrl(requested),
+                    ).output,
+                }))
+                .filter((candidate) => candidate.output !== "");
+            if (candidates.length > 0) {
+                state.features.add("platform:packaged-fetch");
+                const site =
+                    state.featureSites.get("audio:static-sound") ??
+                    state.featureSites.get("audio:streaming-sound") ??
+                    state.featureSites.get("platform:http");
+                if (site && !state.featureSites.has("platform:packaged-fetch"))
+                    state.featureSites.set("platform:packaged-fetch", site);
+                const context = {
+                    cppString: stringLiteral,
+                    options: state.options,
+                };
+                const entries = packagedResponseEntries(context, candidates);
+                hostUiLines.push(
+                    `        { static const std::array<bbl::pal::PackagedFetchEntry, ${entries.length}> packaged_responses_table{{${entries.join(", ")}}}; static_cast<void>(${packagedResponsesRegistrationCpp(context, "packaged_responses_table")}); }`,
+                );
+            }
+        }
+    }
     return {
         features: state.features,
         featureSites: state.featureSites,
@@ -954,7 +997,7 @@ function reachOnce(
         taskTargets: state.taskTargets,
         engineMsaaSamples: state.engineMsaaSamples,
         engineCreation: state.engineCreation,
-        hostUi: hostPageMarkup.lines,
+        hostUi: hostUiLines,
         pageSurface: hostPageMarkup.surface,
         absorbed: absorbedFunctions(state.program, [
             ...state.prepared.keys(),
