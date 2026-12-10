@@ -2112,6 +2112,7 @@ export function uniformSlotWrite(
                 typedLanes,
             ),
             (engine, [target, , value]) => {
+                const targetCpp = materialHandleCpp(target);
                 if (
                     !lanes &&
                     value &&
@@ -2123,7 +2124,7 @@ export function uniformSlotWrite(
                     if (fallback) {
                         return shaderUniformSlotWriteCpp(
                             engine,
-                            target?.cpp ?? "",
+                            targetCpp,
                             sceneMaterialSlot,
                             slot.offset,
                             fallback.map(
@@ -2143,7 +2144,7 @@ export function uniformSlotWrite(
                         );
                         return `[&](const auto& _bbl_u) { ${shaderUniformSlotWriteCpp(
                             engine,
-                            target?.cpp ?? "",
+                            targetCpp,
                             sceneMaterialSlot,
                             slot.offset,
                             laneExprs,
@@ -2152,7 +2153,7 @@ export function uniformSlotWrite(
                 }
                 return shaderUniformSlotWriteCpp(
                     engine,
-                    target?.cpp ?? "",
+                    targetCpp,
                     sceneMaterialSlot,
                     slot.offset,
                     lanes ??
@@ -2170,6 +2171,13 @@ export function uniformSlotWrite(
             },
         ),
     );
+}
+
+function materialHandleCpp(target: SpelledField | undefined): string {
+    if (!target) return "";
+    return target.handle === "material"
+        ? target.cpp
+        : `bbl::ir::unbox_engine<bbl::MaterialHandle>(${target.cpp}, "a material")`;
 }
 
 /**
@@ -2199,14 +2207,20 @@ export function textureSlotWrite(
         call,
         preparedCall(
             preparedKey("setShaderTexture", slot),
-            (engine, [target, , texture]) =>
-                shaderStoredTextureCpp(
+            (engine, [target, , texture]) => {
+                if (!texture)
+                    refuse(call.node, "setShaderTexture takes a texture.");
+                const textureCpp =
+                    texture.handle === "texture"
+                        ? texture.cpp
+                        : `bbl::ir::unbox_engine<bbl::StoredTexture>(${texture.cpp}, "a texture")`;
+                return shaderStoredTextureCpp(
                     engine,
-                    target?.cpp ?? "",
+                    materialHandleCpp(target),
                     `${slot}u`,
-                    texture?.cpp ??
-                        refuse(call.node, "setShaderTexture takes a texture."),
-                ),
+                    textureCpp,
+                );
+            },
         ),
     );
 }
