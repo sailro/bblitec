@@ -711,16 +711,18 @@ void update_ui_rml_runtime(UiRmlRuntime& runtime, std::uint32_t width, std::uint
                 continue;
             const auto& rec = runtime.engine.ui_elements[idx];
             localized_roots.push_back(UiElementHandle{idx, rec.generation});
-            // Include following siblings so `:hover + .sib` / `:hover ~ .sib` updates stay local.
-            const UiElementHandle parent = rec.parent;
-            if (parent.value < runtime.engine.ui_elements.size()) {
-                const auto& siblings = runtime.engine.ui_elements[parent.value].children;
-                bool after = false;
-                for (const UiElementHandle sib : siblings) {
-                    if (after)
-                        localized_roots.push_back(sib);
-                    else if (sib.value == idx)
-                        after = true;
+            // Include following siblings only when a rule uses sibling combinators (+/~).
+            if (runtime.any_private_rule_uses_sibling) {
+                const UiElementHandle parent = rec.parent;
+                if (parent.value < runtime.engine.ui_elements.size()) {
+                    const auto& siblings = runtime.engine.ui_elements[parent.value].children;
+                    bool after = false;
+                    for (const UiElementHandle sib : siblings) {
+                        if (after)
+                            localized_roots.push_back(sib);
+                        else if (sib.value == idx)
+                            after = true;
+                    }
                 }
             }
         }
@@ -753,35 +755,38 @@ void update_ui_rml_runtime(UiRmlRuntime& runtime, std::uint32_t width, std::uint
     }
     const bool ui_dirty = tree_changed || media_changed || viewport_changed || root_font_changed ||
                           focus_changed || hover_changed || containers_changed || generated_changed;
-    if (ui_dirty && !pure_text_localized && runtime.sync_text_wrappers(dirty_handles))
-        runtime.context->Update();
-    if (ui_dirty && !pure_text_localized &&
-        runtime.sync_control_states(dirty_handles ? &dirty_rml_roots : nullptr))
-        runtime.context->Update();
+    bool post_decorations_changed = false;
+    if (ui_dirty && !pure_text_localized) {
+        if (runtime.sync_text_wrappers(dirty_handles))
+            post_decorations_changed = true;
+        if (runtime.sync_control_states(dirty_handles ? &dirty_rml_roots : nullptr))
+            post_decorations_changed = true;
+    }
     if (runtime.select_top_layer.sync(*runtime.context))
-        runtime.context->Update();
+        post_decorations_changed = true;
     if (media_changed || viewport_changed || generated_changed || containers_changed ||
         ((focus_changed || hover_changed) && runtime.sheet_has_interaction_text_gradient)) {
         runtime.invalidate_gradient_text();
     }
-    if (ui_dirty && !pure_text_localized && runtime.sync_svg_current_colors()) {
-        runtime.context->Update();
+    if (ui_dirty && !pure_text_localized) {
+        if (runtime.sync_svg_current_colors())
+            post_decorations_changed = true;
+        if (runtime.refresh_gradient_text())
+            post_decorations_changed = true;
     }
-    if (ui_dirty && !pure_text_localized && runtime.refresh_gradient_text())
-        runtime.context->Update();
     const bool background_changed =
         pure_text_localized ? false
         : dirty_handles     ? runtime.background_styles.sync_subtrees(dirty_rml_roots)
                             : runtime.background_styles.sync(*runtime.document, ui_dirty, ui_dirty);
-    if (background_changed)
+    if (post_decorations_changed || background_changed)
         runtime.context->Update();
     const bool canvas_layout_changed = std::exchange(runtime.canvas_layout_changed, false);
     const bool layout_changed = canvas_layout_changed || tree_changed || viewport_changed ||
                                 root_font_changed || media_changed || generated_changed ||
                                 containers_changed || hover_private_changed;
     const bool intrinsic_changed =
-        canvas_layout_changed || viewport_changed || root_font_changed || media_changed ||
-        generated_changed || containers_changed || hover_private_changed ||
+        runtime.any_intrinsic_dirty || canvas_layout_changed || viewport_changed ||
+        root_font_changed || media_changed || generated_changed || containers_changed ||
         (tree_changed && !text_only && (!inline_only || runtime.inline_touched_intrinsic));
     cpu.split(cpu.sample.decorations, checkpoint);
     if (intrinsic_changed)

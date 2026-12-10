@@ -294,7 +294,7 @@ void ui_on_click(Engine& engine, UiElementHandle element, std::function<void()> 
 void ui_click(Engine& engine, UiElementHandle element, bool trusted = false);
 /** A link's default action: the realm's `location.assign` of its href. */
 void ui_set_link_navigation(Engine& engine, void (*navigate)(const std::string& url));
-void ui_focus(Engine& engine, UiElementHandle element, bool visible = true);
+void ui_focus(Engine& engine, UiElementHandle element, std::optional<bool> visible = std::nullopt);
 /** HTMLElement.blur(): unfocuses the element only while it is the focused element. */
 void ui_blur(Engine& engine, UiElementHandle element);
 /** HTMLInputElement/HTMLTextAreaElement select(): selects the control's whole text. */

@@ -115,15 +115,16 @@ public:
         return held ? &held->handle : nullptr;
     }
     [[nodiscard]] std::size_t hash() const { return held_->hash(); }
-    [[nodiscard]] friend bool operator==(const EngineObject& left, const EngineObject& right) {
-        return left.held_->equals(*right.held_);
-    }
+    friend bool operator==(const EngineObject& left, const EngineObject& right);
     // Its copies share one handle: a handle owning traced edges (a scene's
     // state) is one managed node, traced once whatever holds a copy.
     void gc_trace(const js::TraceVisitor& visitor) const { visitor(held_); }
 
 private:
     struct Base {
+        js::gc::Node* allocation = nullptr;
+        void gc_bind_node(js::gc::Node* node) noexcept { allocation = node; }
+        [[nodiscard]] js::gc::Node* gc_bound_node() const noexcept { return allocation; }
         virtual ~Base() = default;
         [[nodiscard]] virtual bool equals(const Base& other) const = 0;
         [[nodiscard]] virtual std::size_t hash() const = 0;
@@ -206,6 +207,7 @@ struct EngineObjectReads {
     std::optional<bool> (*has)(const EngineObject& object, std::string_view key) = nullptr;
     std::optional<std::vector<std::string>> (*keys)(const EngineObject& object) = nullptr;
     bool (*set)(const EngineObject& object, std::string_view key, const Value& value) = nullptr;
+    bool (*equal)(const EngineObject& left, const EngineObject& right) = nullptr;
     std::optional<bool> (*worker_has)(const EngineObject& object, std::string_view key) = nullptr;
     bool (*worker_set)(const EngineObject& object, std::string_view key,
                        const Value& value) = nullptr;
@@ -219,6 +221,11 @@ inline void on_realm_exit(void (*cleanup)()) {
 
 [[nodiscard]] inline EngineObjectReads& engine_object_reads() {
     return js::realm_scratch<EngineObjectReads>();
+}
+
+[[nodiscard]] inline bool operator==(const EngineObject& left, const EngineObject& right) {
+    return left.held_->equals(*right.held_) ||
+           (engine_object_reads().equal && engine_object_reads().equal(left, right));
 }
 
 namespace detail {
@@ -1041,6 +1048,9 @@ struct Object {
     PrivateSlots privates;
     /** Whether `Object.freeze` froze it (in dictionary mode then: no cache writes it). */
     bool frozen = false;
+    js::gc::Node* allocation = nullptr;
+    void gc_bind_node(js::gc::Node* node) noexcept { allocation = node; }
+    [[nodiscard]] js::gc::Node* gc_bound_node() const noexcept { return allocation; }
     void gc_trace(const js::TraceVisitor& visitor) const {
         visitor(slots);
         visitor(internal);
@@ -1711,24 +1721,34 @@ namespace detail {
 }
 
 /** `Number.isFinite`, `Number.isNaN`, `Number.isInteger`, `Number.isSafeInteger`: no conversion. */
+[[nodiscard]] inline bool number_is_finite(double value) noexcept { return std::isfinite(value); }
 [[nodiscard]] inline bool number_is_finite(const Value& value) {
     const auto* number = value.get_if<double>();
     return number && std::isfinite(*number);
 }
+[[nodiscard]] inline bool number_is_nan(double value) noexcept { return std::isnan(value); }
 [[nodiscard]] inline bool number_is_nan(const Value& value) {
     const auto* number = value.get_if<double>();
     return number && std::isnan(*number);
 }
+[[nodiscard]] inline bool number_is_integer(double value) noexcept {
+    return js::number_is_integer(value);
+}
 [[nodiscard]] inline bool number_is_integer(const Value& value) {
     const auto* number = value.get_if<double>();
     return number && js::number_is_integer(*number);
+}
+[[nodiscard]] inline bool number_is_safe_integer(double value) noexcept {
+    return js::number_is_safe_integer(value);
 }
 [[nodiscard]] inline bool number_is_safe_integer(const Value& value) {
     const auto* number = value.get_if<double>();
     return number && js::number_is_safe_integer(*number);
 }
 /** The global `isFinite` and `isNaN`: of the value's ToNumber. */
+[[nodiscard]] inline bool is_finite(double value) noexcept { return std::isfinite(value); }
 [[nodiscard]] inline bool is_finite(const Value& value) { return std::isfinite(to_number(value)); }
+[[nodiscard]] inline bool is_nan(double value) noexcept { return std::isnan(value); }
 [[nodiscard]] inline bool is_nan(const Value& value) { return std::isnan(to_number(value)); }
 /** `Array.isArray`. */
 [[nodiscard]] inline bool is_array(const Value& value) { return value.is<Array<Value>>(); }
@@ -2049,6 +2069,20 @@ template <typename Event>
             if (!guard || *guard)
                 std::get<1>(environment)(*std::get<0>(environment));
             return Value();
+        })));
+}
+
+template <typename Event>
+[[nodiscard]] Value event_value_method(const Event& event, Value (*method)(const Event&)) {
+    auto active = detail::current_event_dispatch_active;
+    return Value(Function(js::make_closure(
+        std::tuple<const Event*, Value (*)(const Event&), std::shared_ptr<bool>>{&event, method,
+                                                                                 std::move(active)},
+        [](auto& environment, Value, Array<Value>) -> Value {
+            const auto& guard = std::get<2>(environment);
+            if (!guard || *guard)
+                return std::get<1>(environment)(*std::get<0>(environment));
+            return Value(Array<Value>{});
         })));
 }
 
@@ -3065,6 +3099,49 @@ js::Map<K, V> native_map_set(js::Map<K, V> map, const K& key, V value) {
     return map;
 }
 
+/** A native weak map's `weakMap.get(key)`: none (NaN as a number) where absent. */
+template <typename V>
+V native_weak_map_get(const js::WeakMap<V>& map, const js::WeakIdentity& key) {
+    const auto found = map.get(key);
+    if constexpr (std::is_same_v<std::remove_cvref_t<decltype(found)>, V>) {
+        return found;
+    } else {
+        if (found.has_value())
+            return *found;
+        if constexpr (std::is_same_v<V, double>)
+            return std::numeric_limits<double>::quiet_NaN();
+        else
+            return V();
+    }
+}
+
+/** A native weak map's `weakMap.get(key)` as a value: undefined where absent. */
+template <typename V>
+Value native_weak_map_value(const js::WeakMap<V>& map, const js::WeakIdentity& key) {
+    const auto found = map.get(key);
+    return found.has_value() ? box(V(*found)) : Value();
+}
+
+/** A native weak map's `weakMap.get(key)` held as an optional: none where absent. */
+template <typename V>
+[[nodiscard]] std::optional<V> native_weak_map_find(const js::WeakMap<V>& map,
+                                                    const js::WeakIdentity& key) {
+    if (!map.has(key))
+        return std::nullopt;
+    const auto found = map.get(key);
+    if constexpr (std::is_same_v<std::remove_cvref_t<decltype(found)>, V>)
+        return found;
+    else
+        return V(*found);
+}
+
+/** A native weak map's `weakMap.set(key, value)`: the weak map. */
+template <typename V>
+js::WeakMap<V> native_weak_map_set(js::WeakMap<V> map, const js::WeakIdentity& key, V value) {
+    map.set(key, std::move(value));
+    return map;
+}
+
 namespace detail {
 /**
  * Whether a key names a member every object inherits from Object.prototype:
@@ -3215,6 +3292,23 @@ template <typename T>
             return *read;
     }
     return unbox<double>(element(object, index));
+}
+
+/** `object[index] = number` for a numeric index and unboxed number: avoids boxing and `to_number`. */
+inline void set_element(const Value& object, double index, double number,
+                        Strictness strictness = Strictness::strict) {
+    if (auto* numbers = detail::typed_numbers(object)) {
+        std::visit([&](auto& values) { js::typed_array_write(values, index, number); }, *numbers);
+        return;
+    }
+    if (const auto* values = object.get_if<Array<Value>>()) {
+        detail::store_element(*values, index, Value(number), strictness);
+        return;
+    }
+    detail::with_index_key(index, [&](std::string_view key) {
+        PropertyCache cache;
+        set(object, key, Value(number), cache, strictness);
+    });
 }
 
 /** `object[index] = value` for a number index: an array's or a typed array's element directly. */
@@ -3865,10 +3959,24 @@ template <typename... T>
     throw js::NamedError("TypeError", std::string(what) + " takes a " + classes + ".");
 }
 
+template <typename... T, typename U>
+    requires(std::is_same_v<U, T> || ...)
+[[nodiscard]] std::variant<js::TypedArray<T>...> typed_array_of(js::TypedArray<U> value,
+                                                                const char*) {
+    return std::variant<js::TypedArray<T>...>(std::in_place_type<js::TypedArray<U>>,
+                                              std::move(value));
+}
+
 /** A Float32Array or Float64Array argument as a view of its lanes (a thin instance's matrix), sharing its buffer. */
 [[nodiscard]] inline js::NumericArrayView numeric_view(const Value& value, const char* what) {
     return std::visit([](auto typed) { return js::NumericArrayView(std::move(typed)); },
                       typed_array_of<float, double>(value, what));
+}
+[[nodiscard]] inline js::NumericArrayView numeric_view(js::TypedArray<float> value, const char*) {
+    return js::NumericArrayView(std::move(value));
+}
+[[nodiscard]] inline js::NumericArrayView numeric_view(js::TypedArray<double> value, const char*) {
+    return js::NumericArrayView(std::move(value));
 }
 
 /** A float/double/uint16/uint32 typed array or plain numeric array as a `NumericArrayView` (e.g. navmesh sources). */
@@ -4278,6 +4386,61 @@ inline bool collection_delete(const Value& collection, const Value& key) {
         return truthy(*result);
     return detail::receiver_of<Collection>(collection, "delete").remove(key);
 }
+template <typename T>
+[[nodiscard]] inline js::WeakIdentity weak_key_identity(const js::Ref<T>& ref) {
+    return ref.weak_identity();
+}
+template <typename T>
+[[nodiscard]] inline js::WeakIdentity weak_key_identity(const js::Array<T>& values) {
+    return js::WeakIdentity(values.retained_storage());
+}
+template <typename T>
+[[nodiscard]] inline js::WeakIdentity weak_key_identity(const std::optional<T>& value) {
+    return value ? weak_key_identity(*value) : js::WeakIdentity{};
+}
+[[nodiscard]] inline js::WeakIdentity weak_key_identity(const Value& key) {
+    return Collection::weak_identity_of(key).value_or(js::WeakIdentity{});
+}
+
+[[nodiscard]] inline Value weak_map_get(const Value& map, const js::WeakIdentity& key) {
+    auto& held = detail::receiver_of<Collection>(map, "WeakMap.prototype.get");
+    if (!held.weak_entries)
+        throw js::NamedError("TypeError", "WeakMap.prototype.get called on incompatible receiver");
+    const auto found = held.weak_entries->get(key);
+    return found ? *found : Value();
+}
+inline Value weak_map_set(const Value& map, const js::WeakIdentity& key, const Value& value) {
+    auto& held = detail::receiver_of<Collection>(map, "WeakMap.prototype.set");
+    if (!held.weak_entries)
+        throw js::NamedError("TypeError", "WeakMap.prototype.set called on incompatible receiver");
+    if (key.expired())
+        throw js::NamedError("TypeError", "Invalid value used as weak map key");
+    held.weak_entries->set(key, value);
+    return map;
+}
+inline Value weak_set_add(const Value& set, const js::WeakIdentity& key) {
+    auto& held = detail::receiver_of<Collection>(set, "WeakSet.prototype.add");
+    if (!held.weak_entries)
+        throw js::NamedError("TypeError", "WeakSet.prototype.add called on incompatible receiver");
+    if (key.expired())
+        throw js::NamedError("TypeError", "Invalid value used in weak set");
+    held.weak_entries->set(key, Value());
+    return set;
+}
+[[nodiscard]] inline bool weak_collection_has(const Value& collection,
+                                              const js::WeakIdentity& key) {
+    const auto& held = detail::receiver_of<Collection>(collection, "has");
+    if (!held.weak_entries)
+        throw js::NamedError("TypeError", "Weak collection has called on incompatible receiver");
+    return held.weak_entries->has(key);
+}
+inline bool weak_collection_delete(const Value& collection, const js::WeakIdentity& key) {
+    auto& held = detail::receiver_of<Collection>(collection, "delete");
+    if (!held.weak_entries)
+        throw js::NamedError("TypeError", "Weak collection delete called on incompatible receiver");
+    return held.weak_entries->erase(key);
+}
+
 inline void collection_clear(const Value& collection) {
     if (auto* held = detail::internal_of<Collection>(collection)) {
         held->clear();
@@ -4400,6 +4563,11 @@ template <typename T>
     return detail::typed_array_of_numbers<T>(values.size(),
                                              [&](std::size_t index) { return values[index]; });
 }
+template <typename T>
+[[nodiscard]] js::TypedArray<T> native_typed_from(const Array<Value>& values) {
+    return detail::typed_array_of_numbers<T>(
+        values.size(), [&](std::size_t index) { return to_number(values[index]); });
+}
 
 /** `new Float32Array(values)` of a native typed array, held natively: its elements converted. */
 template <typename T, typename S>
@@ -4420,14 +4588,92 @@ template <typename T>
     return js::TypedArray<T>(array_buffer_of(buffer, "A typed array view"), offset, length);
 }
 
-/** `values.fill(value)` of a native typed array: the array. */
-template <typename T> js::TypedArray<T> native_typed_fill(js::TypedArray<T> values, double value) {
-    if (values.empty())
+/** Converts a dynamic `end` argument for `TypedArray.prototype.fill`: `undefined` -> +inf, else `ToNumber`. */
+[[nodiscard]] inline double typed_end_bound(const Value& value) {
+    return value.is<Undefined>() ? std::numeric_limits<double>::infinity() : to_number(value);
+}
+
+/** `values.fill(value, start?, end?)` of a native typed array: the array. */
+template <typename T>
+js::TypedArray<T> native_typed_fill(js::TypedArray<T> values, double value, double start = 0.0,
+                                    double end = std::numeric_limits<double>::infinity()) {
+    const auto len = static_cast<std::ptrdiff_t>(values.size());
+    if (len == 0)
         return values;
-    // The value converted once (the first store), then copied.
-    js::typed_array_write(values, 0.0, value);
-    std::fill(values.begin() + 1, values.end(), values.load(0));
+    const auto clamp_bound = [len](double raw) -> std::size_t {
+        if (std::isnan(raw) || raw == -std::numeric_limits<double>::infinity())
+            return 0;
+        if (raw == std::numeric_limits<double>::infinity())
+            return static_cast<std::size_t>(len);
+        const auto rel = static_cast<std::ptrdiff_t>(std::trunc(raw));
+        const auto pos = rel < 0 ? std::max<std::ptrdiff_t>(len + rel, 0) : std::min(rel, len);
+        return static_cast<std::size_t>(pos);
+    };
+    const std::size_t k = clamp_bound(start);
+    const std::size_t fin = clamp_bound(end);
+    if (k >= fin)
+        return values;
+    js::typed_array_write(values, static_cast<double>(k), value);
+    if (k + 1 < fin)
+        std::fill(values.begin() + static_cast<std::ptrdiff_t>(k + 1),
+                  values.begin() + static_cast<std::ptrdiff_t>(fin), values.load(k));
     return values;
+}
+
+/** `target.set(source, offset)` from another native typed array or numeric array into a native typed array. */
+template <typename T, typename U>
+void native_typed_set(js::TypedArray<T> target, const js::TypedArray<U>& source,
+                      double offset = 0.0) {
+    if constexpr (std::is_same_v<T, U>) {
+        js::typed_array_set(target, source, offset);
+        return;
+    }
+    const std::size_t start = js::array_index(offset);
+    if (start > target.size() || source.size() > target.size() - start)
+        throw js::NamedError("RangeError", "offset is out of bounds");
+    for (std::size_t i = 0; i < source.size(); ++i)
+        js::typed_array_write(target, static_cast<double>(start + i),
+                              static_cast<double>(source.load(i)));
+}
+
+template <typename T>
+void native_typed_set(js::TypedArray<T> target, const js::Array<double>& source,
+                      double offset = 0.0) {
+    const std::size_t start = js::array_index(offset);
+    if (start > target.size() || source.size() > target.size() - start)
+        throw js::NamedError("RangeError", "offset is out of bounds");
+    for (std::size_t i = 0; i < source.size(); ++i)
+        js::typed_array_write(target, static_cast<double>(start + i), source[i]);
+}
+
+template <typename T>
+void native_typed_set(js::TypedArray<T> target, const Array<Value>& source, double offset = 0.0) {
+    const std::size_t start = js::array_index(offset);
+    if (start > target.size() || source.size() > target.size() - start)
+        throw js::NamedError("RangeError", "offset is out of bounds");
+    for (std::size_t i = 0; i < source.size(); ++i)
+        js::typed_array_write(target, static_cast<double>(start + i), to_number(source[i]));
+}
+
+template <typename T>
+void native_typed_set(js::TypedArray<T> target, const Value& source, double offset = 0.0) {
+    const std::size_t start = js::array_index(offset);
+    if (const auto* obj = source.get_if<ObjectRef>()) {
+        if (const auto* typed = detail::typed_numbers_of((*obj)->internal)) {
+            std::visit([&](const auto& src) { native_typed_set(target, src, offset); }, *typed);
+            return;
+        }
+    }
+    if (const auto* arr = source.get_if<Array<Value>>()) {
+        native_typed_set(target, *arr, offset);
+        return;
+    }
+    const std::size_t len = static_cast<std::size_t>(std::max(0.0, length_of(source)));
+    if (start > target.size() || len > target.size() - start)
+        throw js::NamedError("RangeError", "offset is out of bounds");
+    for (std::size_t i = 0; i < len; ++i)
+        js::typed_array_write(target, static_cast<double>(start + i),
+                              to_number(element(source, static_cast<double>(i))));
 }
 
 /** `values.map(callback, thisArg)` of a native typed array: a new typed array of the same element type. */
@@ -8151,6 +8397,17 @@ inline void call_event_method(const Value& event, std::string_view name) {
     if (!method.is<Function>())
         return;
     static_cast<void>(call(method, event, Array<Value>{}));
+}
+
+[[nodiscard]] inline Value call_event_value_method(const Value& event, std::string_view name,
+                                                   Value fallback = Value()) {
+    if (is_nullish(event))
+        return fallback;
+    PropertyCache cache;
+    const Value method = get(event, name, cache);
+    if (!method.is<Function>())
+        return fallback;
+    return call(method, event, Array<Value>{});
 }
 
 inline std::string& document_title() {

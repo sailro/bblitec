@@ -1802,6 +1802,7 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
         // This thread's SDL events announce the gamepads the realm reads.
         init_flags |= SDL_INIT_GAMEPAD;
 #endif
+        SDL_SetHint(SDL_HINT_MOUSE_FOCUS_CLICKTHROUGH, "1");
         if (!SDL_Init(init_flags))
             throw std::runtime_error(SDL_GetError());
         struct Quit {
@@ -2136,8 +2137,8 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                 }
                 const bool layout_inputs_changed =
                     !layout || ui_rml_last_metrics_changed(*ui) || had_snapshot ||
-                    screen_requested || layout->width != next_layout.width ||
-                    layout->height != next_layout.height ||
+                    (screen_requested && layout->screen != next_layout.screen) ||
+                    layout->width != next_layout.width || layout->height != next_layout.height ||
                     layout->pixel_ratio != next_layout.pixel_ratio ||
                     layout->input != next_layout.input ||
                     layout->elements.size() != display.ui_elements.size();
@@ -2250,16 +2251,38 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                             break;
                         if (!move && batch->default_prevented) {
                             end_withheld_ui_press(display, event);
+                            if (event.type == SDL_EVENT_MOUSE_BUTTON_UP) {
+                                const auto prev_capture = pointer_capture;
+                                pointer_buttons &= ~SDL_BUTTON_MASK(event.button.button);
+                                if (!pointer_buttons)
+                                    pointer_capture = {};
+                                if (prev_capture.value != invalid_handle && layout &&
+                                    prev_capture.value < layout->elements.size()) {
+                                    const auto& box =
+                                        handle_at(layout->elements, prev_capture).rectangle;
+                                    auto packet = std::make_unique<WindowPointerEvent>();
+                                    packet->element = prev_capture;
+                                    packet->pointer = event;
+                                    packet->buttons = pointer_buttons;
+                                    packet->pointer.button.x -=
+                                        static_cast<float>(box.left / layout->pixel_ratio);
+                                    packet->pointer.button.y -=
+                                        static_cast<float>(box.top / layout->pixel_ratio);
+                                    services->inbox->post(std::move(packet));
+                                }
+                            }
                             continue;
                         }
                     }
                     const auto focused = display.ui_focused_element;
                     const bool focus_visible = display.ui_focus_visible;
+                    const bool focus_modality = display.ui_focus_modality_keyboard;
                     const bool reaches_canvas = handle_ui_rml_event(*ui, event);
                     if (!move || event.motion.state != 0 || pointer_buttons != 0)
                         ui_mutated_since_present = true;
                     if (display.ui_focused_element != focused ||
-                        display.ui_focus_visible != focus_visible) {
+                        display.ui_focus_visible != focus_visible ||
+                        display.ui_focus_modality_keyboard != focus_modality) {
                         auto focus = std::make_unique<WindowFocusEvent>();
                         focus->element = display.ui_focused_element;
                         focus->visible = display.ui_focus_visible;
@@ -2342,6 +2365,12 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                     const bool down = event.type == SDL_EVENT_MOUSE_BUTTON_DOWN;
                     const bool up = event.type == SDL_EVENT_MOUSE_BUTTON_UP;
                     const bool wheel = event.type == SDL_EVENT_MOUSE_WHEEL;
+                    if (move && pointer_buttons != 0 &&
+                        (event.motion.state & pointer_buttons) == 0) {
+                        pointer_buttons &= event.motion.state;
+                        if (!pointer_buttons)
+                            pointer_capture = {};
+                    }
                     if (down && event.button.button == SDL_BUTTON_LEFT)
                         keyboard_canvas = {};
                     if (!(move || down || up || wheel) ||

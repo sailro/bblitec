@@ -1,4 +1,5 @@
 import ts from "typescript";
+import { libraryName } from "../compiler/symbols.js";
 import {
     arrayElementType,
     stringLiteralValues,
@@ -20,6 +21,7 @@ import {
     isHandleKind,
     SCENE_NODE_HANDLES,
 } from "../compiler/data-types/handles.js";
+import { typedArrayClassElementCpp } from "../compiler/data-types/typed-arrays.js";
 import { engineOperation, FRAME_GRAPH_CONTEXT } from "../engine-operations.js";
 import type { StorageFlowResult } from "./storage-flow.js";
 import {
@@ -462,9 +464,13 @@ export function createRepresentationResolver(
                 (representation(value.object).kind === "typed-array" ||
                     representation(value.object).kind === "typed-numbers")) ||
                 (value.name === "size" &&
-                    ["typed-map", "typed-set"].includes(
-                        representation(value.object).kind,
-                    )))
+                    ((representation(value.object).kind === "typed-map" &&
+                        !(
+                            representation(value.object) as {
+                                readonly weak?: true;
+                            }
+                        ).weak) ||
+                        representation(value.object).kind === "typed-set")))
         )
             return { kind: "number" };
         // A field held dynamically is read as its type and stores say; a
@@ -642,17 +648,116 @@ export function createRepresentationResolver(
                 // A native struct's primitive field is always present.
                 const field = nativeField(value.object, value.name);
                 if (field) return field.kind === "value";
-                // A string's or an array's length is always a number.
-                const object = representation(value.object).kind;
-                return !(
-                    (value.name === "length" &&
-                        (object === "string" ||
-                            object === "array" ||
-                            object === "typed-array" ||
-                            object === "typed-numbers")) ||
-                    (value.name === "size" &&
-                        (object === "typed-map" || object === "typed-set"))
-                );
+                // A string's, array's, or typed array's length, a buffer/view's
+                // byte metrics, and a Map/Set's size are always numbers — even
+                // when the container itself is held dynamically.
+                const objectRep = representation(value.object);
+                const object = objectRep.kind;
+                const objectType = value.object.type;
+                const hasGuaranteedMembers = (
+                    predicate: (member: ts.Type) => boolean,
+                ): boolean => {
+                    if (absentOf(objectType) !== "none") return false;
+                    const members = objectType.isUnion()
+                        ? objectType.types
+                        : [objectType];
+                    return members.length > 0 && members.every(predicate);
+                };
+                if (
+                    value.name === "length" &&
+                    (object === "string" ||
+                        object === "array" ||
+                        object === "typed-array" ||
+                        object === "typed-numbers" ||
+                        hasGuaranteedMembers((member) => {
+                            if ((member.flags & ts.TypeFlags.StringLike) !== 0)
+                                return true;
+                            if (
+                                checker.isArrayType(member) ||
+                                checker.isTupleType(member)
+                            )
+                                return true;
+                            const lib = libraryName(member);
+                            return (
+                                lib === "Array" ||
+                                lib === "ReadonlyArray" ||
+                                (lib !== undefined &&
+                                    typedArrayClassElementCpp(lib) !==
+                                        undefined)
+                            );
+                        }))
+                )
+                    return false;
+                if (
+                    (value.name === "byteLength" ||
+                        value.name === "byteOffset") &&
+                    hasGuaranteedMembers((member) => {
+                        const lib = libraryName(member);
+                        return (
+                            lib === "ArrayBuffer" ||
+                            lib === "SharedArrayBuffer" ||
+                            lib === "DataView" ||
+                            (lib !== undefined &&
+                                typedArrayClassElementCpp(lib) !== undefined)
+                        );
+                    })
+                )
+                    return false;
+                if (
+                    value.name === "size" &&
+                    ((objectRep.kind === "typed-map" && !objectRep.weak) ||
+                        object === "typed-set" ||
+                        hasGuaranteedMembers((member) => {
+                            const lib = libraryName(member);
+                            return (
+                                lib === "Map" ||
+                                lib === "ReadonlyMap" ||
+                                lib === "Set" ||
+                                lib === "ReadonlySet"
+                            );
+                        }))
+                )
+                    return false;
+                // Non-DOM engine handle scalar properties (`camera.radius`,
+                // `light.intensity`, `mesh.visibility`) and their vector lanes
+                // (`camera.target.x`, `mesh.position.y`) are native C++ fields.
+                const valueRepKind = representationOf(
+                    checker,
+                    value.type,
+                    bakedVideos,
+                ).kind;
+                if (
+                    (valueRepKind === "number" || valueRepKind === "boolean") &&
+                    ((objectRep.kind === "handle" &&
+                        objectRep.handle !== "ui-element") ||
+                        objectRep.kind === "resource")
+                ) {
+                    const prop = objectType.getProperty(value.name);
+                    if (prop && (prop.flags & ts.SymbolFlags.Optional) === 0)
+                        return false;
+                }
+                if (
+                    valueRepKind === "number" &&
+                    value.object.kind === "property" &&
+                    ["x", "y", "z", "w", "r", "g", "b", "a"].includes(
+                        value.name,
+                    )
+                ) {
+                    const ownerRep = representation(value.object.object);
+                    if (
+                        (ownerRep.kind === "handle" &&
+                            ownerRep.handle !== "ui-element") ||
+                        ownerRep.kind === "resource"
+                    ) {
+                        const prop = value.object.type.getProperty(value.name);
+                        if (
+                            prop &&
+                            (prop.flags & ts.SymbolFlags.Optional) === 0
+                        )
+                            return false;
+                    }
+                }
+                return true;
             }
             case "call":
                 return (
@@ -805,7 +910,10 @@ export function createRepresentationResolver(
                         : held.kind === "handle"
                           ? otherEngineObject(representation(local), value) ||
                             isPublishedGeometryTexture(value) ||
-                            (held.handle === "render-target" &&
+                            ((held.handle === "render-target" ||
+                                (held.handle === "ui-element" &&
+                                    libraryName(local.type) ===
+                                        "CSSStyleDeclaration")) &&
                                 representation(value).kind === "dynamic") ||
                             ["object", "object-members", "array"].includes(
                                 unview(value).kind,

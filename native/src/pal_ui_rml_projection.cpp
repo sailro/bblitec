@@ -627,8 +627,10 @@ bool UiRmlRuntime::update_element(UiElementHandle handle, bool force_style_reche
     if (!force_style_recheck && !attrs_changed && !style_props_changed && !text_changed &&
         !inner_rml_changed && !markup_content_changed && !listeners_changed && !checked_changed &&
         !selected_changed && !parent_changed) {
-        if (record.svg_namespace)
+        if (record.svg_namespace) {
+            sync_svg_element(handle, raw, false);
             return false;
+        }
         Rml::Element& children_parent = raw;
         const bool order_changed = projected.child_order != record.children;
         bool sibling_dirty = order_changed;
@@ -646,6 +648,7 @@ bool UiRmlRuntime::update_element(UiElementHandle handle, bool force_style_reche
         if (order_changed) {
             tree_structure_or_selector_changed = true;
             dirty_selector_handles.push_back(handle);
+            mark_intrinsic_ancestors_dirty(handle);
             if (record.tag == "select") {
                 auto* select = rmlui_dynamic_cast<Rml::ElementFormControlSelect*>(&raw);
                 if (select && select->GetNumOptions() > 0)
@@ -796,6 +799,7 @@ bool UiRmlRuntime::update_element(UiElementHandle handle, bool force_style_reche
         projected.resolved_style = resolved_style;
     }
     projected.intrinsic_min_width = intrinsic_min_width;
+    mark_intrinsic_ancestors_dirty(handle);
     projected.attributes = record.attributes;
     sync_parameterized_keyframe_attrs(raw, record);
 
@@ -1045,6 +1049,7 @@ void UiRmlRuntime::sync_svg_element(UiElementHandle handle, Rml::Element& raw,
         raw.SetInnerRML(inline_svg_images(markup.source));
         projected.svg_markup = std::move(markup.source);
     }
+    projected.child_order = root.children;
     // Children taking the pointer make RmlUi's hit test reach the root, which answers for
     // them; its own box then takes the pointer only as its own pointer-events say.
     const bool children_take_pointer =
@@ -1117,7 +1122,9 @@ bool UiRmlRuntime::sync_text_updates() {
     for (const auto& update : updates) {
         update.text->SetText(*update.value);
         update.projected->text = *update.value;
-        last_sync_dirty_roots.push_back(UiElementHandle{update.index, update.generation});
+        const UiElementHandle updated_handle{update.index, update.generation};
+        last_sync_dirty_roots.push_back(updated_handle);
+        mark_intrinsic_ancestors_dirty(updated_handle);
     }
     last_sync_was_full = false;
     projected_revision = engine.ui_revision;
@@ -1359,20 +1366,9 @@ bool UiRmlRuntime::sync_inline_updates() {
 
         // Only dirty intrinsic-width measurement when a changed element belongs
         // to an element that actually uses intrinsic width sizing.
-        if (!inline_touched_intrinsic) {
-            UiElementHandle cursor = handle;
-            for (std::size_t depth = 0;
-                 depth < engine.ui_elements.size() && cursor.value < projected_elements.size();
-                 ++depth) {
-                if (!projected_elements[cursor.value].intrinsic_min_width.empty()) {
-                    inline_touched_intrinsic = true;
-                    break;
-                }
-                cursor = engine.ui_elements[cursor.value].parent;
-                if (cursor.value == invalid_handle)
-                    break;
-            }
-        }
+        mark_intrinsic_ancestors_dirty(handle);
+        if (any_intrinsic_dirty)
+            inline_touched_intrinsic = true;
     }
 
     last_sync_was_full = false;

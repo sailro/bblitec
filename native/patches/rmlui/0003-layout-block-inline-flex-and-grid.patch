@@ -330,7 +330,7 @@ index db670ef..622402b 100644
  }
  
  void ContainerBox::AddRelativeElement(Element* element)
-@@ -53,6 +61,20 @@ void ContainerBox::ClosePositionedElements()
+@@ -53,6 +61,27 @@ void ContainerBox::ClosePositionedElements()
  
  	relative_elements.clear();
  
@@ -345,13 +345,20 @@ index db670ef..622402b 100644
 +			break;
 +		}
 +	}
++	// Out-of-flow positioned descendants never contribute to shrink-to-fit / intrinsic sizing.
++	// Formatting them against a synthetic 10,000px probe container would also corrupt their live layout boxes.
++	if (is_synthetic_measure)
++	{
++		absolute_elements.clear();
++		return;
++	}
 +	const Vector2f cb_size = element ? element->GetBox().GetSize(BoxArea::Padding)
 +	                                 : (GetIfBox() ? GetIfBox()->GetSize(BoxArea::Padding) : Vector2f{-1.f, -1.f});
 +
  	while (!absolute_elements.empty())
  	{
  		// New absolute elements may be added to this box during formatting below. To avoid invalidated iterators and
-@@ -76,8 +98,27 @@ void ContainerBox::ClosePositionedElements()
+@@ -76,8 +105,27 @@ void ContainerBox::ClosePositionedElements()
  			// Now simply add the result to the stored static position to get the static position in our local space.
  			Vector2f offset = relative_position + static_position;
  

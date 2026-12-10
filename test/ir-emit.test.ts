@@ -2100,3 +2100,83 @@ try {
     });
     return expectNodeOutput(t, "structural-collections", cpp, source);
 });
+
+test("executes native WeakMap, 3-arg typed fill, cross-type/dynamic typed set, array length grow, optional-chain nullish coalescing, and unboxed Number predicates as Node does", (t) => {
+    const source = `
+class Counter {
+    value = 0;
+    add(n: number): number {
+        this.value += n;
+        return this.value;
+    }
+}
+const registry = new WeakMap<object, Counter>();
+const a = { tag: "a", data: new Float32Array(6) };
+const b = { tag: "b", data: new Float32Array(6) };
+function inc(owner: { tag: string; data: Float32Array }, delta: number): number {
+    let c = registry.get(owner);
+    if (!c) {
+        c = new Counter();
+        registry.set(owner, c);
+    }
+    return c.add(delta);
+}
+const src64 = new Float64Array([10, 20]);
+a.data.fill(3, 1, 5);
+a.data.set(src64, 2);
+const dynSrc = JSON.parse("[9, 8]") as number[];
+b.data.fill(1, -3);
+b.data.set(dynSrc, 1);
+
+const growable: number[] = [1, 2];
+growable.length = 4;
+growable[2] = 30;
+growable[3] = 40;
+const sparse: (number | undefined)[] = [1, undefined];
+sparse.length = 4;
+const shrinkable: number[] = [1, 2, 3, 4];
+shrinkable.length = 2;
+
+function pickOptional(flag: boolean): number[] | null {
+    return flag ? [4, 5, 6] : null;
+}
+const optA = pickOptional(true) ?? undefined;
+const optB = pickOptional(false) ?? undefined;
+
+const nums: number[] = [0, 3.5, 42, Number.NaN, Number.POSITIVE_INFINITY];
+const checks = nums.map((x) => [
+    Number.isFinite(x),
+    Number.isNaN(x),
+    Number.isInteger(x),
+    Number.isSafeInteger(x),
+    Boolean(x),
+    Number(x) === x,
+].join(","));
+
+console.log(
+    inc(a, 2),
+    inc(a, 5),
+    registry.has(a),
+    registry.has(b),
+    registry.delete(a),
+    registry.has(a),
+    a.data[0], a.data[1], a.data[2], a.data[3], a.data[4], a.data[5],
+    b.data[0], b.data[1], b.data[2], b.data[3], b.data[4], b.data[5],
+    growable.length, growable[0], growable[2], growable[3],
+    sparse.length, sparse[3] === undefined,
+    shrinkable.length, shrinkable[1],
+    optA?.length, optB?.length,
+    checks.join("|"),
+);
+`;
+    const { cpp } = compileIrSource(source, {
+        fileName: "native-debox-parity.ts",
+    });
+    assert.match(cpp, /bbl::js::WeakMap</);
+    assert.match(cpp, /bbl::ir::native_weak_map_/);
+    assert.match(cpp, /bbl::ir::native_typed_fill\(/);
+    assert.match(cpp, /bbl::ir::native_typed_set\(/);
+    assert.match(cpp, /bbl::js::array_set_length\(/);
+    assert.doesNotMatch(cpp, /bbl::ir::number_is_finite\(bbl::ir::box\(/);
+    return expectNodeOutput(t, "native-debox-parity", cpp, source);
+});

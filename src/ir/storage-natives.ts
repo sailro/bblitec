@@ -46,6 +46,7 @@ import {
     localClosure,
     mapMethodCall,
     nativeMapMethod,
+    nativeWeakMapMethod,
     representationOf,
     storesValue,
     type Allocation,
@@ -288,7 +289,9 @@ export function analyzeNativeAllocations(
                 ? `class:${native.id}`
                 : "literal"
             : isMapSite(native)
-              ? "map"
+              ? native.weak
+                  ? "weak-map"
+                  : "map"
               : isSetSite(native)
                 ? "set"
                 : isDictionarySite(native)
@@ -500,38 +503,71 @@ export function analyzeNativeAllocations(
             }
     }
     // A map's keys are all strings or all numbers, as every key its
-    // methods take is.
+    // methods take is; a weak map's keys are weak-keyable non-handle objects.
     const keyKinds = new Map<Native, Set<string>>();
     for (const fn of program.functions)
         walkFunction(fn, (value) => {
             const map = value.kind === "call" && mapMethodCall(value);
             const key = value.kind === "call" && value.arguments[0];
-            if (!map || !key || !nativeMapMethod(map.name)) return;
+            if (!map || !key) return;
             for (const held of holds(map.receiver))
                 if (isMapSite(held)) {
-                    const kinds = keyKinds.get(find(held)) ?? new Set();
-                    // A key held dynamically is the kind its type
-                    // names, checked where the map takes it.
-                    const keyHeld = key.spread
-                        ? undefined
-                        : representation(key.value);
-                    kinds.add(
-                        !keyHeld
-                            ? "dynamic"
-                            : keyHeld.kind === "dynamic"
-                              ? representationOf(
-                                    checker,
-                                    key.value.type,
-                                    bakedVideos,
-                                ).kind
-                              : keyHeld.kind,
-                    );
-                    keyKinds.set(find(held), kinds);
+                    if (held.weak) {
+                        if (!nativeWeakMapMethod(map.name)) continue;
+                        const kinds = keyKinds.get(find(held)) ?? new Set();
+                        const keyHeld = key.spread
+                            ? undefined
+                            : representation(key.value);
+                        const checked = key.spread
+                            ? undefined
+                            : representationOf(
+                                  checker,
+                                  key.value.type,
+                                  bakedVideos,
+                              );
+                        const isEngineHandle =
+                            keyHeld?.kind === "handle" ||
+                            keyHeld?.kind === "resource" ||
+                            checked?.kind === "handle" ||
+                            checked?.kind === "resource";
+                        kinds.add(
+                            !keyHeld || isEngineHandle ? "invalid" : "weak",
+                        );
+                        keyKinds.set(find(held), kinds);
+                    } else if (nativeMapMethod(map.name)) {
+                        const kinds = keyKinds.get(find(held)) ?? new Set();
+                        // A key held dynamically is the kind its type
+                        // names, checked where the map takes it.
+                        const keyHeld = key.spread
+                            ? undefined
+                            : representation(key.value);
+                        kinds.add(
+                            !keyHeld
+                                ? "dynamic"
+                                : keyHeld.kind === "dynamic"
+                                  ? representationOf(
+                                        checker,
+                                        key.value.type,
+                                        bakedVideos,
+                                    ).kind
+                                  : keyHeld.kind,
+                        );
+                        keyKinds.set(find(held), kinds);
+                    }
                 }
         });
     for (const map of mapSites.values()) {
-        const kinds = keyKinds.get(find(map));
+        const root = find(map);
+        const kinds = keyKinds.get(root);
         const [kind] = kinds ?? [];
+        if (map.weak) {
+            if (!kinds) {
+                keyKinds.set(root, new Set(["weak"]));
+            } else if (kinds.size !== 1 || kind !== "weak") {
+                escape(map, "its weak map keys are not all weak-keyable");
+            }
+            continue;
+        }
         if (
             !kinds ||
             kinds.size !== 1 ||
@@ -715,6 +751,7 @@ export function analyzeNativeAllocations(
 
     const {
         typedCopies,
+        typedCopySources,
         equalityPairs,
         indexedRecords,
         notTuples,
@@ -1504,6 +1541,19 @@ export function analyzeNativeAllocations(
                     "a typed array copied to or from a dynamic one",
                 );
         }
+        for (const [target, source] of typedCopySources) {
+            const targetHeld = holds(target);
+            if (
+                targetHeld.length === 0 ||
+                targetHeld.some(
+                    (each) => !isCandidate(each) || escaped.has(find(each)),
+                )
+            )
+                escapeAll(
+                    holds(source),
+                    "a typed array copied into a dynamic one",
+                );
+        }
         const isDynamicValueSide = (expr: IrExpression): boolean => {
             const kind = representation(expr).kind;
             if (
@@ -1657,12 +1707,12 @@ export function analyzeNativeAllocations(
                     ? "undefined"
                     : "null",
             );
-    const mapKeys = new Map<MapSite | SetSite, "string" | "number">();
+    const mapKeys = new Map<MapSite | SetSite, "string" | "number" | "weak">();
     for (const root of new Set(groups.values()))
         if (isMapSite(root) || isSetSite(root))
             mapKeys.set(
                 root,
-                [...keyKinds.get(root)!][0] as "string" | "number",
+                [...keyKinds.get(root)!][0] as "string" | "number" | "weak",
             );
     for (const layout of program.layouts)
         if (!isCandidate(layout))

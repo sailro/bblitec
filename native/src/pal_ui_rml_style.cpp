@@ -2198,13 +2198,16 @@ void UiRmlRuntime::update_intrinsic_widths(bool force_remeasure) {
         // Row-flex `max-content` containers keep their children's measured sizes
         // across unrelated DOM updates; clearing and re-applying the same width
         // would trigger two full-document RmlUi layout passes unnecessarily.
-        if (projected.intrinsic_min_width == "max-content" && !force_remeasure) {
+        if (projected.intrinsic_min_width == "max-content" && !force_remeasure &&
+            !projected.intrinsic_dirty) {
             continue;
         }
+        projected.intrinsic_dirty = false;
         projected.intrinsic_width.set(*projected.element, Rml::PropertyId::Width, std::nullopt);
         projected.intrinsic_width_value.clear();
         cleared_width = true;
     }
+    any_intrinsic_dirty = false;
     if (cleared_width)
         context->Update();
 

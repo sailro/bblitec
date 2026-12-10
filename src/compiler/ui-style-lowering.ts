@@ -130,6 +130,140 @@ export type LoweredUiStyleRule = UiStyleSelectorShape &
         content?: UiGeneratedContent;
     };
 
+function splitTopLevelWhitespace(value: string): string[] {
+    const tokens: string[] = [];
+    let depth = 0;
+    let quote: string | null = null;
+    let start = -1;
+    for (let i = 0; i < value.length; i += 1) {
+        const ch = value[i]!;
+        if (quote) {
+            if (ch === "\\" && i + 1 < value.length) {
+                i += 1;
+            } else if (ch === quote) {
+                quote = null;
+            }
+            continue;
+        }
+        if (ch === '"' || ch === "'") {
+            if (start < 0) start = i;
+            quote = ch;
+            continue;
+        }
+        if (ch === "(") {
+            if (start < 0) start = i;
+            depth += 1;
+            continue;
+        }
+        if (ch === ")") {
+            if (depth > 0) depth -= 1;
+            continue;
+        }
+        if (depth === 0 && /\s/.test(ch)) {
+            if (start >= 0) {
+                tokens.push(value.slice(start, i));
+                start = -1;
+            }
+            continue;
+        }
+        if (start < 0) start = i;
+    }
+    if (start >= 0) tokens.push(value.slice(start));
+    return tokens;
+}
+
+function splitTopLevelSlash(token: string): [string, string | undefined] {
+    let depth = 0;
+    let quote: string | null = null;
+    for (let i = 0; i < token.length; i += 1) {
+        const ch = token[i]!;
+        if (quote) {
+            if (ch === "\\" && i + 1 < token.length) i += 1;
+            else if (ch === quote) quote = null;
+            continue;
+        }
+        if (ch === '"' || ch === "'") {
+            quote = ch;
+            continue;
+        }
+        if (ch === "(") depth += 1;
+        else if (ch === ")" && depth > 0) depth -= 1;
+        else if (ch === "/" && depth === 0)
+            return [token.slice(0, i), token.slice(i + 1)];
+    }
+    return [token, undefined];
+}
+
+function expandCssFontShorthands(css: string): string {
+    return css.replace(
+        /(?<![a-z0-9_-])font\s*:\s*([^;]+)\s*;?/gi,
+        (full, rawValue: string) => {
+            const { value: body, important } = splitUiImportant(rawValue);
+            const imp = important ? " !important" : "";
+            const tokens = splitTopLevelWhitespace(body.trim());
+            if (tokens.length < 2) return full;
+            let idx = 0;
+            let style: string | undefined;
+            let weight: string | undefined;
+            while (idx < tokens.length - 1) {
+                const lower = tokens[idx]!.toLowerCase();
+                if (lower === "italic" || lower === "oblique") {
+                    style = lower;
+                    idx += 1;
+                } else if (
+                    lower === "bold" ||
+                    lower === "bolder" ||
+                    lower === "lighter" ||
+                    /^(?:[1-9]\d{0,2}|1000)$/.test(lower)
+                ) {
+                    weight = lower;
+                    idx += 1;
+                } else if (lower === "normal" || lower === "small-caps") {
+                    idx += 1;
+                } else {
+                    break;
+                }
+            }
+            if (idx >= tokens.length - 1) return full;
+            const [rawSize, inlineLh] = splitTopLevelSlash(tokens[idx]!);
+            const size = rawSize.trim();
+            if (
+                !/^(?:[0-9]+(?:\.[0-9]*)?(?:px|rem|em|%|vw|vh|vmin|vmax|pt)|(?:var|calc|clamp|min|max)\(.+\)|xx-small|x-small|small|medium|large|x-large|xx-large|smaller|larger)$/i.test(
+                    size,
+                )
+            )
+                return full;
+            idx += 1;
+            let lineHeight = inlineLh?.trim();
+            if (lineHeight === "") {
+                lineHeight = tokens[idx];
+                idx += 1;
+            } else if (
+                lineHeight === undefined &&
+                idx < tokens.length &&
+                tokens[idx]!.startsWith("/")
+            ) {
+                if (tokens[idx] === "/") {
+                    lineHeight = tokens[idx + 1];
+                    idx += 2;
+                } else {
+                    lineHeight = tokens[idx]!.slice(1);
+                    idx += 1;
+                }
+            }
+            const family = tokens.slice(idx).join(" ").trim();
+            if (!family) return full;
+            return (
+                `${style ? `font-style:${style}${imp};` : ""}` +
+                `${weight ? `font-weight:${weight}${imp};` : ""}` +
+                `font-size:${size}${imp};` +
+                `${lineHeight ? `line-height:${lineHeight}${imp};` : ""}` +
+                `font-family:${family}${imp};`
+            );
+        },
+    );
+}
+
 /**
  * The retained UI's style lowering: a style declaration list as RmlUi takes it (`lowerUiAttributeLiteral`),
  * a `<style>` element's sheet as the native rules that replace its own
@@ -1373,29 +1507,12 @@ export class UiStyleLowering {
         const sourceValue = gradientTextColor
             ? value.replace(/\bbackground\s*:\s*linear-gradient\([^;]*;?/gi, "")
             : value;
-        let lowered = sourceValue
-            .replace(/\bposition\s*:\s*fixed\b/gi, "position:absolute")
-            .replace(
-                /\bfont\s*:\s*(?:(\d+|normal|bold)\s+)?clamp\(\s*[0-9.]+px\s*,\s*[0-9.]+vw\s*,\s*([0-9.]+)px\s*\)\s+([^;]+)\s*;?/gi,
-                (_match, weight, maximum, family) =>
-                    `${weight ? `font-weight:${weight};` : ""}` +
-                    `font-size:${maximum}px;font-family:${String(family)};`,
-            )
-            .replace(
-                /\bfont\s*:\s*(?:(\d+|normal|bold)\s+)?([0-9]+(?:\.[0-9]*)?)(px|rem)(?:\s*\/\s*([0-9]+(?:\.[0-9]*)?(?:px|rem)?))?\s+([^;]+)\s*;?/gi,
-                (_match, weight, size, unit, lineHeight, family) =>
-                    `${weight ? `font-weight:${weight};` : ""}` +
-                    `font-size:${size}${unit};` +
-                    `${lineHeight ? `line-height:${lineHeight};` : ""}` +
-                    `font-family:${String(family)};`,
-            )
-            .replace(
-                /\bfont\s*:\s*(?:(\d+|normal|bold)\s+)?clamp\(\s*[^,]+,\s*[^,]+,\s*([0-9]+(?:\.[0-9]*)?)(px|rem)\s*\)\s+([^;]+)\s*;?/gi,
-                (_match, weight, maximum, unit, family) =>
-                    `${weight ? `font-weight:${weight};` : ""}` +
-                    `font-size:${maximum}${unit};` +
-                    `font-family:${String(family)};`,
-            )
+        let lowered = expandCssFontShorthands(
+            sourceValue.replace(
+                /\bposition\s*:\s*fixed\b/gi,
+                "position:absolute",
+            ),
+        )
             .replace(
                 /\binset\s*:\s*([^;]+)\s*;?/gi,
                 (_match, offsets: string) => {

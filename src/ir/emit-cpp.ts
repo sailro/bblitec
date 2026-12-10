@@ -247,6 +247,7 @@ import {
     directCallback,
     mapIteration,
     nativeMapMethod,
+    nativeWeakMapMethod,
     localClosure,
     engineHandleKind,
     presentEngineHandleKind,
@@ -375,6 +376,7 @@ function held(representation: IrRepresentation): Held {
             return heldMap(
                 held(representation.key),
                 held(representation.value),
+                representation.weak,
             );
         case "map-entry":
             return heldEntry(
@@ -701,6 +703,8 @@ interface SpelledPlace {
     readonly prelude: readonly string[];
     readonly read: string;
     readonly write: (value: string) => string;
+    /** Optional unboxed `double` store, skipping Value boxing on numeric writes. */
+    readonly writeNumber?: (value: string) => string;
     readonly held: Held;
     /** Whether `read` is the C++ lvalue `write` assigns. */
     readonly lvalue: boolean;
@@ -2364,10 +2368,13 @@ class ProgramEmitter {
                 held: "number",
             };
         if (owner.kind !== "local" || !facts) return undefined;
-        // A realm's or a presentation host's canvas is a retained UI canvas,
-        // which owns its backing extent; its client box is the engine
-        // surface's.
-        if (facts.documentCanvases.has(owner.local)) {
+        // A realm's or a presentation host's engine canvas is a retained UI
+        // canvas whose client box is the engine surface's; other document
+        // canvases (e.g. 2D charts) keep their own layout box.
+        if (
+            facts.documentCanvases.has(owner.local) &&
+            facts.engineCanvases.has(owner.local)
+        ) {
             if (!property?.client || !facts.engineLocal) return undefined;
             return {
                 cpp: canvasSizeCpp(
@@ -4049,7 +4056,9 @@ class ProgramEmitter {
         if (elements) return `bbl::js::Array<${this.heldType(elements)}>`;
         const entries = entriesOf(kind);
         if (entries)
-            return `bbl::js::Map<${this.heldType(entries.key)}, ${this.heldType(entries.value)}>`;
+            return entries.weak
+                ? `bbl::js::WeakMap<${this.heldType(entries.value)}>`
+                : `bbl::js::Map<${this.heldType(entries.key)}, ${this.heldType(entries.value)}>`;
         const entry = entryOf(kind);
         if (entry)
             return `std::pair<${this.heldType(entry.key)}, ${this.heldType(entry.value)}>`;
@@ -7410,7 +7419,8 @@ class ProgramEmitter {
         // A native container's size, length or byte range
         // (`nativeContainerProperty`).
         const container =
-            entriesOf(object.held) || membersOf(object.held)
+            (entriesOf(object.held) && !entriesOf(object.held)?.weak) ||
+            membersOf(object.held)
                 ? "collection"
                 : object.held === "dataview"
                   ? "dataview"
@@ -7455,7 +7465,11 @@ class ProgramEmitter {
                 numeric: `bbl::ir::field_number(${receiver}, ${field}, ${key}, ${cache})`,
                 checked: `bbl::ir::field_number_checked(${receiver}, ${field}, ${key}, ${cache})`,
             };
-        if (site && this.nonDynamicEngineHandleObject(site.object)) {
+        if (
+            site &&
+            site.name !== "setSinkId" &&
+            this.nonDynamicEngineHandleObject(site.object)
+        ) {
             return {
                 cpp: `[&](const bbl::ir::Value& obj) -> bbl::ir::Value { return obj.is<bbl::ir::EngineObject>() ? bbl::ir::Value() : bbl::ir::get(obj, ${key}, ${cache}); }(${receiver})`,
                 held: "value",
@@ -7790,7 +7804,7 @@ class ProgramEmitter {
                         scope,
                         node,
                     );
-                // A native array's length, set: truncated (`values.length = 0`).
+                // A native array's length, set: truncate or grow (`values.length = n`).
                 if (target.name === "length" && elementsOf(container)) {
                     const holder = this.nativeHolder(
                         target.object,
@@ -7801,7 +7815,7 @@ class ProgramEmitter {
                         prelude: holder.prelude,
                         read: `static_cast<double>(${holder.cpp}.size())`,
                         write: (value) =>
-                            `bbl::js::array_truncate(${holder.cpp}, ${value});`,
+                            `bbl::js::array_set_length(${holder.cpp}, ${value});`,
                         held: "number",
                         lvalue: false,
                     };
@@ -8034,6 +8048,12 @@ class ProgramEmitter {
                     read: `bbl::ir::element(${holder}, ${key})`,
                     write: (value) =>
                         `bbl::ir::set_element(${holder}, ${key}, ${value}${scope.strictness});`,
+                    ...(keyHeld === "number"
+                        ? {
+                              writeNumber: (value: string) =>
+                                  `bbl::ir::set_element(${holder}, ${key}, ${value}${scope.strictness});`,
+                          }
+                        : {}),
                     held: "value",
                     lvalue: false,
                 };
@@ -8188,7 +8208,7 @@ class ProgramEmitter {
                 held: kind,
             };
         const store = (value: Spelled): string =>
-            `${place.write(this.convert(value.cpp, value.held, place.held, node, value.absent))} return ${this.convert(value.cpp, value.held, kind, node, value.absent)};`;
+            `${place.writeNumber && value.held === "number" ? place.writeNumber(value.cpp) : place.write(this.convert(value.cpp, value.held, place.held, node, value.absent))} return ${this.convert(value.cpp, value.held, kind, node, value.absent)};`;
         if (operator === undefined) {
             const spelled = this.spell(expression.value, scope);
             // An absent constant stored as a native struct reference is none.
@@ -8249,13 +8269,17 @@ class ProgramEmitter {
                     : operator === "||"
                       ? this.truthy(current).cpp
                       : this.negateTest(this.nullish(current, "nullish")).cpp;
+            const keptOpt =
+                operator === "??" || operator === "||"
+                    ? optionalOf(place.held)
+                    : undefined;
             const value = this.spell(expression.value, scope);
             const right = this.temporary();
             return {
                 cpp: this.placeLambda(
                     place,
                     kind,
-                    `${read} if (${keep}) return ${this.convert(old, place.held, kind, node)}; auto ${right} = ${value.cpp}; ${store({ cpp: right, held: value.held })}`,
+                    `${read} if (${keep}) return ${this.convert(keptOpt ? `(*${old})` : old, keptOpt ? keptOpt.value : place.held, kind, node)}; auto ${right} = ${value.cpp}; ${store({ cpp: right, held: value.held })}`,
                     value.awaitNode,
                 ),
                 held: kind,
@@ -8869,7 +8893,11 @@ class ProgramEmitter {
                 : operator === "||"
                   ? this.truthy(holder).cpp
                   : this.negateTest(this.nullish(holder, "nullish")).cpp;
-        const decided = `if (${keep}) return ${this.convert(name, left.held, kind, node)}; return ${this.convert(right.cpp, right.held, kind, node, right.absent)};`;
+        const keptOpt =
+            operator === "??" || operator === "||"
+                ? optionalOf(left.held)
+                : undefined;
+        const decided = `if (${keep}) return ${this.convert(keptOpt ? `(*${name})` : name, keptOpt ? keptOpt.value : left.held, kind, node)}; return ${this.convert(right.cpp, right.held, kind, node, right.absent)};`;
         // A left operand that awaits (`(await p) ?? []`) is the lambda's
         // argument: it runs first, as it does inside, in the coroutine,
         // which cannot suspend inside the lambda.
@@ -10414,9 +10442,15 @@ class ProgramEmitter {
         // A native map's method, named where the checker gives its receiver
         // no Map type (`let m: Map<K, V> | null = null` filled elsewhere):
         // the map's operation, as storage holds it.
-        if (entriesOf(receiver.held) && nativeMapMethod(name))
+        const mapEntries = entriesOf(receiver.held);
+        if (
+            mapEntries &&
+            (mapEntries.weak
+                ? nativeWeakMapMethod(name)
+                : nativeMapMethod(name))
+        )
             return this.intrinsicCall(
-                `Map.prototype.${name}`,
+                `${mapEntries.weak ? "WeakMap" : "Map"}.prototype.${name}`,
                 receiver,
                 args,
                 scope,

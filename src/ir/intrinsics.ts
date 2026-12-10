@@ -183,8 +183,13 @@ export type Held =
     | { readonly kind: "struct"; readonly id: number }
     /** A native typed array of `element`. */
     | { readonly kind: "array"; readonly element: Held }
-    /** A native map of `key` to `value`. */
-    | { readonly kind: "map"; readonly key: Held; readonly value: Held }
+    /** A native map or weak map of `key` to `value`. */
+    | {
+          readonly kind: "map";
+          readonly key: Held;
+          readonly value: Held;
+          readonly weak?: true;
+      }
     /** A native map's entry a `for...of` gives, of `key` and `value`. */
     | { readonly kind: "entry"; readonly key: Held; readonly value: Held }
     /** A native set of `key`. */
@@ -214,8 +219,10 @@ export function heldArray(element: Held): Held {
     return { kind: "array", element };
 }
 
-export function heldMap(key: Held, value: Held): Held {
-    return { kind: "map", key, value };
+export function heldMap(key: Held, value: Held, weak?: true): Held {
+    return weak
+        ? { kind: "map", key, value, weak: true }
+        : { kind: "map", key, value };
 }
 
 export function heldEntry(key: Held, value: Held): Held {
@@ -259,6 +266,7 @@ export function heldEquals(left: Held, right: Held): boolean {
         case "map":
             return (
                 right.kind === "map" &&
+                Boolean(left.weak) === Boolean(right.weak) &&
                 heldEquals(left.key, right.key) &&
                 heldEquals(left.value, right.value)
             );
@@ -347,12 +355,18 @@ export function optionalOf(
         : undefined;
 }
 
-/** The keys and values a native map holds. */
+/** The keys and values a native map or weak map holds. */
 export function entriesOf(
     kind: Held,
-): { readonly key: Held; readonly value: Held } | undefined {
+):
+    | { readonly key: Held; readonly value: Held; readonly weak?: true }
+    | undefined {
     return typeof kind === "object" && kind.kind === "map"
-        ? { key: kind.key, value: kind.value }
+        ? {
+              key: kind.key,
+              value: kind.value,
+              ...(kind.weak ? { weak: true } : {}),
+          }
         : undefined;
 }
 
@@ -912,6 +926,50 @@ export const NATIVE_MAP_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
             return { cpp: `${call.receiver!.cpp}.clear()`, held: "void" };
         },
     ],
+    [
+        "WeakMap.prototype.get",
+        (call, spelling) => {
+            const { value } = nativeEntries(call, spelling);
+            const [given] = plainArguments(call, spelling, 1, 1);
+            const keyCpp = `bbl::ir::weak_key_identity(${given!.cpp})`;
+            const read = `(${call.receiver!.cpp}, ${keyCpp})`;
+            const result = call.result;
+            const optional = result ? optionalOf(result) : undefined;
+            if (optional && heldEquals(optional.value, value))
+                return {
+                    cpp: `bbl::ir::native_weak_map_find${read}`,
+                    held: result!,
+                };
+            return call.result === "value" && structOf(value) === undefined
+                ? {
+                      cpp: `bbl::ir::native_weak_map_value${read}`,
+                      held: "value",
+                  }
+                : { cpp: `bbl::ir::native_weak_map_get${read}`, held: value };
+        },
+    ],
+    [
+        "WeakMap.prototype.set",
+        (call, spelling) => {
+            const { value } = nativeEntries(call, spelling);
+            const [given, stored] = plainArguments(call, spelling, 2, 2);
+            return {
+                cpp: `bbl::ir::native_weak_map_set(${call.receiver!.cpp}, bbl::ir::weak_key_identity(${given!.cpp}), ${spelling.convert(stored!, value)})`,
+                held: call.receiver!.held,
+            };
+        },
+    ],
+    ...(["has", "delete"] as const).map((method): [string, Speller] => [
+        `WeakMap.prototype.${method}`,
+        (call, spelling) => {
+            nativeEntries(call, spelling);
+            const [given] = plainArguments(call, spelling, 1, 1);
+            return {
+                cpp: `${call.receiver!.cpp}.${method === "has" ? "has" : "erase"}(bbl::ir::weak_key_identity(${given!.cpp}))`,
+                held: "boolean",
+            };
+        },
+    ]),
 ]);
 
 /** A native set receiver's members' kind. */
@@ -993,10 +1051,28 @@ export const NATIVE_TYPED_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
 >([
     [
         "fill",
-        (call, spelling) => ({
-            cpp: `bbl::ir::native_typed_fill(${call.receiver!.cpp}, ${spelling.convert(call.arguments[0]!, "number")})`,
-            held: call.receiver!.held,
-        }),
+        (call, spelling) => {
+            const value = spelling.convert(call.arguments[0]!, "number");
+            const start = call.arguments[1]
+                ? spelling.convert(call.arguments[1], "number")
+                : undefined;
+            const endArg = call.arguments[2];
+            const end = endArg
+                ? endArg.held === "number"
+                    ? endArg.cpp
+                    : `bbl::ir::typed_end_bound(${spelling.convert(endArg, "value")})`
+                : undefined;
+            const bounds =
+                end !== undefined
+                    ? `, ${start ?? "0.0"}, ${end}`
+                    : start !== undefined
+                      ? `, ${start}`
+                      : "";
+            return {
+                cpp: `bbl::ir::native_typed_fill(${call.receiver!.cpp}, ${value}${bounds})`,
+                held: call.receiver!.held,
+            };
+        },
     ],
     ...(["slice", "subarray"] as const).map((range): [string, Speller] => [
         range,
@@ -1007,16 +1083,34 @@ export const NATIVE_TYPED_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
     ]),
     [
         "set",
-        (call, spelling) => ({
-            cpp: jsTypedArraySet(
-                call.receiver!.cpp,
-                spelling.convert(call.arguments[0]!, call.receiver!.held),
-                call.arguments[1]
-                    ? spelling.convert(call.arguments[1], "number")
-                    : "0.0",
-            ),
-            held: "void",
-        }),
+        (call, spelling) => {
+            const source = call.arguments[0]!;
+            const offset = call.arguments[1]
+                ? spelling.convert(call.arguments[1], "number")
+                : "0.0";
+            if (
+                typedOf(source.held) !== undefined &&
+                typedOf(source.held) === typedOf(call.receiver!.held)
+            )
+                return {
+                    cpp: jsTypedArraySet(
+                        call.receiver!.cpp,
+                        source.cpp,
+                        offset,
+                    ),
+                    held: "void",
+                };
+            const sourceCpp =
+                typedOf(source.held) !== undefined ||
+                elementsOf(source.held) === "number" ||
+                elementsOf(source.held) === "value"
+                    ? source.cpp
+                    : spelling.convert(source, "value");
+            return {
+                cpp: `bbl::ir::native_typed_set(${call.receiver!.cpp}, ${sourceCpp}, ${offset})`,
+                held: "void",
+            };
+        },
     ],
     [
         "map",
@@ -1121,7 +1215,11 @@ export function nativeArrayConstruction(
                 held: result,
             };
         };
-    if (name === "Map" && entriesOf(result) !== undefined)
+    const mapEntries = entriesOf(result);
+    if (
+        (name === "Map" && mapEntries !== undefined && !mapEntries.weak) ||
+        (name === "WeakMap" && mapEntries?.weak)
+    )
         return (call, spelling) => {
             plainArguments(call, spelling, 0, 0);
             return { cpp: `${type}()`, held: result };
@@ -1280,6 +1378,16 @@ function arrayMethod(
  * A library function of one value (`Number(x)`, `Array.isArray(x)`): the
  * runtime's function of a dynamic value; a missing argument is undefined.
  */
+function numberPredicateFunction(helper: string): Speller {
+    return (call, spelling) => {
+        const [value] = plainArguments(call, spelling, 0, 1);
+        return {
+            cpp: `bbl::ir::${helper}(${value?.held === "number" ? value.cpp : optionalValue(spelling, value)})`,
+            held: "boolean",
+        };
+    };
+}
+
 function valueFunction(helper: string, result: Held): Speller {
     return (call, spelling) => {
         const [value] = plainArguments(call, spelling, 0, 1);
@@ -2708,12 +2816,60 @@ export const IR_GLOBAL_VALUES: ReadonlyMap<
         }),
     ],
     ["performance.memory", () => ({ cpp: "bbl::ir::Value()", held: "value" })],
-    ["screen.width", () => ({ cpp: "1920.0", held: "number" })],
-    ["screen.height", () => ({ cpp: "1080.0", held: "number" })],
-    ["screen.availWidth", () => ({ cpp: "1920.0", held: "number" })],
-    ["screen.availHeight", () => ({ cpp: "1080.0", held: "number" })],
-    ["screen.colorDepth", () => ({ cpp: "24.0", held: "number" })],
-    ["screen.pixelDepth", () => ({ cpp: "24.0", held: "number" })],
+    [
+        "screen.width",
+        (spelling) => ({
+            cpp: spelling.realm()
+                ? "bbl::pal::window_screen_metrics().width"
+                : "1920.0",
+            held: "number",
+        }),
+    ],
+    [
+        "screen.height",
+        (spelling) => ({
+            cpp: spelling.realm()
+                ? "bbl::pal::window_screen_metrics().height"
+                : "1080.0",
+            held: "number",
+        }),
+    ],
+    [
+        "screen.availWidth",
+        (spelling) => ({
+            cpp: spelling.realm()
+                ? "bbl::pal::window_screen_metrics().available_width"
+                : "1920.0",
+            held: "number",
+        }),
+    ],
+    [
+        "screen.availHeight",
+        (spelling) => ({
+            cpp: spelling.realm()
+                ? "bbl::pal::window_screen_metrics().available_height"
+                : "1080.0",
+            held: "number",
+        }),
+    ],
+    [
+        "screen.colorDepth",
+        (spelling) => ({
+            cpp: spelling.realm()
+                ? "bbl::pal::window_screen_metrics().color_depth"
+                : "24.0",
+            held: "number",
+        }),
+    ],
+    [
+        "screen.pixelDepth",
+        (spelling) => ({
+            cpp: spelling.realm()
+                ? "bbl::pal::window_screen_metrics().color_depth"
+                : "24.0",
+            held: "number",
+        }),
+    ],
     [
         "navigator.userAgent",
         () => ({
@@ -2849,11 +3005,23 @@ export const IR_GLOBAL_VALUES: ReadonlyMap<
     ],
     [
         "AudioContext.prototype",
-        () => ({ cpp: "bbl::ir::make_literal()", held: "value" }),
+        (spelling) => ({
+            cpp:
+                spelling.engine() || spelling.realm()
+                    ? "bbl::ir::audio_context_prototype()"
+                    : "bbl::ir::make_literal()",
+            held: "value",
+        }),
     ],
     [
         "navigator.mediaDevices",
-        () => ({ cpp: "bbl::ir::Value()", held: "value" }),
+        (spelling) => ({
+            cpp:
+                spelling.engine() || spelling.realm()
+                    ? "bbl::ir::navigator_media_devices()"
+                    : "bbl::ir::Value()",
+            held: "value",
+        }),
     ],
 ]);
 
@@ -5113,6 +5281,38 @@ function collectionRows(): [string, Speller][] {
                 held: "value",
             };
         };
+    const isWeakNativeKey = (held: Held): boolean => {
+        const inner = optionalOf(held)?.value ?? held;
+        return structOf(inner) !== undefined || elementsOf(inner) !== undefined;
+    };
+    const weakKeyMethod =
+        (
+            nativeHelper: string,
+            dynamicHelper: string,
+            arity: number,
+            result: Held,
+        ): Speller =>
+        (call, spelling) => {
+            const args = plainArguments(call, spelling, arity, arity);
+            const key = args[0]!;
+            if (isWeakNativeKey(key.held)) {
+                const rest = args
+                    .slice(1)
+                    .map((arg) => `, ${spelling.convert(arg, "value")}`)
+                    .join("");
+                return {
+                    cpp: `bbl::ir::${nativeHelper}(${receiver(call, spelling, "value")}, bbl::ir::weak_key_identity(${key.cpp})${rest})`,
+                    held: result,
+                };
+            }
+            return dynamicFunction(
+                dynamicHelper,
+                arity,
+                arity,
+                result,
+                "value",
+            )(call, spelling);
+        };
     const rows: [string, Speller][] = [
         ["Map", dynamicFunction("make_map", 0, 1, "value")],
         ["Set", dynamicFunction("make_set", 0, 1, "value")],
@@ -5128,11 +5328,11 @@ function collectionRows(): [string, Speller][] {
         ],
         [
             "WeakMap.prototype.get",
-            dynamicFunction("map_get", 1, 1, "value", "value"),
+            weakKeyMethod("weak_map_get", "map_get", 1, "value"),
         ],
         [
             "WeakMap.prototype.set",
-            dynamicFunction("map_set", 2, 2, "value", "value"),
+            weakKeyMethod("weak_map_set", "map_set", 2, "value"),
         ],
         [
             "Set.prototype.add",
@@ -5140,21 +5340,48 @@ function collectionRows(): [string, Speller][] {
         ],
         [
             "WeakSet.prototype.add",
-            dynamicFunction("set_add", 1, 1, "value", "value"),
+            weakKeyMethod("weak_set_add", "set_add", 1, "value"),
         ],
     ];
     for (const owner of ["Map", "Set", "WeakMap", "WeakSet"]) {
+        const isWeak = owner.startsWith("Weak");
         rows.push(
             [
                 `${owner}.prototype.has`,
-                dynamicFunction("collection_has", 1, 1, "boolean", "value"),
+                isWeak
+                    ? weakKeyMethod(
+                          "weak_collection_has",
+                          "collection_has",
+                          1,
+                          "boolean",
+                      )
+                    : dynamicFunction(
+                          "collection_has",
+                          1,
+                          1,
+                          "boolean",
+                          "value",
+                      ),
             ],
             [
                 `${owner}.prototype.delete`,
-                dynamicFunction("collection_delete", 1, 1, "boolean", "value"),
+                isWeak
+                    ? weakKeyMethod(
+                          "weak_collection_delete",
+                          "collection_delete",
+                          1,
+                          "boolean",
+                      )
+                    : dynamicFunction(
+                          "collection_delete",
+                          1,
+                          1,
+                          "boolean",
+                          "value",
+                      ),
             ],
         );
-        if (owner.startsWith("Weak")) continue;
+        if (isWeak) continue;
         rows.push(
             [
                 `${owner}.prototype.clear`,
@@ -5203,6 +5430,17 @@ function typedArrayRows(): [string, Speller][] {
                 `${name}.from`,
                 (call, spelling) => {
                     const [source, map] = plainArguments(call, spelling, 1, 2);
+                    if (
+                        !map &&
+                        source &&
+                        (elementsOf(source.held) === "number" ||
+                            elementsOf(source.held) === "value" ||
+                            typedOf(source.held) !== undefined)
+                    )
+                        return {
+                            cpp: `bbl::ir::typed_value_from<${element}>(${source.cpp})`,
+                            held: "value",
+                        };
                     const values = map
                         ? `bbl::ir::array_from(${spelling.convert(source!, "value")}, ${spelling.convert(map, "value")})`
                         : spelling.convert(source!, "value");
@@ -6556,7 +6794,7 @@ export const IR_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
         (call, spelling) => {
             plainArguments(call, spelling, 0, 0);
             return {
-                cpp: `(static_cast<void>(${receiver(call, spelling, "value")}), bbl::ir::Value(bbl::js::Array<bbl::ir::Value>{}))`,
+                cpp: `bbl::ir::call_event_value_method(${receiver(call, spelling, "value")}, "composedPath", bbl::ir::Value(bbl::js::Array<bbl::ir::Value>{}))`,
                 held: "value",
             };
         },
@@ -7119,17 +7357,49 @@ export const IR_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
             };
         },
     ],
-    ["Number", valueFunction("to_number", "number")],
-    ["Boolean", valueFunction("truthy", "boolean")],
-    ["Number.isFinite", valueFunction("number_is_finite", "boolean")],
-    ["Number.isNaN", valueFunction("number_is_nan", "boolean")],
-    ["Number.isInteger", valueFunction("number_is_integer", "boolean")],
     [
-        "Number.isSafeInteger",
-        valueFunction("number_is_safe_integer", "boolean"),
+        "Number",
+        (call, spelling) => {
+            const [value] = plainArguments(call, spelling, 0, 1);
+            if (!value) return { cpp: "0.0", held: "number" };
+            if (value.held === "number")
+                return { cpp: value.cpp, held: "number" };
+            if (value.held === "boolean")
+                return { cpp: `((${value.cpp}) ? 1.0 : 0.0)`, held: "number" };
+            return {
+                cpp: `bbl::ir::to_number(${spelling.convert(value, "value")})`,
+                held: "number",
+            };
+        },
     ],
-    ["isFinite", valueFunction("is_finite", "boolean")],
-    ["isNaN", valueFunction("is_nan", "boolean")],
+    [
+        "Boolean",
+        (call, spelling) => {
+            const [value] = plainArguments(call, spelling, 0, 1);
+            if (!value) return { cpp: "false", held: "boolean" };
+            if (value.held === "boolean")
+                return { cpp: value.cpp, held: "boolean" };
+            if (
+                value.held === "number" ||
+                value.held === "string" ||
+                value.held === "bigint"
+            )
+                return {
+                    cpp: `bbl::ir::truthy(${value.cpp})`,
+                    held: "boolean",
+                };
+            return {
+                cpp: `bbl::ir::truthy(${spelling.convert(value, "value")})`,
+                held: "boolean",
+            };
+        },
+    ],
+    ["Number.isFinite", numberPredicateFunction("number_is_finite")],
+    ["Number.isNaN", numberPredicateFunction("number_is_nan")],
+    ["Number.isInteger", numberPredicateFunction("number_is_integer")],
+    ["Number.isSafeInteger", numberPredicateFunction("number_is_safe_integer")],
+    ["isFinite", numberPredicateFunction("is_finite")],
+    ["isNaN", numberPredicateFunction("is_nan")],
     ["Array.isArray", valueFunction("is_array", "boolean")],
     ...promiseRows(),
     ...UI_ROWS,

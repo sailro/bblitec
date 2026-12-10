@@ -450,8 +450,25 @@ void ensure_shader_variant(GpuState& state, std::uint32_t variant) {
             }
             return slots;
         };
+        const auto declared_storage_slots = [&](const std::vector<std::string>& names) {
+            std::vector<std::size_t> slots;
+            slots.reserve(names.size());
+            for (const auto& name : names) {
+                const auto found =
+                    std::find_if(info.storage_buffers.begin(), info.storage_buffers.end(),
+                                 [&](const upstream::ShaderStorageBufferInfo& candidate) {
+                                     return name == candidate.name;
+                                 });
+                slots.push_back(
+                    found == info.storage_buffers.end()
+                        ? std::numeric_limits<std::size_t>::max()
+                        : static_cast<std::size_t>(found - info.storage_buffers.begin()));
+            }
+            return slots;
+        };
         return ShaderStageTextureSlots{declared_slots(stage.textures),
-                                       declared_slots(stage.storage_textures)};
+                                       declared_slots(stage.storage_textures),
+                                       declared_storage_slots(stage.storage)};
     };
     state.shader_vertex_texture_slots[variant] = texture_slots(state.shader_vertex_slots[variant]);
     state.shader_fragment_texture_slots[variant] =
@@ -2740,23 +2757,30 @@ public:
                                         };
                                     push_stage_block(shader_info.vertex, false);
                                     push_stage_block(shader_info.fragment, true);
+                                    const auto& vertex_declared =
+                                        state.shader_vertex_texture_slots[draw_item.shader_variant];
+                                    const auto& fragment_declared =
+                                        state.shader_fragment_texture_slots[draw_item
+                                                                                .shader_variant];
                                     bind_stage_storage(
                                         task_pass,
                                         state.shader_vertex_slots[draw_item.shader_variant], false,
                                         "shader material vertex stage",
                                         state.storage_binding_scratch,
-                                        [&](const std::string& name, std::size_t) {
-                                            return shader_storage_buffer(state, engine, *material,
-                                                                         shader_info, name);
+                                        [&](const std::string&, std::size_t packed) {
+                                            return shader_storage_buffer_at(
+                                                state, engine, *material,
+                                                vertex_declared.storage_buffers[packed]);
                                         });
                                     bind_stage_storage(
                                         task_pass,
                                         state.shader_fragment_slots[draw_item.shader_variant], true,
                                         "shader material fragment stage",
                                         state.storage_binding_scratch,
-                                        [&](const std::string& name, std::size_t) {
-                                            return shader_storage_buffer(state, engine, *material,
-                                                                         shader_info, name);
+                                        [&](const std::string&, std::size_t packed) {
+                                            return shader_storage_buffer_at(
+                                                state, engine, *material,
+                                                fragment_declared.storage_buffers[packed]);
                                         });
                                     bind_shader_material_textures(state, task_pass, draw_context,
                                                                   engine, draw_item.material,
@@ -4546,19 +4570,25 @@ public:
                             };
                         push_stage_block(shader_info.vertex, false);
                         push_stage_block(shader_info.fragment, true);
+                        const auto& vertex_declared =
+                            state.shader_vertex_texture_slots[item.shader_variant];
+                        const auto& fragment_declared =
+                            state.shader_fragment_texture_slots[item.shader_variant];
                         bind_stage_storage(pass, state.shader_vertex_slots[item.shader_variant],
                                            false, "shader material vertex stage",
                                            state.storage_binding_scratch,
-                                           [&](const std::string& name, std::size_t) {
-                                               return shader_storage_buffer(
-                                                   state, engine, *material, shader_info, name);
+                                           [&](const std::string&, std::size_t packed) {
+                                               return shader_storage_buffer_at(
+                                                   state, engine, *material,
+                                                   vertex_declared.storage_buffers[packed]);
                                            });
                         bind_stage_storage(pass, state.shader_fragment_slots[item.shader_variant],
                                            true, "shader material fragment stage",
                                            state.storage_binding_scratch,
-                                           [&](const std::string& name, std::size_t) {
-                                               return shader_storage_buffer(
-                                                   state, engine, *material, shader_info, name);
+                                           [&](const std::string&, std::size_t packed) {
+                                               return shader_storage_buffer_at(
+                                                   state, engine, *material,
+                                                   fragment_declared.storage_buffers[packed]);
                                            });
                         bind_shader_material_textures(state, pass, *pass_scene, engine,
                                                       item.material, item.shader_variant, mesh);

@@ -54,7 +54,9 @@ struct Registry {
 inline thread_local Registry registry;
 
 struct Node {
+    static constexpr std::size_t no_graph_index = ~std::size_t{0};
     std::size_t registry_index = 0;
+    std::size_t graph_index = no_graph_index;
     std::size_t incoming = 0;
     bool reachable = false;
     bool payload_alive = false;
@@ -87,8 +89,57 @@ struct Node {
     virtual void unpin() noexcept = 0;
     virtual std::weak_ptr<const void> shared_owner() const noexcept { return {}; }
     virtual std::weak_ptr<const void> weak_owner() const noexcept { return shared_owner(); }
+    virtual const void* payload_address() const noexcept { return nullptr; }
 };
 using SharedNodes = std::vector<std::pair<std::weak_ptr<const void>, Node*>>;
+
+/** Flat open-addressed pointer map (`payload_address() -> Node*`) for O(1) GC edge resolution. */
+struct PayloadMap {
+    struct Slot {
+        const void* key = nullptr;
+        Node* value = nullptr;
+    };
+    std::vector<Slot> slots;
+    std::size_t mask = 0;
+
+    void reset(std::size_t expected) {
+        std::size_t cap = 64;
+        const std::size_t need = expected * 2 + 8;
+        while (cap < need)
+            cap <<= 1;
+        slots.assign(cap, Slot{});
+        mask = cap - 1;
+    }
+    static std::size_t hash_ptr(const void* ptr) noexcept {
+        std::size_t x = reinterpret_cast<std::uintptr_t>(ptr);
+        x ^= x >> 33;
+        x *= 0xff51afd7ed558ccdULL;
+        x ^= x >> 33;
+        return x;
+    }
+    void insert(const void* key, Node* node) noexcept {
+        if (!key || slots.empty())
+            return;
+        std::size_t i = hash_ptr(key) & mask;
+        while (slots[i].key != nullptr) {
+            if (slots[i].key == key)
+                return;
+            i = (i + 1) & mask;
+        }
+        slots[i] = Slot{key, node};
+    }
+    [[nodiscard]] Node* find(const void* key) const noexcept {
+        if (!key || slots.empty())
+            return nullptr;
+        std::size_t i = hash_ptr(key) & mask;
+        while (slots[i].key != nullptr) {
+            if (slots[i].key == key)
+                return slots[i].value;
+            i = (i + 1) & mask;
+        }
+        return nullptr;
+    }
+};
 
 BBLITE_GC_INLINE Node* find_shared_node(const SharedNodes& shared,
                                         const std::weak_ptr<const void>& owner);
@@ -108,8 +159,8 @@ public:
                      void*);
     };
     TraceVisitor(const gc::SharedNodes& shared, Edge edge, void* state = nullptr,
-                 const Discovery* discovery = nullptr)
-        : shared_(shared), edge_(edge), state_(state), discovery_(discovery) {}
+                 const Discovery* discovery = nullptr, const gc::PayloadMap* payloads = nullptr)
+        : shared_(shared), edge_(edge), state_(state), discovery_(discovery), payloads_(payloads) {}
     void edge(gc::Node* node) const {
         if (node)
             edge_(node, state_);
@@ -138,10 +189,27 @@ public:
     template <typename T> void operator()(const std::shared_ptr<T>& value) const {
         if (!value)
             return;
-        const std::weak_ptr<const void> owner(value);
-        if (auto* node = gc::find_shared_node(shared_, owner))
-            edge(node);
-        else if (discovery_) {
+        if constexpr (requires { value->gc_bound_node(); }) {
+            if (auto* node = value->gc_bound_node()) {
+                edge(node);
+                return;
+            }
+        }
+        if (payloads_) {
+            if (auto* node = payloads_->find(static_cast<const void*>(value.get()))) {
+                edge(node);
+                return;
+            }
+        }
+        if (!shared_.empty()) {
+            const std::weak_ptr<const void> owner(value);
+            if (auto* node = gc::find_shared_node(shared_, owner)) {
+                edge(node);
+                return;
+            }
+        }
+        if (discovery_) {
+            const std::weak_ptr<const void> owner(value);
             Trace trace = nullptr;
             if constexpr (!std::is_void_v<T> && requires { sizeof(T); })
                 trace = trace_value<T>;
@@ -223,6 +291,7 @@ private:
     Edge edge_;
     void* state_;
     const Discovery* discovery_;
+    const gc::PayloadMap* payloads_;
 };
 
 namespace gc {
@@ -299,6 +368,7 @@ template <typename T> struct SharedBlock final : Node {
     void pin() noexcept override { retained = identity.lock(); }
     void unpin() noexcept override { auto release = std::move(retained); }
     std::weak_ptr<const void> shared_owner() const noexcept override { return identity; }
+    const void* payload_address() const noexcept override { return std::addressof(value); }
 };
 } // namespace gc
 

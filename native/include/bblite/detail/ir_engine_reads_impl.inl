@@ -331,6 +331,98 @@ ui_element_get(Engine& engine, UiElementHandle ui, std::string_view key) {
         }
         return Value(std::move(out));
     }
+#if BBLITE_HAS_DOM_INPUT
+    if (key == "setPointerCapture") {
+        Engine* target_engine = &ui_engine;
+        return ir::native_function([target_engine, ui](Array<Value> args) -> Value {
+            dom_set_pointer_capture(dom_target_value(*target_engine, DomEventTarget::node(ui.value)),
+                                    to_number(argument(args, 0)));
+            return Value();
+        });
+    }
+    if (key == "releasePointerCapture") {
+        Engine* target_engine = &ui_engine;
+        return ir::native_function([target_engine, ui](Array<Value> args) -> Value {
+            dom_release_pointer_capture(
+                dom_target_value(*target_engine, DomEventTarget::node(ui.value)),
+                to_number(argument(args, 0)));
+            return Value();
+        });
+    }
+    if (key == "hasPointerCapture") {
+        Engine* target_engine = &ui_engine;
+        return ir::native_function([target_engine, ui](Array<Value> args) -> Value {
+            return Value(dom_has_pointer_capture(
+                dom_target_value(*target_engine, DomEventTarget::node(ui.value)),
+                to_number(argument(args, 0))));
+        });
+    }
+#endif
+    if (key == "focus") {
+        Engine* target_engine = &ui_engine;
+        return ir::native_function([target_engine, ui](Array<Value>) -> Value {
+            ui_focus(*target_engine, ui);
+            return Value();
+        });
+    }
+    if (key == "blur") {
+        Engine* target_engine = &ui_engine;
+        return ir::native_function([target_engine, ui](Array<Value>) -> Value {
+            ui_blur(*target_engine, ui);
+            return Value();
+        });
+    }
+    if (key == "getAttribute") {
+        Engine* target_engine = &ui_engine;
+        return ir::native_function([target_engine, ui](Array<Value> args) -> Value {
+            const std::string name = to_string(argument(args, 0));
+            return ui_has_attribute(*target_engine, ui, name)
+                       ? Value(ui_get_attribute(*target_engine, ui, name))
+                       : Value(Null{});
+        });
+    }
+    if (key == "setAttribute") {
+        Engine* target_engine = &ui_engine;
+        return ir::native_function([target_engine, ui](Array<Value> args) -> Value {
+            ui_set_attribute(*target_engine, ui, to_string(argument(args, 0)),
+                             to_string(argument(args, 1)));
+            return Value();
+        });
+    }
+    if (key == "removeAttribute") {
+        Engine* target_engine = &ui_engine;
+        return ir::native_function([target_engine, ui](Array<Value> args) -> Value {
+            ui_remove_attribute(*target_engine, ui, to_string(argument(args, 0)));
+            return Value();
+        });
+    }
+    if (key == "hasAttribute") {
+        Engine* target_engine = &ui_engine;
+        return ir::native_function([target_engine, ui](Array<Value> args) -> Value {
+            return Value(ui_has_attribute(*target_engine, ui, to_string(argument(args, 0))));
+        });
+    }
+    if (key == "contains") {
+        Engine* target_engine = &ui_engine;
+        return ir::native_function([target_engine, ui](Array<Value> args) -> Value {
+            const Value other = argument(args, 0);
+            const auto* obj = other.get_if<EngineObject>();
+            const auto child = obj ? ui_handle_of(*obj) : std::nullopt;
+            return Value(child.has_value() && ui_contains(*target_engine, ui, *child));
+        });
+    }
+    if (key == "getBoundingClientRect") {
+        Engine* target_engine = &ui_engine;
+        return ir::native_function([target_engine, ui](Array<Value>) -> Value {
+            const auto r = ui_client_rect(*target_engine, ui);
+            static const Shape& rect_shape =
+                Shape::literal({"left", "top", "right", "bottom", "width", "height", "x", "y"});
+            return make_object(rect_shape,
+                               {Value(r.left), Value(r.top), Value(r.left + r.width),
+                                Value(r.top + r.height), Value(r.width), Value(r.height),
+                                Value(r.left), Value(r.top)});
+        });
+    }
     return std::nullopt;
 }
 
@@ -341,8 +433,12 @@ ui_element_get(Engine& engine, UiElementHandle ui, std::string_view key) {
            key == "title" || key == "placeholder" || key == "src" || key == "href" ||
            key == "alt" || key == "type" || key == "name" || key == "ariaLabel" ||
            key == "tabIndex" || key == "isConnected" || key == "isContentEditable" ||
-           key == "scrollLeft" || key == "scrollTop" ||
-           key == "style" || key == "parentElement" || key == "parentNode" || key == "children";
+           key == "scrollLeft" || key == "scrollTop" || key == "style" ||
+           key == "parentElement" || key == "parentNode" || key == "children" ||
+           key == "setPointerCapture" || key == "releasePointerCapture" ||
+           key == "hasPointerCapture" || key == "focus" || key == "blur" ||
+           key == "getAttribute" || key == "setAttribute" || key == "removeAttribute" ||
+           key == "hasAttribute" || key == "contains" || key == "getBoundingClientRect";
 }
 
 BBLITE_IR_ENGINE_INLINE bool ui_element_set(Engine& engine, UiElementHandle ui,
@@ -537,6 +633,22 @@ scene_node_get(const EngineObject& object, std::string_view key) {
         }
         return std::nullopt;
     }
+#if BBLITE_HAS_AUDIO
+    if (const auto* ctx = object.get_if<pal::AudioContextHandle>()) {
+        if (key == "setSinkId") {
+            const pal::AudioContextHandle handle = *ctx;
+            return ir::native_function([handle](Array<Value> args) -> Value {
+                try {
+                    pal::audio_set_sink_id(handle, to_string(argument(args, 0)));
+                    return promise_resolve(Value());
+                } catch (...) {
+                    return promise_reject(caught(std::current_exception()));
+                }
+            });
+        }
+        return Value();
+    }
+#endif
     Engine* engine = reads_engine().try_get();
     if (engine) {
 #if BBLITE_HAS_UI
@@ -771,6 +883,10 @@ scene_node_has(const EngineObject& object, std::string_view key) {
     if (object.get_if<ClusteredLightHandle>())
         return key == "range" || key == "intensity" || key == "angle" || key == "position" ||
                key == "diffuse" || key == "direction";
+#if BBLITE_HAS_AUDIO
+    if (object.get_if<pal::AudioContextHandle>())
+        return key == "setSinkId";
+#endif
 #if BBLITE_HAS_UI
     if (ui_handle_of(object))
         return ui_element_has(key);
@@ -981,6 +1097,20 @@ BBLITE_IR_ENGINE_INLINE bool scene_node_set(const EngineObject& object, std::str
             return true;
         }
     }
+    return false;
+}
+
+[[nodiscard]] BBLITE_IR_ENGINE_INLINE bool scene_node_equal(const EngineObject& left,
+                                                            const EngineObject& right) {
+#if BBLITE_HAS_UI
+    if (const auto a = ui_handle_of(left)) {
+        if (const auto b = ui_handle_of(right))
+            return *a == *b;
+    }
+#else
+    static_cast<void>(left);
+    static_cast<void>(right);
+#endif
     return false;
 }
 

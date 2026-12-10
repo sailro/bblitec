@@ -213,6 +213,17 @@ void audio_suspend(AudioContextHandle context);
 /** `ctx.destination`. */
 AudioNodeHandle audio_destination(AudioContextHandle context);
 
+struct AudioOutputDeviceInfo {
+    std::string device_id;
+    std::string label;
+};
+
+/** Enumerates available audio playback devices for `navigator.mediaDevices.enumerateDevices()`. */
+std::vector<AudioOutputDeviceInfo> audio_enumerate_output_devices();
+
+/** Re-routes a real-time `AudioContext` to a playback device (`AudioContext.prototype.setSinkId`). */
+void audio_set_sink_id(AudioContextHandle context, std::string_view sink_id);
+
 // -- node construction ---------------------------------------------------
 
 AudioNodeHandle audio_create_gain(AudioContextHandle context);

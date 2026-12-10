@@ -107,7 +107,7 @@ export function passedEventUse(family: RecordEventFamily): EventParameterUse {
                 ? ["key", "oldValue", "newValue", "storageArea"]
                 : []),
         ],
-        methods: [...DOM_EVENT_METHODS.keys()],
+        methods: [...DOM_EVENT_METHODS.keys(), "composedPath"],
         methodCalls: new Set(),
         async: false,
         touchMembers: [],
@@ -539,6 +539,8 @@ export function eventRecordCpp(
             if (name === "data") return "bbl::ir::Value(bbl::js::Null{})";
             if (name === "getCoalescedEvents")
                 return "bbl::ir::Value(bbl::ir::Function(bbl::js::make_closure(std::tuple<>{}, [](auto&, bbl::ir::Value, bbl::js::Array<bbl::ir::Value>) -> bbl::ir::Value { return bbl::ir::make_array({}); })))";
+            if (name === "composedPath")
+                return `bbl::ir::event_value_method(event, +[](${event}& dispatched) { return bbl::ir::event_composed_path_value(dispatched); })`;
             if (family === "gamepad" && name === "gamepad")
                 return "bbl::ir::gamepad_value(*engine, event.gamepad)";
             if (
@@ -563,21 +565,28 @@ export function eventRecordCpp(
                       `${reader}'s read of its event's ${name} is not spelled yet.`,
                   );
         }),
-        ...use.methods.map((method) => {
-            if (method === "getCoalescedEvents")
-                return "bbl::ir::Value(bbl::ir::Function(bbl::js::make_closure(std::tuple<>{}, [](auto&, bbl::ir::Value, bbl::js::Array<bbl::ir::Value>) -> bbl::ir::Value { return bbl::ir::make_array({}); })))";
-            const native = DOM_EVENT_METHODS.get(method);
-            return native
-                ? `bbl::ir::event_method(event, +[](${event}& dispatched) { dispatched.${native}(); })`
-                : refuse(
-                      `${reader}'s call of its event's ${method} is not spelled yet.`,
-                  );
-        }),
+        ...use.methods
+            .filter((method) => !use.members.includes(method))
+            .map((method) => {
+                if (method === "getCoalescedEvents")
+                    return "bbl::ir::Value(bbl::ir::Function(bbl::js::make_closure(std::tuple<>{}, [](auto&, bbl::ir::Value, bbl::js::Array<bbl::ir::Value>) -> bbl::ir::Value { return bbl::ir::make_array({}); })))";
+                if (method === "composedPath")
+                    return `bbl::ir::event_value_method(event, +[](${event}& dispatched) { return bbl::ir::event_composed_path_value(dispatched); })`;
+                const native = DOM_EVENT_METHODS.get(method);
+                return native
+                    ? `bbl::ir::event_method(event, +[](${event}& dispatched) { dispatched.${native}(); })`
+                    : refuse(
+                          `${reader}'s call of its event's ${method} is not spelled yet.`,
+                      );
+            }),
     ];
     if (use.native)
         fields.push(`bbl::ir::box_engine(bbl::js::BaseEventRef(event))`);
     const names = [
-        ...[...use.members, ...use.methods].map((name) => stringLiteral(name)),
+        ...[
+            ...use.members,
+            ...use.methods.filter((method) => !use.members.includes(method)),
+        ].map((name) => stringLiteral(name)),
         ...(use.native ? ["bbl::ir::native_event_key"] : []),
     ];
     // A gamepad record reads the platform's state through the engine.

@@ -790,12 +790,13 @@ export type IrRepresentation =
           readonly id: number;
           readonly type: string;
       }
-    /** A `Map` storage holds natively: its keys' and values' kinds. */
+    /** A `Map` or `WeakMap` storage holds natively: its keys' and values' kinds. */
     | {
           readonly kind: "typed-map";
           readonly id: number;
           readonly key: IrRepresentation;
           readonly value: IrRepresentation;
+          readonly weak?: true;
       }
     /**
      * An entry of a native map a `for...of` over it gives (`[key, value]`),

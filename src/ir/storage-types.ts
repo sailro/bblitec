@@ -99,8 +99,8 @@ export interface NativeGroups {
     readonly structFields: ReadonlyMap<IrLayout, readonly NativeField[]>;
     /** A struct group's absent value, where a place may hold none. */
     readonly absents: ReadonlyMap<IrLayout, "null" | "undefined">;
-    /** A map group's keys, or a set group's members: all strings, or all numbers. */
-    readonly keys: ReadonlyMap<MapSite | SetSite, "string" | "number">;
+    /** A map group's keys, or a set group's members: all strings, all numbers, or weak object keys. */
+    readonly keys: ReadonlyMap<MapSite | SetSite, "string" | "number" | "weak">;
     /** The locals holding a closure every read calls directly. */
     readonly calledLocals: ReadonlySet<import("./model.js").IrLocal>;
     /** Why each allocation held dynamically is: the rule and the site that decided it. */
@@ -123,11 +123,12 @@ export interface TypedSite {
     readonly element: FlowNode;
 }
 
-/** A `Map` the program creates empty (`new Map()`): `element` its values. */
+/** A `Map` or `WeakMap` the program creates empty: `element` its values. */
 export interface MapSite {
     readonly kind: "map-site";
     readonly node: ts.Node;
     readonly element: FlowNode;
+    readonly weak?: true;
 }
 
 /**
@@ -258,18 +259,30 @@ export function calledFunction(value: IrExpression): IrFunction | undefined {
     return undefined;
 }
 
-/** A call's `Map.prototype` method name and receiver, where it may be one. */
-export function mapMethodCall(
-    call: IrExpression & { kind: "call" },
-): { readonly name: string; readonly receiver: IrExpression } | undefined {
+/** A call's `Map.prototype` or `WeakMap.prototype` method name and receiver, where it may be one. */
+export function mapMethodCall(call: IrExpression & { kind: "call" }):
+    | {
+          readonly name: string;
+          readonly receiver: IrExpression;
+          readonly weak?: boolean;
+      }
+    | undefined {
     const callee = call.callee;
-    if (callee.kind === "intrinsic" && callee.receiver)
-        return callee.name.startsWith("Map.prototype.")
-            ? {
-                  name: callee.name.slice("Map.prototype.".length),
-                  receiver: callee.receiver,
-              }
-            : undefined;
+    if (callee.kind === "intrinsic" && callee.receiver) {
+        if (callee.name.startsWith("Map.prototype."))
+            return {
+                name: callee.name.slice("Map.prototype.".length),
+                receiver: callee.receiver,
+                weak: false,
+            };
+        if (callee.name.startsWith("WeakMap.prototype."))
+            return {
+                name: callee.name.slice("WeakMap.prototype.".length),
+                receiver: callee.receiver,
+                weak: true,
+            };
+        return undefined;
+    }
     return callee.kind === "method"
         ? { name: callee.name, receiver: callee.receiver }
         : undefined;
@@ -305,6 +318,11 @@ export function mapIteration(
 /** Whether native code spells a `Map.prototype` method of this name over a native map. */
 export function nativeMapMethod(name: string): boolean {
     return NATIVE_MAP_INTRINSICS.has(`Map.prototype.${name}`);
+}
+
+/** Whether native code spells a `WeakMap.prototype` method of this name over a native weak map. */
+export function nativeWeakMapMethod(name: string): boolean {
+    return NATIVE_MAP_INTRINSICS.has(`WeakMap.prototype.${name}`);
 }
 
 /**

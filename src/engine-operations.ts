@@ -174,6 +174,7 @@ import {
  */
 export const TYPED_ARRAY_ELEMENTS = {
     f32: { pinned: "Float32Array" },
+    f64: { pinned: "Float64Array" },
     u32: { pinned: "Uint32Array" },
     i32: { pinned: "Int32Array" },
     u16: { pinned: "Uint16Array" },
@@ -186,7 +187,7 @@ export type TypedArrayElement = keyof typeof TYPED_ARRAY_ELEMENTS;
 export function typedArrayElementNamed(
     name: string | undefined,
 ): TypedArrayElement | undefined {
-    for (const element of ["f32", "u32", "i32", "u16", "u8"] as const)
+    for (const element of ["f32", "f64", "u32", "i32", "u16", "u8"] as const)
         if (TYPED_ARRAY_ELEMENTS[element].pinned === name) return element;
     return undefined;
 }
@@ -1674,6 +1675,8 @@ export type EngineArgument =
           readonly kind: "bag";
           /** Its members that are callbacks the runtime calls later, walked as a `callback-bag`'s. */
           readonly callbacks?: readonly BagCallback[];
+          /** Native typed-array element kinds this bag argument accepts without boxing. */
+          readonly typedArrayElements?: readonly TypedArrayElement[];
           /** Its native form, over the engine the operation runs on. */
           readonly spell: (bag: SpelledField, engine: string) => string;
       };
@@ -8759,6 +8762,7 @@ export const ENGINE_OPERATIONS = operations({
             handle("mesh"),
             {
                 kind: "bag",
+                typedArrayElements: ["f32", "f64"],
                 spell: (matrices) =>
                     `bbl::ir::typed_array_of<float, double>(${matrices.cpp}, "setThinInstances")`,
             },
@@ -8953,6 +8957,7 @@ export const ENGINE_OPERATIONS = operations({
             { kind: "number", precision: "double" },
             {
                 kind: "bag",
+                typedArrayElements: ["f32", "f64"],
                 spell: (matrix) =>
                     `bbl::ir::numeric_view(${matrix.cpp}, "setThinInstanceMatrix")`,
             },
@@ -8974,6 +8979,7 @@ export const ENGINE_OPERATIONS = operations({
             handle("mesh"),
             {
                 kind: "bag",
+                typedArrayElements: ["f32", "f64"],
                 spell: (matrix) =>
                     `bbl::ir::numeric_view(${matrix.cpp}, "addThinInstance")`,
             },
@@ -8996,14 +9002,7 @@ export const ENGINE_OPERATIONS = operations({
     /** The per-instance RGBA stream, a Float32Array; the mesh's record notes it (`recordThinInstanceColorMesh`). */
     setThinInstanceColors: {
         features: ["mesh:thin-instance-colors"],
-        parameters: [
-            handle("mesh"),
-            {
-                kind: "bag",
-                spell: (colors) =>
-                    `bbl::ir::typed_array<float>(${colors.cpp}, "setThinInstanceColors")`,
-            },
-        ],
+        parameters: [handle("mesh"), { kind: "typed-array", element: "f32" }],
         required: 2,
         spell: (engine, [mesh, colors]) =>
             `bbl::set_thin_instance_colors(${engine}, ${mesh}, ${colors})`,
@@ -10557,6 +10556,7 @@ export const ENGINE_OPERATIONS = operations({
         parameters: [
             {
                 kind: "bag",
+                typedArrayElements: ["f32", "f64"],
                 spell: (matrix) =>
                     `bbl::ir::numeric_view(${matrix.cpp}, "invertMat4")`,
             },
@@ -11926,11 +11926,7 @@ export const ENGINE_OPERATIONS = operations({
         parameters: [
             { kind: "number", precision: "double" },
             { kind: "number", precision: "double" },
-            {
-                kind: "bag",
-                spell: (matrix) =>
-                    `bbl::ir::typed_array<float>(${matrix.cpp}, "createPickingRay")`,
-            },
+            { kind: "typed-array", element: "f32" },
             { kind: "number", precision: "double" },
             { kind: "number", precision: "double" },
         ],

@@ -46,15 +46,22 @@ BBLITE_GC_INLINE Node* find_shared_node(const SharedNodes& shared,
 BBLITE_GC_INLINE std::size_t collect_strong_cycles() {
     const auto nodes = registry.nodes;
     SharedNodes shared;
-    shared.reserve(nodes.size());
+    PayloadMap payloads;
+    payloads.reset(nodes.size());
     for (auto* node : nodes) {
+        if (const void* addr = node->payload_address()) {
+            payloads.insert(addr, node);
+            continue;
+        }
         auto identity = node->shared_owner();
         if (!identity.expired())
             shared.emplace_back(std::move(identity), node);
     }
-    std::sort(shared.begin(), shared.end(), [](const auto& left, const auto& right) {
-        return std::owner_less<>{}(left.first, right.first);
-    });
+    if (!shared.empty()) {
+        std::sort(shared.begin(), shared.end(), [](const auto& left, const auto& right) {
+            return std::owner_less<>{}(left.first, right.first);
+        });
+    }
     // Finish allocating before pinning nodes or invoking any payload visitor.
     std::vector<Node*> pending;
     pending.reserve(nodes.size());
@@ -72,7 +79,8 @@ BBLITE_GC_INLINE std::size_t collect_strong_cycles() {
         node->incoming = 0;
         node->reachable = false;
     }
-    const TraceVisitor count(shared, [](Node* node, void*) { ++node->incoming; });
+    const TraceVisitor count(shared, [](Node* node, void*) { ++node->incoming; }, nullptr, nullptr,
+                             &payloads);
     for (const auto* node : nodes)
         node->trace(count);
     const TraceVisitor mark(
@@ -83,7 +91,7 @@ BBLITE_GC_INLINE std::size_t collect_strong_cycles() {
             node->reachable = true;
             static_cast<std::vector<Node*>*>(state)->push_back(node);
         },
-        &pending);
+        &pending, nullptr, &payloads);
     for (auto* node : nodes) {
         // Every counted edge is one owner, and the pin taken above is
         // another, so a node reporting fewer owners than edges has a tracer
@@ -134,45 +142,64 @@ struct DiscoveredShared final : Node {
     std::weak_ptr<const void> shared_owner() const noexcept override { return identity; }
 };
 
-/** Control-block-exact ephemeron graph with dense node indexing. */
+/** Control-block-exact ephemeron graph with intrusive node indexing and flat edge pools. */
 class EphemeronGraph {
+    static constexpr std::uint32_t no_link = ~std::uint32_t{0};
     struct WeakEdges {
         std::weak_ptr<const void> identity;
         Node* key = nullptr;
         std::vector<Node*> values;
         const void* owner = nullptr;
         TraceVisitor::Erase erase = nullptr;
+        std::uint32_t next = no_link;
     };
-    struct Edges {
-        std::vector<Node*> strong;
-        std::vector<WeakEdges> weak;
+    struct StrongLink {
+        Node* target;
+        std::uint32_t next;
     };
     SharedNodes shared_;
+    PayloadMap payloads_;
     std::map<std::weak_ptr<const void>, std::unique_ptr<DiscoveredShared>, std::owner_less<>>
         extra_;
-    std::unordered_map<Node*, std::size_t> index_of_;
-    std::vector<Edges> edges_;
     std::vector<Node*> nodes_;
+    std::vector<std::uint32_t> strong_head_;
+    std::vector<std::uint32_t> weak_head_;
+    std::vector<StrongLink> strong_pool_;
+    std::vector<WeakEdges> weak_pool_;
     std::vector<Node*> scans_;
     std::size_t current_index_ = 0;
     std::vector<Node*>* values_ = nullptr;
 
     std::size_t add(Node* node) {
-        const auto [it, inserted] = index_of_.try_emplace(node, nodes_.size());
-        if (!inserted)
-            return it->second;
-        edges_.emplace_back();
+        if (node->graph_index != Node::no_graph_index)
+            return node->graph_index;
+        const std::size_t idx = nodes_.size();
+        // Reserve all parallel arrays before mutating node state so std::bad_alloc
+        // never leaves a stale graph_index or unpaired pin on an untracked node.
+        nodes_.reserve(idx + 1);
+        strong_head_.reserve(idx + 1);
+        weak_head_.reserve(idx + 1);
+        scans_.reserve(scans_.size() + 1);
         nodes_.push_back(node);
+        strong_head_.push_back(no_link);
+        weak_head_.push_back(no_link);
+        scans_.push_back(node);
+        node->graph_index = idx;
         node->pin();
         node->incoming = 0;
         node->reachable = false;
-        scans_.push_back(node);
-        return it->second;
+        return idx;
     }
     void edge(Node* node) {
         add(node);
         ++node->incoming;
-        (values_ ? *values_ : edges_[current_index_].strong).push_back(node);
+        if (values_) {
+            values_->push_back(node);
+        } else {
+            const auto link = static_cast<std::uint32_t>(strong_pool_.size());
+            strong_pool_.push_back(StrongLink{node, strong_head_[current_index_]});
+            strong_head_[current_index_] = link;
+        }
     }
     Node* shared(const std::weak_ptr<const void>& identity, const void* value,
                  TraceVisitor::Trace visit) {
@@ -201,60 +228,84 @@ class EphemeronGraph {
                TraceVisitor::Trace visit, const void* owner, TraceVisitor::Erase erase,
                void* graph) {
                 auto& self = *static_cast<EphemeronGraph*>(graph);
-                WeakEdges entry{identity, nullptr, {}, owner, erase};
+                WeakEdges entry{identity, nullptr, {}, owner, erase, no_link};
                 struct RestoreValues {
                     std::vector<Node*>*& target;
                     std::vector<Node*>* previous;
                     ~RestoreValues() { target = previous; }
                 } restore{self.values_, std::exchange(self.values_, &entry.values)};
                 visit(value, self.visitor());
-                self.edges_[self.current_index_].weak.push_back(std::move(entry));
+                const auto link = static_cast<std::uint32_t>(self.weak_pool_.size());
+                entry.next = self.weak_head_[self.current_index_];
+                self.weak_pool_.push_back(std::move(entry));
+                self.weak_head_[self.current_index_] = link;
             }};
         return {shared_,
                 [](Node* node, void* graph) { static_cast<EphemeronGraph*>(graph)->edge(node); },
-                this, &discovery};
+                this, &discovery, &payloads_};
     }
 
 public:
     ~EphemeronGraph() {
         for (auto* node : nodes_)
+            node->graph_index = Node::no_graph_index;
+        for (auto* node : nodes_)
             node->unpin();
     }
     void discover(const std::vector<Node*>& roots) {
-        shared_.reserve(roots.size());
+        payloads_.reset(roots.size());
         nodes_.reserve(roots.size() * 2);
-        edges_.reserve(roots.size() * 2);
+        strong_head_.reserve(roots.size() * 2);
+        weak_head_.reserve(roots.size() * 2);
+        strong_pool_.reserve(roots.size() * 4);
         scans_.reserve(roots.size() * 2);
-        index_of_.reserve(roots.size() * 2 + 1);
         for (auto* node : roots) {
+            if (const void* addr = node->payload_address()) {
+                payloads_.insert(addr, node);
+                continue;
+            }
             auto identity = node->shared_owner();
             if (!identity.expired())
                 shared_.emplace_back(std::move(identity), node);
         }
-        std::sort(shared_.begin(), shared_.end(), [](const auto& a, const auto& b) {
-            return std::owner_less<>{}(a.first, b.first);
-        });
+        if (!shared_.empty()) {
+            std::sort(shared_.begin(), shared_.end(), [](const auto& a, const auto& b) {
+                return std::owner_less<>{}(a.first, b.first);
+            });
+        }
         for (auto* node : roots)
             add(node);
         const auto trace = visitor();
         for (std::size_t index = 0; index < scans_.size(); ++index) {
             Node* scan = scans_[index];
-            current_index_ = index_of_.at(scan);
+            current_index_ = scan->graph_index;
             scan->trace(trace);
         }
-        SharedNodes keys;
-        keys.reserve(nodes_.size());
-        for (auto* node : nodes_) {
-            auto identity = node->weak_owner();
-            if (!identity.expired())
-                keys.emplace_back(std::move(identity), node);
-        }
-        std::sort(keys.begin(), keys.end(), [](const auto& a, const auto& b) {
-            return std::owner_less<>{}(a.first, b.first);
-        });
-        for (auto& edges : edges_) {
-            for (auto& entry : edges.weak)
-                entry.key = find_shared_node(keys, entry.identity);
+        if (!weak_pool_.empty()) {
+            bool need_fallback_keys = false;
+            for (auto& entry : weak_pool_) {
+                if (auto locked = entry.identity.lock()) {
+                    entry.key = payloads_.find(locked.get());
+                    if (!entry.key)
+                        need_fallback_keys = true;
+                }
+            }
+            if (need_fallback_keys) {
+                SharedNodes keys;
+                keys.reserve(nodes_.size());
+                for (auto* node : nodes_) {
+                    auto identity = node->weak_owner();
+                    if (!identity.expired())
+                        keys.emplace_back(std::move(identity), node);
+                }
+                std::sort(keys.begin(), keys.end(), [](const auto& a, const auto& b) {
+                    return std::owner_less<>{}(a.first, b.first);
+                });
+                for (auto& entry : weak_pool_) {
+                    if (!entry.key && !entry.identity.expired())
+                        entry.key = find_shared_node(keys, entry.identity);
+                }
+            }
         }
     }
     std::size_t collect() {
@@ -272,6 +323,7 @@ public:
             if (node->owners() > node->incoming + 1)
                 mark(node);
         }
+        const bool has_weak = !weak_pool_.empty();
         std::unordered_map<Node*, std::vector<const WeakEdges*>> waiting;
         const auto mark_values = [&](const WeakEdges& entry) {
             for (auto* node : entry.values)
@@ -280,28 +332,34 @@ public:
         while (!pending.empty()) {
             auto* node = pending.back();
             pending.pop_back();
-            const auto& node_edges = edges_[index_of_.at(node)];
-            for (auto* child : node_edges.strong)
-                mark(child);
-            for (const auto& entry : node_edges.weak) {
-                if (entry.identity.expired())
-                    continue;
-                if (!entry.key || entry.key->reachable)
-                    mark_values(entry);
-                else
-                    waiting[entry.key].push_back(&entry);
+            const std::size_t idx = node->graph_index;
+            for (std::uint32_t link = strong_head_[idx]; link != no_link;
+                 link = strong_pool_[link].next) {
+                mark(strong_pool_[link].target);
             }
-            if (const auto found = waiting.find(node); found != waiting.end()) {
-                for (const auto* entry : found->second)
-                    mark_values(*entry);
-                waiting.erase(found);
+            if (has_weak) {
+                for (std::uint32_t link = weak_head_[idx]; link != no_link;
+                     link = weak_pool_[link].next) {
+                    const auto& entry = weak_pool_[link];
+                    if (entry.identity.expired())
+                        continue;
+                    if (!entry.key || entry.key->reachable)
+                        mark_values(entry);
+                    else
+                        waiting[entry.key].push_back(&entry);
+                }
+                if (!waiting.empty()) {
+                    if (const auto found = waiting.find(node); found != waiting.end()) {
+                        for (const auto* entry : found->second)
+                            mark_values(*entry);
+                        waiting.erase(found);
+                    }
+                }
             }
         }
-        for (auto& edges : edges_) {
-            for (const auto& entry : edges.weak) {
-                if (entry.identity.expired() || (entry.key && !entry.key->reachable))
-                    entry.erase(entry.owner, entry.identity);
-            }
+        for (const auto& entry : weak_pool_) {
+            if (entry.identity.expired() || (entry.key && !entry.key->reachable))
+                entry.erase(entry.owner, entry.identity);
         }
         std::size_t collected = 0;
         for (auto* node : nodes_) {
@@ -368,7 +426,8 @@ BBLITE_GC_INLINE void collect_at_frame_boundary() {
         collect_cycles();
         return;
     }
-    if (registry.frames_since_collection >= 600 &&
+    const std::size_t periodic_cadence = std::max<std::size_t>(1800, count / 16);
+    if (registry.frames_since_collection >= periodic_cadence &&
         (registry.total_allocations != registry.allocations_after_collection ||
          registry.total_detachments != registry.detachments_after_collection)) {
         collect_cycles();

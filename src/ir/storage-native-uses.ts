@@ -1,7 +1,7 @@
 import ts from "typescript";
 import { keyIndex } from "../compiler/syntax.js";
 import { site } from "./print.js";
-import { unionMembers } from "../compiler/type-facts.js";
+import { arrayElementType, unionMembers } from "../compiler/type-facts.js";
 import {
     engineCallName,
     type IrCallee,
@@ -42,6 +42,7 @@ import {
     mapIteration,
     mapMethodCall,
     nativeMapMethod,
+    nativeWeakMapMethod,
     representationOf,
     storesValue,
     type Allocation,
@@ -94,6 +95,7 @@ export interface NativeUsesContext {
 
 export interface NativeUsesResult {
     readonly typedCopies: readonly [IrExpression, IrExpression][];
+    readonly typedCopySources: readonly [IrExpression, IrExpression][];
     readonly equalityPairs: readonly [IrExpression, IrExpression][];
     readonly indexedRecords: ReadonlySet<IrLayout>;
     readonly notTuples: Set<ArraySite>;
@@ -129,9 +131,12 @@ export function checkNativeUses(context: NativeUsesContext): NativeUsesResult {
     const { entryLoops, fields, slotStores, lacking, fieldsOf, keyedFields } =
         flow;
 
-    // The typed arrays copied one into the other (`target.set(source)`):
+    // The typed arrays copied one into the other (`slice`/`subarray`/`map`):
     // native together, or dynamic together.
     const typedCopies: [IrExpression, IrExpression][] = [];
+    // One-way typed array copy sources (`target.set(source)`): a dynamic
+    // `target` escapes `source`, while a dynamic `source` leaves `target` native.
+    const typedCopySources: [IrExpression, IrExpression][] = [];
     // Equality comparisons (`===`, `!==`, `==`, `!=`): a native allocation
     // compared against a dynamic value escapes so reference equality boxes cleanly.
     const equalityPairs: [IrExpression, IrExpression][] = [];
@@ -180,6 +185,22 @@ export function checkNativeUses(context: NativeUsesContext): NativeUsesResult {
         };
         call.arguments.forEach((argument, index) => {
             const parameter = operation.parameters[index];
+            if (
+                parameter?.kind === "bag" &&
+                parameter.typedArrayElements &&
+                !argument.spread
+            ) {
+                const allowed = new Set(
+                    parameter.typedArrayElements.map((each) =>
+                        typedArrayElementCpp(each),
+                    ),
+                );
+                use(
+                    argument.value,
+                    (native) => isTypedSite(native) && allowed.has(native.type),
+                );
+                return;
+            }
             const element =
                 parameter?.kind === "typed-array"
                     ? typedArrayElementCpp(parameter.element)
@@ -228,7 +249,7 @@ export function checkNativeUses(context: NativeUsesContext): NativeUsesResult {
                   (candidateFieldNamesByRoot.get(find(native))?.has(name) ??
                   false)
             : nativeContainerProperty(
-                  isMapSite(native) || isSetSite(native)
+                  (isMapSite(native) && !native.weak) || isSetSite(native)
                       ? "collection"
                       : isTypedSite(native)
                         ? native.type === DATA_VIEW
@@ -550,10 +571,15 @@ export function checkNativeUses(context: NativeUsesContext): NativeUsesResult {
                         } else if (
                             value.callee.kind === "intrinsic" &&
                             typedMethod(value.callee, "fill") &&
-                            value.arguments.length === 1
+                            value.arguments.length >= 1 &&
+                            value.arguments.length <= 3 &&
+                            value.arguments.every(
+                                (argument) => !argument.spread,
+                            )
                         ) {
                             use(value.callee.receiver, isTypedSite);
-                            use(value.arguments[0]!.value);
+                            for (const argument of value.arguments)
+                                use(argument.value);
                         } else if (
                             value.callee.kind === "intrinsic" &&
                             typedMethod(value.callee, "set") &&
@@ -563,18 +589,17 @@ export function checkNativeUses(context: NativeUsesContext): NativeUsesResult {
                                 (argument) => !argument.spread,
                             )
                         ) {
-                            // A typed array's copy of another of its
-                            // elements, at an offset.
-                            const element = typedMethod(value.callee, "set");
+                            // A typed array's copy of another typed array or dynamic array-like,
+                            // at an offset (`native_typed_set` handles any element type or Value).
                             use(value.callee.receiver, isTypedSite);
                             use(
                                 value.arguments[0]!.value,
                                 (native) =>
                                     isTypedSite(native) &&
-                                    native.type === element,
+                                    native.type !== DATA_VIEW,
                             );
                             use(value.arguments[1]?.value);
-                            typedCopies.push([
+                            typedCopySources.push([
                                 value.callee.receiver!,
                                 value.arguments[0]!.value,
                             ]);
@@ -612,11 +637,90 @@ export function checkNativeUses(context: NativeUsesContext): NativeUsesResult {
                             typedCopies.push([value.callee.receiver!, value]);
                         } else if (
                             value.callee.kind === "intrinsic" &&
+                            (value.callee.name === "WeakMap.prototype.get" ||
+                                value.callee.name === "WeakMap.prototype.set" ||
+                                value.callee.name === "WeakMap.prototype.has" ||
+                                value.callee.name ===
+                                    "WeakMap.prototype.delete" ||
+                                value.callee.name === "WeakSet.prototype.add" ||
+                                value.callee.name === "WeakSet.prototype.has" ||
+                                value.callee.name ===
+                                    "WeakSet.prototype.delete") &&
+                            value.arguments.length >= 1 &&
+                            !value.arguments[0]!.spread
+                        ) {
+                            // Weak collections only read a key's object identity
+                            // (`WeakIdentity`), never its fields: native structs,
+                            // classes, and arrays stay native as keys; a native
+                            // WeakMap also keeps its stored values native.
+                            const isWeakMap =
+                                value.callee.name.startsWith(
+                                    "WeakMap.prototype.",
+                                );
+                            if (isWeakMap && value.callee.receiver)
+                                use(
+                                    value.callee.receiver,
+                                    (native) =>
+                                        isMapSite(native) &&
+                                        Boolean(native.weak),
+                                );
+                            use(
+                                value.arguments[0]!.value,
+                                (native) =>
+                                    isLayout(native) || isArraySite(native),
+                            );
+                            breakTuple(value.arguments[0]!.value);
+                            if (
+                                isWeakMap &&
+                                value.callee.name === "WeakMap.prototype.set" &&
+                                value.callee.receiver &&
+                                holds(value.callee.receiver).length > 0 &&
+                                value.arguments[1] &&
+                                !value.arguments[1].spread
+                            )
+                                use(value.arguments[1].value);
+                        } else if (
+                            value.callee.kind === "intrinsic" &&
+                            value.callee.name.endsWith(".from") &&
+                            typedArrayClassElementCpp(
+                                value.callee.name.slice(0, -".from".length),
+                            ) !== undefined &&
+                            value.arguments.length === 1 &&
+                            !value.arguments[0]!.spread
+                        ) {
+                            // `Float32Array.from(source)` reads a native numeric
+                            // array or typed array directly via `typed_value_from`.
+                            const fromElement = arrayElementType(
+                                checker,
+                                value.arguments[0]!.value.type,
+                            );
+                            const numericArray =
+                                fromElement !== undefined &&
+                                representationOf(
+                                    checker,
+                                    fromElement,
+                                    bakedVideos,
+                                ).kind === "number";
+                            use(
+                                value.arguments[0]!.value,
+                                (native) =>
+                                    (isTypedSite(native) &&
+                                        native.type !== DATA_VIEW) ||
+                                    (numericArray && isArraySite(native)),
+                            );
+                            if (numericArray)
+                                breakTuple(value.arguments[0]!.value);
+                        } else if (
+                            value.callee.kind === "intrinsic" &&
                             mapMethodCall(value) &&
+                            !mapMethodCall(value)!.weak &&
                             nativeMapMethod(mapMethodCall(value)!.name)
                         ) {
                             const receiver = mapMethodCall(value)!.receiver;
-                            use(receiver, isMapSite);
+                            use(
+                                receiver,
+                                (native) => isMapSite(native) && !native.weak,
+                            );
                             if (holds(receiver).length > 0)
                                 value.arguments.forEach((argument) => {
                                     if (!argument.spread) use(argument.value);
@@ -684,7 +788,9 @@ export function checkNativeUses(context: NativeUsesContext): NativeUsesResult {
                                 (native) =>
                                     nativeMethod(name)(native) ||
                                     (isMapSite(native) &&
-                                        nativeMapMethod(name)),
+                                        (native.weak
+                                            ? nativeWeakMapMethod(name)
+                                            : nativeMapMethod(name))),
                             );
                             // What a native class's method or a native
                             // map takes stays native while they do.
@@ -805,6 +911,9 @@ export function checkNativeUses(context: NativeUsesContext): NativeUsesResult {
                         use(value.left);
                         use(value.right);
                         return;
+                    case "optional-chain":
+                        use(value.value);
+                        return;
                     case "view":
                         use(value.value);
                         return;
@@ -828,13 +937,18 @@ export function checkNativeUses(context: NativeUsesContext): NativeUsesResult {
                         return;
                     case "for-of": {
                         const iteration = mapIteration(statement.iterable);
-                        if (iteration) use(iteration.receiver, isMapSite);
+                        if (iteration)
+                            use(
+                                iteration.receiver,
+                                (native) => isMapSite(native) && !native.weak,
+                            );
                         use(
                             statement.iterable,
                             (native) =>
                                 array(native) ||
                                 isSetSite(native) ||
                                 (isMapSite(native) &&
+                                    !native.weak &&
                                     entryLoops.has(statement.local)),
                         );
                         breakTuple(statement.iterable);
@@ -861,6 +975,7 @@ export function checkNativeUses(context: NativeUsesContext): NativeUsesResult {
 
     return {
         typedCopies,
+        typedCopySources,
         equalityPairs,
         indexedRecords,
         notTuples,

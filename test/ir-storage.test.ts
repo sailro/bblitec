@@ -266,3 +266,51 @@ console.log(specs.length, label, point.x, point);
         /^allocation\tobject literal at ir-storage\.ts:4:15\ta use native code does not spell: local in CallExpression console\.log at ir-storage\.ts:5:\d+$/m,
     );
 });
+
+test("keeps WeakMap keys/values, 3-arg typed fill, dynamic typed set, optional-chain structs, and container lengths native", () => {
+    const fileName = resolve("ir-storage-native-opt.ts");
+    const { program, checker, sourceFile } = createCompilerProgram(
+        `class CacheEntry {
+    score = 0;
+    bump(delta: number): number {
+        this.score += delta;
+        return this.score;
+    }
+}
+const stateCache = new WeakMap<object, CacheEntry>();
+const state = { id: 1, buf: new Float32Array(6) };
+function touch(s: { id: number; buf: Float32Array }): number {
+    let entry = stateCache.get(s);
+    if (!entry) {
+        entry = new CacheEntry();
+        stateCache.set(s, entry);
+    }
+    return entry.bump(s.id);
+}
+const dynamicSource: Float32Array = JSON.parse("[1, 2]") as Float32Array;
+state.buf.fill(7, 1, 4);
+state.buf.set(dynamicSource, 2);
+const maybeList: number[] | null = Math.random() > 0.5 ? [10, 20] : null;
+const kept = maybeList ?? undefined;
+const dynArr: number[] = JSON.parse("[1, 2, 3]") as number[];
+const len = dynArr.length;
+console.log(touch(state), state.buf[0], kept?.length, len);
+`,
+        fileName,
+    );
+    const ir = lowerProgram(program, checker, sourceFile);
+    const storage = analyzeStorage(ir, checker);
+    const localRep = (name: string) => {
+        const found = ir.functions
+            .flatMap((fn) => fn.locals)
+            .find((local) => local.name === name);
+        assert.ok(found, `local ${name} should exist`);
+        return storage.representation(found);
+    };
+    const cacheRep = localRep("stateCache");
+    assert.equal(cacheRep.kind, "typed-map");
+    assert.equal(cacheRep.weak, true);
+    assert.equal(localRep("state").kind, "struct");
+    assert.equal(storage.instances(ir.classes[0]!).kind, "struct");
+    assert.equal(localRep("len").kind, "number");
+});

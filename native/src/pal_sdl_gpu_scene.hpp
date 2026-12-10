@@ -566,10 +566,11 @@ struct ShaderTaskTarget {
     std::optional<DepthCompare> depth_compare{};
 };
 
-/** Reflected texture slots mapped once to their material's sampler declarations. */
+/** Reflected texture and storage-buffer slots mapped once to their material declarations. */
 struct ShaderStageTextureSlots {
     std::vector<std::size_t> sampled;
     std::vector<std::size_t> storage;
+    std::vector<std::size_t> storage_buffers;
 };
 
 /** Custom-material pipelines follow the render task's attachment layout. */
@@ -1399,6 +1400,8 @@ inline SDL_GPUTexture* sdl_shader_render_texture(const GpuState& state, const En
 void sync_shader_storage_buffers(GpuState& state, const Engine& engine,
                                  GpuBufferUploadBatch& uploads);
 
+SDL_GPUBuffer* shader_storage_buffer_at(GpuState& state, const Engine& engine,
+                                        const MaterialRecord& material, std::size_t declared_slot);
 SDL_GPUBuffer* shader_storage_buffer(GpuState& state, const Engine& engine,
                                      const MaterialRecord& material,
                                      const upstream::ShaderVariantInfo& info,

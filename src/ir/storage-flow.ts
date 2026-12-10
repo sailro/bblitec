@@ -686,11 +686,12 @@ export function buildStorageFlow(
         return found;
     };
     const mapSites = new Map<ts.Node, MapSite>();
-    const mapSite = (at: ts.Node): MapSite => {
+    const mapSite = (at: ts.Node, weak = false): MapSite => {
         return memo(mapSites, at, () => ({
             kind: "map-site",
             node: at,
             element: new FlowNode(),
+            ...(weak ? { weak: true as const } : {}),
         }));
     };
 
@@ -911,6 +912,8 @@ export function buildStorageFlow(
                     add(result, setSite(value.node));
                 else if (value.name === "Map" && args.length === 0)
                     add(result, mapSite(value.node));
+                else if (value.name === "WeakMap" && args.length === 0)
+                    add(result, mapSite(value.node, true));
                 else if (typedArrayClassElementCpp(value.name))
                     add(
                         result,
@@ -1306,6 +1309,7 @@ export function buildStorageFlow(
                 return;
             }
             case "Map.prototype.set":
+            case "WeakMap.prototype.set":
                 values((element) => {
                     if (args[1]) flow(args[1], element);
                 });
@@ -1313,6 +1317,7 @@ export function buildStorageFlow(
                 if (self) flow(self, result);
                 return;
             case "Map.prototype.get":
+            case "WeakMap.prototype.get":
                 values((element) => flow(element, result));
                 return;
             // An object's values: an array of its fields' or entries'.
@@ -1436,14 +1441,18 @@ export function buildStorageFlow(
                 rule(iterable, (allocation) => {
                     if (isArraySite(allocation))
                         flow(allocation.element, local);
-                    else if (entries && isMapSite(allocation))
+                    else if (
+                        entries &&
+                        isMapSite(allocation) &&
+                        !allocation.weak
+                    )
                         flow(allocation.element, entries);
                 });
                 // A map's values (`mapIteration`); its keys are primitives.
                 const iteration = mapIteration(statement.iterable);
                 if (iteration?.part === "values")
                     rule(node(iteration.receiver), (allocation) => {
-                        if (isMapSite(allocation))
+                        if (isMapSite(allocation) && !allocation.weak)
                             flow(allocation.element, local);
                     });
                 block(statement.body, fn);

@@ -13,6 +13,8 @@
 // and a baked readback's pixels are spelled here too, as is the atlas of a
 // SpriteAtlas the program built as data (`sprite_atlas_of`).
 
+#include <bblite/features/has_audio.hpp>
+#include <bblite/features/has_dom_input.hpp>
 #include <bblite/features/has_gamepad.hpp>
 #include <bblite/features/has_image_decoder.hpp>
 #include <bblite/features/has_ui.hpp>
@@ -20,6 +22,9 @@
 #include <bblite/features/workers.hpp>
 #include <bblite/ir_runtime.hpp>
 #include <bblite/pal.hpp>
+#if BBLITE_HAS_AUDIO
+#include <bblite/pal_audio.hpp>
+#endif
 #include <bblite/pal_texture_texels.hpp>
 #if BBLITE_HAS_UI && BBLITE_WORKERS
 #include <bblite/pal_window_realm.hpp>
@@ -465,6 +470,8 @@ scene_node_get(const EngineObject& object, std::string_view key);
 scene_node_keys(const EngineObject& object);
 BBLITE_IR_ENGINE_INLINE bool scene_node_set(const EngineObject& object, std::string_view key,
                                             const Value& value);
+[[nodiscard]] BBLITE_IR_ENGINE_INLINE bool scene_node_equal(const EngineObject& left,
+                                                            const EngineObject& right);
 } // namespace detail
 
 /**
@@ -503,7 +510,22 @@ private:
     reads.has = &detail::scene_node_has;
     reads.keys = &detail::scene_node_keys;
     reads.set = &detail::scene_node_set;
+    reads.equal = &detail::scene_node_equal;
     return EngineObjectReadsScope(engine);
+}
+
+/** `event.composedPath()` as a JS Array of retained UI element handles and Document/Window targets. */
+template <typename Event> [[nodiscard]] Value event_composed_path_value(const Event& event) {
+    Array<Value> out;
+#if BBLITE_HAS_DOM_INPUT
+    for (const auto& target : dom_event_composed_path(event)) {
+        const UiElementHandle element = dom_target_retained_element(target);
+        out.push_back(element.value != invalid_handle ? box_engine(element) : box_engine(target));
+    }
+#else
+    static_cast<void>(event);
+#endif
+    return Value(std::move(out));
 }
 
 /**
@@ -1094,6 +1116,54 @@ inline void set_mesh_parent_value(Engine& engine, MeshHandle mesh, const Value& 
             PropertyCache ver_cache;
             return to_number(get(provider, "worldMatrixVersion", ver_cache));
         });
+}
+
+/** `AudioContext.prototype` exposing `setSinkId` when native audio is enabled. */
+[[nodiscard]] inline Value audio_context_prototype() {
+#if BBLITE_HAS_AUDIO
+    static const Shape& shape = Shape::literal({"setSinkId"});
+    return make_object(
+        shape, {Value(Function(js::make_closure(
+                   std::tuple<>{}, [](auto&, Value self, Array<Value> args) -> Value {
+                       if (const auto* obj = self.get_if<EngineObject>()) {
+                           if (const auto* ctx = obj->get_if<pal::AudioContextHandle>()) {
+                               try {
+                                   pal::audio_set_sink_id(*ctx, to_string(argument(args, 0)));
+                                   return promise_resolve(Value());
+                               } catch (...) {
+                                   return promise_reject(caught(std::current_exception()));
+                               }
+                           }
+                       }
+                       return promise_resolve(Value());
+                   })))});
+#else
+    return make_literal();
+#endif
+}
+
+/** `navigator.mediaDevices` exposing `enumerateDevices()` for native audio output devices. */
+[[nodiscard]] inline Value navigator_media_devices() {
+#if BBLITE_HAS_AUDIO
+    static const Shape& device_shape = Shape::literal({"deviceId", "kind", "label", "groupId"});
+    static const Shape& md_shape =
+        Shape::literal({"enumerateDevices", "addEventListener", "removeEventListener"});
+    const auto noop = Value(Function(js::make_closure(
+        std::tuple<>{}, [](auto&, Value, Array<Value>) -> Value { return Value(); })));
+    const auto enumerate =
+        Value(Function(js::make_closure(std::tuple<>{}, [](auto&, Value, Array<Value>) -> Value {
+            Array<Value> list;
+            for (const auto& info : pal::audio_enumerate_output_devices()) {
+                list.push_back(make_object(
+                    device_shape, {Value(info.device_id), Value(std::string("audiooutput")),
+                                   Value(info.label), Value(std::string{})}));
+            }
+            return promise_resolve(Value(std::move(list)));
+        })));
+    return make_object(md_shape, {enumerate, noop, noop});
+#else
+    return Value();
+#endif
 }
 
 } // namespace ir

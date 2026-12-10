@@ -43,6 +43,7 @@ export {
     engineHandleKind,
     helperReadHandle,
     localClosure,
+    nativeWeakMapMethod,
     mapIteration,
     nativeMapMethod,
     presentEngineHandleKind,
@@ -195,16 +196,25 @@ export function analyzeStorage(
                         ? {
                               kind: "typed-set",
                               id: arrayIds.get(root)!,
-                              key: { kind: natives.keys.get(root)! },
+                              key: {
+                                  kind: natives.keys.get(root) as
+                                      "string" | "number",
+                              },
                           }
                         : isMapSite(root)
                           ? {
                                 kind: "typed-map",
                                 id: arrayIds.get(root)!,
-                                key: { kind: natives.keys.get(root)! },
+                                key: root.weak
+                                    ? { kind: "dynamic" }
+                                    : {
+                                          kind: natives.keys.get(root) as
+                                              "string" | "number",
+                                      },
                                 value: elementRepresentation(
                                     natives.elements.get(root)!,
                                 ),
+                                ...(root.weak ? { weak: true as const } : {}),
                             }
                           : {
                                 kind: "typed-array",
@@ -368,15 +378,23 @@ export function analyzeStorage(
                             .find((each) => each.name === slot.name)?.type ??
                         layouts
                             .map((layout) => fieldType(layout, slot.name))
-                            .find((each) => each !== undefined)!;
+                            .find((each) => each !== undefined);
                     const values = new Set(
                         layouts.flatMap((layout) => [
                             ...(fields.get(`${layout.id}.${slot.name}`)
                                 ?.values ?? []),
                         ]),
                     );
+                    const detail = type
+                        ? (placeReason(
+                              representationOf(checker, type, bakedVideos),
+                              type,
+                              values,
+                          ) ??
+                          `its stores give ${slot.stores.join(", ") || "nothing"}`)
+                        : `undeclared field (stores give ${slot.stores.join(", ") || "nothing"})`;
                     lines.push(
-                        `field\t${slot.name} of ${describeAllocation(root)}\t${placeReason(representationOf(checker, type, bakedVideos), type, values) ?? `its stores give ${slot.stores.join(", ") || "nothing"}`}`,
+                        `field\t${slot.name} of ${describeAllocation(root)}\t${detail}`,
                     );
                 }
             return lines;

@@ -6270,6 +6270,7 @@ struct Engine {
     UiElementHandle ui_focused_element{};
     std::uint64_t ui_focus_revision = 0;
     bool ui_focus_visible = true;
+    bool ui_focus_modality_keyboard = true;
     /** The page's `viewport-fit=cover`: its layout spans the window's unsafe edges, which env() reports. */
     bool ui_viewport_fit_cover = false;
     /** Whether a retained UI lays a page out (`pal::UiRmlRuntime`), in the window's safe area. */

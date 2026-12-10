@@ -2603,6 +2603,7 @@ void set_ui_focused_element(Engine& engine, UiElementHandle element) {
 } // namespace
 
 void ui_record_focus(Engine& engine, UiElementHandle element, bool visible) {
+    engine.ui_focus_modality_keyboard = visible;
     set_ui_focus_visible(engine, visible);
     if (engine.ui_focused_element != element)
         set_ui_focused_element(engine, element);
@@ -2627,10 +2628,32 @@ void ui_blur(Engine& engine, UiElementHandle element) {
         static_cast<void>(ui_clear_focus(engine));
 }
 
-void ui_focus(Engine& engine, UiElementHandle element, bool visible) {
+namespace {
+bool ui_element_prefers_visible_focus(Engine& engine, UiElementHandle element) {
+    const auto* record = handle_find(engine.ui_elements, element);
+    if (!record)
+        return false;
+    if (record->tag == "textarea")
+        return true;
+    if (ui_is_content_editable(engine, element))
+        return true;
+    if (record->tag != "input")
+        return false;
+    const std::string type = js::string_lower(ui_get_attribute(engine, element, "type"));
+    return type != "button" && type != "checkbox" && type != "color" && type != "file" &&
+           type != "hidden" && type != "image" && type != "radio" && type != "range" &&
+           type != "reset" && type != "submit";
+}
+} // namespace
+
+void ui_focus(Engine& engine, UiElementHandle element, std::optional<bool> visible) {
     if (!ui_focusable(engine, element))
         return;
-    set_ui_focus_visible(engine, visible);
+    const bool focus_visible = visible.has_value()
+                                   ? *visible
+                                   : (engine.ui_focus_modality_keyboard ||
+                                      ui_element_prefers_visible_focus(engine, element));
+    set_ui_focus_visible(engine, focus_visible);
     const auto previous = ui_active_element(engine);
     if (previous == element)
         return;

@@ -410,6 +410,11 @@ PerformanceClockState& performance_clock_state() {
 
 } // namespace
 
+double performance_origin_milliseconds() {
+    static const double origin = monotonic_milliseconds();
+    return origin;
+}
+
 double performance_milliseconds() {
     require_runtime_execution("a clock read");
 #if BBLITE_WORKERS
@@ -419,7 +424,8 @@ double performance_milliseconds() {
             return *time;
 #endif
     auto& state = performance_clock_state();
-    return state.fixed ? state.milliseconds : monotonic_milliseconds();
+    return state.fixed ? state.milliseconds
+                       : (monotonic_milliseconds() - performance_origin_milliseconds());
 }
 
 namespace {

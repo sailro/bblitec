@@ -827,6 +827,7 @@ struct ProjectedUiElement {
     std::vector<UiElementHandle> child_order;
     std::string intrinsic_min_width;
     std::string intrinsic_width_value;
+    bool intrinsic_dirty = false;
     std::optional<float> form_spacing;
     bool text_wrapped = false;
     bool markup_content_overridden = false;
@@ -1713,6 +1714,23 @@ struct UiRmlRuntime {
     std::unordered_set<std::string> selector_attribute_names;
     std::vector<ParameterizedKeyframeSpec> parameterized_keyframes;
     bool parameterized_keyframes_dirty = false;
+    void mark_intrinsic_ancestors_dirty(UiElementHandle handle) {
+        UiElementHandle cursor = handle;
+        for (std::size_t depth = 0;
+             depth < engine.ui_elements.size() && cursor.value < projected_elements.size();
+             ++depth) {
+            auto& proj = projected_elements[cursor.value];
+            if (!proj.intrinsic_min_width.empty()) {
+                proj.intrinsic_dirty = true;
+                any_intrinsic_dirty = true;
+            }
+            cursor = engine.ui_elements[cursor.value].parent;
+            if (cursor.value == invalid_handle)
+                break;
+        }
+    }
+
+    bool any_intrinsic_dirty = false;
     bool tree_structure_or_selector_changed = false;
     bool private_style_rules_dirty = true;
     bool any_private_rule_uses_has = false;

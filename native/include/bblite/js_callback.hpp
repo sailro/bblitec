@@ -117,6 +117,9 @@ inline std::size_t next_callback_identity() { return realm_state.callback_identi
 /** A JavaScript function object: copies share identity and mutable captures. */
 template <typename R, typename... Args> class Callback<R(Args...)> {
     struct Body {
+        gc::Node* allocation = nullptr;
+        void gc_bind_node(gc::Node* node) noexcept { allocation = node; }
+        [[nodiscard]] gc::Node* gc_bound_node() const noexcept { return allocation; }
         virtual ~Body() = default;
         virtual R call(Args... args) = 0;
         virtual bool present() const = 0;

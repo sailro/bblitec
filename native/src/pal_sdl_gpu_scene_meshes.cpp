@@ -238,18 +238,12 @@ void sync_shader_storage_buffers(GpuState& state, const Engine& engine,
         });
 }
 
-SDL_GPUBuffer* shader_storage_buffer(GpuState& state, const Engine& engine,
-                                     const MaterialRecord& material,
-                                     const upstream::ShaderVariantInfo& info,
-                                     const std::string& name) {
-    const auto declared = std::find_if(
-        info.storage_buffers.begin(), info.storage_buffers.end(),
-        [&](const upstream::ShaderStorageBufferInfo& candidate) { return name == candidate.name; });
-    if (declared == info.storage_buffers.end())
+SDL_GPUBuffer* shader_storage_buffer_at(GpuState& state, const Engine& engine,
+                                        const MaterialRecord& material, std::size_t declared_slot) {
+    if (declared_slot == std::numeric_limits<std::size_t>::max())
         return nullptr;
-    const auto owner =
-        shader_slot_owner(engine, material, ShaderDeclarationList::storage_buffers,
-                          static_cast<std::uint32_t>(declared - info.storage_buffers.begin()));
+    const auto owner = shader_slot_owner(engine, material, ShaderDeclarationList::storage_buffers,
+                                         static_cast<std::uint32_t>(declared_slot));
     if (owner.slot >= owner.material.shader_storage_buffers.size())
         return nullptr;
     const StorageBufferHandle handle = owner.material.shader_storage_buffers[owner.slot];
@@ -259,6 +253,19 @@ SDL_GPUBuffer* shader_storage_buffer(GpuState& state, const Engine& engine,
     return handle.value < state.storage_buffers.size()
                ? handle_at(state.storage_buffers, handle).buffer
                : nullptr;
+}
+
+SDL_GPUBuffer* shader_storage_buffer(GpuState& state, const Engine& engine,
+                                     const MaterialRecord& material,
+                                     const upstream::ShaderVariantInfo& info,
+                                     const std::string& name) {
+    const auto declared = std::find_if(
+        info.storage_buffers.begin(), info.storage_buffers.end(),
+        [&](const upstream::ShaderStorageBufferInfo& candidate) { return name == candidate.name; });
+    if (declared == info.storage_buffers.end())
+        return nullptr;
+    return shader_storage_buffer_at(
+        state, engine, material, static_cast<std::size_t>(declared - info.storage_buffers.begin()));
 }
 
 /** The device's one sampler for a state a render target's `texture.sampler` names. */
