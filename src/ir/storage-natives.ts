@@ -525,14 +525,10 @@ export function analyzeNativeAllocations(
                                   key.value.type,
                                   bakedVideos,
                               );
-                        const isEngineHandle =
-                            keyHeld?.kind === "handle" ||
+                        const isResource =
                             keyHeld?.kind === "resource" ||
-                            checked?.kind === "handle" ||
                             checked?.kind === "resource";
-                        kinds.add(
-                            !keyHeld || isEngineHandle ? "invalid" : "weak",
-                        );
+                        kinds.add(!keyHeld || isResource ? "invalid" : "weak");
                         keyKinds.set(find(held), kinds);
                     } else if (nativeMapMethod(map.name)) {
                         const kinds = keyKinds.get(find(held)) ?? new Set();

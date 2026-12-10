@@ -399,6 +399,156 @@ function specializeExternalTextureLoads(
     });
 }
 
+/**
+ * D3D12 links separately compiled vertex and fragment stages by signature
+ * register, and DXC packs interstage rows across all declared outputs. Strip
+ * vertex `@location` outputs that the paired fragment stage does not read into
+ * a thin stage-output struct so both stages declare identical interstage rows.
+ */
+function pruneUnusedVertexOutputs(
+    vertex: ShaderModule,
+    fragment: ShaderModule,
+): ShaderModule {
+    const returnType = vertex.entryPoint.returnType;
+    if (!returnType || vertex.entryPoint.returnAttribute) return vertex;
+    const returnStruct = vertex.structs.find(
+        (structure) => structure.name === returnType,
+    );
+    if (!returnStruct) return vertex;
+    const fragmentLocations = new Set<number>();
+    for (const parameter of fragment.entryPoint.parameters) {
+        if (parameter.attribute?.kind === "location") {
+            fragmentLocations.add(Number(parameter.attribute.value));
+            continue;
+        }
+        const structure = fragment.structs.find(
+            (candidate) => candidate.name === parameter.type,
+        );
+        for (const member of structure?.members ?? []) {
+            if (member.attribute?.kind === "location")
+                fragmentLocations.add(Number(member.attribute.value));
+        }
+    }
+    const keptMembers = returnStruct.members.filter(
+        (member) =>
+            member.attribute?.kind !== "location" ||
+            fragmentLocations.has(Number(member.attribute.value)),
+    );
+    if (keptMembers.length === returnStruct.members.length) return vertex;
+    const structNames = new Set(
+        vertex.structs.map((structure) => structure.name),
+    );
+    let stageOutName = "BblStageVertexOutput";
+    while (structNames.has(stageOutName)) stageOutName += "_";
+    const localName = "bbl_stage_out";
+    const rewriteStatements = (
+        statements: ShaderStatement[],
+    ): ShaderStatement[] =>
+        statements.map((statement): ShaderStatement => {
+            switch (statement.kind) {
+                case "return":
+                    if (!statement.value) return statement;
+                    return {
+                        kind: "block",
+                        statements: [
+                            {
+                                kind: "let",
+                                name: localName,
+                                value: statement.value,
+                            },
+                            {
+                                kind: "return",
+                                value: {
+                                    kind: "call",
+                                    name: stageOutName,
+                                    arguments: keptMembers.map((member) => ({
+                                        kind: "member",
+                                        expression: {
+                                            kind: "path",
+                                            parts: [localName],
+                                        },
+                                        member: member.name,
+                                    })),
+                                },
+                            },
+                        ],
+                    };
+                case "block":
+                    return {
+                        ...statement,
+                        statements: rewriteStatements(statement.statements),
+                    };
+                case "if":
+                    return {
+                        ...statement,
+                        statements: rewriteStatements(statement.statements),
+                        ...(statement.alternative
+                            ? {
+                                  alternative: rewriteStatements(
+                                      statement.alternative,
+                                  ),
+                              }
+                            : {}),
+                    };
+                case "for":
+                    return {
+                        ...statement,
+                        statements: rewriteStatements(statement.statements),
+                    };
+                case "while":
+                    return {
+                        ...statement,
+                        statements: rewriteStatements(statement.statements),
+                    };
+                case "loop":
+                    return {
+                        ...statement,
+                        statements: rewriteStatements(statement.statements),
+                        ...(statement.continuing
+                            ? {
+                                  continuing: rewriteStatements(
+                                      statement.continuing,
+                                  ),
+                              }
+                            : {}),
+                    };
+                case "switch":
+                    return {
+                        ...statement,
+                        clauses: statement.clauses.map((clause) => ({
+                            ...clause,
+                            statements: rewriteStatements(clause.statements),
+                        })),
+                    };
+                default:
+                    return statement;
+            }
+        });
+    const structs: ShaderStruct[] = [
+        ...vertex.structs.map((structure) =>
+            structure.name === returnStruct.name
+                ? {
+                      ...structure,
+                      members: structure.members.map((member) => ({
+                          name: member.name,
+                          type: member.type,
+                      })),
+                  }
+                : structure,
+        ),
+        { name: stageOutName, members: keptMembers },
+    ];
+    return {
+        ...vertex,
+        structs,
+        entryPoint: {
+            ...vertex.entryPoint,
+            returnType: stageOutName,
+            statements: rewriteStatements(vertex.entryPoint.statements),
+        },
+    };
+}
+
 export function emitNativeWgslProgram(
     program: ShaderIrProgram,
     stage: ShaderStage,
@@ -414,11 +564,12 @@ export function emitNativeWgslProgram(
     const block = program.reflection.uniformBlocks.find(
         (candidate) => candidate.stage === stage,
     );
+    const stageModule =
+        stage === "vertex"
+            ? pruneUnusedVertexOutputs(program.vertex, program.fragment)
+            : program.fragment;
     const module = specializeExternalTextureLoads(
-        specializeMixedUniformRoot(
-            stage === "vertex" ? program.vertex : program.fragment,
-            block,
-        ),
+        specializeMixedUniformRoot(stageModule, block),
         program,
     );
     // SDL_GPU's graphics binding convention puts vertex resources in group 0

@@ -867,6 +867,17 @@ function nativeEntries(
     );
 }
 
+/** A WeakMap key spelled as a `js::WeakKey`: native refs/arrays skip Value boxing. */
+function nativeWeakKeyCpp(
+    given: IntrinsicOperand,
+    spelling: IntrinsicSpelling,
+): string {
+    const inner = optionalOf(given.held)?.value ?? given.held;
+    const direct =
+        structOf(inner) !== undefined || elementsOf(inner) !== undefined;
+    return `bbl::ir::weak_key_identity(${direct ? given.cpp : spelling.convert(given, "value")})`;
+}
+
 /**
  * The `Map.prototype` methods of a native map (storage's typed map): its
  * keys and values held as they are; a missing key's value is none, or
@@ -931,7 +942,7 @@ export const NATIVE_MAP_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
         (call, spelling) => {
             const { value } = nativeEntries(call, spelling);
             const [given] = plainArguments(call, spelling, 1, 1);
-            const keyCpp = `bbl::ir::weak_key_identity(${given!.cpp})`;
+            const keyCpp = nativeWeakKeyCpp(given!, spelling);
             const read = `(${call.receiver!.cpp}, ${keyCpp})`;
             const result = call.result;
             const optional = result ? optionalOf(result) : undefined;
@@ -954,7 +965,7 @@ export const NATIVE_MAP_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
             const { value } = nativeEntries(call, spelling);
             const [given, stored] = plainArguments(call, spelling, 2, 2);
             return {
-                cpp: `bbl::ir::native_weak_map_set(${call.receiver!.cpp}, bbl::ir::weak_key_identity(${given!.cpp}), ${spelling.convert(stored!, value)})`,
+                cpp: `bbl::ir::native_weak_map_set(${call.receiver!.cpp}, ${nativeWeakKeyCpp(given!, spelling)}, ${spelling.convert(stored!, value)})`,
                 held: call.receiver!.held,
             };
         },
@@ -965,7 +976,7 @@ export const NATIVE_MAP_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
             nativeEntries(call, spelling);
             const [given] = plainArguments(call, spelling, 1, 1);
             return {
-                cpp: `${call.receiver!.cpp}.${method === "has" ? "has" : "erase"}(bbl::ir::weak_key_identity(${given!.cpp}))`,
+                cpp: `${call.receiver!.cpp}.${method === "has" ? "has" : "erase"}(${nativeWeakKeyCpp(given!, spelling)})`,
                 held: "boolean",
             };
         },

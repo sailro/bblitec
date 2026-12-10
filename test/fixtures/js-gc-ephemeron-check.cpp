@@ -368,6 +368,42 @@ void aliasing_shared_ptr_ownership() {
     }
 }
 
+void value_key_entries() {
+    auto make_handle_key = [](int id) {
+        auto box = std::make_shared<int>(id);
+        return WeakKey::from_value(&typeid(int), std::hash<int>{}(id), std::move(box),
+                                   [](const void* left, const void* right) {
+                                       return *static_cast<const int*>(left) ==
+                                              *static_cast<const int*>(right);
+                                   });
+    };
+    WeakMap<Ref<TracedKey>> map;
+    auto first = make_ref<TracedKey>();
+    first->value = 11;
+    auto second = make_ref<TracedKey>();
+    second->value = 22;
+    const auto first_weak = first.weak_identity();
+    const auto second_weak = second.weak_identity();
+
+    map.set(make_handle_key(7), first);
+    map.set(make_handle_key(8), second);
+    first.reset();
+    second.reset();
+
+    // Fresh equal value keys find the stored entries, and GC keeps their values alive.
+    collect_cycles();
+    assert(!first_weak.expired() && !second_weak.expired());
+    assert(map.has(make_handle_key(7)) && map.get(make_handle_key(7))->value == 11);
+    assert(map.has(make_handle_key(8)) && map.get(make_handle_key(8))->value == 22);
+    assert(!map.has(make_handle_key(9)));
+
+    // Erasing a value key releases its value for reclamation.
+    assert(map.erase(make_handle_key(7)));
+    assert(!map.erase(make_handle_key(7)));
+    collect_cycles();
+    assert(first_weak.expired() && !second_weak.expired());
+}
+
 int main() {
     const auto nodes = managed_node_count();
     nonempty_maps();
@@ -387,6 +423,7 @@ int main() {
     reentrant_access_prune();
     allocation_failures();
     aliasing_shared_ptr_ownership();
+    value_key_entries();
     collect_cycles();
     assert(managed_node_count() == nodes);
     assert(gc::registry.weak_maps == 0);

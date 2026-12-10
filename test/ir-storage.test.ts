@@ -435,3 +435,64 @@ console.log(acquire(0).name);
         /bbl::MeshHandle\s+\w*mesh\s*=\s*bbl::ir::unbox_engine/,
     );
 });
+
+test("handle locals initialized from dynamic property reads stay dynamic until consumed", () => {
+    const fileName = resolve("ir-storage-dynamic-handle-field.ts");
+    const source = `import { createBox, createEngine, type Material, type Mesh } from "babylon-lite";
+const engine = await createEngine(document.getElementById("c") as HTMLCanvasElement);
+const seed: unknown = JSON.parse("null");
+const dynamicHolder = { material: seed as Material, mesh: seed as Mesh };
+const entries: unknown = JSON.parse("[]");
+function pickMaterial(entry: { mesh: Mesh; kind: string }): Material | undefined {
+    const mat = entry.mesh.material;
+    if (entry.kind === "shader") return mat;
+    return undefined;
+}
+const first = (entries as Array<{ mesh: Mesh; kind: string }>)[0] ?? { mesh: createBox(engine, 1), kind: "silhouette" };
+console.log(Boolean(dynamicHolder.material), Boolean(pickMaterial(first)));
+`;
+    const { program, checker, sourceFile } = createCompilerProgram(
+        source,
+        fileName,
+    );
+    const ir = lowerProgram(program, checker, sourceFile);
+    const storage = analyzeStorage(ir, checker);
+    const mat = ir.functions
+        .flatMap((fn) => fn.locals)
+        .find((local) => local.name === "mat");
+    assert.ok(mat, "local mat should exist");
+    assert.equal(storage.representation(mat).kind, "dynamic");
+    const emitted = compileIrSource(source, { fileName });
+    assert.doesNotMatch(
+        emitted.cpp,
+        /bbl::MaterialHandle\s+\w*mat\s*=\s*bbl::ir::unbox_engine/,
+    );
+});
+
+test("native WeakMap accepts engine handle keys without escaping its stored structs", () => {
+    const fileName = resolve("ir-storage-weakmap-engine-key.ts");
+    const source = `import { createBox, createEngine, type Mesh } from "babylon-lite";
+const engine = await createEngine(document.getElementById("c") as HTMLCanvasElement);
+const ranges = new WeakMap<Mesh, { count: number }>();
+const mesh = createBox(engine, 1);
+ranges.set(mesh, { count: 4 });
+const got = ranges.get(mesh);
+console.log(got ? got.count : 0, ranges.has(mesh));
+`;
+    const { program, checker, sourceFile } = createCompilerProgram(
+        source,
+        fileName,
+    );
+    const ir = lowerProgram(program, checker, sourceFile);
+    const storage = analyzeStorage(ir, checker);
+    const ranges = ir.functions
+        .flatMap((fn) => fn.locals)
+        .find((local) => local.name === "ranges");
+    assert.ok(ranges, "local ranges should exist");
+    const rep = storage.representation(ranges);
+    assert.equal(rep.kind, "typed-map");
+    assert.equal(rep.weak, true);
+    const emitted = compileIrSource(source, { fileName });
+    assert.match(emitted.cpp, /bbl::ir::native_weak_map_set\(/);
+    assert.match(emitted.cpp, /bbl::ir::weak_key_identity\(/);
+});

@@ -575,14 +575,8 @@ Rml::TextureHandle UiRenderRecorder::LoadTexture(Rml::Vector2i& texture_dimensio
     Rml::FileInterface* files = Rml::GetFileInterface();
     const std::string path = packaged_url_path(resolved_source);
     Rml::FileHandle file{};
-    if (auto packaged = pal::ui_packaged_response(resolved_source);
-        packaged && !packaged->path.empty()) {
-        file = files->Open(packaged->path);
-    }
-    if (!file && path != resolved_source) {
-        if (auto packaged = pal::ui_packaged_response(path); packaged && !packaged->path.empty()) {
-            file = files->Open(packaged->path);
-        }
+    if (auto packaged = pal::resolve_ui_packaged_path(resolved_source, path)) {
+        file = files->Open(*packaged);
     }
     if (!file) {
         file = files->Open(path);

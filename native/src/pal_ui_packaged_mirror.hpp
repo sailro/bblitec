@@ -77,4 +77,18 @@ inline void sync_ui_packaged_responses() {
     return std::nullopt;
 }
 
+/** Resolves a UI asset URL (raw or normalized) against the mirrored packaged tables. */
+[[nodiscard]] inline std::optional<std::string>
+resolve_ui_packaged_path(const std::string& raw_url, const std::string& normalized_path) {
+    if (auto packaged = ui_packaged_response(raw_url); packaged && !packaged->path.empty())
+        return packaged->path;
+    if (normalized_path != raw_url) {
+        if (auto packaged = ui_packaged_response(normalized_path);
+            packaged && !packaged->path.empty()) {
+            return packaged->path;
+        }
+    }
+    return std::nullopt;
+}
+
 } // namespace bbl::pal

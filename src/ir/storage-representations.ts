@@ -931,11 +931,7 @@ export function createRepresentationResolver(
                           )
                         : held.kind === "handle"
                           ? otherEngineObject(representation(local), value) ||
-                            isPublishedGeometryTexture(value) ||
-                            ((held.handle === "render-target" ||
-                                (held.handle === "ui-element" &&
-                                    libraryName(local.type) ===
-                                        "CSSStyleDeclaration")) &&
+                            (held.handle !== "engine" &&
                                 representation(value).kind === "dynamic") ||
                             ["object", "object-members", "array"].includes(
                                 unview(value).kind,

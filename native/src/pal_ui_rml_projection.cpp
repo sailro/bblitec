@@ -1,5 +1,6 @@
 #include <bblite/features/ui_inline_svg.hpp>
 #include <bblite/features/ui_svg_images.hpp>
+#include "pal_ui_packaged_mirror.hpp"
 #include "pal_ui_rml_internal.hpp"
 
 namespace bbl {
@@ -14,7 +15,8 @@ std::string inline_svg_images(std::string markup) {
         const auto end = markup.find('"', begin);
         if (end == std::string::npos)
             throw std::runtime_error("Unterminated packaged SVG image reference.");
-        std::string path = packaged_url_path(markup.substr(begin, end - begin));
+        const std::string raw_href = markup.substr(begin, end - begin);
+        std::string path = packaged_url_path(raw_href);
         while (!path.empty() && path.front() == '/')
             path.erase(path.begin());
         const std::string lower = js::string_lower(path);
@@ -23,7 +25,9 @@ std::string inline_svg_images(std::string markup) {
                                                                                  : nullptr;
         if (!type)
             throw std::runtime_error("A packaged SVG image is a PNG or JPEG: " + path);
-        const std::vector<std::uint8_t> bytes = pal::read_binary_file(asset_path(path));
+        const std::string resolved =
+            pal::resolve_ui_packaged_path(raw_href, path).value_or(asset_path(path));
+        const std::vector<std::uint8_t> bytes = pal::read_binary_file(resolved);
         std::string replacement = std::string(" href=\"data:") + type + ";base64,";
         replacement.reserve(replacement.size() + (bytes.size() + 2) / 3 * 4 + 1);
         for (std::size_t index = 0; index < bytes.size(); index += 3) {

@@ -54,7 +54,9 @@
 #include <string>
 #include <string_view>
 #include <type_traits>
+#include <typeinfo>
 #include <tuple>
+#include <unordered_map>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -2940,10 +2942,53 @@ template <typename K, typename V> struct Traceable<Dictionary<K, V>> : Traceable
 
 using WeakIdentity = std::weak_ptr<const void>;
 
+/**
+ * A WeakMap key: either a GC-traced heap object's weak identity (ephemeron)
+ * or a type-erased value identity (e.g. an engine handle) whose entry lasts
+ * with the collection.
+ */
+struct WeakKey {
+    struct ValueKey {
+        const std::type_info* type = nullptr;
+        std::size_t hash = 0;
+        std::shared_ptr<const void> data;
+        bool (*equals)(const void*, const void*) = nullptr;
+        void (*trace)(const void*, const TraceVisitor&) = nullptr;
+
+        [[nodiscard]] bool operator==(const ValueKey& other) const {
+            return type == other.type && equals && other.equals &&
+                   equals(data.get(), other.data.get());
+        }
+    };
+    struct ValueKeyHash {
+        [[nodiscard]] std::size_t operator()(const ValueKey& key) const noexcept {
+            return key.hash;
+        }
+    };
+
+    WeakIdentity weak{};
+    std::optional<ValueKey> value;
+
+    WeakKey() = default;
+    // NOLINTNEXTLINE(google-explicit-constructor): WeakIdentity promotes directly to a WeakKey.
+    WeakKey(WeakIdentity identity) : weak(std::move(identity)) {}
+    [[nodiscard]] static WeakKey
+    from_value(const std::type_info* type, std::size_t hash, std::shared_ptr<const void> data,
+               bool (*equals)(const void*, const void*),
+               void (*trace)(const void*, const TraceVisitor&) = nullptr) {
+        WeakKey key;
+        key.value = ValueKey{type, hash, std::move(data), equals, trace};
+        return key;
+    }
+    [[nodiscard]] bool is_value() const { return value.has_value(); }
+    [[nodiscard]] bool valid() const { return is_value() || !weak.expired(); }
+};
+
 /** Weak object keys do not retain their payloads. Expired entries are reclaimed on access. */
 template <typename V> class WeakMap {
     struct Storage {
         using Entries = std::map<WeakIdentity, V, std::owner_less<WeakIdentity>>;
+        using ValueEntries = std::unordered_map<WeakKey::ValueKey, V, WeakKey::ValueKeyHash>;
         Storage() = default;
         Storage(const Storage&) = delete;
         Storage& operator=(const Storage&) = delete;
@@ -2952,6 +2997,7 @@ template <typename V> class WeakMap {
                 --gc::registry.weak_maps;
         }
         mutable Entries entries;
+        mutable ValueEntries value_entries;
         mutable typename Entries::iterator cursor = entries.end();
         void erase(typename Entries::iterator entry) const {
             if (cursor == entry)
@@ -2980,6 +3026,11 @@ template <typename V> class WeakMap {
                         storage.erase(entry);
                 });
             }
+            for (const auto& [key, value] : value_entries) {
+                if (key.trace)
+                    key.trace(key.data.get(), visitor);
+                visitor(value);
+            }
         }
     };
     // Registered whatever its values: each collection prunes the entries
@@ -2991,27 +3042,38 @@ public:
     [[nodiscard]] bool operator==(const WeakMap& other) const { return storage_ == other.storage_; }
     [[nodiscard]] const void* identity() const { return storage_.get(); }
 
-    [[nodiscard]] typename MapGetResult<V>::Type get(const WeakIdentity& key) const {
+    [[nodiscard]] typename MapGetResult<V>::Type get(const WeakKey& key) const {
+        if (key.is_value()) {
+            const auto found = storage_->value_entries.find(*key.value);
+            return found == storage_->value_entries.end() ? MapGetResult<V>::missing()
+                                                          : MapGetResult<V>::found(found->second);
+        }
         storage_->prune();
-        const auto found = storage_->entries.find(key);
-        if (found != storage_->entries.end() && key.expired()) {
+        const auto found = storage_->entries.find(key.weak);
+        if (found != storage_->entries.end() && key.weak.expired()) {
             storage_->erase(found);
             return MapGetResult<V>::missing();
         }
         return found == storage_->entries.end() ? MapGetResult<V>::missing()
                                                 : MapGetResult<V>::found(found->second);
     }
-    [[nodiscard]] auto get_owned(const WeakIdentity& key) const { return snapshot_value(get(key)); }
-    [[nodiscard]] bool has(const WeakIdentity& key) const {
+    [[nodiscard]] auto get_owned(const WeakKey& key) const { return snapshot_value(get(key)); }
+    [[nodiscard]] bool has(const WeakKey& key) const {
+        if (key.is_value())
+            return storage_->value_entries.contains(*key.value);
         storage_->prune();
-        return !key.expired() && storage_->entries.contains(key);
+        return !key.weak.expired() && storage_->entries.contains(key.weak);
     }
-    WeakMap& set(const WeakIdentity& key, const V& value) {
+    WeakMap& set(const WeakKey& key, const V& value) {
+        if (key.is_value()) {
+            storage_->value_entries.insert_or_assign(*key.value, value);
+            return *this;
+        }
         storage_->prune();
         // CanBeHeldWeakly: only an insertion refuses a key that is no live object.
-        if (key.expired())
+        if (key.weak.expired())
             throw NamedError("TypeError", "Invalid value used as weak map key");
-        const auto [entry, inserted] = storage_->entries.try_emplace(key, value);
+        const auto [entry, inserted] = storage_->entries.try_emplace(key.weak, value);
         if (inserted) {
             if (storage_->entries.size() == 1)
                 ++gc::registry.weak_maps;
@@ -3020,12 +3082,14 @@ public:
         }
         return *this;
     }
-    bool erase(const WeakIdentity& key) {
+    bool erase(const WeakKey& key) {
+        if (key.is_value())
+            return storage_->value_entries.erase(*key.value) > 0;
         storage_->prune();
-        const auto found = storage_->entries.find(key);
+        const auto found = storage_->entries.find(key.weak);
         if (found == storage_->entries.end())
             return false;
-        const bool alive = !key.expired();
+        const bool alive = !key.weak.expired();
         storage_->erase(found);
         return alive;
     }

@@ -119,6 +119,16 @@ public:
     // Its copies share one handle: a handle owning traced edges (a scene's
     // state) is one managed node, traced once whatever holds a copy.
     void gc_trace(const js::TraceVisitor& visitor) const { visitor(held_); }
+    [[nodiscard]] js::WeakKey weak_key() const {
+        return js::WeakKey::from_value(
+            &typeid(EngineObject), held_->hash(), held_,
+            [](const void* left, const void* right) {
+                return static_cast<const Base*>(left)->equals(*static_cast<const Base*>(right));
+            },
+            [](const void* data, const js::TraceVisitor& visitor) {
+                static_cast<const Base*>(data)->gc_trace_key(visitor);
+            });
+    }
 
 private:
     struct Base {
@@ -128,6 +138,7 @@ private:
         virtual ~Base() = default;
         [[nodiscard]] virtual bool equals(const Base& other) const = 0;
         [[nodiscard]] virtual std::size_t hash() const = 0;
+        virtual void gc_trace_key(const js::TraceVisitor& visitor) const = 0;
     };
     // A handle's identity: its own equality, else its bytes where they are its whole value
     // (a plain id struct).
@@ -161,6 +172,7 @@ private:
                 return typeid(T).hash_code();
         }
         void gc_trace(const js::TraceVisitor& visitor) const { visitor(handle); }
+        void gc_trace_key(const js::TraceVisitor& visitor) const override { visitor(handle); }
     };
     std::shared_ptr<const Base> held_;
 };
@@ -3100,8 +3112,7 @@ js::Map<K, V> native_map_set(js::Map<K, V> map, const K& key, V value) {
 }
 
 /** A native weak map's `weakMap.get(key)`: none (NaN as a number) where absent. */
-template <typename V>
-V native_weak_map_get(const js::WeakMap<V>& map, const js::WeakIdentity& key) {
+template <typename V> V native_weak_map_get(const js::WeakMap<V>& map, const js::WeakKey& key) {
     const auto found = map.get(key);
     if constexpr (std::is_same_v<std::remove_cvref_t<decltype(found)>, V>) {
         return found;
@@ -3117,7 +3128,7 @@ V native_weak_map_get(const js::WeakMap<V>& map, const js::WeakIdentity& key) {
 
 /** A native weak map's `weakMap.get(key)` as a value: undefined where absent. */
 template <typename V>
-Value native_weak_map_value(const js::WeakMap<V>& map, const js::WeakIdentity& key) {
+Value native_weak_map_value(const js::WeakMap<V>& map, const js::WeakKey& key) {
     const auto found = map.get(key);
     return found.has_value() ? box(V(*found)) : Value();
 }
@@ -3125,7 +3136,7 @@ Value native_weak_map_value(const js::WeakMap<V>& map, const js::WeakIdentity& k
 /** A native weak map's `weakMap.get(key)` held as an optional: none where absent. */
 template <typename V>
 [[nodiscard]] std::optional<V> native_weak_map_find(const js::WeakMap<V>& map,
-                                                    const js::WeakIdentity& key) {
+                                                    const js::WeakKey& key) {
     if (!map.has(key))
         return std::nullopt;
     const auto found = map.get(key);
@@ -3137,7 +3148,7 @@ template <typename V>
 
 /** A native weak map's `weakMap.set(key, value)`: the weak map. */
 template <typename V>
-js::WeakMap<V> native_weak_map_set(js::WeakMap<V> map, const js::WeakIdentity& key, V value) {
+js::WeakMap<V> native_weak_map_set(js::WeakMap<V> map, const js::WeakKey& key, V value) {
     map.set(key, std::move(value));
     return map;
 }
@@ -4395,46 +4406,49 @@ template <typename T>
     return js::WeakIdentity(values.retained_storage());
 }
 template <typename T>
-[[nodiscard]] inline js::WeakIdentity weak_key_identity(const std::optional<T>& value) {
-    return value ? weak_key_identity(*value) : js::WeakIdentity{};
+[[nodiscard]] inline js::WeakKey weak_key_identity(const std::optional<T>& value) {
+    return value ? js::WeakKey(weak_key_identity(*value)) : js::WeakKey{};
 }
-[[nodiscard]] inline js::WeakIdentity weak_key_identity(const Value& key) {
-    return Collection::weak_identity_of(key).value_or(js::WeakIdentity{});
+[[nodiscard]] inline js::WeakKey weak_key_identity(const Value& key) {
+    if (const auto identity = Collection::weak_identity_of(key))
+        return js::WeakKey(*identity);
+    if (const auto* engine = key.get_if<EngineObject>())
+        return engine->weak_key();
+    return js::WeakKey{};
 }
 
-[[nodiscard]] inline Value weak_map_get(const Value& map, const js::WeakIdentity& key) {
+[[nodiscard]] inline Value weak_map_get(const Value& map, const js::WeakKey& key) {
     auto& held = detail::receiver_of<Collection>(map, "WeakMap.prototype.get");
     if (!held.weak_entries)
         throw js::NamedError("TypeError", "WeakMap.prototype.get called on incompatible receiver");
     const auto found = held.weak_entries->get(key);
     return found ? *found : Value();
 }
-inline Value weak_map_set(const Value& map, const js::WeakIdentity& key, const Value& value) {
+inline Value weak_map_set(const Value& map, const js::WeakKey& key, const Value& value) {
     auto& held = detail::receiver_of<Collection>(map, "WeakMap.prototype.set");
     if (!held.weak_entries)
         throw js::NamedError("TypeError", "WeakMap.prototype.set called on incompatible receiver");
-    if (key.expired())
+    if (!key.valid())
         throw js::NamedError("TypeError", "Invalid value used as weak map key");
     held.weak_entries->set(key, value);
     return map;
 }
-inline Value weak_set_add(const Value& set, const js::WeakIdentity& key) {
+inline Value weak_set_add(const Value& set, const js::WeakKey& key) {
     auto& held = detail::receiver_of<Collection>(set, "WeakSet.prototype.add");
     if (!held.weak_entries)
         throw js::NamedError("TypeError", "WeakSet.prototype.add called on incompatible receiver");
-    if (key.expired())
+    if (!key.valid())
         throw js::NamedError("TypeError", "Invalid value used in weak set");
     held.weak_entries->set(key, Value());
     return set;
 }
-[[nodiscard]] inline bool weak_collection_has(const Value& collection,
-                                              const js::WeakIdentity& key) {
+[[nodiscard]] inline bool weak_collection_has(const Value& collection, const js::WeakKey& key) {
     const auto& held = detail::receiver_of<Collection>(collection, "has");
     if (!held.weak_entries)
         throw js::NamedError("TypeError", "Weak collection has called on incompatible receiver");
     return held.weak_entries->has(key);
 }
-inline bool weak_collection_delete(const Value& collection, const js::WeakIdentity& key) {
+inline bool weak_collection_delete(const Value& collection, const js::WeakKey& key) {
     auto& held = detail::receiver_of<Collection>(collection, "delete");
     if (!held.weak_entries)
         throw js::NamedError("TypeError", "Weak collection delete called on incompatible receiver");

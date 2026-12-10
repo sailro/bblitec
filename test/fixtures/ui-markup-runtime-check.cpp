@@ -1,3 +1,4 @@
+#include "pal_ui_packaged_mirror.hpp"
 #include "pal_ui_rml.cpp"
 #include <RmlUi/Core/ElementScroll.h>
 #include <cassert>
@@ -6,6 +7,10 @@ namespace bbl::pal {
 std::string asset_path(std::string_view) {
     throw std::runtime_error("Unexpected fixture asset read");
 }
+std::vector<std::uint8_t> read_binary_file(const std::string&) {
+    throw std::runtime_error("Unexpected fixture binary read");
+}
+void set_http_document_origin(std::string_view) {}
 std::string environment_variable(const char*) { return {}; }
 double performance_milliseconds() { return 0; }
 } // namespace bbl::pal
@@ -178,6 +183,21 @@ int main() {
             assert(std::abs(min_x - offset.x) < .01f);
             assert(std::abs(max_x - offset.x - size.x) < .01f);
         }
+    }
+    {
+        static const bbl::pal::PackagedFetchEntry entries[] = {
+            {"assets/ui/icon.png", "http://localhost:5173/assets/ui/icon.png",
+             "assets/deadbeef-icon.png"},
+        };
+        bbl::pal::register_packaged_responses(
+            "http://localhost:5173/",
+            [](const std::string& output) { return "packaged/" + output; }, entries);
+        bbl::pal::sync_ui_packaged_responses();
+        const auto resolved =
+            bbl::pal::resolve_ui_packaged_path("/assets/ui/icon.png", "assets/ui/icon.png");
+        assert(resolved && *resolved == "packaged/assets/deadbeef-icon.png");
+        assert(
+            !bbl::pal::resolve_ui_packaged_path("/assets/ui/missing.png", "assets/ui/missing.png"));
     }
     SDL_DestroyWindow(window);
     SDL_Quit();
