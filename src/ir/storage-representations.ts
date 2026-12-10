@@ -537,6 +537,21 @@ export function createRepresentationResolver(
         // value held dynamic, is read as it is held. A number read whose
         // consumer takes undefined as NaN is held as a number, its
         // undefined NaN (`IrStorage.lenient`).
+        const owner =
+            value.kind === "property" ? unview(value.object) : undefined;
+        const ownerIsEngine =
+            value.kind === "property" &&
+            (["handle", "resource"].includes(
+                representation(value.object).kind,
+            ) ||
+                (!(owner?.kind === "local" && unchecked.has(owner.local)) &&
+                    ["handle", "resource"].includes(
+                        representationOf(
+                            checker,
+                            value.object.type,
+                            bakedVideos,
+                        ).kind,
+                    )));
         return (unboxed(checked) &&
             mayBeUnchecked(value) &&
             !(checked.kind === "number" && lenient(value))) ||
@@ -544,9 +559,7 @@ export function createRepresentationResolver(
                 ((value.kind === "local" && unchecked.has(value.local)) ||
                     (value.kind === "property" &&
                         uncheckedFields.has(value.name) &&
-                        !["handle", "resource"].includes(
-                            representation(value.object).kind,
-                        ))))
+                        !ownerIsEngine)))
             ? { kind: "dynamic" }
             : checked;
     };
@@ -931,7 +944,11 @@ export function createRepresentationResolver(
                           )
                         : held.kind === "handle"
                           ? otherEngineObject(representation(local), value) ||
-                            (held.handle !== "engine" &&
+                            isPublishedGeometryTexture(value) ||
+                            ((held.handle === "render-target" ||
+                                (held.handle === "ui-element" &&
+                                    libraryName(local.type) ===
+                                        "CSSStyleDeclaration")) &&
                                 representation(value).kind === "dynamic") ||
                             ["object", "object-members", "array"].includes(
                                 unview(value).kind,

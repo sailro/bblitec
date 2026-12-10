@@ -436,7 +436,7 @@ console.log(acquire(0).name);
     );
 });
 
-test("handle locals initialized from dynamic property reads stay dynamic until consumed", () => {
+test("engine handle property reads on dynamically held handle fields stay native without box/unbox round-trips", () => {
     const fileName = resolve("ir-storage-dynamic-handle-field.ts");
     const source = `import { createBox, createEngine, type Material, type Mesh } from "babylon-lite";
 const engine = await createEngine(document.getElementById("c") as HTMLCanvasElement);
@@ -461,7 +461,7 @@ console.log(Boolean(dynamicHolder.material), Boolean(pickMaterial(first)));
         .flatMap((fn) => fn.locals)
         .find((local) => local.name === "mat");
     assert.ok(mat, "local mat should exist");
-    assert.equal(storage.representation(mat).kind, "dynamic");
+    assert.equal(storage.representation(mat).kind, "handle");
     const emitted = compileIrSource(source, { fileName });
     assert.doesNotMatch(
         emitted.cpp,
