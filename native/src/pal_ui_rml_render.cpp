@@ -422,6 +422,8 @@ void UiRenderRecorder::RenderGeometry(Rml::CompiledGeometryHandle handle, Rml::V
     if (texture_handle) {
         const Texture& texture = *reinterpret_cast<const Texture*>(texture_handle);
         texture_id = texture.id;
+        if (texture.nearest)
+            draw_nearest = true;
 #if BBLITE_WORKERS
         if (texture.external_canvas != invalid_handle &&
             nearest_external_canvases.contains(texture.external_canvas))
@@ -533,7 +535,14 @@ Rml::TextureHandle UiRenderRecorder::LoadTexture(Rml::Vector2i& texture_dimensio
 #endif
 #if BBLITE_HAS_IMAGE_DECODER || BBLITE_UI_INLINE_SVG
     std::optional<std::array<int, 4>> mask_tint;
+    bool nearest_texture = false;
     Rml::String resolved_source = source;
+    constexpr std::string_view nearest_prefix = "bbl-nearest://";
+    if (const std::size_t nearest_pos = resolved_source.find(nearest_prefix);
+        nearest_pos != Rml::String::npos) {
+        nearest_texture = true;
+        resolved_source = resolved_source.substr(nearest_pos + nearest_prefix.size());
+    }
     constexpr std::string_view mask_prefix = "bbl-mask://";
     if (const std::size_t mask_pos = resolved_source.find(mask_prefix);
         mask_pos != Rml::String::npos) {
@@ -601,8 +610,12 @@ Rml::TextureHandle UiRenderRecorder::LoadTexture(Rml::Vector2i& texture_dimensio
                                       ? Rml::String{}
                                       : resolved_source.substr(extension_offset + 1);
 #if BBLITE_UI_INLINE_SVG
-    if (js::string_lower(extension) == "svg" && !mask_tint)
-        return svg_texture(texture_dimensions, encoded);
+    if (js::string_lower(extension) == "svg" && !mask_tint) {
+        const Rml::TextureHandle handle = svg_texture(texture_dimensions, encoded);
+        if (handle && nearest_texture)
+            reinterpret_cast<Texture*>(handle)->nearest = true;
+        return handle;
+    }
 #endif
 #if BBLITE_HAS_IMAGE_DECODER
     SDL_Surface* surface = nullptr;
@@ -651,7 +664,10 @@ Rml::TextureHandle UiRenderRecorder::LoadTexture(Rml::Vector2i& texture_dimensio
             pixels[offset + 2] = static_cast<Rml::byte>(pixels[offset + 2] * alpha / 255);
         }
     }
-    return GenerateTexture(pixels, texture_dimensions);
+    const Rml::TextureHandle handle = GenerateTexture(pixels, texture_dimensions);
+    if (handle && nearest_texture)
+        reinterpret_cast<Texture*>(handle)->nearest = true;
+    return handle;
 #else
     throw std::runtime_error("This scene was built without raster image decoding: " + source);
 #endif
@@ -1001,11 +1017,14 @@ const UiRenderFrame& record_ui_rml_frame(UiRmlRuntime& runtime, std::uint32_t wi
     const double render_finished = cpu.now();
     if (const char* trace_mode = std::getenv("BBLITE_UI_STYLE_TRACE");
         !runtime.style_trace_written && trace_mode && *trace_mode) {
-        const bool trace_all = std::string_view(trace_mode) == "all";
+        const std::string_view mode(trace_mode);
+        const bool trace_all = mode == "all";
+        const char* selector = trace_all ? "*"
+                               : (mode.starts_with('.') || mode.starts_with('#'))
+                                   ? trace_mode
+                                   : "button,h1,p,a,div,label,span,input,textarea,bbl-grid-track";
         Rml::ElementList elements;
-        runtime.document->QuerySelectorAll(
-            elements,
-            trace_all ? "*" : "button,h1,p,a,div,label,span,input,textarea,bbl-grid-track");
+        runtime.document->QuerySelectorAll(elements, selector);
         if (!elements.empty()) {
             runtime.style_trace_written = true;
             for (auto* element : elements) {
@@ -1017,7 +1036,7 @@ const UiRenderFrame& record_ui_rml_frame(UiRmlRuntime& runtime, std::uint32_t wi
                           << " hidden=" << element->HasAttribute("hidden")
                           << " display=" << static_cast<int>(style.display())
                           << " vis=" << static_cast<int>(style.visibility())
-                          << " op=" << style.opacity() << " font=" << style.font_family()
+                          << " op=" << style.group_opacity() << " font=" << style.font_family()
                           << " weight=" << static_cast<int>(style.font_weight())
                           << " size=" << style.font_size() << " box=" << position.x << ','
                           << position.y << ',' << size.x << ',' << size.y << '\n';

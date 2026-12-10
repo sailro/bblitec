@@ -308,21 +308,6 @@ inline const std::string& gpu_timing_task_name(const FrameTaskRecord& task) {
     throw std::logic_error("Unknown native frame task kind.");
 }
 
-/**
- * Whether the source's copy task may copy without a pass (`tryBuildFastPath`),
- * where this port always blits. Formats, sizes and texture usage are known
- * only to the backends, so any copy the remaining conditions admit counts.
- */
-inline bool copy_task_may_skip_pass(const Engine& engine, const CopyTaskOptions& copy) {
-    if (copy.has_viewport || copy.resolve_target.value != invalid_handle)
-        return false;
-    const RenderTargetRecord& target = handle_at(engine.render_targets, copy.target);
-    if (target.swapchain || !target.has_color || target.samples != 1)
-        return false;
-    return copy.source.source != RenderTextureSource::render_target ||
-           handle_at(engine.render_targets, copy.source.target).samples == 1;
-}
-
 #if BBLITE_GPU_TASK_TIMING
 inline void begin_gpu_task_timing_frame(Engine& engine) {
     if (const auto timer = active_gpu_task_timer(engine)) {
@@ -422,15 +407,13 @@ public:
     }
 
 private:
-    bool begin(const Engine& engine, const FrameTaskRecord& task) {
+    bool begin(const Engine&, const FrameTaskRecord& task) {
         if (!timer_)
             return false;
         if (task.kind == FrameTaskKind::screen_space)
             refuse("screen-space effect tasks");
         if (task.kind == FrameTaskKind::post_process && task.post_process.taa)
             refuse("temporal anti-aliasing tasks");
-        if (task.kind == FrameTaskKind::copy && copy_task_may_skip_pass(engine, task.copy))
-            refuse("copies the source may make without a pass");
         const bool shadow = task.kind == FrameTaskKind::render &&
                             task.render.shadow_generator.value != invalid_handle;
         if (!shadow)

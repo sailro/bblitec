@@ -183,7 +183,7 @@ std::vector<DomEventTarget> UiRmlRuntime::event_path(Rml::Element* element) cons
     return path;
 }
 
-bool UiRmlRuntime::sync_control_states() {
+bool UiRmlRuntime::sync_control_states(const std::vector<Rml::Element*>* roots) {
     bool changed = false;
     const auto visit = [&](const auto& self, Rml::Element& element) -> void {
         changed = sync_ui_scrollbar_element(element, scrollbar_properties) || changed;
@@ -195,7 +195,13 @@ bool UiRmlRuntime::sync_control_states() {
                 self(self, *child);
         }
     };
-    visit(visit, *document);
+    if (roots) {
+        for (Rml::Element* root : *roots)
+            if (root)
+                visit(visit, *root);
+    } else {
+        visit(visit, *document);
+    }
     return changed;
 }
 
@@ -261,8 +267,10 @@ void UiRmlRuntime::open_color_picker(UiElementHandle handle) {
         [this](std::string source) { return project_css(std::move(source)); });
 }
 
-bool UiRmlRuntime::sync_hover_states() {
+bool UiRmlRuntime::sync_hover_states(std::vector<std::uint32_t>* changed_indices) {
     static_assert(ui_pointer_hover == 1 && ui_pointer_active == 2);
+    if (changed_indices)
+        changed_indices->clear();
     bool changed = false;
     const auto count = std::max(engine.ui_elements.size(), projected_elements.size());
     for (std::size_t index = 0; index < count; ++index) {
@@ -282,6 +290,8 @@ bool UiRmlRuntime::sync_hover_states() {
         if (!element || projected_elements[index].interaction_states == states)
             continue;
         projected_elements[index].interaction_states = states;
+        if (changed_indices)
+            changed_indices->push_back(static_cast<std::uint32_t>(index));
         changed = true;
     }
     return changed;

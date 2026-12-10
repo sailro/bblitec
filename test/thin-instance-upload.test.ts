@@ -310,4 +310,19 @@ test(
         assert.equal(actual.replaceAll("\r\n", "\n"), oracle.expected);
     },
 );
+
+test("lowerThinInstanceApi decodes pinned error codes into upstream messages", () => {
+    const context = new LoweringContext();
+    const source = lowerThinInstanceApi(context, [
+        "mesh:thin-instances-dynamic",
+        "mesh:thin-instance-colors",
+        "mesh:thin-instance-gpu-culling",
+    ]);
+    assert.match(
+        source,
+        /setThinInstanceDrawCount requires a fully synchronized fixed-capacity pool/,
+    );
+    assert.doesNotMatch(source, /std::runtime_error\("#\d+"\)/);
+});
+
 import assert from "node:assert/strict";

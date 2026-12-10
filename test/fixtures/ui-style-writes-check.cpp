@@ -78,6 +78,120 @@ int main() {
         }
         padding(4, 4, 4, 2);
         assert(ui_element(engine, panel).style_property_order.size() == 3);
+
+        // Non-<style> DOM mutations do not bump ui_style_revision; <style> mutations do.
+        const auto rev_before = engine.ui_style_revision;
+        const auto extra = ui_create_element(engine, "div");
+        ui_append_child(engine, panel, extra);
+        ui_set_text(engine, extra, "hello");
+        assert(engine.ui_style_revision == rev_before);
+        const auto sheet = ui_create_element(engine, "style");
+        ui_add_style_rule(engine, sheet,
+                          UiStyleRule{
+                              .selector = UiStyleSelectorKind::ClassDescendantTag,
+                              .primary = "chips",
+                              .tag = "span",
+                              .style = "display:flex;align-items:center;gap:4px;padding:4px;"
+                                       "background:rgba(255,255,255,0.5);",
+                          });
+        ui_add_class_style(engine, sheet, "subgrid-tier",
+                           "display:grid;grid-template-columns:repeat(2, calc(100px * 1));"
+                           "gap:12px 10px;");
+        ui_add_class_style(engine, sheet, "subgrid-chain",
+                           "display:grid;grid-template-rows:subgrid;grid-row:span 2;"
+                           "row-gap:12px;");
+        ui_add_class_style(engine, sheet, "subgrid-card", "grid-row:2;align-self:stretch;");
+        ui_add_class_style(engine, sheet, "baseline-grid",
+                           "display:grid;grid-template-columns:80px 1fr;align-items:baseline;");
+        ui_add_class_style(engine, sheet, "mix-dot",
+                           "width:16px;height:16px;"
+                           "background:radial-gradient(circle at 34% 28%, "
+                           "color-mix(in oklch, #e07a5f, #fff 55%) 0 14%, #e07a5f 30% 66%, "
+                           "color-mix(in oklch, #e07a5f, #000 42%) 100%);");
+        ui_add_class_style(
+            engine, sheet, "mix-bar",
+            "width:80px;height:16px;"
+            "background:linear-gradient(90deg, color-mix(in srgb, #e07a5f 16%, transparent), "
+            "transparent);");
+        ui_add_class_style(
+            engine, sheet, "svg-edge",
+            "fill:none;stroke:rgba(104,129,76,0.84);stroke-width:2;"
+            "stroke-dasharray:4 2;filter:drop-shadow(0 1px rgba(255,255,255,0.72));");
+        ui_append_to_root(engine, sheet);
+        assert(engine.ui_style_revision > rev_before);
+
+        // Flex <span> with a #text child: internal text wrapper must NOT match `.chips span`.
+        const auto chips = ui_create_element(engine, "div");
+        ui_set_attribute(engine, chips, "class", "chips");
+        const auto chip = ui_create_element(engine, "span");
+        const auto chip_txt = ui_create_text_node(engine, "Label");
+        ui_append_child(engine, chip, chip_txt);
+        ui_append_child(engine, chips, chip);
+        ui_append_to_root(engine, chips);
+
+        // CSS Grid Level 2 subgrid + calc() track sizing: row-2 cards share equal height.
+        const auto tier = ui_create_element(engine, "div");
+        ui_set_attribute(engine, tier, "class", "subgrid-tier");
+        const auto chain_a = ui_create_element(engine, "div");
+        ui_set_attribute(engine, chain_a, "class", "subgrid-chain");
+        const auto card_a = ui_create_element(engine, "div");
+        ui_set_attribute(engine, card_a, "class", "subgrid-card");
+        ui_set_attribute(engine, card_a, "style", "min-height:40px;");
+        ui_append_child(engine, chain_a, card_a);
+        const auto chain_b = ui_create_element(engine, "div");
+        ui_set_attribute(engine, chain_b, "class", "subgrid-chain");
+        const auto req_b = ui_create_element(engine, "div");
+        ui_set_attribute(engine, req_b, "style", "height:24px;");
+        const auto card_b = ui_create_element(engine, "div");
+        ui_set_attribute(engine, card_b, "class", "subgrid-card");
+        ui_set_attribute(engine, card_b, "style", "min-height:90px;");
+        ui_append_child(engine, chain_b, req_b);
+        ui_append_child(engine, chain_b, card_b);
+        ui_append_child(engine, tier, chain_a);
+        ui_append_child(engine, tier, chain_b);
+        ui_append_to_root(engine, tier);
+
+        // CSS Grid baseline alignment + color-mix() gradients + retained SVG drop-shadow.
+        const auto bgrid = ui_create_element(engine, "div");
+        ui_set_attribute(engine, bgrid, "class", "baseline-grid");
+        const auto b1 = ui_create_element(engine, "div");
+        ui_set_text(engine, b1, "Key");
+        const auto b2 = ui_create_element(engine, "div");
+        ui_set_text(engine, b2, "Value");
+        ui_append_child(engine, bgrid, b1);
+        ui_append_child(engine, bgrid, b2);
+        ui_append_to_root(engine, bgrid);
+
+        const auto dot = ui_create_element(engine, "div");
+        ui_set_attribute(engine, dot, "class", "mix-dot");
+        ui_append_to_root(engine, dot);
+        const auto bar = ui_create_element(engine, "div");
+        ui_set_attribute(engine, bar, "class", "mix-bar");
+        ui_append_to_root(engine, bar);
+
+        const auto svg = ui_create_svg_element(engine, "svg");
+        ui_set_attribute(engine, svg, "viewBox", "0 0 20 20");
+        ui_set_attribute(engine, svg, "style", "width:20px;height:20px;");
+        const auto edge = ui_create_svg_element(engine, "path");
+        ui_set_attribute(engine, edge, "class", "svg-edge");
+        ui_set_attribute(engine, edge, "d", "M 2 2 L 18 18");
+        ui_append_child(engine, svg, edge);
+        ui_append_to_root(engine, svg);
+
+        update();
+
+        auto* chip_txt_raw = runtime.projected_elements.at(chip_txt.value).element;
+        assert(chip_txt_raw != nullptr);
+        assert(chip_txt_raw->GetComputedValues().display() != Rml::Style::Display::Flex);
+
+        auto* card_a_raw = runtime.projected_elements.at(card_a.value).element;
+        auto* card_b_raw = runtime.projected_elements.at(card_b.value).element;
+        assert(card_a_raw != nullptr && card_b_raw != nullptr);
+        assert(std::abs(card_a_raw->GetBox().GetSize(Rml::BoxArea::Border).y - 90.f) < 1.f);
+        assert(std::abs(card_b_raw->GetBox().GetSize(Rml::BoxArea::Border).y - 90.f) < 1.f);
+        assert(std::abs(card_a_raw->GetAbsoluteOffset(Rml::BoxArea::Border).y -
+                        card_b_raw->GetAbsoluteOffset(Rml::BoxArea::Border).y) < 1.f);
+        assert(std::abs(card_a_raw->GetBox().GetSize(Rml::BoxArea::Border).x - 100.f) < 1.f);
     }
     SDL_DestroyWindow(window);
     SDL_Quit();

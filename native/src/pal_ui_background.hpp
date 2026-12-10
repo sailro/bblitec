@@ -244,170 +244,266 @@ struct UiBackgroundElementState {
 /** Bound image backgrounds, individual scale, and zero-area clipping retain CSS layout. */
 class UiBackgroundStyles {
 public:
-    void clear() { states.clear(); }
+    void clear() {
+        states.clear();
+        dynamic_elements.clear();
+        ids_ready = false;
+    }
     bool sync(Rml::Element& document, bool full_walk = true) {
+        if (!full_walk && dynamic_elements.empty())
+            return false;
+        ensure_ids();
         bool changed = false;
-        const auto sync_one = [&](Rml::Element& element, bool clipped) -> void {
-            const auto image = element.GetProperty<Rml::String>("bbl-background-image");
-            Rml::String mask = element.GetProperty<Rml::String>("mask");
-            if (mask.empty() || mask == "none")
-                mask = element.GetProperty<Rml::String>("-webkit-mask");
-            if (mask.empty() || mask == "none")
-                mask = element.GetProperty<Rml::String>("mask-image");
-            if (mask.empty() || mask == "none")
-                mask = element.GetProperty<Rml::String>("-webkit-mask-image");
-            const bool has_mask = !mask.empty() && mask != "none";
-            const float scale = element.GetProperty<float>("scale");
-            const bool transformed =
-                element.GetLocalProperty("bbl-transform") || element.GetLocalProperty("scale");
-            const bool shrink_to_fit = element.GetLocalProperty("--bbl-absolute-inline") &&
-                                       !element.GetLocalProperty("--bbl-authored-display");
-            if (clipped || image != "none" || has_mask || transformed || shrink_to_fit ||
-                states.contains(&element)) {
-                auto& state = states[&element];
-                if (state.element != &element) {
-                    state = {};
-                    state.element = element.GetObserverPtr();
-                }
-                std::optional<Rml::String> decorator;
-                std::optional<Rml::String> masked_background_override;
-                if (has_mask) {
-                    // Read the authored background-color before our transparent override.
-                    Rml::Colourb tint{255, 255, 255, 255};
-                    if (state.background_color.applied) {
-                        if (state.background_color.original &&
-                            state.background_color.original->unit == Rml::Unit::COLOUR)
-                            tint = state.background_color.original->Get<Rml::Colourb>();
-                    } else {
-                        const auto bg = element.GetComputedValues().background_color();
-                        if (bg.alpha > 0)
-                            tint = bg;
-                    }
-                    if (auto masked = ui_mask_decorator(mask, tint)) {
-                        decorator = std::move(*masked);
-                        masked_background_override = "transparent";
-                    }
-                }
-                if (!decorator && image != "none") {
-                    const auto size = element.GetProperty<Rml::String>("bbl-background-size");
-                    const auto repeat = element.GetProperty<Rml::String>("bbl-background-repeat");
-                    if (size == "0px 0px" || size == "0dp 0dp" || size == "0 0")
-                        decorator = "none";
-                    // Gradient layers fill their box, as they do for the auto, contain and cover
-                    // sizes the surface admits: sized layers carry their own boxes, plain ones
-                    // paint in the decorator's padding box, exact for a padding-box clip (a
-                    // border-box clip's repetition under the border is not represented).
-                    else if (ui_background_gradient(image)) {
-                        if (ui_background_gradient_layers(image) &&
-                            element.GetProperty(Rml::PropertyId::BackgroundClip)->Get<int>() == 2)
-                            throw std::runtime_error("A content-box clip of padding-box gradient "
-                                                     "layers is not represented.");
-                        decorator = image;
-                    } else {
-                        if (repeat == "repeat" && size != "auto")
-                            throw std::runtime_error(
-                                "Repeating sized UI backgrounds are not represented.");
-                        const auto position = ui_background_position(element);
-                        // The style engine keeps the image path unquoted.
-                        const auto source = '"' + image + '"';
-                        // An explicit size is a layer with its own box the image fills,
-                        // placed at the position's offsets (RmlUi patch 0025).
-                        if (size != "auto" && size != "contain" && size != "cover")
-                            decorator = "image(" + source + " fill) padding-box / " + size + " / " +
-                                        position;
-                        else
-                            decorator = "image(" + source + " " +
-                                        (repeat == "repeat" ? "repeat"
-                                         : size == "auto"   ? "scale-none"
-                                                            : size) +
-                                        " " + position + ") padding-box";
-                    }
-                }
-                changed = state.image.set_string(element, "decorator", decorator) || changed;
-                changed = state.background_color.set_string(element, "background-color",
-                                                            masked_background_override) ||
-                          changed;
-                changed = state.opacity.set_string(element, "opacity",
-                                                   clipped ? std::optional<Rml::String>{"0"}
-                                                           : std::nullopt) ||
-                          changed;
-                changed = state.pointer_events.set_string(
-                              element, "pointer-events",
-                              clipped ? std::optional<Rml::String>{"none"} : std::nullopt) ||
-                          changed;
-                changed =
-                    state.display.set_string(
-                        element, "display",
-                        shrink_to_fit ? std::optional<Rml::String>{element.HasAttribute("hidden")
-                                                                       ? "none"
-                                                                       : "inline-block"}
-                                      : std::nullopt) ||
-                    changed;
-                if (transformed) {
-                    const auto source =
-                        element.GetLocalProperty("bbl-transform")
-                            ? element.GetProperty<Rml::TransformPtr>("bbl-transform")
-                        : state.transform.applied
-                            ? state.source_transform
-                            : element.GetProperty<Rml::TransformPtr>("transform");
-                    if (!state.transform.applied || state.source_transform != source ||
-                        state.source_scale != scale) {
-                        Rml::Transform::PrimitiveList primitives;
-                        if (scale != 1)
-                            primitives.emplace_back(Rml::Transforms::Scale2D{scale});
-                        if (source)
-                            primitives.insert(primitives.end(), source->GetPrimitives().begin(),
-                                              source->GetPrimitives().end());
-                        const auto property =
-                            primitives.empty()
-                                ? *Rml::StyleSheetSpecification::GetProperty("transform")
-                                       ->GetDefaultValue()
-                                : Rml::Transform::MakeProperty(std::move(primitives));
-                        changed =
-                            state.transform.set(element, Rml::PropertyId::Transform, property) ||
-                            changed;
-                        state.source_transform = source;
-                        state.source_scale = scale;
-                    } else
-                        changed = state.transform.set(element, Rml::PropertyId::Transform,
-                                                      state.transform.applied) ||
-                                  changed;
-                } else
-                    changed =
-                        state.transform.set(element, Rml::PropertyId::Transform, std::nullopt) ||
-                        changed;
-            }
-        };
         if (full_walk) {
-            const auto visit = [&](const auto& self, Rml::Element& element, bool clipped) -> void {
-                clipped = clipped || element.GetProperty<float>("bbl-zero-clip") != 0;
-                sync_one(element, clipped);
-                for (int index = 0; index < element.GetNumChildren(true); ++index)
-                    self(self, *element.GetChild(index), clipped);
-            };
-            visit(visit, document, false);
+            dynamic_elements.clear();
+            visit_subtree(document, false, true, changed);
         } else {
-            for (auto& entry : states) {
-                auto& state = entry.second;
-                if (!state.element)
-                    continue;
-                auto& element = *state.element.get();
-                bool clipped = false;
-                for (Rml::Element* cur = &element; cur; cur = cur->GetParentNode()) {
-                    if (cur->GetProperty<float>("bbl-zero-clip") != 0) {
-                        clipped = true;
-                        break;
-                    }
-                }
-                sync_one(element, clipped);
-            }
+            sync_dynamic(changed);
         }
-        std::erase_if(states, [](const auto& entry) { return !entry.second.element; });
+        prune();
+        return changed;
+    }
+
+    bool sync_subtrees(const std::vector<Rml::Element*>& roots) {
+        if (roots.empty() && dynamic_elements.empty())
+            return false;
+        ensure_ids();
+        bool changed = false;
+        for (Rml::Element* root : roots) {
+            if (!root)
+                continue;
+            visit_subtree(*root, ancestor_clipped(root->GetParentNode()), false, changed);
+        }
+        sync_dynamic(changed);
+        prune();
         return changed;
     }
 
 private:
+    bool ancestor_clipped(Rml::Element* start) const {
+        if (id_zero_clip == Rml::PropertyId::Invalid)
+            return false;
+        for (Rml::Element* cur = start; cur; cur = cur->GetParentNode()) {
+            if (const Rml::Property* zc = cur->GetLocalProperty(id_zero_clip);
+                zc && zc->Get<float>() != 0)
+                return true;
+        }
+        return false;
+    }
+
+    void visit_subtree(Rml::Element& element, bool clipped, bool rebuild_dynamic, bool& changed) {
+        if (!clipped && id_zero_clip != Rml::PropertyId::Invalid) {
+            if (const Rml::Property* zc = element.GetLocalProperty(id_zero_clip);
+                zc && zc->Get<float>() != 0)
+                clipped = true;
+        }
+        sync_one(element, clipped, rebuild_dynamic, changed);
+        for (int index = 0; index < element.GetNumChildren(true); ++index)
+            visit_subtree(*element.GetChild(index), clipped, rebuild_dynamic, changed);
+    }
+
+    void sync_dynamic(bool& changed) {
+        for (auto& ref : dynamic_elements) {
+            if (!ref)
+                continue;
+            auto& element = *ref.get();
+            sync_one(element, ancestor_clipped(&element), false, changed);
+        }
+    }
+
+    void prune() {
+        std::erase_if(states, [](const auto& entry) { return !entry.second.element; });
+        std::erase_if(dynamic_elements, [](const auto& ref) { return !ref; });
+    }
+
+    void sync_one(Rml::Element& element, bool clipped, bool rebuild_dynamic, bool& changed) {
+        const Rml::Property* bg_image_prop =
+            id_bg_image != Rml::PropertyId::Invalid ? element.GetProperty(id_bg_image) : nullptr;
+        const bool has_bg_image = bg_image_prop && bg_image_prop->Get<Rml::String>() != "none";
+        const Rml::Property* mask_prop = nullptr;
+        if (id_mask != Rml::PropertyId::Invalid)
+            mask_prop = element.GetProperty(id_mask);
+        if ((!mask_prop || mask_prop->Get<Rml::String>().empty() ||
+             mask_prop->Get<Rml::String>() == "none") &&
+            id_webkit_mask != Rml::PropertyId::Invalid)
+            mask_prop = element.GetProperty(id_webkit_mask);
+        if ((!mask_prop || mask_prop->Get<Rml::String>().empty() ||
+             mask_prop->Get<Rml::String>() == "none") &&
+            id_mask_image != Rml::PropertyId::Invalid)
+            mask_prop = element.GetProperty(id_mask_image);
+        if ((!mask_prop || mask_prop->Get<Rml::String>().empty() ||
+             mask_prop->Get<Rml::String>() == "none") &&
+            id_webkit_mask_image != Rml::PropertyId::Invalid)
+            mask_prop = element.GetProperty(id_webkit_mask_image);
+        const Rml::String mask = mask_prop ? mask_prop->Get<Rml::String>() : Rml::String{};
+        const bool has_mask = !mask.empty() && mask != "none";
+        const bool has_bbl_transform = id_bbl_transform != Rml::PropertyId::Invalid &&
+                                       element.GetLocalProperty(id_bbl_transform) != nullptr;
+        const bool has_scale_prop =
+            id_scale != Rml::PropertyId::Invalid && element.GetLocalProperty(id_scale) != nullptr;
+        const bool transformed = has_bbl_transform || has_scale_prop;
+        const bool shrink_to_fit = id_abs_inline != Rml::PropertyId::Invalid &&
+                                   element.GetLocalProperty(id_abs_inline) != nullptr &&
+                                   (id_authored_display == Rml::PropertyId::Invalid ||
+                                    element.GetLocalProperty(id_authored_display) == nullptr);
+        if (!(clipped || has_bg_image || has_mask || transformed || shrink_to_fit ||
+              states.contains(&element)))
+            return;
+        const Rml::String image =
+            has_bg_image ? bg_image_prop->Get<Rml::String>() : Rml::String{"none"};
+        const float scale = has_scale_prop ? element.GetProperty(id_scale)->Get<float>() : 1.0f;
+        auto& state = states[&element];
+        if (state.element != &element) {
+            state = {};
+            state.element = element.GetObserverPtr();
+        }
+        if (clipped || transformed) {
+            if (rebuild_dynamic ||
+                std::none_of(dynamic_elements.begin(), dynamic_elements.end(),
+                             [&](const auto& ref) { return ref && ref.get() == &element; })) {
+                dynamic_elements.push_back(state.element);
+            }
+        }
+        std::optional<Rml::String> decorator;
+        std::optional<Rml::String> masked_background_override;
+        if (has_mask) {
+            // Read the authored background-color before our transparent override.
+            Rml::Colourb tint{255, 255, 255, 255};
+            if (state.background_color.applied) {
+                if (state.background_color.original &&
+                    state.background_color.original->unit == Rml::Unit::COLOUR)
+                    tint = state.background_color.original->Get<Rml::Colourb>();
+            } else {
+                const auto bg = element.GetComputedValues().background_color();
+                if (bg.alpha > 0)
+                    tint = bg;
+            }
+            if (auto masked = ui_mask_decorator(mask, tint)) {
+                decorator = std::move(*masked);
+                masked_background_override = "transparent";
+            }
+        }
+        if (!decorator && has_bg_image) {
+            const auto size = id_bg_size != Rml::PropertyId::Invalid
+                                  ? element.GetProperty(id_bg_size)->Get<Rml::String>()
+                                  : Rml::String{"auto"};
+            const auto repeat = id_bg_repeat != Rml::PropertyId::Invalid
+                                    ? element.GetProperty(id_bg_repeat)->Get<Rml::String>()
+                                    : Rml::String{"repeat"};
+            if (size == "0px 0px" || size == "0dp 0dp" || size == "0 0")
+                decorator = "none";
+            // Gradient layers fill their box, as they do for the auto, contain and cover
+            // sizes the surface admits: sized layers carry their own boxes, plain ones
+            // paint in the decorator's padding box, exact for a padding-box clip (a
+            // border-box clip's repetition under the border is not represented).
+            else if (ui_background_gradient(image)) {
+                if (ui_background_gradient_layers(image) &&
+                    element.GetProperty(Rml::PropertyId::BackgroundClip)->Get<int>() == 2)
+                    throw std::runtime_error("A content-box clip of padding-box gradient "
+                                             "layers is not represented.");
+                decorator = image;
+            } else {
+                if (repeat == "repeat" && size != "auto")
+                    throw std::runtime_error("Repeating sized UI backgrounds are not represented.");
+                const auto position = ui_background_position(element);
+                // The style engine keeps the image path unquoted.
+                const auto source = '"' + image + '"';
+                // An explicit size is a layer with its own box the image fills,
+                // placed at the position's offsets (RmlUi patch 0025).
+                if (size != "auto" && size != "contain" && size != "cover")
+                    decorator =
+                        "image(" + source + " fill) padding-box / " + size + " / " + position;
+                else
+                    decorator = "image(" + source + " " +
+                                (repeat == "repeat" ? "repeat"
+                                 : size == "auto"   ? "scale-none"
+                                                    : size) +
+                                " " + position + ") padding-box";
+            }
+        }
+        changed = state.image.set_string(element, "decorator", decorator) || changed;
+        changed = state.background_color.set_string(element, "background-color",
+                                                    masked_background_override) ||
+                  changed;
+        changed =
+            state.opacity.set_string(element, "opacity",
+                                     clipped ? std::optional<Rml::String>{"0"} : std::nullopt) ||
+            changed;
+        changed = state.pointer_events.set_string(element, "pointer-events",
+                                                  clipped ? std::optional<Rml::String>{"none"}
+                                                          : std::nullopt) ||
+                  changed;
+        changed = state.display.set_string(
+                      element, "display",
+                      shrink_to_fit ? std::optional<Rml::String>{element.HasAttribute("hidden")
+                                                                     ? "none"
+                                                                     : "inline-block"}
+                                    : std::nullopt) ||
+                  changed;
+        if (transformed) {
+            const auto source =
+                has_bbl_transform ? element.GetProperty(id_bbl_transform)->Get<Rml::TransformPtr>()
+                : state.transform.applied
+                    ? state.source_transform
+                    : element.GetProperty(Rml::PropertyId::Transform)->Get<Rml::TransformPtr>();
+            if (!state.transform.applied || state.source_transform != source ||
+                state.source_scale != scale) {
+                Rml::Transform::PrimitiveList primitives;
+                if (scale != 1)
+                    primitives.emplace_back(Rml::Transforms::Scale2D{scale});
+                if (source)
+                    primitives.insert(primitives.end(), source->GetPrimitives().begin(),
+                                      source->GetPrimitives().end());
+                const auto property =
+                    primitives.empty()
+                        ? *Rml::StyleSheetSpecification::GetProperty(Rml::PropertyId::Transform)
+                               ->GetDefaultValue()
+                        : Rml::Transform::MakeProperty(std::move(primitives));
+                changed =
+                    state.transform.set(element, Rml::PropertyId::Transform, property) || changed;
+                state.source_transform = source;
+                state.source_scale = scale;
+            } else
+                changed = state.transform.set(element, Rml::PropertyId::Transform,
+                                              state.transform.applied) ||
+                          changed;
+        } else
+            changed =
+                state.transform.set(element, Rml::PropertyId::Transform, std::nullopt) || changed;
+    }
+
+    void ensure_ids() {
+        if (ids_ready)
+            return;
+        id_bg_image = Rml::StyleSheetSpecification::GetPropertyId("bbl-background-image");
+        id_bg_size = Rml::StyleSheetSpecification::GetPropertyId("bbl-background-size");
+        id_bg_repeat = Rml::StyleSheetSpecification::GetPropertyId("bbl-background-repeat");
+        id_mask = Rml::StyleSheetSpecification::GetPropertyId("mask");
+        id_webkit_mask = Rml::StyleSheetSpecification::GetPropertyId("-webkit-mask");
+        id_mask_image = Rml::StyleSheetSpecification::GetPropertyId("mask-image");
+        id_webkit_mask_image = Rml::StyleSheetSpecification::GetPropertyId("-webkit-mask-image");
+        id_scale = Rml::StyleSheetSpecification::GetPropertyId("scale");
+        id_bbl_transform = Rml::StyleSheetSpecification::GetPropertyId("bbl-transform");
+        id_abs_inline = Rml::StyleSheetSpecification::GetPropertyId("--bbl-absolute-inline");
+        id_authored_display = Rml::StyleSheetSpecification::GetPropertyId("--bbl-authored-display");
+        id_zero_clip = Rml::StyleSheetSpecification::GetPropertyId("bbl-zero-clip");
+        ids_ready = true;
+    }
+    bool ids_ready = false;
+    Rml::PropertyId id_bg_image = Rml::PropertyId::Invalid;
+    Rml::PropertyId id_bg_size = Rml::PropertyId::Invalid;
+    Rml::PropertyId id_bg_repeat = Rml::PropertyId::Invalid;
+    Rml::PropertyId id_mask = Rml::PropertyId::Invalid;
+    Rml::PropertyId id_webkit_mask = Rml::PropertyId::Invalid;
+    Rml::PropertyId id_mask_image = Rml::PropertyId::Invalid;
+    Rml::PropertyId id_webkit_mask_image = Rml::PropertyId::Invalid;
+    Rml::PropertyId id_scale = Rml::PropertyId::Invalid;
+    Rml::PropertyId id_bbl_transform = Rml::PropertyId::Invalid;
+    Rml::PropertyId id_abs_inline = Rml::PropertyId::Invalid;
+    Rml::PropertyId id_authored_display = Rml::PropertyId::Invalid;
+    Rml::PropertyId id_zero_clip = Rml::PropertyId::Invalid;
     std::unordered_map<Rml::Element*, UiBackgroundElementState> states;
+    std::vector<Rml::ObserverPtr<Rml::Element>> dynamic_elements;
 };
 
 } // namespace bbl::pal

@@ -92,8 +92,17 @@ export function passedEventUse(family: RecordEventFamily): EventParameterUse {
     return {
         members: [
             "target",
+            "currentTarget",
+            "relatedTarget",
             "type",
+            "defaultPrevented",
+            "isTrusted",
+            "timeStamp",
             ...RECORD_EVENTS[family].members.keys(),
+            ...(family === "pointer"
+                ? ["deltaMode", "getCoalescedEvents"]
+                : []),
+            ...(family === "gamepad" ? ["gamepad"] : []),
             ...(family === "storage"
                 ? ["key", "oldValue", "newValue", "storageArea"]
                 : []),
@@ -522,8 +531,10 @@ export function eventRecordCpp(
                 return "bbl::ir::Value(event.dom ? event.dom->type : std::string{})";
             if (name === "defaultPrevented")
                 return "bbl::ir::Value(event.is_default_prevented())";
-            if (name === "isTrusted") return "bbl::ir::Value(true)";
-            if (name === "timeStamp") return "bbl::ir::Value(0.0)";
+            if (name === "isTrusted")
+                return "bbl::ir::Value(event.dom ? event.dom->trusted : true)";
+            if (name === "timeStamp")
+                return "bbl::ir::Value(event.dom ? event.dom->time_stamp : 0.0)";
             if (name === "deltaMode") return "bbl::ir::Value(0.0)";
             if (name === "data") return "bbl::ir::Value(bbl::js::Null{})";
             if (name === "getCoalescedEvents")

@@ -1376,3 +1376,25 @@ document.head.appendChild(style);
         /A <style> element's text is a sheet generation knows here/,
     );
 });
+
+test("passed-on DOM pointer listeners receive timeStamp, isTrusted and pointer record fields", () => {
+    const { cpp } = compileIrSource(
+        `
+const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+function onPointer(e: PointerEvent): void {
+    console.log(e.timeStamp, e.isTrusted, e.defaultPrevented, e.currentTarget, e.relatedTarget);
+}
+function attach(target: EventTarget, name: string, handler: EventListener): void {
+    target.addEventListener(name, handler);
+}
+attach(canvas, "pointerdown", onPointer as EventListener);
+`,
+        { fileName: "ui-passed-pointer-event.ts" },
+    );
+    assert.match(cpp, /"timeStamp"/);
+    assert.match(cpp, /event\.dom->time_stamp/);
+    assert.match(cpp, /"isTrusted"/);
+    assert.match(cpp, /event\.dom->trusted/);
+    assert.match(cpp, /"currentTarget"/);
+    assert.match(cpp, /"defaultPrevented"/);
+});

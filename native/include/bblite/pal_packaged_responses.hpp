@@ -153,6 +153,7 @@ inline bool register_packaged_responses(std::string_view base, PackagedAssetPath
     auto& realm = packaged_responses();
     realm.base = std::string(base);
     realm.asset_path = asset_path;
+    set_http_document_origin(base);
     packaged_fetch = [](const std::string& url, std::string range) {
         return fetch_registered_packaged(url, std::move(range));
     };

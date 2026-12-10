@@ -36,7 +36,7 @@ index bf73811..cdab5c3 100644
  	// Internal callback for when an element is detached or removed from the hierarchy.
  	void OnElementDetach(Element* element);
 diff --git a/Include/RmlUi/Core/Element.h b/Include/RmlUi/Core/Element.h
-index 4fbbbed..7263949 100644
+index 4fbbbed..acf061b 100644
 --- a/Include/RmlUi/Core/Element.h
 +++ b/Include/RmlUi/Core/Element.h
 @@ -27,6 +27,7 @@ class ElementDefinition;
@@ -125,12 +125,20 @@ index 4fbbbed..7263949 100644
  
  	// The optional, unique ID of this object.
  	String id;
-@@ -785,9 +810,12 @@ private:
+@@ -785,9 +810,20 @@ private:
  	ElementAnimationList animations;
  
  	ElementMeta* meta;
 +	// A decorator-local paint box never changes layout or the authored tree.
 +	const RenderBox* decorator_render_box = nullptr;
++
++	// Out-of-flow (position: absolute/fixed) subtree layout cache state.
++	bool subtree_layout_dirty = true;
++	bool has_fixed_descendant = false;
++	bool has_cached_abs_layout = false;
++	uint64_t cached_abs_epoch = 0;
++	const Element* cached_abs_cb_element = nullptr;
++	Vector2f cached_abs_cb_size = {-1.f, -1.f};
  
  	friend class Rml::Context;
  	friend class Rml::ElementStyle;
@@ -138,6 +146,25 @@ index 4fbbbed..7263949 100644
  	friend class Rml::ContainerBox;
  	friend class Rml::InlineLevelBox;
  	friend class Rml::ReplacedBox;
+diff --git a/Include/RmlUi/Core/ElementDocument.h b/Include/RmlUi/Core/ElementDocument.h
+index 5241d44..ca7d07b 100644
+--- a/Include/RmlUi/Core/ElementDocument.h
++++ b/Include/RmlUi/Core/ElementDocument.h
+@@ -171,8 +171,14 @@ private:
+ 
+ 	bool layout_dirty;
+ 	bool position_dirty;
++	uint64_t full_layout_epoch = 1;
++
++	void MarkLayoutDirtyFromDescendant();
++	uint64_t GetFullLayoutEpoch() const { return full_layout_epoch; }
+ 
+ 	friend class Rml::Context;
++	friend class Rml::Element;
++	friend class Rml::ContainerBox;
+ 	friend class Rml::Factory;
+ };
+ 
 diff --git a/Include/RmlUi/Core/ElementScroll.h b/Include/RmlUi/Core/ElementScroll.h
 index 7a668cf..323f67a 100644
 --- a/Include/RmlUi/Core/ElementScroll.h
@@ -335,7 +362,7 @@ index 31e798a..838910c 100644
  
  	if (within_element)
 diff --git a/Source/Core/Element.cpp b/Source/Core/Element.cpp
-index f4b656a..f551eb4 100644
+index f4b656a..fe78782 100644
 --- a/Source/Core/Element.cpp
 +++ b/Source/Core/Element.cpp
 @@ -30,6 +30,7 @@
@@ -659,7 +686,20 @@ index f4b656a..f551eb4 100644
  	{
  		dirty_animation = true;
  	}
-@@ -1995,23 +2116,22 @@ bool Element::IsLayoutDirty()
+@@ -1984,8 +2105,10 @@ void Element::OnChildRemove(Element* /*child*/) {}
+ 
+ void Element::DirtyLayout()
+ {
+-	if (Element* document = GetOwnerDocument())
+-		document->DirtyLayout();
++	for (Element* cursor = this; cursor; cursor = cursor->parent)
++		cursor->subtree_layout_dirty = true;
++	if (ElementDocument* document = GetOwnerDocument())
++		document->MarkLayoutDirtyFromDescendant();
+ }
+ 
+ bool Element::IsLayoutDirty()
+@@ -1995,23 +2118,22 @@ bool Element::IsLayoutDirty()
  	return false;
  }
  
@@ -697,7 +737,7 @@ index f4b656a..f551eb4 100644
  }
  
  void Element::ProcessDefaultAction(Event& event)
-@@ -2179,6 +2299,7 @@ void Element::SetParent(Element* _parent)
+@@ -2179,6 +2301,7 @@ void Element::SetParent(Element* _parent)
  	// Assumes we are already detached from the hierarchy or we are detaching now.
  	RMLUI_ASSERT(!parent || !_parent);
  
@@ -705,7 +745,7 @@ index f4b656a..f551eb4 100644
  	parent = _parent;
  
  	if (parent)
-@@ -2382,11 +2503,27 @@ void Element::BuildLocalStackingContext()
+@@ -2382,11 +2505,27 @@ void Element::BuildLocalStackingContext()
  
  void Element::AddChildrenToStackingContext(Vector<StackingContextChild>& stacking_children)
  {
@@ -735,7 +775,7 @@ index f4b656a..f551eb4 100644
  		children[i]->AddToStackingContext(stacking_children, is_flex_container, is_non_dom_element);
  	}
  }
-@@ -2395,7 +2532,7 @@ void Element::AddToStackingContext(Vector<StackingContextChild>& stacking_childr
+@@ -2395,7 +2534,7 @@ void Element::AddToStackingContext(Vector<StackingContextChild>& stacking_childr
  {
  	using Style::Display;
  
@@ -744,7 +784,7 @@ index f4b656a..f551eb4 100644
  		return;
  
  	const Display display = GetDisplay();
-@@ -2446,12 +2583,14 @@ void Element::AddToStackingContext(Vector<StackingContextChild>& stacking_childr
+@@ -2446,12 +2585,14 @@ void Element::AddToStackingContext(Vector<StackingContextChild>& stacking_childr
  		case Display::FlowRoot:
  		case Display::Table:
  		case Display::Flex:
@@ -759,7 +799,7 @@ index f4b656a..f551eb4 100644
  		case Display::InlineFlex:
  		case Display::InlineTable:
  			order = RenderOrder::Inline;
-@@ -2507,6 +2646,11 @@ Element* Element::ClosestStackingContextContainer()
+@@ -2507,6 +2648,11 @@ Element* Element::ClosestStackingContextContainer()
  
  void Element::DirtyDefinition(DirtyNodes dirty_nodes)
  {
@@ -771,7 +811,7 @@ index f4b656a..f551eb4 100644
  	switch (dirty_nodes)
  	{
  	case DirtyNodes::Self: dirty_definition = true; break;
-@@ -2628,8 +2772,10 @@ ElementAnimationList::iterator Element::StartAnimation(PropertyId property_id, c
+@@ -2628,8 +2774,10 @@ ElementAnimationList::iterator Element::StartAnimation(PropertyId property_id, c
  	if (value.definition)
  	{
  		ElementAnimationOrigin origin = (initiated_by_animation_property ? ElementAnimationOrigin::Animation : ElementAnimationOrigin::User);
@@ -783,7 +823,7 @@ index f4b656a..f551eb4 100644
  	}
  
  	if (!it->IsInitalized())
-@@ -2673,8 +2819,18 @@ bool Element::StartTransition(const Transition& transition, const Property& star
+@@ -2673,8 +2821,18 @@ bool Element::StartTransition(const Transition& transition, const Property& star
  	if (it != animations.end() && !it->IsTransition())
  		return false;
  
@@ -803,7 +843,7 @@ index f4b656a..f551eb4 100644
  
  	if (it == animations.end())
  	{
-@@ -2691,17 +2847,60 @@ bool Element::StartTransition(const Transition& transition, const Property& star
+@@ -2691,17 +2849,60 @@ bool Element::StartTransition(const Transition& transition, const Property& star
  		// Replace old transition
  		*it = ElementAnimation{transition.id, ElementAnimationOrigin::Transition, start_value, *this, start_time, 0.0f, 1, false};
  	}
@@ -865,7 +905,7 @@ index f4b656a..f551eb4 100644
  void Element::HandleTransitionProperty()
  {
  	if (dirty_transition)
-@@ -2742,7 +2941,7 @@ void Element::HandleTransitionProperty()
+@@ -2742,7 +2943,7 @@ void Element::HandleTransitionProperty()
  
  		// We can decide what to do with canceled transitions here.
  		for (auto it = it_remove; it != animations.end(); ++it)
@@ -874,7 +914,7 @@ index f4b656a..f551eb4 100644
  
  		animations.erase(it_remove, animations.end());
  	}
-@@ -2756,6 +2955,12 @@ void Element::HandleAnimationProperty()
+@@ -2756,6 +2957,12 @@ void Element::HandleAnimationProperty()
  	{
  		dirty_animation = false;
  
@@ -887,7 +927,7 @@ index f4b656a..f551eb4 100644
  		const AnimationList* animation_list = meta->computed_values.animation();
  		bool element_has_animations = ((animation_list && !animation_list->empty()) || !animations.empty());
  		const StyleSheet* stylesheet = nullptr;
-@@ -2782,8 +2987,11 @@ void Element::HandleAnimationProperty()
+@@ -2782,8 +2989,11 @@ void Element::HandleAnimationProperty()
  			if (animation_list)
  			{
  				Property property_storage;
@@ -900,7 +940,7 @@ index f4b656a..f551eb4 100644
  					const Keyframes* keyframes_ptr = stylesheet->GetKeyframes(animation.name);
  					if (keyframes_ptr && keyframes_ptr->blocks.size() >= 1 && !animation.paused)
  					{
-@@ -2813,14 +3021,16 @@ void Element::HandleAnimationProperty()
+@@ -2813,14 +3023,16 @@ void Element::HandleAnimationProperty()
  						for (PropertyId id : property_ids)
  						{
  							const Property* property = ResolveProperty(id, (has_from_key ? blocks.front().properties.GetProperty(id) : nullptr), 0);
@@ -919,7 +959,7 @@ index f4b656a..f551eb4 100644
  							for (const auto& [id, unresolved_property] : blocks[i].properties.GetProperties())
  							{
  								const Property* property = ResolveProperty(id, &unresolved_property, i);
-@@ -2829,7 +3039,7 @@ void Element::HandleAnimationProperty()
+@@ -2829,7 +3041,7 @@ void Element::HandleAnimationProperty()
  						}
  
  						// If the last key defines end conditions for a given property, use those values, else, use this element's current values.
@@ -928,7 +968,7 @@ index f4b656a..f551eb4 100644
  						for (PropertyId id : property_ids)
  						{
  							const Property* property =
-@@ -2852,19 +3062,31 @@ void Element::AdvanceAnimations()
+@@ -2852,19 +3064,31 @@ void Element::AdvanceAnimations()
  		for (auto& animation : animations)
  		{
  			Property property = animation.UpdateAndGetProperty(time, *this);
@@ -963,7 +1003,7 @@ index f4b656a..f551eb4 100644
  		for (auto it = it_completed; it != animations.end(); ++it)
  		{
  			const String& property_name = StyleSheetSpecification::GetPropertyName(it->GetPropertyId());
-@@ -2876,7 +3098,7 @@ void Element::AdvanceAnimations()
+@@ -2876,7 +3100,7 @@ void Element::AdvanceAnimations()
  			// Remove completed transition- and animation-initiated properties.
  			// Should behave like in HandleTransitionProperty() and HandleAnimationProperty() respectively.
  			if (it->GetOrigin() != ElementAnimationOrigin::User)
@@ -972,7 +1012,7 @@ index f4b656a..f551eb4 100644
  		}
  
  		// Need to erase elements before submitting event, as iterators might be invalidated when calling external code.
-@@ -3063,6 +3285,8 @@ void Element::OnStyleSheetChangeRecursive()
+@@ -3063,6 +3287,8 @@ void Element::OnStyleSheetChangeRecursive()
  void Element::OnDpRatioChangeRecursive()
  {
  	meta->effects.DirtyEffects();
@@ -982,7 +1022,7 @@ index f4b656a..f551eb4 100644
  
  	OnDpRatioChange();
 diff --git a/Source/Core/ElementDocument.cpp b/Source/Core/ElementDocument.cpp
-index 381e4c8..5f1b526 100644
+index 381e4c8..c719d6f 100644
 --- a/Source/Core/ElementDocument.cpp
 +++ b/Source/Core/ElementDocument.cpp
 @@ -29,8 +29,10 @@ namespace {
@@ -997,6 +1037,19 @@ index 381e4c8..5f1b526 100644
  
  		const ComputedValues& computed = element->GetComputedValues();
  
+@@ -541,6 +543,12 @@ void ElementDocument::DirtyPosition()
+ }
+ 
+ void ElementDocument::DirtyLayout()
++{
++	layout_dirty = true;
++	++full_layout_epoch;
++}
++
++void ElementDocument::MarkLayoutDirtyFromDescendant()
+ {
+ 	layout_dirty = true;
+ }
 diff --git a/Source/Core/ElementScroll.cpp b/Source/Core/ElementScroll.cpp
 index 42e3ffc..b42799c 100644
 --- a/Source/Core/ElementScroll.cpp

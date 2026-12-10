@@ -568,10 +568,10 @@ index 0000000..19108f8
 +
 +} // namespace Rml
 diff --git a/Source/Core/ElementBackgroundBorder.cpp b/Source/Core/ElementBackgroundBorder.cpp
-index 409b1d8..67d986e 100644
+index 409b1d8..4a3ea9f 100644
 --- a/Source/Core/ElementBackgroundBorder.cpp
 +++ b/Source/Core/ElementBackgroundBorder.cpp
-@@ -9,18 +9,137 @@
+@@ -9,18 +9,139 @@
  #include "../../Include/RmlUi/Core/RenderManager.h"
  #include "BoxShadowCache.h"
  #include "GeometryBoxShadow.h"
@@ -639,7 +639,9 @@ index 409b1d8..67d986e 100644
 +    if (!Parse(text, source, slice_values, width_values)) return false;
 +    URL document_url;
 +    if (const auto* document = element->GetOwnerDocument()) document_url.SetURL(document->GetSourceURL());
-+    texture = element->GetRenderManager()->LoadTexture(source, document_url.GetPath());
++    const Property* image_rendering = element->GetProperty("image-rendering");
++    const bool nearest = image_rendering && image_rendering->Get<int>() >= 2;
++    texture = element->GetRenderManager()->LoadTexture(nearest ? String("bbl-nearest://") + source : source, document_url.GetPath());
 +    const Vector2f image_size(texture.GetDimensions());
 +    if (image_size.x <= 0 || image_size.y <= 0) return false;
 +    Array<float, 4> slices{};
@@ -710,7 +712,7 @@ index 409b1d8..67d986e 100644
  				background.second.geometry.Release();
  		}
  
-@@ -40,6 +159,8 @@ void ElementBackgroundBorder::Render(Element* element)
+@@ -40,6 +161,8 @@ void ElementBackgroundBorder::Render(Element* element)
  		const Vector2f offset = element->GetAbsoluteOffset(BoxArea::Border);
  		background->geometry.Render(offset);
  	}
@@ -719,7 +721,7 @@ index 409b1d8..67d986e 100644
  }
  
  void ElementBackgroundBorder::DirtyBackground()
-@@ -107,6 +228,22 @@ void ElementBackgroundBorder::GenerateGeometry(Element* element)
+@@ -107,6 +230,22 @@ void ElementBackgroundBorder::GenerateGeometry(Element* element)
  
  	const ComputedValues& computed = element->GetComputedValues();
  	const bool has_box_shadow = computed.has_box_shadow();
@@ -742,7 +744,7 @@ index 409b1d8..67d986e 100644
  
  	if (has_box_shadow)
  	{
-@@ -128,11 +265,27 @@ void ElementBackgroundBorder::GenerateGeometry(Element* element)
+@@ -128,11 +267,27 @@ void ElementBackgroundBorder::GenerateGeometry(Element* element)
  		computed.border_left_color().ToPremultiplied(opacity),
  	};
  
@@ -793,7 +795,7 @@ index d0ffcaf..5c10c18 100644
  	StableMap<BackgroundType, Background> backgrounds;
  };
 diff --git a/Source/Core/ElementEffects.cpp b/Source/Core/ElementEffects.cpp
-index bac382b..5dd1663 100644
+index bac382b..7eeacc4 100644
 --- a/Source/Core/ElementEffects.cpp
 +++ b/Source/Core/ElementEffects.cpp
 @@ -1,13 +1,19 @@
@@ -992,7 +994,43 @@ index bac382b..5dd1663 100644
  		return;
  
  	RenderManager* render_manager = element->GetRenderManager();
-@@ -248,9 +373,10 @@ void ElementEffects::RenderEffects(RenderStage render_stage)
+@@ -221,9 +346,34 @@ void ElementEffects::RenderEffects(RenderStage render_stage)
+ 		Rectanglef filter_region = Rectanglef::MakeInvalid();
+ 		ElementUtilities::GetBoundingBox(filter_region, element, force_clip_to_self_border_box ? BoxArea::Border : BoxArea::Auto);
+ 
+-		// The filter property may draw outside our normal clipping region due to ink overflow.
++		// A filter applies to the element and its visible overflowing descendants painted into
++		// the filter layer, plus any ink overflow added by the filters themselves.
+ 		if (filter_id == PropertyId::Filter)
+ 		{
++			const auto& own_cv = element->GetComputedValues();
++			if (own_cv.overflow_x() == Style::Overflow::Visible || own_cv.overflow_y() == Style::Overflow::Visible)
++			{
++				const auto extend_descendants = [&](const auto& self, Element* node) -> void {
++					const auto& cv = node->GetComputedValues();
++					if (cv.display() == Style::Display::None || cv.group_opacity() <= 0.f)
++						return;
++					if (node->IsVisible())
++					{
++						Rectanglef bounds = Rectanglef::MakeInvalid();
++						if (ElementUtilities::GetBoundingBox(bounds, node, BoxArea::Auto) && bounds.Valid())
++						{
++							for (const auto& child_filter : node->meta->effects.filters)
++								child_filter.filter->ExtendInkOverflow(node, bounds);
++							filter_region = filter_region.Valid() ? filter_region.Join(bounds) : bounds;
++						}
++					}
++					for (int i = 0; i < node->GetNumChildren(true); ++i)
++						self(self, node->GetChild(i));
++				};
++				for (int i = 0; i < element->GetNumChildren(true); ++i)
++					extend_descendants(extend_descendants, element->GetChild(i));
++			}
++
+ 			for (const auto& filter : filters)
+ 				filter.filter->ExtendInkOverflow(element, filter_region);
+ 		}
+@@ -248,9 +398,10 @@ void ElementEffects::RenderEffects(RenderStage render_stage)
  	{
  		const LayerHandle backdrop_source_layer = render_manager->GetTopLayer();
  
@@ -1004,7 +1042,7 @@ index bac382b..5dd1663 100644
  		}
  
  		if (!backdrop_filters.empty())
-@@ -278,10 +404,25 @@ void ElementEffects::RenderEffects(RenderStage render_stage)
+@@ -278,10 +429,25 @@ void ElementEffects::RenderEffects(RenderStage render_stage)
  			render_manager->CompositeLayers(backdrop_temp_layer, backdrop_destination_layer, BlendMode::Blend, {});
  			render_manager->PopLayer();
  			render_manager->SetScissorRegion(initial_scissor_region);
@@ -1030,7 +1068,7 @@ index bac382b..5dd1663 100644
  		if (!filters.empty() || !mask_images.empty())
  		{
  			ApplyClippingRegion(PropertyId::Filter);
-@@ -307,12 +448,81 @@ void ElementEffects::RenderEffects(RenderStage render_stage)
+@@ -307,14 +473,83 @@ void ElementEffects::RenderEffects(RenderStage render_stage)
  				mask_image_filter.AddHandleTo(filter_handles);
  				render_manager->PopLayer();
  			}
@@ -1054,9 +1092,9 @@ index bac382b..5dd1663 100644
 +			render_manager->PopLayer();
 +			render_manager->SetScissorRegion(initial_scissor_region);
 +		}
-+	}
-+}
-+
+ 	}
+ }
+ 
 +Geometry* ElementEffects::GetClipPath(Element* element, bool& empty)
 +{
 +	empty = false;
@@ -1083,7 +1121,7 @@ index bac382b..5dd1663 100644
 +		clip_path->empty = !mesh;
 +		RenderManager* render_manager = element->GetRenderManager();
 +		clip_path->geometry = render_manager && mesh ? render_manager->MakeGeometry(std::move(mesh)) : Geometry();
- 	}
++	}
 +	if (clip_path->shape.kind == ClipPathShape::Kind::None)
 +		return nullptr;
 +	empty = clip_path->empty;
@@ -1109,9 +1147,11 @@ index bac382b..5dd1663 100644
 +bool ElementEffects::PaintsIntoOpenLayer(Element* element)
 +{
 +	return element->meta->effects.layer_open;
- }
- 
++}
++
  void ElementEffects::DirtyEffects()
+ {
+ 	effects_dirty = true;
 diff --git a/Source/Core/ElementEffects.h b/Source/Core/ElementEffects.h
 index d46a377..c721529 100644
 --- a/Source/Core/ElementEffects.h

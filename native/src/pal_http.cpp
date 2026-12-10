@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <cstdlib>
 #include <mutex>
 #ifdef _WIN32
 #include "pal_win32_text.hpp"
@@ -17,6 +18,80 @@
 namespace bbl::pal {
 namespace {
 constexpr std::size_t maximum_request_body = 32u * 1024u * 1024u;
+
+/** Extract serialized HTTP(S) origin (`scheme://host[:port]`, default ports stripped). */
+std::string http_origin_of(std::string_view url) {
+    const std::size_t scheme_end = url.find("://");
+    if (scheme_end == std::string_view::npos)
+        return {};
+    std::string scheme(url.substr(0, scheme_end));
+    std::transform(scheme.begin(), scheme.end(), scheme.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (scheme != "http" && scheme != "https" && scheme != "app")
+        return {};
+    const std::size_t auth_start = scheme_end + 3;
+    const std::size_t auth_end = url.find_first_of("/?#", auth_start);
+    std::string_view authority =
+        url.substr(auth_start, auth_end == std::string_view::npos ? std::string_view::npos
+                                                                  : auth_end - auth_start);
+    if (const std::size_t at = authority.rfind('@'); at != std::string_view::npos)
+        authority.remove_prefix(at + 1);
+    if (authority.empty())
+        return {};
+    std::string host;
+    std::string port;
+    if (authority.front() == '[') {
+        const std::size_t close = authority.find(']');
+        if (close == std::string_view::npos)
+            return {};
+        host = std::string(authority.substr(0, close + 1));
+        if (close + 1 < authority.size() && authority[close + 1] == ':')
+            port = std::string(authority.substr(close + 2));
+    } else if (const std::size_t colon = authority.rfind(':'); colon != std::string_view::npos) {
+        host = std::string(authority.substr(0, colon));
+        port = std::string(authority.substr(colon + 1));
+    } else {
+        host = std::string(authority);
+    }
+    std::transform(host.begin(), host.end(), host.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    const bool default_port =
+        (scheme == "http" && port == "80") || (scheme == "https" && port == "443");
+    if (port.empty() || default_port)
+        return scheme + "://" + host;
+    return scheme + "://" + host + ":" + port;
+}
+
+std::mutex& document_origin_mutex() {
+    static std::mutex mutex;
+    return mutex;
+}
+
+std::string& stored_document_origin() {
+    static std::string origin;
+    return origin;
+}
+
+std::string effective_document_origin() {
+#ifdef _WIN32
+    char* raw_override = nullptr;
+    std::size_t raw_size = 0;
+    if (_dupenv_s(&raw_override, &raw_size, "BBLITE_HTTP_ORIGIN") == 0 && raw_override) {
+        std::string override_str(raw_override);
+        std::free(raw_override);
+        if (const std::string parsed = http_origin_of(override_str); !parsed.empty())
+            return parsed;
+    }
+#else
+    if (const char* override_origin = std::getenv("BBLITE_HTTP_ORIGIN");
+        override_origin && *override_origin) {
+        if (const std::string parsed = http_origin_of(override_origin); !parsed.empty())
+            return parsed;
+    }
+#endif
+    std::lock_guard<std::mutex> lock(document_origin_mutex());
+    return stored_document_origin();
+}
 
 void validate_request(const std::string& url, const HttpRequest& request) {
     if ((!url.starts_with("http://") && !url.starts_with("https://")) ||
@@ -60,6 +135,13 @@ void prepare_request(const std::string& url, HttpRequest& request) {
         });
     if (request.body && !content_type)
         request.headers.emplace_back("Content-Type", "text/plain;charset=UTF-8");
+    // Fetch Standard §4.3: append the browser-controlled Origin header on
+    // non-GET/HEAD requests and cross-origin requests.
+    if (const std::string origin = effective_document_origin(); !origin.empty()) {
+        const bool non_read_method = request.method != "GET" && request.method != "HEAD";
+        if (non_read_method || http_origin_of(url) != origin)
+            request.headers.emplace_back("Origin", origin);
+    }
 }
 
 /** One `name: value` header line (no line ending) into `list`; other lines are ignored. */
@@ -526,5 +608,13 @@ void perform_http_transfer(const std::string& url, HttpRequest request, HttpExch
     transfer.deliver_head();
     exchange.finish();
 #endif
+}
+
+void set_http_document_origin(std::string_view url) {
+    const std::string origin = http_origin_of(url);
+    if (origin.empty())
+        return;
+    std::lock_guard<std::mutex> lock(document_origin_mutex());
+    stored_document_origin() = origin;
 }
 } // namespace bbl::pal

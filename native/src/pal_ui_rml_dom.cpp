@@ -1998,6 +1998,18 @@ void require_insertable(Engine& engine, UiElementHandle parent, UiElementHandle 
          node == engine.ui_document_roots.body))
         throw std::runtime_error("Reparenting document roots is not supported.");
 }
+bool ui_subtree_has_style(const Engine& engine, UiElementHandle handle) {
+    if (handle.value >= engine.ui_elements.size())
+        return false;
+    const UiElementRecord& record = handle_at(engine.ui_elements, handle);
+    if (record.tag == "style")
+        return true;
+    for (const UiElementHandle child : record.children) {
+        if (ui_subtree_has_style(engine, child))
+            return true;
+    }
+    return false;
+}
 } // namespace
 
 UiElementHandle ui_append_child(Engine& engine, UiElementHandle parent, UiElementHandle child) {
@@ -2007,8 +2019,11 @@ UiElementHandle ui_append_child(Engine& engine, UiElementHandle parent, UiElemen
     require_insertable(engine, parent, child);
     UiElementRecord& parent_record = ui_element(engine, parent);
     UiElementRecord& child_record = ui_element(engine, child);
+    bool style_changed = parent_record.tag == "style" || ui_subtree_has_style(engine, child);
     if (child_record.parent.value != invalid_handle) {
         const auto previous_parent = child_record.parent;
+        if (ui_element(engine, previous_parent).tag == "style")
+            style_changed = true;
         std::erase(ui_element(engine, previous_parent).children, child);
         normalize_select_selection(engine, previous_parent);
     }
@@ -2020,7 +2035,8 @@ UiElementHandle ui_append_child(Engine& engine, UiElementHandle parent, UiElemen
     normalize_select_selection(
         engine, parent,
         child_record.tag == "option" && ui_get_selected(engine, child) ? child : UiElementHandle{});
-    ++engine.ui_style_revision;
+    if (style_changed)
+        ++engine.ui_style_revision;
     mark_ui_changed(engine);
     prepare_connected_scripts(engine, child);
     // A node inserted into a connected script is its children changing.
@@ -2079,12 +2095,15 @@ UiElementHandle ui_append_to_root(Engine& engine, UiElementHandle child) {
     if (engine.ui_document_roots.active())
         return ui_append_child(engine, engine.ui_document_roots.body, child);
     UiElementRecord& record = ui_element(engine, child);
+    const bool subtree_has_style = ui_subtree_has_style(engine, child);
     if (record.parent.value != invalid_handle) {
         const auto previous_parent = record.parent;
+        const bool prev_is_style = ui_element(engine, previous_parent).tag == "style";
         std::erase(ui_element(engine, previous_parent).children, child);
         normalize_select_selection(engine, previous_parent);
         record.parent = {};
-        ++engine.ui_style_revision;
+        if (prev_is_style || subtree_has_style)
+            ++engine.ui_style_revision;
     }
     if (record.attached_to_root) {
         const auto existing = std::find_if(
@@ -2098,11 +2117,15 @@ UiElementHandle ui_append_to_root(Engine& engine, UiElementHandle child) {
             engine.ui_root_children.erase(existing);
         }
         engine.ui_root_children.push_back(child);
+        if (subtree_has_style && record.tag != "style")
+            ++engine.ui_style_revision;
         mark_ui_changed(engine, record);
         return child;
     }
     record.attached_to_root = true;
     engine.ui_root_children.push_back(child);
+    if (subtree_has_style && record.tag != "style")
+        ++engine.ui_style_revision;
     mark_ui_changed(engine, record);
     prepare_connected_scripts(engine, child);
     return child;
@@ -2113,10 +2136,13 @@ void ui_replace_children(Engine& engine, UiElementHandle parent) {
         throw std::runtime_error("Replacing the document root children is not supported.");
     UiElementRecord& record = ui_element(engine, parent);
     const bool replaces_markup = ui_prepare_content_replacement(engine, record);
+    bool style_changed = false;
     for (const UiElementHandle child : record.children) {
 #if BBLITE_HAS_BROWSER_FILE
         release_browser_file_subtree(engine, child);
 #endif
+        if (!style_changed && ui_subtree_has_style(engine, child))
+            style_changed = true;
         ui_element(engine, child).parent = {};
     }
     if (!replaces_markup && record.children.empty() && record.text.empty() &&
@@ -2126,7 +2152,8 @@ void ui_replace_children(Engine& engine, UiElementHandle parent) {
     record.children.clear();
     record.text.clear();
     record.inner_rml.clear();
-    ++engine.ui_style_revision;
+    if (style_changed && record.tag != "style")
+        ++engine.ui_style_revision;
     mark_ui_changed(engine, record);
 }
 
@@ -2156,9 +2183,12 @@ void ui_remove(Engine& engine, UiElementHandle element) {
 #if BBLITE_HAS_BROWSER_FILE
     release_browser_file_subtree(engine, element);
 #endif
+    bool style_changed = ui_subtree_has_style(engine, element);
     if (record.parent.value != invalid_handle) {
         const auto previous_parent = record.parent;
         UiElementRecord& parent = ui_element(engine, record.parent);
+        if (parent.tag == "style")
+            style_changed = true;
         parent.children.erase(std::remove_if(parent.children.begin(), parent.children.end(),
                                              [element](UiElementHandle child) {
                                                  return child.value == element.value;
@@ -2176,7 +2206,8 @@ void ui_remove(Engine& engine, UiElementHandle element) {
                                       engine.ui_root_children.end());
         record.attached_to_root = false;
     }
-    ++engine.ui_style_revision;
+    if (style_changed && record.tag != "style")
+        ++engine.ui_style_revision;
     mark_ui_changed(engine, record);
 }
 

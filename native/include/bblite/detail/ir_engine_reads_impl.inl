@@ -305,6 +305,8 @@ ui_element_get(Engine& engine, UiElementHandle ui, std::string_view key) {
         return Value(ui_get_attribute(ui_engine, ui, "aria-label"));
     if (key == "isConnected")
         return Value(ui_is_connected(ui_engine, ui));
+    if (key == "isContentEditable")
+        return Value(ui_is_content_editable(ui_engine, ui));
     if (key == "scrollLeft")
         return Value(ui_scroll_offset(ui_engine, ui, true));
     if (key == "scrollTop")
@@ -338,7 +340,8 @@ ui_element_get(Engine& engine, UiElementHandle ui, std::string_view key) {
            key == "checked" || key == "disabled" || key == "hidden" || key == "readOnly" ||
            key == "title" || key == "placeholder" || key == "src" || key == "href" ||
            key == "alt" || key == "type" || key == "name" || key == "ariaLabel" ||
-           key == "tabIndex" || key == "isConnected" || key == "scrollLeft" || key == "scrollTop" ||
+           key == "tabIndex" || key == "isConnected" || key == "isContentEditable" ||
+           key == "scrollLeft" || key == "scrollTop" ||
            key == "style" || key == "parentElement" || key == "parentNode" || key == "children";
 }
 
@@ -540,6 +543,13 @@ scene_node_get(const EngineObject& object, std::string_view key) {
         if (const auto ui = ui_handle_of(object)) {
             if (auto answered = ui_element_get(*engine, *ui, key))
                 return answered;
+        }
+        if (const auto* target = object.get_if<DomEventTargetValue>()) {
+            if (key == "isContentEditable")
+                return Value(target->target.kind == DomEventTargetKind::Window ||
+                                     target->target.kind == DomEventTargetKind::Document
+                                 ? false
+                                 : dom_target_is_content_editable(*target));
         }
 #endif
         if (const auto* mat = object.get_if<MaterialHandle>())

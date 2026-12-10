@@ -819,6 +819,9 @@ struct ProjectedUiElement {
     std::string resolved_style;
     std::string outline;
     std::string outline_offset;
+    std::string last_outline_style;
+    std::array<Rml::Vector2f, 4> last_outline_radii{};
+    bool has_last_outline_radii = false;
     std::string resolved_transform_origin;
     UiElementHandle parent{};
     std::vector<UiElementHandle> child_order;
@@ -1040,6 +1043,7 @@ private:
         std::uint32_t width = 0;
         std::uint32_t height = 0;
         std::shared_ptr<const std::vector<std::uint8_t>> rgba;
+        bool nearest = false;
 #if BBLITE_WORKERS
         std::uint32_t external_canvas = invalid_handle;
 #endif
@@ -1184,7 +1188,7 @@ struct UiRmlRuntime {
      * One walk per update syncs the cascaded state the user-agent sheet reads:
      * scrollbar styles on scroll owners, scheme and accent on every element.
      */
-    bool sync_control_states();
+    bool sync_control_states(const std::vector<Rml::Element*>* roots = nullptr);
 
     bool update_density_ratio();
 
@@ -1239,7 +1243,7 @@ struct UiRmlRuntime {
         const auto visit = [&](auto&& self, UiElementHandle handle) -> void {
             const auto& record = handle_at(engine.ui_elements, handle);
             if (record.tag == "style")
-                callback(record);
+                callback(handle.value, record);
             for (const auto child : record.children)
                 self(self, child);
         };
@@ -1253,9 +1257,10 @@ struct UiRmlRuntime {
     }
 
     template <typename Callback> void for_each_active_style_rule(Callback&& callback) const {
-        for_each_active_style_element([&callback](const UiElementRecord& record) {
-            for (const UiStyleRule& rule : record.style_rules) {
-                callback(rule);
+        for_each_active_style_element([&callback](std::uint32_t style_index,
+                                                  const UiElementRecord& record) {
+            for (std::size_t rule_index = 0; rule_index < record.style_rules.size(); ++rule_index) {
+                callback(style_index, rule_index, record.style_rules[rule_index]);
             }
         });
     }
@@ -1269,9 +1274,47 @@ struct UiRmlRuntime {
         std::uint32_t specificity = 0;
         std::string private_declarations;
         bool declares_pointer_events = false;
+        bool uses_interaction_state = false;
         UiOrientation orientation = UiOrientation::Any;
         UiViewportBounds viewport{};
         UiMediaCondition media{};
+    };
+
+    struct CachedGeneratedRule {
+        std::size_t rule_order = 0;
+        std::uint32_t specificity = 0;
+        UiGeneratedPart generated = UiGeneratedPart::None;
+        std::optional<UiGeneratedContent> content{};
+        bool absolute_inline = false;
+        bool uses_interaction_state = false;
+        UiOrientation orientation = UiOrientation::Any;
+        UiViewportBounds viewport{};
+        UiMediaCondition media{};
+    };
+
+    struct StyleRuleBucketIndex {
+        std::unordered_map<std::string, std::vector<std::size_t>> by_id;
+        std::unordered_map<std::string, std::vector<std::size_t>> by_class;
+        std::unordered_map<std::string, std::vector<std::size_t>> by_tag;
+        std::vector<std::size_t> universal;
+
+        void clear() {
+            by_id.clear();
+            by_class.clear();
+            by_tag.clear();
+            universal.clear();
+        }
+        void add(const UiStyleRule& rule, std::size_t index);
+        void collect_fields(std::string_view id, std::string_view tag, std::string_view classes,
+                            std::vector<std::size_t>& out) const;
+        void collect(const Rml::Element& element, std::vector<std::size_t>& out) const;
+        void collect(const UiElementRecord& record, std::vector<std::size_t>& out) const;
+    };
+
+    struct ActiveStyleRuleRef {
+        std::uint32_t style_element_index = 0;
+        std::size_t rule_index = 0;
+        std::size_t rule_order = 0;
     };
 
     /**
@@ -1299,20 +1342,26 @@ struct UiRmlRuntime {
 
     template <typename Callback>
     std::size_t for_each_matching_style_rule(UiElementHandle handle, Callback&& callback) const {
-        std::size_t source_order = 0;
-        for_each_active_style_rule([&](const UiStyleRule& rule) {
-            const std::size_t rule_order = source_order++;
-            if (rule.generated != UiGeneratedPart::None || rule.range != UiRangePart::None)
-                return;
-            auto* origin = handle.value < projected_elements.size()
-                               ? projected_elements[handle.value].element
-                               : nullptr;
-            if (rule.scrollbar != UiScrollbarPart::None || !style_rule_media_matches(rule) ||
-                !style_selectors.matches(origin, rule_order))
-                return;
-            callback(rule, rule_order);
-        });
-        return source_order;
+        auto* origin = handle.value < projected_elements.size()
+                           ? projected_elements[handle.value].element
+                           : nullptr;
+        if (!origin || cached_element_rules.empty())
+            return active_style_rule_count;
+        std::vector<std::size_t> candidates;
+        element_rule_index.collect(*origin, candidates);
+        for (const std::size_t idx : candidates) {
+            const ActiveStyleRuleRef& ref = cached_element_rules[idx];
+            if (ref.style_element_index >= engine.ui_elements.size())
+                continue;
+            const auto& rules = engine.ui_elements[ref.style_element_index].style_rules;
+            if (ref.rule_index >= rules.size())
+                continue;
+            const UiStyleRule& rule = rules[ref.rule_index];
+            if (!style_rule_media_matches(rule) || !style_selectors.matches(origin, ref.rule_order))
+                continue;
+            callback(rule, ref.rule_order);
+        }
+        return active_style_rule_count;
     }
 
     void sync_style_sheet(bool viewport_changed = false);
@@ -1337,21 +1386,29 @@ struct UiRmlRuntime {
     template <typename Matcher, typename Callback>
     std::size_t for_each_matching_svg_rule(UiElementHandle handle, const Matcher& matcher,
                                            Callback&& callback) const {
-        std::size_t source_order = 0;
-        for_each_active_style_rule([&](const UiStyleRule& rule) {
-            const std::size_t rule_order = source_order++;
-            if (rule.generated != UiGeneratedPart::None || rule.range != UiRangePart::None ||
-                rule.scrollbar != UiScrollbarPart::None || rule.hover || rule.active ||
+        if (cached_element_rules.empty() || handle.value >= engine.ui_elements.size())
+            return active_style_rule_count;
+        std::vector<std::size_t> candidates;
+        element_rule_index.collect(engine.ui_elements[handle.value], candidates);
+        for (const std::size_t idx : candidates) {
+            const ActiveStyleRuleRef& ref = cached_element_rules[idx];
+            if (ref.style_element_index >= engine.ui_elements.size())
+                continue;
+            const auto& rules = engine.ui_elements[ref.style_element_index].style_rules;
+            if (ref.rule_index >= rules.size())
+                continue;
+            const UiStyleRule& rule = rules[ref.rule_index];
+            if (rule.hover || rule.active ||
                 (rule.focus_visible &&
                  !(handle == engine.ui_focused_element && engine.ui_focus_visible)) ||
                 !style_rule_media_matches(rule))
-                return;
+                continue;
             if (rule.selector == UiStyleSelectorKind::Sequence
                     ? matcher.sequence(handle, rule.sequence)
                     : matcher.sequence(handle, ui_svg_style_sequence(rule)))
-                callback(rule, rule_order);
-        });
-        return source_order;
+                callback(rule, ref.rule_order);
+        }
+        return active_style_rule_count;
     }
 
     /** One property's cascade over the rules `for_each_rule` matches, then the element's own styles. */
@@ -1390,13 +1447,13 @@ struct UiRmlRuntime {
     }
 
     /** Re-projects text whose wrapper no longer matches its box's computed display. */
-    bool sync_text_wrappers();
+    bool sync_text_wrappers(const std::vector<UiElementHandle>* dirty_roots = nullptr);
 
     Rml::ElementPtr create_text_content(const std::string& text, bool wrapped);
 
     void append_text_content(Rml::Element& parent, const std::string& text, bool wrapped);
 
-    bool sync_generated_content();
+    bool sync_generated_content(const std::vector<UiElementHandle>* dirty_roots = nullptr);
 
     bool text_node_wrapped(const UiElementRecord& record) const;
 
@@ -1422,7 +1479,8 @@ struct UiRmlRuntime {
 
     void mark_reachable(UiElementHandle handle, std::vector<bool>& reachable) const;
 
-    void sync_element(Rml::Element& parent, UiElementHandle handle);
+    bool sync_element(Rml::Element& parent, UiElementHandle handle,
+                      bool force_style_recheck = true);
 
     void clear_projected_subtree(UiElementHandle handle);
 
@@ -1430,7 +1488,7 @@ struct UiRmlRuntime {
 
     void sync_projected_root_order();
 
-    void update_element(UiElementHandle handle);
+    bool update_element(UiElementHandle handle, bool force_style_recheck = true);
 
     /**
      * A face for SVG text: the file of the face the UI font engine resolves the family list to,
@@ -1455,7 +1513,8 @@ struct UiRmlRuntime {
 
     bool sync_container_queries();
 
-    bool sync_hover_states();
+    bool sync_hover_states(std::vector<std::uint32_t>* changed_indices = nullptr);
+    bool sync_hover_private_styles(const std::vector<std::uint32_t>& changed_indices);
 
     bool sync_text_form_metrics();
 
@@ -1503,7 +1562,7 @@ struct UiRmlRuntime {
 
     bool sync_focus_within();
 
-    void sync_outlines(bool styles_changed = true);
+    bool sync_outlines(bool styles_changed = true);
     bool sync_transform_origins();
 
     void update_intrinsic_widths(bool force_remeasure = false);
@@ -1595,6 +1654,8 @@ struct UiRmlRuntime {
     std::unordered_map<Rml::Element*, DomEventTarget> event_targets;
     std::vector<ProjectedGradientText> gradient_text;
     bool gradient_text_dirty = true;
+    bool sheet_has_text_gradient = false;
+    mutable bool inline_has_text_gradient = false;
     bool style_trace_written = false;
     std::vector<Rml::Element*> current_color_svg_elements;
     /** An inline SVG root and which of its axes the markup gave a percentage viewport. */
@@ -1637,10 +1698,27 @@ struct UiRmlRuntime {
     void sync_parameterized_keyframe_attrs(Rml::Element& raw, const UiElementRecord& record);
 
     std::vector<CachedPrivateStyleRule> cached_private_style_rules;
+    StyleRuleBucketIndex private_rule_index;
+    bool any_private_rule_uses_interaction_state = false;
+    std::vector<CachedGeneratedRule> cached_generated_rules;
+    StyleRuleBucketIndex generated_rule_index;
+    bool any_generated_rule_uses_interaction_state = false;
+    std::vector<ActiveStyleRuleRef> cached_element_rules;
+    StyleRuleBucketIndex element_rule_index;
+    std::size_t active_style_rule_count = 0;
+    mutable std::vector<std::size_t> rule_candidates_scratch;
     std::unordered_set<std::string> selector_attribute_names;
     std::vector<ParameterizedKeyframeSpec> parameterized_keyframes;
     bool parameterized_keyframes_dirty = false;
     bool tree_structure_or_selector_changed = false;
+    bool private_style_rules_dirty = true;
+    bool any_private_rule_uses_has = false;
+    bool any_private_rule_uses_sibling = false;
+    bool last_sync_was_full = true;
+    std::uint32_t sync_updated_count = 0;
+    std::uint32_t sync_resolved_count = 0;
+    std::vector<UiElementHandle> dirty_selector_handles;
+    std::vector<UiElementHandle> last_sync_dirty_roots;
     std::size_t projected_container_query_revision = 0;
     float density_ratio = 0.0f;
     /** The safe area env() read, absent until a value of the page uses env(). */

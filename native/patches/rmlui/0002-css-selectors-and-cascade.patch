@@ -1540,7 +1540,7 @@ index 7baee2f..5dd040a 100644
  	StyleSheetNodeList children;
  };
 diff --git a/Source/Core/StyleSheetParser.cpp b/Source/Core/StyleSheetParser.cpp
-index 115f119..1b7dff0 100644
+index 115f119..073fe69 100644
 --- a/Source/Core/StyleSheetParser.cpp
 +++ b/Source/Core/StyleSheetParser.cpp
 @@ -140,7 +140,51 @@ public:
@@ -1625,7 +1625,23 @@ index 115f119..1b7dff0 100644
  	}
  
  	return true;
-@@ -976,12 +1031,14 @@ void StyleSheetParser::ReadProperties(AbstractPropertyParser& property_parser)
+@@ -762,6 +817,7 @@ bool StyleSheetParser::Parse(MediaBlockList& style_sheets, Stream* _stream, int
+ 					current_block.stylesheet->specificity_offset = rule_count;
+ 					style_sheets.push_back(std::move(current_block));
+ 					current_block = {};
++					rule_count = 0;
+ 
+ 					inside_media_block = false;
+ 					break;
+@@ -844,6 +900,7 @@ bool StyleSheetParser::Parse(MediaBlockList& style_sheets, Stream* _stream, int
+ 							current_block.stylesheet->specificity_offset = rule_count;
+ 							style_sheets.push_back(std::move(current_block));
+ 							current_block = {};
++							rule_count = 0;
+ 						}
+ 
+ 						// parse media query list into block
+@@ -976,12 +1033,14 @@ void StyleSheetParser::ReadProperties(AbstractPropertyParser& property_parser)
  	String name;
  	String value;
  
@@ -1643,7 +1659,7 @@ index 115f119..1b7dff0 100644
  	{
  		parse_buffer_pos++;
  
-@@ -1019,7 +1076,7 @@ void StyleSheetParser::ReadProperties(AbstractPropertyParser& property_parser)
+@@ -1019,7 +1078,7 @@ void StyleSheetParser::ReadProperties(AbstractPropertyParser& property_parser)
  
  		case VALUE:
  		{
@@ -1652,7 +1668,7 @@ index 115f119..1b7dff0 100644
  			{
  				value = StringUtilities::StripWhitespace(value);
  
-@@ -1031,15 +1088,24 @@ void StyleSheetParser::ReadProperties(AbstractPropertyParser& property_parser)
+@@ -1031,15 +1090,24 @@ void StyleSheetParser::ReadProperties(AbstractPropertyParser& property_parser)
  				value.clear();
  				state = NAME;
  			}
@@ -1680,7 +1696,7 @@ index 115f119..1b7dff0 100644
  			}
  		}
  		break;
-@@ -1047,18 +1113,24 @@ void StyleSheetParser::ReadProperties(AbstractPropertyParser& property_parser)
+@@ -1047,18 +1115,24 @@ void StyleSheetParser::ReadProperties(AbstractPropertyParser& property_parser)
  		case QUOTE:
  		{
  			value += character;
@@ -1709,7 +1725,7 @@ index 115f119..1b7dff0 100644
  	{
  		value = StringUtilities::StripWhitespace(value);
  
-@@ -1129,7 +1201,13 @@ StyleSheetNode* StyleSheetParser::ImportProperties(StyleSheetNode* node, const S
+@@ -1129,7 +1203,13 @@ StyleSheetNode* StyleSheetParser::ImportProperties(StyleSheetNode* node, const S
  				// Read until we hit the next identifier. Don't match inside parenthesis in case of structural selectors.
  				for (; end_index < rule.size(); end_index++)
  				{
@@ -1724,7 +1740,7 @@ index 115f119..1b7dff0 100644
  					if (parenthesis_count == 0 && identifiers.find(rule[end_index]) != String::npos && !IsEscapedCharacter(rule, end_index))
  						break;
  
-@@ -1148,7 +1226,10 @@ StyleSheetNode* StyleSheetParser::ImportProperties(StyleSheetNode* node, const S
+@@ -1148,7 +1228,10 @@ StyleSheetNode* StyleSheetParser::ImportProperties(StyleSheetNode* node, const S
  				case '.': selector.class_names.push_back(ExtractUnescapedSelectorToken(rule, start_index + 1, end_index)); break;
  				case ':':
  				{
@@ -1736,7 +1752,7 @@ index 115f119..1b7dff0 100644
  					StructuralSelector node_selector = StyleSheetFactory::GetSelector(pseudo_class_name);
  					if (node_selector.type != StructuralSelectorType::Invalid)
  						selector.structural_selectors.push_back(node_selector);
-@@ -1218,7 +1299,7 @@ char StyleSheetParser::FindAnyToken(String& buffer, const char* tokens)
+@@ -1218,7 +1301,7 @@ char StyleSheetParser::FindAnyToken(String& buffer, const char* tokens)
  	return 0;
  }
  
@@ -1745,7 +1761,7 @@ index 115f119..1b7dff0 100644
  {
  	bool comment = false;
  
-@@ -1250,7 +1331,7 @@ bool StyleSheetParser::ReadCharacter(char& buffer)
+@@ -1250,7 +1333,7 @@ bool StyleSheetParser::ReadCharacter(char& buffer)
  			else
  			{
  				// Check for an opening comment
