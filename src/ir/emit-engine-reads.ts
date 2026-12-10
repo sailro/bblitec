@@ -649,9 +649,11 @@ export function emitEngineRead(
         return { cpp: `static_cast<double>(${location})`, primitive };
     if (primitive) return { cpp: location, primitive };
     // A primitive the field may leave absent: undefined, or it.
-    return fieldOptionalScalar(object.handle, name)
-        ? { cpp: `bbl::ir::optional_scalar(${location})`, value: true }
-        : { cpp: location };
+    if (fieldOptionalScalar(object.handle, name))
+        return { cpp: `bbl::ir::optional_scalar(${location})`, value: true };
+    if (kind !== undefined && isEngineObjectKind(kind))
+        return { cpp: location, handle: kind };
+    return { cpp: location };
 }
 
 /** Spells a read recorded whole by engine reach (`EngineEmission.wholeRead`). */
