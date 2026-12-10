@@ -1742,6 +1742,26 @@ void UiRmlRuntime::sync_style_sheet(bool viewport_changed) {
     }
     projected_style_sheet_source = user_agent + source;
     sheet_has_text_gradient = source.find("bbl-text-gradient") != std::string::npos;
+    sheet_has_interaction_text_gradient = false;
+    if (sheet_has_text_gradient) {
+        std::size_t pos = 0;
+        while ((pos = source.find("bbl-text-gradient", pos)) != std::string::npos) {
+            const std::size_t open = source.rfind('{', pos);
+            if (open != std::string::npos) {
+                const std::size_t prev = source.rfind('}', open);
+                const std::size_t start = prev == std::string::npos ? 0 : prev + 1;
+                const std::string_view selector(source.data() + start, open - start);
+                if (selector.find(":hover") != std::string_view::npos ||
+                    selector.find(":active") != std::string_view::npos ||
+                    selector.find(":focus") != std::string_view::npos ||
+                    selector.find(":checked") != std::string_view::npos) {
+                    sheet_has_interaction_text_gradient = true;
+                    break;
+                }
+            }
+            pos += 17;
+        }
+    }
     invalidate_gradient_text();
     auto style_sheet = Rml::Factory::InstanceStyleSheetString(user_agent);
     auto author = source.empty() ? nullptr : Rml::Factory::InstanceStyleSheetString(source);
@@ -2363,6 +2383,7 @@ bool UiRmlRuntime::refresh_gradient_text() {
     gradient_text_dirty = false;
     if (!sheet_has_text_gradient && !inline_has_text_gradient && gradient_text.empty())
         return false;
+    bool mutated = false;
     gradient_text.clear();
     Rml::ElementList elements;
     document->QuerySelectorAll(elements, "*");
@@ -2390,6 +2411,7 @@ bool UiRmlRuntime::refresh_gradient_text() {
                     }
                     child = run.get();
                     element->ReplaceChild(std::move(run), element->GetChild(index));
+                    mutated = true;
                 }
             }
             if (child->GetTagName() != "bbl-gradient-run")
@@ -2398,8 +2420,10 @@ bool UiRmlRuntime::refresh_gradient_text() {
                 Rml::Element* glyph = child->GetChild(glyph_index);
                 if (enabled)
                     projected.gradient_text_elements.push_back(glyph);
-                else
+                else {
                     glyph->RemoveProperty("color");
+                    mutated = true;
+                }
             }
         }
         if (!projected.gradient_text_elements.empty()) {
@@ -2415,7 +2439,7 @@ bool UiRmlRuntime::refresh_gradient_text() {
             gradient_text.push_back(std::move(projected));
         }
     }
-    return true;
+    return mutated;
 }
 
 bool UiRmlRuntime::update_gradient_text() {

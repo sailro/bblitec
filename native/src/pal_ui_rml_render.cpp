@@ -432,8 +432,8 @@ void UiRenderRecorder::RenderGeometry(Rml::CompiledGeometryHandle handle, Rml::V
         if (std::none_of(
                 frame.textures.begin(), frame.textures.end(),
                 [texture_id](const UiRenderTexture& entry) { return entry.id == texture_id; })) {
-            frame.textures.push_back(
-                UiRenderTexture{texture.id, texture.width, texture.height, texture.rgba});
+            frame.textures.push_back(UiRenderTexture{texture.id, texture.width, texture.height,
+                                                     texture.rgba, texture.mipmap});
 #if BBLITE_WORKERS
             frame.textures.back().external_canvas = texture.external_canvas;
 #endif
@@ -748,6 +748,8 @@ Rml::TextureHandle UiRenderRecorder::SaveLayerAsTexture() {
                                           region.Top(), static_cast<std::uint32_t>(region.Width()),
                                           static_cast<std::uint32_t>(region.Height()));
     const auto texture = GenerateTexture(pixels, region.Size());
+    if (texture)
+        reinterpret_cast<Texture*>(texture)->mipmap = false;
     // The saved texture now owns these draws. Do not submit them again or
     // retain references to scratch textures in the completed GPU frame.
     layer.checkpoint.restore(frame);

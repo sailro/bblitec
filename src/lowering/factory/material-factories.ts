@@ -1100,8 +1100,31 @@ void set_shader_pixels_texture(
     MaterialHandle material,
     std::uint32_t slot,
     const PixelsTexture& texture) {
+    require_planar_pixels_texture(texture);
+    MaterialRecord& record = shader_material(engine, material);
+    const auto [slots, at] = shader_slot_owner(engine, record, ShaderDeclarationList::samplers, slot);
+    if (at < slots.shader_textures.size()) {
+        const FileTexture& previous = slots.shader_textures[at];
+        const bool render_bound = at < slots.shader_render_textures.size() &&
+                                  slots.shader_render_textures[at].has_value();
+#if BBLITE_SHADOWS_CSM
+        const bool csm_bound = at < slots.shader_csm_textures.size() &&
+                               slots.shader_csm_textures[at].value != invalid_handle;
+#else
+        constexpr bool csm_bound = false;
+#endif
+        if (!render_bound && !csm_bound && previous.data.pixels == texture.rgba.state() &&
+            previous.data.sampler == texture.sampler && previous.data.srgb == texture.srgb &&
+            previous.data.rgba_width == texture.width &&
+            previous.data.rgba_height == texture.height &&
+            previous.data.uv_transform == texture.uv_transform &&
+            previous.data.uv_invert_y == texture.uv_invert_y &&
+            !previous.data.invert_y && !previous.data.premultiply_alpha &&
+            !previous.data.gpu_source)
+            return;
+    }
     FileTexture normalized;
-    normalized.data = pixels_texture_data(texture);
+    normalized.data = pixels_texture_image(texture);
     set_shader_texture(engine, material, slot, std::move(normalized));
 }
 

@@ -692,11 +692,41 @@ void update_ui_rml_runtime(UiRmlRuntime& runtime, std::uint32_t width, std::uint
         }
     }
     const bool localized_tree_sync =
-        tree_changed && !text_only && !inline_only && !media_changed && !viewport_changed &&
-        !style_sheet_changed && !root_font_changed && !focus_changed && !containers_changed &&
-        !hover_changed && !runtime.last_sync_was_full && !runtime.last_sync_dirty_roots.empty();
-    const std::vector<UiElementHandle>* dirty_handles =
-        localized_tree_sync ? &runtime.last_sync_dirty_roots : nullptr;
+        tree_changed && !media_changed && !viewport_changed && !style_sheet_changed &&
+        !root_font_changed && !focus_changed && !containers_changed && !hover_changed &&
+        !runtime.last_sync_was_full && !runtime.last_sync_dirty_roots.empty();
+    const bool localized_hover_sync =
+        hover_changed && !media_changed && !viewport_changed && !style_sheet_changed &&
+        !root_font_changed && !focus_changed && !containers_changed &&
+        (!tree_changed || (!runtime.last_sync_was_full && !runtime.last_sync_dirty_roots.empty()));
+    std::vector<UiElementHandle> localized_roots;
+    const std::vector<UiElementHandle>* dirty_handles = nullptr;
+    if (localized_tree_sync) {
+        dirty_handles = &runtime.last_sync_dirty_roots;
+    } else if (localized_hover_sync) {
+        if (tree_changed)
+            localized_roots = runtime.last_sync_dirty_roots;
+        for (const std::uint32_t idx : hover_changed_indices) {
+            if (idx >= runtime.engine.ui_elements.size())
+                continue;
+            const auto& rec = runtime.engine.ui_elements[idx];
+            localized_roots.push_back(UiElementHandle{idx, rec.generation});
+            // Include following siblings so `:hover + .sib` / `:hover ~ .sib` updates stay local.
+            const UiElementHandle parent = rec.parent;
+            if (parent.value < runtime.engine.ui_elements.size()) {
+                const auto& siblings = runtime.engine.ui_elements[parent.value].children;
+                bool after = false;
+                for (const UiElementHandle sib : siblings) {
+                    if (after)
+                        localized_roots.push_back(sib);
+                    else if (sib.value == idx)
+                        after = true;
+                }
+            }
+        }
+        if (!localized_roots.empty())
+            dirty_handles = &localized_roots;
+    }
     std::vector<Rml::Element*> dirty_rml_roots;
     if (dirty_handles) {
         dirty_rml_roots.reserve(dirty_handles->size());
@@ -706,10 +736,12 @@ void update_ui_rml_runtime(UiRmlRuntime& runtime, std::uint32_t width, std::uint
                 dirty_rml_roots.push_back(runtime.projected_elements[h.value].element);
         }
     }
+    const bool pure_text_localized = text_only && localized_tree_sync;
     bool generated_changed = false;
-    if (tree_changed || media_changed || viewport_changed || root_font_changed || focus_changed ||
-        containers_changed ||
-        (hover_changed && runtime.any_generated_rule_uses_interaction_state)) {
+    if (!pure_text_localized &&
+        (tree_changed || media_changed || viewport_changed || root_font_changed || focus_changed ||
+         containers_changed ||
+         (hover_changed && runtime.any_generated_rule_uses_interaction_state))) {
         generated_changed = runtime.sync_generated_content(dirty_handles);
         if (generated_changed) {
             runtime.context->Update();
@@ -721,23 +753,27 @@ void update_ui_rml_runtime(UiRmlRuntime& runtime, std::uint32_t width, std::uint
     }
     const bool ui_dirty = tree_changed || media_changed || viewport_changed || root_font_changed ||
                           focus_changed || hover_changed || containers_changed || generated_changed;
-    if (ui_dirty && runtime.sync_text_wrappers(dirty_handles))
+    if (ui_dirty && !pure_text_localized && runtime.sync_text_wrappers(dirty_handles))
         runtime.context->Update();
-    if (ui_dirty && runtime.sync_control_states(dirty_handles ? &dirty_rml_roots : nullptr))
+    if (ui_dirty && !pure_text_localized &&
+        runtime.sync_control_states(dirty_handles ? &dirty_rml_roots : nullptr))
         runtime.context->Update();
     if (runtime.select_top_layer.sync(*runtime.context))
         runtime.context->Update();
-    if (focus_changed || hover_changed || media_changed || viewport_changed || generated_changed ||
-        containers_changed) {
+    if (media_changed || viewport_changed || generated_changed || containers_changed ||
+        ((focus_changed || hover_changed) && runtime.sheet_has_interaction_text_gradient)) {
         runtime.invalidate_gradient_text();
     }
-    if (ui_dirty && runtime.sync_svg_current_colors()) {
+    if (ui_dirty && !pure_text_localized && runtime.sync_svg_current_colors()) {
         runtime.context->Update();
     }
-    if (ui_dirty && runtime.refresh_gradient_text())
+    if (ui_dirty && !pure_text_localized && runtime.refresh_gradient_text())
         runtime.context->Update();
-    if (dirty_handles ? runtime.background_styles.sync_subtrees(dirty_rml_roots)
-                      : runtime.background_styles.sync(*runtime.document, ui_dirty))
+    const bool background_changed =
+        pure_text_localized ? false
+        : dirty_handles     ? runtime.background_styles.sync_subtrees(dirty_rml_roots)
+                            : runtime.background_styles.sync(*runtime.document, ui_dirty, ui_dirty);
+    if (background_changed)
         runtime.context->Update();
     const bool canvas_layout_changed = std::exchange(runtime.canvas_layout_changed, false);
     const bool layout_changed = canvas_layout_changed || tree_changed || viewport_changed ||
@@ -755,7 +791,9 @@ void update_ui_rml_runtime(UiRmlRuntime& runtime, std::uint32_t width, std::uint
     const bool scrolled = runtime.sync_scroll_requests();
     if (scrolled)
         runtime.context->Update();
-    runtime.sync_client_rects(layout_changed || hover_changed || scrolled);
+    runtime.sync_client_rects(layout_changed || scrolled || (hover_changed && !dirty_handles),
+                              (!layout_changed && !scrolled && hover_changed) ? dirty_handles
+                                                                              : nullptr);
     cpu.split(cpu.sample.rectangles, checkpoint);
     if (layout_changed || focus_changed || hover_private_changed) {
         // Full sync_tree() already populates projected.outline / outline_offset;
@@ -765,9 +803,32 @@ void update_ui_rml_runtime(UiRmlRuntime& runtime, std::uint32_t width, std::uint
         if (outlines_changed || origins_changed)
             runtime.context->Update();
     }
-    if (runtime.update_gradient_text())
+    const bool gradient_changed = runtime.update_gradient_text();
+    if (gradient_changed)
         runtime.context->Update();
+    runtime.last_update_mutated = ui_dirty || background_changed || scrolled ||
+                                  canvas_layout_changed || gradient_changed ||
+                                  runtime.last_metrics_changed;
     cpu.split(cpu.sample.outlines, checkpoint);
+}
+
+bool ui_rml_last_metrics_changed(const UiRmlRuntime& runtime) {
+    return runtime.last_metrics_changed;
+}
+
+bool ui_rml_last_mutated(const UiRmlRuntime& runtime) { return runtime.last_update_mutated; }
+
+double ui_rml_next_update_delay(const UiRmlRuntime& runtime) {
+    return runtime.context ? runtime.context->GetNextUpdateDelay()
+                           : std::numeric_limits<double>::infinity();
+}
+
+bool ui_rml_has_visible_animation(const UiRmlRuntime& runtime) {
+    return runtime.context && runtime.context->HasVisibleActiveAnimations();
+}
+
+const UiRenderFrame& cached_ui_rml_frame(const UiRmlRuntime& runtime) {
+    return runtime.render_interface.frame;
 }
 
 } // namespace pal

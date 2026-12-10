@@ -419,6 +419,7 @@ struct UiRenderTexture {
     std::uint32_t width = 0;
     std::uint32_t height = 0;
     std::shared_ptr<const std::vector<std::uint8_t>> rgba;
+    bool mipmap = true;
 #if BBLITE_WORKERS
     std::uint32_t external_canvas = invalid_handle;
 #endif

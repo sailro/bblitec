@@ -1373,9 +1373,6 @@ export class UiStyleLowering {
         const sourceValue = gradientTextColor
             ? value.replace(/\bbackground\s*:\s*linear-gradient\([^;]*;?/gi, "")
             : value;
-        // RmlUi 6.4 does not accept calc() for positioned offsets. For the
-        // static inline CSS surface supported here, preserve the browser
-        // equation as a percentage offset plus a same-side pixel margin.
         let lowered = sourceValue
             .replace(/\bposition\s*:\s*fixed\b/gi, "position:absolute")
             .replace(
@@ -1494,13 +1491,6 @@ export class UiStyleLowering {
                     gradientTextColor
                         ? `${separator}color:${gradientTextColor}`
                         : declaration,
-            )
-            .replace(
-                /\b(left|top|right|bottom)\s*:\s*calc\(\s*([+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+))%\s*([+-])\s*([0-9]+(?:\.[0-9]*)?|\.[0-9]+)px\s*\)\s*;?/gi,
-                (_match, property, percent, sign, pixels) =>
-                    `${String(property).toLowerCase()}:${percent}%;` +
-                    `margin-${String(property).toLowerCase()}:` +
-                    `${sign === "-" ? "-" : ""}${pixels}px;`,
             );
 
         if (gradientTextColors.length > 1) {

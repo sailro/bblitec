@@ -445,7 +445,8 @@ inline void render_sprite_ui_sdl_gpu_frame(
             continue;
         }
         Uint32 mip_levels = 1;
-        if (supports_mipmaps && source_texture.width > 1 && source_texture.height > 1) {
+        if (source_texture.mipmap && supports_mipmaps && source_texture.width > 1 &&
+            source_texture.height > 1) {
             for (Uint32 dim = std::max(source_texture.width, source_texture.height); dim > 1;
                  dim >>= 1) {
                 ++mip_levels;

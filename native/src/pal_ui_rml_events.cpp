@@ -269,6 +269,8 @@ void UiRmlRuntime::open_color_picker(UiElementHandle handle) {
 
 bool UiRmlRuntime::sync_hover_states(std::vector<std::uint32_t>* changed_indices) {
     static_assert(ui_pointer_hover == 1 && ui_pointer_active == 2);
+    static const std::array<Rml::String, 7> pseudo_names = {
+        "hover", "active", "focus", "focus-visible", "disabled", "checked", "focus-within"};
     if (changed_indices)
         changed_indices->clear();
     bool changed = false;
@@ -276,12 +278,14 @@ bool UiRmlRuntime::sync_hover_states(std::vector<std::uint32_t>* changed_indices
     for (std::size_t index = 0; index < count; ++index) {
         auto* element =
             index < projected_elements.size() ? projected_elements[index].element : nullptr;
-        std::uint8_t states = 0, bit = 1;
-        for (const auto* state :
-             {"hover", "active", "focus", "focus-visible", "disabled", "checked", "focus-within"}) {
-            if (element && element->IsPseudoClassSet(state))
-                states |= bit;
-            bit <<= 1;
+        std::uint8_t states = 0;
+        if (element && element->HasAnyPseudoClass()) {
+            std::uint8_t bit = 1;
+            for (const auto& state : pseudo_names) {
+                if (element->IsPseudoClassSet(state))
+                    states |= bit;
+                bit <<= 1;
+            }
         }
         // Selectors read the pointer states, the first two bits, this update styles with.
         if (index < engine.ui_elements.size())

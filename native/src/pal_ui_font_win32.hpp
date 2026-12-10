@@ -46,6 +46,8 @@ public:
         cpu_sample = {};
         return sample;
     }
+    std::size_t shape_cache_max_entries = 16384;
+    std::size_t shape_cache_max_bytes = 8 * 1024 * 1024;
 
 private:
     const bool cpu_profile = [] {
@@ -529,7 +531,8 @@ private:
         if (!indices(face, text, scratch.glyphs))
             return nullptr;
         scratch.width = shape(face, text, context, scratch.glyphs, scratch.positions);
-        constexpr std::size_t max_entries = 16384, max_bytes = 8 * 1024 * 1024;
+        const std::size_t max_entries = shape_cache_max_entries;
+        const std::size_t max_bytes = shape_cache_max_bytes;
         const auto vector_bytes = scratch.glyphs.capacity() * sizeof(UINT16) +
                                   scratch.positions.capacity() * sizeof(Rml::Vector2f);
         if (text.size() + context.language.size() + vector_bytes > max_bytes) {

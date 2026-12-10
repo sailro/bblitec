@@ -42,8 +42,11 @@ int main() try {
     // A custom property's percentage is one of the length its substitution lands in.
     assert(pal::rml_css_length_math("--inset:calc(100% - 4px)", 800, 600) ==
            "--inset:calc(100% - 4px)");
+    // Percentage math in transform-origin stays intact for sync_transform_origins() to resolve.
+    assert(pal::rml_css_length_math("transform-origin:calc(100% - 30px) 0", 800, 600) ==
+           "transform-origin:calc(100% - 30px) 0");
     for (const char* style :
-         {"transform-origin:calc(100% - 30px) 0", "width:min(10px,50%,calc(100% - 4px))",
+         {"letter-spacing:calc(100% - 30px)", "width:min(10px,50%,calc(100% - 4px))",
           "width:max(1px,min(50%,20px))", "width:calc(50% * 50%)"}) {
         bool refused = false;
         try {
@@ -129,6 +132,19 @@ int main() try {
         pal::update_ui_rml_runtime(runtime, 1280, 720);
         expect_near(raw->GetBox().GetSize(Rml::BoxArea::Border).x, 340);
         assert(runtime.projected_elements.at(panel.value).element == raw);
+        // CSS transform on a container propagates to descendant getBoundingClientRect() boxes.
+        const auto rail = ui_create_element(engine, "div");
+        ui_set_attribute(
+            engine, rail, "style",
+            "position:fixed;right:20px;top:50%;width:24px;height:200px;transform:translateY(-50%);");
+        const auto track = ui_create_element(engine, "div");
+        ui_set_attribute(engine, track, "style", "width:10px;height:200px;");
+        ui_append_child(engine, rail, track);
+        ui_append_to_root(engine, rail);
+        pal::update_ui_rml_runtime(runtime, 1280, 720);
+        const auto track_rect = ui_get_client_rect(engine, track);
+        expect_near(static_cast<float>(track_rect.top), 260.f);
+        expect_near(static_cast<float>(track_rect.height), 200.f);
     }
     SDL_DestroyWindow(window);
     SDL_Quit();

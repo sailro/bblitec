@@ -249,7 +249,7 @@ public:
         dynamic_elements.clear();
         ids_ready = false;
     }
-    bool sync(Rml::Element& document, bool full_walk = true) {
+    bool sync(Rml::Element& document, bool full_walk = true, bool any_dirty = true) {
         if (!full_walk && dynamic_elements.empty())
             return false;
         ensure_ids();
@@ -257,10 +257,12 @@ public:
         if (full_walk) {
             dynamic_elements.clear();
             visit_subtree(document, false, true, changed);
+            prune();
         } else {
-            sync_dynamic(changed);
+            sync_dynamic(changed, any_dirty);
+            if (any_dirty)
+                prune();
         }
-        prune();
         return changed;
     }
 
@@ -274,7 +276,7 @@ public:
                 continue;
             visit_subtree(*root, ancestor_clipped(root->GetParentNode()), false, changed);
         }
-        sync_dynamic(changed);
+        sync_dynamic(changed, false);
         prune();
         return changed;
     }
@@ -302,11 +304,15 @@ private:
             visit_subtree(*element.GetChild(index), clipped, rebuild_dynamic, changed);
     }
 
-    void sync_dynamic(bool& changed) {
+    void sync_dynamic(bool& changed, bool any_dirty) {
         for (auto& ref : dynamic_elements) {
             if (!ref)
                 continue;
             auto& element = *ref.get();
+            // On idle or localized frames, only elements running a CSS animation/transition
+            // can change transform/scale without an explicit DOM/style dirty pass.
+            if (!any_dirty && !element.HasActiveAnimations())
+                continue;
             sync_one(element, ancestor_clipped(&element), false, changed);
         }
     }
@@ -342,10 +348,10 @@ private:
         const bool has_scale_prop =
             id_scale != Rml::PropertyId::Invalid && element.GetLocalProperty(id_scale) != nullptr;
         const bool transformed = has_bbl_transform || has_scale_prop;
-        const bool shrink_to_fit = id_abs_inline != Rml::PropertyId::Invalid &&
-                                   element.GetLocalProperty(id_abs_inline) != nullptr &&
-                                   (id_authored_display == Rml::PropertyId::Invalid ||
-                                    element.GetLocalProperty(id_authored_display) == nullptr);
+        static const Rml::String abs_inline_name = "--bbl-absolute-inline";
+        static const Rml::String authored_display_name = "--bbl-authored-display";
+        const bool shrink_to_fit = element.GetLocalProperty(abs_inline_name) != nullptr &&
+                                   element.GetLocalProperty(authored_display_name) == nullptr;
         if (!(clipped || has_bg_image || has_mask || transformed || shrink_to_fit ||
               states.contains(&element)))
             return;
@@ -484,8 +490,6 @@ private:
         id_webkit_mask_image = Rml::StyleSheetSpecification::GetPropertyId("-webkit-mask-image");
         id_scale = Rml::StyleSheetSpecification::GetPropertyId("scale");
         id_bbl_transform = Rml::StyleSheetSpecification::GetPropertyId("bbl-transform");
-        id_abs_inline = Rml::StyleSheetSpecification::GetPropertyId("--bbl-absolute-inline");
-        id_authored_display = Rml::StyleSheetSpecification::GetPropertyId("--bbl-authored-display");
         id_zero_clip = Rml::StyleSheetSpecification::GetPropertyId("bbl-zero-clip");
         ids_ready = true;
     }
@@ -499,8 +503,6 @@ private:
     Rml::PropertyId id_webkit_mask_image = Rml::PropertyId::Invalid;
     Rml::PropertyId id_scale = Rml::PropertyId::Invalid;
     Rml::PropertyId id_bbl_transform = Rml::PropertyId::Invalid;
-    Rml::PropertyId id_abs_inline = Rml::PropertyId::Invalid;
-    Rml::PropertyId id_authored_display = Rml::PropertyId::Invalid;
     Rml::PropertyId id_zero_clip = Rml::PropertyId::Invalid;
     std::unordered_map<Rml::Element*, UiBackgroundElementState> states;
     std::vector<Rml::ObserverPtr<Rml::Element>> dynamic_elements;

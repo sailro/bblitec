@@ -1044,6 +1044,7 @@ private:
         std::uint32_t height = 0;
         std::shared_ptr<const std::vector<std::uint8_t>> rgba;
         bool nearest = false;
+        bool mipmap = true;
 #if BBLITE_WORKERS
         std::uint32_t external_canvas = invalid_handle;
 #endif
@@ -1595,7 +1596,8 @@ struct UiRmlRuntime {
     /** Whether this update changed a glyph color. */
     bool update_gradient_text();
 
-    void sync_client_rects(bool all_elements);
+    void sync_client_rects(bool all_elements,
+                           const std::vector<UiElementHandle>* dirty_roots = nullptr);
 
     /** The root a created SVG child draws in, when it is projected. */
     std::optional<UiElementHandle> svg_root_of(UiElementHandle handle) const;
@@ -1655,6 +1657,7 @@ struct UiRmlRuntime {
     std::vector<ProjectedGradientText> gradient_text;
     bool gradient_text_dirty = true;
     bool sheet_has_text_gradient = false;
+    bool sheet_has_interaction_text_gradient = false;
     mutable bool inline_has_text_gradient = false;
     bool style_trace_written = false;
     std::vector<Rml::Element*> current_color_svg_elements;
@@ -1754,6 +1757,9 @@ struct UiRmlRuntime {
     UiSelectTopLayer select_top_layer;
     double canvas_render_ms = 0;
     bool canvas_layout_changed = false;
+    std::vector<std::uint32_t> tracked_metric_indices;
+    bool last_metrics_changed = true;
+    bool last_update_mutated = true;
 };
 
 } // namespace pal

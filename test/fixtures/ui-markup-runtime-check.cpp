@@ -123,11 +123,11 @@ int main() {
                                 Rml::ElementScroll::HORIZONTAL) -
                             horizontal) < .01f);
         };
-        expect_size(owner, 8, 8);
+        expect_size(owner, 10, 10);
         expect_size(nested, 15, 15); // Width does not inherit; colors do.
         assert(thumb(owner)->GetComputedValues().background_color() == Rml::Colourb(33, 66, 99));
         assert(thumb(nested)->GetComputedValues().background_color() == Rml::Colourb(33, 66, 99));
-        assert(std::abs(owner->GetClientWidth() - 152) < .01f);
+        assert(std::abs(owner->GetClientWidth() - 150) < .01f);
         ui_set_style_property(engine, panel, "scrollbar-width", "none");
         pal::update_ui_rml_runtime(runtime, 640, 480);
         expect_size(owner, 0, 0);

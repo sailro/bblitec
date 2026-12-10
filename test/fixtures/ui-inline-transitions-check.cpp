@@ -240,6 +240,107 @@ int main() try {
         at(2900);
         check(close_to(raw(brief)->GetComputedValues().group_opacity() * 100, 0, "brief end"),
               "the brief transition ends");
+
+        // Toggle switch pseudo-element transition: left: calc(100% - 23px) <-> left: 3px
+        // with overshooting cubic-bezier(.2, .9, .3, 1.6), plus a simultaneous out-of-flow
+        // margin-left rule change while another element dirties layout on the same frame.
+        ui_add_class_style(engine, sheet, "sw",
+                           "position:relative;width:48px;height:26px;flex:0 0 auto;");
+        ui_add_style_rule(
+            engine, sheet,
+            UiStyleRule{
+                .selector = UiStyleSelectorKind::Sequence,
+                .primary = ".sw input",
+                .style = "position:absolute;top:0;right:0;bottom:0;left:0;width:100%;"
+                         "height:100%;margin:0;opacity:0;z-index:2;",
+                .sequence = {
+                    {UiSelectorRelation::Self, {{UiSelectorTestKind::Class, "sw", ""}}},
+                    {UiSelectorRelation::Descendant, {{UiSelectorTestKind::Tag, "input", ""}}},
+                }});
+        ui_add_class_style(engine, sheet, "sw-knob",
+                           "position:absolute;top:0;right:0;bottom:0;left:0;box-sizing:border-box;"
+                           "transition:background 180ms ease;");
+        ui_add_style_rule(
+            engine, sheet,
+            UiStyleRule{
+                .selector = UiStyleSelectorKind::Sequence,
+                .primary = ".sw-knob",
+                .style = "position:absolute;top:3px;left:3px;width:20px;height:20px;"
+                         "transition:left 220ms cubic-bezier(.2, .9, .3, 1.6);",
+                .sequence =
+                    {
+                        {UiSelectorRelation::Self, {{UiSelectorTestKind::Class, "sw-knob", ""}}},
+                    },
+                .generated = UiGeneratedPart::After,
+                .content = UiGeneratedContent{true, {{UiContentPartKind::Text, ""}}}});
+        ui_add_style_rule(
+            engine, sheet,
+            UiStyleRule{
+                .selector = UiStyleSelectorKind::Sequence,
+                .primary = ".sw input:checked + .sw-knob",
+                .style = "left:calc(100% - 23px);",
+                .sequence =
+                    {
+                        {UiSelectorRelation::Self, {{UiSelectorTestKind::Class, "sw", ""}}},
+                        {UiSelectorRelation::Descendant,
+                         {{UiSelectorTestKind::Tag, "input", ""},
+                          {UiSelectorTestKind::Checked, "", ""}}},
+                        {UiSelectorRelation::Next, {{UiSelectorTestKind::Class, "sw-knob", ""}}},
+                    },
+                .generated = UiGeneratedPart::After});
+        ui_add_class_style(engine, sheet, "abs-margin-off",
+                           "position:absolute;top:340px;left:100px;width:20px;height:20px;"
+                           "margin-left:0px;");
+        ui_add_class_style(engine, sheet, "abs-margin-on", "margin-left:-23px;");
+        const auto sw = ui_create_element(engine, "span");
+        ui_set_attribute(engine, sw, "class", "sw");
+        ui_set_attribute(engine, sw, "style", "position:absolute;top:300px;left:100px;");
+        const auto sw_input = ui_create_element(engine, "input");
+        ui_set_attribute(engine, sw_input, "type", "checkbox");
+        ui_set_checked(engine, sw_input, true);
+        const auto sw_knob = ui_create_element(engine, "span");
+        ui_set_attribute(engine, sw_knob, "class", "sw-knob");
+        ui_append_child(engine, sw, sw_input);
+        ui_append_child(engine, sw, sw_knob);
+        ui_append_to_root(engine, sw);
+        const auto abs_margin = make("", "abs-margin-off abs-margin-on");
+        const auto dirty_peer =
+            make("position:absolute;top:380px;left:10px;width:20px;height:10px;", "");
+        at(3000);
+        auto* raw_knob = raw(sw_knob);
+        Rml::Element* raw_after = nullptr;
+        for (int i = 0; i < raw_knob->GetNumChildren(); ++i) {
+            if (raw_knob->GetChild(i)->GetPseudoElement() == Rml::Element::PseudoElement::After)
+                raw_after = raw_knob->GetChild(i);
+        }
+        check(raw_after != nullptr, "switch ::after generated element exists");
+        const auto after_rel_x = [&] {
+            return raw_after->GetAbsoluteOffset(Rml::BoxArea::Border).x -
+                   raw_knob->GetAbsoluteOffset(Rml::BoxArea::Border).x;
+        };
+        check(close_to(after_rel_x(), 25.f, "switch initial ON left"),
+              "switch ::after starts at calc(100% - 23px) == 25px");
+        check(close_to(left(abs_margin), 77.f, "abs-margin initial"),
+              "out-of-flow element applies initial negative margin-left");
+        // Toggle OFF while dirty_peer also dirties layout in the same frame.
+        ui_set_style_property(engine, dirty_peer, "width", "40px");
+        ui_toggle_class(engine, abs_margin, "abs-margin-on", false);
+        ui_set_checked(engine, sw_input, false);
+        at(3000);
+        check(
+            close_to(left(abs_margin), 100.f, "abs-margin cleared"),
+            "cached out-of-flow element relayouts when margin-left changes alongside a dirty peer");
+        for (int step = 1; step <= 25; ++step)
+            at(3000 + step * 16);
+        check(close_to(after_rel_x(), 3.f, "switch OFF final left"),
+              "switch ::after settles at left:3px after ON->OFF transition");
+        // Toggle back ON
+        ui_set_checked(engine, sw_input, true);
+        at(3500);
+        for (int step = 1; step <= 25; ++step)
+            at(3500 + step * 16);
+        check(close_to(after_rel_x(), 25.f, "switch ON final left"),
+              "switch ::after settles at left:25px after OFF->ON transition");
     }
     SDL_DestroyWindow(window);
     SDL_Quit();

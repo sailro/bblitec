@@ -1079,6 +1079,8 @@ bool UiRmlRuntime::sync_text_updates() {
     if (!engine.ui_only_text_changed_since(projected_revision, projected_text_revision))
         return fallback("mixed");
     struct Update {
+        std::uint32_t index;
+        std::uint32_t generation;
         ProjectedUiElement* projected;
         Rml::ElementText* text;
         const std::string* value;
@@ -1107,12 +1109,17 @@ bool UiRmlRuntime::sync_text_updates() {
         auto* text = dynamic_cast<Rml::ElementText*>(child);
         if (!text || text->GetText() != projected.text)
             return fallback("text", static_cast<std::uint32_t>(index));
-        updates.push_back({&projected, text, &record.text});
+        updates.push_back(
+            {static_cast<std::uint32_t>(index), record.generation, &projected, text, &record.text});
     }
+    last_sync_dirty_roots.clear();
+    last_sync_dirty_roots.reserve(updates.size());
     for (const auto& update : updates) {
         update.text->SetText(*update.value);
         update.projected->text = *update.value;
+        last_sync_dirty_roots.push_back(UiElementHandle{update.index, update.generation});
     }
+    last_sync_was_full = false;
     projected_revision = engine.ui_revision;
     projected_text_revision = engine.ui_text_revision;
     if (cpu.enabled) {
@@ -1218,14 +1225,19 @@ bool UiRmlRuntime::sync_inline_updates() {
         const bool selected_changed =
             record.tag == "option" &&
             projected.element->HasAttribute("selected") != ui_get_selected(engine, handle);
-        if (attr_changed || style_changed || text_changed || checked_changed || selected_changed)
+        if (checked_changed || selected_changed)
+            return fail("checked-or-selected", &record);
+        if (attr_changed || style_changed || text_changed)
             dirty_indices.push_back(index);
     }
 
+    last_sync_dirty_roots.clear();
+    last_sync_dirty_roots.reserve(dirty_indices.size());
     for (const std::uint32_t index : dirty_indices) {
         const auto& record = engine.ui_elements[index];
         auto& projected = projected_elements[index];
         const UiElementHandle handle{index, record.generation};
+        last_sync_dirty_roots.push_back(handle);
         Rml::Element& raw = *projected.element;
 
         if (record.tag == "#text") {
@@ -1363,6 +1375,7 @@ bool UiRmlRuntime::sync_inline_updates() {
         }
     }
 
+    last_sync_was_full = false;
     projected_revision = engine.ui_revision;
     projected_text_revision = engine.ui_text_revision;
     return true;
@@ -1663,50 +1676,146 @@ bool UiRmlRuntime::sync_container_queries() {
     return true;
 }
 
-void UiRmlRuntime::sync_client_rects(bool all_elements) {
-    const bool animation_active = context && context->GetNextUpdateDelay() == 0.0;
-    for (std::uint32_t index = 0;
-         index < projected_elements.size() && index < engine.ui_elements.size(); ++index) {
+void UiRmlRuntime::sync_client_rects(bool all_elements,
+                                     const std::vector<UiElementHandle>* dirty_roots) {
+    const std::size_t limit = std::min(projected_elements.size(), engine.ui_elements.size());
+    const auto update_one = [&](std::uint32_t index, bool force_rect) -> bool {
         UiElementRecord& record = engine.ui_elements[index];
         if (record.retired)
-            continue;
+            return false;
         Rml::Element* element = projected_elements[index].element;
-        // Computed values change with layout or active animations; avoid re-serializing
-        // static computed styles on idle frames.
+        const bool animating = element && element->HasActiveAnimations();
+        bool updated = false;
+        // Computed values change with layout, dirty interaction state, or active animations on
+        // this element; avoid re-serializing static computed styles on idle frames.
         if (record.computed_style_requested &&
-            (all_elements || animation_active || record.computed_style.display.empty()))
-            record.computed_style =
+            (all_elements || force_rect || animating || record.computed_style.display.empty())) {
+            UiComputedStyle next_style =
                 element ? ui_serialized_computed_style(*element, select_top_layer,
                                                        record.computed_custom_properties,
                                                        record.computed_transform_requested)
                         : UiComputedStyle{};
-        if (!all_elements && !record.client_rect_requested)
-            continue;
+            if (next_style != record.computed_style) {
+                record.computed_style = std::move(next_style);
+                updated = true;
+            }
+        }
+        if (!all_elements && !force_rect && !(record.client_rect_requested && animating))
+            return updated;
         if (!element) {
+            const UiClientRect prev_rect = record.client_rect;
+            const UiContentBox prev_box = record.content_box;
             record.client_rect = {};
             record.content_box = {};
             if (pal::ui_svg_shape(record))
                 svg_client_rect(UiElementHandle{index, record.generation}, record);
-            continue;
+            return updated || record.client_rect != prev_rect || record.content_box != prev_box;
+        }
+        if (element->GetComputedValues().display() == Rml::Style::Display::None) {
+            if (record.client_rect.offset_width != 0 || record.client_rect.offset_height != 0 ||
+                record.content_box.width != 0 || record.content_box.height != 0)
+                updated = true;
+            record.client_rect = {};
+            record.content_box = {};
+            return updated;
         }
         const Rml::Vector2f offset = element->GetAbsoluteOffset(Rml::BoxArea::Border);
-        record.client_rect = {static_cast<double>(offset.x),
-                              static_cast<double>(offset.y),
-                              static_cast<double>(element->GetClientWidth()),
-                              static_cast<double>(element->GetClientHeight()),
-                              static_cast<double>(element->GetOffsetWidth()),
-                              static_cast<double>(element->GetOffsetHeight()),
-                              static_cast<double>(element->GetScrollLeft()),
-                              static_cast<double>(element->GetScrollTop()),
-                              static_cast<double>(element->GetComputedValues().zoom()),
-                              static_cast<double>(element->GetScrollWidth()),
-                              static_cast<double>(element->GetScrollHeight())};
+        const float offset_width = element->GetOffsetWidth();
+        const float offset_height = element->GetOffsetHeight();
+        double rect_left = static_cast<double>(offset.x);
+        double rect_top = static_cast<double>(offset.y);
+        if (const Rml::Matrix4f* transform = element->EnsureTransformMatrix()) {
+            const Rml::Vector4f corners[4] = {
+                *transform * Rml::Vector4f(offset.x, offset.y, 0.0f, 1.0f),
+                *transform * Rml::Vector4f(offset.x + offset_width, offset.y, 0.0f, 1.0f),
+                *transform * Rml::Vector4f(offset.x, offset.y + offset_height, 0.0f, 1.0f),
+                *transform *
+                    Rml::Vector4f(offset.x + offset_width, offset.y + offset_height, 0.0f, 1.0f),
+            };
+            float min_x = std::numeric_limits<float>::infinity();
+            float min_y = std::numeric_limits<float>::infinity();
+            bool valid = true;
+            for (const auto& corner : corners) {
+                if (corner.w == 0.0f) {
+                    valid = false;
+                    break;
+                }
+                const Rml::Vector3f projected = corner.PerspectiveDivide();
+                if (!std::isfinite(projected.x) || !std::isfinite(projected.y)) {
+                    valid = false;
+                    break;
+                }
+                min_x = std::min(min_x, projected.x);
+                min_y = std::min(min_y, projected.y);
+            }
+            if (valid) {
+                rect_left = static_cast<double>(min_x);
+                rect_top = static_cast<double>(min_y);
+            }
+        }
+        const UiClientRect next_rect = {rect_left,
+                                        rect_top,
+                                        static_cast<double>(element->GetClientWidth()),
+                                        static_cast<double>(element->GetClientHeight()),
+                                        static_cast<double>(offset_width),
+                                        static_cast<double>(offset_height),
+                                        static_cast<double>(element->GetScrollLeft()),
+                                        static_cast<double>(element->GetScrollTop()),
+                                        static_cast<double>(element->GetComputedValues().zoom()),
+                                        static_cast<double>(element->GetScrollWidth()),
+                                        static_cast<double>(element->GetScrollHeight())};
         const Rml::Vector2f content = element->GetAbsoluteOffset(Rml::BoxArea::Content);
         const Rml::Vector2f content_size = element->GetBox().GetSize(Rml::BoxArea::Content);
-        record.content_box = {static_cast<double>(content.x), static_cast<double>(content.y),
-                              static_cast<double>(content_size.x),
-                              static_cast<double>(content_size.y)};
+        const UiContentBox next_box = {
+            static_cast<double>(content.x), static_cast<double>(content.y),
+            static_cast<double>(content_size.x), static_cast<double>(content_size.y)};
+        if (next_rect != record.client_rect || next_box != record.content_box) {
+            record.client_rect = next_rect;
+            record.content_box = next_box;
+            updated = true;
+        }
+        return updated;
+    };
+    if (all_elements) {
+        tracked_metric_indices.clear();
+        for (std::uint32_t index = 0; index < limit; ++index) {
+            const UiElementRecord& record = engine.ui_elements[index];
+            if (!record.retired &&
+                (record.client_rect_requested || record.computed_style_requested))
+                tracked_metric_indices.push_back(index);
+            update_one(index, true);
+        }
+        last_metrics_changed = true;
+        return;
     }
+    bool any_updated = false;
+    if (dirty_roots && !dirty_roots->empty()) {
+        std::vector<std::uint8_t> visited(limit, 0);
+        const auto visit = [&](const auto& self, std::uint32_t index) -> void {
+            if (index >= limit || visited[index])
+                return;
+            visited[index] = 1;
+            if (update_one(index, true))
+                any_updated = true;
+            const auto& rec = engine.ui_elements[index];
+            for (const UiElementHandle child : rec.children)
+                self(self, child.value);
+            for (const UiElementHandle child : rec.markup_children)
+                self(self, child.value);
+        };
+        for (const UiElementHandle root : *dirty_roots)
+            visit(visit, root.value);
+        for (const std::uint32_t index : tracked_metric_indices) {
+            if (index < limit && !visited[index] && update_one(index, false))
+                any_updated = true;
+        }
+    } else {
+        for (const std::uint32_t index : tracked_metric_indices) {
+            if (index < limit && update_one(index, false))
+                any_updated = true;
+        }
+    }
+    last_metrics_changed = any_updated;
 }
 
 std::optional<UiElementHandle> UiRmlRuntime::svg_root_of(UiElementHandle handle) const {

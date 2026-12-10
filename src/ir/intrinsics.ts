@@ -2736,10 +2736,16 @@ export const IR_GLOBAL_VALUES: ReadonlyMap<
     ],
     [
         "navigator.clipboard",
-        () => ({
-            cpp: `([]() -> bbl::ir::Value { static const bbl::ir::Shape& shape = bbl::ir::Shape::literal({"writeText", "readText"}); return bbl::ir::make_object(shape, {bbl::ir::Value(bbl::ir::Function(bbl::js::make_closure(std::tuple<>{}, [](auto&, bbl::ir::Value, bbl::js::Array<bbl::ir::Value>) -> bbl::ir::Value { return bbl::ir::promise_resolve(bbl::ir::Value()); }))), bbl::ir::Value(bbl::ir::Function(bbl::js::make_closure(std::tuple<>{}, [](auto&, bbl::ir::Value, bbl::js::Array<bbl::ir::Value>) -> bbl::ir::Value { return bbl::ir::promise_resolve(bbl::ir::Value(std::string{})); })))}); }())`,
-            held: "value",
-        }),
+        (spelling) => {
+            const writeBody =
+                spelling.realm() && !spelling.workerModule()
+                    ? `bbl::ir::promise_void(bbl::pal::window_clipboard_write(bbl::ir::to_string(bbl::ir::argument(args, 0))))`
+                    : `bbl::ir::promise_resolve(bbl::ir::Value())`;
+            return {
+                cpp: `([]() -> bbl::ir::Value { static const bbl::ir::Shape& shape = bbl::ir::Shape::literal({"writeText", "readText"}); return bbl::ir::make_object(shape, {bbl::ir::Value(bbl::ir::Function(bbl::js::make_closure(std::tuple<>{}, [](auto&, bbl::ir::Value, [[maybe_unused]] bbl::js::Array<bbl::ir::Value> args) -> bbl::ir::Value { return ${writeBody}; }))), bbl::ir::Value(bbl::ir::Function(bbl::js::make_closure(std::tuple<>{}, [](auto&, bbl::ir::Value, bbl::js::Array<bbl::ir::Value>) -> bbl::ir::Value { return bbl::ir::promise_resolve(bbl::ir::Value(std::string{})); })))}); }())`,
+                held: "value",
+            };
+        },
     ],
     [
         "navigator",
@@ -2753,8 +2759,12 @@ export const IR_GLOBAL_VALUES: ReadonlyMap<
                 : 'std::string("en-US")';
             const cores = hasPal ? "bbl::logical_processor_count()" : "1.0";
             const touch = hasPal ? "bbl::max_touch_points()" : "0.0";
+            const writeBody =
+                spelling.realm() && !spelling.workerModule()
+                    ? `bbl::ir::promise_void(bbl::pal::window_clipboard_write(bbl::ir::to_string(bbl::ir::argument(args, 0))))`
+                    : `bbl::ir::promise_resolve(bbl::ir::Value())`;
             return {
-                cpp: `([]() -> bbl::ir::Value { static const bbl::ir::Shape& info_shape = bbl::ir::Shape::literal({"vendor", "architecture", "device", "description"}); static const bbl::ir::Shape& adapter_shape = bbl::ir::Shape::literal({"info"}); static const bbl::ir::Shape& gpu_shape = bbl::ir::Shape::literal({"requestAdapter"}); static const bbl::ir::Shape& clip_shape = bbl::ir::Shape::literal({"writeText", "readText"}); static const bbl::ir::Shape& nav_shape = bbl::ir::Shape::literal({"platform", "userAgent", "language", "languages", "hardwareConcurrency", "maxTouchPoints", "onLine", "userAgentData", "gpu", "clipboard"}); const std::string lang = ${lang}; const auto gpu = bbl::ir::make_object(gpu_shape, {bbl::ir::Value(bbl::ir::Function(bbl::js::make_closure(std::tuple<>{}, [](auto&, bbl::ir::Value, bbl::js::Array<bbl::ir::Value>) -> bbl::ir::Value { const auto info = bbl::ir::make_object(info_shape, {bbl::ir::Value(std::string("native")), bbl::ir::Value(std::string("")), bbl::ir::Value(std::string("native")), bbl::ir::Value(std::string("Native GPU"))}); return bbl::ir::promise_resolve(bbl::ir::make_object(adapter_shape, {info})); })))}); const auto clip = bbl::ir::make_object(clip_shape, {bbl::ir::Value(bbl::ir::Function(bbl::js::make_closure(std::tuple<>{}, [](auto&, bbl::ir::Value, bbl::js::Array<bbl::ir::Value>) -> bbl::ir::Value { return bbl::ir::promise_resolve(bbl::ir::Value()); }))), bbl::ir::Value(bbl::ir::Function(bbl::js::make_closure(std::tuple<>{}, [](auto&, bbl::ir::Value, bbl::js::Array<bbl::ir::Value>) -> bbl::ir::Value { return bbl::ir::promise_resolve(bbl::ir::Value(std::string{})); })))}); return bbl::ir::make_object(nav_shape, {bbl::ir::Value(${platform}), bbl::ir::Value(std::string("Mozilla/5.0 (Native) BabylonLite")), bbl::ir::Value(lang), bbl::ir::Value(bbl::js::Array<bbl::ir::Value>{bbl::ir::Value(lang)}), bbl::ir::Value(${cores}), bbl::ir::Value(${touch}), bbl::ir::Value(true), bbl::ir::Value(), gpu, clip}); }())`,
+                cpp: `([]() -> bbl::ir::Value { static const bbl::ir::Shape& info_shape = bbl::ir::Shape::literal({"vendor", "architecture", "device", "description"}); static const bbl::ir::Shape& adapter_shape = bbl::ir::Shape::literal({"info"}); static const bbl::ir::Shape& gpu_shape = bbl::ir::Shape::literal({"requestAdapter"}); static const bbl::ir::Shape& clip_shape = bbl::ir::Shape::literal({"writeText", "readText"}); static const bbl::ir::Shape& nav_shape = bbl::ir::Shape::literal({"platform", "userAgent", "language", "languages", "hardwareConcurrency", "maxTouchPoints", "onLine", "userAgentData", "gpu", "clipboard"}); const std::string lang = ${lang}; const auto gpu = bbl::ir::make_object(gpu_shape, {bbl::ir::Value(bbl::ir::Function(bbl::js::make_closure(std::tuple<>{}, [](auto&, bbl::ir::Value, bbl::js::Array<bbl::ir::Value>) -> bbl::ir::Value { const auto info = bbl::ir::make_object(info_shape, {bbl::ir::Value(std::string("native")), bbl::ir::Value(std::string("")), bbl::ir::Value(std::string("native")), bbl::ir::Value(std::string("Native GPU"))}); return bbl::ir::promise_resolve(bbl::ir::make_object(adapter_shape, {info})); })))}); const auto clip = bbl::ir::make_object(clip_shape, {bbl::ir::Value(bbl::ir::Function(bbl::js::make_closure(std::tuple<>{}, [](auto&, bbl::ir::Value, [[maybe_unused]] bbl::js::Array<bbl::ir::Value> args) -> bbl::ir::Value { return ${writeBody}; }))), bbl::ir::Value(bbl::ir::Function(bbl::js::make_closure(std::tuple<>{}, [](auto&, bbl::ir::Value, bbl::js::Array<bbl::ir::Value>) -> bbl::ir::Value { return bbl::ir::promise_resolve(bbl::ir::Value(std::string{})); })))}); return bbl::ir::make_object(nav_shape, {bbl::ir::Value(${platform}), bbl::ir::Value(std::string("Mozilla/5.0 (Native) BabylonLite")), bbl::ir::Value(lang), bbl::ir::Value(bbl::js::Array<bbl::ir::Value>{bbl::ir::Value(lang)}), bbl::ir::Value(${cores}), bbl::ir::Value(${touch}), bbl::ir::Value(true), bbl::ir::Value(), gpu, clip}); }())`,
                 held: "value",
             };
         },
@@ -2765,15 +2775,25 @@ export const IR_GLOBAL_VALUES: ReadonlyMap<
             const loc = spelling.runtimeLocation();
             const searchCpp = loc ? loc.search : 'std::string("")';
             const hrefCpp = loc ? loc.href : 'std::string("about:blank")';
+            const reloadBody =
+                spelling.realm() && !spelling.workerModule()
+                    ? "bbl::pal::window_location_reload(); return bbl::ir::Value();"
+                    : "return bbl::ir::Value();";
             return {
-                cpp: `[&]() -> bbl::ir::Value { static const bbl::ir::Shape& shape = bbl::ir::Shape::literal({"href", "search", "hash", "pathname", "origin", "protocol", "host", "hostname", "port", "toString"}); const std::string href = ${hrefCpp}; const std::string search = ${searchCpp}; return bbl::ir::make_object(shape, {bbl::ir::Value(href), bbl::ir::Value(search), bbl::ir::Value(std::string("")), bbl::ir::Value(std::string("/")), bbl::ir::Value(std::string("http://localhost")), bbl::ir::Value(std::string("http:")), bbl::ir::Value(std::string("localhost")), bbl::ir::Value(std::string("localhost")), bbl::ir::Value(std::string("")), bbl::ir::Value(bbl::ir::Function(bbl::js::make_closure(std::tuple{href}, [](auto& env, bbl::ir::Value, bbl::js::Array<bbl::ir::Value>) -> bbl::ir::Value { return bbl::ir::Value(std::get<0>(env)); })))}); }()`,
+                cpp: `[&]() -> bbl::ir::Value { static const bbl::ir::Shape& shape = bbl::ir::Shape::literal({"href", "search", "hash", "pathname", "origin", "protocol", "host", "hostname", "port", "toString", "reload"}); const std::string href = ${hrefCpp}; const std::string search = ${searchCpp}; return bbl::ir::make_object(shape, {bbl::ir::Value(href), bbl::ir::Value(search), bbl::ir::Value(std::string("")), bbl::ir::Value(std::string("/")), bbl::ir::Value(std::string("http://localhost")), bbl::ir::Value(std::string("http:")), bbl::ir::Value(std::string("localhost")), bbl::ir::Value(std::string("localhost")), bbl::ir::Value(std::string("")), bbl::ir::Value(bbl::ir::Function(bbl::js::make_closure(std::tuple{href}, [](auto& env, bbl::ir::Value, bbl::js::Array<bbl::ir::Value>) -> bbl::ir::Value { return bbl::ir::Value(std::get<0>(env)); }))), bbl::ir::Value(bbl::ir::Function(bbl::js::make_closure(std::tuple<>{}, [](auto&, bbl::ir::Value, bbl::js::Array<bbl::ir::Value>) -> bbl::ir::Value { ${reloadBody} })))}); }()`,
                 held: "value",
             };
         },
     ],
     [
         "document.fullscreenElement",
-        () => ({ cpp: "bbl::ir::Value(bbl::js::Null{})", held: "value" }),
+        (spelling) => ({
+            cpp:
+                spelling.realm() && !spelling.workerModule()
+                    ? `([]() -> bbl::ir::Value { if (const auto el = bbl::pal::window_fullscreen_element()) return bbl::ir::box_engine(*el); return bbl::ir::Value(bbl::js::Null{}); }())`
+                    : "bbl::ir::Value(bbl::js::Null{})",
+            held: "value",
+        }),
     ],
     [
         "document",
@@ -3916,6 +3936,27 @@ function documentListenerRows(): [string, Speller][] {
                 const engine = domEngine(spelling);
                 return {
                     cpp: `[&](const bbl::ir::Value listener) { static_cast<void>(${customListenerChangeCpp(engine, "document", name, removing)}); }(${spelling.convert(listener!, "value")})`,
+                    held: "void",
+                };
+            }
+            if (
+                name === "fullscreenchange" &&
+                spelling.realm() &&
+                !spelling.workerModule()
+            ) {
+                const identity = "bbl::ir::listener_identity(listener)";
+                const cb =
+                    "bbl::js::Callback<void()>(bbl::ir::ProgramCallback<>{listener})";
+                const off = `bbl::pal::window_off_fullscreen_change(${identity})`;
+                const on = `bbl::pal::window_on_fullscreen_change(${identity}, ${cb}, false)`;
+                const body =
+                    !removing && options
+                        ? `bbl::ir::with_optional_abort_signal(${spelling.convert(options, "value")}, [&] { ${on}; }, [=] { ${off}; })`
+                        : removing
+                          ? off
+                          : on;
+                return {
+                    cpp: `[&](const bbl::ir::Value listener) { ${body}; }(${spelling.convert(listener!, "value")})`,
                     held: "void",
                 };
             }
@@ -6450,6 +6491,12 @@ export const IR_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
         "Clipboard.prototype.writeText",
         (call, spelling) => {
             const [text] = plainArguments(call, spelling, 1, 1);
+            if (spelling.realm() && !spelling.workerModule()) {
+                return {
+                    cpp: `(static_cast<void>(${receiver(call, spelling, "value")}), bbl::ir::promise_void(bbl::pal::window_clipboard_write(${spelling.string(text!)})))`,
+                    held: "value",
+                };
+            }
             return {
                 cpp: `(static_cast<void>(${receiver(call, spelling, "value")}), static_cast<void>(${spelling.string(text!)}), bbl::ir::promise_resolve(bbl::ir::Value()))`,
                 held: "value",
@@ -6980,7 +7027,13 @@ export const IR_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
         "location.reload",
         (call, spelling) => {
             plainArguments(call, spelling, 0, 0);
-            return { cpp: "static_cast<void>(0)", held: "void" };
+            return {
+                cpp:
+                    spelling.realm() && !spelling.workerModule()
+                        ? "bbl::pal::window_location_reload()"
+                        : "static_cast<void>(0)",
+                held: "void",
+            };
         },
     ],
     [
@@ -7274,7 +7327,13 @@ export const IR_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
     ],
     [
         "document.exitFullscreen",
-        () => ({ cpp: "bbl::ir::promise_resolve()", held: "value" }),
+        (_call, spelling) => ({
+            cpp:
+                spelling.realm() && !spelling.workerModule()
+                    ? "bbl::ir::promise_void(bbl::pal::window_exit_fullscreen())"
+                    : "bbl::ir::promise_resolve()",
+            held: "value",
+        }),
     ],
     ["document.hasFocus", () => ({ cpp: "true", held: "boolean" })],
     [
@@ -7564,6 +7623,12 @@ export const IR_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
             const discard = opts
                 ? `static_cast<void>(${spelling.convert(opts, "value")}), `
                 : "";
+            if (spelling.realm() && !spelling.workerModule()) {
+                return {
+                    cpp: `[&](const bbl::UiElementHandle el) { ${discard}return bbl::ir::promise_void(bbl::pal::window_request_fullscreen(el)); }(${element(call.receiver, spelling, "requestFullscreen's element")})`,
+                    held: "value",
+                };
+            }
             return {
                 cpp: `(static_cast<void>(${element(call.receiver, spelling, "requestFullscreen's element")}), ${discard}bbl::ir::promise_resolve())`,
                 held: "value",
