@@ -579,6 +579,16 @@ mesh_parent_providers() {
     return js::realm_scratch<std::unordered_map<const void*, std::weak_ptr<Object>>>();
 }
 
+[[nodiscard]] BBLITE_IR_ENGINE_INLINE const void*
+remember_mesh_parent_provider(const Value& parent) {
+    if (const auto* obj = parent.get_if<ObjectRef>()) {
+        const void* identity = obj->get();
+        mesh_parent_providers()[identity] = *obj;
+        return identity;
+    }
+    return nullptr;
+}
+
 [[nodiscard]] BBLITE_IR_ENGINE_INLINE std::optional<Value>
 scene_node_get(const EngineObject& object, std::string_view key) {
     if (const auto* pool = object.get_if<std::shared_ptr<ThinInstancePoolData>>())
@@ -864,23 +874,8 @@ scene_node_get(const EngineObject& object, std::string_view key) {
         return lane;
 #endif
     if (key == "parent") {
-        if (mesh) {
-            const MeshRecord& rec = handle_at(engine->meshes, *mesh);
-            if (rec.parent.value != invalid_handle)
-                return box_engine(rec.parent);
-            if (rec.transform_parent.value != invalid_handle)
-                return box_engine(rec.transform_parent);
-            if (rec.light_parent.value != invalid_handle)
-                return box_engine(rec.light_parent);
-            if (rec.provider_identity != nullptr) {
-                const auto& providers = mesh_parent_providers();
-                if (const auto it = providers.find(rec.provider_identity); it != providers.end()) {
-                    if (auto locked = it->second.lock())
-                        return Value(std::move(locked));
-                }
-            }
-            return Value(Null{});
-        }
+        if (mesh)
+            return mesh_parent_value(*engine, *mesh);
         if (const auto* tn = std::get_if<TransformNodeHandle>(&*node)) {
             const auto& rec = handle_at(engine->transform_nodes, *tn);
             return rec.parent.value != invalid_handle ? box_engine(rec.parent) : Value(Null{});
@@ -1229,11 +1224,7 @@ BBLITE_IR_ENGINE_INLINE bool scene_node_set(const EngineObject& object, std::str
                 mark_provider_child_dirty(*engine, *mesh);
                 return true;
             }
-            const void* identity = nullptr;
-            if (const auto* obj = value.get_if<ObjectRef>()) {
-                identity = obj->get();
-                mesh_parent_providers()[identity] = *obj;
-            }
+            const void* identity = remember_mesh_parent_provider(value);
             if (rec.provider_world && rec.provider_identity == identity)
                 return true;
             unlink();
@@ -1288,3 +1279,26 @@ BBLITE_IR_ENGINE_INLINE bool scene_node_set(const EngineObject& object, std::str
 }
 
 } // namespace bbl::ir::detail
+
+namespace bbl::ir {
+
+[[nodiscard]] BBLITE_IR_ENGINE_INLINE Value mesh_parent_value(const Engine& engine,
+                                                              MeshHandle mesh) {
+    const MeshRecord& rec = handle_at(engine.meshes, mesh);
+    if (rec.parent.value != invalid_handle)
+        return box_engine(rec.parent);
+    if (rec.transform_parent.value != invalid_handle)
+        return box_engine(rec.transform_parent);
+    if (rec.light_parent.value != invalid_handle)
+        return box_engine(rec.light_parent);
+    if (rec.provider_identity != nullptr) {
+        const auto& providers = detail::mesh_parent_providers();
+        if (const auto it = providers.find(rec.provider_identity); it != providers.end()) {
+            if (auto locked = it->second.lock())
+                return Value(std::move(locked));
+        }
+    }
+    return Value(Null{});
+}
+
+} // namespace bbl::ir

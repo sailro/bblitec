@@ -383,3 +383,55 @@ console.log(out.length, out[0]![1]);
     const emitted = compileIrSource(source, { fileName });
     assert.match(emitted.cpp, /present_optional\(/);
 });
+
+test("unchecked element reads of nested native arrays in nullish coalescing emit native_element_optional", () => {
+    const fileName = resolve("ir-storage-nested-array-nullish.ts");
+    const source = `function resolveShift(shifts: [number, number, number, number][], i: number): number {
+    const applied = shifts[i] ?? [0, 0, 0, 0];
+    applied[0] = 1;
+    return applied[0] + applied[3];
+}
+const empty: [number, number, number, number][] = [];
+if (Math.random() < 0) empty.push([0, 0, 0, 0]);
+console.log(resolveShift(empty, 0));
+`;
+    const emitted = compileIrSource(source, { fileName });
+    assert.match(emitted.cpp, /bbl::ir::native_element_optional\(/);
+    assert.doesNotMatch(
+        emitted.cpp,
+        /bbl::js::array_index_checked\([^)]*shifts/,
+    );
+});
+
+test("handle locals initialized from unchecked array reads stay dynamic until guarded", () => {
+    const fileName = resolve("ir-storage-unchecked-handle-local.ts");
+    const source = `import { createBox, createEngine, type Mesh } from "babylon-lite";
+const engine = await createEngine(document.getElementById("c") as HTMLCanvasElement);
+const pool: Mesh[] = [];
+function acquire(index: number): Mesh {
+    let mesh = pool[index];
+    if (!mesh) {
+        mesh = createBox(engine, 1);
+        pool.push(mesh);
+    }
+    return mesh;
+}
+console.log(acquire(0).name);
+`;
+    const { program, checker, sourceFile } = createCompilerProgram(
+        source,
+        fileName,
+    );
+    const ir = lowerProgram(program, checker, sourceFile);
+    const storage = analyzeStorage(ir, checker);
+    const mesh = ir.functions
+        .flatMap((fn) => fn.locals)
+        .find((local) => local.name === "mesh");
+    assert.ok(mesh, "local mesh should exist");
+    assert.equal(storage.representation(mesh).kind, "dynamic");
+    const emitted = compileIrSource(source, { fileName });
+    assert.doesNotMatch(
+        emitted.cpp,
+        /bbl::MeshHandle\s+\w*mesh\s*=\s*bbl::ir::unbox_engine/,
+    );
+});

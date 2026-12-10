@@ -571,12 +571,22 @@ void ensure_shader_variant(GpuState& state, std::uint32_t variant) {
                     gpu_error("SDL_CreateGPUGraphicsPipeline shader shadow caster");
                 }
             }
-            if (!variant_fragment_shader)
+            if (!variant_fragment_shader || info.depth_only_fragment)
                 continue;
             state.shader_pipelines[slot] =
                 create_sdl_gpu_graphics_pipeline(state.device, variant_vertex_shader, &wound_info);
             if (!state.shader_pipelines[slot]) {
-                gpu_error("SDL_CreateGPUGraphicsPipeline shader material");
+                gpu_error(
+                    ("SDL_CreateGPUGraphicsPipeline shader material [" + std::string(info.name) +
+                     "] variant=" + std::to_string(variant) +
+                     " color_targets=" + std::to_string(wound_info.target_info.num_color_targets) +
+                     " color_fmt=" + std::to_string(static_cast<int>(shader_target.format)) +
+                     " depth_fmt=" +
+                     std::to_string(static_cast<int>(wound_info.target_info.depth_stencil_format)) +
+                     " samples=" +
+                     std::to_string(static_cast<int>(wound_info.multisample_state.sample_count)) +
+                     " depth_only=" + std::to_string(info.depth_only_fragment ? 1 : 0))
+                        .c_str());
             }
             wound_info.multisample_state.enable_alpha_to_coverage =
                 alpha_to_coverage_enabled(true, gpu_sample_count_value(state.sample_count));

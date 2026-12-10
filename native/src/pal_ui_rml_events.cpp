@@ -248,7 +248,7 @@ void UiRmlRuntime::attach_listeners(ProjectedUiElement& projected, UiElementHand
         projected.click_listener_attached = true;
     }
     for (const auto& [event, callbacks] : record.event_callbacks) {
-        if (event == "toggle" || projected.event_listeners_attached[event] ||
+        if (event == "toggle" || event == "scroll" || projected.event_listeners_attached[event] ||
             (editable && (event == "input" || event == "change")) ||
             (search && event == "search")) {
             continue;
@@ -385,6 +385,31 @@ void UiRmlRuntime::dispatch_ended_transitions() {
         batch->add(dom_event(std::move(payload), "transitionend", dom_ui_path(engine, handle), true,
                              false));
         dispatch_dom_batch(engine, batch);
+    }
+}
+
+void UiRmlRuntime::listen_scrolls() {
+    if (scroll_listener || !context)
+        return;
+    if (Rml::Element* root = context->GetRootElement()) {
+        scroll_listener = std::make_unique<UiScrollListener>(scrolled_elements, event_targets);
+        root->AddEventListener(Rml::EventId::Scroll, scroll_listener.get(), true);
+    }
+}
+
+void UiRmlRuntime::dispatch_scrolled_elements() {
+    for (const DomEventTarget& target : std::exchange(scrolled_elements, {})) {
+        const UiElementHandle handle = ui_element_handle_at(engine, target.element);
+        if (handle.value == invalid_handle)
+            continue;
+        if (engine.dom_input) {
+            PlatformMouseEvent payload;
+            payload.payload_kind = DomInputEventKind::Event;
+            auto batch = std::make_shared<DomEventBatch>();
+            batch->add(dom_event(payload, "scroll", dom_ui_path(engine, handle), false, false));
+            dispatch_dom_batch(engine, batch);
+        }
+        dispatch_ui_listeners(ui_element(engine, handle), "scroll", PlatformMouseEvent{});
     }
 }
 

@@ -617,6 +617,14 @@ export function emitEngineRead(
             node,
             `The engine colour ${name} of a ${object.handle} read as a value is not spelled yet.`,
         );
+    // A mesh's `parent` spans mesh, transform-node, light, and foreign
+    // `IWorldMatrixProvider` lanes (`bbl::ir::mesh_parent_value`), so a typed
+    // read cannot inspect only `MeshRecord::parent`.
+    if (object.handle === "mesh" && name === "parent")
+        return {
+            cpp: `bbl::ir::mesh_parent_value(${options.engine}, ${object.cpp})`,
+            value: true,
+        };
     // An engine object the read's type names no kind of
     // (`Mesh.parent`, an `IWorldMatrixProvider | null`) is held
     // as a value: boxed, an empty slot (`invalid_handle`) the

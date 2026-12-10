@@ -63,6 +63,155 @@ namespace bbl::ir {
     return Value(js::Null{});
 }
 
+namespace detail {
+[[nodiscard]] BBLITE_IR_ENGINE_INLINE const void*
+remember_mesh_parent_provider(const Value& parent);
+} // namespace detail
+
+/**
+ * `mesh.parent` read off a mesh handle: returns whichever parent lane is set
+ * (mesh, transform node, light, or registered `IWorldMatrixProvider`), else null.
+ */
+[[nodiscard]] BBLITE_IR_ENGINE_INLINE Value mesh_parent_value(const Engine& engine,
+                                                              MeshHandle mesh);
+
+/**
+ * `pickAsync(picker, x, y, options)`: forwards `filter`, `ignore`, and any
+ * generation-composed `discard` rule to `bbl::gpu_pick`.
+ */
+[[nodiscard]] inline PickingInfo gpu_pick_with_options(Engine& engine, GpuPickerHandle picker,
+                                                       double x, double y, const Value& options) {
+    if (is_nullish(options))
+        return gpu_pick(engine, picker, x, y);
+    Engine::PickOptions native_options;
+    PropertyCache filter_cache;
+    const Value filter = get(options, "filter", filter_cache);
+    if (!is_nullish(filter)) {
+        native_options.filter = [filter](MeshHandle mesh) -> bool {
+            return truthy(call(filter, Value(), Array<Value>{box_engine(mesh)}));
+        };
+    }
+    PropertyCache ignore_cache;
+    const Value ignore = get(options, "ignore", ignore_cache);
+    if (!is_nullish(ignore)) {
+        const auto append_ignore = [&](const Value& entry) {
+            if (is_nullish(entry))
+                return;
+            if (const auto direct_mesh = engine_handle_if<MeshHandle>(entry)) {
+                native_options.ignore.push_back(Engine::PickIgnore{*direct_mesh, {}, {}});
+                return;
+            }
+            PropertyCache mesh_cache;
+            const Value mesh_value = get(entry, "mesh", mesh_cache);
+            const auto mesh = engine_handle_if<MeshHandle>(mesh_value);
+            if (!mesh)
+                return;
+            Engine::PickIgnore item{*mesh, {}, {}};
+            PropertyCache idx_cache;
+            const Value idx_value = get(entry, "thinInstanceIndex", idx_cache);
+            if (!is_nullish(idx_value)) {
+                const double idx = to_number(idx_value);
+                if (std::isfinite(idx))
+                    item.thin_instance_index = idx;
+            }
+            PropertyCache range_cache;
+            const Value range_value = get(entry, "thinInstanceRange", range_cache);
+            if (!is_nullish(range_value)) {
+                const double start = to_number(element(range_value, Value(0.0)));
+                const double count = to_number(element(range_value, Value(1.0)));
+                if (std::isfinite(start) && std::isfinite(count))
+                    item.thin_instance_range = std::array<double, 2>{start, count};
+            }
+            native_options.ignore.push_back(std::move(item));
+        };
+        if (const auto* arr = ignore.get_if<Array<Value>>()) {
+            for (const Value& entry : *arr)
+                append_ignore(entry);
+        } else if (engine_handle_if<MeshHandle>(ignore).has_value()) {
+            append_ignore(ignore);
+        } else {
+            PropertyCache len_cache;
+            const Value len_value = get(ignore, "length", len_cache);
+            if (const auto* len = len_value.get_if<double>();
+                len && std::isfinite(*len) && *len >= 0.0) {
+                const auto count = static_cast<std::size_t>(*len);
+                for (std::size_t i = 0; i < count; ++i)
+                    append_ignore(element(ignore, Value(static_cast<double>(i))));
+            } else {
+                append_ignore(ignore);
+            }
+        }
+    }
+    PropertyCache discard_cache;
+    const Value discard = get(options, "discard", discard_cache);
+    if (!is_nullish(discard)) {
+        PropertyCache key_cache;
+        const std::string key = to_string(get(discard, "key", key_cache));
+        if (has_pick_discard_rule(key)) {
+            Engine::PickDiscard rule;
+            rule.key = key;
+            PropertyCache wgsl_cache;
+            rule.wgsl = to_string(get(discard, "wgsl", wgsl_cache));
+            PropertyCache adjust_cache;
+            const Value adjust = get(discard, "worldAdjustWgsl", adjust_cache);
+            if (!is_nullish(adjust))
+                rule.world_adjust_wgsl = to_string(adjust);
+            PropertyCache vd_cache;
+            const Value vd = get(discard, "vertexData", vd_cache);
+            if (!is_nullish(vd))
+                rule.vertex_data = to_string(vd);
+            PropertyCache storage_cache;
+            const Value storage = get(discard, "storage", storage_cache);
+            if (!is_nullish(storage)) {
+                PropertyCache slen_cache;
+                const Value slen = get(storage, "length", slen_cache);
+                const std::size_t count =
+                    slen.is<double>() && std::isfinite(to_number(slen)) && to_number(slen) > 0.0
+                        ? static_cast<std::size_t>(to_number(slen))
+                        : 0u;
+                for (std::size_t i = 0; i < count; ++i) {
+                    const Value entry = element(storage, Value(static_cast<double>(i)));
+                    PropertyCache name_cache;
+                    PropertyCache type_cache;
+                    PropertyCache vertex_cache;
+                    PropertyCache data_cache;
+                    Engine::PickDiscardStorage item;
+                    item.name = to_string(get(entry, "name", name_cache));
+                    item.type = to_string(get(entry, "type", type_cache));
+                    item.vertex = truthy(get(entry, "vertex", vertex_cache));
+                    const Value data_fn = get(entry, "data", data_cache);
+                    item.data =
+                        [data_fn](MeshHandle mesh) -> std::optional<std::vector<std::uint8_t>> {
+                        const Value result = call(data_fn, Value(), Array<Value>{box_engine(mesh)});
+                        if (is_nullish(result))
+                            return std::nullopt;
+                        if (const auto* obj = result.get_if<ObjectRef>()) {
+                            if (const auto* buf = std::get_if<js::ArrayBuffer>(&(*obj)->internal)) {
+                                const auto* ptr = buf->data();
+                                return std::vector<std::uint8_t>(ptr, ptr + buf->byte_length());
+                            }
+                            if (const auto* numbers = detail::typed_numbers_of((*obj)->internal)) {
+                                return std::visit(
+                                    [](const auto& typed) -> std::vector<std::uint8_t> {
+                                        const auto* ptr =
+                                            typed.buffer().data() + typed.byte_offset();
+                                        return std::vector<std::uint8_t>(ptr,
+                                                                         ptr + typed.byte_length());
+                                    },
+                                    *numbers);
+                            }
+                        }
+                        return std::nullopt;
+                    };
+                    rule.storage.push_back(std::move(item));
+                }
+            }
+            native_options.discard = std::move(rule);
+        }
+    }
+    return gpu_pick(engine, picker, x, y, native_options);
+}
+
 /** `ExtrasAsMetadata` (`{ gltf: { extras } }`) when a glTF node/mesh carries extras, else undefined. */
 [[nodiscard]] inline Value gltf_metadata_value(const std::optional<std::string>& extras_json) {
     if (!extras_json)
@@ -1089,9 +1238,7 @@ inline void set_mesh_parent_value(Engine& engine, MeshHandle mesh, const Value& 
             return;
         }
     }
-    const void* identity = nullptr;
-    if (const auto* obj = parent.get_if<ObjectRef>())
-        identity = obj->get();
+    const void* identity = detail::remember_mesh_parent_provider(parent);
     set_mesh_world_matrix_provider(
         engine, mesh, identity,
         [provider = parent]() -> std::array<float, 16> {

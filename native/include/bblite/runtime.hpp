@@ -7254,15 +7254,23 @@ inline RenderTextureRef render_target_color_view(const Engine& engine, RenderTar
 }
 /**
  * `texture.sampler` read off a stored Texture2D: a record over a colour view
- * answers with its own sampler. Other stored textures keep sampler state
- * without the object the pin's read returns.
+ * answers with its own sampler, and a render-target facade answers with its
+ * target's sampler (or the default sampler state).
  */
 inline GpuSampler stored_texture_gpu_sampler(Engine& engine, const StoredTexture& texture) {
     const RenderTextureRef* reference = stored_render_texture(texture);
-    if (!reference || !reference->record_sampler)
+    if (!reference)
         throw std::runtime_error(
             "Only a stored Texture2D record over a colour view keeps its sampler object.");
-    return {gpu_device_identity(engine), *reference->record_sampler,
+    if (reference->record_sampler)
+        return {gpu_device_identity(engine), *reference->record_sampler,
+                reference->record_sampler_object};
+    const RenderTargetRecord* target = reference->source == RenderTextureSource::render_target
+                                           ? handle_find(engine.render_targets, reference->target)
+                                           : nullptr;
+    const auto* sampler =
+        target ? &(reference->depth_only ? target->depth_sampler : target->sampler) : nullptr;
+    return {gpu_device_identity(engine), sampler && *sampler ? **sampler : TextureSamplerState{},
             reference->record_sampler_object};
 }
 /**
@@ -11905,6 +11913,8 @@ PickingInfo gpu_pick(Engine& engine, GpuPickerHandle picker, double x, double y,
 /** The same pick under `pickAsync`'s options; see `Engine::PickOptions`. */
 PickingInfo gpu_pick(Engine& engine, GpuPickerHandle picker, double x, double y,
                      const Engine::PickOptions& options);
+/** Whether a `pickAsync` discard rule key was composed at generation (`BBLITE_PICK_DISCARD`). */
+[[nodiscard]] bool has_pick_discard_rule(std::string_view key);
 /**
  * `KHR_interactivity` (the generated flow-graph unit). The loader chains
  * `attach_flow_graphs` onto an interactive asset's scene setup, and

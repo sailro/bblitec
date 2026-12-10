@@ -552,6 +552,25 @@ private:
     const std::unordered_map<Rml::Element*, DomEventTarget>& event_targets;
 };
 
+class UiScrollListener final : public Rml::EventListener {
+public:
+    UiScrollListener(std::vector<DomEventTarget>& scrolled,
+                     const std::unordered_map<Rml::Element*, DomEventTarget>& event_targets)
+        : scrolled(scrolled), event_targets(event_targets) {}
+
+    void ProcessEvent(Rml::Event& event) override {
+        const auto target = event_targets.find(event.GetTargetElement());
+        if (target == event_targets.end())
+            return;
+        if (std::find(scrolled.begin(), scrolled.end(), target->second) == scrolled.end())
+            scrolled.push_back(target->second);
+    }
+
+private:
+    std::vector<DomEventTarget>& scrolled;
+    const std::unordered_map<Rml::Element*, DomEventTarget>& event_targets;
+};
+
 class UiProjectionScope {
 public:
     explicit UiProjectionScope(bool& projecting)
@@ -1547,6 +1566,12 @@ struct UiRmlRuntime {
     /** Transitions the previous update ended, each bubbling from its element. */
     void dispatch_ended_transitions();
 
+    /** Sources native RmlUi scroll events on the context root in capture phase. */
+    void listen_scrolls();
+
+    /** Dispatches DOM `scroll` events for elements whose scroll offset changed. */
+    void dispatch_scrolled_elements();
+
     /**
      * Restores the inline declarations of elements whose inline animations changed: the update
      * that stops an animation removes the inline value of each property it animated, so a
@@ -1679,6 +1704,8 @@ struct UiRmlRuntime {
     std::uint64_t projected_text_selection_revision = 0;
     std::vector<std::pair<DomEventTarget, std::string>> ended_transitions;
     std::unique_ptr<UiTransitionListener> transition_listener;
+    std::vector<DomEventTarget> scrolled_elements;
+    std::unique_ptr<UiScrollListener> scroll_listener;
     /** Elements whose inline animation declarations the last projection changed. */
     std::vector<UiElementHandle> animation_changed_elements;
     std::string css_font_family;

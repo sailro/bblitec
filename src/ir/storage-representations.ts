@@ -428,12 +428,18 @@ export function createRepresentationResolver(
             : value.kind === "local"
               ? value.local
               : undefined;
+        const nativeUnchecked =
+            (valueLocal !== undefined &&
+                unchecked.has(valueLocal) &&
+                absentOf(valueLocal.type) === "none") ||
+            ("kind" in value &&
+                value.kind === "element" &&
+                absentOf(value.type) === "none" &&
+                mayBeUnchecked(value));
         const native = nativeRepresentation(
             storedNode(value),
             value.type,
-            valueLocal !== undefined &&
-                unchecked.has(valueLocal) &&
-                absentOf(valueLocal.type) === "none",
+            nativeUnchecked,
         );
         if (native) return native;
         // A map entry a `for...of` over a native map gives (`entryLoops`).
@@ -933,7 +939,9 @@ export function createRepresentationResolver(
                                 representation(value).kind === "dynamic") ||
                             ["object", "object-members", "array"].includes(
                                 unview(value).kind,
-                            )
+                            ) ||
+                            (unview(value).kind === "element" &&
+                                mayBeUnchecked(value))
                           : // A primitive that may be undefined holds an
                             // unchecked undefined as none.
                             !(

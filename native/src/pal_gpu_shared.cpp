@@ -2068,7 +2068,27 @@ bool pick_vertex_data_present(const Engine& engine, const MeshRecord& mesh,
                              "', whose presence a mesh does not record.");
 }
 #endif
+#endif
 
+} // namespace bbl::pal
+
+namespace bbl {
+
+bool has_pick_discard_rule([[maybe_unused]] std::string_view key) {
+#if BBLITE_HAS_PBR_RENDERER && BBLITE_HAS_PICKING && BBLITE_PICK_DISCARD
+    return std::any_of(
+        upstream::pick_discard_variants.begin(), upstream::pick_discard_variants.end(),
+        [key](const upstream::PickDiscardVariant& variant) { return key == variant.key; });
+#else
+    return false;
+#endif
+}
+
+} // namespace bbl
+
+namespace bbl::pal {
+
+#if BBLITE_HAS_PBR_RENDERER && BBLITE_HAS_PICKING
 std::vector<PickDiscardDraw>
 prepare_pick_discard([[maybe_unused]] const Engine& engine,
                      [[maybe_unused]] const upstream::RenderPlan& render_plan,

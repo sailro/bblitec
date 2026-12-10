@@ -15893,11 +15893,8 @@ console.log(picked ? boxes.get(picked) : "none", d[1], rect.width > 0);
         cpp,
         /if \(!info\.ray\) return bbl::ir::Value\(bbl::js::Null\{\}\);/,
     );
-    // A mesh's parent, an `IWorldMatrixProvider | null`: boxed, none null.
-    assert.match(
-        cpp,
-        /boxed\.is<bbl::ir::Undefined>\(\) \? bbl::ir::Value\(bbl::js::Null\{\}\) : boxed; \}\(bbl::handle_at\([^)]*\.meshes, /,
-    );
+    // A mesh's parent, an `IWorldMatrixProvider | null`: boxed through mesh_parent_value.
+    assert.match(cpp, /bbl::ir::mesh_parent_value\(/);
     // The pin's Float32Array world matrix, the shared CPU positions, plain bounds.
     assert.match(
         cpp,
@@ -16988,7 +16985,7 @@ test("bakes prepared VAT payloads the run builds, their textures and counts read
     // A bake's texture and count, off its record; a colour the run computes, lane by lane.
     assert.match(
         cpp,
-        /bbl::handle_at\(\(?\*?\w+\)?\.vat_bakes, [^)]*\)\.texture/,
+        /bbl::handle_at\(\(?\*?\w+\)?\.vat_bakes, [^;]*\)\.texture/,
     );
     assert.match(
         cpp,
@@ -18345,4 +18342,30 @@ void main();
         manifest.features.includes("material:shader-declaration-lists"),
         "reading samplerDecls/uniformDecls activates material:shader-declaration-lists",
     );
+});
+
+test("typed mesh.parent reads use mesh_parent_value and pickAsync forwards options", () => {
+    const { cpp } = compileIrSource(
+        `import { addToScene, createArcRotateCamera, createBox, createEngine, createGpuPicker, createSceneContext, pickAsync, registerScene, startEngine, type Mesh } from "babylon-lite";
+const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
+const scene = createSceneContext(engine);
+scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+const box: Mesh = createBox(engine, 1);
+const preview: Mesh = createBox(engine, 1);
+addToScene(scene, box);
+addToScene(scene, preview);
+await registerScene(scene);
+await startEngine(engine);
+const hasParent = Boolean(box.parent);
+const picker = createGpuPicker(scene);
+const info = await pickAsync(picker, 100, 100, {
+    filter: (mesh: Mesh) => mesh === box,
+    ignore: [{ mesh: preview }],
+});
+console.log(hasParent, info.hit);
+`,
+        { fileName: "mesh-parent-and-pick-options.ts" },
+    );
+    assert.match(cpp, /bbl::ir::mesh_parent_value\(/);
+    assert.match(cpp, /bbl::ir::gpu_pick_with_options\(/);
 });

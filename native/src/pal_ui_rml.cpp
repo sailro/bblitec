@@ -391,13 +391,69 @@ UiRmlRuntime::UiRmlRuntime(Engine& engine, SDL_Window* window, std::uint32_t wid
             const Rml::Vector2f size{context->GetDimensions()};
             if (x < 0 || y < 0 || point.x > size.x || point.y > size.y)
                 return std::nullopt;
-            // The display's own hit test leaves ordinary elements transparent until a
-            // listener opts them in (`element_style`); CSS hit-tests every element whose
-            // pointer-events are not none, so the root's inherited none is lifted for the
-            // query.
-            document->SetProperty("pointer-events", "auto");
-            context->Update();
-            auto* hit = context->GetElementAtPoint(point);
+            // Pure-read CSS hit test lifting the root document's synthetic
+            // `pointer-events:none` without mutating document style or running
+            // `context->Update()`.
+            struct HitCandidate {
+                Rml::Element* element = nullptr;
+                float z_index = 0.0f;
+                std::size_t order = 0;
+            };
+            const auto walk = [&](const auto& self, Rml::Element* el, bool inherited_pe,
+                                  bool is_root) -> Rml::Element* {
+                const auto& style = el->GetComputedValues();
+                if (style.display() == Rml::Style::Display::None)
+                    return nullptr;
+                bool effective_pe = inherited_pe;
+                if (style.pointer_events() == Rml::Style::PointerEvents::Auto) {
+                    effective_pe = true;
+                } else if (!is_root &&
+                           el->GetLocalProperty(Rml::PropertyId::PointerEvents) != nullptr) {
+                    effective_pe = false;
+                }
+                bool children_clipped = false;
+                if (!is_root && (style.overflow_x() != Rml::Style::Overflow::Visible ||
+                                 style.overflow_y() != Rml::Style::Overflow::Visible)) {
+                    Rml::Vector2f local = point;
+                    if (el->Project(local)) {
+                        const Rml::Vector2f pad_pos = el->GetAbsoluteOffset(Rml::BoxArea::Padding);
+                        const Rml::Vector2f pad_size = el->GetBox().GetSize(Rml::BoxArea::Padding);
+                        if (local.x < pad_pos.x || local.y < pad_pos.y ||
+                            local.x > pad_pos.x + pad_size.x || local.y > pad_pos.y + pad_size.y)
+                            children_clipped = true;
+                    }
+                }
+                const int count = el->GetNumChildren(false);
+                if (count > 0) {
+                    std::vector<HitCandidate> children;
+                    children.reserve(static_cast<std::size_t>(count));
+                    for (int i = 0; i < count; ++i) {
+                        Rml::Element* child = el->GetChild(i);
+                        if (!child || rmlui_dynamic_cast<Rml::ElementText*>(child))
+                            continue;
+                        if (children_clipped &&
+                            child->GetComputedValues().position() != Rml::Style::Position::Fixed)
+                            continue;
+                        children.push_back(
+                            {child, child->GetZIndex(), static_cast<std::size_t>(i)});
+                    }
+                    std::stable_sort(children.begin(), children.end(),
+                                     [](const HitCandidate& a, const HitCandidate& b) {
+                                         if (a.z_index != b.z_index)
+                                             return a.z_index > b.z_index;
+                                         return a.order > b.order;
+                                     });
+                    for (const auto& candidate : children) {
+                        if (Rml::Element* hit = self(self, candidate.element, effective_pe, false))
+                            return hit;
+                    }
+                }
+                if (effective_pe && style.visibility() == Rml::Style::Visibility::Visible &&
+                    el->IsPointWithinElement(point))
+                    return el;
+                return nullptr;
+            };
+            Rml::Element* hit = document ? walk(walk, document, true, true) : nullptr;
             std::optional<DomEventTarget> found = DomEventTarget::document();
             if (this->engine.dom_input->canvas_background &&
                 (!hit || hit == document || hit == document_body ||
@@ -409,8 +465,6 @@ UiRmlRuntime::UiRmlRuntime(Engine& engine, SDL_Window* window, std::uint32_t wid
                         found = target;
                         break;
                     }
-            document->RemoveProperty("pointer-events");
-            context->Update();
             return found;
         };
         input.focus_path = [this] {
@@ -609,7 +663,8 @@ std::optional<UiRmlNextUpdate> ui_rml_next_update(const UiRmlRuntime& runtime) {
                            runtime.context->GetNextUpdateDelay()};
 }
 
-void update_ui_rml_runtime(UiRmlRuntime& runtime, std::uint32_t width, std::uint32_t height) {
+void update_ui_rml_runtime(UiRmlRuntime& runtime, std::uint32_t width, std::uint32_t height,
+                           bool defer_scroll_dispatch) {
     auto& cpu = runtime.render_interface.cpu;
     double checkpoint = cpu.now();
     if (cpu.enabled)
@@ -662,6 +717,7 @@ void update_ui_rml_runtime(UiRmlRuntime& runtime, std::uint32_t width, std::uint
     }
     cpu.split(cpu.sample.projection, checkpoint);
     runtime.listen_transitions();
+    runtime.listen_scrolls();
     runtime.context->Update();
     if (runtime.restore_stopped_animation_declarations())
         runtime.context->Update();
@@ -802,9 +858,13 @@ void update_ui_rml_runtime(UiRmlRuntime& runtime, std::uint32_t width, std::uint
     const bool scrolled = runtime.sync_scroll_requests();
     if (scrolled)
         runtime.context->Update();
-    runtime.sync_client_rects(layout_changed || scrolled || (hover_changed && !dirty_handles),
-                              (!layout_changed && !scrolled && hover_changed) ? dirty_handles
+    const bool has_scroll_events = !runtime.scrolled_elements.empty();
+    runtime.sync_client_rects(
+        layout_changed || scrolled || has_scroll_events || (hover_changed && !dirty_handles),
+        (!layout_changed && !scrolled && !has_scroll_events && hover_changed) ? dirty_handles
                                                                               : nullptr);
+    if (has_scroll_events && !defer_scroll_dispatch)
+        runtime.dispatch_scrolled_elements();
     cpu.split(cpu.sample.rectangles, checkpoint);
     if (layout_changed || focus_changed || hover_private_changed) {
         // Full sync_tree() already populates projected.outline / outline_offset;
@@ -817,7 +877,7 @@ void update_ui_rml_runtime(UiRmlRuntime& runtime, std::uint32_t width, std::uint
     const bool gradient_changed = runtime.update_gradient_text();
     if (gradient_changed)
         runtime.context->Update();
-    runtime.last_update_mutated = ui_dirty || background_changed || scrolled ||
+    runtime.last_update_mutated = ui_dirty || background_changed || scrolled || has_scroll_events ||
                                   canvas_layout_changed || gradient_changed ||
                                   runtime.last_metrics_changed;
     cpu.split(cpu.sample.outlines, checkpoint);
@@ -841,6 +901,8 @@ bool ui_rml_has_visible_animation(const UiRmlRuntime& runtime) {
 const UiRenderFrame& cached_ui_rml_frame(const UiRmlRuntime& runtime) {
     return runtime.render_interface.frame;
 }
+
+void dispatch_ui_rml_scrolls(UiRmlRuntime& runtime) { runtime.dispatch_scrolled_elements(); }
 
 } // namespace pal
 } // namespace bbl

@@ -2097,7 +2097,7 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                 // page reads the motion preference itself, only while a sheet observes it.
                 next_layout.input = platform_input_capabilities();
                 supply_ui_rml_media_device(*ui, std::nullopt, next_layout.input);
-                update_ui_rml_runtime(*ui, width, height);
+                update_ui_rml_runtime(*ui, width, height, true);
                 const double rml_delay = ui_rml_next_update_delay(*ui);
                 ui_has_visible_anim = ui_rml_has_visible_animation(*ui);
                 if (std::isfinite(rml_delay))
@@ -2169,6 +2169,7 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                     services->next_update = next_update;
                 }
                 services->wake.notify_all();
+                dispatch_ui_rml_scrolls(*ui);
                 return true;
             };
             // Waits until the realm has handled every document input packet

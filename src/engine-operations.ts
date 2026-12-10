@@ -7979,18 +7979,20 @@ export const ENGINE_OPERATIONS = operations({
         result: "gpu-picker",
         synchronous: true,
     },
-    /** Its options (`filter`, `ignore`, `discard`) are not spelled. */
+    /** `pickAsync(picker, x, y, options?)`: forwards `filter`, `ignore`, and composed `discard`. */
     pickAsync: {
         features: [],
         parameters: [
             handle("gpu-picker"),
             { kind: "number", precision: "double" },
             { kind: "number", precision: "double" },
-            { kind: "bag", spell: () => "0" },
+            { kind: "bag", spell: (bag) => bag.cpp },
         ],
         required: 3,
-        spell: (engine, [picker, x, y]) =>
-            GPU_PICKING.pick(engine, picker ?? "", x ?? "", y ?? ""),
+        spell: (engine, [picker, x, y, options]) =>
+            options !== undefined
+                ? `bbl::ir::gpu_pick_with_options(${engine}, ${picker ?? ""}, ${x ?? ""}, ${y ?? ""}, ${options})`
+                : GPU_PICKING.pick(engine, picker ?? "", x ?? "", y ?? ""),
         result: "picking-info",
         synchronous: true,
     },
