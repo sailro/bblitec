@@ -473,22 +473,22 @@ export function createRepresentationResolver(
                 return object;
         }
         // A native struct's primitive field is held as the struct holds it;
-        // a native array's length is a number.
-        if (
-            value.kind === "property" &&
-            ((value.name === "length" &&
-                (representation(value.object).kind === "typed-array" ||
-                    representation(value.object).kind === "typed-numbers")) ||
+        // a native array's length or map/set size is a number (including when
+        // held in an optional wrapper from an unchecked read).
+        if (value.kind === "property") {
+            let objRep = representation(value.object);
+            while (objRep.kind === "optional") objRep = objRep.value;
+            if (
+                (value.name === "length" &&
+                    (objRep.kind === "typed-array" ||
+                        objRep.kind === "typed-numbers")) ||
                 (value.name === "size" &&
-                    ((representation(value.object).kind === "typed-map" &&
-                        !(
-                            representation(value.object) as {
-                                readonly weak?: true;
-                            }
-                        ).weak) ||
-                        representation(value.object).kind === "typed-set")))
-        )
-            return { kind: "number" };
+                    ((objRep.kind === "typed-map" &&
+                        !(objRep as { readonly weak?: true }).weak) ||
+                        objRep.kind === "typed-set"))
+            )
+                return { kind: "number" };
+        }
         // A field held dynamically is read as its type and stores say; a
         // tuple's element at a constant index is its field.
         if (value.kind === "property" || value.kind === "element") {

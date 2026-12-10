@@ -5,6 +5,7 @@ import ts from "typescript";
 import { createCompilerProgram } from "../src/compiler/program.js";
 import type { IrExpression, IrLayout, IrLocal } from "../src/ir/model.js";
 import { lowerProgram } from "../src/ir/frontend.js";
+import { compileIrSource } from "../src/ir/compile.js";
 import { analyzeStorage, representationOf } from "../src/ir/storage.js";
 import { walkFunction } from "../src/ir/walk.js";
 
@@ -341,4 +342,44 @@ console.log(runTop());
     const rep = storage.representation(top);
     assert.equal(rep.kind, "optional");
     assert.equal(rep.absent, "undefined");
+});
+
+test("unchecked element reads from native nested arrays unwrap cleanly on element, length, method, and loop uses", () => {
+    const fileName = resolve("ir-storage-unchecked-nested-array.ts");
+    const source = `function mergeRanges(holes: readonly [number, number][]): [number, number][] {
+    const merged: [number, number][] = [];
+    for (const h of holes) {
+        const last = merged[merged.length - 1];
+        if (last && h[0] <= last[1] + 1e-4) {
+            last[1] = Math.max(last[1], h[1]);
+        } else {
+            merged.push([h[0], h[1]]);
+        }
+    }
+    const tail = merged[merged.length - 1];
+    if (tail && tail.length > 0) {
+        let sum = 0;
+        for (const v of tail) sum += v;
+        if (sum > 0) tail.push(sum);
+    }
+    return merged;
+}
+const out = mergeRanges([[0, 2], [1, 4], [6, 7]]);
+console.log(out.length, out[0]![1]);
+`;
+    const { program, checker, sourceFile } = createCompilerProgram(
+        source,
+        fileName,
+    );
+    const ir = lowerProgram(program, checker, sourceFile);
+    const storage = analyzeStorage(ir, checker);
+    const last = ir.functions
+        .flatMap((fn) => fn.locals)
+        .find((local) => local.name === "last");
+    assert.ok(last, "local last should exist");
+    const rep = storage.representation(last);
+    assert.equal(rep.kind, "optional");
+    assert.equal(rep.absent, "undefined");
+    const emitted = compileIrSource(source, { fileName });
+    assert.match(emitted.cpp, /present_optional\(/);
 });

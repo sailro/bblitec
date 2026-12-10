@@ -4102,6 +4102,46 @@ class ProgramEmitter {
         return held(this.storage.representation(value));
     }
 
+    /** Strips any optional wrappers from a native held kind. */
+    private unwrapNativeHeld(kind: Held): Held {
+        let current = kind;
+        let opt = optionalOf(current);
+        while (opt) {
+            current = opt.value;
+            opt = optionalOf(current);
+        }
+        return nativeHeld(current) ? current : kind;
+    }
+
+    /** Unwraps an optional native value to its present native value (`present_optional`). */
+    private presentNative(spelled: Spelled, node: ts.Node): Spelled {
+        const inner = this.unwrapNativeHeld(spelled.held);
+        if (heldEquals(inner, spelled.held)) return spelled;
+        return {
+            cpp: this.convert(spelled.cpp, spelled.held, inner, node),
+            held: inner,
+        };
+    }
+
+    /** Unwraps an optional native operand to its present native value (`present_optional`). */
+    private presentNativeOperand(operand: Operand, node: ts.Node): Operand {
+        const inner = this.unwrapNativeHeld(operand.held);
+        if (heldEquals(inner, operand.held)) return operand;
+        const {
+            identifier: _identifier,
+            borrowed: _borrowed,
+            ...rest
+        } = operand;
+        void _identifier;
+        void _borrowed;
+        return {
+            ...rest,
+            cpp: this.convert(operand.cpp, operand.held, inner, node),
+            held: inner,
+            effects: true,
+        };
+    }
+
     /** `undefined` as `kind` holds it. */
     private undefinedAs(kind: Held, node: ts.Node): string {
         return this.convert(
@@ -6176,7 +6216,7 @@ class ProgramEmitter {
                 ...this.breakLabel(target),
             ]);
         }
-        const iterable = this.heldOf(statement.iterable);
+        const iterable = this.unwrapNativeHeld(this.heldOf(statement.iterable));
         const elements = elementsOf(iterable);
         if (elements) {
             // A native array's elements by index, to its live length, each
@@ -6213,16 +6253,28 @@ class ProgramEmitter {
         // A native map's `keys()` or `values()` (`mapIteration`): each
         // entry's part.
         const iteration = mapIteration(statement.iterable);
-        const map = iteration && entriesOf(this.heldOf(iteration.receiver));
-        const container = map ? iteration.receiver : statement.iterable;
+        const mapReceiverHeld =
+            iteration && this.unwrapNativeHeld(this.heldOf(iteration.receiver));
+        const map =
+            iteration && mapReceiverHeld
+                ? entriesOf(mapReceiverHeld)
+                : undefined;
+        const container =
+            iteration && map ? iteration.receiver : statement.iterable;
         const entries = map ? undefined : entriesOf(iterable);
-        const part = map && (iteration.part === "keys" ? "first" : "second");
-        const members = map
-            ? iteration.part === "keys"
-                ? map.key
-                : map.value
-            : (membersOf(iterable) ??
-              (entries && heldEntry(entries.key, entries.value)));
+        const part =
+            iteration && map
+                ? iteration.part === "keys"
+                    ? "first"
+                    : "second"
+                : undefined;
+        const members =
+            iteration && map
+                ? iteration.part === "keys"
+                    ? map.key
+                    : map.value
+                : (membersOf(iterable) ??
+                  (entries && heldEntry(entries.key, entries.value)));
         if (members) {
             // A native set's members or a native map's entries (each a copy
             // of its key and value), keys or values, in insertion order,
@@ -6234,7 +6286,7 @@ class ProgramEmitter {
             return this.withTarget(scope, "loop", statement.label, (target) => [
                 "{",
                 ...indent([
-                    `const auto ${values} = ${this.expression(container, map ? this.heldOf(container) : iterable, scope)};`,
+                    `const auto ${values} = ${this.expression(container, map ? mapReceiverHeld! : iterable, scope)};`,
                     `for (const auto& ${member} : ${values}) {`,
                     ...indent([
                         this.declaration(
@@ -6287,7 +6339,7 @@ class ProgramEmitter {
         scope: Scope,
     ): string[] {
         const object = this.temporary();
-        const kind = this.heldOf(statement.object);
+        const kind = this.unwrapNativeHeld(this.heldOf(statement.object));
         if (dictionaryOf(kind)) {
             // A native dictionary's keys as JavaScript orders them, one
             // deleted before its turn skipped.
@@ -7002,8 +7054,8 @@ class ProgramEmitter {
                     );
                 const named = this.namedEngineRead(expression, scope);
                 if (named) return named;
-                const container = held(
-                    this.storage.representation(expression.object),
+                const container = this.unwrapNativeHeld(
+                    held(this.storage.representation(expression.object)),
                 );
                 // A map entry's key or value.
                 const entry = entryOf(container);
@@ -7022,7 +7074,10 @@ class ProgramEmitter {
                 }
                 const record = structOf(container);
                 if (record !== undefined) {
-                    const object = this.operand(expression.object, scope);
+                    const object = this.presentNativeOperand(
+                        this.operand(expression.object, scope),
+                        node,
+                    );
                     // A tuple's element at a constant index: its field.
                     const at = constantIndex(expression.index);
                     if (
@@ -7436,6 +7491,7 @@ class ProgramEmitter {
                 held: "number",
             };
         // A native struct's field; a native array's length.
+        object = this.presentNative(object, node);
         const struct = structOf(object.held);
         // A tuple's length: the one its literals share.
         const tupleLength =
@@ -7660,7 +7716,10 @@ class ProgramEmitter {
     ): Spelled {
         const node = expression.node;
         const kind = this.heldOf(expression);
-        const object = this.operand(expression.object, scope);
+        const object = this.presentNativeOperand(
+            this.operand(expression.object, scope),
+            node,
+        );
         const given = this.operand(expression.index, scope);
         // A key its type says is a number, held dynamically, is read as one.
         const index: Operand =
@@ -7841,8 +7900,8 @@ class ProgramEmitter {
                         lvalue: true,
                     };
                 }
-                const container = held(
-                    this.storage.representation(target.object),
+                const container = this.unwrapNativeHeld(
+                    held(this.storage.representation(target.object)),
                 );
                 const values = dictionaryOf(container);
                 if (values)
@@ -7963,8 +8022,8 @@ class ProgramEmitter {
                 };
             }
             case "element": {
-                const container = held(
-                    this.storage.representation(target.object),
+                const container = this.unwrapNativeHeld(
+                    held(this.storage.representation(target.object)),
                 );
                 const values = dictionaryOf(container);
                 if (values) {
@@ -8175,6 +8234,16 @@ class ProgramEmitter {
         byReference = false,
     ): { readonly prelude: readonly string[]; readonly cpp: string } {
         const spelled = this.spell(object, scope);
+        const unwrapped = this.unwrapNativeHeld(spelled.held);
+        if (!heldEquals(unwrapped, spelled.held)) {
+            const holder = this.temporary();
+            return {
+                prelude: [
+                    `auto ${holder} = ${this.convert(spelled.cpp, spelled.held, unwrapped, object.node)};`,
+                ],
+                cpp: holder,
+            };
+        }
         if (spelled.identifier) return { prelude: [], cpp: spelled.cpp };
         const holder = this.temporary();
         // A struct's field is an lvalue a store writes through; another
@@ -8363,10 +8432,13 @@ class ProgramEmitter {
         const owner =
             read.kind === "property" &&
             read.name === "buffer" &&
-            typedOf(this.heldOf(read.object))
+            typedOf(this.unwrapNativeHeld(this.heldOf(read.object)))
                 ? read.object
                 : undefined;
-        const source = this.operand(owner ?? buffer.value, scope);
+        const source = this.presentNativeOperand(
+            this.operand(owner ?? buffer.value, scope),
+            node,
+        );
         const bounds = [offset, length]
             .filter((argument) => argument !== undefined)
             .map((argument) => this.operand(argument.value, scope));
@@ -8736,12 +8808,13 @@ class ProgramEmitter {
             }
             case "in": {
                 // A native dictionary's own keys and inherited members.
-                if (dictionaryOf(right.held)) {
+                if (dictionaryOf(this.unwrapNativeHeld(right.held))) {
+                    const dict = this.presentNative(right, node);
                     const key = this.temporary();
                     return {
                         cpp: this.immediate(
                             "bool",
-                            `const std::string ${key} = ${this.convert(left.cpp, left.held, "string", node)}; return bbl::ir::record_has(${right.cpp}, ${key});`,
+                            `const std::string ${key} = ${this.convert(left.cpp, left.held, "string", node)}; return bbl::ir::record_has(${dict.cpp}, ${key});`,
                             left.awaitNode ?? right.awaitNode,
                         ),
                         held: "boolean",
@@ -8823,18 +8896,56 @@ class ProgramEmitter {
             held: "boolean",
             precedence: CPP_PRECEDENCE.equality,
         });
-        // Arrays are the same where their elements are.
+        // Arrays are the same where their elements are (including optional arrays).
+        const leftOptional = optionalOf(left.held);
+        const rightOptional = optionalOf(right.held);
         if (heldEquals(left.held, right.held) && elementsOf(left.held))
             return compare((a, b) => ({
                 cpp: `${operand(a, left, CPP_PRECEDENCE.postfix)}.retained_storage() == ${operand(b, right, CPP_PRECEDENCE.postfix)}.retained_storage()`,
                 held: "boolean",
                 precedence: CPP_PRECEDENCE.equality,
             }));
+        if (
+            leftOptional &&
+            rightOptional &&
+            heldEquals(left.held, right.held) &&
+            elementsOf(leftOptional.value)
+        )
+            return compare((a, b) => {
+                const lhs = this.temporary();
+                const rhs = this.temporary();
+                return {
+                    cpp: `[&]() { const auto& ${lhs} = ${a}; const auto& ${rhs} = ${b}; return ${lhs}.has_value() == ${rhs}.has_value() && (!${lhs}.has_value() || ${lhs}->retained_storage() == ${rhs}->retained_storage()); }()`,
+                    held: "boolean",
+                };
+            });
+        if (
+            leftOptional &&
+            heldEquals(leftOptional.value, right.held) &&
+            elementsOf(right.held)
+        )
+            return compare((a, b) => {
+                const lhs = this.temporary();
+                return {
+                    cpp: `[&]() { const auto& ${lhs} = ${a}; return ${lhs}.has_value() && ${lhs}->retained_storage() == ${operand(b, right, CPP_PRECEDENCE.postfix)}.retained_storage(); }()`,
+                    held: "boolean",
+                };
+            });
+        if (
+            rightOptional &&
+            heldEquals(rightOptional.value, left.held) &&
+            elementsOf(left.held)
+        )
+            return compare((a, b) => {
+                const rhs = this.temporary();
+                return {
+                    cpp: `[&]() { const auto& ${rhs} = ${b}; return ${rhs}.has_value() && ${operand(a, left, CPP_PRECEDENCE.postfix)}.retained_storage() == ${rhs}->retained_storage(); }()`,
+                    held: "boolean",
+                };
+            });
         if (heldEquals(left.held, right.held)) return compare(equals);
         // A primitive that may be absent against its value's kind: present
         // and equal; against one standing for the other absent value: boxed.
-        const leftOptional = optionalOf(left.held);
-        const rightOptional = optionalOf(right.held);
         if (
             (leftOptional && heldEquals(leftOptional.value, right.held)) ||
             (rightOptional && heldEquals(rightOptional.value, left.held))
@@ -9205,7 +9316,7 @@ class ProgramEmitter {
                 };
         }
         // A native dictionary's own property: removed; a delete is true.
-        if (dictionaryOf(this.heldOf(target.object))) {
+        if (dictionaryOf(this.unwrapNativeHeld(this.heldOf(target.object)))) {
             const { value: spelled, awaitNode } = this.trackAwait(() => {
                 const holder = this.nativeHolder(target.object, scope);
                 const key =
@@ -9621,7 +9732,10 @@ class ProgramEmitter {
             if (expression.elements.some((element) => element.spread)) {
                 const values = this.temporary();
                 const spread = (value: IrExpression): string => {
-                    const set = this.operand(value, scope);
+                    const set = this.presentNativeOperand(
+                        this.operand(value, scope),
+                        value.node,
+                    );
                     const members = membersOf(set.held);
                     return members && heldEquals(members, native)
                         ? set.cpp
@@ -10489,6 +10603,7 @@ class ProgramEmitter {
         site: IrExpression,
     ): Spelled {
         const node = site.node;
+        receiver = this.presentNativeOperand(receiver, node);
         // A native map's method, named where the checker gives its receiver
         // no Map type (`let m: Map<K, V> | null = null` filled elsewhere):
         // the map's operation, as storage holds it.
@@ -11173,7 +11288,10 @@ class ProgramEmitter {
                     "An optional element read",
                     node,
                 );
-                const target = object(link.object, link.optional);
+                const target = this.presentNativeOperand(
+                    object(link.object, link.optional),
+                    node,
+                );
                 const record = structOf(target.held);
                 if (record !== undefined) {
                     const idx = this.spell(link.index, scope);
@@ -11794,7 +11912,10 @@ class ProgramEmitter {
         node: ts.Node,
     ): Spelled {
         const elements = elementsOf(result)!;
-        const object = this.operand(args[0]!.value, scope);
+        const object = this.presentNativeOperand(
+            this.operand(args[0]!.value, scope),
+            node,
+        );
         const values = dictionaryOf(object.held);
         if (values && heldEquals(values, elements))
             return {
@@ -11839,6 +11960,7 @@ class ProgramEmitter {
         speller = IR_INTRINSICS.get(name),
     ): Spelled {
         const node = site.node;
+        if (receiver) receiver = this.presentNativeOperand(receiver, node);
         // A native array's construction and methods are the native array's.
         const result = this.heldOf(site);
         if (name === "Object.values" && elementsOf(result))
@@ -11860,16 +11982,19 @@ class ProgramEmitter {
             return this.nativeDataView(args, scope, node);
         // A dynamic typed array of a native array's or typed array's elements.
         const [source] = args;
-        if (
+        const dynamicTyped =
             !receiver &&
             result === "value" &&
             args.length === 1 &&
             source &&
             !source.spread &&
-            (elementsOf(this.heldOf(source.value)) ||
-                typedOf(this.heldOf(source.value)))
-        )
-            speller = dynamicTypedConstruction(name) ?? speller;
+            (elementsOf(this.unwrapNativeHeld(this.heldOf(source.value))) !==
+                undefined ||
+                typedOf(this.unwrapNativeHeld(this.heldOf(source.value))) !==
+                    undefined)
+                ? dynamicTypedConstruction(name)
+                : undefined;
+        if (dynamicTyped) speller = dynamicTyped;
         if (receiver && elementsOf(receiver.held)) {
             speller = NATIVE_ARRAY_INTRINSICS.get(name);
             if (!speller)
@@ -11896,12 +12021,17 @@ class ProgramEmitter {
         // them (array indices ascending first).
         const keyed = args.length === 1 ? args[0]! : undefined;
         if (name === "Object.keys" && keyed && !keyed.spread) {
-            const struct = structOf(this.heldOf(keyed.value));
+            const struct = structOf(
+                this.unwrapNativeHeld(this.heldOf(keyed.value)),
+            );
             if (struct !== undefined) {
                 const ordered = ownKeyOrder(
                     this.nativeStruct(struct).fields.map((field) => field.name),
                 );
-                const object = this.operand(keyed.value, scope);
+                const object = this.presentNativeOperand(
+                    this.operand(keyed.value, scope),
+                    node,
+                );
                 return {
                     cpp: `(static_cast<void>(${object.cpp}), bbl::ir::make_array({${ordered.map((key) => `bbl::ir::Value(std::string(${stringLiteral(key)}))`).join(", ")}}))`,
                     held: "value",
@@ -11969,15 +12099,17 @@ class ProgramEmitter {
             if (callback && !receiver && index === 0 && read.kind === "object")
                 return this.operand(read.fields[0]!, scope);
             const spelled = this.operand(argument.value, scope);
+            if (dynamicTyped && index === 0)
+                return this.presentNativeOperand(spelled, argument.value.node);
             // A native array spread into a native array's push or splice, or
             // into Math.min or Math.max, as it is.
             if (
                 argument.spread &&
-                elementsOf(spelled.held) &&
+                elementsOf(this.unwrapNativeHeld(spelled.held)) &&
                 ((receiver && elementsOf(receiver.held)) ||
                     NATIVE_SPREAD_INTRINSICS.has(name))
             )
-                return spelled;
+                return this.presentNativeOperand(spelled, argument.value.node);
             return argument.spread
                 ? {
                       ...spelled,
