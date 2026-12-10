@@ -2150,7 +2150,7 @@ prepare_pick_discard([[maybe_unused]] const Engine& engine,
             !pick_vertex_data_present(engine, handle_at(engine.meshes, mesh), variant.vertex_data);
         draw.pipeline =
 #if BBLITE_GPU_INSTANCING
-            candidate.thin ? pick_discard_thin :
+            candidate.thin ? (detailed ? pick_discard_thin_detailed : pick_discard_thin) :
 #endif
             detailed ? (bare ? pick_discard_detailed_bare : pick_discard_detailed)
                      : (bare ? pick_discard_regular_bare : pick_discard_regular);
@@ -2158,7 +2158,7 @@ prepare_pick_discard([[maybe_unused]] const Engine& engine,
             throw std::runtime_error("pickAsync's discard rule '" + rule.key +
                                      "' was not composed for this candidate's pipeline.");
         draw.variant = index;
-        ranges.at(slot).world_adjusted = variant.world_adjust;
+        ranges.at(slot).world_adjusted = ranges.at(slot).world_adjusted || variant.world_adjust;
     }
 #else
     throw std::runtime_error("pickAsync's discard rule '" + rule.key +
@@ -2191,7 +2191,43 @@ void finish_detailed_pick(const Engine& engine, PickingInfo& info,
     if (info.picked_kind != PickedNodeKind::mesh)
         return;
     PickDetailReadback detail = readback;
-    detail.world = upstream::mesh_world_matrix(engine, engine.meshes[info.picked_index]);
+    const MeshRecord& hit_mesh = engine.meshes[info.picked_index];
+    std::array<float, 16> world = upstream::mesh_world_matrix(engine, hit_mesh);
+#if BBLITE_GPU_INSTANCING
+    if (info.thin_instance_index >= 0 && hit_mesh.thin_instances) {
+        const auto& pool = *hit_mesh.thin_instances;
+        const std::size_t offset = static_cast<std::size_t>(info.thin_instance_index) * 16u;
+        std::visit(
+            [&](const auto& arr) {
+                if (offset + 16u <= arr.size()) {
+                    // Upstream `detailedWorldMatrix`: compose baseWorld * affine(packed).
+                    const auto* p = arr.data() + offset;
+                    const std::array<float, 16> instance{
+                        static_cast<float>(p[0]),  static_cast<float>(p[1]),
+                        static_cast<float>(p[2]),  0.0f,
+                        static_cast<float>(p[4]),  static_cast<float>(p[5]),
+                        static_cast<float>(p[6]),  0.0f,
+                        static_cast<float>(p[8]),  static_cast<float>(p[9]),
+                        static_cast<float>(p[10]), 0.0f,
+                        static_cast<float>(p[12]), static_cast<float>(p[13]),
+                        static_cast<float>(p[14]), 1.0f,
+                    };
+                    std::array<float, 16> composed{};
+                    for (std::size_t col = 0; col < 4; ++col) {
+                        for (std::size_t row = 0; row < 4; ++row) {
+                            composed[col * 4 + row] = world[0 * 4 + row] * instance[col * 4 + 0] +
+                                                      world[1 * 4 + row] * instance[col * 4 + 1] +
+                                                      world[2 * 4 + row] * instance[col * 4 + 2] +
+                                                      world[3 * 4 + row] * instance[col * 4 + 3];
+                        }
+                    }
+                    world = composed;
+                }
+            },
+            pool.matrices);
+    }
+#endif
+    detail.world = world;
     info.detail = detail;
 }
 #endif

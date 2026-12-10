@@ -74,6 +74,12 @@ void check_shader_blocks() {
     const std::array<float, 4> camera{1, 2, 3, 0};
     ShaderPassMatrices pass{vp.data(), &view, &projection};
     pass.camera_position = &camera;
+    if constexpr (upstream::public_camera_matrix_caches) {
+        // Under public camera caches, shadow passes bypass the packet cache gate
+        // via shadow_camera_facade and must still compute per-mesh world products
+        // (including non-unit scaling such as 0.01) for every backend packer.
+        pass.shadow_camera_facade = true;
+    }
     using Matrix = upstream::ShaderSystemMatrix;
     upstream::ShaderVariantStageBlock block{true,
                                             {{Matrix::world, 0},
@@ -105,12 +111,22 @@ void check_shader_blocks() {
         }
         assert(refused);
     }
+    if constexpr (upstream::public_camera_matrix_caches) {
+        engine.meshes[0].scaling = {0.01f, 0.01f, 0.01f};
+        for (const auto pack : packers) {
+            const auto values = pack(engine, pass, block, material);
+            assert(values[0] == 0.01f && values[5] == 0.01f && values[10] == 0.01f);
+            assert(values[12] == 10 && values[13] == 20 && values[14] == 30);
+        }
+        engine.meshes[0].scaling = {1.0f, 1.0f, 1.0f};
+    }
     for (const auto matrix :
          {Matrix::world, Matrix::world_view, Matrix::world_view_projection, Matrix::view,
           Matrix::projection, Matrix::view_projection, Matrix::camera_position}) {
         block.system_uniforms = {{matrix, 0}};
         block.gather.clear();
-        assert(block_is_shared_scene_matrix(block) == (matrix == Matrix::view_projection));
+        assert(block_is_shared_scene_matrix(block) ==
+               (!upstream::public_camera_matrix_caches && matrix == Matrix::view_projection));
     }
     block.gather = {{16, 0, 1}};
     assert(!block_is_shared_scene_matrix(block));

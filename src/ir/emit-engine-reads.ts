@@ -433,7 +433,7 @@ export function emitEngineRead(
     }
     if (object.handle === "material" && name === "needAlphaBlending") {
         return {
-            cpp: `(${recordAt(`${options.engine}.materials`, object.cpp)}.alpha_mode == bbl::MaterialAlphaMode::blend)`,
+            cpp: `bool(${recordAt(`${options.engine}.materials`, object.cpp)}.alpha_mode == bbl::MaterialAlphaMode::blend)`,
             primitive: "boolean",
         };
     }

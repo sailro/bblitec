@@ -453,7 +453,7 @@ test("groups an element property the IR does not spell as browser work", () => {
     try {
         compileIrSource(
             engineProgram(`    const label = document.createElement("span");
-    label.scrollTop = 2;`),
+    label.outerHTML = "<span>x</span>";`),
             { fileName: "dom-property.ts" },
             "collect",
         );
@@ -468,7 +468,7 @@ test("groups an element property the IR does not spell as browser work", () => {
         inventory.report().classes.map((each) => [each.construct, each.group]),
         [
             [
-                "A store to the DOM property scrollTop of an element is not spelled yet.",
+                "A store to the DOM property outerHTML of an element is not spelled yet.",
                 "browser/DOM",
             ],
         ],
@@ -700,20 +700,15 @@ new Swatches().build();
             .cpp,
         /bbl::ir::array_for_each\(bbl::ir::engine_array\(bbl::ui_query_elements\(/,
     );
-    // An element inserted that the program may not know: it may hold markup.
-    assert.throws(
-        () =>
-            compileIrSource(
-                swatches(
-                    "\n    adopt(other: HTMLElement): void { this.root?.appendChild(other); }",
-                ),
-                { fileName: "dom-query-retained.ts" },
+    // An element inserted that the program may not know still queries the retained tree at run time.
+    assert.match(
+        compileIrSource(
+            swatches(
+                "\n    adopt(other: HTMLElement): void { this.root?.appendChild(other); }",
             ),
-        (error: unknown) =>
-            error instanceof IrRefusal &&
-            error.message.includes(
-                "An element query in a program storing innerHTML markup",
-            ),
+            { fileName: "dom-query-retained.ts" },
+        ).cpp,
+        /bbl::ir::array_for_each\(bbl::ir::engine_array\(bbl::ui_query_elements\(/,
     );
     // An element's focus and blur on a node.
     const blurred = compileIrSource(
@@ -872,8 +867,8 @@ test("refuses the style writes generation audits, packages or degrades", () => {
             "A style write of border-image, whose image is packaged, is not spelled yet.",
         ],
         [
-            'box.style.textIndent = "2px";',
-            "The style property text-indent is outside the reviewed retained-UI surface.",
+            'box.style.columnCount = "2";',
+            "The style property column-count is outside the reviewed retained-UI surface.",
         ],
     ] as const)
         assert.throws(

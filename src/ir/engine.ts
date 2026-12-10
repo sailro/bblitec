@@ -103,6 +103,7 @@ import {
     pinnedOperationCall,
     pinnedOperationCallee,
 } from "./frontend.js";
+import { hoistNestedAwaits } from "./hoist-awaits.js";
 import { knownEngineSampleCount } from "../compiler/engine-samples.js";
 import {
     engineCallName,
@@ -360,6 +361,7 @@ export function engineStage(
     // what each call site passes.
     if (!engine) {
         if (!pageRealm) dropEntryReporter(program, checker);
+        hoistNestedAwaits(program, checker);
         recordLocalInitializers(program);
         recordParameterArguments(program, checker);
         const realm =
@@ -415,7 +417,9 @@ export function engineStage(
             : [];
     const wrapper = settleEntryWrapper(program, checker, !pageRealm);
     // Once the folds and the settled awaits took theirs.
+    hoistNestedAwaits(program, checker);
     if (spillLeadingAwaits(program)) recordLocalInitializers(program);
+    recordLocalInitializers(program);
     // A settled frame yield's promise is gone: its executor's functions too.
     const settledAwaits = [
         ...helpers,
@@ -2950,7 +2954,10 @@ export function generationValue(
                 documentObjects.has(owner)
             )
                 return documentMember(owner, expression.name);
-            if (isGenerationRecord(owner)) {
+            if (
+                isGenerationRecord(owner) &&
+                frozenGenerationRecords.has(owner)
+            ) {
                 if (Object.hasOwn(owner, expression.name)) {
                     const member = owner[expression.name];
                     return typeof member === "object" && member !== null
@@ -3715,10 +3722,12 @@ function generationCall(
         );
     }
     switch (call.callee.name) {
-        case "Object.freeze":
-            return call.arguments.length === 1
-                ? generationValue(call.arguments[0]!.value)
-                : UNKNOWN_AT_GENERATION;
+        case "Object.freeze": {
+            if (call.arguments.length !== 1) return UNKNOWN_AT_GENERATION;
+            const frozen = generationValue(call.arguments[0]!.value);
+            if (isGenerationRecord(frozen)) frozenGenerationRecords.add(frozen);
+            return frozen;
+        }
         case "parseFloat": {
             if (call.arguments.length !== 1) return UNKNOWN_AT_GENERATION;
             const first = generationValue(call.arguments[0]!.value);
@@ -4282,6 +4291,9 @@ export function isDecodedDocument(expression: IrExpression): boolean {
  * generation reads them wherever it knows a value is one.
  */
 const documentObjects = new WeakSet<object>();
+
+/** Records returned by `Object.freeze(...)` during generation evaluation. */
+const frozenGenerationRecords = new WeakSet<object>();
 
 /** Records a decoded document's objects (`documentObjects`). */
 function recordDocumentObjects(value: GenerationValue): void {

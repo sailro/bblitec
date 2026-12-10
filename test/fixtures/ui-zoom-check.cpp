@@ -120,6 +120,24 @@ int main() try {
         expect(width(nested), 156, "the subtree returns to the class zoom");
         expect(width(varied), 10, "the substituted zoom composes with the restored one");
         check(raw(tile) == raw_tile, "zoom changes keep element identity");
+
+        // Sized non-repeating background layers that overflow their paint box (e.g. under fractional
+        // zoom rounding) clip cleanly to the paint box instead of throwing.
+        const auto zoomed_bg =
+            make("position:absolute;left:10px;top:10px;width:40px;height:14px;"
+                 "zoom:1.15;border-radius:3px;"
+                 "background:linear-gradient(180deg,#ff0000,#00ff00) 0 0 / 50px 20px no-repeat;");
+        ui_append_to_root(engine, zoomed_bg);
+        update();
+        const auto& frame = pal::record_ui_rml_frame(runtime, 1280, 720);
+        check(!frame.draws.empty(),
+              "overflowing sized background layer under zoom renders cleanly");
+        ui_set_style_property(engine, zoomed_bg, "zoom", "1");
+        update();
+        static_cast<void>(pal::record_ui_rml_frame(runtime, 1280, 720));
+        ui_set_style_property(engine, zoomed_bg, "zoom", "1.15");
+        update();
+        static_cast<void>(pal::record_ui_rml_frame(runtime, 1280, 720));
     }
     SDL_DestroyWindow(window);
     SDL_Quit();

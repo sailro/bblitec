@@ -302,6 +302,7 @@ export function createRepresentationResolver(
     const nativeRepresentation = (
         place: FlowNode | undefined,
         type: ts.Type,
+        uncheckedNonNullLocal = false,
     ): IrRepresentation | undefined => {
         if (
             !nativeState ||
@@ -324,9 +325,13 @@ export function createRepresentationResolver(
             ),
         );
         const [root] = roots;
-        return roots.size === 1 && root
-            ? placeRepresentation(groupRepresentationFn(root), absentOf(type))
-            : undefined;
+        if (roots.size !== 1 || !root) return undefined;
+        const groupRep = groupRepresentationFn(root);
+        const absent =
+            uncheckedNonNullLocal && groupRep.kind !== "struct"
+                ? "undefined"
+                : absentOf(type);
+        return placeRepresentation(groupRep, absent);
     };
 
     /** The field `name` of the native struct `object` holds, where it holds one. */
@@ -418,7 +423,18 @@ export function createRepresentationResolver(
         if ("kind" in value && value.kind === "logical" && tested.has(value))
             return { kind: "boolean" };
         // An allocation storage holds natively.
-        const native = nativeRepresentation(storedNode(value), value.type);
+        const valueLocal = !("kind" in value)
+            ? value
+            : value.kind === "local"
+              ? value.local
+              : undefined;
+        const native = nativeRepresentation(
+            storedNode(value),
+            value.type,
+            valueLocal !== undefined &&
+                unchecked.has(valueLocal) &&
+                absentOf(valueLocal.type) === "none",
+        );
         if (native) return native;
         // A map entry a `for...of` over a native map gives (`entryLoops`).
         const entryLocal = !("kind" in value)

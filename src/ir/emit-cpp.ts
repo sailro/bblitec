@@ -156,6 +156,8 @@ import {
     type EngineReach,
     type KeyedStore,
 } from "./engine-reach.js";
+import { type ShaderViewDerivation } from "./engine-reach-state.js";
+import { spellShaderViewDerivationCpp } from "./shader-material-views.js";
 import { SSAO_COMPUTED_KEY_STORE } from "../compiler/intrinsics/ssao-options.js";
 import {
     IrRefusal,
@@ -277,6 +279,11 @@ export interface EngineProgram {
     >;
     /** The stores by a key of several names, each name's (`EngineReach.keyedStores`). */
     readonly keyedStores: ReadonlyMap<IrExpression, readonly KeyedStore[]>;
+    /** ShaderMaterial view derivations lowered to `bbl::derive_shader_material_view`. */
+    readonly shaderViewDerivations?: ReadonlyMap<
+        IrFunction,
+        ShaderViewDerivation
+    >;
     /** An `innerHTML` or `cssText` store of a flat string the reach lowered (its `lowered-flat` spelling). */
     readonly flatMarkup: (store: IrExpression) =>
         | {
@@ -4387,7 +4394,7 @@ class ProgramEmitter {
                 cpp: `static_cast<bool>(${operand.cpp})`,
                 held: "boolean",
             };
-        if (containerOf(operand.held))
+        if (containerOf(operand.held) || closureOf(operand.held) !== undefined)
             return {
                 cpp: `(static_cast<void>(${operand.cpp}), true)`,
                 held: "boolean",
@@ -5816,6 +5823,46 @@ class ProgramEmitter {
                 node,
                 "A generator's return value (its done result's value) is not spelled yet.",
             );
+        const prefix: string[] = [];
+        const derivation = this.engineProgram?.shaderViewDerivations?.get(
+            scope.function,
+        );
+        if (derivation && value) {
+            const ret = unview(value);
+            if (ret.kind === "local" && ret.local === derivation.viewLocal) {
+                const engineLocal = this.engineProgram?.facts.engineLocal;
+                if (engineLocal) {
+                    const engineCpp = this.engineReference(engineLocal, scope);
+                    const viewSpelled = this.readLocal(
+                        derivation.viewLocal,
+                        scope,
+                        node,
+                    );
+                    const viewCpp = this.convert(
+                        viewSpelled.cpp,
+                        viewSpelled.held,
+                        { kind: "handle", handle: "material" },
+                        node,
+                    );
+                    prefix.push(
+                        ...spellShaderViewDerivationCpp(
+                            derivation,
+                            engineCpp,
+                            viewCpp,
+                            (local, want) => {
+                                const sp = this.readLocal(local, scope, node);
+                                return this.convert(
+                                    sp.cpp,
+                                    sp.held,
+                                    want,
+                                    node,
+                                );
+                            },
+                        ),
+                    );
+                }
+            }
+        }
         const frame = scope.finallies.at(-1);
         if (frame) {
             const kind = this.returnedHeld(scope);
@@ -5831,21 +5878,24 @@ class ProgramEmitter {
                       ];
             frame.returns = true;
             return [
+                ...prefix,
                 ...result,
                 `${frame.completion} = 1;`,
                 `goto ${frame.label};`,
             ];
         }
-        if (scope.generator) return ["co_return;"];
-        if (scope.async) return this.asyncReturn(value, scope);
+        if (scope.generator) return [...prefix, "co_return;"];
+        if (scope.async) return [...prefix, ...this.asyncReturn(value, scope)];
         if (scope.result === "void")
             return value
                 ? [
+                      ...prefix,
                       `static_cast<void>(${this.expression(value, undefined, scope)});`,
                       "return;",
                   ]
-                : ["return;"];
+                : [...prefix, "return;"];
         return [
+            ...prefix,
             value
                 ? `return ${this.expression(value, scope.result, scope)};`
                 : this.returnUndefined(scope.result, node),
@@ -10731,8 +10781,11 @@ class ProgramEmitter {
         scope: Scope,
         node: ts.Node,
     ): Spelled {
-        // A native closure: its function, called with its cells.
-        const native = closureOf(callee.held);
+        // A native closure (or optional native closure): its function, called with its cells.
+        const optionalCallee = optionalOf(callee.held);
+        const native = closureOf(
+            optionalCallee ? optionalCallee.value : callee.held,
+        );
         if (native !== undefined) {
             const fn = this.closureFunction(native);
             const cells = this.cellCaptures(fn).length;
@@ -10744,16 +10797,21 @@ class ProgramEmitter {
             );
             return this.sequenced(
                 [callee, ...operands],
-                ([environment, ...values]) => ({
-                    cpp: `${this.functionNames.get(fn)!}(${[
-                        ...Array.from(
-                            { length: cells },
-                            (_, index) => `std::get<${index}>(${environment!})`,
-                        ),
-                        ...spell(values),
-                    ].join(", ")})`,
-                    held: held(this.resultRepresentation(fn)),
-                }),
+                ([environment, ...values]) => {
+                    const envExpr = optionalCallee
+                        ? `bbl::ir::present_optional(${environment!}, ${siteLiteral(node)})`
+                        : environment!;
+                    return {
+                        cpp: `${this.functionNames.get(fn)!}(${[
+                            ...Array.from(
+                                { length: cells },
+                                (_, index) => `std::get<${index}>(${envExpr})`,
+                            ),
+                            ...spell(values),
+                        ].join(", ")})`,
+                        held: held(this.resultRepresentation(fn)),
+                    };
+                },
             );
         }
         const { operands, array } = this.dynamicCallArguments(

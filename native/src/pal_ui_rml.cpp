@@ -225,7 +225,8 @@ UiRmlRuntime::UiRmlRuntime(Engine& engine, SDL_Window* window, std::uint32_t wid
             load_rml_font(*fallback, fallback->family, 400, true);
         }
 #if defined(_WIN32)
-        // Register optional Windows CJK fallback faces so multilingual UI text renders cleanly.
+        // Register optional Windows CJK fallback faces so multilingual UI text renders cleanly,
+        // along with their bold faces so weight-matched fallback lookup renders bold CJK/Hangul.
         for (const auto& candidates :
              {std::initializer_list<std::string_view>{"Microsoft YaHei UI", "Microsoft YaHei"},
               std::initializer_list<std::string_view>{"Yu Gothic UI", "Meiryo", "MS Gothic"},
@@ -234,6 +235,11 @@ UiRmlRuntime::UiRmlRuntime(Engine& engine, SDL_Window* window, std::uint32_t wid
                 cjk && (cjk->path != system_regular->path ||
                         cjk->face_index != system_regular->face_index)) {
                 load_rml_font(*cjk, cjk->family, 400, true);
+                if (const auto cjk_bold = find_system_font(cjk->family, 700);
+                    cjk_bold &&
+                    (cjk_bold->path != cjk->path || cjk_bold->face_index != cjk->face_index)) {
+                    load_rml_font(*cjk_bold, cjk->family, 700, false);
+                }
             }
         }
 #endif

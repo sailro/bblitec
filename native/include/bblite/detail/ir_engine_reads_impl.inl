@@ -320,17 +320,69 @@ ui_element_get(Engine& engine, UiElementHandle ui, std::string_view key) {
         const UiElementHandle parent = ui_tree_parent(*rec);
         return parent.value != invalid_handle ? box_engine(parent) : Value(Null{});
     }
-    if (key == "children") {
+    if (key == "children" || key == "childNodes") {
+        const bool elements_only = (key == "children");
         Array<Value> out;
         if (const auto* rec = handle_find(ui_engine.ui_elements, ui)) {
             for (const UiElementHandle child : rec->children) {
                 if (const auto* child_rec = handle_find(ui_engine.ui_elements, child);
-                    child_rec && child_rec->tag != "#text")
+                    child_rec && (!elements_only || child_rec->tag != "#text"))
                     out.push_back(box_engine(child));
             }
         }
         return Value(std::move(out));
     }
+    if (key == "firstChild" || key == "lastChild" || key == "firstElementChild" ||
+        key == "lastElementChild") {
+        const bool elements_only = (key == "firstElementChild" || key == "lastElementChild");
+        const bool from_end = (key == "lastChild" || key == "lastElementChild");
+        if (const auto* rec = handle_find(ui_engine.ui_elements, ui)) {
+            const auto& kids = rec->children;
+            for (std::size_t step = 0; step < kids.size(); ++step) {
+                const UiElementHandle child = kids[from_end ? (kids.size() - 1 - step) : step];
+                if (const auto* child_rec = handle_find(ui_engine.ui_elements, child);
+                    child_rec && (!elements_only || child_rec->tag != "#text"))
+                    return box_engine(child);
+            }
+        }
+        return Value(Null{});
+    }
+    if (key == "nextSibling" || key == "previousSibling" || key == "nextElementSibling" ||
+        key == "previousElementSibling") {
+        const bool elements_only = (key == "nextElementSibling" || key == "previousElementSibling");
+        const bool forward = (key == "nextSibling" || key == "nextElementSibling");
+        if (const auto* rec = handle_find(ui_engine.ui_elements, ui)) {
+            const UiElementHandle parent = ui_tree_parent(*rec);
+            if (const auto* parent_rec = handle_find(ui_engine.ui_elements, parent)) {
+                const auto& kids = parent_rec->children;
+                for (std::size_t i = 0; i < kids.size(); ++i) {
+                    if (kids[i] != ui)
+                        continue;
+                    if (forward) {
+                        for (std::size_t j = i + 1; j < kids.size(); ++j) {
+                            if (const auto* sib = handle_find(ui_engine.ui_elements, kids[j]);
+                                sib && (!elements_only || sib->tag != "#text"))
+                                return box_engine(kids[j]);
+                        }
+                    } else {
+                        for (std::size_t j = i; j > 0; --j) {
+                            if (const auto* sib = handle_find(ui_engine.ui_elements, kids[j - 1]);
+                                sib && (!elements_only || sib->tag != "#text"))
+                                return box_engine(kids[j - 1]);
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+        return Value(Null{});
+    }
+    if (key == "nodeType") {
+        const auto* rec = handle_find(ui_engine.ui_elements, ui);
+        return Value(rec && rec->tag == "#text" ? 3.0 : 1.0);
+    }
+    if (key == "isConnected")
+        return Value(ui_is_connected(ui_engine, ui));
 #if BBLITE_HAS_DOM_INPUT
     if (key == "setPointerCapture") {
         Engine* target_engine = &ui_engine;
@@ -414,7 +466,7 @@ ui_element_get(Engine& engine, UiElementHandle ui, std::string_view key) {
     if (key == "getBoundingClientRect") {
         Engine* target_engine = &ui_engine;
         return ir::native_function([target_engine, ui](Array<Value>) -> Value {
-            const auto r = ui_client_rect(*target_engine, ui);
+            const auto r = ui_get_client_rect(*target_engine, ui);
             static const Shape& rect_shape =
                 Shape::literal({"left", "top", "right", "bottom", "width", "height", "x", "y"});
             return make_object(rect_shape,
@@ -435,6 +487,10 @@ ui_element_get(Engine& engine, UiElementHandle ui, std::string_view key) {
            key == "tabIndex" || key == "isConnected" || key == "isContentEditable" ||
            key == "scrollLeft" || key == "scrollTop" || key == "style" ||
            key == "parentElement" || key == "parentNode" || key == "children" ||
+           key == "childNodes" || key == "firstChild" || key == "lastChild" ||
+           key == "firstElementChild" || key == "lastElementChild" || key == "nextSibling" ||
+           key == "previousSibling" || key == "nextElementSibling" ||
+           key == "previousElementSibling" || key == "nodeType" ||
            key == "setPointerCapture" || key == "releasePointerCapture" ||
            key == "hasPointerCapture" || key == "focus" || key == "blur" ||
            key == "getAttribute" || key == "setAttribute" || key == "removeAttribute" ||
@@ -517,6 +573,11 @@ BBLITE_IR_ENGINE_INLINE bool ui_element_set(Engine& engine, UiElementHandle ui,
     return true;
 }
 #endif
+
+[[nodiscard]] inline std::unordered_map<const void*, std::weak_ptr<Object>>&
+mesh_parent_providers() {
+    return js::realm_scratch<std::unordered_map<const void*, std::weak_ptr<Object>>>();
+}
 
 [[nodiscard]] BBLITE_IR_ENGINE_INLINE std::optional<Value>
 scene_node_get(const EngineObject& object, std::string_view key) {
@@ -802,6 +863,30 @@ scene_node_get(const EngineObject& object, std::string_view key) {
     if (auto lane = scene_node_lane(*engine, *node, key))
         return lane;
 #endif
+    if (key == "parent") {
+        if (mesh) {
+            const MeshRecord& rec = handle_at(engine->meshes, *mesh);
+            if (rec.parent.value != invalid_handle)
+                return box_engine(rec.parent);
+            if (rec.transform_parent.value != invalid_handle)
+                return box_engine(rec.transform_parent);
+            if (rec.light_parent.value != invalid_handle)
+                return box_engine(rec.light_parent);
+            if (rec.provider_identity != nullptr) {
+                const auto& providers = mesh_parent_providers();
+                if (const auto it = providers.find(rec.provider_identity); it != providers.end()) {
+                    if (auto locked = it->second.lock())
+                        return Value(std::move(locked));
+                }
+            }
+            return Value(Null{});
+        }
+        if (const auto* tn = std::get_if<TransformNodeHandle>(&*node)) {
+            const auto& rec = handle_at(engine->transform_nodes, *tn);
+            return rec.parent.value != invalid_handle ? box_engine(rec.parent) : Value(Null{});
+        }
+        return Value(Null{});
+    }
     if (key == "_gpu")
         return mesh ? box_engine(MeshGpu{*mesh}) : Value();
     if (key == "material")
@@ -840,7 +925,7 @@ scene_node_get(const EngineObject& object, std::string_view key) {
 
 [[nodiscard]] BBLITE_IR_ENGINE_INLINE std::optional<bool>
 scene_node_has_key(bool mesh, std::string_view key) {
-    if (key == "children" || key == "name" || key == "rotationQuaternion")
+    if (key == "children" || key == "name" || key == "rotationQuaternion" || key == "parent")
         return true;
     if (key == "_gpu" || key == "material")
         return mesh;
@@ -1094,6 +1179,94 @@ BBLITE_IR_ENGINE_INLINE bool scene_node_set(const EngineObject& object, std::str
         }
         if (key == "name") {
             handle_at(engine->meshes, *mesh).name = to_string(value);
+            return true;
+        }
+        if (key == "parent") {
+            MeshRecord& rec = handle_at(engine->meshes, *mesh);
+            const auto unlink = [&]() {
+                if (MeshRecord* old_m = handle_find(engine->meshes, rec.parent)) {
+                    std::erase(old_m->parented_meshes, *mesh);
+                    std::erase(old_m->children, *mesh);
+                }
+                if (TransformNodeRecord* old_tn =
+                        handle_find(engine->transform_nodes, rec.transform_parent)) {
+                    std::erase(old_tn->parented_meshes, *mesh);
+                }
+                if (LightRecord* old_l = handle_find(engine->lights, rec.light_parent)) {
+                    std::erase(old_l->parented_meshes, *mesh);
+                }
+                clear_mesh_world_matrix_provider(rec);
+                rec.parent = MeshHandle{};
+                rec.transform_parent = TransformNodeHandle{};
+                rec.light_parent = LightHandle{};
+                rec.parent_world.reset();
+            };
+            if (is_nullish(value)) {
+                unlink();
+                mark_provider_child_dirty(*engine, *mesh);
+                return true;
+            }
+            if (const auto m = engine_handle_if<MeshHandle>(value)) {
+                if (rec.parent == *m && !rec.provider_world &&
+                    rec.transform_parent.value == invalid_handle &&
+                    rec.light_parent.value == invalid_handle)
+                    return true;
+                unlink();
+                rec.parent = *m;
+                if (MeshRecord* p = handle_find(engine->meshes, *m))
+                    p->parented_meshes.push_back(*mesh);
+                mark_provider_child_dirty(*engine, *mesh);
+                return true;
+            }
+            if (const auto tn = engine_handle_if<TransformNodeHandle>(value)) {
+                if (rec.transform_parent == *tn && !rec.provider_world &&
+                    rec.parent.value == invalid_handle && rec.light_parent.value == invalid_handle)
+                    return true;
+                unlink();
+                rec.transform_parent = *tn;
+                if (TransformNodeRecord* p = handle_find(engine->transform_nodes, *tn))
+                    p->parented_meshes.push_back(*mesh);
+                mark_provider_child_dirty(*engine, *mesh);
+                return true;
+            }
+            const void* identity = nullptr;
+            if (const auto* obj = value.get_if<ObjectRef>()) {
+                identity = obj->get();
+                mesh_parent_providers()[identity] = *obj;
+            }
+            if (rec.provider_world && rec.provider_identity == identity)
+                return true;
+            unlink();
+            rec.provider_world = [provider = value]() -> std::array<float, 16> {
+                PropertyCache wm_cache;
+                const Value wm = get(provider, "worldMatrix", wm_cache);
+                if (const auto* wm_obj = wm.get_if<ObjectRef>()) {
+                    if (const auto* typed = detail::typed_numbers_of((*wm_obj)->internal)) {
+                        std::array<float, 16> matrix{};
+                        for (std::size_t i = 0; i < 16; ++i)
+                            matrix[i] = static_cast<float>(
+                                to_number(detail::typed_element(*typed, static_cast<double>(i))));
+                        return matrix;
+                    }
+                }
+                std::array<float, 16> matrix{};
+                for (std::size_t i = 0; i < 16; ++i)
+                    matrix[i] =
+                        static_cast<float>(to_number(element(wm, Value(static_cast<double>(i)))));
+                return matrix;
+            };
+            rec.provider_version = [provider = value]() -> double {
+                PropertyCache ver_cache;
+                return to_number(get(provider, "worldMatrixVersion", ver_cache));
+            };
+            rec.provider_identity = identity;
+            rec.provider_seen_version.reset();
+            rec.provider_world_snapshot.reset();
+            if (std::find(engine->provider_meshes.begin(), engine->provider_meshes.end(), *mesh) ==
+                engine->provider_meshes.end()) {
+                engine->provider_meshes.push_back(*mesh);
+            }
+            mark_provider_child_dirty(*engine, *mesh);
             return true;
         }
     }

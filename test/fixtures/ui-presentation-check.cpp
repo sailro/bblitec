@@ -84,6 +84,36 @@ int main() try {
         ui_remove_attribute(engine, panel, "style");
         update();
         check(!raw->GetLocalProperty("height"), "a removed style attribute drops its declarations");
+
+        // Non-ASCII UTF-8 text-transform (Cyrillic + Latin-1) transforms case without corrupting bytes.
+        const auto unicode_panel = ui_create_element(engine, "div");
+        ui_set_attribute(engine, unicode_panel, "style", "width:400px;text-transform:uppercase;");
+        // "Привет ёж é" in UTF-8
+        ui_set_text(engine, unicode_panel,
+                    "\xD0\x9F\xD1\x80\xD0\xB8\xD0\xB2\xD0\xB5\xD1\x82 \xD1\x91\xD0\xB6 \xC3\xA9");
+        ui_append_to_root(engine, unicode_panel);
+        update();
+        auto* unicode_raw = runtime.projected_elements.at(unicode_panel.value).element;
+        auto* unicode_text = rmlui_dynamic_cast<Rml::ElementText*>(unicode_raw->GetFirstChild());
+        check(unicode_text != nullptr, "unicode text child exists");
+        Rml::String generated;
+        int line_length = 0;
+        float line_width = 0.0f;
+        unicode_text->GenerateLine(generated, line_length, line_width, 0, 400.0f, 0.0f, false,
+                                   false);
+        // Expected: "ПРИВЕТ ЁЖ É"
+        check(generated ==
+                  "\xD0\x9F\xD0\xA0\xD0\x98\xD0\x92\xD0\x95\xD0\xA2 \xD0\x81\xD0\x96 \xC3\x89",
+              "UTF-8 Cyrillic and Latin-1 text-transform: uppercase");
+        ui_set_style_property(engine, unicode_panel, "text-transform", "lowercase");
+        update();
+        generated.clear();
+        unicode_text->GenerateLine(generated, line_length, line_width, 0, 400.0f, 0.0f, false,
+                                   false);
+        // Expected: "привет ёж é"
+        check(generated ==
+                  "\xD0\xBF\xD1\x80\xD0\xB8\xD0\xB2\xD0\xB5\xD1\x82 \xD1\x91\xD0\xB6 \xC3\xA9",
+              "UTF-8 Cyrillic and Latin-1 text-transform: lowercase");
     }
     SDL_DestroyWindow(window);
     SDL_Quit();

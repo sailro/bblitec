@@ -856,7 +856,7 @@ void audio_collect_finished() {
 
 std::vector<AudioOutputDeviceInfo> audio_enumerate_output_devices() {
     std::vector<AudioOutputDeviceInfo> out;
-    if (audio_capture_active() || !detail::SdlAudioSubsystem::instance().available())
+    if (audio_capture_requested() || !detail::SdlAudioSubsystem::instance().available())
         return out;
     int count = 0;
     SDL_AudioDeviceID* ids = SDL_GetAudioPlaybackDevices(&count);
@@ -876,7 +876,7 @@ std::vector<AudioOutputDeviceInfo> audio_enumerate_output_devices() {
 }
 
 void audio_set_sink_id(AudioContextHandle context, std::string_view sink_id) {
-    if (audio_capture_active())
+    if (audio_capture_requested())
         return;
     const auto found = contexts().find(context.value);
     if (found == contexts().end())

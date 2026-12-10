@@ -2,7 +2,6 @@ import ts from "typescript";
 import { openEvaluationSite } from "./module-evaluation.js";
 import { declarationEvaluatesNothing } from "../compiler/module-namespaces.js";
 import { dynamicImportSpecifier } from "../typescript-module-specifiers.js";
-import { hoistNestedAwaits } from "./hoist-awaits.js";
 import type { NativeHostUi, PageLoaderProgram } from "../compiler/types.js";
 import {
     PAGE_ENTRY_IMPORT_MISPLACED,
@@ -198,13 +197,7 @@ export function lowerProgram(
     startup: readonly ts.SourceFile[] = [],
     loader?: PageLoaderProgram,
 ): IrProgram {
-    const lowered = new Frontend(program, checker, hostUi).lower(
-        entry,
-        startup,
-        loader,
-    );
-    hoistNestedAwaits(lowered, checker);
-    return lowered;
+    return new Frontend(program, checker, hostUi).lower(entry, startup, loader);
 }
 
 type FunctionLike =

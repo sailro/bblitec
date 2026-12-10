@@ -1655,7 +1655,7 @@ index 678c0f1..faae5bf 100644
  	parent_element->AddEventListener(EventId::Click, this, true);
  	parent_element->AddEventListener(EventId::Blur, this);
 diff --git a/Source/Core/Elements/WidgetSlider.cpp b/Source/Core/Elements/WidgetSlider.cpp
-index 0a01d4a..6b06c72 100644
+index 0a01d4a..791e723 100644
 --- a/Source/Core/Elements/WidgetSlider.cpp
 +++ b/Source/Core/Elements/WidgetSlider.cpp
 @@ -218,6 +218,7 @@ void WidgetSlider::FormatElements()
@@ -1694,7 +1694,24 @@ index 0a01d4a..6b06c72 100644
  		track->SetOffset(offset, parent);
  
  		offset.x += track->GetBox().GetSize(BoxArea::Border).x + track->GetBox().GetEdge(BoxArea::Margin, BoxEdge::Right) +
-@@ -462,6 +477,11 @@ void WidgetSlider::ProcessEvent(Event& event)
+@@ -452,16 +467,26 @@ void WidgetSlider::ProcessEvent(Event& event)
+ 	{
+ 		const Input::KeyIdentifier key_identifier = (Input::KeyIdentifier)event.GetParameter<int>("key_identifier", 0);
+ 
++		const bool input_range = (parent->GetTagName() == "input");
+ 		const bool increment =
+-			(key_identifier == Input::KI_RIGHT && orientation == HORIZONTAL) || (key_identifier == Input::KI_DOWN && orientation == VERTICAL);
++			(key_identifier == Input::KI_RIGHT && orientation == HORIZONTAL) ||
++			(key_identifier == Input::KI_UP && input_range && orientation == HORIZONTAL) ||
++			(key_identifier == Input::KI_DOWN && orientation == VERTICAL);
+ 		const bool decrement =
+-			(key_identifier == Input::KI_LEFT && orientation == HORIZONTAL) || (key_identifier == Input::KI_UP && orientation == VERTICAL);
++			(key_identifier == Input::KI_LEFT && orientation == HORIZONTAL) ||
++			(key_identifier == Input::KI_DOWN && input_range && orientation == HORIZONTAL) ||
++			(key_identifier == Input::KI_UP && orientation == VERTICAL);
+ 
+ 		if (increment || decrement)
+ 		{
  			SetBarPosition(decrement ? OnLineDecrement() : OnLineIncrement());
  			event.StopPropagation();
  		}
@@ -1706,7 +1723,7 @@ index 0a01d4a..6b06c72 100644
  	}
  	break;
  
-@@ -561,7 +581,8 @@ void WidgetSlider::PositionBar()
+@@ -561,7 +586,8 @@ void WidgetSlider::PositionBar()
  		const float traversable_track_length = track_dimensions.x - bar_dimensions.x - edge_left - edge_right;
  		const Vector2f offset = {
  			track->GetRelativeOffset().x + edge_left + traversable_track_length * bar_position,

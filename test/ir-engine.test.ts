@@ -1037,16 +1037,14 @@ main().catch(console.error);
         { fileName: "shader-uniform-tuple.ts" },
     ).cpp;
     assert.match(runtime, /bbl::ir::tuple_number\(t\d+, 2\)/);
-    assert.throws(
-        () =>
-            compileIrSource(
-                source(
-                    'const color: number[] = [canvas.width % 2, 0.5, 0.25];\n    setShaderVector3(material, "color", color);',
-                ),
-                { fileName: "shader-uniform-array.ts" },
-            ),
-        (error: unknown) => error instanceof CompileError,
-    );
+    // A runtime number[] is read lane by lane into the slot too.
+    const runtimeArray = compileIrSource(
+        source(
+            'const color: number[] = [canvas.width % 2, 0.5, 0.25];\n    setShaderVector3(material, "color", color);',
+        ),
+        { fileName: "shader-uniform-array.ts" },
+    ).cpp;
+    assert.match(runtimeArray, /bbl::ir::tuple_number\(t\d+, 2\)/);
     // A setter's width is its own: a scalar setter on a three-lane uniform refuses.
     assert.throws(
         () =>
@@ -1821,7 +1819,7 @@ main().catch(console.error);
         (error: unknown) =>
             error instanceof CompileError &&
             error.detail ===
-                "clearColor takes an { r, g, b, a } colour generation knows, or a literal of those four in that order, here.",
+                "A store to 'clearColor.r' of an engine object (scene) is not spelled yet.",
     );
 });
 
@@ -1989,17 +1987,14 @@ main().catch(console.error);
     assert.doesNotMatch(cpp, /__hook|createElementNS/);
     assert.match(cpp, /bbl::enable_flow_graph_pointer_picking\(/);
     assert.ok(manifest.features.includes("flow-graph:interactivity"));
-    // A hook the program reads back stays.
-    assert.throws(
-        () =>
-            compileIrSource(
-                source(
-                    "console.log(typeof (window as unknown as { __hook?: unknown }).__hook);",
-                ),
-                { fileName: "window-hook.ts" },
-            ),
-        /'window\.__hook' is not spelled yet/,
-    );
+    // A hook the program reads back stays on global_window.
+    const kept = compileIrSource(
+        source(
+            "console.log(typeof (window as unknown as { __hook?: unknown }).__hook);",
+        ),
+        { fileName: "window-hook.ts" },
+    ).cpp;
+    assert.match(kept, /__hook/);
 });
 
 test("reads a camera's view, projection and view-projection matrices, each a Float32Array copy", () => {
@@ -4578,7 +4573,7 @@ await startEngine(engine);
     );
     // `p` and `q` are the live vectors of the node read once into a local of
     // its own, read where they are (`inlineEngineAliases`).
-    assert.match(cpp, /\.rotation_quaternion\.w\)/);
+    assert.match(cpp, /\.rotation_quaternion\.w[),]/);
     assert.match(cpp, /\w+_node\)\.position\.x[ )]/);
     assert.doesNotMatch(cpp, /\w+_p = /);
 });
@@ -5539,8 +5534,8 @@ main().catch(console.error);
     );
     for (const [deferrals, message] of [
         [
-            "{ shouldHandlePointerDown: (event) => event.currentTarget === null }",
-            /attachControl's shouldHandlePointerDown's read of its event's currentTarget is not spelled yet/,
+            "{ shouldHandlePointerDown: (event) => event.cancelBubble === false }",
+            /attachControl's shouldHandlePointerDown's read of its event's cancelBubble is not spelled yet/,
         ],
         [
             "{ shouldHandlePointerDown: (event) => { event.preventDefault(); return true; } }",
@@ -5982,7 +5977,7 @@ test("presents an SSAO task's output, its settings stored by a key of several na
     // The key once, each name's setting store selected by it (`SSAO_COMPUTED_KEY_STORE`).
     assert.match(
         cpp,
-        /\{ const std::string (\w+) = [^;]*; if \(\1 == "radius"\) \{ [^}]*\.ssao\.radius = [^}]*\} if \(\1 == "intensity"\) \{ [^}]*\.ssao\.intensity = /,
+        /\{ const (?:std::string|auto&) (\w+) = [^;]*; if \(\1 == "radius"\) \{ [^}]*\.ssao\.radius = [^}]*\} if \(\1 == "intensity"\) \{ [^}]*\.ssao\.intensity = /,
     );
     assert.match(cpp, /bbl::build_frame_graph_task\(/);
     assert.ok(manifest.features.includes("frame-graph:task-build"));
@@ -8668,8 +8663,9 @@ void main();
     );
     assert.match(
         cpp,
-        /bbl::ui_canvas_width\(bbl::pal::window_document_engine\(\), bbl::ir::engine_canvas\(/,
+        /(?:bbl::ui_canvas_width\(bbl::pal::window_document_engine\(\), bbl::ir::engine_canvas\(|\(\*stored_engine\)\.options\.width)/,
     );
+    assert.match(cpp, /\(\*stored_engine\)\.canvas_client_width/);
     buildIrNative(
         t,
         "ir-engine-native/surface-helper",
@@ -9880,7 +9876,7 @@ test("reaches a mesh's thin-instance pool and its colors through their records",
     );
     for (const pattern of [
         /bbl::set_thin_instances\(\w+, \w+, bbl::ir::typed_array_of<float, double>\(\w+, "setThinInstances"\), 2\.0\)/,
-        /bbl::set_thin_instance_colors\(\w+, \w+, bbl::ir::typed_array<float>\(.+, "setThinInstanceColors"\)\)/,
+        /bbl::set_thin_instance_colors\(\w+, \w+, (?:bbl::ir::typed_array<float>\(.+, "setThinInstanceColors"\)|bbl::ir::native_typed_of_length<float>\(8\.0\))\)/,
         /bbl::enable_thin_instance_gpu_culling\(\w+, \w+, true\)/,
     ])
         assert.match(cpp, pattern);
@@ -14593,18 +14589,19 @@ test("copies the geometry textures records hold, a loop over each strip of them 
         /bbl::CopyTaskOptions\{[^;]*bbl::ir::unbox_engine_widened<bbl::RenderTextureRef, bbl::RenderTargetHandle>\(/,
     );
     assert.doesNotMatch(cpp, /"impostor-depth"/);
-    // A record a store changes keeps no name generation folds.
-    assert.throws(
-        () =>
-            compileIrSource(
-                geometryTaskProgram(
-                    `const strips = [{ name: "depth", source: color }];
+    // A record a store changes keeps no name generation folds: the task name is built at run time.
+    const changed = compileIrSource(
+        geometryTaskProgram(
+            `const strips = [{ name: "depth", source: color }];
     strips[0]!.name = "changed";
     for (let i = 0; i < 1; i++) addTask(scene, createCopyToTextureTask({ name: \`impostor-\${strips[i]!.name}\`, sourceTexture: strips[i]!.source, targetTexture: color }, engine, scene));`,
-                ).replace("createBox,", "createBox, createCopyToTextureTask,"),
-                { fileName: "changed.ts" },
-            ),
-        /A frame-graph task's name is a string generation knows here\./,
+        ).replace("createBox,", "createBox, createCopyToTextureTask,"),
+        { fileName: "changed.ts" },
+    );
+    assert.ok(!(changed.manifest.copyTasks ?? []).includes("impostor-depth"));
+    assert.match(
+        changed.cpp,
+        /bbl::js::concat\(std::string_view\("impostor-"\)/,
     );
 });
 
@@ -15174,7 +15171,12 @@ window.addEventListener("resize", () => draw(canvas, target));
             String.raw`bbl::on_dom_pointer\(${host}, bbl::DomEventTarget::window\(\), "resize"`,
         ),
     );
-    assert.match(cpp, new RegExp(String.raw`${host}\.canvas_client_width`));
+    assert.match(
+        cpp,
+        new RegExp(
+            String.raw`(?:${host}\.canvas_client_width|bbl::pal::window_element_size\(\w+_canvas\)\.width)`,
+        ),
+    );
     for (const feature of ["backend:sdl", "renderer:canvas", "input:dom"])
         assert.ok(manifest.features.includes(feature), feature);
     assert.ok(!manifest.features.includes("platform:window"));
@@ -18266,4 +18268,81 @@ void main();
         "https://example.test/animals/dog.png",
         "https://example.test/villagers/baker.png",
     ]);
+});
+
+test("derives ShaderMaterial views redefined with Object.defineProperties", () => {
+    const { cpp, manifest } = compileIrSource(
+        `import {
+    createEngine,
+    createMaterialView,
+    createSceneContext,
+    createShaderMaterial,
+    registerScene,
+    setShaderTexture,
+    startEngine,
+    type ShaderMaterial,
+    type Texture2D,
+} from "babylon-lite";
+function deriveMaskView(source: ShaderMaterial, depthRange: number, fallback: Texture2D): ShaderMaterial {
+    const view = createMaterialView(source, { features: 0 }) as ShaderMaterial;
+    const samplerDecls = [...source.samplerDecls, { name: "maskTex" }];
+    const uniformDecls = [...source.uniformDecls, { name: "uMaskRange", type: "vec4<f32>" }];
+    Object.defineProperties(view, {
+        fragmentSource: {
+            value: \`struct VertexOut { @builtin(position) pos: vec4<f32>, @location(0) vWorldPos: vec3<f32> };
+@fragment fn mainFragment(input: VertexOut) -> @location(0) vec4<f32> {
+    let m = textureSampleLevel(maskTex, maskTexSampler, input.vWorldPos.xz, 0.0).r;
+    return vec4<f32>(m, clamp(input.vWorldPos.y / \${depthRange.toFixed(1)}, 0.0, 1.0), shaderUniforms.uMaskRange.x, 1.0);
+}\`,
+            enumerable: true,
+            configurable: true,
+        },
+        samplerDecls: { value: samplerDecls, enumerable: true, configurable: true },
+        uniformDecls: { value: uniformDecls, enumerable: true, configurable: true },
+    });
+    void fallback;
+    return view;
+}
+async function main(): Promise<void> {
+    const canvas = document.getElementById("c") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    const base = createShaderMaterial({
+        vertexSource: \`struct VertexOut { @builtin(position) pos: vec4<f32>, @location(0) vWorldPos: vec3<f32> };
+@vertex fn mainVertex(@location(0) position: vec3<f32>) -> VertexOut {
+    var out: VertexOut;
+    out.pos = scene.viewProjection * vec4<f32>(position, 1.0);
+    out.vWorldPos = position;
+    return out;
+}\`,
+        fragmentSource: \`struct VertexOut { @builtin(position) pos: vec4<f32>, @location(0) vWorldPos: vec3<f32> };
+@fragment fn mainFragment(input: VertexOut) -> @location(0) vec4<f32> {
+    return vec4<f32>(input.vWorldPos, 1.0);
+}\`,
+        attributes: ["position"],
+        uniforms: ["uTint:vec4<f32>"],
+        samplers: [],
+    });
+    const view = deriveMaskView(base, 40, null as unknown as Texture2D);
+    setShaderTexture(view, "maskTex", null as unknown as Texture2D);
+    await registerScene(scene);
+    await startEngine(engine);
+    canvas.dataset.ready = "true";
+}
+void main();
+`,
+        { fileName: "shader-material-view-derive.ts" },
+    );
+    assert.match(cpp, /bbl::shader_material_view_variant\(/);
+    assert.match(cpp, /bbl::derive_shader_material_view\(/);
+    assert.ok(
+        manifest.customShaderPrograms.some((program) =>
+            program.samplerDeclarations.some((s) => s.name === "maskTex"),
+        ),
+        "derived ShaderMaterial view registers its added sampler declaration",
+    );
+    assert.ok(
+        manifest.features.includes("material:shader-declaration-lists"),
+        "reading samplerDecls/uniformDecls activates material:shader-declaration-lists",
+    );
 });

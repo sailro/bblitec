@@ -1189,6 +1189,13 @@ struct GpuState : SdlGpuDevice {
     int pick_detailed_uniform_slot = -1;
     int pick_detailed_frag_scene_slot = -1;
     int pick_detailed_frag_mesh_slot = -1;
+#if BBLITE_GPU_INSTANCING
+    SDL_GPUGraphicsPipeline* pick_thin_detailed_pipeline = nullptr;
+    int pick_thin_detailed_scene_slot = -1;
+    int pick_thin_detailed_uniform_slot = -1;
+    int pick_thin_detailed_frag_scene_slot = -1;
+    int pick_thin_detailed_frag_mesh_slot = -1;
+#endif
 #endif
 #if BBLITE_DEFORM_PICKING
     struct PickDeformProgram {
@@ -1209,8 +1216,9 @@ struct GpuState : SdlGpuDevice {
     };
 #endif
 #if BBLITE_VAT_PICKING
-    /** One advanced module per VAT arm. */
-    std::array<PickStageProgram, upstream::pick_vat_variants.size()> pick_vat_programs{};
+    /** One advanced module per VAT arm, for basic [0] and detailed [1] picks. */
+    std::array<std::array<PickStageProgram, 2>, upstream::pick_vat_variants.size()>
+        pick_vat_programs{};
 #endif
 #if BBLITE_PICK_DISCARD
     /** A composed `discard` rule's module per pipeline (regular, thin, detailed). */

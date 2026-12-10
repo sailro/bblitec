@@ -109,8 +109,10 @@ struct ShaderDrawMatrices {
 
     ShaderDrawMatrices(const Scene& scene, const Engine& engine, const MeshRecord& mesh,
                        const ShaderPassMatrices& pass) {
-        // Public-cache draws compute these only inside the source packet's gate.
-        if constexpr (!upstream::public_camera_matrix_caches) {
+        // Public-cache draws compute these inside the source packet's gate, except
+        // shadow camera facades which bypass that gate and still need per-mesh
+        // world products against the light's view/viewProjection matrices.
+        if (!upstream::public_camera_matrix_caches || pass.shadow_camera_facade) {
             world = mesh_block_world(scene, engine, mesh);
             world_view_projection = upstream::matrix_product(pass.view_projection, world);
             world_view = shader_world_view(pass.view, world);
@@ -119,15 +121,14 @@ struct ShaderDrawMatrices {
 
     /** The pass matrices with this draw's three lanes patched in. */
     [[nodiscard]] ShaderPassMatrices apply(const ShaderPassMatrices& pass) const {
-        if constexpr (upstream::public_camera_matrix_caches) {
+        if (upstream::public_camera_matrix_caches && !pass.shadow_camera_facade) {
             return pass;
-        } else {
-            ShaderPassMatrices patched = pass;
-            patched.world = &world;
-            patched.world_view = world_view ? &*world_view : nullptr;
-            patched.world_view_projection = &world_view_projection;
-            return patched;
         }
+        ShaderPassMatrices patched = pass;
+        patched.world = &world;
+        patched.world_view = world_view ? &*world_view : nullptr;
+        patched.world_view_projection = &world_view_projection;
+        return patched;
     }
 };
 

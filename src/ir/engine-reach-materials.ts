@@ -2004,7 +2004,7 @@ export function environmentOptions(
  * A descriptor's `GPUBlendState` generation knows: its color and alpha
  * components' literals (`blendStateOf`).
  */
-function knownBlendState(
+export function knownBlendState(
     blend: GenerationValue,
     fail: (message: string) => never,
 ): CompiledBlendState {

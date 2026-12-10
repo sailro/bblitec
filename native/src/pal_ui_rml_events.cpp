@@ -389,7 +389,19 @@ void UiRmlRuntime::dispatch_ended_transitions() {
 }
 
 bool UiRmlRuntime::sync_focus() {
-    const auto focused = ui_active_element(engine);
+    auto focused = ui_active_element(engine);
+    // HTML focus fixup rule: a focused element whose computed visibility becomes hidden or
+    // whose subtree becomes display:none stops holding focus without firing blur/focusout.
+    if (focused.value < projected_elements.size()) {
+        const auto svg_root = ui_svg_root(engine, focused);
+        const auto holder = svg_root.value_or(focused);
+        auto* element = handle_at(projected_elements, holder).element;
+        if (!element || !element->IsVisible(true)) {
+            engine.ui_focused_element = {};
+            ++engine.ui_focus_revision;
+            focused = {};
+        }
+    }
     if (projected_focus_revision == engine.ui_focus_revision && projected_focused == focused)
         return false;
     // A shape has no RmlUi element: its SVG root's holds focus for it, matching neither
@@ -408,6 +420,10 @@ bool UiRmlRuntime::sync_focus() {
         }
     } else if (auto* element = context->GetFocusElement()) {
         element->Blur();
+        // RmlUi's Element::Blur() delegates to parent->Focus(), which fails when an ancestor
+        // is also visibility:hidden / display:none; fall back to the visible document root.
+        if (context->GetFocusElement() == element && document)
+            document->Focus(false);
     }
     // A shape's focus states select its SVG rules: both roots redraw.
     for (const auto shape : {projected_focused, focused})

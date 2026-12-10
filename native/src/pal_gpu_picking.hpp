@@ -457,9 +457,6 @@ collect_pick_mesh_candidates(const Engine& engine, [[maybe_unused]] const Scene&
                 candidate.uniforms.excluded_thin_instance_start = start;
                 candidate.uniforms.excluded_thin_instance_count = count;
             }
-            if (detailed)
-                throw std::runtime_error(
-                    "Detailed picking requires the selected thin-instance world matrix.");
         }
 #endif
 #if BBLITE_DEFORM_PICKING
@@ -478,8 +475,6 @@ collect_pick_mesh_candidates(const Engine& engine, [[maybe_unused]] const Scene&
                                             false
 #endif
         );
-        if (detailed && candidate.vat >= 0)
-            throw std::runtime_error("Detailed picking of a VAT mesh is not lowered.");
 #endif
         // `gpu-picker.ts` copies `mesh.worldMatrix` as stored, with no
         // floating-origin offset: the projection arms compose the instance
@@ -490,7 +485,12 @@ collect_pick_mesh_candidates(const Engine& engine, [[maybe_unused]] const Scene&
         const std::uint32_t id_count = pick_candidate_instances(candidate);
         ranges.push_back({next_id, PickedNodeKind::mesh, handle.value, id_count, handle.generation,
 #if BBLITE_GPU_INSTANCING
-                          candidate.thin
+                          candidate.thin,
+#else
+                          false,
+#endif
+#if BBLITE_VAT_PICKING
+                          candidate.vat >= 0
 #else
                           false
 #endif
@@ -514,13 +514,14 @@ struct PickDiscardDraw {
 
 /**
  * A composed rule's pipelines, in `pickDiscardPipelines` order: regular,
- * thin-instance, detailed, and the regular and detailed ones for a mesh
- * without the rule's `vertexData` attribute.
+ * thin-instance, detailed, thin-instance detailed, and the regular and
+ * detailed ones for a mesh without the rule's `vertexData` attribute.
  */
 enum PickDiscardPipeline : std::size_t {
     pick_discard_regular,
     pick_discard_thin,
     pick_discard_detailed,
+    pick_discard_thin_detailed,
     pick_discard_regular_bare,
     pick_discard_detailed_bare,
     pick_discard_pipelines,
@@ -528,7 +529,13 @@ enum PickDiscardPipeline : std::size_t {
 
 /** Whether a rule pipeline draws the detailed pick's three attachments. */
 inline bool pick_discard_is_detailed(std::size_t pipeline) {
-    return pipeline == pick_discard_detailed || pipeline == pick_discard_detailed_bare;
+    return pipeline == pick_discard_detailed || pipeline == pick_discard_thin_detailed ||
+           pipeline == pick_discard_detailed_bare;
+}
+
+/** Whether a rule pipeline draws a thin-instanced candidate (`tiMesh` + `instances`). */
+inline bool pick_discard_is_thin(std::size_t pipeline) {
+    return pipeline == pick_discard_thin || pipeline == pick_discard_thin_detailed;
 }
 
 #if BBLITE_PICK_DISCARD

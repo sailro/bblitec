@@ -21,6 +21,7 @@ import {
     composePickDiscardShaders,
     composeVatPickingShaders,
     composeDetailedMeshPickingShader,
+    composeDetailedThinInstancePickingShader,
     composeMeshPickingShader,
     composeThinInstancePickingShader,
 } from "./pinned-picking-shaders.js";
@@ -1337,6 +1338,12 @@ async function main(): Promise<void> {
               ...(result.manifest.features.includes("picking:detailed")
                   ? {
                         detailed: await composeDetailedMeshPickingShader(),
+                        ...(gpuInstancing
+                            ? {
+                                  detailedThin:
+                                      await composeDetailedThinInstancePickingShader(),
+                              }
+                            : {}),
                     }
                   : {}),
               deform: await composeDeformPickingShaders({
@@ -1358,6 +1365,8 @@ async function main(): Promise<void> {
                       result.manifest.features.includes(
                           "mesh:vat-instance-storage",
                       ),
+                  detailed:
+                      result.manifest.features.includes("picking:detailed"),
               }),
               // Each `discard` rule a pick reaches, for every pipeline
               // a candidate of this scene can draw through.

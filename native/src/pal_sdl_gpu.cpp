@@ -178,6 +178,12 @@ void release(GpuState& state) {
         SDL_ReleaseGPUGraphicsPipeline(state.device, state.pick_detailed_pipeline);
         state.pick_detailed_pipeline = nullptr;
     }
+#if BBLITE_GPU_INSTANCING
+    if (state.pick_thin_detailed_pipeline) {
+        SDL_ReleaseGPUGraphicsPipeline(state.device, state.pick_thin_detailed_pipeline);
+        state.pick_thin_detailed_pipeline = nullptr;
+    }
+#endif
 #endif
 #if BBLITE_DEFORM_PICKING
     for (auto& modes : state.pick_deform_programs) {
@@ -189,10 +195,12 @@ void release(GpuState& state) {
     }
 #endif
 #if BBLITE_VAT_PICKING
-    for (auto& program : state.pick_vat_programs) {
-        if (program.pipeline)
-            SDL_ReleaseGPUGraphicsPipeline(state.device, program.pipeline);
-        program.pipeline = nullptr;
+    for (auto& modes : state.pick_vat_programs) {
+        for (auto& program : modes) {
+            if (program.pipeline)
+                SDL_ReleaseGPUGraphicsPipeline(state.device, program.pipeline);
+            program.pipeline = nullptr;
+        }
     }
 #endif
 #if BBLITE_PICK_DISCARD

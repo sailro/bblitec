@@ -42,25 +42,34 @@ BBLITE_GC_INLINE Node* find_shared_node(const SharedNodes& shared,
     return found != shared.end() && !less(owner, found->first) ? found->second : nullptr;
 }
 
+BBLITE_GC_INLINE Node* PayloadMap::find_by_owner(const std::weak_ptr<const void>& owner) const {
+    if (!fallback_built) {
+        fallback_built = true;
+        if (source_nodes) {
+            fallback_shared.reserve(source_nodes->size());
+            for (auto* node : *source_nodes) {
+                auto id = node->shared_owner();
+                if (!id.expired())
+                    fallback_shared.emplace_back(std::move(id), node);
+            }
+            std::sort(fallback_shared.begin(), fallback_shared.end(),
+                      [](const auto& left, const auto& right) {
+                          return std::owner_less<>{}(left.first, right.first);
+                      });
+        }
+    }
+    return fallback_shared.empty() ? nullptr : find_shared_node(fallback_shared, owner);
+}
+
 /** The strong-reference pass of `collect_cycles`, with no weak map to trace. */
 BBLITE_GC_INLINE std::size_t collect_strong_cycles() {
     const auto nodes = registry.nodes;
     SharedNodes shared;
     PayloadMap payloads;
-    payloads.reset(nodes.size());
+    payloads.reset(nodes);
     for (auto* node : nodes) {
-        if (const void* addr = node->payload_address()) {
+        if (const void* addr = node->payload_address())
             payloads.insert(addr, node);
-            continue;
-        }
-        auto identity = node->shared_owner();
-        if (!identity.expired())
-            shared.emplace_back(std::move(identity), node);
-    }
-    if (!shared.empty()) {
-        std::sort(shared.begin(), shared.end(), [](const auto& left, const auto& right) {
-            return std::owner_less<>{}(left.first, right.first);
-        });
     }
     // Finish allocating before pinning nodes or invoking any payload visitor.
     std::vector<Node*> pending;
@@ -140,6 +149,9 @@ struct DiscoveredShared final : Node {
     void pin() noexcept override { retained = identity.lock(); }
     void unpin() noexcept override { auto release = std::move(retained); }
     std::weak_ptr<const void> shared_owner() const noexcept override { return identity; }
+    const std::weak_ptr<const void>* shared_owner_ptr() const noexcept override {
+        return &identity;
+    }
 };
 
 /** Control-block-exact ephemeron graph with intrusive node indexing and flat edge pools. */
@@ -253,25 +265,15 @@ public:
             node->unpin();
     }
     void discover(const std::vector<Node*>& roots) {
-        payloads_.reset(roots.size());
+        payloads_.reset(roots);
         nodes_.reserve(roots.size() * 2);
         strong_head_.reserve(roots.size() * 2);
         weak_head_.reserve(roots.size() * 2);
         strong_pool_.reserve(roots.size() * 4);
         scans_.reserve(roots.size() * 2);
         for (auto* node : roots) {
-            if (const void* addr = node->payload_address()) {
+            if (const void* addr = node->payload_address())
                 payloads_.insert(addr, node);
-                continue;
-            }
-            auto identity = node->shared_owner();
-            if (!identity.expired())
-                shared_.emplace_back(std::move(identity), node);
-        }
-        if (!shared_.empty()) {
-            std::sort(shared_.begin(), shared_.end(), [](const auto& a, const auto& b) {
-                return std::owner_less<>{}(a.first, b.first);
-            });
         }
         for (auto* node : roots)
             add(node);
@@ -285,9 +287,12 @@ public:
             bool need_fallback_keys = false;
             for (auto& entry : weak_pool_) {
                 if (auto locked = entry.identity.lock()) {
-                    entry.key = payloads_.find(locked.get());
-                    if (!entry.key)
+                    if (auto* candidate = payloads_.find(locked.get());
+                        candidate && same_shared_owner(entry.identity, candidate)) {
+                        entry.key = candidate;
+                    } else {
                         need_fallback_keys = true;
+                    }
                 }
             }
             if (need_fallback_keys) {

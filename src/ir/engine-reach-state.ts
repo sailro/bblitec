@@ -140,6 +140,34 @@ export type RenderTargetSignature = NonNullable<Value["renderTargetSignature"]>;
  * rules (`recordSceneLight`, `recordMeshMaterial`) are the shared engine
  * operations' (`src/engine-operations.ts`).
  */
+/** One runtime uniform written onto a derived `ShaderMaterial` view (e.g. from a runtime parameter). */
+export interface ShaderViewRuntimeUniform {
+    readonly name: string;
+    readonly lanes: readonly (
+        | { readonly kind: "const"; readonly value: number }
+        | { readonly kind: "param"; readonly local: IrLocal }
+    )[];
+}
+
+/** One `(sourceVariant, discreteParams) -> derivedVariant` arm of a `ShaderMaterial` view derivation. */
+export interface ShaderViewDerivationEntry {
+    readonly sourceVariantId: number;
+    readonly derivedVariantId: number;
+    readonly transmissive: boolean;
+    readonly discreteGuards: readonly {
+        readonly paramIndex: number;
+        readonly local: IrLocal;
+        readonly value: number | string | boolean;
+    }[];
+    readonly runtimeUniforms: readonly ShaderViewRuntimeUniform[];
+}
+
+/** Compile-time derivation table for a function creating and redefining a `ShaderMaterial` view. */
+export interface ShaderViewDerivation {
+    readonly viewLocal: IrLocal;
+    readonly entries: readonly ShaderViewDerivationEntry[];
+}
+
 export interface EngineReach {
     readonly features: Set<Feature>;
     readonly featureSites: Map<Feature, string>;
@@ -220,6 +248,11 @@ export interface EngineReach {
     >;
     /** The stores by a key of several names, each name's (`keyedStore`), which emission selects by the key. */
     readonly keyedStores: ReadonlyMap<IrExpression, readonly KeyedStore[]>;
+    /** Derived `ShaderMaterial` view dispatch tables keyed by view-creating function. */
+    readonly shaderViewDerivations: ReadonlyMap<
+        IrFunction,
+        ShaderViewDerivation
+    >;
     /** Whether a live pure-2D binding draws from the seeded JS generator (`seed_random`, `js_data.hpp`). */
     readonly jsRandomReached: boolean;
     /** The program's adaptations for its ordered features. */
@@ -1829,6 +1862,10 @@ export class ReachState {
         Map<string, readonly IrExpression[] | undefined>
     >;
     /** What each set site stored, under the key generation knew, on every walk that reached it. */
+    /** Shader program variant names reached at each material expression (for view side tables). */
+    readonly materialExprVariants: Map<IrExpression, Set<string>>;
+    /** Derived `ShaderMaterial` view dispatch tables populated by `lowerShaderMaterialViews`. */
+    readonly shaderViewDerivations: Map<IrFunction, ShaderViewDerivation>;
     readonly mapSetValues: Map<
         IrExpression,
         {
@@ -2219,6 +2256,11 @@ export class ReachState {
         this.fieldMapMemo = new Map<
             ts.Symbol,
             Map<string, readonly IrExpression[] | undefined>
+        >();
+        this.materialExprVariants = new Map<IrExpression, Set<string>>();
+        this.shaderViewDerivations = new Map<
+            IrFunction,
+            ShaderViewDerivation
         >();
         this.mapSetValues = new Map<
             IrExpression,

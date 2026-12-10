@@ -805,7 +805,47 @@ void apply_shader_material_variant(
     material.shader_system_dependencies = info.system_dependencies;
     // shaderSystemDependencies: the packet's union of its slots' bits.
     material.shader_system_dependency_mask = 0;
-    for (const auto bits : info.system_dependencies) material.shader_system_dependency_mask |= bits;
+    for (const auto bits : info.system_dependencies) material.shader_system_dependency_mask |= bits;${
+        declarationLists
+            ? `
+    static const std::vector<std::shared_ptr<ShaderMaterialMeta>> variant_metas = []() {
+        std::vector<std::shared_ptr<ShaderMaterialMeta>> table(upstream::shader_variant_count());
+        for (std::uint32_t v = 0; v < upstream::shader_variant_count(); ++v) {
+            const auto& vi = upstream::shader_variant_info(v);
+            auto meta = std::make_shared<ShaderMaterialMeta>();
+            const std::size_t declared_uniforms = vi.uniform_slots.size() > vi.lifted_uniforms
+                ? vi.uniform_slots.size() - vi.lifted_uniforms : 0u;
+            meta->uniform_decls.reserve(declared_uniforms);
+            for (std::size_t i = 0; i < declared_uniforms; ++i)
+                meta->uniform_decls.push_back({vi.uniform_slots[i].name, vi.uniform_slots[i].type});
+            meta->storage_buffer_decls.reserve(vi.storage_buffers.size());
+            for (const auto& s : vi.storage_buffers)
+                meta->storage_buffer_decls.push_back({s.name, "array<vec4<f32>>"});
+            const std::size_t declared_samplers = vi.samplers.size() > vi.external_textures
+                ? vi.samplers.size() - vi.external_textures : 0u;
+            meta->sampler_decls.reserve(declared_samplers);
+            for (std::size_t i = 0; i < declared_samplers; ++i) {
+                std::string sample_type = "float";
+                std::string view_dim = "2d";
+                if (i < vi.sampler_shapes.size()) {
+                    const auto& sh = vi.sampler_shapes[i];
+                    if (sh.sample_type == upstream::ShaderSamplerSampleType::unfilterable_float)
+                        sample_type = "unfilterable-float";
+                    else if (sh.sample_type == upstream::ShaderSamplerSampleType::depth)
+                        sample_type = "depth";
+                    if (sh.view_dimension == upstream::ShaderSamplerViewDimension::texture_2d_array)
+                        view_dim = "2d-array";
+                }
+                meta->sampler_decls.push_back({vi.samplers[i], std::move(sample_type), std::move(view_dim)});
+            }
+            meta->attributes.assign(vi.attributes.begin(), vi.attributes.end());
+            table[v] = std::move(meta);
+        }
+        return table;
+    }();
+    material.shader_meta = variant_metas.at(variant);`
+            : ""
+    }
 }
 
 // The reflected uniform layout carries the createShaderMaterial

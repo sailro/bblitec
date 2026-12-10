@@ -2517,7 +2517,8 @@ bool ui_focusable(Engine& engine, UiElementHandle element) {
         return false;
     for (auto cursor = element; cursor.value < engine.ui_elements.size();) {
         const auto& record = handle_at(engine.ui_elements, cursor);
-        if (ui_get_style_property(engine, cursor, "display") == "none")
+        if (record.attributes.contains("hidden") || record.attributes.contains("inert") ||
+            ui_get_style_property(engine, cursor, "display") == "none")
             return false;
         if (record.attached_to_root)
             return true;

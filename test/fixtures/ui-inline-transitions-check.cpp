@@ -340,7 +340,72 @@ int main() try {
         for (int step = 1; step <= 25; ++step)
             at(3500 + step * 16);
         check(close_to(after_rel_x(), 25.f, "switch ON final left"),
-              "switch ::after settles at left:25px after OFF->ON transition");
+              "switch ON final left settles at 25px after OFF->ON transition");
+
+        // Fixed centered flex card with overflow-y:auto, opacity 0->1 + bbl-transform transition,
+        // and multi-line var()/calc() filter matching authored stylesheet emission.
+        ui_add_class_style(engine, sheet, "card-host", "--vw: 12.8px; --vh: 7.2px; --night: 0;");
+        ui_add_class_style(
+            engine, sheet, "help-card",
+            "position:absolute;left:50%;top:50%;z-index:24;display:flex;flex-direction:column;"
+            "gap:16px;box-sizing:border-box;max-width:calc(92 * var(--vw));"
+            "max-height:calc(92 * var(--vh));overflow-y:auto;padding:26px 36px 22px;"
+            "border-radius:5px;color:#5d4630;background-clip:border-box;bbl-background-image:none;"
+            "bbl-background-size:auto;bbl-background-position:0% 0%;bbl-background-repeat:repeat;"
+            "bbl-background-origin:padding-box;bbl-background-attachment:scroll;"
+            "background-color:transparent;"
+            "bbl-background-image:linear-gradient(180deg, rgba(255, 252, 245, 0.97), rgba(255, 238, 206, 0.97));"
+            "border-image:none;border:1px solid rgba(176, 138, 88, 0.36);"
+            "box-shadow:0 14px 38px rgba(60, 45, 30, 0.30), inset 0 1px 0 rgba(255, 255, 255, 0.9), inset 0 -2px 5px rgba(180, 140, 90, 0.16);"
+            "cursor:pointer;pointer-events:none;opacity:0;"
+            "bbl-transform:translate(-50%, -50%) scale(0.96);"
+            "transition:opacity 320ms ease, bbl-transform 320ms ease;"
+            "filter:brightness(calc(1 - var(--night) * 0.26))\n"
+            "    sepia(calc(var(--night) * 0.28))\n"
+            "    saturate(calc(1 - var(--night) * 0.08))\n"
+            "    drop-shadow(0 0 calc(var(--night) * 12px) rgba(255, 172, 88, calc(var(--night) * 0.2)));;"
+            "--bbl-authored-display:1;");
+        ui_add_style_rule(
+            engine, sheet,
+            UiStyleRule{
+                .selector = UiStyleSelectorKind::CompoundClass,
+                .primary = "help-card",
+                .secondary = "is-on",
+                .style =
+                    "opacity:1;bbl-transform:translate(-50%, -50%) scale(1);pointer-events:auto;"});
+        const auto card_host = make("", "card-host");
+        const auto help_card = ui_create_element(engine, "div");
+        ui_set_attribute(engine, help_card, "class", "help-card");
+        const auto help_title = ui_create_element(engine, "div");
+        ui_set_text(engine, help_title, "CAMERA CONTROLS");
+        const auto help_body = ui_create_element(engine, "div");
+        ui_set_attribute(engine, help_body, "style", "display:grid;gap:10px;");
+        const auto help_row = ui_create_element(engine, "div");
+        ui_set_attribute(engine, help_row, "style", "display:flex;align-items:center;gap:14px;");
+        const auto help_lbl = ui_create_element(engine, "span");
+        ui_set_text(engine, help_lbl, "Left-button drag to rotate");
+        ui_append_child(engine, help_row, help_lbl);
+        ui_append_child(engine, help_body, help_row);
+        ui_append_child(engine, help_card, help_title);
+        ui_append_child(engine, help_card, help_body);
+        ui_append_child(engine, card_host, help_card);
+        at(4000);
+        const auto& frame_before = pal::record_ui_rml_frame(runtime, 640, 480);
+        const std::size_t draws_before = frame_before.draws.size();
+        ui_set_class(engine, help_card, "is-on", true);
+        at(4016);
+        for (int step = 1; step <= 30; ++step)
+            at(4016 + step * 16);
+        const auto& frame_after = pal::record_ui_rml_frame(runtime, 640, 480);
+        auto* card_el = raw(help_card);
+        const auto card_sz = card_el->GetBox().GetSize(Rml::BoxArea::Border);
+        const float card_op = card_el->GetComputedValues().group_opacity();
+        const auto card_rect = ui_get_client_rect(engine, help_card);
+        check(card_sz.x > 100.f && card_sz.y > 40.f, "help card has non-zero laid-out box");
+        check(card_op > 0.95f, "help card opacity transitions to 1");
+        check(card_rect.left > 0.f && card_rect.top > 0.f && card_rect.width > 100.f,
+              "help card client rect is centered on screen");
+        check(frame_after.draws.size() > draws_before, "help card emits draws when is-on is added");
     }
     SDL_DestroyWindow(window);
     SDL_Quit();

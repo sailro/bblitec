@@ -663,6 +663,7 @@ function engineProgram(
         nodeParameterKinds: lowered.reach.nodeParameterKinds,
         passedHandleParameters: lowered.reach.passedHandleParameters,
         keyedStores: lowered.reach.keyedStores,
+        shaderViewDerivations: lowered.reach.shaderViewDerivations,
         flatMarkup: (store) => {
             const spelling = lowered.reach.storeSpellings.get(store);
             return spelling?.kind === STORE_SPELLING_KIND.loweredFlat
@@ -839,6 +840,7 @@ ${entry}
  */
 function realmBody(document: readonly string[], entry: string): string {
     return [
+        "        static_cast<void>(bbl::ir::install_engine_object_reads(bbl::pal::window_document_engine()));",
         ...document.map((line) => `        ${line}`),
         ...(document.length > 0
             ? [`        ${UPDATE_WINDOW_DOCUMENT_CPP}`]

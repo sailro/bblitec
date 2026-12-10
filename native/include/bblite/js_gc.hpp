@@ -88,10 +88,19 @@ struct Node {
     virtual void pin() noexcept = 0;
     virtual void unpin() noexcept = 0;
     virtual std::weak_ptr<const void> shared_owner() const noexcept { return {}; }
+    virtual const std::weak_ptr<const void>* shared_owner_ptr() const noexcept { return nullptr; }
     virtual std::weak_ptr<const void> weak_owner() const noexcept { return shared_owner(); }
     virtual const void* payload_address() const noexcept { return nullptr; }
 };
 using SharedNodes = std::vector<std::pair<std::weak_ptr<const void>, Node*>>;
+
+template <typename Ptr>
+[[nodiscard]] inline bool same_shared_owner(const Ptr& ptr, const Node* node) noexcept {
+    if (const auto* id = node->shared_owner_ptr())
+        return !ptr.owner_before(*id) && !id->owner_before(ptr);
+    const auto id = node->shared_owner();
+    return !ptr.owner_before(id) && !id.owner_before(ptr);
+}
 
 /** Flat open-addressed pointer map (`payload_address() -> Node*`) for O(1) GC edge resolution. */
 struct PayloadMap {
@@ -101,14 +110,20 @@ struct PayloadMap {
     };
     std::vector<Slot> slots;
     std::size_t mask = 0;
+    const std::vector<Node*>* source_nodes = nullptr;
+    mutable SharedNodes fallback_shared;
+    mutable bool fallback_built = false;
 
-    void reset(std::size_t expected) {
+    void reset(const std::vector<Node*>& nodes) {
         std::size_t cap = 64;
-        const std::size_t need = expected * 2 + 8;
+        const std::size_t need = nodes.size() * 2 + 8;
         while (cap < need)
             cap <<= 1;
         slots.assign(cap, Slot{});
         mask = cap - 1;
+        source_nodes = &nodes;
+        fallback_shared.clear();
+        fallback_built = false;
     }
     static std::size_t hash_ptr(const void* ptr) noexcept {
         std::size_t x = reinterpret_cast<std::uintptr_t>(ptr);
@@ -139,6 +154,8 @@ struct PayloadMap {
         }
         return nullptr;
     }
+    [[nodiscard]] BBLITE_GC_INLINE Node*
+    find_by_owner(const std::weak_ptr<const void>& owner) const;
 };
 
 BBLITE_GC_INLINE Node* find_shared_node(const SharedNodes& shared,
@@ -190,18 +207,23 @@ public:
         if (!value)
             return;
         if constexpr (requires { value->gc_bound_node(); }) {
-            if (auto* node = value->gc_bound_node()) {
+            if (auto* node = value->gc_bound_node(); node && gc::same_shared_owner(value, node)) {
                 edge(node);
                 return;
             }
         }
         if (payloads_) {
-            if (auto* node = payloads_->find(static_cast<const void*>(value.get()))) {
+            if (auto* node = payloads_->find(static_cast<const void*>(value.get()));
+                node && gc::same_shared_owner(value, node)) {
                 edge(node);
                 return;
             }
-        }
-        if (!shared_.empty()) {
+            const std::weak_ptr<const void> owner(value);
+            if (auto* node = payloads_->find_by_owner(owner)) {
+                edge(node);
+                return;
+            }
+        } else if (!shared_.empty()) {
             const std::weak_ptr<const void> owner(value);
             if (auto* node = gc::find_shared_node(shared_, owner)) {
                 edge(node);
@@ -368,6 +390,9 @@ template <typename T> struct SharedBlock final : Node {
     void pin() noexcept override { retained = identity.lock(); }
     void unpin() noexcept override { auto release = std::move(retained); }
     std::weak_ptr<const void> shared_owner() const noexcept override { return identity; }
+    const std::weak_ptr<const void>* shared_owner_ptr() const noexcept override {
+        return &identity;
+    }
     const void* payload_address() const noexcept override { return std::addressof(value); }
 };
 } // namespace gc

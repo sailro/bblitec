@@ -147,6 +147,12 @@ export interface ExecutedFunctionContext {
      * round trip (e.g. a collector object or callback model), by parameter index.
      */
     readonly standInArguments?: ReadonlyMap<number, unknown>;
+    /**
+     * Stand-in value for a module-scope variable declaration (e.g. a WeakMap
+     * side table pre-populated for a material variant), or undefined to run
+     * the declaration's own initializer.
+     */
+    declarationStandIn?(declaration: ts.Declaration): unknown;
 }
 
 /**
@@ -244,6 +250,8 @@ interface FilePart {
     imports: Map<string, ImportSource>;
     /** The module-scope bindings a model run holds opaque instead of running. */
     opaque: Set<string>;
+    /** The module-scope bindings replaced by caller-provided stand-in values. */
+    standIns: Map<string, unknown>;
 }
 
 /**
@@ -719,9 +727,12 @@ class ExecutedClosure {
         for (const [name, { value }] of this.enclosing) enclosing[name] = value;
         const opaque: Record<string, unknown> = {};
         for (const name of this.opaque.keys()) opaque[name] = opaqueValue(name);
-        for (const part of this.parts.values())
+        for (const part of this.parts.values()) {
             for (const name of part.opaque)
                 opaque[`${part.index}:${name}`] = opaqueValue(name);
+            for (const [name, value] of part.standIns)
+                opaque[`${part.index}:${name}`] = value;
+        }
         const files: string[] = [];
         for (const [file, part] of this.parts) {
             const prologue: string[] = [];
@@ -748,11 +759,16 @@ class ExecutedClosure {
                 prologue.push(
                     `const ${name} = __bblBindings.opaque[${JSON.stringify(`${part.index}:${name}`)}];`,
                 );
+            for (const name of part.standIns.keys())
+                prologue.push(
+                    `const ${name} = __bblBindings.opaque[${JSON.stringify(`${part.index}:${name}`)}];`,
+                );
             const statements = [...part.statements].sort(
                 (left, right) => left.pos - right.pos,
             );
             const names = [
                 ...part.opaque,
+                ...part.standIns.keys(),
                 ...statements.flatMap(declaredNames),
             ];
             const body = statements.map((statement) =>
@@ -848,6 +864,7 @@ return __bblScope(${this.parts.get(targetFile)!.index})[${root}];
                 statements: new Set(),
                 imports: new Map(),
                 opaque: new Set(),
+                standIns: new Map(),
             };
             this.parts.set(file, part);
         }
@@ -1107,6 +1124,13 @@ return __bblScope(${this.parts.get(targetFile)!.index})[${root}];
                     identifier,
                     `${this.label} reads '${identifier.text}' from another module without importing it.`,
                 );
+            }
+            if (soleBinding(statement, declaration)) {
+                const standIn = this.context.declarationStandIn?.(declaration);
+                if (standIn !== undefined) {
+                    this.part(file).standIns.set(identifier.text, standIn);
+                    return;
+                }
             }
             if (opaque && soleBinding(statement, declaration))
                 this.part(file).opaque.add(identifier.text);

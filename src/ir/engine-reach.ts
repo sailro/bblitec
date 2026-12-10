@@ -66,6 +66,7 @@ import {
     reachUiPostPasses,
     urlStringsOf,
 } from "./engine-reach-ui.js";
+import { lowerShaderMaterialViews } from "./shader-material-views.js";
 import { RuntimeSearchParamsRequired } from "../compiler/search-params.js";
 import {
     body,
@@ -981,6 +982,7 @@ function reachOnce(
             }
         }
     }
+    lowerShaderMaterialViews(state);
     return {
         features: state.features,
         featureSites: state.featureSites,
@@ -1006,6 +1008,7 @@ function reachOnce(
         nodeParameterKinds: state.nodeParameterKinds,
         passedHandleParameters: state.passedHandleParameters,
         keyedStores: state.keyedStores,
+        shaderViewDerivations: state.shaderViewDerivations,
         jsRandomReached: state.jsRandomReached,
         adaptations: (ordered) =>
             compileAdaptations(

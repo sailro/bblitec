@@ -247,6 +247,11 @@ PickingInfo pick_dawn_scene(DawnState& state, Engine& engine, const upstream::Re
         state.pick_detailed_pipeline = create_dawn_pick_mesh_pipeline(
             state.device, state.pick_scene_layout, state.pick_mesh_layout, "picking-detailed.vert",
             "picking-detailed.frag", pick_color_targets);
+#if BBLITE_GPU_INSTANCING
+        state.pick_thin_detailed_pipeline = create_dawn_pick_mesh_pipeline(
+            state.device, state.pick_scene_layout, state.pick_thin_layout,
+            "picking-thin-detailed.vert", "picking-thin-detailed.frag", pick_color_targets);
+#endif
 #endif
 #if BBLITE_DEFORM_PICKING
         state.pick_deform_empty_layout =
@@ -298,9 +303,17 @@ PickingInfo pick_dawn_scene(DawnState& state, Engine& engine, const upstream::Re
                 dawn_error("a thin VAT pick arm without thin-instance picking");
 #endif
             }
-            program.pipeline = create_dawn_pick_mesh_pipeline(
+            program.pipelines[0] = create_dawn_pick_mesh_pipeline(
                 state.device, state.pick_scene_layout, mesh_layout, variant.vertex,
                 variant.fragment, 2u, program.empty_layout, program.layout, true);
+#if BBLITE_HAS_DETAILED_PICKING
+            if (variant.detailed_vertex && variant.detailed_fragment) {
+                program.pipelines[1] = create_dawn_pick_mesh_pipeline(
+                    state.device, state.pick_scene_layout, mesh_layout, variant.detailed_vertex,
+                    variant.detailed_fragment, pick_color_targets, program.empty_layout,
+                    program.layout, true);
+            }
+#endif
         }
 #endif
 #if BBLITE_PICK_DISCARD
@@ -318,7 +331,7 @@ PickingInfo pick_dawn_scene(DawnState& state, Engine& engine, const upstream::Re
                 program.layout = create_dawn_reflected_layout(state.device, program.stages(), 2);
                 WGPUBindGroupLayout mesh_layout = state.pick_mesh_layout;
 #if BBLITE_GPU_INSTANCING
-                if (pipeline == pick_discard_thin)
+                if (pick_discard_is_thin(pipeline))
                     mesh_layout = state.pick_thin_layout;
 #endif
                 program.pipeline = create_dawn_pick_mesh_pipeline(
@@ -438,11 +451,6 @@ PickingInfo pick_dawn_scene(DawnState& state, Engine& engine, const upstream::Re
     for (std::size_t index = 0; index < candidates.size(); ++index) {
         if (!candidates[index].thin)
             continue;
-#if BBLITE_HAS_DETAILED_PICKING
-        if (detailed) {
-            dawn_error("detailed thin-instance picking was not composed");
-        }
-#endif
         DawnMesh& mesh = pick_meshes[candidates[index].item_index];
         if (!mesh.instances) {
             dawn_error("a thin-instance pick candidate has no instance buffer");
@@ -660,7 +668,7 @@ PickingInfo pick_dawn_scene(DawnState& state, Engine& engine, const upstream::Re
                     .pipeline);
             wgpuRenderPassEncoderSetBindGroup(pass, 0, state.pick_scene_group, 0, nullptr);
 #if BBLITE_GPU_INSTANCING
-            if (draw.pipeline == pick_discard_thin)
+            if (pick_discard_is_thin(draw.pipeline))
                 wgpuRenderPassEncoderSetBindGroup(pass, 1, mesh.thin_pick_group, 1, &offset);
             else
 #endif
@@ -713,7 +721,7 @@ PickingInfo pick_dawn_scene(DawnState& state, Engine& engine, const upstream::Re
                     }
                     return false;
                 });
-            wgpuRenderPassEncoderSetPipeline(pass, program.pipeline);
+            wgpuRenderPassEncoderSetPipeline(pass, program.pipelines[detailed ? 1u : 0u]);
             wgpuRenderPassEncoderSetBindGroup(pass, 0, state.pick_scene_group, 0, nullptr);
 #if BBLITE_GPU_INSTANCING
             if (variant.thin)
@@ -748,7 +756,11 @@ PickingInfo pick_dawn_scene(DawnState& state, Engine& engine, const upstream::Re
 #endif
 #if BBLITE_GPU_INSTANCING
         if (candidates[index].thin) {
-            wgpuRenderPassEncoderSetPipeline(pass, state.pick_thin_pipeline);
+            wgpuRenderPassEncoderSetPipeline(pass,
+#if BBLITE_HAS_DETAILED_PICKING
+                                             detailed ? state.pick_thin_detailed_pipeline :
+#endif
+                                                      state.pick_thin_pipeline);
             wgpuRenderPassEncoderSetBindGroup(pass, 0, state.pick_scene_group, 0, nullptr);
             wgpuRenderPassEncoderSetBindGroup(pass, 1, mesh.thin_pick_group, 1, &offset);
             draw_pick_candidate(pass, mesh, candidates[index]);

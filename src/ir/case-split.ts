@@ -122,8 +122,7 @@ const COMPOSED_OPTIONS: Readonly<Record<string, ComposedOptions>> = {
         ignored: ["name"],
     },
     createEffectWrapper: {
-        paths: [["fragmentWGSL"]],
-        ignored: ["name"],
+        paths: [["name"], ["fragmentWGSL"]],
     },
 };
 

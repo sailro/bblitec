@@ -313,6 +313,61 @@ void allocation_failures() {
     assert(outstanding_allocations - detail::recycled_allocations_held == outstanding);
 }
 
+struct AliasPayload {
+    std::shared_ptr<AliasPayload> back_edge;
+    void gc_trace(const TraceVisitor& visitor) const { visitor(back_edge); }
+};
+
+struct AliasOwner {
+    std::shared_ptr<AliasPayload> value;
+    void gc_trace(const TraceVisitor& visitor) const { visitor(value); }
+};
+
+struct AliasHolder {
+    std::shared_ptr<AliasPayload> aliased;
+    void gc_trace(const TraceVisitor& visitor) const { visitor(aliased); }
+};
+
+void aliasing_shared_ptr_ownership() {
+    // Mirrors an aliasing std::shared_ptr<T>(owner, payload.get()) whose stored
+    // pointer matches SharedBlock<T>::payload_address() while its control block
+    // belongs to SharedBlock<Owner>. Both strong-cycle and ephemeron passes must
+    // credit the edge to Owner's control block, never double-counting Payload.
+    for (const bool with_weak_map : {false, true}) {
+        WeakMap<std::shared_ptr<AliasHolder>> map;
+        auto anchor = make_ref<PlainKey>();
+        if (with_weak_map)
+            map.set(anchor.weak_identity(), nullptr);
+
+        auto payload = make_gc_shared<AliasPayload>();
+        auto owner = make_gc_shared<AliasOwner>(payload);
+        std::shared_ptr<AliasPayload> aliased(owner, payload.get());
+        auto holder = make_gc_shared<AliasHolder>(aliased);
+        payload->back_edge = aliased;
+        const std::weak_ptr<AliasOwner> weak_owner = owner;
+        const std::weak_ptr<AliasPayload> weak_payload = payload;
+        const std::weak_ptr<AliasHolder> weak_holder = holder;
+
+        if (with_weak_map)
+            map.set(WeakIdentity(aliased), holder);
+
+        // Live rooted: must neither over-report edges nor collect live nodes.
+        collect_cycles();
+        assert(!weak_owner.expired() && !weak_payload.expired() && !weak_holder.expired());
+        if (with_weak_map)
+            assert(map.has(WeakIdentity(aliased)));
+
+        // Drop all external roots: the aliasing cycle (Owner -> Payload -> aliased(Owner))
+        // and the WeakMap entry keyed by aliased must all be collected cleanly.
+        payload.reset();
+        owner.reset();
+        aliased.reset();
+        holder.reset();
+        collect_cycles();
+        assert(weak_owner.expired() && weak_payload.expired() && weak_holder.expired());
+    }
+}
+
 int main() {
     const auto nodes = managed_node_count();
     nonempty_maps();
@@ -331,6 +386,7 @@ int main() {
     reentrant_prune();
     reentrant_access_prune();
     allocation_failures();
+    aliasing_shared_ptr_ownership();
     collect_cycles();
     assert(managed_node_count() == nodes);
     assert(gc::registry.weak_maps == 0);

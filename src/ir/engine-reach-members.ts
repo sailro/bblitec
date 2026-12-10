@@ -2450,6 +2450,19 @@ export function reachMemberFeature(
     if (pixelsTextureUpload(value))
         for (const feature of PIXELS_TEXTURE_UPLOAD.features)
             reachFeature(state, feature, value.node);
+    if (
+        value.kind === "property" &&
+        engineHandleKind(
+            state.checker.getNonNullableType(unview(value.object).type),
+        ) === "material" &&
+        (value.name === "uniformDecls" ||
+            value.name === "samplerDecls" ||
+            value.name === "storageBufferDecls" ||
+            value.name === "attributes" ||
+            value.name === "vertexSource" ||
+            value.name === "fragmentSource")
+    )
+        reachFeature(state, "material:shader-declaration-lists", value.node);
     // A download anchor, a file input and its selection: the browser
     // file bridge (`browser:file`), its selection Blobs web objects.
     const member =

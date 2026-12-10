@@ -314,3 +314,31 @@ console.log(touch(state), state.buf[0], kept?.length, len);
     assert.equal(storage.instances(ir.classes[0]!).kind, "struct");
     assert.equal(localRep("len").kind, "number");
 });
+
+test("unchecked element reads from native closure arrays preserve optional absence", () => {
+    const fileName = resolve("ir-storage-unchecked-closure.ts");
+    const { program, checker, sourceFile } = createCompilerProgram(
+        `const layers: Array<() => number> = [];
+function register(seed: number): void {
+    layers.push(() => seed + 1);
+}
+function runTop(): number {
+    const top = layers[layers.length - 1];
+    if (!top) return 0;
+    return top();
+}
+register(41);
+console.log(runTop());
+`,
+        fileName,
+    );
+    const ir = lowerProgram(program, checker, sourceFile);
+    const storage = analyzeStorage(ir, checker);
+    const top = ir.functions
+        .flatMap((fn) => fn.locals)
+        .find((local) => local.name === "top");
+    assert.ok(top, "local top should exist");
+    const rep = storage.representation(top);
+    assert.equal(rep.kind, "optional");
+    assert.equal(rep.absent, "undefined");
+});

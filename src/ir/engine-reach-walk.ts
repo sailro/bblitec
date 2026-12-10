@@ -42,6 +42,7 @@ import {
     constructAtRunTime,
     runtimeProfileConstructionIntrinsics,
 } from "../compiler/runtime-construction.js";
+import { shaderVariantsOf } from "../compiler/values/model.js";
 import { MAX_STATIC_ITERATIONS } from "../compiler/static-expansion.js";
 import { libraryName } from "../compiler/symbols.js";
 import { unwrapExpression } from "../compiler/syntax.js";
@@ -518,16 +519,47 @@ function expression(
                     expression(state, value.callee.receiver);
                 else if (value.callee.kind === "value")
                     expression(state, value.callee.value);
-                for (const argument of value.arguments)
-                    expression(state, argument.value);
+                for (const argument of value.arguments) {
+                    const reachedArg = expression(state, argument.value);
+                    if (reachedArg?.kind === "material") {
+                        const variants = shaderVariantsOf(reachedArg.value);
+                        if (variants && variants.length > 0) {
+                            let set = state.materialExprVariants.get(
+                                argument.value,
+                            );
+                            if (!set) {
+                                set = new Set();
+                                state.materialExprVariants.set(
+                                    argument.value,
+                                    set,
+                                );
+                            }
+                            for (const v of variants) set.add(v);
+                        }
+                    }
+                }
                 const fetched = fetchedUrlOf(state, value);
                 if (fetched !== undefined)
                     return { kind: "fetched-url", url: fetched };
                 return called && runtimeReturn(state, called);
             }
-            const args = value.arguments.map((argument) =>
-                expression(state, argument.value),
-            );
+            const args = value.arguments.map((argument) => {
+                const reachedArg = expression(state, argument.value);
+                if (reachedArg?.kind === "material") {
+                    const variants = shaderVariantsOf(reachedArg.value);
+                    if (variants && variants.length > 0) {
+                        let set = state.materialExprVariants.get(
+                            argument.value,
+                        );
+                        if (!set) {
+                            set = new Set();
+                            state.materialExprVariants.set(argument.value, set);
+                        }
+                        for (const v of variants) set.add(v);
+                    }
+                }
+                return reachedArg;
+            });
             // A material or a mesh made on several paths is one creation
             // site the run constructs at each: through its runtime
             // profile, as out of run order, rather than a scene slot per
@@ -998,9 +1030,23 @@ function expression(
                 reachUnordered(state, value);
                 return undefined;
             }
-            const args = value.arguments.map((argument) =>
-                expression(state, argument.value),
-            );
+            const args = value.arguments.map((argument) => {
+                const reachedArg = expression(state, argument.value);
+                if (reachedArg?.kind === "material") {
+                    const variants = shaderVariantsOf(reachedArg.value);
+                    if (variants && variants.length > 0) {
+                        let set = state.materialExprVariants.get(
+                            argument.value,
+                        );
+                        if (!set) {
+                            set = new Set();
+                            state.materialExprVariants.set(argument.value, set);
+                        }
+                        for (const v of variants) set.add(v);
+                    }
+                }
+                return reachedArg;
+            });
             if (state.instances.has(value.class))
                 state.severalInstances.add(value.class);
             const fields = new Map<string, Reached | undefined>();

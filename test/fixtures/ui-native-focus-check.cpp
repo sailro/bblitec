@@ -88,6 +88,24 @@ int main() {
             key(SDLK_RIGHT);
         assert(std::abs(std::stod(ui_get_form_value(engine, input)) - 1) < 0.000001);
         assert(changes >= 21 && ui_active_element(engine) == input);
+        // HTML range sliders accept Up/Down alongside Left/Right, including non-replay events.
+        const auto live_key = [&](SDL_Keycode code) {
+            SDL_Event event{};
+            event.type = SDL_EVENT_KEY_DOWN;
+            event.key.which = 0;
+            event.key.key = code;
+            send(event);
+            event.type = SDL_EVENT_KEY_UP;
+            send(event);
+        };
+        live_key(SDLK_UP);
+        assert(std::abs(std::stod(ui_get_form_value(engine, input)) - 1.05) < 0.000001);
+        live_key(SDLK_DOWN);
+        assert(std::abs(std::stod(ui_get_form_value(engine, input)) - 1.0) < 0.000001);
+        live_key(SDLK_LEFT);
+        assert(std::abs(std::stod(ui_get_form_value(engine, input)) - 0.95) < 0.000001);
+        live_key(SDLK_RIGHT);
+        assert(std::abs(std::stod(ui_get_form_value(engine, input)) - 1.0) < 0.000001);
         // A source focus request still takes precedence during projection.
         ui_focus(engine, button);
         assert(input_blurs == 1 && bubbled_blurs == 0);
