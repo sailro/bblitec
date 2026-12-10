@@ -185,7 +185,9 @@ export function emitEngineCall(
             DEFAULT_TASK_SCENE_REGISTRATION.native.lower,
         );
         return {
-            cpp: DEFAULT_TASK_SCENE_REGISTRATION.cpp(args[0].cpp),
+            cpp: DEFAULT_TASK_SCENE_REGISTRATION.cpp(
+                spellArgument(operation.parameters[0]!, args[0], name),
+            ),
         };
     }
     // A realm engine's start is a promise of its first frame, awaited.
