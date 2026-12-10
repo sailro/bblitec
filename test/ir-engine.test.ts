@@ -18358,9 +18358,10 @@ await registerScene(scene);
 await startEngine(engine);
 const hasParent = Boolean(box.parent);
 const picker = createGpuPicker(scene);
+const ignored = Math.random() > 0.5 ? [{ mesh: preview }] : undefined;
 const info = await pickAsync(picker, 100, 100, {
     filter: (mesh: Mesh) => mesh === box,
-    ignore: [{ mesh: preview }],
+    ...(ignored ? { ignore: ignored } : {}),
 });
 console.log(hasParent, info.hit);
 `,

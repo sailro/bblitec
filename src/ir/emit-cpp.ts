@@ -2494,18 +2494,26 @@ class ProgramEmitter {
                 ...(arrayElementAt ? { elementAt: arrayElementAt } : {}),
             };
         // An options literal's conditional spread: its test and its arms.
+        // The outermost operand still spells the whole JS object literal when
+        // a bag parameter passes it directly to a dynamic runtime helper.
         const conditional = conditionalOptionLiteral(object);
         if (conditional) {
-            const arm = (literal: OptionLiteral): EngineOperand =>
+            const arm = (
+                literal: OptionLiteral,
+                root: boolean,
+            ): EngineOperand =>
                 "fields" in literal
                     ? {
                           get cpp(): string {
-                              return refuse(
-                                  expression.node,
-                                  CONDITIONAL_OPTIONS.plainValues,
-                              );
+                              return root
+                                  ? spell()
+                                  : refuse(
+                                        expression.node,
+                                        CONDITIONAL_OPTIONS.plainValues,
+                                    );
                           },
                           expression,
+                          ...(root ? { boxed } : {}),
                           record: {
                               names: [...literal.fields.keys()],
                               field: (name: string) => {
@@ -2524,22 +2532,25 @@ class ProgramEmitter {
                       }
                     : {
                           get cpp(): string {
-                              return refuse(
-                                  expression.node,
-                                  CONDITIONAL_OPTIONS.plainValues,
-                              );
+                              return root
+                                  ? spell()
+                                  : refuse(
+                                        expression.node,
+                                        CONDITIONAL_OPTIONS.plainValues,
+                                    );
                           },
                           expression,
+                          ...(root ? { boxed } : {}),
                           arms: {
                               condition: this.engineOperand(
                                   literal.condition,
                                   scope,
                               ),
-                              then: arm(literal.then),
-                              otherwise: arm(literal.otherwise),
+                              then: arm(literal.then, false),
+                              otherwise: arm(literal.otherwise, false),
                           },
                       };
-            return arm(conditional);
+            return arm(conditional, true);
         }
         const fields = objectFields(object);
         if (fields) {
