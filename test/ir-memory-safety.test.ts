@@ -42,7 +42,8 @@ test("CPP-1 emitted globals, inline caches and lazy globals are realm-isolated a
     const source = `
 let count = 0;
 const items: number[] = [];
-const dyn = JSON.parse('{"v":3}') as { v: number };
+const dyn: { v: number; other?: number } = { v: 3, other: 1 };
+delete dyn.other;
 function bump(box: { v: number }): number {
     count += box.v;
     items.push(count);

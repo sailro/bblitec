@@ -370,6 +370,8 @@ export function checkNativeUses(context: NativeUsesContext): NativeUsesResult {
                             fieldName !== undefined &&
                             (fieldName === "densitySource" ||
                                 fieldName === "plugins" ||
+                                (fieldName === "parameters" &&
+                                    unview(fieldExpr).kind !== "object") ||
                                 holds(fieldExpr).some(isFunction))
                         )
                             for (const each of holds(fieldExpr))
@@ -1378,7 +1380,15 @@ export function checkNativeUses(context: NativeUsesContext): NativeUsesResult {
                                 optArg?.kind === "object" &&
                                 !optArg.layout.fields.some(
                                     (f) => f.name === "signal",
-                                )
+                                ) &&
+                                optArg.fields.every((field) => {
+                                    const value = unview(field);
+                                    return (
+                                        value.kind === "constant" &&
+                                        (typeof value.value === "boolean" ||
+                                            value.value === undefined)
+                                    );
+                                })
                             )
                                 use(value.arguments[2]!.value, isLayout);
                         } else if (value.callee.kind === "method") {

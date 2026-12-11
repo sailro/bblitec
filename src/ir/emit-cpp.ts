@@ -1399,19 +1399,8 @@ class ProgramEmitter {
             ...this.classShapes.values(),
         ];
 
-        const buildStandalone = (entryLines: readonly string[]): string =>
-            [
-                ...headerIncludes,
-                "",
-                ...(realm ? [`namespace ${realm} {`, ""] : []),
-                ...(frame?.scene ? [frame.scene] : []),
-                ...(frame?.materialFunctions
-                    ? [frame.materialFunctions, ""]
-                    : []),
-                "namespace bbl_program {",
-                "",
-                ...this.shapeDefinitions.map((s) => `inline ${s.body}`),
-                ...this.nativeStructDefinitions(),
+        const buildStandalone = (entryLines: readonly string[]): string => {
+            const bodySections = [
                 ...this.recordReaders.values(),
                 ...globalEntries().map((g) => g.standaloneDef),
                 ...(this.engineProgram?.facts.engineLocal
@@ -1428,6 +1417,20 @@ class ProgramEmitter {
                 ...classDefs,
                 ...allUnits.flatMap((u) => u.lines),
                 ...entryLines,
+            ];
+            return [
+                ...headerIncludes,
+                "",
+                ...(realm ? [`namespace ${realm} {`, ""] : []),
+                ...(frame?.scene ? [frame.scene] : []),
+                ...(frame?.materialFunctions
+                    ? [frame.materialFunctions, ""]
+                    : []),
+                "namespace bbl_program {",
+                "",
+                ...this.shapeDefinitions.map((s) => `inline ${s.body}`),
+                ...this.nativeStructDefinitions(bodySections),
+                ...bodySections,
                 "} // namespace bbl_program",
                 frame
                     ? frame.main(
@@ -1438,6 +1441,7 @@ class ProgramEmitter {
                     : "\nint main() { return bbl::ir::run(&bbl_program::entry); }\n",
                 ...(realm ? [`}  // namespace ${realm}`] : []),
             ].join("\n");
+        };
 
         if (!canSplit) {
             const entryUnit = captureUnit(entryFile, () =>
@@ -10377,8 +10381,31 @@ class ProgramEmitter {
         });
     }
 
-    private nativeStructDefinitions(): string[] {
-        const pieces = this.nativeStructPieces();
+    private nativeStructDefinitions(
+        referencedIn?: readonly string[],
+    ): string[] {
+        const allPieces = this.nativeStructPieces();
+        let pieces = allPieces;
+        if (referencedIn && allPieces.length > 0) {
+            const byName = new Map(allPieces.map((p) => [p.name, p]));
+            const needed = new Set<string>();
+            const queue: string[] = [];
+            const scan = (text: string): void => {
+                for (const match of text.matchAll(/\bnative_\d+\b/g)) {
+                    const name = match[0];
+                    if (byName.has(name) && !needed.has(name)) {
+                        needed.add(name);
+                        queue.push(name);
+                    }
+                }
+            };
+            for (const text of referencedIn) scan(text);
+            while (queue.length > 0) {
+                const piece = byName.get(queue.pop()!);
+                if (piece) scan(piece.body);
+            }
+            pieces = allPieces.filter((p) => needed.has(p.name));
+        }
         return [
             ...pieces.map((p) => p.forward),
             ...pieces.map((p) => p.body),

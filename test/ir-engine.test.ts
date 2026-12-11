@@ -649,7 +649,7 @@ test("spells a frame callback over on_before_render, keeping the locals only it 
     assert.ok(
         lines.some((line) =>
             line.startsWith(
-                "static_cast<void>(bbl::on_before_render(l2_scene, bbl::ir::frame_callback(bbl::ir::Value(bbl::ir::Function(",
+                "static_cast<void>(bbl::on_before_render(l2_scene, bbl::js::make_closure(",
             ),
         ),
         `missing the callback's registration in:\n${cpp}`,
@@ -712,9 +712,9 @@ main().catch(console.error);
     });
     const lines = cpp.split("\n").map((line) => line.trim());
     for (const expected of [
-        "bbl::set_interval(l1_engine, bbl::ir::task_callback(",
-        "static_cast<void>(bbl::set_timeout(l1_engine, bbl::ir::task_callback(",
-        "static_cast<void>(bbl::defer_callback(l1_engine, bbl::ir::task_callback(",
+        "bbl::set_interval(l1_engine, bbl::js::make_closure(",
+        "static_cast<void>(bbl::set_timeout(l1_engine, bbl::js::make_closure(",
+        "static_cast<void>(bbl::defer_callback(l1_engine, bbl::js::make_closure(",
         "bbl::clear_interval((*stored_engine), ",
     ])
         assert.ok(
@@ -753,7 +753,7 @@ main().catch(console.error);
     );
     assert.match(
         cpp,
-        /\[&\]\(bbl::Engine\* engine, bbl::ir::Value callback\) \{ return !engine \|\| engine->stopped \|\| !engine->render_function \? bbl::ir::request_animation_frame\(callback\) : static_cast<double>\(bbl::request_animation_frame\(\(\*engine\), bbl::ir::frame_callback\(callback\)\)\); \}\((?:\(stored_engine\.weak_key\(\)\.expired\(\) \? nullptr : &\*stored_engine\)|&\(\*l\d+_engine\)), /,
+        /\[&\]\(bbl::Engine\* engine, bbl::js::Callback<void\(double\)> callback\) \{ return !engine \|\| engine->stopped \|\| !engine->render_function \? bbl::ir::request_animation_frame_callback\(std::move\(callback\)\) : static_cast<double>\(bbl::request_animation_frame\(\(\*engine\), std::move\(callback\)\)\); \}\((?:\(stored_engine\.weak_key\(\)\.expired\(\) \? nullptr : &\*stored_engine\)|&\(\*l\d+_engine\)), /,
     );
 });
 
@@ -812,9 +812,9 @@ test("boxes an engine object into dynamic places by its handle, and refuses a dy
     assertLines(
         cpp,
         [
-            "[[maybe_unused]] bbl::ir::Value l4_meshes = bbl::ir::make_array({bbl::ir::box_engine<bbl::MeshHandle>(l3_sphere)});",
-            // Read back from its dynamic place, it is unboxed checked, then written through the engine.
-            'bbl::handle_at(l1_engine.meshes, bbl::ir::unbox_engine<bbl::MeshHandle>(bbl::ir::element(l4_meshes, 0.0), "a mesh")).position.x = 1.0;',
+            "[[maybe_unused]] bbl::js::Array<bbl::MeshHandle> l4_meshes = bbl::js::Array<bbl::MeshHandle>{l3_sphere};",
+            // Read back from its native handle array, it is unboxed checked, then written through the engine.
+            'bbl::handle_at(l1_engine.meshes, bbl::ir::unbox_engine<bbl::MeshHandle>(bbl::ir::native_element(l4_meshes, 0.0), "a mesh")).position.x = 1.0;',
         ],
         { trim: true },
     );
@@ -1388,7 +1388,7 @@ main().catch(console.error);
     // reads the count the frame's call raised.
     assert.match(
         cpp,
-        /\[&\]\(\) \{ const auto (t\d+) = [^;]*frameFor[^;]*; const auto (t\d+) = \w*tint\([^;]*; const bbl::ir::Value& (t\d+) = \2; return bbl::add_sprite_2d_index\([^;]*, \1, [^;]*bbl::ir::tuple_number\(\3, 0\)/,
+        /\[&\]\(\) \{ const auto (t\d+) = [^;]*frameFor[^;]*; const auto (t\d+) = \w*tint\([^;]*; const bbl::js::Ref<native_\d+>& (t\d+) = \2; return bbl::add_sprite_2d_index\([^;]*, \1, [^;]*\3->f0_0/,
     );
 });
 
@@ -1420,11 +1420,11 @@ main().catch(console.error);
         });
     const { cpp, manifest } = compile("{ r: 0.82, g: 0.8, b: 0.86, a: 1 }");
     // Each channel read off the record as a number, which builds natively.
-    for (const channel of ["r", "g", "b", "a"])
+    for (const [index, channel] of (["r", "g", "b", "a"] as const).entries())
         assert.match(
             cpp,
             new RegExp(
-                `static_cast<float>\\(bbl::ir::unbox<double>\\(bbl::ir::(?:get|field)\\(\\w+\\.ref\\("CLEAR"\\), (?:shape_\\d+\\(\\), \\d+, )?"${channel}"`,
+                `static_cast<float>\\(\\w+\\.ref\\("CLEAR"\\)->f${index}_${channel}\\)`,
             ),
         );
     buildIrNative(t, "ir-engine-native/sprite-clear", cpp, manifest.features);
@@ -1793,12 +1793,10 @@ main().catch(console.error);
             publicUrl: pinnedLabPublicUrl(),
         });
     const { cpp } = compile("{ r: 0.82, g: 0.8, b: 0.86, a: 1 }");
-    for (const channel of ["r", "g", "b", "a"])
+    for (const [index, channel] of (["r", "g", "b", "a"] as const).entries())
         assert.match(
             cpp,
-            new RegExp(
-                `bbl::ir::(?:get|field)\\(\\w+\\.ref\\("CLEAR"\\), (?:shape_\\d+\\(\\), \\d+, )?"${channel}"`,
-            ),
+            new RegExp(`\\w+\\.ref\\("CLEAR"\\)->f${index}_${channel}`),
         );
     // A literal local stored whole to an engine property never read back.
     assert.match(
@@ -1867,7 +1865,7 @@ main().catch(console.error);
         cpp,
         /bbl::set_sprite_2d_uv_offset\(\w+, \w+, [^;]*bbl::Vec2\{static_cast<float>\([^;]*\), static_cast<float>\(/,
     );
-    assert.match(cpp, /bbl::on_scene_dispose\(\w+, bbl::ir::void_callback\(/);
+    assert.match(cpp, /bbl::on_scene_dispose\(\w+, bbl::js::make_closure\(/);
     assert.match(cpp, /bbl::dispose_sprite_renderer\(/);
     // A pick: null or its hit's record, off the renderer's layers; its
     // layer goes back to the engine as a layer's handle.
@@ -2497,11 +2495,13 @@ main().catch(console.error);
         "Bump_texture",
         "Albedo_texture",
     ]);
-    for (const name of ["Bump_texture", "Albedo_texture"])
+    for (const [index, name] of (
+        ["Bump_texture", "Albedo_texture"] as const
+    ).entries())
         assert.match(
             cpp,
             new RegExp(
-                `bbl::node_material_texture\\("${name}", bbl::ir::unbox_engine<bbl::StoredTexture>\\(bbl::ir::(?:get|field)\\(l\\d+_textures, (?:shape_\\d+\\(\\), \\d+, )?"${name}"`,
+                `bbl::node_material_texture\\("${name}", bbl::ir::unbox_engine<bbl::StoredTexture>\\(l\\d+_textures->f${index}_${name},`,
             ),
         );
 });
@@ -3095,7 +3095,7 @@ main().catch(console.error);
     );
     assert.match(
         cpp,
-        /auto registration = bbl::enable_device_lost_scene_recovery\(.+registration->on_lost = \[program = bbl::ir::ProgramCallback<bbl::ir::Value>\{.+\}\]\(\) \{ program\(bbl::ir::make_object\(bbl::ir::Shape::literal\(\{"reason", "message"\}\), \{bbl::ir::Value\(std::string\("destroyed"\)\), bbl::ir::Value\(std::string\(""\)\)\}\)\); \}; registration->on_recovered = \[program = bbl::ir::ProgramCallback<>\{.+\}\]\(\) \{ program\(\); \}; registration->on_failed = \[program = bbl::ir::ProgramCallback<bbl::ir::Value>\{.+\}\]\(const std::string& argument0\) \{ program\(bbl::ir::make_error\("Error", argument0\)\); \}; return registration; \}\(\)/,
+        /auto registration = bbl::enable_device_lost_scene_recovery\(.+registration->on_lost = bbl::js::make_closure\(.+bbl::ir::make_object\(bbl::ir::Shape::literal\(\{"reason", "message"\}\), \{bbl::ir::Value\(std::string\("destroyed"\)\), bbl::ir::Value\(std::string\(""\)\)\}\)\)\); \}\); registration->on_recovered = bbl::js::make_closure\(.+\); registration->on_failed = bbl::js::make_closure\(.+bbl::ir::make_error\("Error", argument0\)\)\); \}\); return registration; \}\(\)/,
     );
     assert.match(cpp, /bbl::force_device_loss\(/);
     assert(manifest.features.includes("engine:device-recovery"));
@@ -3107,7 +3107,7 @@ main().catch(console.error);
             ),
             { fileName: "device-recovery-ignored.ts" },
         ).cpp,
-        /registration->on_failed = \[program = bbl::ir::ProgramCallback<>\{.+\}\]\(const std::string&\) \{ program\(\); \};/,
+        /registration->on_failed = bbl::js::make_closure\(.+const std::string&/,
     );
     assert.throws(
         () =>
@@ -3277,12 +3277,12 @@ main().catch(console.error);
     assert.ok(call, cpp);
     assert.match(
         call,
-        /^static_cast<void>\(\[&\]\(\) \{ const bbl::ir::Value (t\d+) = f\d+_tint\(0\.5\); return bbl::add_billboard_sprite_index\(/,
+        /^static_cast<void>\(\[&\]\(\) \{ const bbl::js::Array<double> (t\d+) = f\d+_tint\(0\.5\); return bbl::add_billboard_sprite_index\(/,
     );
-    const tuple = /const bbl::ir::Value (t\d+)/.exec(call)![1]!;
+    const tuple = /const bbl::js::Array<double> (t\d+)/.exec(call)![1]!;
     assert.ok(
         call.includes(
-            `bbl::Vec4d{${[0, 1, 2, 3].map((lane) => `bbl::ir::tuple_number(${tuple}, ${lane})`).join(", ")}}`,
+            `bbl::Vec4d{${[0, 1, 2, 3].map((lane) => `(${tuple}.size() > ${lane}u ? ${tuple}[${lane}u] : std::numeric_limits<double>::quiet_NaN())`).join(", ")}}`,
         ),
         call,
     );
@@ -3298,7 +3298,7 @@ main().catch(console.error);
         ordered,
         /\[&\]\(\) \{ const auto t\d+ = [^;]*f\d+_next\(\)[^;]*; const auto t\d+ = f\d+_tint\(0\.5\);/,
     );
-    // A frame the run reads off a record is unboxed as a number.
+    // A frame the run reads off a parsed JSON record is read as a number.
     const read = compileIrSource(
         source(
             '{ position: [0, 0, 0], sizeWorld: [1, 1], frame: (JSON.parse("{\\"frame\\": 3}") as { frame: number }).frame }',
@@ -3307,7 +3307,7 @@ main().catch(console.error);
     ).cpp;
     assert.match(
         read,
-        /bbl::add_billboard_sprite_index\([^\n]*bbl::ir::unbox<double>\(bbl::ir::get\(/,
+        /bbl::add_billboard_sprite_index\([^\n]*bbl::ir::unbox<double>\(bbl::ir::from_json\(bbl::js::json_parse\(/,
     );
 });
 
@@ -3805,7 +3805,7 @@ main().catch(console.error);
     // An object's fields by name, a tuple's by element, a literal's elements.
     assert.match(
         cpp,
-        /bbl::create_arc_rotate_camera\(\w+, 0\.0, 1\.0, 5\.0, bbl::Vec3d\{bbl::ir::to_number\(bbl::ir::get\(\w+\.ref\("TARGET"\), "x", cache_\d+\)\), /,
+        /bbl::create_arc_rotate_camera\(\w+, 0\.0, 1\.0, 5\.0, bbl::Vec3d\{\w+\.ref\("TARGET"\)->f0_x, /,
     );
     assert.match(
         cpp,
@@ -5496,7 +5496,7 @@ main().catch(console.error);
     );
     assert.match(
         cpp,
-        /bbl::attach_control\(\w+, \w+, \w+, bbl::CameraControlOptions\{\[predicate = bbl::ir::predicate_callback\(.+\)\]\(const bbl::PlatformMouseEvent&\) \{ return static_cast<bool>\(predicate\(\)\); \}, bbl::ir::predicate_callback\(.+\), \{\}\}\)/,
+        /bbl::attach_control\(\w+, \w+, \w+, bbl::CameraControlOptions\{\[predicate = bbl::js::make_closure\(.+\)\]\(const bbl::PlatformMouseEvent&\) \{ return static_cast<bool>\(predicate\(\)\); \}, bbl::js::make_closure\(.+\), \{\}\}\)/,
     );
     assert.match(
         cpp,
@@ -5533,7 +5533,7 @@ main().catch(console.error);
             ),
             { fileName: "deferral-event.ts" },
         ).cpp,
-        /bbl::CameraControlOptions\{bbl::ir::event_predicate<bbl::PlatformMouseEvent>\(.+, \[\]\(const bbl::PlatformMouseEvent& event\) \{ static const bbl::ir::Shape& shape = bbl::ir::Shape::literal\(\{"button"\}\); return bbl::ir::make_object\(shape, \{\(event\.has_mouse_payload\(\) \? bbl::ir::Value\(event\.button\) : bbl::ir::Value\(\)\)\}\); \}\), \{\}, \{\}\}/,
+        /bbl::CameraControlOptions\{bbl::ir::native_event_predicate<bbl::PlatformMouseEvent>\(bbl::js::make_closure\(.+\), \[\]\(const bbl::PlatformMouseEvent& event\) \{ static const bbl::ir::Shape& shape = bbl::ir::Shape::literal\(\{"button"\}\); return bbl::ir::make_object\(shape, \{\(event\.has_mouse_payload\(\) \? bbl::ir::Value\(event\.button\) : bbl::ir::Value\(\)\)\}\); \}\), \{\}, \{\}\}/,
     );
     for (const [deferrals, message] of [
         [
@@ -5601,7 +5601,7 @@ test("builds a navmesh, queries it and drives a crowd agent, its answers the pro
     assert.match(cpp, /bbl::upstream::create_navigation_plugin\(\)/);
     assert.match(
         cpp,
-        /bbl::upstream::create_nav_mesh\(\w+, \w+, std::vector<bbl::MeshHandle>\{[^}]+\}, \[&\] \{ bbl::pal::NavMeshBuildParams parameters\{\}; parameters\.cs = 0\.2; parameters\.ch = 0\.2; parameters\.max_obstacles = 0\.0; return parameters; \}\(\)\)/,
+        /bbl::upstream::create_nav_mesh\(\w+, \w+, bbl::ir::engine_handles<bbl::MeshHandle>\(bbl::js::Array<bbl::MeshHandle>\{[^}]+\}\), \[&\] \{ bbl::pal::NavMeshBuildParams parameters\{\}; parameters\.cs = 0\.2; parameters\.ch = 0\.2; parameters\.max_obstacles = 0\.0; return parameters; \}\(\)\)/,
     );
     assert.match(
         cpp,
@@ -7367,7 +7367,7 @@ main().catch(console.error);
     // The fill is the container's packaged preorder walk, in the loop's place.
     assert.match(
         cpp,
-        /static_cast<void>\(bbl::ir::array_push\(\w+, bbl::ir::collect\(bbl::ir::engine_array\(bbl::asset_mesh_walk\(\w+, \w+, 0\)\)\)\)\);/,
+        /\[&\]\(auto _bbl_dst\) \{ for \(const auto _bbl_m : bbl::asset_mesh_walk\(\w+, \w+, 0\)\) _bbl_dst\.push_back\(_bbl_m\); \}\(\w+\);/,
     );
     assert.deepEqual(
         manifest.assets?.find((each) => each.kind === "gltf")?.meshWalks,
@@ -7381,7 +7381,7 @@ main().catch(console.error);
     );
     assert.match(
         cpp,
-        /bbl::set_mesh_material\(\w+, bbl::ir::unbox_engine<bbl::MeshHandle>\(bbl::ir::element\(\w+, 0\.0\), "a mesh"\), /,
+        /bbl::set_mesh_material\(\w+, bbl::ir::unbox_engine<bbl::MeshHandle>\(bbl::ir::native_element\(\w+, 0\.0\), "a mesh"\), /,
     );
     assert.ok(manifest.features.includes("scene:node-transforms"));
     // A helper's fill over each of two containers: a mesh of no one walk,
@@ -7886,12 +7886,12 @@ main().catch(console.error);
     );
     assert.match(
         cpp,
-        /bbl::upstream::on_physics_collision\(\w+, bbl::ir::event_callback<bbl::upstream::PhysicsCollisionInfo>\(.+, \[\]\(const bbl::upstream::PhysicsCollisionInfo& record\) \{ return bbl::ir::make_object\(\[\]\(\) -> const bbl::ir::Shape& \{ static const bbl::ir::Shape& shape = bbl::ir::Shape::literal\(\{"type", "point"/,
+        /bbl::upstream::on_physics_collision\(\w+, bbl::ir::native_event_callback<bbl::upstream::PhysicsCollisionInfo>\(bbl::js::make_closure\(.+\), \[\]\(const bbl::upstream::PhysicsCollisionInfo& record\) \{ return bbl::ir::make_object\(\[\]\(\) -> const bbl::ir::Shape& \{ static const bbl::ir::Shape& shape = bbl::ir::Shape::literal\(\{"type", "point"/,
     );
     // A trigger's record is its type alone (`PHYSICS_EVENT_INFO`).
     assert.match(
         cpp,
-        /bbl::upstream::on_physics_trigger\(\w+, bbl::ir::event_callback<bbl::upstream::PhysicsTriggerInfo>\(.+, \[\]\(const bbl::upstream::PhysicsTriggerInfo& record\) \{ return bbl::ir::make_object\(\[\]\(\) -> const bbl::ir::Shape& \{ static const bbl::ir::Shape& shape = bbl::ir::Shape::literal\(\{"type"\}\); return shape; \}\(\), \{bbl::ir::box\(std::string\(bbl::upstream::physics_trigger_type_name\(record\.type\)\)\)\}\)/,
+        /bbl::upstream::on_physics_trigger\(\w+, bbl::ir::native_event_callback<bbl::upstream::PhysicsTriggerInfo>\(bbl::js::make_closure\(.+\), \[\]\(const bbl::upstream::PhysicsTriggerInfo& record\) \{ return bbl::ir::make_object\(\[\]\(\) -> const bbl::ir::Shape& \{ static const bbl::ir::Shape& shape = bbl::ir::Shape::literal\(\{"type"\}\); return shape; \}\(\), \{bbl::ir::box\(std::string\(bbl::upstream::physics_trigger_type_name\(record\.type\)\)\)\}\)/,
     );
     assert.ok(manifest.features.includes("physics:trigger"));
 });
@@ -10118,7 +10118,7 @@ main().catch(console.error);
             source("createAnimationManager({ engine, onUpdate: () => {} });"),
             { fileName: "managed-groups.ts" },
         ).cpp,
-        /bbl::create_animation_manager\([^;]*\.on_update = \[program = bbl::ir::ProgramCallback<>/,
+        /bbl::create_animation_manager\([^;]*\.on_update = bbl::js::make_closure\(/,
     );
 });
 
@@ -10756,7 +10756,7 @@ main().catch(console.error);
     for (const pattern of [
         /bbl::set_light_rotation_quaternion\(\w+, \w+, bbl::Vec4\{/,
         // The chosen array bound once, read channel by channel.
-        /const bbl::ir::Value (pbr_props_\d+_baseColorFactor_value) = \[&\]\(\) -> bbl::ir::Value \{ if \(l\d+_tinted\) return [^;]*; return [^;]*; \}\(\); const double pbr_props_\d+_baseColorFactor_0 = bbl::ir::to_number\(bbl::ir::element\(\1, 0\.0\)\);/,
+        /const auto (pbr_props_\d+_baseColorFactor_value) = \[&\]\(const bbl::js::Array<double>& t\d+\) \{[^}]+\}\(\(l\d+_tinted \? bbl::js::Array<double>\{[^}]+\} : bbl::js::Array<double>\{[^}]+\}\)\); const double pbr_props_\d+_baseColorFactor_0 = \1\[0\];/,
         // A metallic factor the run chooses, bound from its field.
         /const double (pbr_props_\d+_metallicFactor) = [^;]*;[^\n]*static_cast<float>\(\1\)/,
     ])
@@ -12594,7 +12594,7 @@ void main();
     );
     assert.match(
         cpp,
-        /bbl::create_engine\(bbl::EngineOptions\{[^}]*, 0, std::numeric_limits<double>::infinity\(\), \[&\]\(const bbl::ir::Value& t\d+\) \{ return std::vector<std::pair<std::string, double>>\{\{"maxBufferSize", bbl::ir::to_number\(bbl::ir::get\(t\d+, "maxBufferSize"[^}]*\}, \{"maxStorageBufferBindingSize", /,
+        /bbl::create_engine\(bbl::EngineOptions\{[^}]*, 0, std::numeric_limits<double>::infinity\(\), \[&\]\(const auto& t\d+\) \{ return std::vector<std::pair<std::string, double>>\{\{"maxBufferSize", bbl::ir::to_number\(t\d+->f0_maxBufferSize\)[^}]*\}, \{"maxStorageBufferBindingSize", /,
     );
 });
 
@@ -13167,7 +13167,7 @@ main().catch(console.error);
     );
     const callbacks = cpp
         .split("\n")
-        .filter((line) => line.includes("bbl::ir::frame_callback("));
+        .filter((line) => line.includes("bbl::on_before_render("));
     assert.equal(callbacks.length, 3, cpp);
     // A helper returning another value on some path names no one callback.
     assert.throws(
@@ -13248,7 +13248,7 @@ test("spells a mesh's visibility, and a scene disposal callback", () => {
     ).cpp;
     assert.match(
         disposed,
-        /bbl::on_scene_dispose\(\w+, bbl::ir::void_callback\(/,
+        /bbl::on_scene_dispose\(\w+, bbl::js::make_closure\(/,
     );
 });
 
@@ -14421,7 +14421,7 @@ main().catch(console.error);
     );
     assert.match(
         cpp,
-        /const bbl::ir::Value (\w+) = [^;]*turn[^;]*;[\s\S]*bbl::ir::tuple_number\(\1, 0\)[\s\S]*bbl::ir::tuple_number\(\1, 3\)/,
+        /const bbl::js::Array<double> (\w+) = [^;]*turn[^;]*;[\s\S]*\1\[0u\][\s\S]*\1\[3u\]/,
     );
 });
 
@@ -14555,7 +14555,7 @@ test("copies the geometry textures an array holds, each element read as the text
     // as the value it holds, a render texture either way.
     assert.match(
         cpp,
-        /bbl::CopyTaskOptions\{"tile", bbl::ir::unbox_engine_widened<bbl::RenderTextureRef, bbl::RenderTargetHandle>\(bbl::ir::element\(/,
+        /bbl::CopyTaskOptions\{"tile", bbl::ir::unbox_engine_widened<bbl::RenderTextureRef, bbl::RenderTargetHandle>\(bbl::ir::native_element\(/,
     );
 });
 
@@ -15219,7 +15219,7 @@ console.log(getSprite2DHandleIndex(sprite), state.enabled);
         /bbl::upstream::update_sprite_animation_manager\(/,
         /bbl::sprite_2d_handle_index\(/,
         // The renderer's own hook list, its push the hook's installation.
-        /bbl::sprite_renderer_before_update\([^;]*, bbl::ir::frame_callback\(/,
+        /bbl::sprite_renderer_before_update\([^;]*, bbl::js::make_closure\(/,
     ])
         assert.match(cpp, spelled);
     for (const feature of ["sprite:2d", "sprite:2d-y-sort", "sprite:animation"])
@@ -15493,7 +15493,7 @@ await startEngine(engine);
     // yaw omitted: pitch, radius and center present.
     assert.match(
         cpp,
-        /bbl::set_geospatial_orientation\(.*, 14u, 0\.0, 0\.7, 2000\.0, bbl::Vec3d\{bbl::ir::to_number\(bbl::ir::get\(/,
+        /bbl::set_geospatial_orientation\(.*, 14u, 0\.0, 0\.7, 2000\.0, bbl::Vec3d\{t\d+->f0_x, /,
     );
     assert.match(
         cpp,
@@ -16021,7 +16021,7 @@ removeFromScene(scene, meshes[0]!);`,
     );
     assert.match(
         unknown.cpp,
-        /bbl::remove_from_scene\([^;]*, bbl::ir::unbox_engine<bbl::MeshHandle>\(bbl::ir::element\([^;]*, 0\.0\), "a mesh"\)\)/,
+        /bbl::remove_from_scene\([^;]*, bbl::ir::unbox_engine<bbl::MeshHandle>\(bbl::ir::native_element\([^;]*, 0\.0\), "a mesh"\)\)/,
     );
 });
 
@@ -16635,7 +16635,7 @@ test("runs a frame-graph context's tasks, its update called each frame", (t) => 
     assert.match(cpp, /#include <bblite\/ir_frame_graph_context\.hpp>/);
     assert.match(
         cpp,
-        /bbl::on_frame_graph_update\(\*context, \[program = bbl::ir::ProgramCallback<bbl::ir::Value>\{/,
+        /bbl::on_frame_graph_update\(\*context, bbl::js::make_closure\(/,
     );
     assert.match(cpp, /bbl::ir::held_frame_graph_context\(/);
     // Its tasks are its own: no scene's default render task.
@@ -17662,7 +17662,7 @@ main().catch(console.error);
     );
     for (const pattern of [
         /bbl::character::create_physics_character_controller\([^;]*bbl::character::options\(bbl::js::Nullable<double>\{1\.8\}, bbl::js::Nullable<double>\{0\.4\}\)\)/,
-        /->onTriggerCollisionObservable\.add\(bbl::ir::event_callback<bbl::character::CharacterCollisionEvent>\(/,
+        /->onTriggerCollisionObservable\.add\(bbl::ir::native_event_callback<bbl::character::CharacterCollisionEvent>\(bbl::js::make_closure\(/,
         /\(\*record\.impulsePosition\)\.x/,
         /bbl::upstream::physics_body_node\(/,
         /\.position\.x/,
@@ -18446,7 +18446,7 @@ test("typedArray engine operand unwraps optional native typed arrays from array 
     const { cpp } = compileIrSource(
         COMPUTE_PROGRAM("samples").replace(
             'setComputeUniformVector(writer, "tint", new Float32Array([1, 0.5, 0.25, 1]));',
-            'const raw = new Float32Array(8); const views = [new Float32Array(raw.buffer, 0, 4), new Float32Array(raw.buffer, 16, 4)] as const; setComputeUniformVector(writer, "tint", views[0]);',
+            'const raw = new Float32Array(8); const views = [new Float32Array(raw.buffer, 0, 4), new Float32Array(raw.buffer, 16, 4)]; const idx = Math.random() > 2 ? 1 : 0; setComputeUniformVector(writer, "tint", views[idx]!);',
         ),
         { fileName: "optional-native-typed-array-operand.ts" },
     );

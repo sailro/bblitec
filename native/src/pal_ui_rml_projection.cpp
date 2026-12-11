@@ -336,6 +336,12 @@ void UiRmlRuntime::project_markup_styles(Rml::Element& parent) {
     }
 }
 
+bool UiRmlRuntime::has_pointer_listeners(UiElementHandle handle,
+                                         const UiElementRecord& record) const {
+    return !record.click_callbacks.empty() || !record.event_callbacks.empty() ||
+           (engine.dom_input && engine.dom_input->pointer_elements.contains(handle.value));
+}
+
 void UiRmlRuntime::append_element(Rml::Element& parent, UiElementHandle handle) {
     UiProjectionScope projection_scope(projecting);
     invalidate_gradient_text();
@@ -433,8 +439,7 @@ void UiRmlRuntime::append_element(Rml::Element& parent, UiElementHandle handle) 
     projected.style_property_order = record.style_property_order;
     projected.parent = record.parent;
     projected.child_order = record.children;
-    projected.had_pointer_listeners =
-        !record.click_callbacks.empty() || !record.event_callbacks.empty();
+    projected.had_pointer_listeners = has_pointer_listeners(handle, record);
     attach_listeners(projected, handle);
     if (record.svg_namespace) {
         sync_svg_element(handle, *raw, true);
@@ -713,10 +718,9 @@ bool UiRmlRuntime::update_element(UiElementHandle handle, bool force_style_reche
     const bool inner_rml_changed = projected.inner_rml != record.inner_rml;
     const bool markup_content_changed =
         projected.markup_content_overridden != record.markup_content_overridden;
-    const bool has_pointer_listeners =
-        !record.click_callbacks.empty() || !record.event_callbacks.empty();
+    const bool pointer_listeners = has_pointer_listeners(handle, record);
     bool listeners_changed =
-        projected.had_pointer_listeners != has_pointer_listeners ||
+        projected.had_pointer_listeners != pointer_listeners ||
         (!record.click_callbacks.empty() && !projected.click_listener_attached);
     if (!listeners_changed) {
         for (const auto& [event_type, listeners] : record.event_callbacks) {
@@ -870,8 +874,7 @@ bool UiRmlRuntime::update_element(UiElementHandle handle, bool force_style_reche
     record_animation_property_change(handle, projected, record);
     projected.style_properties = record.style_properties;
     projected.style_property_order = record.style_property_order;
-    projected.had_pointer_listeners =
-        !record.click_callbacks.empty() || !record.event_callbacks.empty();
+    projected.had_pointer_listeners = has_pointer_listeners(handle, record);
 
     if (record.svg_namespace) {
         sync_svg_element(handle, raw, svg_attributes_changed);
@@ -1220,9 +1223,8 @@ bool UiRmlRuntime::sync_inline_updates() {
                                  record.style_properties.contains("pointer-events")) {
             return fail("pointer-events", &record);
         }
-        const bool has_pointer_listeners =
-            !record.click_callbacks.empty() || !record.event_callbacks.empty();
-        if (projected.had_pointer_listeners != has_pointer_listeners)
+        const UiElementHandle handle{index, record.generation};
+        if (projected.had_pointer_listeners != has_pointer_listeners(handle, record))
             return fail("pointer-listeners", &record);
         if (!record.click_callbacks.empty() && !projected.click_listener_attached)
             return fail("new-click-listener", &record);
@@ -1232,7 +1234,6 @@ bool UiRmlRuntime::sync_inline_updates() {
                 return fail("new-event-listener", &record);
         }
         const bool text_changed = projected.text != record.text;
-        const UiElementHandle handle{index, record.generation};
         const bool checked_changed =
             record.tag == "input" &&
             projected.element->HasAttribute("checked") != ui_get_checked(engine, handle);

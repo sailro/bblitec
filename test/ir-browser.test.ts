@@ -26,7 +26,7 @@ requestAnimationFrame(() => console.log("frame"));
 `,
         { fileName: "animation-frame-page.ts" },
     );
-    assert.match(cpp, /bbl::ir::request_animation_frame\(/);
+    assert.match(cpp, /bbl::ir::request_animation_frame_callback\(/);
     assert.match(cpp, /bbl::ir::cancel_animation_frame\(/);
 });
 
@@ -202,7 +202,7 @@ test("calls a pointer listener reading its event with a record of the members it
         { fileName: "dom-event-reading.ts" },
     );
     for (const pattern of [
-        /bbl::ir::event_reading_listener<bbl::PlatformMouseEvent>\(listener, \[\]\(const bbl::PlatformMouseEvent& event\) \{ static const bbl::ir::Shape& shape = bbl::ir::Shape::literal\(\{"clientX", "pointerId", "shiftKey", "preventDefault"\}\);/,
+        /bbl::ir::native_event_reading_listener<bbl::PlatformMouseEvent>\(bbl::js::make_closure\(.+?\), \[\]\(const bbl::PlatformMouseEvent& event\) \{ static const bbl::ir::Shape& shape = bbl::ir::Shape::literal\(\{"clientX", "pointerId", "shiftKey", "preventDefault"\}\);/,
         // A member another payload's event lacks reads undefined.
         /\(event\.has_mouse_payload\(\) \? bbl::ir::Value\(event\.client_x\) : bbl::ir::Value\(\)\), \(event\.payload_kind == bbl::DomInputEventKind::Pointer \? bbl::ir::Value\(event\.pointer_id\) : bbl::ir::Value\(\)\), \(event\.has_mouse_payload\(\) \? bbl::ir::Value\(event\.shift_key\) : bbl::ir::Value\(\)\), bbl::ir::event_method\(event, \+\[\]\(const bbl::PlatformMouseEvent& dispatched\) \{ dispatched\.prevent_default\(\); \}\)/,
         /bbl::ir::call_event_method\([^;]*"preventDefault"\)/,
@@ -365,7 +365,7 @@ test("calls a keyboard or touch listener reading its event with its record, and 
     );
     assert.match(
         cpp,
-        /bbl::ir::event_reading_listener<bbl::PlatformKeyboardEvent>\(listener, \[\]\(const bbl::PlatformKeyboardEvent& event\) \{ static const bbl::ir::Shape& shape = bbl::ir::Shape::literal\(\{"key", "location", "repeat", "preventDefault"\}\); return bbl::ir::make_object\(shape, \{bbl::ir::Value\(event\.key\), bbl::ir::Value\(static_cast<double>\(event\.location\)\), bbl::ir::Value\(event\.repeat\), bbl::ir::event_method\(event, \+\[\]\(const bbl::PlatformKeyboardEvent& dispatched\) \{ dispatched\.prevent_default\(\); \}\)\}\); \}\)/,
+        /bbl::ir::native_event_reading_listener<bbl::PlatformKeyboardEvent>\(bbl::js::make_closure\(.+?\), \[\]\(const bbl::PlatformKeyboardEvent& event\) \{ static const bbl::ir::Shape& shape = bbl::ir::Shape::literal\(\{"key", "location", "repeat", "preventDefault"\}\); return bbl::ir::make_object\(shape, \{bbl::ir::Value\(event\.key\), bbl::ir::Value\(static_cast<double>\(event\.location\)\), bbl::ir::Value\(event\.repeat\), bbl::ir::event_method\(event, \+\[\]\(const bbl::PlatformKeyboardEvent& dispatched\) \{ dispatched\.prevent_default\(\); \}\)\}\); \}\)/,
     );
     // A touch event's list, each Touch a record of its numbers.
     const touch = compileIrSource(
@@ -377,7 +377,7 @@ test("calls a keyboard or touch listener reading its event with its record, and 
     );
     assert.match(
         touch.cpp,
-        /bbl::ir::event_reading_listener<bbl::PlatformTouchEvent>\(listener, \[\]\(const bbl::PlatformTouchEvent& event\) \{ static const bbl::ir::Shape& shape = bbl::ir::Shape::literal\(\{"touches", "shiftKey"\}\); return bbl::ir::make_object\(shape, \{\[&\]\(\) \{ static const bbl::ir::Shape& touch_shape = bbl::ir::Shape::literal\(\{"identifier", "clientX", "clientY", "pageX", "pageY", "screenX", "screenY", "force"\}\); bbl::js::Array<bbl::ir::Value> touches; for \(const auto& touch : bbl::dom_touch_list\(event, bbl::DomTouchListKind::Touches\)\) /,
+        /bbl::ir::native_event_reading_listener<bbl::PlatformTouchEvent>\(bbl::js::make_closure\(.+?\), \[\]\(const bbl::PlatformTouchEvent& event\) \{ static const bbl::ir::Shape& shape = bbl::ir::Shape::literal\(\{"touches", "shiftKey"\}\); return bbl::ir::make_object\(shape, \{\[&\]\(\) \{ static const bbl::ir::Shape& touch_shape = bbl::ir::Shape::literal\(\{"identifier", "clientX", "clientY", "pageX", "pageY", "screenX", "screenY", "force"\}\); bbl::js::Array<bbl::ir::Value> touches; for \(const auto& touch : bbl::dom_touch_list\(event, bbl::DomTouchListKind::Touches\)\) /,
     );
     buildIrNative(
         t,
@@ -493,7 +493,7 @@ test("calls localStorage's methods, a missing key reading null", () => {
     assert.ok(manifest.features.includes("storage:local"));
 });
 
-test("reads an element's layout extents, a canvas's client box its window element's", () => {
+test("reads an element's layout extents, a created canvas's client box its UI rect", () => {
     const { cpp } = compileIrSource(
         engineProgram(`    const panel = document.createElement("div");
     const pad = document.createElement("canvas");
@@ -503,7 +503,7 @@ test("reads an element's layout extents, a canvas's client box its window elemen
     for (const pattern of [
         /std::round\(bbl::ui_get_client_rect\([^;]*panel[^;]*\)\.unzoomed\(\)\.offset_width\)/,
         /std::round\(bbl::ui_get_client_rect\([^;]*panel[^;]*\)\.unzoomed\(\)\.height\)/,
-        /bbl::pal::window_element_size\([^;]*pad[^;]*\)\.width/,
+        /std::round\(bbl::ui_get_client_rect\([^;]*pad[^;]*\)\.unzoomed\(\)\.width\)/,
     ])
         assert.match(cpp, pattern);
 });
@@ -578,7 +578,7 @@ document.body.append(button);
     );
     for (const pattern of [
         /bbl::ui_clear_style_rules\([\w:]+\(\), \w+sheet[^;]*\); bbl::ui_add_class_style\([\w:]+\(\), \w+sheet[^;]*, "toggle", "color:#102030;"\);/,
-        /bbl::on_dom_pointer\([\w:]+\(\), bbl::DomEventTarget::node\(element\.value\), "click", bbl::ir::listener_identity\(listener\), bbl::ir::event_listener<std::remove_cvref_t<const bbl::PlatformMouseEvent&>>\(listener\), false, false, /,
+        /bbl::on_dom_pointer\([\w:]+\(\), bbl::DomEventTarget::node\(element\.value\), "click", listener_id, bbl::js::make_closure\(.+?\), false, false, /,
     ])
         assert.match(cpp, pattern);
     for (const [body, message] of [
@@ -810,7 +810,7 @@ test("stores a value's ToString to an element's DOMString property", () => {
     label.className = parts[1]!;`),
         { fileName: "dom-tostring.ts" },
     );
-    assert.match(cpp, /bbl::ir::to_string\(/);
+    assert.match(cpp, /bbl::ir::variant_to_string\(/);
 });
 
 test("stores null and undefined to textContent, a nullable DOMString, as empty text", () => {
@@ -1024,7 +1024,7 @@ window.setTimeout(() => console.log("ran"), 0);
 `,
         { fileName: "window-timers.ts" },
     );
-    assert.match(cpp, /bbl::ir::set_timer\(/);
+    assert.match(cpp, /bbl::ir::set_timer_callback\(/);
     return t.test("runs natively", { skip: !native }, () => {
         runGeneratedProgram(native!, "ir-browser/window-timers", cpp, {
             expectedOutput: "ran\n",

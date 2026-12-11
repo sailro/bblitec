@@ -1335,8 +1335,13 @@ struct PropertyCache {
     /** 0 for shared shapes (matched by pointer); non-zero monotonic version for dictionary reads. */
     std::uint64_t version = 0;
 
-    [[nodiscard]] bool matches_read(const Shape* current) const noexcept {
-        return next == nullptr && (version == 0 ? current == shape : current->version() == version);
+    [[nodiscard]] bool matches_read(const Shape* current, std::string_view key) const noexcept {
+        if (next != nullptr)
+            return false;
+        if (version == 0)
+            return current == shape;
+        return current->version() == version && slot < current->properties().size() &&
+               current->properties()[slot].key == key;
     }
 
     [[nodiscard]] bool matches_write(const Shape* current) const noexcept {
@@ -3009,7 +3014,7 @@ inline std::map<std::size_t, Value>& function_properties() {
 [[nodiscard]] inline Value get(const Value& object, std::string_view key, PropertyCache& cache) {
     if (const auto* reference = object.get_if<ObjectRef>()) {
         const Object& target = **reference;
-        if (cache.matches_read(target.shape))
+        if (cache.matches_read(target.shape, key))
             return target.slots[cache.slot];
         if (target.internal.index() != 0)
             if (auto answered = detail::internal_get(target, key))
@@ -3148,7 +3153,7 @@ inline std::map<std::size_t, Value>& function_properties() {
                                          PropertyCache& cache, Value&& holder = Value()) {
     if (const auto* reference = object.get_if<ObjectRef>()) {
         const Object& target = **reference;
-        if (cache.matches_read(target.shape))
+        if (cache.matches_read(target.shape, key))
             return target.slots[cache.slot];
     }
     holder = get(object, key, cache);

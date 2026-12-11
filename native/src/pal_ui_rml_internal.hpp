@@ -1573,6 +1573,7 @@ struct UiRmlRuntime {
 
     void sync_projected_root_order();
 
+    bool has_pointer_listeners(UiElementHandle handle, const UiElementRecord& record) const;
     bool update_element(UiElementHandle handle, bool force_style_recheck = true);
 
     /**

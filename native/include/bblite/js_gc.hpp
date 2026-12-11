@@ -26,7 +26,7 @@
 
 namespace bbl::js {
 
-#if defined(BBLITE_SEPARATE_RUNTIME_UNITS)
+#if BBLITE_SEPARATE_RUNTIME_UNITS
 #define BBLITE_GC_INLINE
 #else
 #define BBLITE_GC_INLINE inline

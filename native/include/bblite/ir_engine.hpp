@@ -50,7 +50,7 @@ inline void add_to_scene(Scene&, CameraHandle) {}
 
 namespace bbl::ir {
 
-#if defined(BBLITE_SEPARATE_RUNTIME_UNITS)
+#if BBLITE_SEPARATE_RUNTIME_UNITS
 #define BBLITE_IR_ENGINE_INLINE
 #else
 #define BBLITE_IR_ENGINE_INLINE inline
@@ -1356,6 +1356,6 @@ inline void set_mesh_parent_value(Engine& engine, MeshHandle mesh, const Value& 
 
 } // namespace bbl
 
-#if !defined(BBLITE_SEPARATE_RUNTIME_UNITS)
+#if !BBLITE_SEPARATE_RUNTIME_UNITS
 #include <bblite/detail/ir_engine_reads_impl.inl>
 #endif

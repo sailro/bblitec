@@ -311,6 +311,7 @@ const nativeFixtureBuildOptions: ReadonlyMap<string, string> = new Map([
     ["BBLITE_VISUAL_CAPTURE", "1"],
     ["BBLITE_AUDIO_CAPTURE", "0"],
     ["BBLITE_CHECKED_HANDLES", "0"],
+    ["BBLITE_SEPARATE_RUNTIME_UNITS", "0"],
     ["BBLITE_HAS_SDL_GPU", "0"],
     ["BBLITE_HAS_DAWN", "0"],
     ["BBLITE_DAWN_DXC", "0"],

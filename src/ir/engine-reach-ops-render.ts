@@ -1588,14 +1588,16 @@ export function reachRenderOperation(
                                 samples,
                             );
                         const field = at(1).field?.("defaultRenderTask");
-                        const boxedOptions = at(1).boxed?.();
                         const runtimeChoice =
                             field?.boolean?.() ??
-                            (boxedOptions
-                                ? `[&](const bbl::ir::Value& bbl_opts) { if (bbl::ir::is_nullish(bbl_opts)) return true; bbl::ir::PropertyCache bbl_cache; const auto bbl_v = bbl::ir::get(bbl_opts, "defaultRenderTask", bbl_cache); const auto* bbl_b = bbl_v.get_if<bool>(); return !(bbl_b && !*bbl_b); }(${boxedOptions})`
-                                : at(1).fail(
-                                      "createSceneContext's defaultRenderTask is not spelled.",
-                                  ));
+                            (() => {
+                                const boxedOptions = at(1).boxed?.();
+                                return boxedOptions
+                                    ? `[&](const bbl::ir::Value& bbl_opts) { if (bbl::ir::is_nullish(bbl_opts)) return true; bbl::ir::PropertyCache bbl_cache; const auto bbl_v = bbl::ir::get(bbl_opts, "defaultRenderTask", bbl_cache); const auto* bbl_b = bbl_v.get_if<bool>(); return !(bbl_b && !*bbl_b); }(${boxedOptions})`
+                                    : at(1).fail(
+                                          "createSceneContext's defaultRenderTask is not spelled.",
+                                      );
+                            })();
                         return sceneContextCreationCpp(
                             creation,
                             { cpp: runtimeChoice },
