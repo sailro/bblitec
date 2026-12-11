@@ -500,3 +500,57 @@ console.log(got ? got.count : 0, ranges.has(mesh));
     assert.match(emitted.cpp, /bbl::ir::native_weak_map_set\(/);
     assert.match(emitted.cpp, /bbl::ir::weak_key_identity\(/);
 });
+
+test("closed-set interface method dispatch keeps native struct arguments unboxed and avoids class-this pollution", () => {
+    const fileName = resolve("ir-storage-closed-interface-dispatch.ts");
+    const source = `interface SimState {
+    xs: Float32Array;
+    count: number;
+}
+interface Driver {
+    step(state: SimState, dt: number): number;
+}
+class RealDriver implements Driver {
+    accum = 0;
+    step(state: SimState, dt: number): number {
+        this.accum += dt;
+        state.xs[0] = (state.xs[0] ?? 0) + this.accum;
+        state.count += 1;
+        return this.accum;
+    }
+}
+const mockDriver: Driver = {
+    step(state: SimState, dt: number): number {
+        state.xs[0] = (state.xs[0] ?? 0) + dt * 2;
+        state.count += 1;
+        return dt * 2;
+    },
+};
+function runAll(drivers: Driver[], state: SimState, dt: number): number {
+    let total = 0;
+    for (const driver of drivers) total += driver.step(state, dt);
+    return total;
+}
+const state: SimState = { xs: new Float32Array(2), count: 0 };
+const total = runAll([new RealDriver(), mockDriver], state, 1.5);
+console.log(total, state.xs[0], state.count);
+`;
+    const { program, checker, sourceFile } = createCompilerProgram(
+        source,
+        fileName,
+    );
+    const ir = lowerProgram(program, checker, sourceFile);
+    const storage = analyzeStorage(ir, checker);
+    const stateLocal = ir.functions
+        .flatMap((fn) => fn.locals)
+        .find((local) => local.name === "state");
+    assert.ok(stateLocal, "local state should exist");
+    assert.equal(storage.representation(stateLocal).kind, "struct");
+    const report = storage.report().join("\n");
+    assert.doesNotMatch(report, /reshaped.*accum/);
+    const emitted = compileIrSource(source, { fileName });
+    assert.match(emitted.cpp, /bbl::ir::calls_method\(/);
+    assert.match(emitted.cpp, /bbl::ir::calls_tagged_closure</);
+    assert.match(emitted.cpp, /bbl::js::make_tagged_closure\(/);
+    assert.doesNotMatch(emitted.cpp, /bbl::ir::call_method\(/);
+});

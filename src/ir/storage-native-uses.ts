@@ -6,6 +6,7 @@ import {
     engineCallName,
     type IrCallee,
     type IrClass,
+    type IrClosedMethodTarget,
     type IrExpression,
     type IrFunction,
     type IrLayout,
@@ -81,6 +82,10 @@ export interface NativeUsesContext {
     readonly representation: (value: IrStored) => IrRepresentation;
     readonly nativeClasses: ReadonlySet<IrClass>;
     readonly dynamicFunctions: ReadonlyMap<IrFunction, string>;
+    readonly closedMethodCalls: ReadonlyMap<
+        IrExpression,
+        readonly IrClosedMethodTarget[]
+    >;
     readonly directLocal: (value: IrExpression & { kind: "call" }) => boolean;
     readonly readsThis: (fn: IrFunction) => boolean;
     readonly isCandidate: (value: Allocation) => boolean;
@@ -117,6 +122,7 @@ export function checkNativeUses(context: NativeUsesContext): NativeUsesResult {
         representation,
         nativeClasses,
         dynamicFunctions,
+        closedMethodCalls,
         directLocal,
         readsThis,
         isCandidate,
@@ -792,21 +798,26 @@ export function checkNativeUses(context: NativeUsesContext): NativeUsesResult {
                                             ? nativeWeakMapMethod(name)
                                             : nativeMapMethod(name))),
                             );
-                            // What a native class's method or a native
-                            // map takes stays native while they do.
+                            // What a native class's method, a native map, or
+                            // a closed-set interface method takes stays native
+                            // while they do.
                             const receivers = holds(value.callee.receiver);
                             if (
-                                receivers.length > 0 &&
-                                (receivers.every(isMapSite) ||
-                                    receivers.every(
-                                        (each) =>
-                                            isLayout(each) &&
-                                            each.class?.methods.get(name) !==
-                                                undefined &&
-                                            plain(
-                                                each.class.methods.get(name)!,
-                                            ),
-                                    ))
+                                closedMethodCalls.has(value) ||
+                                (receivers.length > 0 &&
+                                    (receivers.every(isMapSite) ||
+                                        receivers.every(
+                                            (each) =>
+                                                isLayout(each) &&
+                                                each.class?.methods.get(
+                                                    name,
+                                                ) !== undefined &&
+                                                plain(
+                                                    each.class.methods.get(
+                                                        name,
+                                                    )!,
+                                                ),
+                                        )))
                             )
                                 value.arguments.forEach((argument) => {
                                     if (!argument.spread) use(argument.value);

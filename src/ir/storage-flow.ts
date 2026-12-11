@@ -1185,14 +1185,16 @@ export function buildStorageFlow(
                 const object = expression(target.receiver, fn);
                 rule(object, (allocation) => {
                     if (!isLayout(allocation)) return;
+                    const self = new FlowNode();
+                    add(self, allocation);
                     const found = classMethod(allocation.class, target.name);
                     if (found) {
-                        call(found, args, result, object);
+                        call(found, args, result, self);
                         return;
                     }
                     // A field holding a function, called as a method.
                     rule(field(allocation, target.name), (held) => {
-                        if (isFunction(held)) call(held, args, result, object);
+                        if (isFunction(held)) call(held, args, result, self);
                     });
                 });
                 return;

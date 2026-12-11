@@ -56,10 +56,24 @@ template <typename Environment, typename Invoke> struct Closure {
     void gc_trace(const TraceVisitor& visitor) const { visitor(environment); }
 };
 
+/** A compiler-described closure tagged with a compile-time dispatch identity. */
+template <typename Environment, typename Invoke> struct TaggedClosure {
+    const void* tag = nullptr;
+    Environment environment;
+    Invoke invoke{};
+    template <typename... Args>
+    std::invoke_result_t<Invoke&, Environment&, Args...> operator()(Args&&... args) {
+        return invoke(environment, std::forward<Args>(args)...);
+    }
+    void gc_trace(const TraceVisitor& visitor) const { visitor(environment); }
+};
+
 namespace gc {
 /** A closure owns traced edges only through its environment. */
 template <typename Environment, typename Invoke>
 struct Traceable<Closure<Environment, Invoke>> : Traceable<Environment> {};
+template <typename Environment, typename Invoke>
+struct Traceable<TaggedClosure<Environment, Invoke>> : Traceable<Environment> {};
 } // namespace gc
 
 template <typename Invoke, typename Signature> struct ClosureInvoker;
@@ -89,6 +103,24 @@ template <typename Environment, typename Invoke>
             std::move(environment), &ClosureInvoker<Invoke, decltype(+invoke)>::call};
     } else {
         return Closure<Environment, Invoke>{std::move(environment), std::move(invoke)};
+    }
+}
+
+template <typename Environment, typename Invoke>
+[[nodiscard]] auto make_tagged_closure(const void* tag, Environment environment, Invoke invoke) {
+    static_assert(std::is_empty_v<Invoke> || std::is_function_v<std::remove_pointer_t<Invoke>>,
+                  "Closure invokers must not hide captures.");
+    if constexpr (requires {
+                      requires std::is_empty_v<Invoke>;
+                      requires std::is_trivially_default_constructible_v<Invoke>;
+                      requires std::is_trivially_destructible_v<Invoke>;
+                      requires std::is_pointer_v<decltype(+invoke)>;
+                      requires std::is_function_v<std::remove_pointer_t<decltype(+invoke)>>;
+                  }) {
+        return TaggedClosure<Environment, decltype(+invoke)>{
+            tag, std::move(environment), &ClosureInvoker<Invoke, decltype(+invoke)>::call};
+    } else {
+        return TaggedClosure<Environment, Invoke>{tag, std::move(environment), std::move(invoke)};
     }
 }
 
@@ -124,6 +156,8 @@ template <typename R, typename... Args> class Callback<R(Args...)> {
         virtual R call(Args... args) = 0;
         virtual bool present() const = 0;
         virtual void gc_trace(const TraceVisitor&) const = 0;
+        [[nodiscard]] virtual const void* closure_tag() const noexcept { return nullptr; }
+        [[nodiscard]] virtual void* closure_env() noexcept { return nullptr; }
     };
     template <typename F> struct Callable final : Body {
         explicit Callable(F body) : function(std::move(body)) {}
@@ -144,6 +178,18 @@ template <typename R, typename... Args> class Callback<R(Args...)> {
                 return true;
         }
         void gc_trace(const TraceVisitor& visitor) const override { visitor(function); }
+        [[nodiscard]] const void* closure_tag() const noexcept override {
+            if constexpr (requires { function.tag; })
+                return function.tag;
+            else
+                return nullptr;
+        }
+        [[nodiscard]] void* closure_env() noexcept override {
+            if constexpr (requires { function.environment; })
+                return &function.environment;
+            else
+                return nullptr;
+        }
     };
 
 public:
@@ -190,6 +236,12 @@ public:
     explicit operator bool() const { return body_ && body_->present(); }
     [[nodiscard]] std::size_t identity() const { return identity_; }
     [[nodiscard]] std::weak_ptr<const void> weak_identity() const { return identity_owner_; }
+    template <typename Environment>
+    [[nodiscard]] Environment* tagged_environment(const void* tag) const noexcept {
+        return body_ && body_->closure_tag() == tag
+                   ? static_cast<Environment*>(body_->closure_env())
+                   : nullptr;
+    }
     void gc_trace(const TraceVisitor& visitor) const {
         visitor(body_);
         visitor(recursive_owner_);

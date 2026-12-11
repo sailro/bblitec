@@ -133,6 +133,7 @@ import type {
     IrBlock,
     IrCallee,
     IrClass,
+    IrClosedMethodTarget,
     IrExpression,
     IrField,
     IrFunction,
@@ -1270,6 +1271,11 @@ class ProgramEmitter {
             ...functions.flatMap((fn) =>
                 this.lines(fn, () => [
                     `${this.storage.settled(fn) ? this.coroutineHead(fn) : this.functionHead(fn)};`,
+                    ...(this.storage.closedMethodClosure(fn)
+                        ? [
+                              `inline constexpr char ${this.functionNames.get(fn)!}_tag = 0;`,
+                          ]
+                        : []),
                 ]),
             ),
             ...classes.flatMap((cls) =>
@@ -1761,14 +1767,19 @@ class ProgramEmitter {
         // Phase 8: function, constructor, and dynamic-thunk forward declarations.
         for (const fn of functions) {
             const settled = this.storage.settled(fn);
+            const tagged = this.storage.closedMethodClosure(fn);
+            const fnName = this.functionNames.get(fn)!;
             const lines = this.lines(fn, () => [
                 `${settled ? this.coroutineHead(fn) : this.functionHead(fn)};`,
+                ...(tagged ? [`inline constexpr char ${fnName}_tag = 0;`] : []),
             ]);
             if (lines.length > 0) {
-                const fnName = this.functionNames.get(fn)!;
                 addDecl(
                     8,
-                    [settled ? `${fnName}_async` : fnName],
+                    [
+                        settled ? `${fnName}_async` : fnName,
+                        ...(tagged ? [`${fnName}_tag`] : []),
+                    ],
                     lines.join("\n"),
                 );
             }
@@ -2103,9 +2114,38 @@ class ProgramEmitter {
         return ordered;
     }
 
+    /** Whether a `Held` value can cross the dynamic `bbl::ir::Value` boundary. */
+    private isDynamicBoxable(kind: Held): boolean {
+        if (typeof kind === "string") return kind !== "dataview";
+        if (kind.kind === "handle") return true;
+        if (kind.kind === "optional") return this.isDynamicBoxable(kind.value);
+        return false;
+    }
+
+    /** Whether `fn` takes or returns a native allocation that cannot cross `bbl::ir::Value`. */
+    private hasUnboxableNativeSignature(fn: IrFunction): boolean {
+        return (
+            fn.parameters.some(
+                (parameter) =>
+                    !parameter.rest &&
+                    !this.isDynamicBoxable(this.localHeld(parameter.local)),
+            ) || !this.isDynamicBoxable(held(this.resultRepresentation(fn)))
+        );
+    }
+
     /** The method's entry in its class's table: arguments unboxed, the result boxed. */
     private methodThunk(method: IrFunction): string[] {
         const name = `${this.functionNames.get(method)!}_thunk`;
+        if (
+            this.storage.closedMethodOnly(method) &&
+            this.hasUnboxableNativeSignature(method)
+        ) {
+            return [
+                `inline bbl::ir::Value ${name}(const bbl::ir::Value&, [[maybe_unused]] bbl::js::Array<bbl::ir::Value>) {`,
+                '    throw bbl::ir::Unsupported("Closed-set interface method called dynamically.");',
+                "}",
+            ];
+        }
         const call = `${this.functionNames.get(method)!}(${[
             "self",
             ...this.dynamicArguments(method.parameters, "arguments"),
@@ -9912,13 +9952,28 @@ class ProgramEmitter {
         ];
         const receiver =
             this.withSelf.has(fn) && !this.lexicalThis(fn) ? ["self_"] : [];
-        const call = `${this.functionNames.get(fn)!}(${[
-            ...environment.map((_, index) => `std::get<${index}>(environment)`),
-            ...receiver,
-            ...this.dynamicArguments(fn.parameters, "arguments"),
-        ].join(", ")})`;
+        const fnName = this.functionNames.get(fn)!;
+        const body =
+            this.storage.closedMethodOnly(fn) &&
+            this.hasUnboxableNativeSignature(fn)
+                ? 'throw bbl::ir::Unsupported("Closed-set interface closure called dynamically.");'
+                : `return ${this.convert(
+                      `${fnName}(${[
+                          ...environment.map(
+                              (_, index) => `std::get<${index}>(environment)`,
+                          ),
+                          ...receiver,
+                          ...this.dynamicArguments(fn.parameters, "arguments"),
+                      ].join(", ")})`,
+                      held(this.resultRepresentation(fn)),
+                      "value",
+                      node,
+                  )};`;
+        const makeClosure = this.storage.closedMethodClosure(fn)
+            ? `bbl::js::make_tagged_closure(&${fnName}_tag, std::tuple<${tuple.join(", ")}>{${environment.join(", ")}}, []([[maybe_unused]] auto& environment, [[maybe_unused]] bbl::ir::Value self_, [[maybe_unused]] bbl::js::Array<bbl::ir::Value> arguments) -> bbl::ir::Value { ${body} })`
+            : `bbl::js::make_closure(std::tuple<${tuple.join(", ")}>{${environment.join(", ")}}, []([[maybe_unused]] auto& environment, [[maybe_unused]] bbl::ir::Value self_, [[maybe_unused]] bbl::js::Array<bbl::ir::Value> arguments) -> bbl::ir::Value { ${body} })`;
         return {
-            cpp: `bbl::ir::Value(bbl::ir::Function(bbl::js::make_closure(std::tuple<${tuple.join(", ")}>{${environment.join(", ")}}, []([[maybe_unused]] auto& environment, [[maybe_unused]] bbl::ir::Value self_, [[maybe_unused]] bbl::js::Array<bbl::ir::Value> arguments) -> bbl::ir::Value { return ${this.convert(call, held(this.resultRepresentation(fn)), "value", node)}; })))`,
+            cpp: `bbl::ir::Value(bbl::ir::Function(${makeClosure}))`,
             held: "value",
         };
     }
@@ -10678,6 +10733,18 @@ class ProgramEmitter {
                 node,
                 `The library method ${receiverKind === "array" ? "Array" : "String"}.prototype.${name} is not spelled yet.`,
             );
+        const closedTargets = this.storage.closedMethodTargets(site);
+        if (closedTargets && closedTargets.length > 0) {
+            const closed = this.closedMethodCall(
+                receiver,
+                name,
+                args,
+                closedTargets,
+                scope,
+                site,
+            );
+            if (closed) return closed;
+        }
         const { operands, array } = this.dynamicCallArguments(
             args,
             scope,
@@ -10717,6 +10784,157 @@ class ProgramEmitter {
                 cpp: `bbl::ir::call_method(${object!}, ${stringLiteral(name)}, ${cache}, ${array(values)})`,
                 held: "value",
             }),
+        );
+    }
+
+    /**
+     * Closed-set polymorphic method dispatch over known class methods and
+     * tagged object-literal closures, keeping native struct arguments unboxed.
+     */
+    private closedMethodCall(
+        receiver: Operand,
+        name: string,
+        args: readonly IrArgument[],
+        targets: readonly IrClosedMethodTarget[],
+        scope: Scope,
+        site: IrExpression,
+    ): Spelled | undefined {
+        if (targets.length === 0 || args.some((argument) => argument.spread))
+            return undefined;
+        const node = site.node;
+        const argOperands = args.map((argument) =>
+            this.operand(argument.value, scope),
+        );
+        const key = stringLiteral(name);
+        const cache = this.cache("MethodCache");
+        const result = this.heldOf(site);
+        const returnType = this.heldType(result);
+        const canFallbackDynamic =
+            argOperands.every((operand) =>
+                this.isDynamicBoxable(operand.held),
+            ) && this.isDynamicBoxable(result);
+        const receiverChecked: Operand = {
+            ...receiver,
+            cpp: `bbl::ir::checked_receiver(${this.boxed(receiver, node)}, ${key})`,
+            held: "value",
+            effects: true,
+        };
+        return this.sequenced(
+            [receiverChecked, ...argOperands],
+            ([receiverValue, ...values]) => {
+                const branches: string[] = [];
+                for (const target of targets) {
+                    const fn = target.fn;
+                    const fnName = this.functionNames.get(fn)!;
+                    const passed = fn.parameters.map((parameter, index) => {
+                        const paramKind = this.localHeld(parameter.local);
+                        const paramType = this.heldType(paramKind);
+                        const argument = args[index];
+                        const constant = argument && constantOf(argument.value);
+                        if (
+                            index >= values.length ||
+                            (parameter.initializer &&
+                                constant !== undefined &&
+                                constant.value === undefined)
+                        ) {
+                            return parameter.initializer
+                                ? "std::nullopt"
+                                : this.undefinedAs(paramKind, node);
+                        }
+                        const argOperand = argOperands[index]!;
+                        const argVal = values[index]!;
+                        const argOptional = optionalOf(argOperand.held);
+                        const matchingOptional =
+                            parameter.initializer !== undefined &&
+                            argOptional !== undefined &&
+                            argOptional.absent === "undefined" &&
+                            heldEquals(argOptional.value, paramKind);
+                        const dynamicDefault =
+                            parameter.initializer !== undefined &&
+                            !matchingOptional &&
+                            (argOperand.held === "value" ||
+                                (argOptional !== undefined &&
+                                    argOptional.absent === "undefined")) &&
+                            !(
+                                constant !== undefined &&
+                                constant.value === null
+                            );
+                        if (matchingOptional) return argVal;
+                        if (dynamicDefault)
+                            return this.presentArgument(
+                                this.convert(
+                                    argVal,
+                                    argOperand.held,
+                                    "value",
+                                    node,
+                                ),
+                                paramKind,
+                                node,
+                            );
+                        const converted = this.convert(
+                            argVal,
+                            argOperand.held,
+                            paramKind,
+                            node,
+                        );
+                        if (parameter.initializer)
+                            return `std::optional<${paramType}>(${converted})`;
+                        return this.referenceParameter(parameter)
+                            ? this.referenceArgument(
+                                  argOperand,
+                                  converted,
+                                  paramKind,
+                              )
+                            : converted;
+                    });
+                    const branchResult = held(this.resultRepresentation(fn));
+                    if (target.kind === "class-method") {
+                        const call = `${fnName}(${["object", ...passed].join(", ")})`;
+                        const returned = this.convert(
+                            call,
+                            branchResult,
+                            result,
+                            node,
+                        );
+                        branches.push(
+                            `if (bbl::ir::calls_method(object, ${key}, ${cache}, &${fnName}_thunk)) return ${returned};`,
+                        );
+                    } else {
+                        const tuple = [
+                            ...this.cellCaptures(fn).map((local) =>
+                                this.cellType(local),
+                            ),
+                            ...(this.withSelf.has(fn) && this.lexicalThis(fn)
+                                ? ["bbl::ir::Value"]
+                                : []),
+                        ];
+                        const envArgs = tuple.map(
+                            (_, index) => `std::get<${index}>(*env)`,
+                        );
+                        const selfArg =
+                            this.withSelf.has(fn) && !this.lexicalThis(fn)
+                                ? ["object"]
+                                : [];
+                        const call = `${fnName}(${[...envArgs, ...selfArg, ...passed].join(", ")})`;
+                        const returned = this.convert(
+                            call,
+                            branchResult,
+                            result,
+                            node,
+                        );
+                        branches.push(
+                            `if ([[maybe_unused]] auto* env = bbl::ir::calls_tagged_closure<std::tuple<${tuple.join(", ")}>>(object, ${key}, ${cache}, &${fnName}_tag)) return ${returned};`,
+                        );
+                    }
+                }
+                const fallback = canFallbackDynamic
+                    ? `return ${this.convert(`bbl::ir::call_method(object, ${key}, ${cache}, bbl::js::Array<bbl::ir::Value>{${values.map((val, index) => this.convert(val, argOperands[index]!.held, "value", node)).join(", ")}})`, "value", result, node)};`
+                    : `throw bbl::ir::Unsupported("Unexpected receiver in closed-set interface method call.");`;
+                return {
+                    cpp: `[&](const bbl::ir::Value& object) -> ${returnType} { ${branches.join(" ")} ${fallback} }(${receiverValue!})`,
+                    held: result,
+                };
+            },
         );
     }
 

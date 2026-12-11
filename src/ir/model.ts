@@ -855,9 +855,22 @@ export type IrStored =
     | IrFunction
     | { readonly layout: IrLayout; readonly field: IrField };
 
+/** One concrete target of a closed-set polymorphic method dispatch site. */
+export type IrClosedMethodTarget =
+    | { readonly kind: "class-method"; readonly fn: IrFunction }
+    | { readonly kind: "closure"; readonly fn: IrFunction };
+
 /** What the whole-program storage analysis decided, which emission spells. */
 export interface IrStorage {
     representation(value: IrStored): IrRepresentation;
+    /** Closed-set polymorphic method targets for a method call site, if proven closed. */
+    closedMethodTargets(
+        call: IrExpression,
+    ): readonly IrClosedMethodTarget[] | undefined;
+    /** Whether `fn` is only invoked via closed-set method dispatch (parameters/return need not box). */
+    closedMethodOnly(fn: IrFunction): boolean;
+    /** Whether `fn` is a literal-field closure target of a closed-set method call (emits tagged closure). */
+    closedMethodClosure(fn: IrFunction): boolean;
     /**
      * The creation-site layouts whose objects can be the value, in id
      * order. Objects are shaped at run time and read through their shape;

@@ -2171,3 +2171,60 @@ console.log(
     assert.doesNotMatch(cpp, /bbl::ir::number_is_finite\(bbl::ir::box\(/);
     return expectNodeOutput(t, "native-debox-parity", cpp, source);
 });
+
+test("closed-set polymorphic interface dispatch matches Node across classes, capturing closures, and this-reading literals", (t) => {
+    const source = `interface SimState {
+    xs: Float32Array;
+    label: string;
+}
+interface Driver {
+    step(state: SimState, dt: number): number;
+}
+class RealDriver implements Driver {
+    accum = 0;
+    step(state: SimState, dt: number): number {
+        this.accum += dt;
+        state.xs[0] = (state.xs[0] ?? 0) + this.accum;
+        return this.accum;
+    }
+}
+const flatDriver: Driver = {
+    step(state: SimState, dt: number): number {
+        state.xs[1] = (state.xs[1] ?? 0) + dt * 2;
+        return dt * 2;
+    },
+};
+let spyHits = 0;
+const spyDriver: Driver = {
+    step(state: SimState, dt: number): number {
+        spyHits += 1;
+        state.xs[0] = (state.xs[0] ?? 0) + dt * spyHits;
+        return spyHits;
+    },
+};
+const selfDriver = {
+    factor: 3,
+    step(state: SimState, dt: number): number {
+        state.xs[1] = (state.xs[1] ?? 0) + dt * this.factor;
+        return this.factor;
+    },
+};
+function runStep(drivers: Driver[], state: SimState, dt: number): number {
+    let sum = 0;
+    for (const driver of drivers) sum += driver.step(state, dt);
+    return sum;
+}
+const state: SimState = { xs: new Float32Array(2), label: "ok" };
+const drivers: Driver[] = [new RealDriver(), flatDriver, spyDriver, selfDriver];
+const r1 = runStep(drivers, state, 1.5);
+const r2 = runStep(drivers, state, 2.0);
+console.log(r1, r2, state.xs[0], state.xs[1], state.label, spyHits);
+`;
+    const { cpp } = compileIrSource(source, {
+        fileName: "closed-interface-dispatch.ts",
+    });
+    assert.match(cpp, /bbl::ir::calls_method\(/);
+    assert.match(cpp, /bbl::ir::calls_tagged_closure</);
+    assert.doesNotMatch(cpp, /bbl::ir::call_method\(/);
+    return expectNodeOutput(t, "closed-interface-dispatch", cpp, source);
+});

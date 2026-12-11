@@ -3518,6 +3518,37 @@ namespace detail {
     return cache.thunk == thunk;
 }
 
+/**
+ * Whether `object.key` is, through the site's cache, an own property holding a
+ * tagged closure matching `tag`: returns its live captured `Environment*` so
+ * closed-set interface dispatch can call the typed body without boxing native
+ * struct arguments.
+ */
+template <typename Environment>
+[[nodiscard]] inline Environment* calls_tagged_closure(const Value& object, std::string_view key,
+                                                       MethodCache& cache, const void* tag) {
+    const auto* reference = object.get_if<ObjectRef>();
+    if (!reference)
+        return nullptr;
+    const Object& target = **reference;
+    if (target.shape != cache.shape) {
+        if (!detail::resolve_method(target, key, cache))
+            return nullptr;
+        if (target.shape->is_dictionary()) {
+            const MethodCache once = cache;
+            cache = {};
+            if (once.thunk)
+                return nullptr;
+            const auto* fn = target.slots[once.slot].get_if<Function>();
+            return fn ? fn->tagged_environment<Environment>(tag) : nullptr;
+        }
+    }
+    if (cache.thunk)
+        return nullptr;
+    const auto* fn = target.slots[cache.slot].get_if<Function>();
+    return fn ? fn->tagged_environment<Environment>(tag) : nullptr;
+}
+
 /** `object.key(...arguments)`: a class method or an own property holding a function, through the site's cache. */
 [[nodiscard]] inline Value call_method(const Value& object, std::string_view key,
                                        MethodCache& cache, Array<Value> arguments) {

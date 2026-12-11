@@ -6,8 +6,10 @@ import {
     unionMembers,
 } from "../compiler/type-facts.js";
 import {
+    classMethod,
     type IrCallee,
     type IrClass,
+    type IrClosedMethodTarget,
     type IrExpression,
     type IrFunction,
     type IrLayout,
@@ -621,6 +623,448 @@ export function analyzeNativeAllocations(
                 absentKinds.set(root, kinds);
             }
     }
+    const globals = new Set(
+        program.entry.body.statements.flatMap((statement) =>
+            statement.kind === "declare" ? [statement.local] : [],
+        ),
+    );
+    // Closed-set polymorphic interface method dispatch: when a dynamic receiver
+    // (such as a class instance mixed with an object literal implementing the
+    // same interface) only reaches known layouts whose method/closure targets
+    // never escape as detached function values, call sites dispatch over the
+    // closed set with native struct arguments unboxed.
+    const fieldClosureOwners = new Map<
+        IrFunction,
+        Array<{ readonly layout: IrLayout; readonly name: string }>
+    >();
+    const nonFieldClosures = new Set<IrFunction>();
+    const fieldClosureExprs = new Set<IrExpression>();
+    const openMethods = new Set<string>();
+    const openLayouts = new Set<IrLayout>();
+    const trackedExprs = new Set<IrExpression>();
+    const trackedIntrinsicReceivers = new Set([
+        "Array.prototype.push",
+        "Array.prototype.unshift",
+        "Array.prototype.pop",
+        "Array.prototype.shift",
+        "Array.prototype.slice",
+        "Array.prototype.includes",
+        "Array.prototype.indexOf",
+        "Array.prototype.lastIndexOf",
+        "Array.prototype.at",
+        "Array.prototype.forEach",
+        "Array.prototype.map",
+        "Array.prototype.filter",
+        "Array.prototype.some",
+        "Array.prototype.every",
+        "Array.prototype.find",
+        "Array.prototype.findIndex",
+        "Map.prototype.set",
+        "Map.prototype.get",
+        "Map.prototype.has",
+        "Map.prototype.delete",
+        "Map.prototype.values",
+        "Map.prototype.entries",
+        "WeakMap.prototype.set",
+        "WeakMap.prototype.get",
+        "WeakMap.prototype.has",
+        "WeakMap.prototype.delete",
+    ]);
+    const markTracked = (expr: IrExpression | undefined): void => {
+        if (expr) trackedExprs.add(expr);
+    };
+    const markOpenMethod = (expr: IrExpression, name: string): void => {
+        for (const held of holds(expr))
+            if (isLayout(held)) openMethods.add(`${held.id}.${name}`);
+    };
+    const markOpenLayout = (expr: IrExpression): void => {
+        for (const held of holds(expr))
+            if (isLayout(held)) openLayouts.add(held);
+    };
+    const recordFieldClosure = (
+        layout: IrLayout,
+        name: string,
+        init: IrExpression,
+    ): void => {
+        const inner = unview(init);
+        if (inner.kind !== "closure") return;
+        fieldClosureExprs.add(inner);
+        const list = fieldClosureOwners.get(inner.function) ?? [];
+        list.push({ layout, name });
+        fieldClosureOwners.set(inner.function, list);
+    };
+    const methodCalls: Array<IrExpression & { kind: "call" }> = [];
+    for (const fn of program.functions)
+        walkFunction(
+            fn,
+            (value) => {
+                switch (value.kind) {
+                    case "object":
+                        value.fields.forEach((fieldExpr, index) => {
+                            markTracked(fieldExpr);
+                            recordFieldClosure(
+                                value.layout,
+                                value.layout.fields[index]!.name,
+                                fieldExpr,
+                            );
+                        });
+                        break;
+                    case "object-members":
+                        for (const member of value.members) {
+                            if (member.kind === "field") {
+                                markTracked(member.value);
+                                recordFieldClosure(
+                                    value.layout,
+                                    value.layout.fields[member.field]!.name,
+                                    member.value,
+                                );
+                            }
+                        }
+                        break;
+                    case "array":
+                        for (const element of value.elements)
+                            if (!element.spread) markTracked(element.value);
+                        break;
+                    case "view":
+                    case "optional-chain":
+                        markTracked(value.value);
+                        break;
+                    case "conditional":
+                        markTracked(value.test);
+                        markTracked(value.then);
+                        markTracked(value.otherwise);
+                        break;
+                    case "logical":
+                        markTracked(value.left);
+                        markTracked(value.right);
+                        break;
+                    case "binary":
+                        if (
+                            value.operator === "===" ||
+                            value.operator === "!==" ||
+                            value.operator === "==" ||
+                            value.operator === "!=" ||
+                            value.operator === "instanceof"
+                        ) {
+                            markTracked(value.left);
+                            markTracked(value.right);
+                        }
+                        break;
+                    case "unary":
+                        if (
+                            value.operator === "!" ||
+                            value.operator === "typeof" ||
+                            value.operator === "void"
+                        )
+                            markTracked(value.operand);
+                        break;
+                    case "property":
+                        markTracked(value.object);
+                        markOpenMethod(value.object, value.name);
+                        break;
+                    case "element":
+                        markTracked(value.object);
+                        markTracked(value.index);
+                        markOpenLayout(value.object);
+                        break;
+                    case "private":
+                    case "has-private":
+                        markTracked(value.object);
+                        break;
+                    case "assign":
+                        markTracked(value.value);
+                        if (value.target.kind === "property") {
+                            markTracked(value.target.object);
+                            markOpenMethod(
+                                value.target.object,
+                                value.target.name,
+                            );
+                        } else if (value.target.kind === "element") {
+                            markTracked(value.target.object);
+                            markTracked(value.target.index);
+                            markOpenLayout(value.target.object);
+                        } else if (value.target.kind === "private") {
+                            markTracked(value.target.object);
+                        }
+                        break;
+                    case "new":
+                        for (const arg of value.arguments)
+                            if (!arg.spread) markTracked(arg.value);
+                        break;
+                    case "sequence":
+                        for (const expr of value.expressions) markTracked(expr);
+                        break;
+                    case "call": {
+                        const callee = value.callee;
+                        if (
+                            callee.kind === "function" &&
+                            !value.optional &&
+                            value.arguments.every((a) => !a.spread)
+                        ) {
+                            markTracked(callee.receiver);
+                            for (const arg of value.arguments)
+                                markTracked(arg.value);
+                        } else if (
+                            (callee.kind === "super" ||
+                                callee.kind === "super-method") &&
+                            value.arguments.every((a) => !a.spread)
+                        ) {
+                            if (callee.kind === "super-method")
+                                markTracked(callee.receiver);
+                            for (const arg of value.arguments)
+                                markTracked(arg.value);
+                        } else if (
+                            callee.kind === "value" &&
+                            directLocal(value) &&
+                            !value.optional &&
+                            value.arguments.every((a) => !a.spread)
+                        ) {
+                            markTracked(callee.value);
+                            for (const arg of value.arguments)
+                                markTracked(arg.value);
+                        } else if (callee.kind === "method") {
+                            methodCalls.push(value);
+                            if (
+                                !value.optional &&
+                                value.arguments.every((a) => !a.spread)
+                            ) {
+                                markTracked(callee.receiver);
+                                for (const arg of value.arguments)
+                                    markTracked(arg.value);
+                            } else {
+                                markOpenMethod(callee.receiver, callee.name);
+                            }
+                        } else if (
+                            callee.kind === "intrinsic" &&
+                            trackedIntrinsicReceivers.has(callee.name) &&
+                            value.arguments.every((a) => !a.spread)
+                        ) {
+                            markTracked(callee.receiver);
+                            for (const arg of value.arguments)
+                                markTracked(arg.value);
+                        }
+                        break;
+                    }
+                }
+            },
+            (statement) => {
+                switch (statement.kind) {
+                    case "declare":
+                        markTracked(statement.initializer);
+                        break;
+                    case "expression":
+                        markTracked(statement.value);
+                        break;
+                    case "if":
+                        markTracked(statement.test);
+                        break;
+                    case "loop":
+                        markTracked(statement.test);
+                        markTracked(statement.update);
+                        break;
+                    case "for-of":
+                        markTracked(statement.iterable);
+                        break;
+                    case "switch":
+                        markTracked(statement.discriminant);
+                        for (const clause of statement.cases)
+                            markTracked(clause.test);
+                        break;
+                    case "return":
+                        markTracked(statement.value);
+                        break;
+                }
+            },
+        );
+    for (const fn of program.functions)
+        walkFunction(fn, (value) => {
+            if (value.kind === "closure" && !fieldClosureExprs.has(value))
+                nonFieldClosures.add(value.function);
+        });
+    const leakedAllocations = new Set<Allocation>();
+    for (const fn of program.functions)
+        walkFunction(fn, (value) => {
+            if (trackedExprs.has(value)) return;
+            for (const held of holds(value)) leakedAllocations.add(held);
+        });
+    for (let grew = true; grew;) {
+        grew = false;
+        for (const alloc of [...leakedAllocations]) {
+            if (isLayout(alloc)) {
+                for (const name of fieldsOf(alloc))
+                    for (const held of fields.get(`${alloc.id}.${name}`)
+                        ?.values ?? [])
+                        if (!leakedAllocations.has(held)) {
+                            leakedAllocations.add(held);
+                            grew = true;
+                        }
+            } else if (
+                isArraySite(alloc) ||
+                isMapSite(alloc) ||
+                isDictionarySite(alloc)
+            ) {
+                for (const held of alloc.element.values)
+                    if (!leakedAllocations.has(held)) {
+                        leakedAllocations.add(held);
+                        grew = true;
+                    }
+            }
+        }
+    }
+    const resolveClosedTarget = (
+        layout: IrLayout,
+        name: string,
+    ): readonly IrClosedMethodTarget[] | undefined => {
+        if (
+            openLayouts.has(layout) ||
+            leakedAllocations.has(layout) ||
+            openMethods.has(`${layout.id}.${name}`)
+        )
+            return undefined;
+        if (layout.class) {
+            if (
+                layout.class.accessors.has(name) ||
+                layout.fields.some((each) => each.name === name)
+            )
+                return undefined;
+            const method = classMethod(layout.class, name);
+            if (
+                !method ||
+                method.async ||
+                method.generator ||
+                method.parameters.some((p) => p.rest) ||
+                method.captures.some((l) => !globals.has(l))
+            )
+                return undefined;
+            return [{ kind: "class-method", fn: method }];
+        }
+        if (!layout.fields.some((each) => each.name === name)) return undefined;
+        const held = [...(fields.get(`${layout.id}.${name}`)?.values ?? [])];
+        if (held.length === 0) return undefined;
+        const targets: IrClosedMethodTarget[] = [];
+        for (const each of held) {
+            if (
+                !isFunction(each) ||
+                each.async ||
+                each.generator ||
+                each.parameters.some((p) => p.rest) ||
+                nonFieldClosures.has(each)
+            )
+                return undefined;
+            targets.push({ kind: "closure", fn: each });
+        }
+        return targets;
+    };
+    const closedMethodCalls = new Map<
+        IrExpression,
+        readonly IrClosedMethodTarget[]
+    >();
+    for (let changed = true; changed;) {
+        changed = false;
+        closedMethodCalls.clear();
+        for (const call of methodCalls) {
+            if (call.callee.kind !== "method") continue;
+            const name = call.callee.name;
+            const receivers = holds(call.callee.receiver);
+            const valid =
+                !call.optional &&
+                call.arguments.every((a) => !a.spread) &&
+                receivers.length > 0 &&
+                !untracked(call.callee.receiver) &&
+                receivers.every(isLayout);
+            const byFn = new Map<IrFunction, IrClosedMethodTarget>();
+            let ok = valid;
+            if (ok) {
+                for (const receiver of receivers) {
+                    const resolved = resolveClosedTarget(
+                        receiver as IrLayout,
+                        name,
+                    );
+                    if (!resolved) {
+                        ok = false;
+                        break;
+                    }
+                    for (const target of resolved) byFn.set(target.fn, target);
+                }
+            }
+            if (ok && byFn.size > 0) {
+                const ordered = [...byFn.values()].sort(
+                    (a, b) => a.fn.id - b.fn.id,
+                );
+                closedMethodCalls.set(call, ordered);
+            } else {
+                for (const receiver of receivers)
+                    if (isLayout(receiver)) {
+                        const key = `${receiver.id}.${name}`;
+                        if (!openMethods.has(key)) {
+                            openMethods.add(key);
+                            changed = true;
+                        }
+                    }
+                for (const arg of call.arguments)
+                    for (const held of holds(arg.value))
+                        if (!leakedAllocations.has(held)) {
+                            leakedAllocations.add(held);
+                            changed = true;
+                        }
+            }
+        }
+    }
+    const closedMethodClosures = new Set<IrFunction>();
+    const closedMethodOnly = new Set<IrFunction>();
+    for (const targets of closedMethodCalls.values()) {
+        for (const target of targets) {
+            if (target.kind === "closure") {
+                closedMethodClosures.add(target.fn);
+                const owners = fieldClosureOwners.get(target.fn) ?? [];
+                if (
+                    owners.length > 0 &&
+                    !nonFieldClosures.has(target.fn) &&
+                    owners.every(
+                        ({ layout, name }) =>
+                            !openLayouts.has(layout) &&
+                            !leakedAllocations.has(layout) &&
+                            !openMethods.has(`${layout.id}.${name}`),
+                    )
+                )
+                    closedMethodOnly.add(target.fn);
+            } else {
+                const ownerClass = target.fn.owner;
+                if (ownerClass) {
+                    const methodName = [...ownerClass.methods.entries()].find(
+                        ([, m]) => m === target.fn,
+                    )?.[0];
+                    const inheritsTarget = (cls: IrClass): boolean => {
+                        for (
+                            let cur: IrClass | undefined = cls;
+                            cur;
+                            cur = cur.base
+                        ) {
+                            if (cur === ownerClass) return true;
+                        }
+                        return false;
+                    };
+                    if (
+                        methodName !== undefined &&
+                        program.classes
+                            .filter(inheritsTarget)
+                            .every(
+                                (cls) =>
+                                    !openLayouts.has(cls.layout) &&
+                                    !leakedAllocations.has(cls.layout) &&
+                                    !openMethods.has(
+                                        `${cls.layout.id}.${methodName}`,
+                                    ),
+                            )
+                    )
+                        closedMethodOnly.add(target.fn);
+                }
+            }
+        }
+    }
+    for (const fn of closedMethodClosures)
+        escape(fn, "tagged closure for closed-set interface method dispatch");
+
     // Places a dynamic caller writes: the parameters and results of
     // functions called through a value (closures, methods), a Map's values.
     const dynamicFunctions = new Map<IrFunction, string>();
@@ -632,7 +1076,8 @@ export function analyzeNativeAllocations(
                 value.kind === "closure" &&
                 !callbacks.has(value.function) &&
                 !closureCandidates.has(value.function) &&
-                !awaitedOnly.has(value.function)
+                !awaitedOnly.has(value.function) &&
+                !closedMethodOnly.has(value.function)
             ) {
                 const why = closureIneligibility(value.function)!;
                 dynamicFunctions.set(value.function, why);
@@ -671,7 +1116,9 @@ export function analyzeNativeAllocations(
             ...cls.keyedMethods.map((keyed) => keyed.function),
             ...(cls.construct ? [cls.construct] : []),
         ];
-        for (const member of membersList) dynamicFunctions.set(member, why);
+        for (const member of membersList)
+            if (!closedMethodOnly.has(member))
+                dynamicFunctions.set(member, why);
     }
     /**
      * What a function called dynamically takes and returns is dynamic;
@@ -760,6 +1207,7 @@ export function analyzeNativeAllocations(
         representation,
         nativeClasses,
         dynamicFunctions,
+        closedMethodCalls,
         directLocal,
         readsThis,
         isCandidate,
@@ -926,10 +1374,13 @@ export function analyzeNativeAllocations(
                         if (value.callee.kind === "method") {
                             const name = value.callee.name;
                             for (const held of holds(value.callee.receiver))
-                                if (isLayout(held))
-                                    held.class?.methods
-                                        .get(name)
-                                        ?.parameters.forEach(
+                                if (isLayout(held)) {
+                                    const method = classMethod(
+                                        held.class,
+                                        name,
+                                    );
+                                    if (method) {
+                                        method.parameters.forEach(
                                             (parameter, index) =>
                                                 stored(
                                                     nodes.get(parameter.local),
@@ -937,6 +1388,24 @@ export function analyzeNativeAllocations(
                                                         ?.value,
                                                 ),
                                         );
+                                    } else {
+                                        for (const calleeFn of fields.get(
+                                            `${held.id}.${name}`,
+                                        )?.values ?? [])
+                                            if (isFunction(calleeFn))
+                                                calleeFn.parameters.forEach(
+                                                    (parameter, index) =>
+                                                        stored(
+                                                            nodes.get(
+                                                                parameter.local,
+                                                            ),
+                                                            value.arguments[
+                                                                index
+                                                            ]?.value,
+                                                        ),
+                                                );
+                                    }
+                                }
                         } else if (
                             value.callee.kind === "intrinsic" &&
                             value.callee.receiver
@@ -1064,11 +1533,6 @@ export function analyzeNativeAllocations(
     // A closure's type is its cells', an array's or a map's its
     // elements': one whose type contains itself (a closure its own
     // cells hold) has none, and is dynamic. Globals are no cells.
-    const globals = new Set(
-        program.entry.body.statements.flatMap((statement) =>
-            statement.kind === "declare" ? [statement.local] : [],
-        ),
-    );
     const contents = (native: Native): Allocation[] =>
         isFunction(native)
             ? native.captures
@@ -1419,14 +1883,16 @@ export function analyzeNativeAllocations(
                 );
         }
         // An escaped class's methods and an escaped closure are called
-        // dynamically.
+        // dynamically (except closed-set interface methods whose only callers
+        // dispatch natively over the closed set).
         for (const cls of nativeClasses)
             if (escaped.has(find(cls.layout)))
                 for (const member of classMembers(cls))
-                    calledDynamically(
-                        member,
-                        `a member of class ${cls.name}, held dynamically`,
-                    );
+                    if (!closedMethodOnly.has(member))
+                        calledDynamically(
+                            member,
+                            `a member of class ${cls.name}, held dynamically`,
+                        );
         // A DataView held dynamically reads its typed array's buffer
         // object, which only a dynamic typed array has.
         for (const [viewSite, owner] of dataViews)
@@ -1589,9 +2055,10 @@ export function analyzeNativeAllocations(
                 );
         }
         for (const fn of closureCandidates)
-            if (escaped.has(find(fn)))
-                calledDynamically(fn, "a closure held dynamically");
-            else if (!nonSelfReaching.has(fn)) {
+            if (escaped.has(find(fn))) {
+                if (!closedMethodOnly.has(fn))
+                    calledDynamically(fn, "a closure held dynamically");
+            } else if (!nonSelfReaching.has(fn)) {
                 if (reachesItself(fn))
                     escape(fn, "a closure its own cells hold");
                 else nonSelfReaching.add(fn);
@@ -1725,5 +2192,8 @@ export function analyzeNativeAllocations(
         calledLocals,
         dynamic,
         tuples,
+        closedMethodCalls,
+        closedMethodOnly,
+        closedMethodClosures,
     };
 }

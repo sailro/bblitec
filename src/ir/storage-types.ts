@@ -107,6 +107,15 @@ export interface NativeGroups {
     readonly dynamic: ReadonlyMap<Allocation, string>;
     /** Each tuple group's struct, one field per index (`tupleOf`). */
     readonly tuples: ReadonlyMap<ArraySite, IrLayout>;
+    /** Closed-set polymorphic method dispatch targets per call site. */
+    readonly closedMethodCalls: ReadonlyMap<
+        IrExpression,
+        readonly import("./model.js").IrClosedMethodTarget[]
+    >;
+    /** Functions only invoked through closed-set method dispatch. */
+    readonly closedMethodOnly: ReadonlySet<IrFunction>;
+    /** Literal-field closure targets of closed-set method calls (need tagged closures). */
+    readonly closedMethodClosures: ReadonlySet<IrFunction>;
 }
 
 /** The `type` of a binary view site that is a DataView, not a typed array. */

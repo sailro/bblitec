@@ -307,6 +307,9 @@ export function analyzeStorage(
                 ? { kind: "dynamic" }
                 : held;
         },
+        closedMethodTargets: (call) => natives.closedMethodCalls.get(call),
+        closedMethodOnly: (fn) => natives.closedMethodOnly.has(fn),
+        closedMethodClosure: (fn) => natives.closedMethodClosures.has(fn),
         layouts: (value) =>
             [...(storedNode(value)?.values ?? [])]
                 .filter(isLayout)
