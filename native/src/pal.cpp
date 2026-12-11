@@ -424,8 +424,12 @@ double performance_milliseconds() {
             return *time;
 #endif
     auto& state = performance_clock_state();
-    return state.fixed ? state.milliseconds
-                       : (monotonic_milliseconds() - performance_origin_milliseconds());
+    if (state.fixed)
+        return state.milliseconds;
+    // Sequence origin initialization strictly before reading `now` so the first call never
+    // returns a negative delta under unspecified binary-operand evaluation order.
+    const double origin = performance_origin_milliseconds();
+    return std::max(0.0, monotonic_milliseconds() - origin);
 }
 
 namespace {

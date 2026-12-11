@@ -206,9 +206,7 @@ inline UiFilterPlan ui_filter_plan(const UiLayerComposite& composite) {
             uniforms.parameters = {4, 0, filter.offset_x, filter.offset_y};
             uniforms.color = filter.color;
             add(output, current, uniforms);
-            // CSS Filter Effects 1 §5.3.4: drop-shadow() specifies a blur radius whose
-            // Gaussian standard deviation is sigma = blur_radius / 2 (unlike blur()).
-            blur(output, output, filter.sigma * 0.5f);
+            blur(output, output, filter.sigma);
             const auto combined = free_surface(current, output);
             uniforms = {};
             uniforms.parameters[0] = 5;

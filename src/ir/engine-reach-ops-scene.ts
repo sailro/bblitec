@@ -3938,6 +3938,45 @@ export function operation(
             // the reach knows none of: the scene composes its dynamic
             // light arms, as a light without an identity.
             const added = argument(call, 1);
+            const assetTyped =
+                added !== undefined &&
+                unionMembers(
+                    state.checker.getNonNullableType(added.type),
+                ).every((member) => pinnedHandleKind(member) === "asset");
+            if (assetTyped) {
+                const sceneExpr = argument(call, 0);
+                const sceneIsCall =
+                    sceneExpr !== undefined &&
+                    unview(sceneExpr).kind === "call";
+                state.preparedCalls.set(
+                    call,
+                    preparedCall(
+                        preparedKey("addToScene", "asset", sceneIsCall),
+                        (_engine, operands) => {
+                            const at = spelledOperand(call, name, operands);
+                            const sceneArg = at(0);
+                            const assetArg = at(1);
+                            const sceneCpp =
+                                sceneArg.handle === "scene"
+                                    ? sceneIsCall
+                                        ? `bbl::ir::as_lvalue(${sceneArg.cpp})`
+                                        : sceneArg.cpp
+                                    : (sceneArg.asHandle?.("scene") ??
+                                      sceneArg.fail(
+                                          "addToScene requires a scene.",
+                                      ));
+                            const assetCpp =
+                                assetArg.handle === "asset"
+                                    ? assetArg.cpp
+                                    : (assetArg.asHandle?.("asset") ??
+                                      assetArg.fail(
+                                          "addToScene requires an asset.",
+                                      ));
+                            return `bbl::add_to_scene(${sceneCpp}, ${assetCpp})`;
+                        },
+                    ),
+                );
+            }
             const lightTyped =
                 added !== undefined &&
                 unionMembers(

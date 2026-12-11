@@ -284,6 +284,11 @@ UiElementHandle ui_primary_canvas(Engine& engine, std::string_view id) {
     ui_set_style_property(engine, canvas, "width", "100%");
     ui_set_style_property(engine, canvas, "height", "100%");
     pal::reset_canvas(ui_canvas(engine, canvas), engine.options.width, engine.options.height);
+    auto& initial_rect = ui_element(engine, canvas).client_rect;
+    initial_rect.width = static_cast<double>(engine.options.width);
+    initial_rect.height = static_cast<double>(engine.options.height);
+    initial_rect.offset_width = initial_rect.width;
+    initial_rect.offset_height = initial_rect.height;
     ui_append_to_root(engine, canvas);
     return canvas;
 }

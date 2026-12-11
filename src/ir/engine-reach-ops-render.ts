@@ -5090,12 +5090,10 @@ export function reachRenderOperation(
                 nameField && typeof generationValue(nameField) === "string"
                     ? (generationValue(nameField) as string)
                     : "screen-space-reflections";
-            const envField = objectField(opts, "environment");
-            const hasEnv = envField !== undefined;
             state.preparedCalls.set(
                 call,
                 preparedCall(
-                    preparedKey(name, taskName, hasEnv),
+                    preparedKey(name, taskName),
                     (engine, operands) => {
                         const at = spelledOperand(call, name, operands);
                         const bag = at(0);
@@ -5147,18 +5145,14 @@ export function reachRenderOperation(
                             : `std::min(0.4, ${maxRoughness})`;
                         let envCubeCpp = "bbl::CubeTextureHandle{}";
                         let useSceneEnvCpp = "false";
-                        if (hasEnv) {
-                            const ef = bag.field?.("environment");
-                            if (ef?.handle === "cube-texture") {
+                        const ef = bag.field?.("environment");
+                        if (ef) {
+                            if (ef.handle === "cube-texture") {
                                 envCubeCpp = ef.cpp;
-                            } else if (ef?.handle === "gpu-environment") {
+                            } else if (ef.handle === "gpu-environment") {
                                 useSceneEnvCpp = "true";
-                            } else if (ef?.asHandle?.("cube-texture")) {
+                            } else if (ef.asHandle?.("cube-texture")) {
                                 envCubeCpp = ef.asHandle("cube-texture")!;
-                            } else if (ef) {
-                                envCubeCpp =
-                                    ef.asHandle?.("cube-texture") ??
-                                    "bbl::CubeTextureHandle{}";
                             }
                         }
                         return (
