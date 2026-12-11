@@ -153,6 +153,46 @@ inline std::optional<UiSvgDropShadow> ui_svg_parse_drop_shadow(std::string_view 
     return UiSvgDropShadow{lengths[0], lengths[1], std::move(color)};
 }
 
+/** Parsed retained SVG `<image href>`: a packaged PNG/JPEG path/HTTP(S) URL or base64 data URL. */
+struct UiSvgImageHref {
+    const char* mime = nullptr;
+    bool is_data_url = false;
+    std::string path;
+};
+
+[[nodiscard]] inline std::optional<UiSvgImageHref> ui_parse_svg_image_href(std::string_view value) {
+    const std::string value_lower = js::string_lower(std::string(value));
+    if (value_lower.starts_with("data:image/png;base64,"))
+        return UiSvgImageHref{"image/png", true, {}};
+    if (value_lower.starts_with("data:image/jpeg;base64,"))
+        return UiSvgImageHref{"image/jpeg", true, {}};
+    std::string_view clean = value;
+    if (const auto cut = clean.find_first_of("?#"); cut != std::string_view::npos)
+        clean = clean.substr(0, cut);
+    std::string clean_lower = js::string_lower(std::string(clean));
+    if (clean_lower.starts_with("http://") || clean_lower.starts_with("https://")) {
+        const std::size_t scheme_end = clean_lower.find("://") + 3;
+        const std::size_t slash = clean.find('/', scheme_end);
+        if (slash == std::string_view::npos)
+            return std::nullopt;
+        clean = clean.substr(slash);
+        clean_lower = js::string_lower(std::string(clean));
+    } else if (clean.find(':') != std::string_view::npos) {
+        return std::nullopt;
+    }
+    const char* mime = clean_lower.ends_with(".png") ? "image/png"
+                       : clean_lower.ends_with(".jpg") || clean_lower.ends_with(".jpeg")
+                           ? "image/jpeg"
+                           : nullptr;
+    if (!mime)
+        return std::nullopt;
+    while (!clean.empty() && clean.front() == '/')
+        clean.remove_prefix(1);
+    if (clean.empty())
+        return std::nullopt;
+    return UiSvgImageHref{mime, false, std::string(clean)};
+}
+
 /** A shape's cascaded stylesheet and style-write value of a property, empty when none sets it. */
 using UiSvgCascade = std::function<std::string(UiElementHandle, std::string_view)>;
 
@@ -202,9 +242,7 @@ inline void ui_validate_svg_attribute(const UiElementRecord& record, std::string
     if (name == "xmlns" && value != "http://www.w3.org/2000/svg")
         throw std::runtime_error("Retained SVG xmlns cannot change namespace.");
     if (image && name == "href") {
-        const auto lower = js::string_lower(std::string(value));
-        if (lower.find_first_of(":?#") != std::string::npos ||
-            !(lower.ends_with(".png") || lower.ends_with(".jpg") || lower.ends_with(".jpeg")))
+        if (!ui_parse_svg_image_href(value))
             throw std::runtime_error("A retained SVG <image> href is a packaged PNG or JPEG path.");
     }
 }

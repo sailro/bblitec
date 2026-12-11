@@ -196,8 +196,22 @@ int main() {
         const auto resolved =
             bbl::pal::resolve_ui_packaged_path("/assets/ui/icon.png", "assets/ui/icon.png");
         assert(resolved && *resolved == "packaged/assets/deadbeef-icon.png");
+        const auto resolved_abs = bbl::pal::resolve_ui_packaged_path(
+            "http://localhost:5173/assets/ui/icon.png", "assets/ui/icon.png");
+        assert(resolved_abs && *resolved_abs == "packaged/assets/deadbeef-icon.png");
         assert(
             !bbl::pal::resolve_ui_packaged_path("/assets/ui/missing.png", "assets/ui/missing.png"));
+        const auto parsed_abs =
+            bbl::pal::ui_parse_svg_image_href("http://localhost:5173/assets/ui/icon.png?v=1");
+        assert(parsed_abs && !parsed_abs->is_data_url && parsed_abs->path == "assets/ui/icon.png");
+        const auto parsed_data = bbl::pal::ui_parse_svg_image_href("data:image/png;base64,AA==");
+        assert(parsed_data && parsed_data->is_data_url);
+        assert(!bbl::pal::ui_parse_svg_image_href("javascript:alert(1)"));
+        assert(!bbl::pal::ui_parse_svg_image_href("/assets/ui/icon.svg"));
+#if BBLITE_UI_SVG_IMAGES
+        assert(bbl::inline_svg_images("<image data-bbl-href=\"data:image/png;base64,AA==\"/>") ==
+               "<image href=\"data:image/png;base64,AA==\"/>");
+#endif
     }
     SDL_DestroyWindow(window);
     SDL_Quit();

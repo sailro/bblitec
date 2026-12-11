@@ -16,30 +16,30 @@ std::string inline_svg_images(std::string markup) {
         if (end == std::string::npos)
             throw std::runtime_error("Unterminated packaged SVG image reference.");
         const std::string raw_href = markup.substr(begin, end - begin);
-        std::string path = packaged_url_path(raw_href);
-        while (!path.empty() && path.front() == '/')
-            path.erase(path.begin());
-        const std::string lower = js::string_lower(path);
-        const char* type = lower.ends_with(".png")                               ? "image/png"
-                           : lower.ends_with(".jpg") || lower.ends_with(".jpeg") ? "image/jpeg"
-                                                                                 : nullptr;
-        if (!type)
-            throw std::runtime_error("A packaged SVG image is a PNG or JPEG: " + path);
-        const std::string resolved =
-            pal::resolve_ui_packaged_path(raw_href, path).value_or(asset_path(path));
-        const std::vector<std::uint8_t> bytes = pal::read_binary_file(resolved);
-        std::string replacement = std::string(" href=\"data:") + type + ";base64,";
-        replacement.reserve(replacement.size() + (bytes.size() + 2) / 3 * 4 + 1);
-        for (std::size_t index = 0; index < bytes.size(); index += 3) {
-            const std::size_t count = std::min<std::size_t>(3, bytes.size() - index);
-            const std::uint32_t group = (std::uint32_t(bytes[index]) << 16) |
-                                        (count > 1 ? std::uint32_t(bytes[index + 1]) << 8 : 0u) |
-                                        (count > 2 ? std::uint32_t(bytes[index + 2]) : 0u);
-            for (std::size_t digit = 0; digit < 4; ++digit)
-                replacement.push_back(digit <= count ? digits[(group >> (18 - 6 * digit)) & 63]
-                                                     : '=');
+        const auto parsed = pal::ui_parse_svg_image_href(raw_href);
+        if (!parsed)
+            throw std::runtime_error("A packaged SVG image is a PNG or JPEG: " + raw_href);
+        std::string replacement;
+        if (parsed->is_data_url) {
+            replacement = " href=\"" + raw_href + "\"";
+        } else {
+            const std::string resolved = pal::resolve_ui_packaged_path(raw_href, parsed->path)
+                                             .value_or(asset_path(parsed->path));
+            const std::vector<std::uint8_t> bytes = pal::read_binary_file(resolved);
+            replacement = std::string(" href=\"data:") + parsed->mime + ";base64,";
+            replacement.reserve(replacement.size() + (bytes.size() + 2) / 3 * 4 + 1);
+            for (std::size_t index = 0; index < bytes.size(); index += 3) {
+                const std::size_t count = std::min<std::size_t>(3, bytes.size() - index);
+                const std::uint32_t group =
+                    (std::uint32_t(bytes[index]) << 16) |
+                    (count > 1 ? std::uint32_t(bytes[index + 1]) << 8 : 0u) |
+                    (count > 2 ? std::uint32_t(bytes[index + 2]) : 0u);
+                for (std::size_t digit = 0; digit < 4; ++digit)
+                    replacement.push_back(digit <= count ? digits[(group >> (18 - 6 * digit)) & 63]
+                                                         : '=');
+            }
+            replacement.push_back('"');
         }
-        replacement.push_back('"');
         markup.replace(at, end + 1 - at, replacement);
         at += replacement.size();
     }
