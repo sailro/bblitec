@@ -5794,7 +5794,7 @@ export function reachRenderOperation(
                         const ufcField =
                             fieldOperand?.field?.("uniformFloatCount");
                         const ufcCpp = ufcField
-                            ? `static_cast<std::size_t>(${spelledNumber(ufcField, "uniformFloatCount")})`
+                            ? `static_cast<std::uint32_t>(${spelledNumber(ufcField, "uniformFloatCount")})`
                             : `${uniformFloatCount}u`;
                         return isColor
                             ? `bbl::enable_volumetric_fog_color_field(${engine}, ${fogCpp}, ${ufcCpp}, ${writeCbCpp})`

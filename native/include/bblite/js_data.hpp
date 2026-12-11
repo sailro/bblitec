@@ -2972,6 +2972,9 @@ struct WeakKey {
     WeakKey() = default;
     // NOLINTNEXTLINE(google-explicit-constructor): WeakIdentity promotes directly to a WeakKey.
     WeakKey(WeakIdentity identity) : weak(std::move(identity)) {}
+    template <typename T>
+    // NOLINTNEXTLINE(google-explicit-constructor): shared_ptr promotes directly to a WeakKey.
+    WeakKey(const std::shared_ptr<T>& object) : weak(object) {}
     [[nodiscard]] static WeakKey
     from_value(const std::type_info* type, std::size_t hash, std::shared_ptr<const void> data,
                bool (*equals)(const void*, const void*),

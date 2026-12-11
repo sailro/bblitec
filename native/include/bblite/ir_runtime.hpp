@@ -6934,8 +6934,8 @@ inline Value object_define_property(const Value& target, const Value& key,
             const Value val = get(descriptor, "value", val_cache);
             if (const auto write = engine_object_reads().set)
                 static_cast<void>(write(*engine_object, name, val));
-            else if (const auto write = engine_object_reads().worker_set)
-                static_cast<void>(write(*engine_object, name, val));
+            else if (const auto worker_write = engine_object_reads().worker_set)
+                static_cast<void>(worker_write(*engine_object, name, val));
         }
         return target;
     }

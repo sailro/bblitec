@@ -1920,7 +1920,10 @@ class ProgramEmitter {
             "#pragma once",
             ...headerIncludes,
             "",
-            ...(frame?.scene && frame.scene.includes("bbl_register_scene")
+            ...((frame?.scene && frame.scene.includes("bbl_register_scene")) ||
+            (realm &&
+                this.engineProgram?.facts.engine &&
+                this.engineProgram?.facts.engineLocal)
                 ? [
                       "namespace bblscene {",
                       "void bbl_register_scene(bbl::Scene& scene);",

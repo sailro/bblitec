@@ -228,9 +228,9 @@ struct GpuTaskTimingState {
     std::shared_ptr<GpuFrameTimer> create_frame_timer() const {
         if (!device || !supported)
             return nullptr;
-        auto timer = std::make_shared<GpuFrameTimer>();
-        timer->query_set = device->create_gpu_timestamp_query_set(2);
-        return timer;
+        auto created = std::make_shared<GpuFrameTimer>();
+        created->query_set = device->create_gpu_timestamp_query_set(2);
+        return created;
     }
 
     std::function<void()> install_timer(const std::shared_ptr<GpuTaskTimer>& installed,

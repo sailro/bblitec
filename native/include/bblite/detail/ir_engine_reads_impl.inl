@@ -626,48 +626,49 @@ scene_node_get(const EngineObject& object, std::string_view key) {
                               *tex);
         return std::nullopt;
     }
-    if (const auto* pi = object.get_if<PickingInfo>()) {
+    if (const auto* picking = object.get_if<PickingInfo>()) {
         const auto vec3_opt = [](const std::optional<std::array<double, 3>>& v) -> Value {
             if (!v)
                 return Value(Null{});
             return make_array({Value((*v)[0]), Value((*v)[1]), Value((*v)[2])});
         };
         if (key == "hit")
-            return Value(pi->hit);
+            return Value(picking->hit);
         if (key == "pickedMesh")
-            return picked_node(*pi);
+            return picked_node(*picking);
         if (key == "pickedPoint")
-            return vec3_opt(pi->picked_point);
+            return vec3_opt(picking->picked_point);
         if (key == "thinInstanceIndex")
-            return Value(pi->thin_instance_index);
+            return Value(picking->thin_instance_index);
         if (key == "distance")
-            return Value(pi->distance);
+            return Value(picking->distance);
         if (key == "faceId")
-            return Value(pi->face_id);
+            return Value(picking->face_id);
         if (key == "bu")
-            return Value(pi->bu);
+            return Value(picking->bu);
         if (key == "bv")
-            return Value(pi->bv);
+            return Value(picking->bv);
         if (key == "pickedNormal")
-            return vec3_opt(pi->picked_normal);
+            return vec3_opt(picking->picked_normal);
         if (key == "pickedNormalWorld")
-            return vec3_opt(pi->picked_normal_world);
+            return vec3_opt(picking->picked_normal_world);
         if (key == "pickedFaceNormal")
-            return vec3_opt(pi->picked_face_normal);
+            return vec3_opt(picking->picked_face_normal);
         if (key == "pickedFaceNormalWorld")
-            return vec3_opt(pi->picked_face_normal_world);
+            return vec3_opt(picking->picked_face_normal_world);
         if (key == "_normalsInvalid")
-            return Value(pi->normals_invalid);
+            return Value(picking->normals_invalid);
         if (key == "ray") {
-            if (!pi->ray)
+            if (!picking->ray)
                 return Value(Null{});
             static const Shape& ray_shape = Shape::literal({"origin", "direction", "length"});
             return make_object(
-                ray_shape, {make_array({Value(pi->ray->origin[0]), Value(pi->ray->origin[1]),
-                                        Value(pi->ray->origin[2])}),
-                            make_array({Value(pi->ray->direction[0]), Value(pi->ray->direction[1]),
-                                        Value(pi->ray->direction[2])}),
-                            Value(pi->ray->length)});
+                ray_shape,
+                {make_array({Value(picking->ray->origin[0]), Value(picking->ray->origin[1]),
+                             Value(picking->ray->origin[2])}),
+                 make_array({Value(picking->ray->direction[0]), Value(picking->ray->direction[1]),
+                             Value(picking->ray->direction[2])}),
+                 Value(picking->ray->length)});
         }
         return std::nullopt;
     }
@@ -1163,13 +1164,13 @@ BBLITE_IR_ENGINE_INLINE bool scene_node_set(const EngineObject& object, std::str
             set_scene_node_position_component(*engine, *node, 1, v3.y);
             set_scene_node_position_component(*engine, *node, 2, v3.z);
         } else if (key == "rotation") {
-            set_scene_node_rotation_component(*engine, *node, 0, v3.x);
-            set_scene_node_rotation_component(*engine, *node, 1, v3.y);
-            set_scene_node_rotation_component(*engine, *node, 2, v3.z);
+            set_scene_node_rotation_component(*engine, *node, 0, static_cast<float>(v3.x));
+            set_scene_node_rotation_component(*engine, *node, 1, static_cast<float>(v3.y));
+            set_scene_node_rotation_component(*engine, *node, 2, static_cast<float>(v3.z));
         } else {
-            set_scene_node_scaling_component(*engine, *node, 0, v3.x);
-            set_scene_node_scaling_component(*engine, *node, 1, v3.y);
-            set_scene_node_scaling_component(*engine, *node, 2, v3.z);
+            set_scene_node_scaling_component(*engine, *node, 0, static_cast<float>(v3.x));
+            set_scene_node_scaling_component(*engine, *node, 1, static_cast<float>(v3.y));
+            set_scene_node_scaling_component(*engine, *node, 2, static_cast<float>(v3.z));
         }
         return true;
     }
