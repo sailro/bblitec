@@ -936,7 +936,7 @@ void ui_set_inner_html(Engine& engine, UiElementHandle element, std::string_view
     struct Frame {
         UiElementHandle handle;
         std::string lower_tag;
-        bool svg;
+        bool svg = false;
     };
     const auto& root_rec = ui_element(engine, element);
     std::vector<Frame> stack;

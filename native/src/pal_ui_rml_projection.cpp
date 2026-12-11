@@ -701,6 +701,8 @@ bool UiRmlRuntime::update_element(UiElementHandle handle, bool force_style_reche
     UiProjectionScope projection_scope(projecting);
     ProjectedUiElement& projected = handle_at(projected_elements, handle);
     UiElementRecord& record = ui_element(engine, handle);
+    if (!projected.element)
+        return false;
     Rml::Element& raw = *projected.element;
     if (record.tag == "input" && (dynamic_cast<UiColorInput*>(&raw) != nullptr) !=
                                      (ui_get_attribute(engine, handle, "type") == "color"))

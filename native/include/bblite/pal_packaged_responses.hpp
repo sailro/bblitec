@@ -194,7 +194,7 @@ struct PackagedResponse {
         for (const auto& entry : table)
             if (entry.url == key)
                 return PackagedResponse{std::move(key),
-                                        entry.output.empty()
+                                        (entry.output.empty() || !realm.asset_path)
                                             ? std::string()
                                             : realm.asset_path(std::string(entry.output))};
     return std::nullopt;

@@ -888,16 +888,18 @@ void UiRenderRecorder::RenderShader(Rml::CompiledShaderHandle shader_handle,
                 append_bytes(stop.color);
             }
         }
+        bool cache_hit = false;
         if (cacheable) {
             if (const auto found = cached_gradient_textures.find(cache_key);
-                found != cached_gradient_textures.end()) {
+                found != cached_gradient_textures.end() && found->second.texture) {
                 shader.texture = found->second.texture;
                 shader.texture_cached = true;
                 shader.cache_key = std::move(cache_key);
                 ++found->second.ref_count;
+                cache_hit = true;
             }
         }
-        if (!shader.texture) {
+        if (!cache_hit) {
             const UiCpuProfile::Timer timer(cpu, cpu.sample.gradient_ms);
             if (cpu.enabled)
                 ++cpu.sample.gradients;

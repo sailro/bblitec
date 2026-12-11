@@ -699,17 +699,16 @@ inline void with_abort_signal(const Value& options, Add&& add, Remove&& remove) 
 }
 
 namespace detail {
-inline const bool abort_signal_hook_installed = []() {
-    abort_signal_hook = [](const Value& sig, std::function<void()> on_abort) -> bool {
-        const auto& held = host_of<js::AbortSignal>(sig, "addEventListener signal");
-        if (held.aborted())
-            return false;
-        static_cast<void>(
-            held.add_algorithm([rem = std::move(on_abort)](const js::Error&) { rem(); }));
-        return true;
-    };
+inline bool install_abort_signal_handler(const Value& sig, std::function<void()> on_abort) {
+    const auto& held = host_of<js::AbortSignal>(sig, "addEventListener signal");
+    if (held.aborted())
+        return false;
+    static_cast<void>(held.add_algorithm([rem = std::move(on_abort)](const js::Error&) { rem(); }));
     return true;
-}();
+}
+
+inline const bool abort_signal_hook_installed =
+    (abort_signal_hook = &install_abort_signal_handler, true);
 } // namespace detail
 
 /** `crypto.subtle.digest(algorithm, data)`: FIPS 180-4 SHA-256 returning a Promise<ArrayBuffer>. */

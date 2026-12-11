@@ -1288,13 +1288,16 @@ struct Object {
 class LiteralValues {
 public:
     LiteralValues() = default;
-    LiteralValues(std::initializer_list<Value> init) : values_(init) {}
     template <typename... Each>
-        requires(sizeof...(Each) > 0 && sizeof...(Each) <= 1024 &&
-                 (std::constructible_from<Value, Each &&> && ...))
+        requires(sizeof...(Each) > 0 && (std::constructible_from<Value, Each &&> && ...))
     LiteralValues(Each&&... each) {
         values_.reserve(sizeof...(each));
         (values_.emplace_back(std::forward<Each>(each)), ...);
+    }
+    [[nodiscard]] static LiteralValues from_vector(std::vector<Value> values) noexcept {
+        LiteralValues out;
+        out.values_ = std::move(values);
+        return out;
     }
     [[nodiscard]] std::vector<Value> take() && { return std::move(values_); }
 
@@ -8876,6 +8879,8 @@ public:
             });
             return result;
         }
+        if (!sync_iter_)
+            return js::Promise<Result>::resolved(Result{true, {}});
         auto next_val = sync_iter_->next();
         if (!next_val)
             return js::Promise<Result>::resolved(Result{true, {}});

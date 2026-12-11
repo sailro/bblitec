@@ -128,7 +128,7 @@ remember_mesh_parent_provider(const Value& parent);
                 if (std::isfinite(start) && std::isfinite(count))
                     item.thin_instance_range = std::array<double, 2>{start, count};
             }
-            native_options.ignore.push_back(std::move(item));
+            native_options.ignore.push_back(item);
         };
         if (const auto* arr = ignore.get_if<Array<Value>>()) {
             for (const Value& entry : *arr)
@@ -666,18 +666,23 @@ BBLITE_IR_ENGINE_INLINE bool scene_node_set(const EngineObject& object, std::str
  */
 class EngineObjectReadsScope {
 public:
-    explicit EngineObjectReadsScope(Engine& engine) noexcept
-        : installed_(engine), previous_(std::exchange(detail::reads_engine(), installed_)) {}
+    explicit EngineObjectReadsScope(Engine& engine, StoredEngine* reset_slot = nullptr) noexcept
+        : installed_(engine), previous_(std::exchange(detail::reads_engine(), installed_)),
+          reset_slot_(reset_slot) {}
     EngineObjectReadsScope(const EngineObjectReadsScope&) = delete;
     EngineObjectReadsScope& operator=(const EngineObjectReadsScope&) = delete;
     ~EngineObjectReadsScope() {
-        if (!installed_.live() && detail::reads_engine() == installed_)
+        const bool stack_engine = reset_slot_ && !reset_slot_->owner();
+        if (stack_engine)
+            *reset_slot_ = {};
+        if ((stack_engine || !installed_.live()) && detail::reads_engine() == installed_)
             detail::reads_engine() = previous_;
     }
 
 private:
     WeakEngine installed_;
     WeakEngine previous_;
+    StoredEngine* reset_slot_ = nullptr;
 };
 
 /**
@@ -687,14 +692,15 @@ private:
  * are answered where the program generates the node helpers
  * (`BBLITE_SCENE_NODE_TRANSFORMS`). The returned scope ends them with the engine's own.
  */
-[[nodiscard]] inline EngineObjectReadsScope install_engine_object_reads(Engine& engine) {
+[[nodiscard]] inline EngineObjectReadsScope
+install_engine_object_reads(Engine& engine, StoredEngine* reset_slot = nullptr) {
     auto& reads = engine_object_reads();
     reads.get = &detail::scene_node_get;
     reads.has = &detail::scene_node_has;
     reads.keys = &detail::scene_node_keys;
     reads.set = &detail::scene_node_set;
     reads.equal = &detail::scene_node_equal;
-    return EngineObjectReadsScope(engine);
+    return EngineObjectReadsScope(engine, reset_slot);
 }
 
 /** `event.composedPath()` as a JS Array of retained UI element handles and Document/Window targets. */

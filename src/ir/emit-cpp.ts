@@ -269,6 +269,16 @@ import {
 } from "../compiler/properties.js";
 
 /**
+ * Spell a `bbl::ir::LiteralValues` argument list: brace-initialized variadic
+ * forwarding up to 256 items (move-only, static-analyzer transparent), and an
+ * explicit reserved vector above that to stay below Clang's template-pack limit.
+ */
+function literalValuesCpp(items: readonly string[]): string {
+    if (items.length <= 256) return `{${items.join(", ")}}`;
+    return `[&]() { std::vector<bbl::ir::Value> values; values.reserve(${items.length}); ${items.map((item) => `values.emplace_back(${item});`).join(" ")} return bbl::ir::LiteralValues::from_vector(std::move(values)); }()`;
+}
+
+/**
  * What emission takes of an engine program: the engine stage's facts, the
  * engine spelling over the C++ naming the program's engine, and the frame
  * the program runs in (its includes and `main()`).
@@ -5656,7 +5666,7 @@ class ProgramEmitter {
             this.engineBlock = this.openBlocks.at(-1);
             // The engine answers the dynamic reads of the engine objects the
             // program holds as values while it lives (`install_engine_object_reads`).
-            return `auto ${name} = ${value}; ${STORED_ENGINE_HANDLE_CPP} = bbl::StoredEngine(${name}); const auto ${name}_reads = bbl::ir::install_engine_object_reads(*${STORED_ENGINE_HANDLE_CPP});`;
+            return `auto ${name} = ${value}; ${STORED_ENGINE_HANDLE_CPP} = bbl::StoredEngine(${name}); const auto ${name}_reads = bbl::ir::install_engine_object_reads(*${STORED_ENGINE_HANDLE_CPP}, &${STORED_ENGINE_HANDLE_CPP});`;
         }
         const type = this.heldType(this.localHeld(local));
         if (this.globals.has(local))
@@ -10574,7 +10584,7 @@ class ProgramEmitter {
             this.expression(field, "value", scope),
         );
         return {
-            cpp: `bbl::ir::make_object(${shape}(), {${values.join(", ")}})`,
+            cpp: `bbl::ir::make_object(${shape}(), ${literalValuesCpp(values)})`,
             held: "value",
         };
     }
@@ -10787,7 +10797,10 @@ class ProgramEmitter {
                 this.expression(element.value, "value", scope),
             ),
         );
-        if (expression.elements.every((element) => !element.spread))
+        if (
+            expression.elements.every((element) => !element.spread) &&
+            elements.length <= 256
+        )
             return {
                 cpp: `bbl::ir::make_array({${elements.join(", ")}})`,
                 held: "value",
@@ -11111,7 +11124,7 @@ class ProgramEmitter {
                 );
                 slots.push(
                     (values) =>
-                        `bbl::ir::make_array({${indices.map((index) => values[index]!).join(", ")}})`,
+                        `bbl::ir::make_array(${literalValuesCpp(indices.map((index) => values[index]!))})`,
                 );
                 continue;
             }
@@ -12468,10 +12481,11 @@ class ProgramEmitter {
         mayBeNullish = false,
     ): Spelled {
         const node = link.node;
-        const hold = (value: Spelled): Operand => {
+        const hold = (value: Spelled, mutable = false): Operand => {
             const name = this.temporary();
             const opt = optionalOf(value.held);
             const mutableNativeOptional =
+                mutable &&
                 opt !== undefined &&
                 (elementsOf(opt.value) !== undefined ||
                     entriesOf(opt.value) !== undefined ||
@@ -12511,9 +12525,14 @@ class ProgramEmitter {
                 };
             return present;
         };
-        const object = (part: IrExpression, optional: boolean): Operand => {
+        const object = (
+            part: IrExpression,
+            optional: boolean,
+            mutable = false,
+        ): Operand => {
             const held = hold(
                 this.chainLink(part, kind, scope, statements, optional),
+                mutable,
             );
             return optional ? presentPast(held) : held;
         };
@@ -12778,6 +12797,7 @@ class ProgramEmitter {
                         const receiver = object(
                             callee.receiver,
                             callee.optional,
+                            true,
                         );
                         if (
                             !link.optional &&
@@ -12869,6 +12889,7 @@ class ProgramEmitter {
                         const receiver = object(
                             callee.receiver,
                             callee.optional,
+                            true,
                         );
                         if (!link.optional)
                             return as(
@@ -13575,7 +13596,7 @@ class ProgramEmitter {
                               : {}),
                       }
                     : {
-                          cpp: `(static_cast<void>(${object.cpp}), bbl::ir::make_array({${ordered.map((key) => `bbl::ir::Value(std::string(${stringLiteral(key)}))`).join(", ")}}))`,
+                          cpp: `(static_cast<void>(${object.cpp}), bbl::ir::make_array(${literalValuesCpp(ordered.map((key) => `bbl::ir::Value(std::string(${stringLiteral(key)}))`))}))`,
                           held: "value",
                           ...(object.awaitNode
                               ? { awaitNode: object.awaitNode }

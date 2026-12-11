@@ -15,9 +15,9 @@ namespace bbl::ir {
  * plain object (`project_gpu_task_timing_snapshot`).
  */
 [[nodiscard]] inline Value
-gpu_task_timing_snapshot_value(std::shared_ptr<pal::GpuTaskTimingSnapshot> snapshot) {
+gpu_task_timing_snapshot_value(const std::shared_ptr<pal::GpuTaskTimingSnapshot>& snapshot) {
     return pal::project_gpu_task_timing_snapshot<Value>(
-        std::move(snapshot), [](const pal::GpuTaskTimingSnapshot& timing) {
+        snapshot, [](const pal::GpuTaskTimingSnapshot& timing) {
             static const Shape& task = Shape::literal({"index", "name", "durationMs"});
             static const Shape& shape =
                 Shape::literal({"status", "supported", "enabled", "frameIndex", "tasks",

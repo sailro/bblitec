@@ -30,6 +30,7 @@ std::string http_origin_of(std::string_view url) {
         if (proto == "app:" && !parsed.host().empty())
             return "app://" + parsed.host();
     } catch (const js::NamedError&) {
+        return {};
     }
     return {};
 }
