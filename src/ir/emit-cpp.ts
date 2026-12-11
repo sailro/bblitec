@@ -114,10 +114,13 @@ import {
     heldSet,
     heldStruct,
     heldTyped,
+    heldVariant,
+    isPrimitiveVariant,
     membersOf,
     promiseOf,
     structOf,
     typedOf,
+    variantOf,
     type Held,
     type IntrinsicConstant,
     type IntrinsicOperand,
@@ -410,6 +413,11 @@ function held(representation: IrRepresentation): Held {
             return "json";
         case "promise":
             return heldPromise(held(representation.value));
+        case "variant":
+            return heldVariant(
+                representation.members.map(held),
+                representation.absent,
+            );
         case "optional": {
             const value = held(representation.value);
             if (value === "value" || value === "void")
@@ -486,6 +494,7 @@ function nativeHeld(kind: Held): boolean {
         containerOf(kind) ||
         closureOf(kind) !== undefined ||
         promiseOf(kind) !== undefined ||
+        (variantOf(kind) !== undefined && !isPrimitiveVariant(kind)) ||
         kind === "dataview"
     );
 }
@@ -4341,6 +4350,19 @@ class ProgramEmitter {
         if (optional) return `std::optional<${this.heldType(optional.value)}>`;
         const prom = promiseOf(kind);
         if (prom) return `bbl::js::Promise<${this.heldType(prom)}>`;
+        const variant = variantOf(kind);
+        if (variant) {
+            const parts = [
+                ...(variant.absent === "undefined" || variant.absent === "both"
+                    ? ["bbl::ir::Undefined"]
+                    : []),
+                ...(variant.absent === "null" || variant.absent === "both"
+                    ? ["bbl::ir::Null"]
+                    : []),
+                ...variant.members.map((member) => this.heldType(member)),
+            ];
+            return `std::variant<${parts.join(", ")}>`;
+        }
         const closure = closureOf(kind);
         if (closure !== undefined)
             return `std::tuple<${this.cellCaptures(
@@ -4462,6 +4484,88 @@ class ProgramEmitter {
                     return "bbl::js::JsonValue::null_value()";
                 return `bbl::ir::to_json(${cpp})`;
             }
+        }
+        const fromVariant = variantOf(from);
+        const toVariant = variantOf(to);
+        if (fromVariant || toVariant) {
+            const hasAbsent = (
+                v: { readonly absent: "none" | "null" | "undefined" | "both" },
+                a: "null" | "undefined",
+            ): boolean => v.absent === a || v.absent === "both";
+            if (fromVariant && to === "value" && isPrimitiveVariant(from))
+                return `bbl::ir::box_variant(${cpp})`;
+            if (toVariant && from === "value") {
+                if (absent !== undefined && hasAbsent(toVariant, absent))
+                    return `${this.heldType(to)}(std::in_place_type<${absent === "null" ? "bbl::ir::Null" : "bbl::ir::Undefined"}>)`;
+                if (isPrimitiveVariant(to))
+                    return `bbl::ir::unbox_variant<${this.heldType(to)}>(${cpp})`;
+            }
+            if (toVariant && !fromVariant) {
+                if (toVariant.members.some((m) => heldEquals(m, from))) {
+                    if (
+                        structOf(from) !== undefined &&
+                        toVariant.absent !== "none"
+                    ) {
+                        const noneTag =
+                            toVariant.absent === "undefined"
+                                ? "bbl::ir::Undefined"
+                                : "bbl::ir::Null";
+                        return `[&](const auto& r) -> ${this.heldType(to)} { return r ? ${this.heldType(to)}(std::in_place_type<${this.heldType(from)}>, r) : ${this.heldType(to)}(std::in_place_type<${noneTag}>); }(${cpp})`;
+                    }
+                    return `${this.heldType(to)}(std::in_place_type<${this.heldType(from)}>, ${cpp})`;
+                }
+                const fromOpt = optionalOf(from);
+                if (
+                    fromOpt &&
+                    toVariant.members.some((m) =>
+                        heldEquals(m, fromOpt.value),
+                    ) &&
+                    hasAbsent(toVariant, fromOpt.absent)
+                ) {
+                    const noneTag =
+                        fromOpt.absent === "null"
+                            ? "bbl::ir::Null"
+                            : "bbl::ir::Undefined";
+                    return `[&](const auto& opt) -> ${this.heldType(to)} { return opt.has_value() ? ${this.heldType(to)}(std::in_place_type<${this.heldType(fromOpt.value)}>, *opt) : ${this.heldType(to)}(std::in_place_type<${noneTag}>); }(${cpp})`;
+                }
+            }
+            if (fromVariant && !toVariant) {
+                if (fromVariant.members.some((m) => heldEquals(m, to)))
+                    return `bbl::ir::variant_as<${this.heldType(to)}>(${cpp}, ${siteLiteral(node)})`;
+                const toOpt = optionalOf(to);
+                if (
+                    toOpt &&
+                    fromVariant.members.some((m) => heldEquals(m, toOpt.value))
+                )
+                    return `bbl::ir::variant_as_optional<${this.heldType(toOpt.value)}>(${cpp}, ${toOpt.absent === "null"}, ${siteLiteral(node)})`;
+                if (isPrimitiveVariant(from) && unboxedTypes.has(to))
+                    return this.convert(
+                        `bbl::ir::box_variant(${cpp})`,
+                        "value",
+                        to,
+                        node,
+                    );
+            }
+            if (fromVariant && toVariant) {
+                const absentSubset =
+                    fromVariant.absent === "none" ||
+                    (fromVariant.absent === "null" &&
+                        hasAbsent(toVariant, "null")) ||
+                    (fromVariant.absent === "undefined" &&
+                        hasAbsent(toVariant, "undefined")) ||
+                    (fromVariant.absent === "both" &&
+                        toVariant.absent === "both");
+                const memberSubset = fromVariant.members.every((m) =>
+                    toVariant.members.some((t) => heldEquals(m, t)),
+                );
+                if (absentSubset && memberSubset)
+                    return `bbl::ir::variant_widen<${this.heldType(to)}>(${cpp})`;
+                return `bbl::ir::variant_narrow<${this.heldType(to)}>(${cpp}, ${siteLiteral(node)})`;
+            }
+            return refuse(
+                node,
+                `A ${formatHeld(from)} is used as a ${formatHeld(to)}; the IR states no conversion.`,
+            );
         }
         // A primitive or native value that may be absent: a primitive boxed
         // as its value or its absent one, unboxed from undefined or null (the
@@ -4619,6 +4723,8 @@ class ProgramEmitter {
 
     /** ToNumber of the value, for the operators that convert. */
     private numeric(operand: Spelled, node: ts.Node): string {
+        if (variantOf(operand.held))
+            return `bbl::ir::variant_to_number(${operand.cpp})`;
         switch (operand.held) {
             case "number":
                 return operand.cpp;
@@ -4638,6 +4744,8 @@ class ProgramEmitter {
 
     /** ToString of the value. */
     private stringOf(operand: Spelled, node: ts.Node): string {
+        if (variantOf(operand.held))
+            return `bbl::ir::variant_to_string(${operand.cpp})`;
         switch (operand.held) {
             case "string":
                 return operand.cpp;
@@ -4719,6 +4827,11 @@ class ProgramEmitter {
                 held: "boolean",
                 precedence: CPP_PRECEDENCE.postfix,
             };
+        if (variantOf(operand.held))
+            return {
+                cpp: `bbl::ir::variant_truthy(${operand.cpp})`,
+                held: "boolean",
+            };
         const optional = optionalOf(operand.held);
         if (optional)
             return {
@@ -4785,6 +4898,48 @@ class ProgramEmitter {
         which: "null" | "undefined" | "nullish",
         type?: ts.Type,
     ): Spelled {
+        const variant = variantOf(operand.held);
+        if (variant) {
+            const hasNull =
+                variant.absent === "null" || variant.absent === "both";
+            const hasUndef =
+                variant.absent === "undefined" || variant.absent === "both";
+            if (which === "null")
+                return {
+                    cpp: hasNull
+                        ? `std::holds_alternative<bbl::ir::Null>(${operand.cpp})`
+                        : `(static_cast<void>(${operand.cpp}), false)`,
+                    held: "boolean",
+                };
+            if (which === "undefined")
+                return {
+                    cpp: hasUndef
+                        ? `std::holds_alternative<bbl::ir::Undefined>(${operand.cpp})`
+                        : `(static_cast<void>(${operand.cpp}), false)`,
+                    held: "boolean",
+                };
+            if (hasNull && hasUndef) {
+                const v = this.temporary();
+                return {
+                    cpp: `[&]() { const auto& ${v} = ${operand.cpp}; return std::holds_alternative<bbl::ir::Null>(${v}) || std::holds_alternative<bbl::ir::Undefined>(${v}); }()`,
+                    held: "boolean",
+                };
+            }
+            if (hasNull)
+                return {
+                    cpp: `std::holds_alternative<bbl::ir::Null>(${operand.cpp})`,
+                    held: "boolean",
+                };
+            if (hasUndef)
+                return {
+                    cpp: `std::holds_alternative<bbl::ir::Undefined>(${operand.cpp})`,
+                    held: "boolean",
+                };
+            return {
+                cpp: `(static_cast<void>(${operand.cpp}), false)`,
+                held: "boolean",
+            };
+        }
         // A struct reference to none is the one absent value its checked
         // type admits, else its struct's.
         const struct = structOf(operand.held);
@@ -7268,8 +7423,21 @@ class ProgramEmitter {
                         "A JSON document generation decoded is read at run time.",
                     );
                 return this.constant(expression.value);
-            case "local":
-                return this.readLocal(expression.local, scope, node);
+            case "local": {
+                const read = this.readLocal(expression.local, scope, node);
+                const narrowed = this.heldOf(expression);
+                if (
+                    variantOf(read.held) !== undefined &&
+                    !heldEquals(read.held, narrowed) &&
+                    narrowed !== "value" &&
+                    narrowed !== "void"
+                )
+                    return {
+                        cpp: this.convert(read.cpp, read.held, narrowed, node),
+                        held: narrowed,
+                    };
+                return read;
+            }
             case "this":
                 if (!scope.self)
                     return refuse(
@@ -7959,8 +8127,75 @@ class ProgramEmitter {
                 cpp: jsStringLength(object.cpp),
                 held: "number",
             };
-        // A native struct's field; a native array's length.
+        // A native struct's field; a native array's length; a native variant's common field.
         object = this.presentNative(object, node);
+        const objVariant = variantOf(object.held);
+        if (objVariant && objVariant.absent === "none") {
+            if (
+                name === "length" &&
+                objVariant.members.every(
+                    (m) =>
+                        m === "string" ||
+                        elementsOf(m) !== undefined ||
+                        typedOf(m) !== undefined ||
+                        (structOf(m) !== undefined &&
+                            this.nativeStruct(structOf(m)!).length !==
+                                undefined),
+                )
+            ) {
+                const arms = objVariant.members.map((m) => {
+                    const cppType = this.heldType(m);
+                    const expr =
+                        m === "string"
+                            ? "bbl::js::string_length(item)"
+                            : structOf(m) !== undefined
+                              ? `${this.nativeStruct(structOf(m)!).length!.toFixed(1)}`
+                              : "static_cast<double>(item.size())";
+                    return `if constexpr (std::is_same_v<U, ${cppType}>) return ${expr};`;
+                });
+                return {
+                    cpp: `std::visit([](const auto& item) -> double { using U = std::decay_t<decltype(item)>; ${arms.join(" else ")} }, ${object.cpp})`,
+                    held: "number",
+                };
+            }
+            if (objVariant.members.every((m) => structOf(m) !== undefined)) {
+                const perArm = objVariant.members.map((m) => {
+                    const sid = structOf(m)!;
+                    const getter = this.nativeAccessor(sid, name)?.get;
+                    if (getter)
+                        return {
+                            cppType: this.heldType(m),
+                            expr: `${this.functionNames.get(getter)!}(item)`,
+                            held: held(this.resultRepresentation(getter)),
+                        };
+                    const field = this.nativeField(sid, name, node);
+                    return {
+                        cppType: this.heldType(m),
+                        expr: `item->${field.cpp}`,
+                        held: field.held,
+                    };
+                });
+                const firstHeld = perArm[0]!.held;
+                const sameHeld = perArm.every((arm) =>
+                    heldEquals(arm.held, firstHeld),
+                );
+                const resultHeld = sameHeld
+                    ? firstHeld
+                    : heldVariant(
+                          perArm.map((arm) => arm.held),
+                          "none",
+                      );
+                const resultType = this.heldType(resultHeld);
+                const branches = perArm.map(
+                    (arm) =>
+                        `if constexpr (std::is_same_v<U, ${arm.cppType}>) return ${this.convert(arm.expr, arm.held, resultHeld, node)};`,
+                );
+                return {
+                    cpp: `std::visit([](const auto& item) -> ${resultType} { using U = std::decay_t<decltype(item)>; ${branches.join(" else ")} }, ${object.cpp})`,
+                    held: resultHeld,
+                };
+            }
+        }
         const struct = structOf(object.held);
         // A tuple's length: the one its literals share.
         const tupleLength =
@@ -9126,6 +9361,11 @@ class ProgramEmitter {
                         cpp: `${asOperand(operand, CPP_PRECEDENCE.postfix)}.type_of()`,
                         held: "string",
                     };
+                if (variantOf(operand.held))
+                    return {
+                        cpp: `bbl::ir::variant_type_of(${operand.cpp})`,
+                        held: "string",
+                    };
                 // A native value's type is its kind's; a reference to none's,
                 // an optional none's, its absent value's.
                 const present = (kind: Held): string =>
@@ -9383,6 +9623,40 @@ class ProgramEmitter {
                         held: "boolean",
                     };
                 }
+                const keyConst = source
+                    ? constantOf(source.left)?.value
+                    : undefined;
+                if (typeof keyConst === "string") {
+                    const rightVariant = variantOf(right.held);
+                    if (rightVariant) {
+                        const branches = rightVariant.members.map((m) => {
+                            const sid = structOf(m);
+                            const cppType = this.heldType(m);
+                            const has =
+                                sid !== undefined &&
+                                this.nativeStruct(sid).fields.some(
+                                    (f) => f.name === keyConst,
+                                );
+                            return `if constexpr (std::is_same_v<U, ${cppType}>) return ${has ? "true" : "false"};`;
+                        });
+                        return {
+                            cpp: `(static_cast<void>(${left.cpp}), std::visit([](const auto& item) -> bool { using U = std::decay_t<decltype(item)>; ${branches.join(" else ")} else return false; }, ${right.cpp}))`,
+                            held: "boolean",
+                        };
+                    }
+                    const rightStruct = structOf(
+                        this.unwrapNativeHeld(right.held),
+                    );
+                    if (rightStruct !== undefined) {
+                        const has = this.nativeStruct(rightStruct).fields.some(
+                            (f) => f.name === keyConst,
+                        );
+                        return {
+                            cpp: `(static_cast<void>(${left.cpp}), static_cast<void>(${right.cpp}), ${has ? "true" : "false"})`,
+                            held: "boolean",
+                        };
+                    }
+                }
                 const handle = handleOf(right.held);
                 const key = source && generationValue(source.left);
                 // A scene node's key the engine answers, the key a
@@ -9491,6 +9765,61 @@ class ProgramEmitter {
                     held: "boolean",
                 };
             });
+        const leftVariant = variantOf(left.held);
+        const rightVariant = variantOf(right.held);
+        if (leftVariant || rightVariant) {
+            if (
+                leftVariant &&
+                rightVariant &&
+                heldEquals(left.held, right.held)
+            )
+                return compare((a, b) => ({
+                    cpp: `bbl::ir::variant_strict_equals(${a}, ${b})`,
+                    held: "boolean",
+                }));
+            if (
+                leftVariant &&
+                !rightVariant &&
+                leftVariant.members.some((m) => heldEquals(m, right.held))
+            )
+                return compare((a, b) => ({
+                    cpp: `bbl::ir::variant_equals_member<${this.heldType(right.held)}>(${a}, ${b})`,
+                    held: "boolean",
+                }));
+            if (
+                rightVariant &&
+                !leftVariant &&
+                rightVariant.members.some((m) => heldEquals(m, left.held))
+            )
+                return compare((a, b) => ({
+                    cpp: `bbl::ir::variant_equals_member<${this.heldType(left.held)}>(${b}, ${a})`,
+                    held: "boolean",
+                }));
+            if (
+                leftVariant &&
+                right.held !== "value" &&
+                !rightVariant &&
+                !leftVariant.members.some((m) => heldEquals(m, right.held))
+            )
+                return compare((a, b) => ({
+                    cpp: `(static_cast<void>(${a}), static_cast<void>(${b}), false)`,
+                    held: "boolean",
+                }));
+            if (
+                rightVariant &&
+                left.held !== "value" &&
+                !leftVariant &&
+                !rightVariant.members.some((m) => heldEquals(m, left.held))
+            )
+                return compare((a, b) => ({
+                    cpp: `(static_cast<void>(${a}), static_cast<void>(${b}), false)`,
+                    held: "boolean",
+                }));
+            return compare((a, b) => ({
+                cpp: `bbl::ir::strict_equals(${boxedOperand(a, left)}, ${boxedOperand(b, right)})`,
+                held: "boolean",
+            }));
+        }
         // Arrays are the same where their elements are (including optional arrays).
         const leftOptional = optionalOf(left.held);
         const rightOptional = optionalOf(right.held);

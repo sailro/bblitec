@@ -788,6 +788,12 @@ export type IrRepresentation =
     | { readonly kind: "json" }
     /** A native promise settling to `value` (`bbl::js::Promise<T>`). */
     | { readonly kind: "promise"; readonly value: IrRepresentation }
+    /** A native tagged union of distinct primitives or native kinds (`std::variant<...>`). */
+    | {
+          readonly kind: "variant";
+          readonly members: readonly IrRepresentation[];
+          readonly absent: "none" | "null" | "undefined" | "both";
+      }
     /** A typed array storage holds natively, of C++ elements `type`. */
     | {
           readonly kind: "typed-numbers";

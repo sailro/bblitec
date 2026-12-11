@@ -9,6 +9,7 @@ import {
     valueKindOf,
 } from "../compiler/type-facts.js";
 import {
+    classMethod,
     type IrBinaryOperator,
     type IrExpression,
     type IrFunction,
@@ -122,6 +123,8 @@ export interface NativeGroups {
     readonly settledAsync: ReadonlySet<IrFunction>;
     /** Each native promise group's settled element kind. */
     readonly promises: ReadonlyMap<PromiseSite, NativeElement>;
+    /** Places holding a native tagged variant of multiple native kinds or native + primitives. */
+    readonly variantPlaces: ReadonlySet<FlowNode>;
 }
 
 /** The `type` of a binary view site that is a DataView, not a typed array. */
@@ -474,11 +477,110 @@ export function dictionaryValueType(
         : undefined;
 }
 
-/** Whether a representation holds its value unboxed. */
+/** Whether a representation holds its value unboxed (a primitive, or a non-undefined primitive variant). */
 export function unboxed(representation: IrRepresentation): boolean {
-    return ["number", "string", "boolean", "bigint"].includes(
-        representation.kind,
+    if (["number", "string", "boolean", "bigint"].includes(representation.kind))
+        return true;
+    return (
+        representation.kind === "variant" &&
+        (representation.absent === "none" ||
+            representation.absent === "null") &&
+        representation.members.every((member) =>
+            ["number", "string", "boolean", "bigint"].includes(member.kind),
+        )
     );
+}
+
+/** Whether a type's non-nullish members can include a given allocation (for narrowing a variant). */
+export function matchesNarrowedType(
+    checker: ts.TypeChecker,
+    allocation: Allocation,
+    type: ts.Type,
+    fieldsOf: (layout: IrLayout) => readonly string[],
+): boolean {
+    if ((type.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !== 0)
+        return true;
+    const present = presentMembers(type);
+    if (present.length === 0) return false;
+    return present.some((member) => {
+        if (isLayout(allocation)) {
+            if (heldKind(checker, member) !== "object") return false;
+            if (allocation.class) {
+                const classSymbol = allocation.class.declaration.name
+                    ? checker.getSymbolAtLocation(
+                          allocation.class.declaration.name,
+                      )
+                    : undefined;
+                if (
+                    classSymbol &&
+                    member.getSymbol() &&
+                    (member.getSymbol()!.flags & ts.SymbolFlags.Class) !== 0
+                )
+                    return member.getSymbol() === classSymbol;
+            }
+            const layoutFieldNames = new Set(fieldsOf(allocation));
+            const requiredProps = member
+                .getProperties()
+                .filter((prop) => (prop.flags & ts.SymbolFlags.Optional) === 0);
+            return requiredProps.every((prop) => {
+                const name = prop.getName();
+                return (
+                    layoutFieldNames.has(name) ||
+                    (allocation.class !== undefined &&
+                        (classMethod(allocation.class, name) !== undefined ||
+                            allocation.class.accessors.has(name)))
+                );
+            });
+        }
+        if (isArraySite(allocation))
+            return heldKind(checker, member) === "array";
+        if (isMapSite(allocation))
+            return (
+                member.getSymbol()?.getName() ===
+                (allocation.weak ? "WeakMap" : "Map")
+            );
+        if (isSetSite(allocation))
+            return member.getSymbol()?.getName() === "Set";
+        if (isDictionarySite(allocation))
+            return heldKind(checker, member) === "object";
+        if (isTypedSite(allocation)) {
+            const symName = member.getSymbol()?.getName() ?? "";
+            return allocation.type === DATA_VIEW
+                ? symName === "DataView"
+                : symName !== "" &&
+                      member.getSymbol() !== undefined &&
+                      heldKind(checker, member) === "object";
+        }
+        if (isPromiseSite(allocation))
+            return member.getSymbol()?.getName() === "Promise";
+        if (isFunction(allocation))
+            return heldKind(checker, member) === "function";
+        if (isJsonSite(allocation))
+            return (
+                nativeHandleKind(member, false) === undefined &&
+                pinnedResourceValueKind(member) === undefined
+            );
+        return true;
+    });
+}
+
+/** Primitive kinds in a type's non-nullish members (e.g. `["number", "string"]` for `Box | number | string`). */
+export function primitiveUnionMembers(
+    checker: ts.TypeChecker,
+    type: ts.Type,
+): readonly ("number" | "string" | "boolean" | "bigint")[] {
+    const found = new Set<"number" | "string" | "boolean" | "bigint">();
+    for (const member of presentMembers(type)) {
+        const k = heldKind(checker, member);
+        if (
+            k === "number" ||
+            k === "string" ||
+            k === "boolean" ||
+            k === "bigint"
+        )
+            found.add(k);
+    }
+    return [...found].sort();
 }
 
 /** The array index a key's type names (`spec[2]`, `t[I]` with `const I = 1`), if one. */
@@ -549,18 +651,39 @@ export function representationOf(
     if (handles.size === 1 && handle !== undefined)
         return { kind: "handle", handle, absent };
     const kinds = new Set(present.map((member) => heldKind(checker, member)));
-    if (kinds.size !== 1) return { kind: "dynamic" };
+    if (kinds.size !== 1) {
+        const primitiveKinds = [...kinds].filter(
+            (k): k is "number" | "string" | "boolean" | "bigint" =>
+                k === "number" ||
+                k === "string" ||
+                k === "boolean" ||
+                k === "bigint",
+        );
+        if (
+            primitiveKinds.length === kinds.size &&
+            primitiveKinds.length >= 2
+        ) {
+            primitiveKinds.sort();
+            return {
+                kind: "variant",
+                members: primitiveKinds.map((kind) => ({ kind })),
+                absent,
+            };
+        }
+        return { kind: "dynamic" };
+    }
     const kind = [...kinds][0]!;
     switch (kind) {
         case "number":
         case "string":
         case "boolean":
         case "bigint":
-            // An absent one of one kind (null, or undefined) is optional.
+            // An absent one of one kind (null, or undefined) is optional;
+            // both null and undefined is a tagged variant.
             return absent === "none"
                 ? { kind }
                 : absent === "both"
-                  ? { kind: "dynamic" }
+                  ? { kind: "variant", members: [{ kind }], absent: "both" }
                   : { kind: "optional", value: { kind }, absent };
         case "array": {
             const elements = present.map(

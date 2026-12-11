@@ -210,7 +210,13 @@ export type Held =
     /** A native typed array of the C++ elements `elementType` names. */
     | { readonly kind: "typed"; readonly elementType: string }
     /** A native promise settling to `value` (`bbl::js::Promise<T>`). */
-    | { readonly kind: "promise"; readonly value: Held };
+    | { readonly kind: "promise"; readonly value: Held }
+    /** A native tagged union of distinct primitives or native kinds (`std::variant<...>`). */
+    | {
+          readonly kind: "variant";
+          readonly members: readonly Held[];
+          readonly absent: "none" | "null" | "undefined" | "both";
+      };
 
 /** Specification for wrapping a native closure (`heldClosure`) as a C++ callback. */
 export interface NativeCallbackSpec {
@@ -268,6 +274,21 @@ export function heldPromise(value: Held): Held {
     return { kind: "promise", value };
 }
 
+export function heldVariant(
+    members: readonly Held[],
+    absent: "none" | "null" | "undefined" | "both",
+): Held {
+    const unique = new Map<string, Held>();
+    for (const member of members) {
+        const key = formatHeld(member);
+        if (!unique.has(key)) unique.set(key, member);
+    }
+    const sorted = [...unique.entries()]
+        .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+        .map(([, member]) => member);
+    return { kind: "variant", members: sorted, absent };
+}
+
 /** Structural equality for `Held` kinds, including nested containers and optionals. */
 export function heldEquals(left: Held, right: Held): boolean {
     if (left === right) return true;
@@ -318,6 +339,15 @@ export function heldEquals(left: Held, right: Held): boolean {
             return (
                 right.kind === "promise" && heldEquals(left.value, right.value)
             );
+        case "variant":
+            return (
+                right.kind === "variant" &&
+                left.absent === right.absent &&
+                left.members.length === right.members.length &&
+                left.members.every((member, index) =>
+                    heldEquals(member, right.members[index]!),
+                )
+            );
     }
 }
 
@@ -347,6 +377,8 @@ export function formatHeld(kind: Held): string {
             return `typed:${kind.elementType}`;
         case "promise":
             return `promise:${formatHeld(kind.value)}`;
+        case "variant":
+            return `variant:${kind.absent}:${kind.members.map(formatHeld).join("|")}`;
     }
 }
 
@@ -437,6 +469,33 @@ export function promiseOf(kind: Held): Held | undefined {
     return typeof kind === "object" && kind.kind === "promise"
         ? kind.value
         : undefined;
+}
+
+/** The members and absence of a native tagged variant (`std::variant<...>`). */
+export function variantOf(kind: Held):
+    | {
+          readonly members: readonly Held[];
+          readonly absent: "none" | "null" | "undefined" | "both";
+      }
+    | undefined {
+    return typeof kind === "object" && kind.kind === "variant"
+        ? { members: kind.members, absent: kind.absent }
+        : undefined;
+}
+
+/** Whether a variant holds only boxable primitives (no native structs/containers/closures). */
+export function isPrimitiveVariant(kind: Held): boolean {
+    const v = variantOf(kind);
+    return (
+        v !== undefined &&
+        v.members.every(
+            (m) =>
+                m === "number" ||
+                m === "string" ||
+                m === "boolean" ||
+                m === "bigint",
+        )
+    );
 }
 
 /** A constant operand's value. */
@@ -7655,7 +7714,45 @@ export const IR_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
     ["Number.isSafeInteger", numberPredicateFunction("number_is_safe_integer")],
     ["isFinite", numberPredicateFunction("is_finite")],
     ["isNaN", numberPredicateFunction("is_nan")],
-    ["Array.isArray", valueFunction("is_array", "boolean")],
+    [
+        "Array.isArray",
+        (call, spelling) => {
+            const [arg] = plainArguments(call, spelling, 1, 1);
+            if (variantOf(arg!.held))
+                return {
+                    cpp: `bbl::ir::variant_is_array(${arg!.cpp})`,
+                    held: "boolean",
+                };
+            if (elementsOf(arg!.held))
+                return {
+                    cpp: `(static_cast<void>(${arg!.cpp}), true)`,
+                    held: "boolean",
+                };
+            if (
+                structOf(arg!.held) !== undefined ||
+                entriesOf(arg!.held) !== undefined ||
+                membersOf(arg!.held) !== undefined ||
+                dictionaryOf(arg!.held) !== undefined ||
+                typedOf(arg!.held) !== undefined ||
+                promiseOf(arg!.held) !== undefined ||
+                closureOf(arg!.held) !== undefined ||
+                arg!.held === "dataview"
+            )
+                return {
+                    cpp: `(static_cast<void>(${arg!.cpp}), false)`,
+                    held: "boolean",
+                };
+            if (arg!.held === "json")
+                return {
+                    cpp: `(${arg!.cpp}).is_array()`,
+                    held: "boolean",
+                };
+            return {
+                cpp: `bbl::ir::is_array(${spelling.convert(arg!, "value")})`,
+                held: "boolean",
+            };
+        },
+    ],
     ...promiseRows(),
     ...UI_ROWS,
     ...DOM_LISTENER_ROWS,

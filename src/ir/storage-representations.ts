@@ -39,7 +39,9 @@ import {
     isPromiseSite,
     isSetSite,
     isTypedSite,
+    matchesNarrowedType,
     objectEntriesOf,
+    primitiveUnionMembers,
     representationOf,
     setMemberType,
     unboxed,
@@ -317,29 +319,86 @@ export function createRepresentationResolver(
             place.values.size === 0
         )
             return undefined;
-        const roots = new Set(
-            [...place.values].map((value) =>
-                isLayout(value) ||
-                isArraySite(value) ||
-                isMapSite(value) ||
-                isSetSite(value) ||
-                isDictionarySite(value) ||
-                isTypedSite(value) ||
-                isJsonSite(value) ||
-                isPromiseSite(value) ||
-                isFunction(value)
-                    ? nativeState!.groups.get(value)
-                    : undefined,
-            ),
+        const allValues = [...place.values];
+        const allMapped = allValues.map((value) =>
+            isLayout(value) ||
+            isArraySite(value) ||
+            isMapSite(value) ||
+            isSetSite(value) ||
+            isDictionarySite(value) ||
+            isTypedSite(value) ||
+            isJsonSite(value) ||
+            isPromiseSite(value) ||
+            isFunction(value)
+                ? nativeState!.groups.get(value)
+                : undefined,
         );
-        const [root] = roots;
-        if (roots.size !== 1 || !root) return undefined;
-        const groupRep = groupRepresentationFn(root);
-        const absent =
-            uncheckedNonNullLocal && groupRep.kind !== "struct"
-                ? "undefined"
-                : absentOf(type);
-        return placeRepresentation(groupRep, absent);
+        if (allMapped.some((root) => !root)) return undefined;
+        const distinctRoots = new Set(allMapped as Allocation[]);
+        const prims = primitiveUnionMembers(checker, type);
+        if (distinctRoots.size === 1 && prims.length === 0) {
+            const [root] = distinctRoots;
+            const groupRep = groupRepresentationFn(root!);
+            const absent =
+                uncheckedNonNullLocal && groupRep.kind !== "struct"
+                    ? "undefined"
+                    : absentOf(type);
+            return placeRepresentation(groupRep, absent);
+        }
+        // `JsonValue` natively carries JS primitives/null/undefined; never wrap
+        // it in a `std::variant` with primitives or other native kinds.
+        if ([...distinctRoots].some(isJsonSite)) return undefined;
+        // Multi-root or native + primitive union: filter by narrowed `type`.
+        const activeValues = allValues.filter((value) =>
+            matchesNarrowedType(checker, value, type, fieldsOf),
+        );
+        const activeRoots = new Set<Allocation>();
+        for (const value of activeValues) {
+            const root = nativeState.groups.get(value);
+            if (!root) return undefined;
+            activeRoots.add(root);
+        }
+        const absent = uncheckedNonNullLocal
+            ? absentOf(type) === "null" || absentOf(type) === "both"
+                ? "both"
+                : "undefined"
+            : absentOf(type);
+        if (activeRoots.size === 0 && prims.length > 0) {
+            if (prims.length === 1) {
+                const kind = prims[0]!;
+                return absent === "none"
+                    ? { kind }
+                    : absent === "both"
+                      ? { kind: "variant", members: [{ kind }], absent: "both" }
+                      : { kind: "optional", value: { kind }, absent };
+            }
+            return {
+                kind: "variant",
+                members: prims.map((kind) => ({ kind })),
+                absent,
+            };
+        }
+        if (activeRoots.size === 1 && prims.length === 0) {
+            const [root] = activeRoots;
+            const groupRep = groupRepresentationFn(root!);
+            const singleAbsent =
+                uncheckedNonNullLocal && groupRep.kind !== "struct"
+                    ? "undefined"
+                    : absentOf(type);
+            return placeRepresentation(groupRep, singleAbsent);
+        }
+        if (activeRoots.size + prims.length >= 2) {
+            const members: IrRepresentation[] = [];
+            for (const root of activeRoots) {
+                const rep = groupRepresentationFn(root);
+                members.push(
+                    rep.kind === "struct" ? { ...rep, absent: "none" } : rep,
+                );
+            }
+            for (const kind of prims) members.push({ kind });
+            return { kind: "variant", members, absent };
+        }
+        return undefined;
     };
 
     /** The field `name` of the native struct `object` holds, where it holds one. */
@@ -705,9 +764,40 @@ export function createRepresentationResolver(
             // partial record): the read is undefined until the analysis
             // proves the field present.
             case "property": {
-                // A native struct's primitive field is always present.
+                // A native struct's (or struct-variant's) primitive field is always present.
                 const field = nativeField(value.object, value.name);
                 if (field) return field.kind === "value";
+                const objVariant = representation(value.object);
+                if (
+                    objVariant.kind === "variant" &&
+                    objVariant.absent === "none" &&
+                    objVariant.members.length > 0 &&
+                    objVariant.members.every((m) => m.kind === "struct") &&
+                    nativeState
+                ) {
+                    if (!structFieldsById) {
+                        structFieldsById = new Map();
+                        for (const [
+                            layout,
+                            structSlots,
+                        ] of nativeState.structFields)
+                            structFieldsById.set(
+                                layout.id,
+                                new Map(
+                                    structSlots.map((each) => [
+                                        each.name,
+                                        each,
+                                    ]),
+                                ),
+                            );
+                    }
+                    const fieldsMatch = objVariant.members.every((m) => {
+                        if (m.kind !== "struct") return false;
+                        const f = structFieldsById!.get(m.id)?.get(value.name);
+                        return f !== undefined && f.kind !== "value";
+                    });
+                    if (fieldsMatch) return false;
+                }
                 // A string's, array's, or typed array's length, a buffer/view's
                 // byte metrics, and a Map/Set's size are always numbers — even
                 // when the container itself is held dynamically.
@@ -983,9 +1073,13 @@ export function createRepresentationResolver(
                           : // A primitive that may be undefined holds an
                             // unchecked undefined as none.
                             !(
-                                held.kind === "optional" &&
-                                held.absent === "undefined" &&
-                                unboxed(held.value)
+                                (held.kind === "optional" &&
+                                    held.absent === "undefined" &&
+                                    unboxed(held.value)) ||
+                                (held.kind === "variant" &&
+                                    (held.absent === "undefined" ||
+                                        held.absent === "both") &&
+                                    held.members.every(unboxed))
                             ) && mayBeUnchecked(value)
                 ) {
                     unchecked.add(local);

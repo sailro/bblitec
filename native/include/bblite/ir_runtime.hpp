@@ -1755,6 +1755,276 @@ namespace detail {
     return value.is<Undefined>() ? std::numeric_limits<double>::infinity() : to_number(value);
 }
 
+namespace detail {
+template <typename T> inline constexpr bool is_js_ref_v = false;
+template <typename T> inline constexpr bool is_js_ref_v<js::Ref<T>> = true;
+template <typename T> inline constexpr bool is_js_array_v = false;
+template <typename T> inline constexpr bool is_js_array_v<js::Array<T>> = true;
+template <typename T> inline constexpr bool is_std_tuple_v = false;
+template <typename... Ts> inline constexpr bool is_std_tuple_v<std::tuple<Ts...>> = true;
+
+template <typename T> [[nodiscard]] bool variant_member_equals(const T& left, const T& right) {
+    if constexpr (std::is_same_v<T, Undefined> || std::is_same_v<T, Null>)
+        return true;
+    else if constexpr (is_js_array_v<T>)
+        return left.retained_storage() == right.retained_storage();
+    else if constexpr (std::is_same_v<T, js::JsonValue>)
+        return left.strict_equals(right);
+    else if constexpr (requires { left == right; })
+        return left == right;
+    else
+        return false;
+}
+
+template <typename Variant, typename First, typename... Rest>
+[[nodiscard]] Variant unbox_variant_impl(const Value& value) {
+    if constexpr (std::is_same_v<First, Undefined>) {
+        if (value.is<Undefined>())
+            return Variant(std::in_place_type<Undefined>);
+    } else if constexpr (std::is_same_v<First, Null>) {
+        if (value.is<Null>())
+            return Variant(std::in_place_type<Null>);
+    } else if constexpr (std::is_same_v<First, bool>) {
+        if (const auto* found = value.get_if<bool>())
+            return Variant(std::in_place_type<bool>, *found);
+    } else if constexpr (std::is_same_v<First, double>) {
+        if (const auto* found = value.get_if<double>())
+            return Variant(std::in_place_type<double>, *found);
+    } else if constexpr (std::is_same_v<First, std::string>) {
+        if (const auto* found = value.get_if<std::string>())
+            return Variant(std::in_place_type<std::string>, *found);
+    } else if constexpr (std::is_same_v<First, BigInt>) {
+        if (const auto* found = value.get_if<BigInt>())
+            return Variant(std::in_place_type<BigInt>, *found);
+    }
+    if constexpr (sizeof...(Rest) > 0)
+        return unbox_variant_impl<Variant, Rest...>(value);
+    throw js::NamedError("TypeError", "Value does not match any alternative of native variant.");
+}
+
+template <typename Variant> struct VariantUnboxer;
+template <typename... Ts> struct VariantUnboxer<std::variant<Ts...>> {
+    [[nodiscard]] static std::variant<Ts...> run(const Value& value) {
+        return unbox_variant_impl<std::variant<Ts...>, Ts...>(value);
+    }
+};
+} // namespace detail
+
+/** `typeof` on a native tagged variant (`std::variant<...>`). */
+template <typename... Ts>
+[[nodiscard]] std::string variant_type_of(const std::variant<Ts...>& value) {
+    return std::visit(
+        [](const auto& item) -> std::string {
+            using U = std::decay_t<decltype(item)>;
+            if constexpr (std::is_same_v<U, Undefined>)
+                return "undefined";
+            else if constexpr (std::is_same_v<U, Null>)
+                return "object";
+            else if constexpr (std::is_same_v<U, bool>)
+                return "boolean";
+            else if constexpr (std::is_same_v<U, double>)
+                return "number";
+            else if constexpr (std::is_same_v<U, std::string>)
+                return "string";
+            else if constexpr (std::is_same_v<U, BigInt>)
+                return "bigint";
+            else if constexpr (std::is_same_v<U, js::JsonValue>)
+                return item.type_of();
+            else if constexpr (detail::is_std_tuple_v<U>)
+                return "function";
+            else
+                return "object";
+        },
+        value);
+}
+
+/** Truthiness of a native tagged variant (`std::variant<...>`). */
+template <typename... Ts> [[nodiscard]] bool variant_truthy(const std::variant<Ts...>& value) {
+    return std::visit(
+        [](const auto& item) -> bool {
+            using U = std::decay_t<decltype(item)>;
+            if constexpr (std::is_same_v<U, Undefined> || std::is_same_v<U, Null>)
+                return false;
+            else if constexpr (std::is_same_v<U, bool>)
+                return item;
+            else if constexpr (std::is_same_v<U, double>)
+                return item != 0.0 && item == item;
+            else if constexpr (std::is_same_v<U, std::string>)
+                return !item.empty();
+            else if constexpr (std::is_same_v<U, BigInt>)
+                return !item.is_zero();
+            else if constexpr (std::is_same_v<U, js::JsonValue>)
+                return item.truthy();
+            else if constexpr (detail::is_js_ref_v<U>)
+                return static_cast<bool>(item);
+            else
+                return true;
+        },
+        value);
+}
+
+/** `Array.isArray` on a native tagged variant (`std::variant<...>`). */
+template <typename... Ts> [[nodiscard]] bool variant_is_array(const std::variant<Ts...>& value) {
+    return std::visit(
+        [](const auto& item) -> bool {
+            using U = std::decay_t<decltype(item)>;
+            if constexpr (detail::is_js_array_v<U>)
+                return true;
+            else if constexpr (std::is_same_v<U, js::JsonValue>)
+                return item.is_array();
+            else
+                return false;
+        },
+        value);
+}
+
+/** `ToNumber` on a native tagged variant of primitives. */
+template <typename... Ts> [[nodiscard]] double variant_to_number(const std::variant<Ts...>& value) {
+    return std::visit(
+        [](const auto& item) -> double {
+            using U = std::decay_t<decltype(item)>;
+            if constexpr (std::is_same_v<U, Undefined>)
+                return std::numeric_limits<double>::quiet_NaN();
+            else if constexpr (std::is_same_v<U, Null>)
+                return 0.0;
+            else if constexpr (std::is_same_v<U, double>)
+                return item;
+            else if constexpr (std::is_same_v<U, bool>)
+                return item ? 1.0 : 0.0;
+            else if constexpr (std::is_same_v<U, std::string>)
+                return to_number(Value(item));
+            else if constexpr (std::is_same_v<U, BigInt>)
+                throw js::NamedError("TypeError", "Cannot convert a BigInt value to a number");
+            else if constexpr (std::is_same_v<U, js::JsonValue>)
+                return item.to_number();
+            else
+                return std::numeric_limits<double>::quiet_NaN();
+        },
+        value);
+}
+
+/** `ToString` on a native tagged variant of primitives. */
+template <typename... Ts>
+[[nodiscard]] std::string variant_to_string(const std::variant<Ts...>& value) {
+    return std::visit(
+        [](const auto& item) -> std::string {
+            using U = std::decay_t<decltype(item)>;
+            if constexpr (std::is_same_v<U, Undefined>)
+                return "undefined";
+            else if constexpr (std::is_same_v<U, Null>)
+                return "null";
+            else if constexpr (std::is_same_v<U, std::string>)
+                return item;
+            else if constexpr (std::is_same_v<U, double>)
+                return js::number_to_string(item);
+            else if constexpr (std::is_same_v<U, bool>)
+                return item ? "true" : "false";
+            else if constexpr (std::is_same_v<U, BigInt>)
+                return item.to_string();
+            else if constexpr (std::is_same_v<U, js::JsonValue>)
+                return item.to_string();
+            else
+                return "[object Object]";
+        },
+        value);
+}
+
+/** Extracts alternative `Target` from a narrowed native variant; throws TypeError if mismatched. */
+template <typename Target, typename... Ts>
+[[nodiscard]] Target variant_as(const std::variant<Ts...>& value, const char* site) {
+    if (const auto* found = std::get_if<Target>(&value))
+        return *found;
+    throw js::NamedError("TypeError", std::string("Unexpected variant member at ") + site);
+}
+
+/** Extracts `std::optional<Target>` from a native variant (`null` or `undefined` as absent). */
+template <typename Target, typename... Ts>
+[[nodiscard]] std::optional<Target> variant_as_optional(const std::variant<Ts...>& value, bool null,
+                                                        const char* site) {
+    if (const auto* found = std::get_if<Target>(&value))
+        return *found;
+    if (null) {
+        if constexpr ((std::is_same_v<Ts, Null> || ...))
+            if (std::holds_alternative<Null>(value))
+                return std::nullopt;
+    } else {
+        if constexpr ((std::is_same_v<Ts, Undefined> || ...))
+            if (std::holds_alternative<Undefined>(value))
+                return std::nullopt;
+    }
+    throw js::NamedError("TypeError", std::string("Unexpected variant member at ") + site);
+}
+
+/** Widens a native variant into a superset `TargetVariant`. */
+template <typename TargetVariant, typename... Ts>
+[[nodiscard]] TargetVariant variant_widen(const std::variant<Ts...>& value) {
+    return std::visit(
+        [](const auto& item) -> TargetVariant {
+            using U = std::decay_t<decltype(item)>;
+            return TargetVariant(std::in_place_type<U>, item);
+        },
+        value);
+}
+
+/** Narrows a native variant into a subset `TargetVariant`; throws TypeError on mismatch. */
+template <typename TargetVariant, typename... Ts>
+[[nodiscard]] TargetVariant variant_narrow(const std::variant<Ts...>& value, const char* site) {
+    return std::visit(
+        [site](const auto& item) -> TargetVariant {
+            using U = std::decay_t<decltype(item)>;
+            if constexpr (std::is_constructible_v<TargetVariant, std::in_place_type_t<U>, const U&>)
+                return TargetVariant(std::in_place_type<U>, item);
+            else
+                throw js::NamedError("TypeError",
+                                     std::string("Unexpected variant member at ") + site);
+        },
+        value);
+}
+
+/** Boxes a primitive native tagged variant into a `Value`. */
+template <typename... Ts> [[nodiscard]] Value box_variant(const std::variant<Ts...>& value) {
+    return std::visit(
+        [](const auto& item) -> Value {
+            using U = std::decay_t<decltype(item)>;
+            if constexpr (std::is_same_v<U, Undefined>)
+                return Value();
+            else if constexpr (std::is_same_v<U, Null>)
+                return Value(Null{});
+            else
+                return box(item);
+        },
+        value);
+}
+
+/** Unboxes a `Value` into a primitive native tagged variant. */
+template <typename TargetVariant> [[nodiscard]] TargetVariant unbox_variant(const Value& value) {
+    return detail::VariantUnboxer<TargetVariant>::run(value);
+}
+
+/** Strict equality (`===`) between two native tagged variants of the same type. */
+template <typename... Ts>
+[[nodiscard]] bool variant_strict_equals(const std::variant<Ts...>& left,
+                                         const std::variant<Ts...>& right) {
+    if (left.index() != right.index())
+        return false;
+    return std::visit(
+        [&right](const auto& a) -> bool {
+            using U = std::decay_t<decltype(a)>;
+            return detail::variant_member_equals(a, std::get<U>(right));
+        },
+        left);
+}
+
+/** Strict equality (`===`) between a native tagged variant and one of its member types. */
+template <typename Member, typename... Ts>
+[[nodiscard]] bool variant_equals_member(const std::variant<Ts...>& value, const Member& member) {
+    if constexpr ((std::is_same_v<Ts, Member> || ...)) {
+        if (const auto* found = std::get_if<Member>(&value))
+            return detail::variant_member_equals(*found, member);
+    }
+    return false;
+}
+
 /** `Number.isFinite`, `Number.isNaN`, `Number.isInteger`, `Number.isSafeInteger`: no conversion. */
 [[nodiscard]] inline bool number_is_finite(double value) noexcept { return std::isfinite(value); }
 [[nodiscard]] inline bool number_is_finite(const Value& value) {

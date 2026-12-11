@@ -804,7 +804,7 @@ console.log("started");
     );
     assert.match(cpp, /bbl::js::Promise<double> f\d+_total_async\(/);
     assert.match(cpp, /bbl::js::Promise<std::string> f\d+_label_async\(/);
-    assert.match(cpp, /bbl::ir::Value f\d+_held\(/);
+    assert.match(cpp, /bbl::js::Promise<double> f\d+_held_async\(/);
     // Arguments evaluated into temporaries first: the coroutine's promise.
     assert.match(cpp, /co_await \[&\]\(\) -> bbl::js::Promise<double> \{/);
     return expectNodeOutput(t, "awaited-native", cpp, source, {
@@ -2558,4 +2558,93 @@ setTimeout(bump, 0);
             );
         },
     );
+});
+
+test("holds unions of primitives and of native kinds as native std::variant and matches Node", (t) => {
+    const source = `function describe(v: number | string | boolean): string {
+    if (typeof v === "number") return "n:" + (v * 2);
+    if (typeof v === "string") return "s:" + v.toUpperCase();
+    return v ? "yes" : "no";
+}
+
+class Circle {
+    readonly kind = "circle";
+    radius: number;
+    constructor(r: number) {
+        this.radius = r;
+    }
+}
+class Rect {
+    readonly kind = "rect";
+    w: number;
+    h: number;
+    constructor(w: number, h: number) {
+        this.w = w;
+        this.h = h;
+    }
+}
+function area(s: Circle | Rect): number {
+    if ("radius" in s) return 3 * s.radius * s.radius;
+    return s.w * s.h;
+}
+
+interface Node {
+    value: number;
+}
+function sumMixed(x: Node | number[] | number): number {
+    if (typeof x === "number") return x;
+    if (Array.isArray(x)) {
+        let total = 0;
+        for (const n of x) total += n;
+        return total;
+    }
+    return x.value;
+}
+
+const vals: (number | string)[] = [10, "hi", 20];
+let primOut = "";
+for (const v of vals) primOut += describe(v) + "|";
+
+let opt: number | string | null = null;
+const wasNull = opt === null;
+opt = 7;
+const eq7 = opt === 7;
+opt = "ok";
+const eqOk = opt === "ok";
+
+const s1: Circle | Rect = new Circle(2);
+const s2: Circle | Rect = new Rect(3, 5);
+const kinds = s1.kind + "," + s2.kind;
+
+const m1: Node | number[] | number = { value: 11 };
+const m2: Node | number[] | number = [1, 2, 3];
+const m3: Node | number[] | number = 4;
+
+console.log(
+    primOut,
+    describe(true),
+    describe(false),
+    wasNull,
+    eq7,
+    eqOk,
+    kinds,
+    area(s1),
+    area(s2),
+    sumMixed(m1),
+    sumMixed(m2),
+    sumMixed(m3),
+);
+`;
+    const { cpp } = compileIrSource(source, {
+        fileName: "native-tagged-variants.ts",
+    });
+    assert.match(cpp, /std::variant<bool, double, std::string>/);
+    assert.match(
+        cpp,
+        /std::variant<bbl::js::Ref<native_\d+>, bbl::js::Ref<native_\d+>>/,
+    );
+    assert.match(cpp, /bbl::ir::variant_type_of\(/);
+    assert.match(cpp, /bbl::ir::variant_is_array\(/);
+    assert.doesNotMatch(cpp, /bbl::ir::make_object\(/);
+    return expectNodeOutput(t, "native-tagged-variants", cpp, source);
 });

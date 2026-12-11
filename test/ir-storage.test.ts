@@ -95,14 +95,20 @@ holder.at;
     });
 });
 
-test("a value whose type mixes kinds is dynamic; a nullable object keeps its absence", () => {
+test("a union of primitives is a native variant; an untagged mix is dynamic; a nullable object keeps its absence", () => {
     const { checker, type } = checked(`
-        declare const mixed: string | number;
+        declare const primUnion: string | number;
+        declare const mixed: string | { x: number };
         declare const maybe: { x: number } | undefined;
         declare const list: number[] | null;
         declare const callback: (value: number) => string;
-        console.log(mixed, maybe, list, callback);
+        console.log(primUnion, mixed, maybe, list, callback);
     `);
+    assert.deepEqual(representationOf(checker, type("primUnion")), {
+        kind: "variant",
+        members: [{ kind: "number" }, { kind: "string" }],
+        absent: "none",
+    });
     assert.deepEqual(representationOf(checker, type("mixed")), {
         kind: "dynamic",
     });
@@ -238,9 +244,9 @@ console.log(visit(4, at), either(shown), either((i) => i), shown, factorial(3));
 test("reports why storage holds each value dynamically", () => {
     const fileName = resolve("ir-storage.ts");
     const { program, checker, sourceFile } = createCompilerProgram(
-        `type Spec = (number | string)[];
-const specs: Spec[] = [[1, "a"], [2, "b"]];
-const label: string | number = Math.random() > 0.5 ? "x" : 1;
+        `type Spec = (number | RegExp)[];
+const specs: Spec[] = [[1, /a/], [2, /b/]];
+const label: string | RegExp = Math.random() > 0.5 ? "x" : /a/;
 const point = { x: 1 };
 console.log(specs.length, label, point.x, point);
 `,
@@ -251,15 +257,15 @@ console.log(specs.length, label, point.x, point);
         checker,
     ).report();
     const shown = report.join("\n");
-    // A tuple's elements, of no one native kind, decide its array.
+    // An array mixing primitives and objects has no one native element kind.
     assert.match(
         shown,
         /^allocation\tarray at ir-storage\.ts:2:24\tits elements are of no one native kind$/m,
     );
-    // A local's type mixing kinds.
+    // A local's type mixing an untracked library object with a primitive.
     assert.match(
         shown,
-        /^local\tlabel at ir-storage\.ts:3:7\tits type, string \| number$/m,
+        /^local\tlabel at ir-storage\.ts:3:7\tits type, string \| RegExp$/m,
     );
     // An object given to a use native code does not spell.
     assert.match(

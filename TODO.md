@@ -16,4 +16,3 @@
 
 - [ ] Profile the IR generator's passes over the registry (`scene compile all`) and cache or merge the whole-program walks the profile shows dominate.
 - [ ] Profile the IR runtime's shape transitions, dictionary-object reads and `make_instance` root-shape lookups on the demos; index or cache what the profile shows costs frame time.
-- [ ] Hold unions of primitives and of native kinds as a native tagged variant.

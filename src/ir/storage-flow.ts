@@ -3,6 +3,7 @@ import { isStaticMember } from "../compiler/class-members.js";
 import { site } from "./print.js";
 import {
     fixedTupleElements,
+    presentMembers,
     stringLiteralValues,
 } from "../compiler/type-facts.js";
 import {
@@ -41,6 +42,7 @@ import {
     isPromiseSite,
     isSetSite,
     mapIteration,
+    matchesNarrowedType,
     objectEntriesOf,
     representationOf,
     type Allocation,
@@ -936,7 +938,23 @@ export function buildStorageFlow(
             case "constant":
                 break;
             case "local":
-                flow(node(value.local), result);
+                if (
+                    value.type !== value.local.type &&
+                    presentMembers(value.local.type).length > 1 &&
+                    presentMembers(value.type).length > 0
+                )
+                    rule(node(value.local), (allocation) => {
+                        if (
+                            matchesNarrowedType(
+                                checker,
+                                allocation,
+                                value.type,
+                                fieldsOf,
+                            )
+                        )
+                            add(result, allocation);
+                    });
+                else flow(node(value.local), result);
                 break;
             case "this":
                 flow(receiver(fn), result);

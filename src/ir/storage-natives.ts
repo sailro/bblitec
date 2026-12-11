@@ -55,8 +55,10 @@ import {
     localClosure,
     mapIteration,
     mapMethodCall,
+    matchesNarrowedType,
     nativeMapMethod,
     nativeWeakMapMethod,
+    primitiveUnionMembers,
     representationOf,
     setMemberType,
     storesValue,
@@ -390,10 +392,21 @@ export function analyzeNativeAllocations(
         [...places]
             .filter(([key]) => !tested.has(key as object))
             .map(([, place]) => place);
-    const places: FlowNode[] = [
+    const valuePlaces = new Set<FlowNode>([
         ...untested(nodes),
-        ...fields.values(),
         ...untested(returns),
+    ]);
+    const placeTypes = new Map<FlowNode, ts.Type>();
+    for (const [key, place] of nodes) {
+        if ("type" in key && key.type)
+            placeTypes.set(place, (key as { readonly type: ts.Type }).type);
+    }
+    for (const [fn, place] of returns) {
+        if (!fn.async && !fn.generator) placeTypes.set(place, fn.returnType);
+    }
+    const places: FlowNode[] = [
+        ...valuePlaces,
+        ...fields.values(),
         ...receivers.values(),
         ...[...sites.values()].map((each) => each.element),
         ...[...mapSites.values()].map((each) => each.element),
@@ -402,14 +415,34 @@ export function analyzeNativeAllocations(
         ...[...promiseSites.values()].map((each) => each.element),
     ];
     const mixed: FlowNode[] = [];
+    const variantPlaces = new Set<FlowNode>();
     for (const place of places) {
         const values = [...place.values];
         const natives = values.filter(isCandidate);
         if (natives.length === 0) continue;
         const kinds = new Set(natives.map(nativeKind));
-        if (natives.length !== values.length || kinds.size > 1)
+        if (natives.length !== values.length) {
             mixed.push(place);
-        else natives.forEach((each) => union(each, natives[0]!));
+        } else if (kinds.size === 1) {
+            natives.forEach((each) => union(each, natives[0]!));
+        } else if (
+            valuePlaces.has(place) &&
+            natives.filter(isFunction).length <= 1 &&
+            !natives.some(isJsonSite)
+        ) {
+            const byKind = new Map<string, Native[]>();
+            for (const each of natives) {
+                const k = nativeKind(each);
+                let list = byKind.get(k);
+                if (!list) byKind.set(k, (list = []));
+                list.push(each);
+            }
+            for (const list of byKind.values())
+                list.forEach((each) => union(each, list[0]!));
+            variantPlaces.add(place);
+        } else {
+            mixed.push(place);
+        }
     }
     for (const place of mixed)
         escapeAll(place.values, "held with values of another kind");
@@ -1309,6 +1342,21 @@ export function analyzeNativeAllocations(
     // The fields a spread copies into a literal's field slot, and
     // whether a member of the literal sets the field too.
     const spreadCopies = new Map<FlowNode, SpreadCopy[]>();
+    const isPrimitiveRep = (rep: IrRepresentation): boolean =>
+        rep.kind === "number" ||
+        rep.kind === "string" ||
+        rep.kind === "boolean" ||
+        rep.kind === "bigint" ||
+        (rep.kind === "optional" && isPrimitiveRep(rep.value)) ||
+        (rep.kind === "variant" && rep.members.every(isPrimitiveRep));
+    const isPrimitiveStore = (value: IrExpression): boolean =>
+        parts(value).every(
+            (part) =>
+                !untracked(part) ||
+                isPrimitiveRep(
+                    representationOf(checker, part.type, bakedVideos),
+                ),
+        );
     const stored = (
         place: FlowNode | undefined,
         value: IrExpression | undefined,
@@ -1318,11 +1366,19 @@ export function analyzeNativeAllocations(
         if (known) known.push(value);
         else placeStores.set(place, [value]);
         if (untracked(value) && !unboxedTyped(place, value)) {
-            escapeAll(
-                place.values,
-                `stored with a value the analysis does not follow at ${site(value.node)}`,
-            );
-            untrackedPlaces.add(place);
+            if (
+                valuePlaces.has(place) &&
+                place.values.size > 0 &&
+                isPrimitiveStore(value)
+            ) {
+                variantPlaces.add(place);
+            } else {
+                escapeAll(
+                    place.values,
+                    `stored with a value the analysis does not follow at ${site(value.node)}`,
+                );
+                untrackedPlaces.add(place);
+            }
         }
     };
     for (const fn of program.functions)
@@ -1662,13 +1718,21 @@ export function analyzeNativeAllocations(
                 heldRep.kind === "string" ||
                 heldRep.kind === "boolean"
                     ? heldRep.kind
-                    : (isSetSite(root) || isArraySite(root)) &&
-                        engineObjects &&
-                        heldRep.kind === "handle" &&
-                        heldRep.absent === "none" &&
-                        NATIVE_HANDLE_ARRAY_KINDS.has(heldRep.handle)
-                      ? `handle:${heldRep.handle}`
-                      : undefined;
+                    : heldRep.kind === "variant" &&
+                        heldRep.members.every(
+                            (m) =>
+                                m.kind === "number" ||
+                                m.kind === "string" ||
+                                m.kind === "boolean",
+                        )
+                      ? `variant:${heldRep.absent}:${heldRep.members.map((m) => m.kind).join("|")}`
+                      : (isSetSite(root) || isArraySite(root)) &&
+                          engineObjects &&
+                          heldRep.kind === "handle" &&
+                          heldRep.absent === "none" &&
+                          NATIVE_HANDLE_ARRAY_KINDS.has(heldRep.handle)
+                        ? `handle:${heldRep.handle}`
+                        : undefined;
             if (found !== undefined) helds.set(found, heldRep);
             return found ?? "dynamic";
         };
@@ -1707,6 +1771,47 @@ export function analyzeNativeAllocations(
                           : "dynamic";
                   }),
         );
+        // A primitive-union array (`(number | string)[]`) widens mixed primitive
+        // stores cleanly to a native tagged variant element.
+        if (
+            isArraySite(root) &&
+            kinds.size > 1 &&
+            [...kinds].every(
+                (each) =>
+                    each === "number" ||
+                    each === "string" ||
+                    each === "boolean" ||
+                    each.startsWith("variant:none:"),
+            )
+        ) {
+            const primMembers = new Set<"number" | "string" | "boolean">();
+            for (const each of kinds) {
+                if (
+                    each === "number" ||
+                    each === "string" ||
+                    each === "boolean"
+                )
+                    primMembers.add(each);
+                else
+                    for (const part of each
+                        .slice("variant:none:".length)
+                        .split("|"))
+                        if (
+                            part === "number" ||
+                            part === "string" ||
+                            part === "boolean"
+                        )
+                            primMembers.add(part);
+            }
+            return {
+                kind: "held",
+                representation: {
+                    kind: "variant",
+                    members: [...primMembers].sort().map((kind) => ({ kind })),
+                    absent: "none",
+                },
+            };
+        }
         // A SceneNode[] array given mixed scene-node handles (e.g. Mesh + TransformNode)
         // widens cleanly to `handle:scene-node`.
         if (
@@ -2428,6 +2533,54 @@ export function analyzeNativeAllocations(
                     for (const place of list) escapeAll(place.values, holder);
             }
         }
+        for (const place of variantPlaces) {
+            const vals = [...place.values];
+            if (vals.length === 0) continue;
+            if (
+                vals.some(
+                    (each) => !isCandidate(each) || escaped.has(find(each)),
+                )
+            ) {
+                escapeAll(
+                    vals,
+                    "held in a variant with a value held dynamically",
+                );
+                continue;
+            }
+            const placeType = placeTypes.get(place);
+            if (placeType) {
+                if (
+                    (placeType.flags &
+                        (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !==
+                    0
+                ) {
+                    escapeAll(
+                        vals,
+                        "held in a variant whose type is any or unknown",
+                    );
+                    continue;
+                }
+                const membersOfType = unionMembers(placeType).filter(
+                    (m) =>
+                        (m.flags &
+                            (ts.TypeFlags.Null | ts.TypeFlags.Undefined)) ===
+                        0,
+                );
+                const covered = membersOfType.every((member) => {
+                    const prims = primitiveUnionMembers(checker, member);
+                    if (prims.length > 0) return true;
+                    return vals.some((alloc) =>
+                        matchesNarrowedType(checker, alloc, member, fieldsOf),
+                    );
+                });
+                if (!covered) {
+                    escapeAll(
+                        vals,
+                        "held in a variant whose type admits an untracked value",
+                    );
+                }
+            }
+        }
         for (const root of allRoots) {
             if (isElementSite(root) && !escaped.has(root)) {
                 if (isSetSite(root) && reachesItself(root)) {
@@ -2554,5 +2707,6 @@ export function analyzeNativeAllocations(
         closedMethodClosures,
         settledAsync,
         promises,
+        variantPlaces,
     };
 }

@@ -55,9 +55,11 @@ import {
     isTypedSite,
     mapIteration,
     mapMethodCall,
+    matchesNarrowedType,
     nativeMapMethod,
     nativeWeakMapMethod,
     objectEntriesOf,
+    primitiveUnionMembers,
     representationOf,
     storesValue,
     type Allocation,
@@ -699,26 +701,49 @@ export function checkNativeUses(context: NativeUsesContext): NativeUsesResult {
                         const canWriteJson =
                             value.operator === undefined &&
                             jsonAssignable(value.value);
+                        const singleActiveRoot = (
+                            expr: IrExpression,
+                        ): boolean => {
+                            const h = holds(expr).filter(isCandidate);
+                            const narrowed =
+                                expr.kind === "local" &&
+                                expr.type !== expr.local.type
+                                    ? h.filter((each) =>
+                                          matchesNarrowedType(
+                                              checker,
+                                              each,
+                                              expr.type,
+                                              fieldsOf,
+                                          ),
+                                      )
+                                    : h;
+                            return (
+                                new Set(narrowed.map((each) => find(each)))
+                                    .size <= 1
+                            );
+                        };
                         // A field stored; a native array's length set.
                         if (target.kind === "property")
                             use(
                                 target.object,
                                 (native) =>
-                                    ((isLayout(native) ||
+                                    singleActiveRoot(target.object) &&
+                                    (((isLayout(native) ||
                                         isDictionarySite(native)) &&
                                         hasField(target.name)(native)) ||
-                                    (canWriteJson && isJsonSite(native)) ||
-                                    (target.name === "length" &&
-                                        isArraySite(native)),
+                                        (canWriteJson && isJsonSite(native)) ||
+                                        (target.name === "length" &&
+                                            isArraySite(native))),
                             );
                         else if (target.kind === "element") {
                             use(
                                 target.object,
                                 (native) =>
-                                    indexed(native) ||
-                                    (canWriteJson && isJsonSite(native)) ||
-                                    keyed(target.index)(native) ||
-                                    dictionary(target.index)(native),
+                                    singleActiveRoot(target.object) &&
+                                    (indexed(native) ||
+                                        (canWriteJson && isJsonSite(native)) ||
+                                        keyed(target.index)(native) ||
+                                        dictionary(target.index)(native)),
                             );
                             use(target.index, isJsonSite);
                         }
@@ -1105,7 +1130,7 @@ export function checkNativeUses(context: NativeUsesContext): NativeUsesResult {
                             value.arguments.length === 1 &&
                             !value.arguments[0]!.spread
                         ) {
-                            use(value.arguments[0]!.value, isJsonSite);
+                            use(value.arguments[0]!.value);
                         } else if (
                             value.callee.kind === "intrinsic" &&
                             value.callee.name === "JSON.stringify" &&
@@ -1575,14 +1600,20 @@ export function checkNativeUses(context: NativeUsesContext): NativeUsesResult {
                             use(value.right);
                             equalityPairs.push([value.left, value.right]);
                         }
-                        // A dictionary's or JSON object's own keys and inherited members.
+                        // A dictionary's or JSON object's own keys and inherited members,
+                        // or a constant-key property check on a native struct/variant.
                         else if (value.operator === "in") {
+                            const leftConst = unview(value.left);
+                            const constKey =
+                                leftConst.kind === "constant" &&
+                                typeof leftConst.value === "string";
                             use(value.left, isJsonSite);
                             use(
                                 value.right,
                                 (native) =>
                                     dictionary(value.left)(native) ||
-                                    isJsonSite(native),
+                                    isJsonSite(native) ||
+                                    (constKey && isLayout(native)),
                             );
                         } else if (value.operator !== "instanceof") {
                             use(value.left, isJsonSite);
@@ -1708,9 +1739,20 @@ export function checkNativeUses(context: NativeUsesContext): NativeUsesResult {
     for (const fn of program.functions)
         walkFunction(fn, (value) => {
             const allowed = uses.get(value);
-            const held = holds(value).filter(isCandidate);
-            if (held.length === 0) return;
-            for (const each of held)
+            const allHeld = holds(value).filter(isCandidate);
+            if (allHeld.length === 0) return;
+            let active = allHeld;
+            if (value.kind === "local" && value.type !== value.local.type) {
+                const narrowed = allHeld.filter((each) =>
+                    matchesNarrowedType(checker, each, value.type, fieldsOf),
+                );
+                if (
+                    narrowed.length > 0 ||
+                    primitiveUnionMembers(checker, value.type).length > 0
+                )
+                    active = narrowed;
+            }
+            for (const each of active)
                 if (!(allowed?.(each) ?? false))
                     escape(
                         each,
