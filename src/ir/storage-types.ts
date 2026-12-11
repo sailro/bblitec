@@ -59,7 +59,8 @@ export type Allocation =
     | MapSite
     | SetSite
     | DictionarySite
-    | TypedSite;
+    | TypedSite
+    | JsonSite;
 
 /** What a native array or map holds: one primitive kind, or one native group's values. */
 export type NativeElement =
@@ -161,6 +162,12 @@ export interface DictionarySite {
     readonly element: FlowNode;
 }
 
+/** Parsed JSON data the program creates (`JSON.parse(text)`), held natively as `bbl::js::JsonValue`. */
+export interface JsonSite {
+    readonly kind: "json-site";
+    readonly node: ts.Node;
+}
+
 /** A container whose elements the analysis follows: an array, a map's values, a dictionary's, or a set's. */
 export type ElementSite = ArraySite | MapSite | DictionarySite | SetSite;
 
@@ -205,6 +212,9 @@ export const isSetSite = (value: Allocation): value is SetSite =>
 export const isDictionarySite = (value: Allocation): value is DictionarySite =>
     "kind" in value && value.kind === "dictionary-site";
 
+export const isJsonSite = (value: Allocation): value is JsonSite =>
+    "kind" in value && value.kind === "json-site";
+
 export const isElementSite = (value: Allocation): value is ElementSite =>
     isArraySite(value) ||
     isMapSite(value) ||
@@ -217,7 +227,7 @@ export function describeAllocation(value: Allocation): string {
         ? `${value.class ? `class ${value.class.name}` : "object literal"} at ${site(value.site)}`
         : isFunction(value)
           ? `closure ${value.name || "(anonymous)"} at ${site(value.declaration)}`
-          : `${isArraySite(value) ? "array" : isMapSite(value) ? "map" : isSetSite(value) ? "set" : isDictionarySite(value) ? "dictionary" : value.type === DATA_VIEW ? "DataView" : "typed array"} at ${site(value.node)}`;
+          : `${isArraySite(value) ? "array" : isMapSite(value) ? "map" : isSetSite(value) ? "set" : isDictionarySite(value) ? "dictionary" : isJsonSite(value) ? "json" : value.type === DATA_VIEW ? "DataView" : "typed array"} at ${site(value.node)}`;
 }
 
 /**

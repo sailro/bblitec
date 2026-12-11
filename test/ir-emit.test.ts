@@ -2425,3 +2425,54 @@ console.log(
     assert.match(cpp, /bbl::js::Ref<native_/);
     return expectNodeOutput(t, "native-object-tuples-and-spreads", cpp, source);
 });
+
+test("holds parsed JSON data as a native bbl::js::JsonValue and matches Node", (t) => {
+    const source = `const raw = '{"title":"glade","count":3,"active":true,"empty":null,"items":[{"name":"oak","w":2},{"name":"pine","w":5}]}';
+const doc = JSON.parse(raw);
+const keys = Object.keys(doc);
+let total = 0;
+const names: string[] = [];
+for (const item of doc.items) {
+    total += item.w;
+    names.push(item.name);
+}
+const pairs: string[] = [];
+for (const [k, v] of Object.entries(doc)) {
+    if (typeof v !== "object") pairs.push(k + "=" + v);
+}
+const forInKeys: string[] = [];
+for (const k in doc) forInKeys.push(k);
+
+doc.count = 4;
+doc.added = "yes";
+delete doc.empty;
+
+console.log(
+    doc.title,
+    doc.count,
+    doc.active === true,
+    doc.empty === undefined,
+    "title" in doc,
+    "empty" in doc,
+    Array.isArray(doc.items),
+    Array.isArray(doc),
+    doc.items.length,
+    total,
+    names.join(","),
+    keys.join(","),
+    pairs.join(","),
+    forInKeys.join(","),
+    JSON.stringify(doc),
+);
+`;
+    const { cpp } = compileIrSource(source, {
+        fileName: "native-json-value.ts",
+    });
+    assert.match(cpp, /bbl::js::JsonValue/);
+    assert.match(cpp, /bbl::js::json_parse\(/);
+    assert.match(cpp, /bbl::ir::json_stringify_native\(/);
+    assert.match(cpp, /bbl::ir::json_keys\(/);
+    assert.match(cpp, /bbl::ir::json_native_entries\(/);
+    assert.doesNotMatch(cpp, /bbl::ir::json_parse\(/);
+    return expectNodeOutput(t, "native-json-value", cpp, source);
+});

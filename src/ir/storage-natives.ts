@@ -46,6 +46,7 @@ import {
     isDictionarySite,
     isElementSite,
     isFunction,
+    isJsonSite,
     isLayout,
     isMapSite,
     isSetSite,
@@ -100,6 +101,7 @@ export function analyzeNativeAllocations(
         dictionarySites,
         setSites,
         mapSites,
+        jsonSites,
         reshaped,
         spreads,
         field,
@@ -243,6 +245,7 @@ export function analyzeNativeAllocations(
         isSetSite(value) ||
         isDictionarySite(value) ||
         isTypedSite(value) ||
+        isJsonSite(value) ||
         (isFunction(value) && closureCandidates.has(value));
     /** `isCandidate` as a plain test, narrowing nothing. */
     const candidate = (value: Allocation): boolean => isCandidate(value);
@@ -294,11 +297,13 @@ export function analyzeNativeAllocations(
                 ? "set"
                 : isDictionarySite(native)
                   ? "dictionary"
-                  : isTypedSite(native)
-                    ? `typed:${native.type}`
-                    : isFunction(native)
-                      ? `closure:${functionIndex(program, native)}`
-                      : "array";
+                  : isJsonSite(native)
+                    ? "json"
+                    : isTypedSite(native)
+                      ? `typed:${native.type}`
+                      : isFunction(native)
+                        ? `closure:${functionIndex(program, native)}`
+                        : "array";
     const keys = (layout: IrLayout) =>
         layout.fields.map((each) => each.name).join("\0");
     /** The fields of layouts held together, in their first layout's order. */
@@ -1567,6 +1572,7 @@ export function analyzeNativeAllocations(
         ...setSites.values(),
         ...dictionarySites.values(),
         ...typedSites.values(),
+        ...jsonSites.values(),
         ...closureCandidates,
     ].filter(isCandidate);
     // The groups are final here: each root's members, indexed once.
@@ -1973,6 +1979,7 @@ export function analyzeNativeAllocations(
             if (
                 escaped.has(find(created_)) &&
                 receiver &&
+                !holds(receiver).every(isJsonSite) &&
                 !(
                     call.callee.kind === "intrinsic" &&
                     call.callee.name === "Array.prototype.map" &&

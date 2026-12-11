@@ -35,6 +35,7 @@ import {
     isArraySite,
     isDictionarySite,
     isFunction,
+    isJsonSite,
     isLayout,
     isMapSite,
     isSetSite,
@@ -44,6 +45,7 @@ import {
     type Allocation,
     type ArraySite,
     type DictionarySite,
+    type JsonSite,
     type MapSite,
     type SetSite,
     type TypedSite,
@@ -496,6 +498,7 @@ export interface StorageFlowResult {
     readonly dictionarySites: ReadonlyMap<ts.Node, DictionarySite>;
     readonly setSites: ReadonlyMap<ts.Node, SetSite>;
     readonly mapSites: ReadonlyMap<ts.Node, MapSite>;
+    readonly jsonSites: ReadonlyMap<ts.Node, JsonSite>;
     readonly slotStores: ReadonlyMap<
         FlowNode,
         readonly (IrExpression | undefined)[]
@@ -713,6 +716,13 @@ export function buildStorageFlow(
             ...(weak ? { weak: true as const } : {}),
         }));
     };
+    const jsonSites = new Map<ts.Node, JsonSite>();
+    const jsonSite = (at: ts.Node): JsonSite => {
+        return memo(jsonSites, at, () => ({
+            kind: "json-site",
+            node: at,
+        }));
+    };
 
     /**
      * Binds a call's arguments to `fn`'s parameters and its result to
@@ -915,6 +925,15 @@ export function buildStorageFlow(
                         flow(field(allocation, value.name), result);
                     else if (isDictionarySite(allocation))
                         flow(allocation.element, result);
+                    else if (
+                        isJsonSite(allocation) &&
+                        !(
+                            value.name === "length" &&
+                            representationOf(checker, value.type).kind ===
+                                "number"
+                        )
+                    )
+                        add(result, allocation);
                 });
                 break;
             }
@@ -940,6 +959,7 @@ export function buildStorageFlow(
                         );
                     else if (isDictionarySite(allocation))
                         flow(allocation.element, result);
+                    else if (isJsonSite(allocation)) add(result, allocation);
                     // A computed key reads any of an object's fields.
                     else if (isLayout(allocation))
                         for (const name of fieldsOf(allocation))
@@ -1462,6 +1482,14 @@ export function buildStorageFlow(
                 values((element) => flow(element, result));
                 return;
             // An object's keys: an array of strings.
+            case "JSON.parse":
+                if (
+                    at.kind === "call" &&
+                    at.arguments.length === 1 &&
+                    !at.arguments[0]!.spread
+                )
+                    add(result, jsonSite(at.node));
+                return;
             case "Object.keys":
                 add(result, arraySite(at.node));
                 return;
@@ -1586,6 +1614,7 @@ export function buildStorageFlow(
                 rule(iterable, (allocation) => {
                     if (isArraySite(allocation) || isSetSite(allocation))
                         flow(allocation.element, local);
+                    else if (isJsonSite(allocation)) add(local, allocation);
                     else if (
                         entries &&
                         isMapSite(allocation) &&
@@ -1616,6 +1645,8 @@ export function buildStorageFlow(
                     rule(node(entriesObject), (allocation) => {
                         if (isDictionarySite(allocation))
                             flow(allocation.element, entries);
+                        else if (isJsonSite(allocation))
+                            add(entries, allocation);
                     });
                 block(statement.body, fn);
                 return;
@@ -1712,6 +1743,7 @@ export function buildStorageFlow(
         dictionarySites,
         setSites,
         mapSites,
+        jsonSites,
         slotStores,
         reshaped,
         spreads,

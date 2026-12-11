@@ -403,6 +403,8 @@ function held(representation: IrRepresentation): Held {
             return heldClosure(representation.function);
         case "data-view":
             return "dataview";
+        case "json":
+            return "json";
         case "optional": {
             const value = held(representation.value);
             if (value === "value" || value === "void")
@@ -4165,6 +4167,7 @@ class ProgramEmitter {
         const typed = typedOf(kind);
         if (typed) return `bbl::js::TypedArray<${typed}>`;
         if (kind === "dataview") return "bbl::js::DataView";
+        if (kind === "json") return "bbl::js::JsonValue";
         const optional = optionalOf(kind);
         if (optional) return `std::optional<${this.heldType(optional.value)}>`;
         const closure = closureOf(kind);
@@ -4268,6 +4271,26 @@ class ProgramEmitter {
                 node,
                 `A value of no type is used as a ${formatHeld(to)}.`,
             );
+        }
+        if (from === "json") {
+            if (to === "value") return `bbl::ir::from_json(${cpp})`;
+            if (to === "number") return `(${cpp}).to_number()`;
+            if (to === "string") return `(${cpp}).to_string()`;
+            if (to === "boolean") return `(${cpp}).truthy()`;
+        }
+        if (to === "json") {
+            if (from === "number")
+                return `bbl::js::JsonValue::from_number(${cpp})`;
+            if (from === "string")
+                return `bbl::js::JsonValue::from_string(${cpp})`;
+            if (from === "boolean")
+                return `bbl::js::JsonValue::from_boolean(${cpp})`;
+            if (from === "value") {
+                if (absent === "undefined") return "bbl::js::JsonValue{}";
+                if (absent === "null")
+                    return "bbl::js::JsonValue::null_value()";
+                return `bbl::ir::to_json(${cpp})`;
+            }
         }
         // A primitive or native value that may be absent: a primitive boxed
         // as its value or its absent one, unboxed from undefined or null (the
@@ -4430,6 +4453,8 @@ class ProgramEmitter {
                 return operand.cpp;
             case "boolean":
                 return `(${asOperand(operand, CPP_PRECEDENCE.logicalOr)} ? 1.0 : 0.0)`;
+            case "json":
+                return `${asOperand(operand, CPP_PRECEDENCE.postfix)}.to_number()`;
             case "bigint":
                 return refuse(
                     node,
@@ -4449,6 +4474,8 @@ class ProgramEmitter {
             case "boolean":
             case "bigint":
                 return `bbl::ir::to_string(${operand.cpp})`;
+            case "json":
+                return `${asOperand(operand, CPP_PRECEDENCE.postfix)}.to_string()`;
             default:
                 return `bbl::ir::to_string(${this.boxed(operand, node)})`;
         }
@@ -4515,6 +4542,12 @@ class ProgramEmitter {
 
     private truthy(operand: Spelled): Spelled {
         if (operand.held === "boolean") return operand;
+        if (operand.held === "json")
+            return {
+                cpp: `${asOperand(operand, CPP_PRECEDENCE.postfix)}.truthy()`,
+                held: "boolean",
+                precedence: CPP_PRECEDENCE.postfix,
+            };
         const optional = optionalOf(operand.held);
         if (optional)
             return {
@@ -4624,6 +4657,14 @@ class ProgramEmitter {
                 cpp: `!${asOperand(operand, CPP_PRECEDENCE.postfix)}.has_value()`,
                 held: "boolean",
                 precedence: CPP_PRECEDENCE.unary,
+            };
+        if (operand.held === "json")
+            return {
+                cpp:
+                    which === "nullish"
+                        ? `[](const bbl::js::JsonValue& v) { return v.is_null() || v.is_undefined(); }(${operand.cpp})`
+                        : `${asOperand(operand, CPP_PRECEDENCE.postfix)}.${which === "null" ? "is_null" : "is_undefined"}()`,
+                held: "boolean",
             };
         if (operand.held !== "value")
             return {
@@ -6390,6 +6431,66 @@ class ProgramEmitter {
                 ...this.breakLabel(target),
             ]);
         }
+        if (entriesDict && dictHeld === "json") {
+            const values = this.temporary();
+            const member = this.temporary();
+            const local = statement.local;
+            return this.withTarget(scope, "loop", statement.label, (target) => [
+                "{",
+                ...indent([
+                    `const auto ${values} = bbl::ir::json_native_entries(${this.expression(entriesDict, "json", scope)});`,
+                    `for (const auto& ${member} : ${values}) {`,
+                    ...indent([
+                        this.declaration(
+                            local,
+                            this.convert(
+                                member,
+                                heldEntry("string", "json"),
+                                this.localHeld(local),
+                                local.declaration,
+                            ),
+                        ),
+                        ...this.loopBody(
+                            this.block(statement.body, scope),
+                            target,
+                        ),
+                    ]),
+                    "}",
+                ]),
+                "}",
+                ...this.breakLabel(target),
+            ]);
+        }
+        if (iterable === "json") {
+            const values = this.temporary();
+            const member = this.temporary();
+            const local = statement.local;
+            return this.withTarget(scope, "loop", statement.label, (target) => [
+                "{",
+                ...indent([
+                    `const auto ${values} = ${this.expression(statement.iterable, "json", scope)};`,
+                    `for (const auto& ${member} : ${values}.elements()) {`,
+                    ...indent([
+                        this.declaration(
+                            local,
+                            this.convert(
+                                member,
+                                "json",
+                                this.localHeld(local),
+                                local.declaration,
+                            ),
+                        ),
+                        ...this.loopBody(
+                            this.block(statement.body, scope),
+                            target,
+                        ),
+                    ]),
+                    "}",
+                ]),
+                "}",
+                ...this.breakLabel(target),
+            ]);
+        }
         // A native map's `keys()`/`values()` or a native set's `values()`/`keys()` (`mapIteration`).
         const iteration = mapIteration(statement.iterable);
         const iterReceiverHeld =
@@ -6486,6 +6587,36 @@ class ProgramEmitter {
     ): string[] {
         const object = this.temporary();
         const kind = this.unwrapNativeHeld(this.heldOf(statement.object));
+        if (kind === "json") {
+            const key = this.temporary();
+            const local = statement.local;
+            return this.withTarget(scope, "loop", statement.label, (target) => [
+                "{",
+                ...indent([
+                    `const auto ${object} = ${this.expression(statement.object, "json", scope)};`,
+                    `for (const auto& ${key} : ${object}.for_in_keys()) {`,
+                    ...indent([
+                        `if (!${object}.has_own(${key})) continue;`,
+                        this.declaration(
+                            local,
+                            this.convert(
+                                key,
+                                "string",
+                                this.localHeld(local),
+                                local.declaration,
+                            ),
+                        ),
+                        ...this.loopBody(
+                            this.block(statement.body, scope),
+                            target,
+                        ),
+                    ]),
+                    "}",
+                ]),
+                "}",
+                ...this.breakLabel(target),
+            ]);
+        }
         if (dictionaryOf(kind)) {
             // A native dictionary's keys as JavaScript orders them, one
             // deleted before its turn skipped.
@@ -7668,6 +7799,11 @@ class ProgramEmitter {
                 held: field.held,
             };
         }
+        if (object.held === "json")
+            return {
+                cpp: `${asOperand(object, CPP_PRECEDENCE.postfix)}.read_property(${stringLiteral(name)})`,
+                held: "json",
+            };
         const values = dictionaryOf(object.held);
         if (values)
             return this.dictionaryRead(
@@ -7819,6 +7955,18 @@ class ProgramEmitter {
         node: ts.Node,
         stateless = false,
     ): Spelled {
+        if (object.held === "json") {
+            const key =
+                index.held === "number" ||
+                index.held === "string" ||
+                index.held === "json"
+                    ? index.cpp
+                    : this.boxed(index, node);
+            return {
+                cpp: `bbl::ir::json_read_key(${object.cpp}, ${key})`,
+                held: "json",
+            };
+        }
         const values = dictionaryOf(object.held);
         if (values)
             return this.dictionaryRead(
@@ -8056,6 +8204,22 @@ class ProgramEmitter {
                 const container = this.unwrapNativeHeld(
                     held(this.storage.representation(target.object)),
                 );
+                if (container === "json") {
+                    const holder = this.nativeHolder(
+                        target.object,
+                        scope,
+                        settled,
+                    );
+                    const key = stringLiteral(target.name);
+                    return {
+                        prelude: holder.prelude,
+                        read: `${holder.cpp}.read_property(${key})`,
+                        write: (value) =>
+                            `bbl::ir::json_set_key(${holder.cpp}, std::string(${key}), ${value});`,
+                        held: "json",
+                        lvalue: false,
+                    };
+                }
                 const values = dictionaryOf(container);
                 if (values)
                     return this.dictionaryPlace(
@@ -8178,6 +8342,42 @@ class ProgramEmitter {
                 const container = this.unwrapNativeHeld(
                     held(this.storage.representation(target.object)),
                 );
+                if (container === "json") {
+                    const holder = this.nativeHolder(
+                        target.object,
+                        scope,
+                        settled,
+                    );
+                    const key = this.temporary();
+                    const keyOp = this.operand(target.index, scope);
+                    const keyType =
+                        keyOp.held === "number"
+                            ? "double"
+                            : keyOp.held === "string"
+                              ? "std::string"
+                              : keyOp.held === "json"
+                                ? "bbl::js::JsonValue"
+                                : "bbl::ir::Value";
+                    const keyCpp =
+                        keyOp.held === "number" ||
+                        keyOp.held === "string" ||
+                        keyOp.held === "json"
+                            ? keyOp.cpp
+                            : this.boxed(keyOp, node);
+                    return {
+                        prelude: [
+                            ...holder.prelude,
+                            this.evaluatedOnce(keyType, key, keyCpp, {
+                                isConst: true,
+                            }),
+                        ],
+                        read: `bbl::ir::json_read_key(${holder.cpp}, ${key})`,
+                        write: (value) =>
+                            `bbl::ir::json_set_key(${holder.cpp}, ${key}, ${value});`,
+                        held: "json",
+                        lvalue: false,
+                    };
+                }
                 const values = dictionaryOf(container);
                 if (values) {
                     const key = this.temporary();
@@ -8736,6 +8936,11 @@ class ProgramEmitter {
                         cpp: `bbl::ir::type_of(${operand.cpp})`,
                         held: "string",
                     };
+                if (operand.held === "json")
+                    return {
+                        cpp: `${asOperand(operand, CPP_PRECEDENCE.postfix)}.type_of()`,
+                        held: "string",
+                    };
                 // A native value's type is its kind's; a reference to none's,
                 // an optional none's, its absent value's.
                 const present = (kind: Held): string =>
@@ -8951,15 +9156,35 @@ class ProgramEmitter {
                 const test =
                     absentTest(source?.right, left, source?.left.type) ??
                     absentTest(source?.left, right, source?.right.type) ??
-                    (strict || (both(left.held) && left.held !== "value")
+                    (strict ||
+                    (both(left.held) &&
+                        left.held !== "value" &&
+                        left.held !== "json")
                         ? this.strictEquality(left, right, node)
-                        : boxedBoth(
-                              "boolean",
-                              (l, r) => `bbl::ir::loose_equals(${l}, ${r})`,
-                          ));
+                        : left.held === "json" || right.held === "json"
+                          ? this.sequenced([left, right], ([a, b]) => ({
+                                cpp: `bbl::ir::json_loose_equals(${this.convert(a!, left.held, "json", node)}, ${this.convert(b!, right.held, "json", node)})`,
+                                held: "boolean",
+                            }))
+                          : boxedBoth(
+                                "boolean",
+                                (l, r) => `bbl::ir::loose_equals(${l}, ${r})`,
+                            ));
                 return negate ? this.negateTest(test) : test;
             }
             case "in": {
+                if (this.unwrapNativeHeld(right.held) === "json") {
+                    const obj = this.presentNative(right, node);
+                    const key = this.temporary();
+                    return {
+                        cpp: this.immediate(
+                            "bool",
+                            `const std::string ${key} = ${this.stringOf(left, node)}; return ${obj.cpp}.has_property(${key});`,
+                            left.awaitNode ?? right.awaitNode,
+                        ),
+                        held: "boolean",
+                    };
+                }
                 // A native dictionary's own keys and inherited members.
                 if (dictionaryOf(this.unwrapNativeHeld(right.held))) {
                     const dict = this.presentNative(right, node);
@@ -9049,6 +9274,38 @@ class ProgramEmitter {
             held: "boolean",
             precedence: CPP_PRECEDENCE.equality,
         });
+        if (left.held === "json" || right.held === "json")
+            return compare((a, b) => {
+                if (left.held === "json" && right.held === "json")
+                    return {
+                        cpp: `${operand(a, left, CPP_PRECEDENCE.postfix)}.strict_equals(${b})`,
+                        held: "boolean",
+                    };
+                const jsonSide = left.held === "json" ? a : b;
+                const jsonOp = left.held === "json" ? left : right;
+                const otherSide = left.held === "json" ? b : a;
+                const otherHeld = left.held === "json" ? right.held : left.held;
+                const jExpr = operand(jsonSide, jsonOp, CPP_PRECEDENCE.postfix);
+                if (otherHeld === "number")
+                    return {
+                        cpp: `[](const bbl::js::JsonValue& j, double v) { return j.is_number() && j.to_number() == v; }(${jExpr}, ${otherSide})`,
+                        held: "boolean",
+                    };
+                if (otherHeld === "string")
+                    return {
+                        cpp: `[](const bbl::js::JsonValue& j, const std::string& v) { return j.is_string() && j.to_string() == v; }(${jExpr}, ${otherSide})`,
+                        held: "boolean",
+                    };
+                if (otherHeld === "boolean")
+                    return {
+                        cpp: `[](const bbl::js::JsonValue& j, bool v) { return j.is_boolean() && j.truthy() == v; }(${jExpr}, ${otherSide})`,
+                        held: "boolean",
+                    };
+                return {
+                    cpp: `bbl::ir::strict_equals(${boxedOperand(a, left)}, ${boxedOperand(b, right)})`,
+                    held: "boolean",
+                };
+            });
         // Arrays are the same where their elements are (including optional arrays).
         const leftOptional = optionalOf(left.held);
         const rightOptional = optionalOf(right.held);
@@ -9468,6 +9725,28 @@ class ProgramEmitter {
                     ),
                     held: "boolean",
                 };
+        }
+        // A native JSON object's own property: removed; a delete is true.
+        if (this.unwrapNativeHeld(this.heldOf(target.object)) === "json") {
+            const { value: spelled, awaitNode } = this.trackAwait(() => {
+                const holder = this.nativeHolder(target.object, scope);
+                const key =
+                    target.kind === "property"
+                        ? `std::string(${stringLiteral(target.name)})`
+                        : this.stringOf(
+                              this.operand(target.index, scope),
+                              node,
+                          );
+                return { holder, key };
+            });
+            return {
+                cpp: this.immediate(
+                    "bool",
+                    `${spelled.holder.prelude.join(" ")} return bbl::ir::json_delete(${spelled.holder.cpp}, ${spelled.key});`,
+                    awaitNode,
+                ),
+                held: "boolean",
+            };
         }
         // A native dictionary's own property: removed; a delete is true.
         if (dictionaryOf(this.unwrapNativeHeld(this.heldOf(target.object)))) {
@@ -12514,11 +12793,111 @@ class ProgramEmitter {
         if (receiver) receiver = this.presentNativeOperand(receiver, node);
         // A native array's construction and methods are the native array's.
         const result = this.heldOf(site);
+        const keyed = args.length === 1 ? args[0]! : undefined;
+        if (
+            name === "JSON.parse" &&
+            result === "json" &&
+            keyed &&
+            !keyed.spread
+        ) {
+            const text = this.operand(keyed.value, scope);
+            return {
+                cpp: `bbl::js::json_parse(${this.stringOf(text, node)})`,
+                held: "json",
+                ...(text.awaitNode ? { awaitNode: text.awaitNode } : {}),
+            };
+        }
+        if (
+            name === "JSON.stringify" &&
+            args.length >= 1 &&
+            args.length <= 3 &&
+            args.every((each) => !each.spread) &&
+            this.unwrapNativeHeld(this.heldOf(args[0]!.value)) === "json"
+        ) {
+            const source = this.presentNativeOperand(
+                this.operand(args[0]!.value, scope),
+                node,
+            );
+            const indentOp = args[2]
+                ? this.operand(args[2].value, scope)
+                : undefined;
+            const indentCpp = indentOp
+                ? `, ${this.numeric(indentOp, node)}`
+                : "";
+            const awaitNode = source.awaitNode ?? indentOp?.awaitNode;
+            return {
+                cpp: `bbl::ir::json_stringify_native(${source.cpp}${indentCpp})`,
+                held: "string",
+                ...(awaitNode ? { awaitNode } : {}),
+            };
+        }
+        if (
+            name === "Array.isArray" &&
+            keyed &&
+            !keyed.spread &&
+            this.unwrapNativeHeld(this.heldOf(keyed.value)) === "json"
+        ) {
+            const target = this.presentNativeOperand(
+                this.operand(keyed.value, scope),
+                node,
+            );
+            return {
+                cpp: `${asOperand(target, CPP_PRECEDENCE.postfix)}.is_array()`,
+                held: "boolean",
+                ...(target.awaitNode ? { awaitNode: target.awaitNode } : {}),
+            };
+        }
+        if (
+            name === "Object.values" &&
+            keyed &&
+            !keyed.spread &&
+            this.unwrapNativeHeld(this.heldOf(keyed.value)) === "json"
+        ) {
+            const object = this.presentNativeOperand(
+                this.operand(keyed.value, scope),
+                node,
+            );
+            return elementsOf(result) === "json"
+                ? {
+                      cpp: `${asOperand(object, CPP_PRECEDENCE.postfix)}.own_values()`,
+                      held: result,
+                      ...(object.awaitNode
+                          ? { awaitNode: object.awaitNode }
+                          : {}),
+                  }
+                : {
+                      cpp: `bbl::ir::json_values_value(${object.cpp})`,
+                      held: "value",
+                      ...(object.awaitNode
+                          ? { awaitNode: object.awaitNode }
+                          : {}),
+                  };
+        }
         if (name === "Object.values" && elementsOf(result))
             return this.nativeValues(args, result, scope, node);
-        const keyed = args.length === 1 ? args[0]! : undefined;
         if (name === "Object.keys" && keyed && !keyed.spread) {
             const unwrapped = this.unwrapNativeHeld(this.heldOf(keyed.value));
+            if (unwrapped === "json") {
+                const object = this.presentNativeOperand(
+                    this.operand(keyed.value, scope),
+                    node,
+                );
+                return elementsOf(result) === "string"
+                    ? {
+                          cpp: `bbl::ir::json_keys(${object.cpp})`,
+                          held: result,
+                          ...(object.awaitNode
+                              ? { awaitNode: object.awaitNode }
+                              : {}),
+                      }
+                    : {
+                          cpp: `bbl::ir::json_keys_value(${object.cpp})`,
+                          held: "value",
+                          ...(object.awaitNode
+                              ? { awaitNode: object.awaitNode }
+                              : {}),
+                      };
+            }
             if (dictionaryOf(unwrapped) !== undefined) {
                 const object = this.presentNativeOperand(
                     this.operand(keyed.value, scope),
@@ -12568,6 +12947,19 @@ class ProgramEmitter {
         }
         if (name === "Object.entries" && keyed && !keyed.spread) {
             const unwrapped = this.unwrapNativeHeld(this.heldOf(keyed.value));
+            if (unwrapped === "json") {
+                const object = this.presentNativeOperand(
+                    this.operand(keyed.value, scope),
+                    node,
+                );
+                return {
+                    cpp: `bbl::ir::json_entries_value(${object.cpp})`,
+                    held: "value",
+                    ...(object.awaitNode
+                        ? { awaitNode: object.awaitNode }
+                        : {}),
+                };
+            }
             const dictValue = dictionaryOf(unwrapped);
             if (dictValue !== undefined) {
                 const object = this.presentNativeOperand(

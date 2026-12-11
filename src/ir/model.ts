@@ -784,6 +784,8 @@ export type IrRepresentation =
       }
     /** A DataView storage holds natively (`bbl::js::DataView`). */
     | { readonly kind: "data-view" }
+    /** Parsed JSON data storage holds natively (`bbl::js::JsonValue`). */
+    | { readonly kind: "json" }
     /** A typed array storage holds natively, of C++ elements `type`. */
     | {
           readonly kind: "typed-numbers";

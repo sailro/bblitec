@@ -179,6 +179,8 @@ export type Held =
     | "void"
     /** A native DataView (`bbl::js::DataView`). */
     | "dataview"
+    /** Parsed JSON data held natively (`bbl::js::JsonValue`). */
+    | "json"
     | { readonly kind: "handle"; readonly handle: EngineObjectKind }
     /** A native struct (`IrStorage.nativeStructs`), by reference. */
     | { readonly kind: "struct"; readonly id: number }
@@ -727,7 +729,8 @@ export const NATIVE_ARRAY_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
             if (
                 element !== "number" &&
                 element !== "string" &&
-                element !== "boolean"
+                element !== "boolean" &&
+                element !== "json"
             )
                 spelling.refuse(
                     "join over a native array of objects is not spelled yet.",

@@ -42,6 +42,7 @@ import {
     isArraySite,
     isDictionarySite,
     isFunction,
+    isJsonSite,
     isLayout,
     isMapSite,
     isSetSite,
@@ -325,6 +326,7 @@ export function checkNativeUses(context: NativeUsesContext): NativeUsesResult {
 
     const hasField = (name: string) => (native: Allocation) =>
         isDictionarySite(native) ||
+        isJsonSite(native) ||
         (isLayout(native)
             ? native.class
                 ? native.fields.some((each) => each.name === name) ||
@@ -499,10 +501,12 @@ export function checkNativeUses(context: NativeUsesContext): NativeUsesResult {
                             value.object,
                             (native) =>
                                 indexed(native) ||
+                                isJsonSite(native) ||
                                 (numbered && record(native)) ||
                                 keyed(value.index)(native) ||
                                 dictionary(value.index)(native),
                         );
+                        use(value.index, isJsonSite);
                         if (numbered)
                             for (const held of holds(value.object))
                                 if (isCandidate(held) && record(held))
@@ -511,6 +515,30 @@ export function checkNativeUses(context: NativeUsesContext): NativeUsesResult {
                     }
                     case "assign": {
                         const target = value.target;
+                        const jsonAssignable = (rhs: IrExpression): boolean => {
+                            const kind = representation(rhs).kind;
+                            if (
+                                kind === "number" ||
+                                kind === "string" ||
+                                kind === "boolean" ||
+                                kind === "json"
+                            )
+                                return true;
+                            const read = unview(rhs);
+                            if (
+                                read.kind === "constant" &&
+                                (read.value === null ||
+                                    read.value === undefined)
+                            )
+                                return true;
+                            const rhsHeld = holds(rhs);
+                            return (
+                                rhsHeld.length > 0 && rhsHeld.every(isJsonSite)
+                            );
+                        };
+                        const canWriteJson =
+                            value.operator === undefined &&
+                            jsonAssignable(value.value);
                         // A field stored; a native array's length set.
                         if (target.kind === "property")
                             use(
@@ -519,17 +547,21 @@ export function checkNativeUses(context: NativeUsesContext): NativeUsesResult {
                                     ((isLayout(native) ||
                                         isDictionarySite(native)) &&
                                         hasField(target.name)(native)) ||
+                                    (canWriteJson && isJsonSite(native)) ||
                                     (target.name === "length" &&
                                         isArraySite(native)),
                             );
-                        else if (target.kind === "element")
+                        else if (target.kind === "element") {
                             use(
                                 target.object,
                                 (native) =>
                                     indexed(native) ||
+                                    (canWriteJson && isJsonSite(native)) ||
                                     keyed(target.index)(native) ||
                                     dictionary(target.index)(native),
                             );
+                            use(target.index, isJsonSite);
+                        }
                         if (
                             (target.kind === "element" &&
                                 constantIndex(target.index) === undefined) ||
@@ -553,7 +585,8 @@ export function checkNativeUses(context: NativeUsesContext): NativeUsesResult {
                                     into.every(
                                         (each) =>
                                             isLayout(each) ||
-                                            isDictionarySite(each),
+                                            isDictionarySite(each) ||
+                                            (canWriteJson && isJsonSite(each)),
                                     )) ||
                                 (target.kind === "element" &&
                                     into.length > 0 &&
@@ -562,6 +595,8 @@ export function checkNativeUses(context: NativeUsesContext): NativeUsesResult {
                                             isArraySite(each) ||
                                             isTypedSite(each) ||
                                             isDictionarySite(each) ||
+                                            (canWriteJson &&
+                                                isJsonSite(each)) ||
                                             (isLayout(each) &&
                                                 keyedFields(
                                                     target.index,
@@ -570,6 +605,8 @@ export function checkNativeUses(context: NativeUsesContext): NativeUsesResult {
                                     )))
                         )
                             use(value.value);
+                        else if (!storesValue(value))
+                            use(value.value, isJsonSite);
                         return;
                     }
                     case "update": {
@@ -866,7 +903,8 @@ export function checkNativeUses(context: NativeUsesContext): NativeUsesResult {
                                 keyedValue,
                                 (native) =>
                                     isLayout(native) ||
-                                    isDictionarySite(native),
+                                    isDictionarySite(native) ||
+                                    isJsonSite(native),
                             );
                             for (const held of holds(keyedValue))
                                 if (isCandidate(held) && isLayout(held)) {
@@ -893,9 +931,42 @@ export function checkNativeUses(context: NativeUsesContext): NativeUsesResult {
                             !value.arguments[0]!.spread
                         ) {
                             const entriesArg = value.arguments[0]!.value;
-                            use(entriesArg, isDictionarySite);
+                            use(
+                                entriesArg,
+                                (native) =>
+                                    isDictionarySite(native) ||
+                                    isJsonSite(native),
+                            );
                             if (!nativeConsumedCalls.has(value))
                                 boxedValueSources.push(entriesArg);
+                        } else if (
+                            value.callee.kind === "intrinsic" &&
+                            value.callee.name === "Array.isArray" &&
+                            value.arguments.length === 1 &&
+                            !value.arguments[0]!.spread
+                        ) {
+                            use(value.arguments[0]!.value, isJsonSite);
+                        } else if (
+                            value.callee.kind === "intrinsic" &&
+                            value.callee.name === "JSON.stringify" &&
+                            value.arguments.length >= 1 &&
+                            value.arguments.length <= 3 &&
+                            value.arguments.every(
+                                (argument) => !argument.spread,
+                            ) &&
+                            (value.arguments.length < 2 ||
+                                (() => {
+                                    const replacer = unview(
+                                        value.arguments[1]!.value,
+                                    );
+                                    return (
+                                        replacer.kind === "constant" &&
+                                        (replacer.value === null ||
+                                            replacer.value === undefined)
+                                    );
+                                })())
+                        ) {
+                            use(value.arguments[0]!.value, isJsonSite);
                         } else if (
                             value.callee.kind === "intrinsic" &&
                             NATIVE_SPREAD_INTRINSICS.has(value.callee.name) &&
@@ -907,6 +978,28 @@ export function checkNativeUses(context: NativeUsesContext): NativeUsesResult {
                             breakTuple(value.arguments[0]!.value);
                         } else if (
                             value.callee.kind === "intrinsic" &&
+                            value.arguments.every(
+                                (argument) => !argument.spread,
+                            ) &&
+                            (value.callee.name === "console.log" ||
+                                value.callee.name === "console.warn" ||
+                                value.callee.name === "console.error" ||
+                                value.callee.name === "console.info" ||
+                                value.callee.name === "Number" ||
+                                value.callee.name === "String" ||
+                                value.callee.name === "Boolean" ||
+                                value.callee.name === "Number.isFinite" ||
+                                value.callee.name === "Number.isNaN" ||
+                                value.callee.name === "isNaN" ||
+                                value.callee.name === "isFinite" ||
+                                value.callee.name === "parseInt" ||
+                                value.callee.name === "parseFloat" ||
+                                value.callee.name.startsWith("Math."))
+                        ) {
+                            for (const argument of value.arguments)
+                                use(argument.value, isJsonSite);
+                        } else if (
+                            value.callee.kind === "intrinsic" &&
                             value.callee.name === "Object.values" &&
                             value.arguments.length === 1 &&
                             !value.arguments[0]!.spread
@@ -915,7 +1008,8 @@ export function checkNativeUses(context: NativeUsesContext): NativeUsesResult {
                                 value.arguments[0]!.value,
                                 (native) =>
                                     fixedFields(native) ||
-                                    isDictionarySite(native),
+                                    isDictionarySite(native) ||
+                                    isJsonSite(native),
                             );
                         else if (
                             value.callee.kind === "intrinsic" &&
@@ -1204,18 +1298,38 @@ export function checkNativeUses(context: NativeUsesContext): NativeUsesResult {
                             use(value.right);
                             equalityPairs.push([value.left, value.right]);
                         }
-                        // A dictionary's own keys and inherited members.
-                        else if (value.operator === "in")
-                            use(value.right, dictionary(value.left));
+                        // A dictionary's or JSON object's own keys and inherited members.
+                        else if (value.operator === "in") {
+                            use(value.left, isJsonSite);
+                            use(
+                                value.right,
+                                (native) =>
+                                    dictionary(value.left)(native) ||
+                                    isJsonSite(native),
+                            );
+                        } else if (value.operator !== "instanceof") {
+                            use(value.left, isJsonSite);
+                            use(value.right, isJsonSite);
+                        }
                         return;
                     case "delete":
                         if (value.target.kind === "property")
-                            use(value.target.object, isDictionarySite);
-                        else if (value.target.kind === "element")
                             use(
                                 value.target.object,
-                                dictionary(value.target.index),
+                                (native) =>
+                                    isDictionarySite(native) ||
+                                    isJsonSite(native),
                             );
+                        else if (value.target.kind === "element") {
+                            const index = value.target.index;
+                            use(
+                                value.target.object,
+                                (native) =>
+                                    dictionary(index)(native) ||
+                                    isJsonSite(native),
+                            );
+                            use(index, isJsonSite);
+                        }
                         return;
                     case "unary":
                         if (
@@ -1223,6 +1337,10 @@ export function checkNativeUses(context: NativeUsesContext): NativeUsesResult {
                             value.operator === "typeof"
                         )
                             use(value.operand);
+                        else use(value.operand, isJsonSite);
+                        return;
+                    case "template":
+                        for (const part of value.values) use(part, isJsonSite);
                         return;
                     case "conditional":
                         use(value.test);
@@ -1255,7 +1373,11 @@ export function checkNativeUses(context: NativeUsesContext): NativeUsesResult {
                         use(statement.test);
                         return;
                     case "for-in":
-                        use(statement.object, isDictionarySite);
+                        use(
+                            statement.object,
+                            (native) =>
+                                isDictionarySite(native) || isJsonSite(native),
+                        );
                         return;
                     case "for-of": {
                         const iteration = mapIteration(statement.iterable);
@@ -1270,12 +1392,19 @@ export function checkNativeUses(context: NativeUsesContext): NativeUsesResult {
                         const entriesObject = entryLoops.has(statement.local)
                             ? objectEntriesOf(statement.iterable)
                             : undefined;
-                        if (entriesObject) use(entriesObject, isDictionarySite);
+                        if (entriesObject)
+                            use(
+                                entriesObject,
+                                (native) =>
+                                    isDictionarySite(native) ||
+                                    isJsonSite(native),
+                            );
                         use(
                             statement.iterable,
                             (native) =>
                                 array(native) ||
                                 isSetSite(native) ||
+                                isJsonSite(native) ||
                                 (isMapSite(native) &&
                                     !native.weak &&
                                     entryLoops.has(statement.local)),

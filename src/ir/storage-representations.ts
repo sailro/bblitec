@@ -33,6 +33,7 @@ import {
     isArraySite,
     isDictionarySite,
     isFunction,
+    isJsonSite,
     isLayout,
     isMapSite,
     isSetSite,
@@ -89,7 +90,7 @@ export function placeRepresentation(
     native: IrRepresentation,
     absent: Absent,
 ): IrRepresentation {
-    if (absent === "none") return native;
+    if (absent === "none" || native.kind === "json") return native;
     // A struct reference to none is null, undefined where the place
     // also admits both: an optional reference. Another native value
     // admitting both is an optional of an optional: none undefined, an
@@ -323,6 +324,7 @@ export function createRepresentationResolver(
                 isSetSite(value) ||
                 isDictionarySite(value) ||
                 isTypedSite(value) ||
+                isJsonSite(value) ||
                 isFunction(value)
                     ? nativeState!.groups.get(value)
                     : undefined,
@@ -464,6 +466,12 @@ export function createRepresentationResolver(
                 kind: "map-entry",
                 key: { kind: "string" },
                 value: dict.value,
+            };
+        if (dict?.kind === "json")
+            return {
+                kind: "map-entry",
+                key: { kind: "string" },
+                value: { kind: "json" },
             };
         if (!("kind" in value))
             return unchecked.has(value)

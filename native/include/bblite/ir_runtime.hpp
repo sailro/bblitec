@@ -2900,6 +2900,9 @@ template <typename T>
             return js::number_to_string(element);
         else if constexpr (std::is_same_v<T, bool>)
             return element ? "true" : "false";
+        else if constexpr (std::is_same_v<T, js::JsonValue>)
+            return (element.is_null() || element.is_undefined()) ? std::string()
+                                                                 : element.to_string();
         else
             return element;
     });
@@ -3099,6 +3102,8 @@ template <typename T> [[nodiscard]] Value native_element(const js::Array<T>& val
         return Value();
     if constexpr (HeldUnboxed<T> || std::is_same_v<T, Value>)
         return box(T(values[js::array_index(index)]));
+    else if constexpr (std::is_same_v<T, js::JsonValue>)
+        return detail::from_json(values[js::array_index(index)]);
     else
         return box_engine(T(values[js::array_index(index)]));
 }
@@ -7497,6 +7502,113 @@ namespace detail {
     std::vector<const void*> open;
     detail::json_value(writer, input, open);
     return writer.take();
+}
+
+/** Converts a native `bbl::js::JsonValue` to a dynamic `bbl::ir::Value`. */
+[[nodiscard]] inline Value from_json(const js::JsonValue& json) { return detail::from_json(json); }
+
+/** Converts a primitive, nullish, or dynamic value to a native `bbl::js::JsonValue`. */
+[[nodiscard]] inline js::JsonValue to_json(const js::JsonValue& value) { return value; }
+[[nodiscard]] inline js::JsonValue to_json(double value) {
+    return js::JsonValue::from_number(value);
+}
+[[nodiscard]] inline js::JsonValue to_json(bool value) {
+    return js::JsonValue::from_boolean(value);
+}
+[[nodiscard]] inline js::JsonValue to_json(const std::string& value) {
+    return js::JsonValue::from_string(value);
+}
+[[nodiscard]] inline js::JsonValue to_json(const Value& value) {
+    if (value.is<Undefined>() || value.is<Hole>())
+        return js::JsonValue{};
+    if (value.is<Null>())
+        return js::JsonValue::null_value();
+    if (const auto* b = value.get_if<bool>())
+        return js::JsonValue::from_boolean(*b);
+    if (const auto* n = value.get_if<double>())
+        return js::JsonValue::from_number(*n);
+    if (const auto* s = value.get_if<std::string>())
+        return js::JsonValue::from_string(*s);
+    return js::json_parse(json_stringify(value));
+}
+
+[[nodiscard]] inline js::JsonValue json_read_key(const js::JsonValue& json, double index) {
+    return json.read_index(index);
+}
+[[nodiscard]] inline js::JsonValue json_read_key(const js::JsonValue& json,
+                                                 const std::string& key) {
+    return json.read_property(key);
+}
+[[nodiscard]] inline js::JsonValue json_read_key(const js::JsonValue& json,
+                                                 const js::JsonValue& key) {
+    return key.is_number() ? json.read_index(key.to_number()) : json.read_property(key.to_string());
+}
+[[nodiscard]] inline js::JsonValue json_read_key(const js::JsonValue& json, const Value& key) {
+    if (const auto* n = key.get_if<double>())
+        return json.read_index(*n);
+    return json.read_property(to_string(key));
+}
+
+inline void json_set_key(const js::JsonValue& json, const std::string& key, js::JsonValue value) {
+    json.set(key, std::move(value));
+}
+inline void json_set_key(const js::JsonValue& json, double index, js::JsonValue value) {
+    json.set(js::number_to_string(index), std::move(value));
+}
+inline void json_set_key(const js::JsonValue& json, const js::JsonValue& key, js::JsonValue value) {
+    json.set(key.to_string(), std::move(value));
+}
+inline void json_set_key(const js::JsonValue& json, const Value& key, js::JsonValue value) {
+    json.set(to_string(key), std::move(value));
+}
+
+[[nodiscard]] inline bool json_delete(const js::JsonValue& json, const std::string& key) {
+    json.remove(key);
+    return true;
+}
+
+[[nodiscard]] inline js::Array<std::string> json_keys(const js::JsonValue& json) {
+    return json.own_keys();
+}
+[[nodiscard]] inline Value json_keys_value(const js::JsonValue& json) {
+    Array<Value> out;
+    for (const auto& key : json.own_keys())
+        out.push_back(Value(key));
+    return Value(std::move(out));
+}
+[[nodiscard]] inline Value json_values_value(const js::JsonValue& json) {
+    Array<Value> out;
+    for (const auto& value : json.own_values())
+        out.push_back(detail::from_json(value));
+    return Value(std::move(out));
+}
+[[nodiscard]] inline js::Array<std::pair<std::string, js::JsonValue>>
+json_native_entries(const js::JsonValue& json) {
+    js::Array<std::pair<std::string, js::JsonValue>> out;
+    for (const auto& key : json.own_keys())
+        out.push_back(std::pair<std::string, js::JsonValue>(key, json.get(key)));
+    return out;
+}
+[[nodiscard]] inline Value json_entries_value(const js::JsonValue& json) {
+    Array<Value> out;
+    for (const auto& key : json.own_keys()) {
+        Array<Value> pair;
+        pair.push_back(Value(key));
+        pair.push_back(detail::from_json(json.get(key)));
+        out.push_back(Value(std::move(pair)));
+    }
+    return Value(std::move(out));
+}
+[[nodiscard]] inline std::string json_stringify_native(const js::JsonValue& json,
+                                                       double indent = 0) {
+    return js::json_stringify(json, static_cast<int>(std::clamp(std::trunc(indent), 0.0, 10.0)));
+}
+[[nodiscard]] inline bool json_loose_equals(const js::JsonValue& left, const js::JsonValue& right) {
+    if ((left.is_null() || left.is_undefined()) && (right.is_null() || right.is_undefined()))
+        return true;
+    if (left.kind() == right.kind())
+        return left.strict_equals(right);
+    return loose_equals(detail::from_json(left), detail::from_json(right));
 }
 
 // ── console.log, as Node's util.inspect formats it ───────────────────
