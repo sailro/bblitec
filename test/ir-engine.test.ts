@@ -18251,9 +18251,9 @@ async function main(): Promise<void> {
     const scene = createSceneContext(engine);
     const loadIcon = (dir: string, name: string) =>
         loadTexture2D(engine, \`https://example.test/\${dir}/\${name}.png\`);
-    await loadIcon("animals", "cat");
-    await loadIcon("animals", "dog");
-    await loadIcon("villagers", "baker");
+    await loadIcon("shapes", "cube");
+    await loadIcon("shapes", "sphere");
+    await loadIcon("icons", "star");
     await registerScene(scene);
     await startEngine(engine);
     canvas.dataset.ready = "true";
@@ -18264,9 +18264,9 @@ void main();
     );
     const sources = manifest.assets.map((a) => a.source).sort();
     assert.deepEqual(sources, [
-        "https://example.test/animals/cat.png",
-        "https://example.test/animals/dog.png",
-        "https://example.test/villagers/baker.png",
+        "https://example.test/icons/star.png",
+        "https://example.test/shapes/cube.png",
+        "https://example.test/shapes/sphere.png",
     ]);
 });
 
