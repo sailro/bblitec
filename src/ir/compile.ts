@@ -239,6 +239,7 @@ function lowerIr(
             (property) => deploymentLocation(resolved, property),
             irReactionOrderContext(program, checker, sourceFile, resolved),
             workers && { module: workers.namespace !== undefined },
+            resolved,
         ),
     );
     // What closed producers' Canvas2D readbacks read, baked at generation,

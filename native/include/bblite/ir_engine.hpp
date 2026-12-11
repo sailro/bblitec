@@ -441,6 +441,34 @@ template <class T> [[nodiscard]] T uniform_lanes(const T& value) { return value;
 }
 
 /**
+ * A packaged asset read synchronously into an `ArrayBuffer` (`foldPackagedFetches`).
+ */
+[[nodiscard]] inline Value read_packaged_array_buffer(const std::string& path) {
+    return array_buffer_value(js::ArrayBuffer(pal::read_binary_file(path)));
+}
+
+/**
+ * Drains a microtask-only promise (such as a settled-in-place audio creation)
+ * synchronously on a local `EventLoop`, returning its resolved value or
+ * rethrowing its rejection without requiring an application window realm.
+ */
+template <typename T, typename Make> [[nodiscard]] inline T run_settled_promise(Make&& make) {
+    pal::EventLoop loop;
+    std::optional<T> settled;
+    std::exception_ptr error;
+    loop.run_while_pending([&] {
+        make().observe(
+            js::Callback<void(const T&)>([&](const T& value) { settled = value; }),
+            js::Callback<void(std::exception_ptr)>([&](std::exception_ptr err) { error = err; }));
+    });
+    if (error)
+        std::rethrow_exception(error);
+    if (!settled)
+        throw std::logic_error("Expected an immediately settled promise.");
+    return std::move(*settled);
+}
+
+/**
  * `createRenderTexture2D(engine, width, height)`: a sprite renderer's
  * target texture, held as `SpriteRenderTexture` in `StoredTexture`,
  * its size the target's.

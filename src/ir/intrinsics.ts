@@ -22,6 +22,7 @@ import {
     DISPATCH_CUSTOM_EVENTS,
     FORM_NAMED_ITEM,
     GLOBAL_DEFINE_PROPERTY,
+    READ_PACKAGED_ARRAY_BUFFER,
     WINDOW_HOOK,
 } from "./synthetic-intrinsics.js";
 import type { IrArgument, IrExpression, IrFunction } from "./model.js";
@@ -6403,6 +6404,20 @@ export const IR_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
             held: "void",
         }),
     ]),
+    [
+        READ_PACKAGED_ARRAY_BUFFER,
+        (_call, spelling) => {
+            const path =
+                spelling.packagedFetch() ??
+                spelling.refuse(
+                    "A synchronous packaged ArrayBuffer read must resolve to a packaged asset.",
+                );
+            return {
+                cpp: `bbl::ir::read_packaged_array_buffer(${path("")})`,
+                held: "value",
+            };
+        },
+    ],
     [
         "Array.prototype.push",
         (call, spelling) => {

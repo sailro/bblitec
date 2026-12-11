@@ -2,8 +2,12 @@ import {
     DISPATCH_CUSTOM_EVENTS,
     FORM_NAMED_ITEM,
     GLOBAL_DEFINE_PROPERTY,
+    READ_PACKAGED_ARRAY_BUFFER,
     WINDOW_HOOK,
 } from "./synthetic-intrinsics.js";
+import { localAssetPath } from "../asset-source.js";
+import { resolveBundledAsset } from "../compiler/assets.js";
+import { readablePackagedAsset } from "../compiler/static-fetch.js";
 import ts from "typescript";
 import { parseNodeParticleSource } from "@babylonjs/lite";
 import { uiSelectorId } from "../ui-selector.js";
@@ -11,6 +15,7 @@ import { engineOperation, PHYSICS_PRIVATE } from "../engine-operations.js";
 import {
     locationProperty,
     moduleRelativeUrl,
+    packagedModuleUrl,
     type LocationProperty,
 } from "../compiler/deployment.js";
 import {
@@ -42,6 +47,7 @@ import {
 import { isInstrumentationHostGlobal } from "../compiler/host-globals.js";
 import { hasOnlyReportingEffects } from "../compiler/canvas-instrumentation.js";
 import {
+    calledFunction,
     CompilerSymbols,
     declaredIn,
     GLOBAL_OBJECT_NAMES,
@@ -121,6 +127,7 @@ import {
     type IrStatement,
     localInitializer,
     recordLocalInitializer,
+    soleClassMethod,
     unview,
 } from "./model.js";
 export { engineCallName, localInitializer, unview };
@@ -338,6 +345,7 @@ export function engineStage(
      * Either runs on a realm's loop.
      */
     worker?: { readonly module: boolean },
+    compileOptions?: ResolvedCompileOptions,
 ): EngineFacts {
     const workerModule = worker?.module === true;
     if (order)
@@ -395,7 +403,10 @@ export function engineStage(
     foldGltfProducers(program, checker);
     foldVideoProducers(program, checker);
     foldCompressedJson(program, checker);
-    foldPackagedFetches(program);
+    foldModuleRelativeAssets(program, checker);
+    recordLocalInitializers(program);
+    recordParameterArguments(program, checker);
+    foldPackagedFetches(program, compileOptions);
     foldTopLevelWindowIdentity(program);
     foldGlobalDefinitions(program);
     wrapPinnedOperationValues(program, checker);
@@ -6115,8 +6126,115 @@ export function isFetchedGltfData(expression: IrExpression): boolean {
  * reach packages the file, refusing one it cannot read or that needs a
  * base URL. Any other fetch stays, which emission refuses.
  */
-function foldPackagedFetches(program: IrProgram): void {
+function foldPackagedFetches(
+    program: IrProgram,
+    compileOptions?: ResolvedCompileOptions,
+): void {
     const reads = definesAccessors(program);
+    const isReadablePackaged = (url: string): boolean => {
+        if (!compileOptions) return false;
+        const logical = packagedModuleUrl(url);
+        const source = resolveBundledAsset(
+            logical,
+            compileOptions.fileName,
+            compileOptions,
+        );
+        return (
+            localAssetPath(source, resolve(compileOptions.fileName)) !==
+                undefined &&
+            readablePackagedAsset({ options: compileOptions }, source)
+        );
+    };
+    const isFoldableFetchCall = (
+        call: IrExpression,
+    ): IrExpression | undefined => {
+        if (
+            call.kind !== "call" ||
+            call.callee.kind !== "intrinsic" ||
+            call.callee.name !== "fetch" ||
+            call.arguments.length < 1 ||
+            call.arguments.length > 2 ||
+            call.arguments.some((argument) => argument.spread)
+        )
+            return undefined;
+        const [url, options] = call.arguments;
+        if (
+            typeof generationValue(url!.value) !== "string" ||
+            hasEffects(url!.value, reads)
+        )
+            return undefined;
+        if (options) {
+            const object = unview(options.value);
+            const mode = objectField(options.value, "cache");
+            const known = mode && generationValue(mode);
+            if (
+                object.kind !== "object" ||
+                object.layout.fields.length !== 1 ||
+                typeof known !== "string" ||
+                !CACHE_MODES.has(known)
+            )
+                return undefined;
+        }
+        return url!.value;
+    };
+    const packagedBufferCall = (
+        node: ts.Node,
+        type: ts.Type,
+        url: IrExpression,
+    ): IrExpression => ({
+        node,
+        type,
+        kind: "call",
+        callee: {
+            kind: "intrinsic",
+            name: READ_PACKAGED_ARRAY_BUFFER,
+            optional: false,
+        },
+        arguments: [
+            {
+                spread: false,
+                value: {
+                    node: url.node,
+                    type: url.type,
+                    kind: "constant",
+                    value: generationValue(url) as string,
+                },
+            },
+        ],
+        optional: false,
+    });
+    // Direct form: `await (await fetch(url)).arrayBuffer()` where `url` is a
+    // readable local packaged asset.
+    if (compileOptions) {
+        for (const fn of program.functions)
+            rewriteFunction(fn, (expression) => {
+                if (expression.kind !== "await") return undefined;
+                const inner = unview(expression.value);
+                if (
+                    inner.kind !== "call" ||
+                    inner.callee.kind !== "intrinsic" ||
+                    inner.callee.name !== "Body.prototype.arrayBuffer" ||
+                    !inner.callee.receiver ||
+                    inner.arguments.length !== 0
+                )
+                    return undefined;
+                const receiver = unview(inner.callee.receiver);
+                const fetched =
+                    receiver.kind === "await"
+                        ? unview(receiver.value)
+                        : receiver;
+                const url = isFoldableFetchCall(fetched);
+                if (!url) return undefined;
+                const urlText = generationValue(url);
+                if (typeof urlText !== "string" || !isReadablePackaged(urlText))
+                    return undefined;
+                return packagedBufferCall(
+                    expression.node,
+                    expression.type,
+                    url,
+                );
+            });
+    }
     const declared: [IrLocal, IrExpression][] = [];
     for (const fn of program.functions)
         rewriteBlocks(fn.body, (statement) => {
@@ -6131,41 +6249,20 @@ function foldPackagedFetches(program: IrProgram): void {
         return read.kind === "await" ? unview(read.value) : read;
     };
     for (const [local, initializer] of declared) {
-        const call = awaitedValue(initializer);
-        if (
-            local.reassigned ||
-            call.kind !== "call" ||
-            call.callee.kind !== "intrinsic" ||
-            call.callee.name !== "fetch" ||
-            call.arguments.length < 1 ||
-            call.arguments.length > 2 ||
-            call.arguments.some((argument) => argument.spread)
-        )
-            continue;
-        const [url, options] = call.arguments;
-        if (
-            typeof generationValue(url!.value) !== "string" ||
-            hasEffects(url!.value, reads)
-        )
-            continue;
-        if (options) {
-            const object = unview(options.value);
-            const mode = objectField(options.value, "cache");
-            const known = mode && generationValue(mode);
-            if (
-                object.kind !== "object" ||
-                object.layout.fields.length !== 1 ||
-                typeof known !== "string" ||
-                !CACHE_MODES.has(known)
-            )
-                continue;
-        }
-        urls.set(local, url!.value);
+        if (local.reassigned) continue;
+        const url = isFoldableFetchCall(awaitedValue(initializer));
+        if (!url) continue;
+        urls.set(local, url);
     }
     if (urls.size === 0) return;
-    // Each response's reads: every one an `ok` or the one parsed body.
+    // Each response's reads: every one an `ok`, `status` (for readable packaged
+    // files), or the one `await res.arrayBuffer()` (passed to `loadGltf`, or
+    // read directly when the file is packaged on disk).
     const uses = new Map<IrLocal, number>();
-    const allowed = new Map<IrLocal, { ok: number; bytes: number }>();
+    const allowed = new Map<
+        IrLocal,
+        { ok: number; status: number; gltfBytes: number; directBytes: number }
+    >();
     const responseOf = (value: IrExpression): IrLocal | undefined => {
         const read = unview(value);
         return read.kind === "local" && urls.has(read.local)
@@ -6182,11 +6279,34 @@ function foldPackagedFetches(program: IrProgram): void {
             ? responseOf(call.callee.receiver)
             : undefined;
     };
-    const count = (local: IrLocal, use: "ok" | "bytes"): void => {
-        const each = allowed.get(local) ?? { ok: 0, bytes: 0 };
+    const count = (
+        local: IrLocal,
+        use: "ok" | "status" | "gltfBytes" | "directBytes",
+    ): void => {
+        const each = allowed.get(local) ?? {
+            ok: 0,
+            status: 0,
+            gltfBytes: 0,
+            directBytes: 0,
+        };
         each[use]++;
         allowed.set(local, each);
     };
+    const gltfBodyExprs = new Set<IrExpression>();
+    for (const fn of program.functions)
+        walkFunction(fn, (expression) => {
+            if (
+                engineCallName(expression) === "loadGltf" &&
+                expression.kind === "call" &&
+                expression.arguments[1]
+            ) {
+                const bytes = parsedBody(expression.arguments[1].value);
+                if (bytes) {
+                    gltfBodyExprs.add(unview(expression.arguments[1].value));
+                    count(bytes, "gltfBytes");
+                }
+            }
+        });
     for (const fn of program.functions)
         walkFunction(fn, (expression) => {
             if (expression.kind === "local" && urls.has(expression.local))
@@ -6194,27 +6314,40 @@ function foldPackagedFetches(program: IrProgram): void {
                     expression.local,
                     (uses.get(expression.local) ?? 0) + 1,
                 );
-            const ok =
-                expression.kind === "property" && expression.name === "ok"
-                    ? responseOf(expression.object)
-                    : undefined;
-            if (ok) count(ok, "ok");
-            const bytes =
-                engineCallName(expression) === "loadGltf" &&
-                expression.kind === "call"
-                    ? expression.arguments[1] &&
-                      parsedBody(expression.arguments[1].value)
-                    : undefined;
-            if (bytes) count(bytes, "bytes");
+            if (expression.kind === "property") {
+                const target = responseOf(expression.object);
+                if (target && expression.name === "ok") count(target, "ok");
+                else if (target && expression.name === "status")
+                    count(target, "status");
+            }
+            if (expression.kind === "await" && !gltfBodyExprs.has(expression)) {
+                const target = parsedBody(expression);
+                if (target) count(target, "directBytes");
+            }
         });
-    const folded = new Set(
-        [...urls.keys()].filter((local) => {
-            const each = allowed.get(local);
-            return (
-                each?.bytes === 1 && each.ok + each.bytes === uses.get(local)
-            );
-        }),
-    );
+    const foldedGltf = new Set<IrLocal>();
+    const foldedDirect = new Set<IrLocal>();
+    for (const [local, url] of urls) {
+        const each = allowed.get(local);
+        if (!each) continue;
+        if (
+            each.gltfBytes === 1 &&
+            each.directBytes === 0 &&
+            each.status === 0 &&
+            each.ok + each.gltfBytes === uses.get(local)
+        ) {
+            foldedGltf.add(local);
+        } else if (
+            each.directBytes === 1 &&
+            each.gltfBytes === 0 &&
+            each.ok + each.status + each.directBytes === uses.get(local)
+        ) {
+            const urlText = generationValue(url);
+            if (typeof urlText === "string" && isReadablePackaged(urlText))
+                foldedDirect.add(local);
+        }
+    }
+    const folded = new Set([...foldedGltf, ...foldedDirect]);
     if (folded.size === 0) return;
     for (const fn of program.functions) {
         rewriteFunction(fn, (expression) => {
@@ -6230,13 +6363,34 @@ function foldPackagedFetches(program: IrProgram): void {
                     value: true,
                 };
             if (
+                expression.kind === "property" &&
+                expression.name === "status" &&
+                foldedDirect.has(responseOf(expression.object)!)
+            )
+                return {
+                    node: expression.node,
+                    type: expression.type,
+                    kind: "constant",
+                    value: 200,
+                };
+            if (expression.kind === "await") {
+                const response = parsedBody(expression);
+                if (response && foldedDirect.has(response))
+                    return packagedBufferCall(
+                        expression.node,
+                        expression.type,
+                        urls.get(response)!,
+                    );
+            }
+            if (
                 expression.kind !== "call" ||
                 engineCallName(expression) !== "loadGltf"
             )
                 return undefined;
             const bytes = expression.arguments[1];
             const response = bytes && parsedBody(bytes.value);
-            if (!bytes || !response || !folded.has(response)) return undefined;
+            if (!bytes || !response || !foldedGltf.has(response))
+                return undefined;
             const url = urls.get(response)!;
             const data: IrExpression = {
                 node: bytes.value.node,
@@ -8349,26 +8503,49 @@ export function unsettledAwait(
     return found;
 }
 
+/** Audio operations that settle synchronously in place when directly awaited. */
+const SETTLED_IN_PLACE_AUDIO = new Set([
+    "createAudioEngineAsync",
+    "createSoundSourceAsync",
+]);
+
+/** Engine calls whose enclosing await was dropped so they run settled in place. */
+const settledInPlaceAudioCalls = new WeakSet<IrExpression>();
+
+/** Whether `expression` is an audio operation whose await settled in place. */
+export function isSettledInPlaceAudio(expression: IrExpression): boolean {
+    return settledInPlaceAudioCalls.has(expression);
+}
+
 /**
  * The operation an expression awaits, when it is an engine operation the
- * runtime completes before it returns: settled, it has the await's type
- * (the operation's result, not its promise).
+ * runtime completes before it returns (or an audio operation settled in place):
+ * settled, it has the await's type (the operation's result, not its promise).
  */
 function settledAwait(
     expression: IrExpression,
     checker: ts.TypeChecker,
+    commit = false,
 ): IrExpression | undefined {
     if (expression.kind !== "await") return undefined;
-    // An engine operation the runtime completes before it returns, or a
-    // call of a program helper the stage made synchronous (`settledHelpers`).
+    // An engine operation the runtime completes before it returns, an audio
+    // operation that settles in place, or a call of a program helper the stage
+    // made synchronous (`settledHelpers`).
     const settled = (value: IrExpression, type: ts.Type | undefined) => {
         const name = engineCallName(value);
         const helper = name === undefined ? programCallee(value) : undefined;
+        const inPlaceAudio =
+            name !== undefined &&
+            (SETTLED_IN_PLACE_AUDIO.has(name) ||
+                name === "unlockAudioEngineAsync");
         const completes =
             name !== undefined
-                ? engineOperation(name)?.synchronous === true
+                ? engineOperation(name)?.synchronous === true || inPlaceAudio
                 : helper !== undefined && settledHelpers.has(helper);
-        return completes && type !== undefined ? { ...value, type } : undefined;
+        if (!completes || type === undefined) return undefined;
+        const rewritten = { ...value, type };
+        if (commit && inPlaceAudio) settledInPlaceAudioCalls.add(rewritten);
+        return rewritten;
     };
     // `await Promise.all([op, ...])` over operations the runtime completes
     // before they return: the array of their results, in order; an element
@@ -8515,7 +8692,7 @@ function settleAwaitedHelpers(
             };
         });
     }
-    const asyncCalls = buildAsyncCallIndex(program);
+    const asyncCalls = buildAsyncCallIndex(program, checker);
     for (let changed = true; changed;) {
         changed = false;
         for (const fn of program.functions) {
@@ -8548,7 +8725,10 @@ function settleAwaitedHelpers(
  * statement-level starts, replacing per-function whole-program walks in
  * `onlyAwaited` and `startedAtOnce`.
  */
-function buildAsyncCallIndex(program: IrProgram): {
+function buildAsyncCallIndex(
+    program: IrProgram,
+    checker: ts.TypeChecker,
+): {
     onlyAwaited(fn: IrFunction): boolean;
     startedAtOnce(fn: IrFunction, order: ReactionOrderContext): boolean;
 } {
@@ -8557,6 +8737,36 @@ function buildAsyncCallIndex(program: IrProgram): {
             (fn) => fn.async && !fn.generator && fn !== program.entry,
         ),
     );
+    const methodOwner = new Map<
+        IrFunction,
+        { readonly cls: IrClass; readonly name: string }
+    >();
+    const classOfFn = new Map<IrFunction, IrClass>();
+    const methodByClassAndName = new Map<IrClass, Map<string, IrFunction>>();
+    for (const cls of program.classes) {
+        if (cls.construct) classOfFn.set(cls.construct, cls);
+        for (const [name, methodFn] of cls.methods) {
+            classOfFn.set(methodFn, cls);
+            if (
+                candidates.has(methodFn) &&
+                soleClassMethod(cls, name, program.classes) === methodFn
+            ) {
+                methodOwner.set(methodFn, { cls, name });
+                let byName = methodByClassAndName.get(cls);
+                if (!byName) {
+                    byName = new Map<string, IrFunction>();
+                    methodByClassAndName.set(cls, byName);
+                }
+                byName.set(name, methodFn);
+            }
+        }
+        for (const accessor of cls.accessors.values()) {
+            if (accessor.get) classOfFn.set(accessor.get, cls);
+            if (accessor.set) classOfFn.set(accessor.set, cls);
+        }
+    }
+    const methodDeclToFn = new Map<ts.Node, IrFunction>();
+    for (const fn of methodOwner.keys()) methodDeclToFn.set(fn.declaration, fn);
     const holderOwner = new Map<IrLocal, IrFunction>();
     const holderInits = new Set<IrExpression>();
     const closureCount = new Map<IrFunction, number>();
@@ -8567,6 +8777,7 @@ function buildAsyncCallIndex(program: IrProgram): {
     const awaitedCount = new Map<IrFunction, number>();
     const startedList = new Map<IrFunction, IrExpression[]>();
     const startedHolderCalls = new Map<IrFunction, number>();
+    const methodEscapeCount = new Map<IrFunction, number>();
     const inc = (map: Map<IrFunction, number>, fn: IrFunction) =>
         map.set(fn, (map.get(fn) ?? 0) + 1);
 
@@ -8620,6 +8831,18 @@ function buildAsyncCallIndex(program: IrProgram): {
                 else if (expression.kind === "local") {
                     const owner = holderOwner.get(expression.local);
                     if (owner) inc(holderReadCount, owner);
+                } else if (
+                    expression.kind === "property" &&
+                    methodDeclToFn.size > 0 &&
+                    ts.isPropertyAccessExpression(expression.node)
+                ) {
+                    const sym = checker.getSymbolAtLocation(
+                        expression.node.name,
+                    );
+                    for (const decl of sym?.declarations ?? []) {
+                        const m = methodDeclToFn.get(decl);
+                        if (m) inc(methodEscapeCount, m);
+                    }
                 } else if (expression.kind === "call") {
                     if (
                         expression.callee.kind === "function" &&
@@ -8679,6 +8902,22 @@ function buildAsyncCallIndex(program: IrProgram): {
                         owner = holderOwner.get(target.local);
                         if (owner) inc(startedHolderCalls, owner);
                     }
+                } else if (
+                    call.callee.kind === "method" &&
+                    !call.callee.optional &&
+                    unview(call.callee.receiver).kind === "this"
+                ) {
+                    const cls = classOfFn.get(each);
+                    const methodFn = cls
+                        ? methodByClassAndName.get(cls)?.get(call.callee.name)
+                        : undefined;
+                    if (
+                        methodFn &&
+                        ts.isCallExpression(call.node) &&
+                        calledFunction(checker, call.node) ===
+                            methodFn.declaration
+                    )
+                        owner = methodFn;
                 }
                 if (owner) {
                     const list = startedList.get(owner);
@@ -8706,6 +8945,22 @@ function buildAsyncCallIndex(program: IrProgram): {
             if (!isSupportedFunction(declaration)) return false;
             const started = startedList.get(fn);
             if (!started || started.length === 0) return false;
+            if (methodOwner.has(fn)) {
+                if ((methodEscapeCount.get(fn) ?? 0) !== 0) return false;
+                const callers = ts.isMethodDeclaration(declaration)
+                    ? order.evaluationOrder.methodCallers(declaration)
+                    : undefined;
+                if (!callers || callers.length !== started.length) return false;
+                return started.every(
+                    (call) =>
+                        ts.isCallExpression(call.node) &&
+                        activationOrderIsUnobservable(
+                            order,
+                            call.node,
+                            declaration,
+                        ),
+                );
+            }
             // No non-init closure reads, every holder read accounted for by a
             // started call, and every call is one of the started calls.
             if ((closureCount.get(fn) ?? 0) !== 0) return false;
@@ -8815,12 +9070,12 @@ function settleAwaits(
     const yields = new Set(startsEngine ? fn.body.statements : []);
     const settleable: IrExpression[] = [];
     countBlocks(fn.body, (statement) =>
-        settleStatement(statement, settleable, checker, yields),
+        settleStatement(statement, settleable, checker, yields, false),
     );
     if (settleable.length !== awaits) return undefined;
     const settledAwaits: IrExpression[] = [];
     rewriteBlocks(fn.body, (statement) =>
-        settleStatement(statement, settledAwaits, checker, yields),
+        settleStatement(statement, settledAwaits, checker, yields, true),
     );
     fn.async = false;
     return settledAwaits.map((expression) => expression.node);
@@ -9214,6 +9469,7 @@ function settleStatement(
     settled: IrExpression[],
     checker: ts.TypeChecker,
     yields: ReadonlySet<IrStatement>,
+    commit = false,
 ): IrStatement | undefined {
     // `await <frame yield>;` (`isFrameYield`) where emission places it
     // (`yields`): no value, a frame boundary (`isFrameYieldStatement`).
@@ -9242,7 +9498,7 @@ function settleStatement(
         };
     }
     if (statement.kind === "expression") {
-        const value = settleIn(statement.value, settled, checker);
+        const value = settleIn(statement.value, settled, checker, commit);
         if (value === statement.value) return undefined;
         // A discarded `await Promise.all([...])` settles to its elements,
         // each a statement run in order.
@@ -9260,14 +9516,19 @@ function settleStatement(
             : { kind: "expression", value };
     }
     if (statement.kind === "declare" && statement.initializer) {
-        const initializer = settleIn(statement.initializer, settled, checker);
+        const initializer = settleIn(
+            statement.initializer,
+            settled,
+            checker,
+            commit,
+        );
         return initializer === statement.initializer
             ? undefined
             : { ...statement, initializer };
     }
     // `return await op(...)`: the operation's result, returned.
     if (statement.kind === "return" && statement.value) {
-        const value = settleIn(statement.value, settled, checker);
+        const value = settleIn(statement.value, settled, checker, commit);
         return value === statement.value ? undefined : { ...statement, value };
     }
     return undefined;
@@ -9283,21 +9544,22 @@ function settleIn(
     expression: IrExpression,
     settled: IrExpression[],
     checker: ts.TypeChecker,
+    commit = false,
 ): IrExpression {
-    const operation = settledAwait(expression, checker);
+    const operation = settledAwait(expression, checker, commit);
     if (operation) {
         settled.push(expression);
-        return settleIn(operation, settled, checker);
+        return settleIn(operation, settled, checker, commit);
     }
     switch (expression.kind) {
         case "view": {
-            const value = settleIn(expression.value, settled, checker);
+            const value = settleIn(expression.value, settled, checker, commit);
             return value === expression.value
                 ? expression
                 : { ...expression, value };
         }
         case "assign": {
-            const value = settleIn(expression.value, settled, checker);
+            const value = settleIn(expression.value, settled, checker, commit);
             return value === expression.value
                 ? expression
                 : { ...expression, value };
@@ -9305,7 +9567,12 @@ function settleIn(
         case "call": {
             let changed = false;
             const args = expression.arguments.map((argument) => {
-                const value = settleIn(argument.value, settled, checker);
+                const value = settleIn(
+                    argument.value,
+                    settled,
+                    checker,
+                    commit,
+                );
                 if (value === argument.value) return argument;
                 changed = true;
                 return { ...argument, value };

@@ -492,7 +492,7 @@ class InterveningCode {
             position,
         );
         if (handler !== undefined) {
-            this.dispatchRest(fn, handler.type, handler.target);
+            this.dispatchRest(fn, handler.type, handler.target, parent);
             return;
         }
         if (ts.isExportSpecifier(parent) || ts.isExportAssignment(parent))
@@ -509,7 +509,7 @@ class InterveningCode {
         const invoker = invokerOf(this.context, call, position);
         switch (invoker.kind) {
             case "listener":
-                this.dispatchRest(fn, invoker.type, invoker.target);
+                this.dispatchRest(fn, invoker.type, invoker.target, call);
                 return;
             case "iteration":
                 this.code.push({ node: fn });
@@ -540,9 +540,11 @@ class InterveningCode {
         fn: ts.Node,
         type: string | undefined,
         target: ts.Expression | undefined,
+        registration: ts.Node,
     ): void {
         const targetId =
             target && lookedUpElementId(this.context.checker, target);
+        const currentCapture = registrationCapture(registration);
         let own = 0;
         for (const listener of programIndex(this.context).listeners) {
             if (
@@ -558,6 +560,18 @@ class InterveningCode {
                 return;
             }
             if (listener.fn === fn && own++ === 0) continue;
+            if (
+                !currentCapture &&
+                !listener.capture &&
+                registeredEarlierInOnceBlock(
+                    this.context,
+                    listener.registration,
+                    registration,
+                    listener.target,
+                    target,
+                )
+            )
+                continue;
             this.code.push({ node: listener.fn });
         }
     }
@@ -691,11 +705,119 @@ function functionUses(
     return [position];
 }
 
-/** A listener registration: its event type and target, and the function it runs. */
+/** A listener registration: its event type and target, registration node, capture phase, and function. */
 interface ListenerRegistration {
     readonly type: string | undefined;
     readonly target: ts.Expression | undefined;
     readonly fn: ts.Node | undefined;
+    readonly registration: ts.Node;
+    readonly capture: boolean;
+}
+
+/** Whether a listener registration may run in the capture phase (true if unknown). */
+function registrationCapture(registration: ts.Node): boolean {
+    if (!ts.isCallExpression(registration)) return false;
+    const options = registration.arguments[2];
+    if (!options) return false;
+    const unwrapped = unwrapExpression(options);
+    if (unwrapped.kind === ts.SyntaxKind.FalseKeyword) return false;
+    if (unwrapped.kind === ts.SyntaxKind.TrueKeyword) return true;
+    if (!ts.isObjectLiteralExpression(unwrapped)) return true;
+    for (const prop of unwrapped.properties) {
+        if (!ts.isPropertyAssignment(prop)) return true;
+        const name = ts.isIdentifier(prop.name)
+            ? prop.name.text
+            : ts.isStringLiteral(prop.name)
+              ? prop.name.text
+              : undefined;
+        if (name !== "capture") continue;
+        return (
+            unwrapExpression(prop.initializer).kind !==
+            ts.SyntaxKind.FalseKeyword
+        );
+    }
+    return false;
+}
+
+/** Which global event target (`window` or `document`) `expression` directly names, if either. */
+function globalEventTarget(
+    checker: ts.TypeChecker,
+    expression: ts.Expression | undefined,
+): "window" | "document" | undefined {
+    if (!expression) return undefined;
+    const unwrapped = unwrapExpression(expression);
+    if (!ts.isIdentifier(unwrapped)) return undefined;
+    const name = unwrapped.text;
+    if (name !== "window" && name !== "globalThis" && name !== "document")
+        return undefined;
+    const symbol = checker.getSymbolAtLocation(unwrapped);
+    const local = symbol?.declarations?.some(
+        (d) => !d.getSourceFile().isDeclarationFile,
+    );
+    if (local) return undefined;
+    return name === "document" ? "document" : "window";
+}
+
+/** Whether a block or source file runs at most once during program execution. */
+function runsAtMostOnce(
+    context: OrderContext,
+    container: ts.Block | ts.SourceFile,
+    seen = new Set<ts.Node>(),
+): boolean {
+    if (seen.has(container)) return false;
+    seen.add(container);
+    if (ts.isSourceFile(container)) return true;
+    const parent = container.parent;
+    if (!isSupportedFunction(parent) || parent.body !== container) return false;
+    const uses = functionUses(context, parent);
+    if (!uses || uses.length !== 1) return false;
+    const use = outermostWrapper(uses[0]!);
+    const call = use.parent;
+    if (!ts.isCallExpression(call) || call.expression !== use) return false;
+    let node: ts.Node = outermostWrapper(call);
+    while (
+        node.parent &&
+        !ts.isBlock(node.parent) &&
+        !ts.isSourceFile(node.parent)
+    ) {
+        if (ts.isIterationStatement(node.parent, false)) return false;
+        node = node.parent;
+    }
+    const enclosing = node.parent;
+    if (!enclosing || (!ts.isBlock(enclosing) && !ts.isSourceFile(enclosing)))
+        return false;
+    return runsAtMostOnce(context, enclosing, seen);
+}
+
+/**
+ * Whether `earlier` was registered strictly before `later` on the same global
+ * target in the same once-only block (so in W3C DOM dispatch order, `earlier`
+ * always fires before `later` and never after it).
+ */
+function registeredEarlierInOnceBlock(
+    context: OrderContext,
+    earlier: ts.Node,
+    later: ts.Node,
+    earlierTarget: ts.Expression | undefined,
+    laterTarget: ts.Expression | undefined,
+): boolean {
+    const t1 = globalEventTarget(context.checker, earlierTarget);
+    if (!t1 || t1 !== globalEventTarget(context.checker, laterTarget))
+        return false;
+    const s1 = earlier.parent;
+    const s2 = later.parent;
+    if (
+        !ts.isExpressionStatement(s1) ||
+        !ts.isExpressionStatement(s2) ||
+        s1.parent !== s2.parent
+    )
+        return false;
+    const container = s1.parent;
+    if (!ts.isBlock(container) && !ts.isSourceFile(container)) return false;
+    const i1 = container.statements.indexOf(s1);
+    const i2 = container.statements.indexOf(s2);
+    if (i1 < 0 || i2 < 0 || i1 >= i2) return false;
+    return runsAtMostOnce(context, container);
 }
 
 /** What the order analysis reads of the whole program, built once. */
@@ -746,6 +868,8 @@ function programIndex(context: OrderContext): ProgramIndex {
                             unwrapExpression(node.expression),
                         )?.expression,
                         fn: functionValue(checker, node.arguments[1]!),
+                        registration: node,
+                        capture: registrationCapture(node),
                     });
                 if (origin === "babylon") {
                     const handed = handedFunctions(checker, node.arguments);
@@ -768,6 +892,8 @@ function programIndex(context: OrderContext): ProgramIndex {
                         type: handler.type,
                         target: handler.target,
                         fn: functionValue(checker, node.right),
+                        registration: node,
+                        capture: false,
                     });
             }
         }

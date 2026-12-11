@@ -9,6 +9,10 @@ import {
     TEXTURE2D_PARTS,
     texture2DFromPartsCpp,
 } from "../compiler/data-sinks/resources.js";
+import {
+    audioEngineUnlockCpp,
+    soundSourceCpp,
+} from "../compiler/intrinsics/audio.js";
 import { CHARACTER_CONTROLLER } from "../compiler/intrinsics/character-controller.js";
 import {
     deviceSamplerCpp,
@@ -59,6 +63,7 @@ import {
     detachCall,
     generationValue,
     isGenerationRecord,
+    isSettledInPlaceAudio,
 } from "./engine.js";
 import {
     eventParameterUse,
@@ -195,6 +200,36 @@ export function emitEngineCall(
     if (options.realm && name === ENGINE_CALL_DISPATCH.startEngine && args[0])
         return {
             cpp: `bbl::ir::promise_void(${realmEngineStartCpp(args[0].cpp)})`,
+            value: true,
+        };
+    // Audio operations whose await settled in place run synchronously on a local
+    // EventLoop without requiring an application window realm.
+    if (name === "createAudioEngineAsync" && isSettledInPlaceAudio(expression))
+        return {
+            cpp: `bbl::ir::run_settled_promise<bbl::AudioEngineHandle>([&] { bbl::AudioEngineOptions o{}; o.audio_context = bbl::pal::audio_create_context(${requireEngineCpp(options.engine, node)}.audio_session); return bbl::create_audio_engine_async(std::move(o)); })`,
+            handle: "audio-engine",
+        };
+    if (
+        name === "createSoundSourceAsync" &&
+        isSettledInPlaceAudio(expression) &&
+        args[0] &&
+        args[1]
+    )
+        return {
+            cpp: `bbl::ir::run_settled_promise<std::shared_ptr<bbl::AudioInputSource>>([&] { return ${soundSourceCpp(
+                spellArgument(operation.parameters[0]!, args[0], name),
+                spellArgument(operation.parameters[1]!, args[1], name),
+                "bbl::SoundSourceOptions{}",
+            )}; })`,
+            handle: "audio-source",
+        };
+    if (
+        name === "unlockAudioEngineAsync" &&
+        args[0] &&
+        (!options.realm || isSettledInPlaceAudio(expression))
+    )
+        return {
+            cpp: `(${audioEngineUnlockCpp(spellArgument(operation.parameters[0]!, args[0], name))}, bbl::ir::Value())`,
             value: true,
         };
     const requireEngine = (): string =>

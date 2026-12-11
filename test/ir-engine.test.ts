@@ -18452,3 +18452,66 @@ test("typedArray engine operand unwraps optional native typed arrays from array 
     );
     assert.match(cpp, /set_compute_uniform_vector\(.+present_optional\(/);
 });
+
+test("settles packaged fetch arrayBuffer, audio creation, and void this.start() outside a window realm", () => {
+    const { cpp, manifest } = compileIrSource(
+        `import { createAudioEngineAsync, createEngine, createSceneContext, createSoundSourceAsync, registerScene, startEngine, unlockAudioEngineAsync, type AudioEngine } from "babylon-lite";
+class SoundHost {
+    private engine: AudioEngine | null = null;
+    private starting = false;
+    resume(): void {
+        if (this.engine) {
+            void unlockAudioEngineAsync(this.engine);
+            return;
+        }
+        if (this.starting) return;
+        this.starting = true;
+        void this.start();
+    }
+    private async start(): Promise<void> {
+        const audio = await createAudioEngineAsync();
+        const master = audio.audioContext.createGain();
+        await createSoundSourceAsync(audio, master);
+        this.engine = audio;
+        await unlockAudioEngineAsync(audio);
+    }
+}
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    const res = await fetch("/loader.js");
+    if (!res.ok) throw new Error("missing " + res.status);
+    const bytes = await res.arrayBuffer();
+    const direct = await (await fetch("/loader.js")).arrayBuffer();
+    console.log(bytes.byteLength + direct.byteLength);
+    const host = new SoundHost();
+    window.addEventListener("keydown", (e) => {
+        if (e.code === "Space") e.preventDefault();
+    });
+    window.addEventListener("keydown", () => host.resume(), { once: true });
+    await registerScene(scene);
+    await startEngine(engine);
+}
+void main();
+`,
+        {
+            fileName: resolve(
+                "corpus/babylon-lite/lab/lite/src/demos",
+                "doom-non-realm-check.ts",
+            ),
+            publicDir: resolve("corpus/babylon-lite/lab/public"),
+            siteUrl: "http://localhost/",
+        },
+    );
+    assert.doesNotMatch(cpp, /run_window_application/);
+    assert.doesNotMatch(cpp, /\bco_await\b/);
+    assert.match(cpp, /bbl::ir::read_packaged_array_buffer\(bbl::asset_path\(/);
+    assert.match(cpp, /bbl::ir::run_settled_promise<bbl::AudioEngineHandle>/);
+    assert.match(
+        cpp,
+        /bbl::ir::run_settled_promise<std::shared_ptr<bbl::AudioInputSource>>/,
+    );
+    assert.ok(!manifest.features.includes("platform:workers"));
+    assert.ok(!manifest.features.includes("platform:packaged-fetch"));
+});

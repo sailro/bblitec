@@ -9,6 +9,7 @@ import { decodedAudioCodecs } from "../compiler/audio-surface.js";
 import { pinnedHandleKind } from "../compiler/data-types/pinned-handles.js";
 import { mirrorPublicDirUrls } from "../compiler/assets.js";
 import { packagedModuleUrl } from "../compiler/deployment.js";
+import { READ_PACKAGED_ARRAY_BUFFER } from "./synthetic-intrinsics.js";
 import {
     packagedFetchCandidate,
     packagedFetchCpp,
@@ -321,6 +322,43 @@ function reachOnce(
                                         selected,
                                         candidates,
                                     ),
+                            });
+                        },
+                        () => undefined,
+                    );
+                if (
+                    name === READ_PACKAGED_ARRAY_BUFFER &&
+                    expression.kind === "call"
+                )
+                    refusalUnit(
+                        expression.node,
+                        () => {
+                            const [urlArg] = expression.arguments;
+                            const url =
+                                urlArg && !urlArg.spread
+                                    ? generationValue(urlArg.value)
+                                    : undefined;
+                            if (typeof url !== "string")
+                                return refuse(
+                                    expression.node,
+                                    "A synchronous packaged ArrayBuffer read requires a known URL.",
+                                );
+                            const candidate = packagedFetchCandidate(
+                                {
+                                    assetRegistry: state.assetRegistry,
+                                    options: state.options,
+                                },
+                                packagedModuleUrl(url),
+                            );
+                            if (!candidate.output)
+                                return refuse(
+                                    expression.node,
+                                    `Packaged file for '${url}' was not found.`,
+                                );
+                            state.storeSpellings.set(expression, {
+                                kind: STORE_SPELLING_KIND.packagedFetch,
+                                cpp: () =>
+                                    `bbl::asset_path(${stringLiteral(candidate.output)})`,
                             });
                         },
                         () => undefined,
