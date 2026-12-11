@@ -23,7 +23,7 @@ import {
 } from "./thin-instance-binding-update.js";
 import { LightLowerer } from "./light-lowerer.js";
 import { nativeBlendFactor } from "./pinned-blend-table.js";
-import { doubleLiteral as dvalue } from "../cpp-literals.js";
+import { doubleLiteral as dvalue, stringLiteral } from "../cpp-literals.js";
 import { RendererFidelityManifest } from "../fidelity.js";
 import type {
     CompiledShaderProgram,
@@ -700,12 +700,15 @@ export class RendererLowerer {
         this.assertRenderPlanPins();
         const reachedShaderPrograms = options.shaderPrograms ?? [];
         const shaderDefaults = extractShaderMaterialDefaults(this.context);
-        const { shaderVariantTable, shaderVariantEntries } =
-            this.loweredShaderVariants(
-                reachedShaderPrograms,
-                options.shaderDeclarationLists === true,
-                shaderDefaults,
-            );
+        const {
+            shaderVariantTable,
+            shaderVariantEntries,
+            shaderSourceEntries,
+        } = this.loweredShaderVariants(
+            reachedShaderPrograms,
+            options.shaderDeclarationLists === true,
+            shaderDefaults,
+        );
         // The camera matrix chain the source below emits comes from the
         // pinned writers themselves: the multiply and both projection
         // writers are translated whole from their own ASTs, and the view
@@ -804,6 +807,7 @@ export class RendererLowerer {
                 drawListRules,
                 shaderVariantTable,
                 shaderVariantEntries,
+                shaderSourceEntries,
                 secondAnalyticLightFill,
                 perspectiveWriter,
                 orthoWriter,
@@ -1158,6 +1162,8 @@ export class RendererLowerer {
                 defaults,
                 liftedUniforms: program.liftedUniforms ?? 0,
                 attributes: program.attributes,
+                vertexSource: program.vertexSource,
+                fragmentSource: program.fragmentSource,
                 uniformSlots: shaderUniformSlots(program.uniforms).map(
                     (slot) => ({
                         ...slot,
@@ -1201,6 +1207,29 @@ export class RendererLowerer {
                         `{${blockOffset}u, ${valueOffset}u, ${count}u}`,
                 )
                 .join(", ")}}}`;
+        const sourcePool = new Map<string, number>();
+        const sourcePoolList: string[] = [];
+        const internSource = (text: string): number => {
+            const existing = sourcePool.get(text);
+            if (existing !== undefined) return existing;
+            const id = sourcePoolList.length;
+            sourcePool.set(text, id);
+            sourcePoolList.push(text);
+            return id;
+        };
+        const longStringExpr = (text: string): string => {
+            const chunkSize = 12000;
+            if (text.length <= chunkSize) return stringLiteral(text);
+            const parts: string[] = [];
+            for (let offset = 0; offset < text.length; offset += chunkSize)
+                parts.push(
+                    stringLiteral(text.slice(offset, offset + chunkSize)),
+                );
+            return `(std::string(${parts[0]!})${parts
+                .slice(1)
+                .map((part) => ` + ${part}`)
+                .join("")})`;
+        };
         const shaderVariantEntries = shaderVariantTable
             .map(
                 (info) =>
@@ -1241,6 +1270,8 @@ ${
     shaderDeclarationLists
         ? `        ${info.liftedUniforms}u,
         {${info.attributes.map((name) => `"${name}"`).join(", ")}},
+        shader_sources[${internSource(info.vertexSource)}u],
+        shader_sources[${internSource(info.fragmentSource)}u],
 `
         : ""
 }        ${info.thinInstanceColorOption === undefined ? "js::Nullable<double>{}" : `js::Nullable<double>{${info.thinInstanceColorOption ? "1.0" : "0.0"}}`},
@@ -1255,7 +1286,15 @@ ${
     },`,
             )
             .join("\n");
-        return { shaderVariantTable, shaderVariantEntries };
+        const shaderSourceEntries =
+            shaderDeclarationLists && sourcePoolList.length > 0
+                ? `    static const std::array<std::string, ${sourcePoolList.length}> shader_sources{{\n${sourcePoolList.map((text) => `        ${longStringExpr(text)},`).join("\n")}\n    }};\n`
+                : "";
+        return {
+            shaderVariantTable,
+            shaderVariantEntries,
+            shaderSourceEntries,
+        };
     }
 
     // The adopted buildBindings order stamps: prove every reachable
@@ -1642,6 +1681,8 @@ ${
     std::uint32_t lifted_uniforms = 0;
     // The material's attributes option, in its order.
     std::vector<const char*> attributes;
+    std::string_view vertex_source;
+    std::string_view fragment_source;
 `
         : ""
 }    js::Nullable<double> thin_instance_color_option;
@@ -1913,6 +1954,7 @@ PbrUniforms build_pbr_uniforms(
             drawListRules: PinnedDrawListRules;
             shaderVariantTable: { readonly length: number };
             shaderVariantEntries: string;
+            shaderSourceEntries: string;
             secondAnalyticLightFill: string;
             perspectiveWriter: string;
             orthoWriter: string;
@@ -1925,6 +1967,7 @@ PbrUniforms build_pbr_uniforms(
             drawListRules,
             shaderVariantTable,
             shaderVariantEntries,
+            shaderSourceEntries,
             secondAnalyticLightFill,
             perspectiveWriter,
             orthoWriter,
@@ -2197,7 +2240,7 @@ RenderFeatures build_render_features(
 
 const ShaderVariantInfo& shader_variant_info(std::uint32_t variant) {
     // Built on first use: its names and layouts allocate.
-    static const std::array<ShaderVariantInfo, ${shaderVariantTable.length}> shader_variants{{
+${shaderSourceEntries}    static const std::array<ShaderVariantInfo, ${shaderVariantTable.length}> shader_variants{{
 ${shaderVariantEntries}
 }};
     if (variant >= shader_variants.size()) {

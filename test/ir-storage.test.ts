@@ -434,6 +434,10 @@ console.log(acquire(0).name);
         emitted.cpp,
         /bbl::MeshHandle\s+\w*mesh\s*=\s*bbl::ir::unbox_engine/,
     );
+    assert.doesNotMatch(
+        emitted.cpp,
+        /bbl::ir::unbox_engine<bbl::MeshHandle>\(\s*bbl::ir::element\(/,
+    );
 });
 
 test("engine handle property reads on dynamically held handle fields stay native without box/unbox round-trips", () => {

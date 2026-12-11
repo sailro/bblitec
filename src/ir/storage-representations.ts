@@ -557,6 +557,7 @@ export function createRepresentationResolver(
             !(checked.kind === "number" && lenient(value))) ||
             (checked.kind === "handle" &&
                 ((value.kind === "local" && unchecked.has(value.local)) ||
+                    (value.kind === "element" && mayBeUnchecked(value)) ||
                     (value.kind === "property" &&
                         uncheckedFields.has(value.name) &&
                         !ownerIsEngine)))

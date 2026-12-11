@@ -839,6 +839,8 @@ void apply_shader_material_variant(
                 meta->sampler_decls.push_back({vi.samplers[i], std::move(sample_type), std::move(view_dim)});
             }
             meta->attributes.assign(vi.attributes.begin(), vi.attributes.end());
+            meta->vertex_source.assign(vi.vertex_source);
+            meta->fragment_source.assign(vi.fragment_source);
             table[v] = std::move(meta);
         }
         return table;

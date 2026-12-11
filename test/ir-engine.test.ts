@@ -27,7 +27,10 @@ import {
     runNativeFixtureCompiler,
 } from "./native-fixture.js";
 import { assertLines, engineProgram, lowered, staged } from "./ir-fixture.js";
-import { DEFAULT_UPSTREAM_EMIT_OPTIONS } from "../src/upstream-lower.js";
+import {
+    DEFAULT_UPSTREAM_EMIT_OPTIONS,
+    emitUpstreamGenerated,
+} from "../src/upstream-lower.js";
 import { readAssetBytesSync } from "../src/compiler/asset-bytes-sync.js";
 import { buildGlb } from "./glb-fixture.js";
 import { nodeHierarchyFeatures } from "../src/compiler/output-projection.js";
@@ -18369,4 +18372,51 @@ console.log(hasParent, info.hit);
     );
     assert.match(cpp, /bbl::ir::mesh_parent_value\(/);
     assert.match(cpp, /bbl::ir::gpu_pick_with_options\(/);
+});
+
+test("material:shader-declaration-lists populates vertex_source and fragment_source on ShaderMaterialMeta", (t) => {
+    const { manifest } = compileIrSource(
+        `import { createEngine, createSceneContext, createShaderMaterial, registerScene, startEngine, type ShaderMaterial } from "babylon-lite";
+const engine = await createEngine(document.getElementById("c") as HTMLCanvasElement);
+const scene = createSceneContext(engine);
+const mat: ShaderMaterial = createShaderMaterial({
+    vertexSource: \`struct Out { @builtin(position) position: vec4<f32> };
+@vertex fn mainVertex(input: VertexInput) -> Out {
+    var o: Out;
+    o.position = shaderSystem.worldViewProjection * vec4<f32>(input.position, 1.0);
+    return o;
+}\`,
+    fragmentSource: \`@fragment fn mainFragment() -> @location(0) vec4<f32> { return vec4<f32>(1.0); }\`,
+    attributes: ["position"],
+    uniforms: ["worldViewProjection"],
+    samplers: [],
+});
+await registerScene(scene);
+await startEngine(engine);
+console.log(mat.vertexSource.includes("@vertex fn mainVertex"), mat.fragmentSource.includes("@fragment fn mainFragment"));
+`,
+        { fileName: "shader-meta-sources.ts" },
+    );
+    const out = mkdtempSync(join(tmpdir(), "bblite-shader-meta-sources-"));
+    t.after(() => rmSync(out, { recursive: true, force: true }));
+    emitUpstreamGenerated(out, manifest.features, {
+        ...DEFAULT_UPSTREAM_EMIT_OPTIONS,
+        shaderPrograms: manifest.customShaderPrograms,
+    });
+    const planCpp = readFileSync(
+        join(out, "upstream", "src", "renderer_plan.cpp"),
+        "utf8",
+    );
+    const matCpp = readFileSync(
+        join(out, "upstream", "src", "material_shader.cpp"),
+        "utf8",
+    );
+    assert.match(planCpp, /shader_sources\[/);
+    assert.match(planCpp, /@vertex fn mainVertex/);
+    assert.match(planCpp, /@fragment fn mainFragment/);
+    assert.match(matCpp, /meta->vertex_source\.assign\(vi\.vertex_source\)/);
+    assert.match(
+        matCpp,
+        /meta->fragment_source\.assign\(vi\.fragment_source\)/,
+    );
 });
