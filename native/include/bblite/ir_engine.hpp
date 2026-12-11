@@ -25,9 +25,15 @@
 #if BBLITE_HAS_AUDIO
 #include <bblite/pal_audio.hpp>
 #endif
+#if BBLITE_HAS_DOM_INPUT
+#include <bblite/pal_dom_events.hpp>
+#endif
 #include <bblite/pal_texture_texels.hpp>
-#if BBLITE_HAS_UI && BBLITE_WORKERS
+#if BBLITE_HAS_UI
+#include <bblite/pal_ui.hpp>
+#if BBLITE_WORKERS
 #include <bblite/pal_window_realm.hpp>
+#endif
 #endif
 #include <bblite/runtime.hpp>
 

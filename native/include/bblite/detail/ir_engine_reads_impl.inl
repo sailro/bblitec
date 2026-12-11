@@ -752,6 +752,7 @@ scene_node_get(const EngineObject& object, std::string_view key) {
             if (auto answered = ui_element_get(*engine, *ui, key))
                 return answered;
         }
+#if BBLITE_HAS_DOM_INPUT
         if (const auto* target = object.get_if<DomEventTargetValue>()) {
             if (key == "isContentEditable")
                 return Value(target->target.kind == DomEventTargetKind::Window ||
@@ -759,6 +760,7 @@ scene_node_get(const EngineObject& object, std::string_view key) {
                                  ? false
                                  : dom_target_is_content_editable(*target));
         }
+#endif
 #endif
         if (const auto* mat = object.get_if<MaterialHandle>())
             return material_get(*engine, *mat, key);
