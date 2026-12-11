@@ -2013,6 +2013,51 @@ template <typename Event, typename Convert> struct EventReadingListener {
     }
 };
 
+/** A native closure listener reading its event, with active dispatch scope. */
+template <typename Event, typename Convert> struct NativeEventReadingListener {
+    js::Callback<void(Value)> callback;
+    std::remove_cv_t<Convert> convert;
+
+    void operator()(Event& event) const {
+        detail::EventDispatchScope scope;
+        callback(convert(event));
+    }
+
+    void gc_trace(const js::TraceVisitor& visitor) const {
+        visitor(callback);
+        if constexpr (js::gc_traceable<std::remove_cv_t<Convert>>)
+            visitor(convert);
+    }
+};
+
+/** A native closure predicate reading its event. */
+template <typename Event, typename Convert> struct NativeEventPredicate {
+    js::Callback<bool(Value)> callback;
+    std::remove_cv_t<Convert> convert;
+
+    bool operator()(Event& event) const { return callback(convert(event)); }
+
+    void gc_trace(const js::TraceVisitor& visitor) const {
+        visitor(callback);
+        if constexpr (js::gc_traceable<std::remove_cv_t<Convert>>)
+            visitor(convert);
+    }
+};
+
+/** A native closure callback receiving a converted native event record. */
+template <typename Event, typename Convert> struct NativeEventCallback {
+    js::Callback<void(Value)> callback;
+    std::remove_cv_t<Convert> convert;
+
+    void operator()(Event& event) const { callback(convert(event)); }
+
+    void gc_trace(const js::TraceVisitor& visitor) const {
+        visitor(callback);
+        if constexpr (js::gc_traceable<std::remove_cv_t<Convert>>)
+            visitor(convert);
+    }
+};
+
 /** A frame callback (`onBeforeRender`'s): called each frame with its delta in milliseconds. */
 [[nodiscard]] inline js::Callback<void(double)> frame_callback(Value function) {
     return js::Callback<void(double)>(ProgramCallback<double>{std::move(function)});
@@ -2104,6 +2149,29 @@ template <typename Event, typename Convert>
         EventReadingListener<const Event, Convert>{std::move(listener), std::move(convert)});
 }
 
+/** A native closure DOM listener reading its event via `convert`. */
+template <typename Event, typename Convert>
+[[nodiscard]] js::Callback<void(const Event&)>
+native_event_reading_listener(js::Callback<void(Value)> callback, Convert convert) {
+    return js::Callback<void(const Event&)>(
+        NativeEventReadingListener<const Event, Convert>{std::move(callback), std::move(convert)});
+}
+
+/** A native closure event predicate reading its event via `convert`. */
+template <typename Event, typename Convert>
+[[nodiscard]] js::Callback<bool(const Event&)>
+native_event_predicate(js::Callback<bool(Value)> callback, Convert convert) {
+    return js::Callback<bool(const Event&)>(
+        NativeEventPredicate<const Event, Convert>{std::move(callback), std::move(convert)});
+}
+
+/** A native closure event callback receiving its event via `convert`. */
+template <typename Event, typename Convert>
+[[nodiscard]] std::function<void(const Event&)>
+native_event_callback(js::Callback<void(Value)> callback, Convert convert) {
+    return NativeEventCallback<const Event, Convert>{std::move(callback), std::move(convert)};
+}
+
 /**
  * An event's method (`preventDefault`) as the function value its listener
  * calls during the dispatch; calls after dispatch safely no-op per DOM spec.
@@ -2155,6 +2223,14 @@ template <typename Event>
         EventReadingListener<const Event, decltype(convert)>{std::move(listener), convert});
 }
 
+template <typename Event>
+[[nodiscard]] js::Callback<void(const Event&)>
+native_custom_event_listener(js::Callback<void(Value)> callback) {
+    const auto convert = [](const Event& event) { return custom_event_value(event); };
+    return js::Callback<void(const Event&)>(
+        NativeEventReadingListener<const Event, decltype(convert)>{std::move(callback), convert});
+}
+
 /**
  * A window error (`ErrorEvent`) or rejection (`PromiseRejectionEvent`) as
  * the program reads it: its type, and an Error of its message as its error
@@ -2183,6 +2259,16 @@ template <typename Event>
     };
     return js::Callback<void(Event&)>(
         EventReadingListener<Event, decltype(convert)>{std::move(listener), convert});
+}
+
+template <typename Event>
+[[nodiscard]] js::Callback<void(Event&)>
+native_application_error_listener(js::Callback<void(Value)> callback, bool rejection) {
+    const auto convert = [rejection](const Event& event) {
+        return application_error_value(event, rejection);
+    };
+    return js::Callback<void(Event&)>(
+        NativeEventReadingListener<Event, decltype(convert)>{std::move(callback), convert});
 }
 
 /** A DOM listener's identity, its function's: a second addition of it is a duplicate. */
@@ -8542,6 +8628,14 @@ inline double set_timer(const Value& callback, const Value& delay,
         std::isfinite(milliseconds) && milliseconds > 0.0 ? milliseconds : 0.0, repeat));
 }
 
+/** `setTimeout(callback, delay)` (`setInterval` when `repeat`) for a native closure callback. */
+inline double set_timer_callback(js::Callback<void()> callback, const Value& delay, bool repeat) {
+    const double milliseconds = delay.is<Undefined>() ? 0.0 : to_number(delay);
+    return static_cast<double>(pal::EventLoop::current().set_timeout(
+        [callback = std::move(callback)] { callback(); },
+        std::isfinite(milliseconds) && milliseconds > 0.0 ? milliseconds : 0.0, repeat));
+}
+
 /** `clearTimeout(id)` and `clearInterval(id)`: an id that names no timer does nothing. */
 inline void clear_timer(const Value& id = Value()) {
     const auto* number = id.get_if<double>();
@@ -8566,6 +8660,13 @@ template <typename Realm = pal::WorkerRealm> double request_animation_frame(cons
         }));
 }
 
+/** `requestAnimationFrame(callback)` in a non-engine realm for a native closure callback. */
+template <typename Realm = pal::WorkerRealm>
+double request_animation_frame_callback(js::Callback<void(double)> callback) {
+    return static_cast<double>(Realm::current().request_animation_frame(
+        [callback = std::move(callback)](double timestamp) { callback(timestamp); }));
+}
+
 /** `cancelAnimationFrame(id)`: an id that names no request does nothing. */
 inline void cancel_animation_frame(const Value& id = Value()) {
     const auto* number = id.get_if<double>();
@@ -8580,6 +8681,11 @@ inline void queue_microtask(const Value& callback) {
         throw js::NamedError("TypeError", "The \"callback\" argument must be of type function.");
     pal::EventLoop::current().queue_microtask(
         [callback] { static_cast<void>(call(callback, Value(), Array<Value>{})); });
+}
+
+/** `queueMicrotask(callback)` for a native closure callback. */
+inline void queue_microtask_callback(js::Callback<void()> callback) {
+    pal::EventLoop::current().queue_microtask([callback = std::move(callback)] { callback(); });
 }
 
 /** `globalThis.close()`: the realm ends after this task and its microtasks. */

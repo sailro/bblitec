@@ -24,6 +24,7 @@ import {
     isJsonSite,
     isLayout,
     isMapSite,
+    isPromiseSite,
     isSetSite,
     isTypedSite,
     representationOf,
@@ -144,7 +145,7 @@ export function analyzeStorage(
         number
     >();
     for (const root of new Set(natives.groups.values()))
-        if (!isLayout(root) && !isFunction(root))
+        if (!isLayout(root) && !isFunction(root) && !isPromiseSite(root))
             arrayIds.set(root, arrayIds.size);
     /** The absent value a struct or tuple group's field admits, across its layouts. */
     const slotAbsent = (root: IrLayout, name: string): Absent => {
@@ -182,52 +183,61 @@ export function analyzeStorage(
                   }
                 : isJsonSite(root)
                   ? { kind: "json" }
-                  : isTypedSite(root) && root.type === DATA_VIEW
-                    ? { kind: "data-view" }
-                    : isTypedSite(root)
-                      ? {
-                            kind: "typed-numbers",
-                            id: arrayIds.get(root)!,
-                            type: root.type,
-                        }
-                      : isDictionarySite(root)
+                  : isPromiseSite(root)
+                    ? {
+                          kind: "promise",
+                          value: elementRepresentation(
+                              natives.promises.get(root)!,
+                          ),
+                      }
+                    : isTypedSite(root) && root.type === DATA_VIEW
+                      ? { kind: "data-view" }
+                      : isTypedSite(root)
                         ? {
-                              kind: "typed-dictionary",
+                              kind: "typed-numbers",
                               id: arrayIds.get(root)!,
-                              value: elementRepresentation(
-                                  natives.elements.get(root)!,
-                              ),
+                              type: root.type,
                           }
-                        : isSetSite(root)
+                        : isDictionarySite(root)
                           ? {
-                                kind: "typed-set",
+                                kind: "typed-dictionary",
                                 id: arrayIds.get(root)!,
-                                key: elementRepresentation(
+                                value: elementRepresentation(
                                     natives.elements.get(root)!,
                                 ),
                             }
-                          : isMapSite(root)
+                          : isSetSite(root)
                             ? {
-                                  kind: "typed-map",
+                                  kind: "typed-set",
                                   id: arrayIds.get(root)!,
-                                  key: root.weak
-                                      ? { kind: "dynamic" }
-                                      : {
-                                            kind: natives.keys.get(root) as
-                                                "string" | "number",
-                                        },
-                                  value: elementRepresentation(
+                                  key: elementRepresentation(
                                       natives.elements.get(root)!,
                                   ),
-                                  ...(root.weak ? { weak: true as const } : {}),
                               }
-                            : {
-                                  kind: "typed-array",
-                                  id: arrayIds.get(root)!,
-                                  element: elementRepresentation(
-                                      natives.elements.get(root)!,
-                                  ),
-                              };
+                            : isMapSite(root)
+                              ? {
+                                    kind: "typed-map",
+                                    id: arrayIds.get(root)!,
+                                    key: root.weak
+                                        ? { kind: "dynamic" }
+                                        : {
+                                              kind: natives.keys.get(root) as
+                                                  "string" | "number",
+                                          },
+                                    value: elementRepresentation(
+                                        natives.elements.get(root)!,
+                                    ),
+                                    ...(root.weak
+                                        ? { weak: true as const }
+                                        : {}),
+                                }
+                              : {
+                                    kind: "typed-array",
+                                    id: arrayIds.get(root)!,
+                                    element: elementRepresentation(
+                                        natives.elements.get(root)!,
+                                    ),
+                                };
     bindNatives(natives, groupRepresentation);
     // The native allocations decided, a native struct's field read is no
     // unchecked one.

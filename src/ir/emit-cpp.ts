@@ -110,16 +110,19 @@ import {
     heldHandle,
     heldMap,
     heldOptional,
+    heldPromise,
     heldSet,
     heldStruct,
     heldTyped,
     membersOf,
+    promiseOf,
     structOf,
     typedOf,
     type Held,
     type IntrinsicConstant,
     type IntrinsicOperand,
     type IntrinsicSpelling,
+    type NativeCallbackSpec,
 } from "./intrinsics.js";
 import {
     eventMethodCalled,
@@ -405,6 +408,8 @@ function held(representation: IrRepresentation): Held {
             return "dataview";
         case "json":
             return "json";
+        case "promise":
+            return heldPromise(held(representation.value));
         case "optional": {
             const value = held(representation.value);
             if (value === "value" || value === "void")
@@ -480,6 +485,7 @@ function nativeHeld(kind: Held): boolean {
         structOf(kind) !== undefined ||
         containerOf(kind) ||
         closureOf(kind) !== undefined ||
+        promiseOf(kind) !== undefined ||
         kind === "dataview"
     );
 }
@@ -2440,7 +2446,11 @@ class ProgramEmitter {
      */
     private recordShape(value: IrExpression): readonly IrField[] | undefined {
         const held = this.storage.representation(value);
-        if (held.kind !== "object" || held.absent !== "none") return undefined;
+        if (
+            (held.kind !== "object" && held.kind !== "struct") ||
+            held.absent !== "none"
+        )
+            return undefined;
         const [first, ...others] = this.storage.layouts(value);
         if (
             !first ||
@@ -2908,14 +2918,94 @@ class ProgramEmitter {
                         return spelled.cpp;
                     return undefined;
                 },
-                numberList: (count) =>
-                    `bbl::ir::tuple_numbers(${this.boxed(spelledValue(), expression.node)}, ${count})`,
+                numberList: (count) => {
+                    const spelled = spelledValue();
+                    const present = this.presentNativeSpelled(
+                        spelled,
+                        expression.node,
+                    );
+                    if (elementsOf(present.held) === "number") {
+                        const arr = this.temporary();
+                        return `[&](const bbl::js::Array<double>& ${arr}) { bbl::js::Array<double> out; out.reserve(${count}); for (std::size_t i = 0; i < ${count}; ++i) out.push_back(i < ${arr}.size() ? ${arr}[i] : 0.0); return out; }(${present.cpp})`;
+                    }
+                    const tupleId = structOf(present.held);
+                    if (
+                        tupleId !== undefined &&
+                        this.nativeStruct(tupleId).length === count
+                    ) {
+                        const struct = this.nativeStruct(tupleId);
+                        const tup = this.temporary();
+                        return `[&](const auto& ${tup}) { return bbl::js::Array<double>{${struct.fields.map((f, i) => this.numeric({ cpp: `${tup}->${nativeFieldName(f.name, i)}`, held: held(f.representation) }, expression.node)).join(", ")}}; }(${present.cpp})`;
+                    }
+                    return `bbl::ir::tuple_numbers(${this.boxed(spelled, expression.node)}, ${count})`;
+                },
                 // Read once per field; an operand whose read runs code is
                 // bound once, before the call, where the call binds, and
                 // read in place elsewhere where no accessor runs for it
                 // (`readsRunAccessor`).
                 numberFields: (keys) => {
-                    let object = this.boxed(spelledValue(), expression.node);
+                    const spelled = spelledValue();
+                    const structId = structOf(
+                        this.unwrapNativeHeld(spelled.held),
+                    );
+                    if (structId !== undefined) {
+                        const struct = this.nativeStruct(structId);
+                        const matched = keys.map((key) => {
+                            const fieldIndex = struct.fields.findIndex(
+                                (each) => each.name === String(key),
+                            );
+                            return fieldIndex >= 0
+                                ? {
+                                      field: struct.fields[fieldIndex]!,
+                                      cpp: nativeFieldName(
+                                          struct.fields[fieldIndex]!.name,
+                                          fieldIndex,
+                                      ),
+                                  }
+                                : undefined;
+                        });
+                        if (matched.every((f) => f !== undefined)) {
+                            const present = this.presentNative(
+                                spelled,
+                                expression.node,
+                            );
+                            let ref = present.cpp;
+                            if (
+                                hasEffects(expression, this.accessorsDefined) &&
+                                (bindings ||
+                                    hasEffects(expression, false) ||
+                                    readsRunAccessor(
+                                        expression,
+                                        this.accessorNames,
+                                    ))
+                            ) {
+                                if (!bindings) return undefined;
+                                const bound = this.temporary();
+                                bindings.push({
+                                    expression,
+                                    statements: [
+                                        this.evaluatedOnce(
+                                            this.heldType(present.held),
+                                            bound,
+                                            ref,
+                                            { isConst: true },
+                                        ),
+                                    ],
+                                });
+                                ref = bound;
+                            }
+                            return matched.map((entry) =>
+                                this.numeric(
+                                    {
+                                        cpp: `${ref}->${entry.cpp}`,
+                                        held: held(entry.field.representation),
+                                    },
+                                    expression.node,
+                                ),
+                            );
+                        }
+                    }
+                    let object = this.boxed(spelled, expression.node);
                     if (
                         hasEffects(expression, this.accessorsDefined) &&
                         (bindings ||
@@ -2958,6 +3048,69 @@ class ProgramEmitter {
                 // A record held as a value, bound once, its properties read
                 // off it at run time, each absent where it is nullish.
                 readOnce: (spell) => {
+                    const spelled = spelledValue();
+                    const structId = structOf(
+                        this.unwrapNativeHeld(spelled.held),
+                    );
+                    if (structId !== undefined) {
+                        const struct = this.nativeStruct(structId);
+                        const present = this.presentNative(
+                            spelled,
+                            expression.node,
+                        );
+                        const record = this.temporary();
+                        const property = (name: string): SpelledField => {
+                            const fieldIndex = struct.fields.findIndex(
+                                (each) => each.name === name,
+                            );
+                            if (fieldIndex < 0)
+                                return {
+                                    cpp: UNDEFINED_VALUE_CPP,
+                                    orAbsent: (_p, absent) => absent,
+                                    fail: (message) =>
+                                        refuse(expression.node, message),
+                                };
+                            const field = struct.fields[fieldIndex]!;
+                            const read = `${record}->${nativeFieldName(field.name, fieldIndex)}`;
+                            const fieldHeld = held(field.representation);
+                            return {
+                                cpp: read,
+                                ...(fieldHeld === "number"
+                                    ? { number: () => read }
+                                    : {}),
+                                ...(fieldHeld === "boolean"
+                                    ? { boolean: () => read }
+                                    : {}),
+                                ...(fieldHeld === "string"
+                                    ? { text: () => read }
+                                    : {}),
+                                ...(handleOf(fieldHeld)
+                                    ? { handle: handleOf(fieldHeld)! }
+                                    : {}),
+                                orAbsent: (presentFn, absent, keys) => {
+                                    const opt = optionalOf(fieldHeld);
+                                    if (opt && !keys) {
+                                        const v = this.temporary();
+                                        return `[&](const auto& ${v}) { return ${v}.has_value() ? ${presentFn([this.convert(`*${v}`, opt.value, "number", expression.node)])} : ${absent}; }(${read})`;
+                                    }
+                                    if (!opt && !keys && fieldHeld === "number")
+                                        return presentFn([read]);
+                                    return this.orAbsent(
+                                        this.boxed(
+                                            { cpp: read, held: fieldHeld },
+                                            expression.node,
+                                        ),
+                                        presentFn,
+                                        absent,
+                                        keys,
+                                    );
+                                },
+                                fail: (message) =>
+                                    refuse(expression.node, message),
+                            };
+                        };
+                        return `[&](const auto& ${record}) { return ${spell(property)}; }(${present.cpp})`;
+                    }
                     const record = this.temporary();
                     const property = (name: string): SpelledField => {
                         const read = `bbl::ir::get(${record}, ${stringLiteral(name)}, ${this.cache("PropertyCache")})`;
@@ -2968,7 +3121,7 @@ class ProgramEmitter {
                             fail: (message) => refuse(expression.node, message),
                         };
                     };
-                    return `[&](const bbl::ir::Value& ${record}) { return ${spell(property)}; }(${this.boxed(spelledValue(), expression.node)})`;
+                    return `[&](const bbl::ir::Value& ${record}) { return ${spell(property)}; }(${this.boxed(spelled, expression.node)})`;
                 },
                 asBoolean: () => {
                     const spelled = spelledValue();
@@ -2999,6 +3152,22 @@ class ProgramEmitter {
                               expression.node,
                           );
                 },
+                ...(closureOf(this.heldOf(expression)) !== undefined
+                    ? {
+                          nativeCallback: (spec: NativeCallbackSpec) => {
+                              const spelled = spelledValue();
+                              const fn = this.closureFunction(
+                                  closureOf(spelled.held)!,
+                              );
+                              return this.nativeClosureCallback(
+                                  fn,
+                                  spelled.cpp,
+                                  spec,
+                                  expression.node,
+                              );
+                          },
+                      }
+                    : {}),
                 // An array value read lane by lane: bound once, before the call.
                 ...(bindings
                     ? {
@@ -4170,6 +4339,8 @@ class ProgramEmitter {
         if (kind === "json") return "bbl::js::JsonValue";
         const optional = optionalOf(kind);
         if (optional) return `std::optional<${this.heldType(optional.value)}>`;
+        const prom = promiseOf(kind);
+        if (prom) return `bbl::js::Promise<${this.heldType(prom)}>`;
         const closure = closureOf(kind);
         if (closure !== undefined)
             return `std::tuple<${this.cellCaptures(
@@ -4566,7 +4737,11 @@ class ProgramEmitter {
                 cpp: `static_cast<bool>(${operand.cpp})`,
                 held: "boolean",
             };
-        if (containerOf(operand.held) || closureOf(operand.held) !== undefined)
+        if (
+            containerOf(operand.held) ||
+            closureOf(operand.held) !== undefined ||
+            promiseOf(operand.held) !== undefined
+        )
             return {
                 cpp: `(static_cast<void>(${operand.cpp}), true)`,
                 held: "boolean",
@@ -5462,7 +5637,7 @@ class ProgramEmitter {
         // reads its native promise (`IrStorage.settled`) has no object.
         // The coroutine takes its receiver by value: it outlives the
         // call's argument.
-        if (result !== "value")
+        if (result !== "value" && !this.storage.settled(fn))
             refuse(
                 fn.declaration,
                 `An async function's result is held as ${formatHeld(result)}, not as its promise.`,
@@ -7627,8 +7802,8 @@ class ProgramEmitter {
                 if (!scope.async)
                     return refuse(node, "An await outside an async function.");
                 this.recordAwait(node);
-                // The call of an async function whose promise no value
-                // holds: its coroutine's native promise, awaited.
+                // The call of an async function whose promise stays native:
+                // its coroutine's native promise, awaited directly.
                 const awaited = unview(expression.value);
                 if (
                     awaited.kind === "call" &&
@@ -7642,8 +7817,18 @@ class ProgramEmitter {
                         awaitNode: node,
                     };
                 }
+                const spelled = this.spell(expression.value, scope);
+                const inner = promiseOf(this.unwrapNativeHeld(spelled.held));
+                if (inner !== undefined) {
+                    const present = this.presentNative(spelled, node);
+                    return {
+                        cpp: `(co_await ${present.cpp})`,
+                        held: inner,
+                        awaitNode: node,
+                    };
+                }
                 return {
-                    cpp: `(co_await bbl::ir::awaited(${this.expression(expression.value, "value", scope)}))`,
+                    cpp: `(co_await bbl::ir::awaited(${this.convert(spelled.cpp, spelled.held, "value", node)}))`,
                     held: "value",
                     awaitNode: node,
                 };
@@ -10331,6 +10516,56 @@ class ProgramEmitter {
     }
 
     /**
+     * Wraps a native closure (`heldClosure`) as a GC-traced
+     * `bbl::js::make_closure(env, [](auto& environment, ...params) { ... })`
+     * calling `fn` directly without `bbl::ir::Function` or `Array<Value>` boxing.
+     */
+    private nativeClosureCallback(
+        fn: IrFunction,
+        envCpp: string,
+        spec: NativeCallbackSpec,
+        node: ts.Node,
+    ): string {
+        const fnName = this.functionNames.get(fn)!;
+        const captureCount = this.cellCaptures(fn).length;
+        const receiver =
+            this.withSelf.has(fn) && !this.lexicalThis(fn)
+                ? [UNDEFINED_VALUE_CPP]
+                : [];
+        const envArgs = Array.from(
+            { length: captureCount },
+            (_, index) => `std::get<${index}>(environment)`,
+        );
+        const callArgs = fn.parameters.map((parameter, index) => {
+            const kind = this.localHeld(parameter.local);
+            const given = spec.args[index];
+            if (parameter.initializer) {
+                if (!given) return "std::nullopt";
+                return given.held === "value"
+                    ? this.presentArgument(given.cpp, kind, node)
+                    : `std::optional<${this.heldType(kind)}>(${this.convert(given.cpp, given.held, kind, node)})`;
+            }
+            if (!given) return this.undefinedAs(kind, node);
+            return this.convert(given.cpp, given.held, kind, node);
+        });
+        const invoke = `${fnName}(${[...envArgs, ...receiver, ...callArgs].join(", ")})`;
+        const returned = held(this.resultRepresentation(fn));
+        const paramsCpp = [
+            "[[maybe_unused]] auto& environment",
+            ...spec.params.map(
+                (param) => `[[maybe_unused]] ${param.type} ${param.name}`,
+            ),
+        ].join(", ");
+        if (spec.result === "boolean")
+            return `bbl::js::make_closure(${envCpp}, [](${paramsCpp}) -> bool { return ${this.truthy({ cpp: invoke, held: returned }).cpp}; })`;
+        const body =
+            returned === "void"
+                ? `${invoke};`
+                : `static_cast<void>(${invoke});`;
+        return `bbl::js::make_closure(${envCpp}, [](${paramsCpp}) { ${body} })`;
+    }
+
+    /**
      * A function value: a `bbl::ir::Function` whose environment holds the
      * function's cells (and an arrow's receiver), calling its definition.
      */
@@ -10704,15 +10939,19 @@ class ProgramEmitter {
                             : [],
                     );
                 const environment = this.environment(fn, scope, node);
-                // An awaited call of an async function whose promise no
-                // value holds (`IrStorage.settled`) calls its coroutine:
-                // a promise of what awaiting it gives.
-                const name = awaited
-                    ? `${this.functionNames.get(fn)!}_async`
-                    : this.functionNames.get(fn)!;
+                // A call of an async function whose promise stays native
+                // (`IrStorage.settled`) calls its coroutine directly: either
+                // awaited in place, or held as a native `bbl::js::Promise<T>`.
+                const settledFn = this.storage.settled(fn) !== undefined;
+                const name =
+                    awaited || settledFn
+                        ? `${this.functionNames.get(fn)!}_async`
+                        : this.functionNames.get(fn)!;
                 const result = awaited
                     ? this.settledHeld(fn)
-                    : held(this.resultRepresentation(fn));
+                    : settledFn
+                      ? heldPromise(this.settledHeld(fn))
+                      : held(this.resultRepresentation(fn));
                 const promise = awaited ? { promise: true as const } : {};
                 // Spread arguments of non-tuple values bind through a dynamic array;
                 // native tuple spreads expand directly into the function's parameters.
@@ -12561,6 +12800,18 @@ class ProgramEmitter {
                         scope,
                         node,
                     );
+                    if (callback!.nativeCallback) {
+                        const nativeCb = callback!.nativeCallback({
+                            params: [{ type: "double", name: "arg0" }],
+                            args: [{ cpp: "arg0", held: "number" }],
+                        });
+                        return {
+                            cpp: this.engineProgram?.facts.realm
+                                ? `[&](bbl::Engine* engine, bbl::js::Callback<void(double)> callback) { return !engine || engine->stopped || !engine->render_function ? bbl::ir::request_animation_frame_callback(std::move(callback)) : static_cast<double>(${engineAnimationFrameCpp("(*engine)", "std::move(callback)")}); }(${this.realmFrameEngine(engineLocal, scope, node)}, ${nativeCb})`
+                                : `static_cast<double>(${engineAnimationFrameCpp(engine, nativeCb)})`,
+                            held: "number",
+                        };
+                    }
                     const value = spelling.convert(callback!, "value");
                     return {
                         cpp: this.engineProgram?.facts.realm
@@ -12599,7 +12850,9 @@ class ProgramEmitter {
                         ),
                         held: "void",
                     };
-                const callback = `bbl::ir::task_callback(${spelling.convert(operands[0]!, "value")})`;
+                const callback = operands[0]!.nativeCallback
+                    ? operands[0]!.nativeCallback({ params: [], args: [] })
+                    : `bbl::ir::task_callback(${spelling.convert(operands[0]!, "value")})`;
                 if (kind === "interval")
                     return {
                         cpp: engineIntervalCpp(
@@ -13168,6 +13421,19 @@ class ProgramEmitter {
                     : {}),
                 ...(closure?.kind === "closure"
                     ? { closureParameters: closure.function.parameters.length }
+                    : {}),
+                ...(closureOf(operand.held) !== undefined
+                    ? {
+                          nativeCallback: (spec: NativeCallbackSpec) =>
+                              this.nativeClosureCallback(
+                                  this.closureFunction(
+                                      closureOf(operand.held)!,
+                                  ),
+                                  cpp,
+                                  spec,
+                                  operand.node,
+                              ),
+                      }
                     : {}),
                 get functionParameters(): number | undefined {
                     const called = getCalled();

@@ -18569,3 +18569,44 @@ void main();
     assert.match(cpp, /bbl::ir::engine_handles<bbl::Sprite2DLayerHandle>\(/);
     assert.doesNotMatch(cpp, /bbl::ir::box_engine<bbl::MeshHandle>/);
 });
+
+test("keeps object literals and closures native across engine operations and DOM callbacks", () => {
+    const { cpp } = compileIrSource(
+        `import {
+    createBox,
+    createEngine,
+    createPointLight,
+    createSceneContext,
+    onBeforeRender,
+    registerScene,
+    startEngine,
+} from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    const box = createBox(engine, { size: 2 });
+    const pos = { x: Math.random(), y: 2, z: 3 };
+    const light = createPointLight(pos, 1.5);
+    const state = { ticks: 0, keys: 0 };
+    onBeforeRender(engine, (dt: number) => {
+        state.ticks += dt;
+        box.position.y = state.ticks + light.intensity;
+    });
+    window.addEventListener("keydown", () => {
+        state.keys += 1;
+    });
+    await registerScene(scene);
+    await startEngine(engine);
+}
+void main();
+`,
+        { fileName: "native-engine-boundary-values.ts" },
+    );
+    assert.doesNotMatch(cpp, /bbl::ir::frame_callback\(/);
+    assert.doesNotMatch(cpp, /bbl::ir::event_listener</);
+    assert.doesNotMatch(cpp, /bbl::ir::Function\(/);
+    assert.doesNotMatch(cpp, /bbl::ir::get\(/);
+    assert.match(cpp, /bbl::js::next_callback_identity\(\)/);
+    assert.match(cpp, /bbl::js::make_closure\(/);
+});

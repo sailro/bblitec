@@ -208,7 +208,19 @@ export type Held =
     /** A native closure: the cells of the function `fn` numbers. */
     | { readonly kind: "closure"; readonly fn: number }
     /** A native typed array of the C++ elements `elementType` names. */
-    | { readonly kind: "typed"; readonly elementType: string };
+    | { readonly kind: "typed"; readonly elementType: string }
+    /** A native promise settling to `value` (`bbl::js::Promise<T>`). */
+    | { readonly kind: "promise"; readonly value: Held };
+
+/** Specification for wrapping a native closure (`heldClosure`) as a C++ callback. */
+export interface NativeCallbackSpec {
+    readonly params: readonly {
+        readonly type: string;
+        readonly name: string;
+    }[];
+    readonly args: readonly { readonly cpp: string; readonly held: Held }[];
+    readonly result?: "void" | "boolean";
+}
 
 export function heldHandle(handle: EngineObjectKind): Held {
     return { kind: "handle", handle };
@@ -250,6 +262,10 @@ export function heldClosure(fn: number): Held {
 
 export function heldTyped(elementType: string): Held {
     return { kind: "typed", elementType };
+}
+
+export function heldPromise(value: Held): Held {
+    return { kind: "promise", value };
 }
 
 /** Structural equality for `Held` kinds, including nested containers and optionals. */
@@ -298,6 +314,10 @@ export function heldEquals(left: Held, right: Held): boolean {
             return (
                 right.kind === "typed" && left.elementType === right.elementType
             );
+        case "promise":
+            return (
+                right.kind === "promise" && heldEquals(left.value, right.value)
+            );
     }
 }
 
@@ -325,6 +345,8 @@ export function formatHeld(kind: Held): string {
             return `closure:${kind.fn}`;
         case "typed":
             return `typed:${kind.elementType}`;
+        case "promise":
+            return `promise:${formatHeld(kind.value)}`;
     }
 }
 
@@ -410,6 +432,13 @@ export function closureOf(kind: Held): number | undefined {
         : undefined;
 }
 
+/** The settled value of a native promise (`bbl::js::Promise<T>`). */
+export function promiseOf(kind: Held): Held | undefined {
+    return typeof kind === "object" && kind.kind === "promise"
+        ? kind.value
+        : undefined;
+}
+
 /** A constant operand's value. */
 export type IntrinsicConstant =
     number | string | boolean | bigint | null | undefined;
@@ -450,6 +479,8 @@ export interface IntrinsicOperand {
     readonly known?: GenerationValue;
     /** Every value generation knows it may hold wherever the call runs (`possibleValues`); undefined where one is unknown. */
     readonly possible?: () => readonly GenerationValue[] | undefined;
+    /** Wraps a native closure operand (`heldClosure`) as a C++ callback without `bbl::ir::Function` boxing. */
+    readonly nativeCallback?: (spec: NativeCallbackSpec) => string;
 }
 
 export interface IntrinsicCall {
@@ -3550,16 +3581,19 @@ function domListenerRows(): [string, Speller][] {
                 );
             }
             const family = elementFamily;
+            const surface = spelling.surfaceCanvasEngine();
+            const resolvedTarget = resolveTarget(call, spelling, surface);
+            const useNativeListener =
+                !removing &&
+                !resolvedTarget.dynamic &&
+                listener?.nativeCallback !== undefined;
             const callback = listenerCallback(
                 family,
                 listener,
                 removing,
                 spelling,
+                useNativeListener,
             );
-            // The engine's surface canvas outside a realm: the engine's own
-            // canvas target.
-            const surface = spelling.surfaceCanvasEngine();
-            const resolvedTarget = resolveTarget(call, spelling, surface);
             let dynamicOptions = false;
             const change = domListenerChangeCpp(
                 surface ?? domEngine(spelling),
@@ -3578,6 +3612,8 @@ function domListenerRows(): [string, Speller][] {
                     if (resolved.dynamic) dynamicOptions = true;
                     return resolved;
                 },
+                false,
+                useNativeListener ? "listener_id" : undefined,
             );
             // The element and the listener evaluate once, in order.
             const tail = listenerTail({
@@ -3592,6 +3628,28 @@ function domListenerRows(): [string, Speller][] {
                 removing,
                 spelling,
             });
+            if (useNativeListener) {
+                const params = [
+                    ...(resolvedTarget.param
+                        ? [resolvedTarget.param.replace(/,\s*$/, "")]
+                        : []),
+                    ...(tail.extraParam
+                        ? [tail.extraParam.replace(/^,\s*/, "")]
+                        : []),
+                ].join(", ");
+                const args = [
+                    ...(resolvedTarget.arg
+                        ? [resolvedTarget.arg.replace(/,\s*$/, "")]
+                        : []),
+                    ...(tail.extraArg
+                        ? [tail.extraArg.replace(/^,\s*/, "")]
+                        : []),
+                ].join(", ");
+                return {
+                    cpp: `[&](${params}) { const std::size_t listener_id = bbl::js::next_callback_identity(); ${tail.body}; }(${args})`,
+                    held: "void",
+                };
+            }
             return {
                 cpp: `[&](${resolvedTarget.param}const bbl::ir::Value listener${tail.extraParam}) { ${tail.body}; }(${resolvedTarget.arg}${spelling.convert(listener!, "value")}${tail.extraArg})`,
                 held: "void",
@@ -3773,6 +3831,7 @@ function listenerCallback(
     listener: IntrinsicOperand | undefined,
     removing: boolean,
     spelling: IntrinsicSpelling,
+    useNative = false,
 ): string {
     if (
         !removing &&
@@ -3782,6 +3841,30 @@ function listenerCallback(
         spelling.refuse(
             "A DOM listener other than a program function declaring at most its event is not spelled yet.",
         );
+    if (useNative && !removing && listener?.nativeCallback) {
+        if (listener.functionParameters === 0)
+            return listener.nativeCallback({
+                params: [{ type: domListenerEventCpp(family), name: "event" }],
+                args: [],
+            });
+        const use =
+            listener.eventUse ??
+            (isRecordEventFamily(family)
+                ? passedEventUse(family)
+                : spelling.refuse(
+                      "A DOM listener doing other than reading members of its event and calling its methods is not spelled yet.",
+                  ));
+        return eventReadingListener(
+            family,
+            use,
+            spelling.engine(),
+            (message) => spelling.refuse(message),
+            listener.nativeCallback({
+                params: [{ type: "bbl::ir::Value", name: "event" }],
+                args: [{ cpp: "event", held: "value" }],
+            }),
+        );
+    }
     return removing || listener?.functionParameters === 0
         ? `bbl::ir::event_listener<std::remove_cvref_t<${domListenerEventCpp(family)}>>(listener)`
         : eventReadingListener(
@@ -3897,6 +3980,7 @@ function eventReadingListener(
     use: EventParameterUse,
     engine: string | undefined,
     refuse: (message: string) => never,
+    nativeCallbackCpp?: string,
 ): string {
     if (!isRecordEventFamily(family))
         return refuse(
@@ -3906,7 +3990,16 @@ function eventReadingListener(
         refuse(
             "An async DOM listener calling its event's methods, which may run after the dispatch, is not spelled yet.",
         );
-    return `bbl::ir::event_reading_listener<${recordEventCpp(family)}>(listener, ${eventRecordCpp(family, use, `A ${family} listener`, refuse, engine)})`;
+    const convert = eventRecordCpp(
+        family,
+        use,
+        `A ${family} listener`,
+        refuse,
+        engine,
+    );
+    return nativeCallbackCpp
+        ? `bbl::ir::native_event_reading_listener<${recordEventCpp(family)}>(${nativeCallbackCpp}, ${convert})`
+        : `bbl::ir::event_reading_listener<${recordEventCpp(family)}>(listener, ${convert})`;
 }
 
 /**
@@ -3928,12 +4021,12 @@ function domListenerChangeCpp(
         passive: string;
     },
     rawNameExpr = false,
+    identityExpr = "bbl::ir::listener_identity(listener)",
 ): { readonly add: string; readonly remove: string } {
     const prefix = `${engine}, ${target}, ${rawNameExpr ? name : cppStringLiteral(name)}`;
-    const identity = "bbl::ir::listener_identity(listener)";
     const chosen = flags(`bbl::dom_listener_passive_default(${prefix})`);
-    const off = domListenerOffCpp(family, prefix, identity, chosen.capture);
-    const on = domListenerOnCpp(family, prefix, identity, callback, chosen);
+    const off = domListenerOffCpp(family, prefix, identityExpr, chosen.capture);
+    const on = domListenerOnCpp(family, prefix, identityExpr, callback, chosen);
     return { add: removing ? off : on, remove: off };
 }
 
@@ -3954,8 +4047,15 @@ function domTargetChange(
     if (!domFamily) return undefined;
     const [, listener, options] = plainArguments(call, spelling, 2, 3);
     const engine = domEngine(spelling);
+    const useNative = !removing && listener?.nativeCallback !== undefined;
     // A removal's listener is a program function too, its identity.
-    const callback = listenerCallback(domFamily, listener, removing, spelling);
+    const callback = listenerCallback(
+        domFamily,
+        listener,
+        removing,
+        spelling,
+        useNative,
+    );
     let dynamicOptions = false;
     const change = domListenerChangeCpp(
         engine,
@@ -3974,6 +4074,8 @@ function domTargetChange(
             if (resolved.dynamic) dynamicOptions = true;
             return resolved;
         },
+        false,
+        useNative ? "listener_id" : undefined,
     );
     const needsSignal =
         !removing && (dynamicOptions || listenerHasSignal(options, spelling));
@@ -3991,6 +4093,16 @@ function domTargetChange(
     const extraArg = dynamicOptions
         ? `, ${spelling.convert(options!, "value")}`
         : "";
+    if (useNative) {
+        const param = dynamicOptions
+            ? "const bbl::ir::Value listener_options"
+            : "";
+        const arg = dynamicOptions ? spelling.convert(options!, "value") : "";
+        return {
+            cpp: `[&](${param}) { const std::size_t listener_id = bbl::js::next_callback_identity(); ${body}; }(${arg})`,
+            held: "void",
+        };
+    }
     return {
         cpp: `[&](const bbl::ir::Value listener${extraParam}) { ${body}; }(${spelling.convert(listener!, "value")}${extraArg})`,
         held: "void",
@@ -4088,17 +4200,30 @@ function windowListenerRows(): [string, Speller][] {
                 "A window listener other than a function the call creates, declaring at most its event, is not spelled yet.",
             );
         const engine = domEngine(spelling);
-        const identity = "bbl::ir::listener_identity(listener)";
+        const nativeCb = listener.nativeCallback;
+        const identity = nativeCb
+            ? "listener_id"
+            : "bbl::ir::listener_identity(listener)";
         let addition: string;
         if (name === "error" || name === "unhandledrejection") {
             const rejection = name === "unhandledrejection";
-            addition = `bbl::pal::window_on_application_error(${rejection}, ${identity}, bbl::ir::application_error_listener<bbl::pal::ApplicationErrorEvent>(listener, ${rejection}), false)`;
+            const cb = nativeCb
+                ? `bbl::ir::native_application_error_listener<bbl::pal::ApplicationErrorEvent>(${nativeCb({ params: [{ type: "bbl::ir::Value", name: "event" }], args: [{ cpp: "event", held: "value" }] })}, ${rejection})`
+                : `bbl::ir::application_error_listener<bbl::pal::ApplicationErrorEvent>(listener, ${rejection})`;
+            addition = `bbl::pal::window_on_application_error(${rejection}, ${identity}, ${cb}, false)`;
         } else if (domListenerFamily(name) === "custom")
-            addition = customListenerChangeCpp(engine, "window", name, false);
+            addition = nativeCb
+                ? `bbl::on_dom_custom(${engine}, bbl::DomEventTarget::window(), ${cppStringLiteral(name)}, ${identity}, bbl::ir::native_custom_event_listener<bbl::PlatformCustomEvent>(${nativeCb({ params: [{ type: "bbl::ir::Value", name: "event" }], args: [{ cpp: "event", held: "value" }] })}), false, false)`
+                : customListenerChangeCpp(engine, "window", name, false);
         else
             return spelling.refuse(
                 `A window listener for '${name}' is not spelled yet.`,
             );
+        if (nativeCb)
+            return {
+                cpp: `[&]() { const std::size_t listener_id = bbl::js::next_callback_identity(); static_cast<void>(${addition}); }()`,
+                held: "void",
+            };
         return {
             cpp: `[&](const bbl::ir::Value listener) { static_cast<void>(${addition}); }(${spelling.convert(listener, "value")})`,
             held: "void",
@@ -4197,20 +4322,31 @@ function documentListenerRows(): [string, Speller][] {
             }
             // The document's visibility is its own engine's; the pointer
             // lock the engine the program creates holds.
+            const nativeDocCb = !removing
+                ? listener?.nativeCallback
+                : undefined;
             const channel =
                 name === "visibilitychange"
                     ? {
                           engine: spelling.engine(),
                           name: "visibility_change",
-                          callback:
-                              "bbl::js::Callback<void(bool)>(bbl::ir::ProgramCallback<bool>{listener})",
+                          callback: nativeDocCb
+                              ? nativeDocCb({
+                                    params: [{ type: "bool", name: "hidden" }],
+                                    args: [],
+                                })
+                              : "bbl::js::Callback<void(bool)>(bbl::ir::ProgramCallback<bool>{listener})",
                       }
                     : name === "pointerlockchange"
                       ? {
                             engine: spelling.programEngine(),
                             name: "pointer_lock_change",
-                            callback:
-                                "bbl::js::Callback<void()>(bbl::ir::ProgramCallback<>{listener})",
+                            callback: nativeDocCb
+                                ? nativeDocCb({
+                                      params: [],
+                                      args: [],
+                                  })
+                                : "bbl::js::Callback<void()>(bbl::ir::ProgramCallback<>{listener})",
                         }
                       : spelling.refuse(
                             `A document listener for '${String(name)}' is not spelled yet.`,
@@ -4227,7 +4363,9 @@ function documentListenerRows(): [string, Speller][] {
                 spelling.refuse(
                     "A DOM operation in a program without its engine is not spelled yet.",
                 );
-            const identity = "bbl::ir::listener_identity(listener)";
+            const identity = nativeDocCb
+                ? "listener_id"
+                : "bbl::ir::listener_identity(listener)";
             const off = `bbl::off_${channel.name}(${engine}, ${identity})`;
             const on = `bbl::on_${channel.name}(${engine}, ${identity}, ${channel.callback})`;
             const body =
@@ -4236,6 +4374,11 @@ function documentListenerRows(): [string, Speller][] {
                     : removing
                       ? off
                       : on;
+            if (nativeDocCb)
+                return {
+                    cpp: `[&]() { const std::size_t listener_id = bbl::js::next_callback_identity(); ${body}; }()`,
+                    held: "void",
+                };
             return {
                 cpp: `[&](const bbl::ir::Value listener) { ${body}; }(${spelling.convert(listener!, "value")})`,
                 held: "void",
@@ -4965,6 +5108,11 @@ function promiseRows(): [string, Speller][] {
                 1,
                 Number.POSITIVE_INFINITY,
             );
+            if (extra.length === 0 && callback?.nativeCallback)
+                return {
+                    cpp: `bbl::ir::set_timer_callback(${callback.nativeCallback({ params: [], args: [] })}, ${optionalValue(spelling, delay)}, ${repeat})`,
+                    held: "number",
+                };
             return {
                 cpp: `bbl::ir::set_timer(${spelling.convert(callback!, "value")}, ${optionalValue(spelling, delay)}, {${extra.map((argument) => spelling.convert(argument, "value")).join(", ")}}, ${repeat})`,
                 held: "number",
@@ -4997,17 +5145,49 @@ function promiseRows(): [string, Speller][] {
             kind === "timeout" || kind === "interval"
                 ? [[name, timer(kind === "interval")]]
                 : kind === "microtask"
-                  ? [[name, dynamicFunction("queue_microtask", 1, 1, "void")]]
+                  ? [
+                        [
+                            name,
+                            (call, spelling) => {
+                                const [cb] = plainArguments(
+                                    call,
+                                    spelling,
+                                    1,
+                                    1,
+                                );
+                                if (cb?.nativeCallback)
+                                    return {
+                                        cpp: `bbl::ir::queue_microtask_callback(${cb.nativeCallback({ params: [], args: [] })})`,
+                                        held: "void",
+                                    };
+                                return {
+                                    cpp: `bbl::ir::queue_microtask(${spelling.convert(cb!, "value")})`,
+                                    held: "void",
+                                };
+                            },
+                        ],
+                    ]
                   : kind === "frame"
                     ? [
                           [
                               name,
-                              dynamicFunction(
-                                  "request_animation_frame",
-                                  1,
-                                  1,
-                                  "number",
-                              ),
+                              (call, spelling) => {
+                                  const [cb] = plainArguments(
+                                      call,
+                                      spelling,
+                                      1,
+                                      1,
+                                  );
+                                  if (cb?.nativeCallback)
+                                      return {
+                                          cpp: `bbl::ir::request_animation_frame_callback(${cb.nativeCallback({ params: [{ type: "double", name: "arg0" }], args: [{ cpp: "arg0", held: "number" }] })})`,
+                                          held: "number",
+                                      };
+                                  return {
+                                      cpp: `bbl::ir::request_animation_frame(${spelling.convert(cb!, "value")})`,
+                                      held: "number",
+                                  };
+                              },
                           ],
                       ]
                     : [],

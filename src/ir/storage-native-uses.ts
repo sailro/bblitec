@@ -31,6 +31,11 @@ import {
 } from "./intrinsics.js";
 import { engineOperation, typedArrayElementCpp } from "../engine-operations.js";
 import { typedArrayClassElementCpp } from "../compiler/data-types/typed-arrays.js";
+import { SCHEDULERS } from "../compiler/schedulers.js";
+import {
+    domListenerFamily,
+    windowListenerFamily,
+} from "../compiler/dom-listeners.js";
 import type { StorageFlowResult } from "./storage-flow.js";
 import {
     DATA_VIEW,
@@ -45,6 +50,7 @@ import {
     isJsonSite,
     isLayout,
     isMapSite,
+    isPromiseSite,
     isSetSite,
     isTypedSite,
     mapIteration,
@@ -263,6 +269,20 @@ export function checkNativeUses(context: NativeUsesContext): NativeUsesResult {
                 )
             );
         };
+        const nativeCallbackClosure =
+            (maxParams: number) => (native: Allocation) =>
+                isFunction(native) &&
+                native.parameters.length <= maxParams &&
+                native.parameters.every((p) => !p.rest);
+        const hasNumericLanes =
+            (lanes: readonly string[]) => (native: Allocation) =>
+                isLayout(native) &&
+                (candidateLayoutsByRoot.get(find(native)) ?? [native]).every(
+                    (layout) =>
+                        lanes.every((lane) =>
+                            layout.fields.some((f) => f.name === lane),
+                        ),
+                );
         call.arguments.forEach((argument, index) => {
             if (argument.spread) {
                 if (fixedNumericTuple(argument.value))
@@ -270,6 +290,93 @@ export function checkNativeUses(context: NativeUsesContext): NativeUsesResult {
                 return;
             }
             const parameter = operation.parameters[index];
+            const unviewed = unview(argument.value);
+            if (parameter?.kind === "frame-callback") {
+                use(argument.value, nativeCallbackClosure(1));
+                return;
+            }
+            if (parameter?.kind === "callback") {
+                use(argument.value, nativeCallbackClosure(0));
+                return;
+            }
+            if (parameter?.kind === "event-callback") {
+                use(argument.value, nativeCallbackClosure(1));
+                return;
+            }
+            if (parameter?.kind === "options") {
+                if (unviewed.kind === "object") use(argument.value, isLayout);
+                return;
+            }
+            if (
+                parameter?.kind === "vec2" ||
+                parameter?.kind === "vec3" ||
+                parameter?.kind === "color3"
+            ) {
+                const lanes =
+                    parameter.kind === "vec2" ? ["x", "y"] : ["x", "y", "z"];
+                use(
+                    argument.value,
+                    (native) =>
+                        hasNumericLanes(lanes)(native) ||
+                        (fixedNumericTuple(argument.value) &&
+                            isArraySite(native)),
+                );
+                return;
+            }
+            if (parameter?.kind === "color4") {
+                use(argument.value, hasNumericLanes(["r", "g", "b", "a"]));
+                return;
+            }
+            if (
+                parameter?.kind === "callback-bag" ||
+                parameter?.kind === "predicate-bag"
+            ) {
+                if (unviewed.kind === "object") {
+                    use(argument.value, isLayout);
+                    const memberNames = new Set(
+                        parameter.kind === "callback-bag"
+                            ? parameter.members.map((m) => m.name)
+                            : parameter.members,
+                    );
+                    unviewed.fields.forEach((fieldExpr, fieldIndex) => {
+                        const fieldName =
+                            unviewed.layout.fields[fieldIndex]?.name;
+                        if (
+                            fieldName !== undefined &&
+                            holds(fieldExpr).some(isFunction) &&
+                            (!memberNames.has(fieldName) ||
+                                !holds(fieldExpr).every(
+                                    nativeCallbackClosure(1),
+                                ))
+                        )
+                            for (const each of holds(fieldExpr))
+                                escape(
+                                    each,
+                                    `engine bag callback field ${fieldName} boxed at ${site(fieldExpr.node)}`,
+                                );
+                    });
+                }
+                return;
+            }
+            if (parameter?.kind === "prepared") {
+                if (unviewed.kind === "object") use(argument.value, isLayout);
+                return;
+            }
+            if (parameter?.kind === "typed-bag") {
+                if (
+                    parameter.fields.every(
+                        (f) =>
+                            typeof f.kind === "string" ||
+                            f.kind.kind === "handle",
+                    )
+                )
+                    use(argument.value, (native) =>
+                        unviewed.kind === "object"
+                            ? isLayout(native)
+                            : fixedFields(native),
+                    );
+                return;
+            }
             if (parameter?.kind === "bag" && parameter.handleListElement) {
                 use(argument.value, isArraySite);
                 breakTuple(argument.value);
@@ -287,6 +394,50 @@ export function checkNativeUses(context: NativeUsesContext): NativeUsesResult {
                 );
                 return;
             }
+            if (parameter?.kind === "bag" && !parameter.boxesBag) {
+                if (unviewed.kind === "object") {
+                    use(argument.value, isLayout);
+                    const callbackNames = new Set(
+                        (parameter.callbacks ?? []).map((c) => c.name),
+                    );
+                    const boxedSet = new Set(parameter.boxedFields ?? []);
+                    unviewed.fields.forEach((fieldExpr, fieldIndex) => {
+                        const fieldName =
+                            unviewed.layout.fields[fieldIndex]?.name;
+                        if (fieldName === undefined) return;
+                        if (boxedSet.has(fieldName)) {
+                            for (const each of holds(fieldExpr))
+                                escape(
+                                    each,
+                                    `engine bag field ${fieldName} boxed at ${site(fieldExpr.node)}`,
+                                );
+                            return;
+                        }
+                        if (
+                            holds(fieldExpr).some(isFunction) &&
+                            (!callbackNames.has(fieldName) ||
+                                !holds(fieldExpr).every(
+                                    nativeCallbackClosure(1),
+                                ))
+                        )
+                            for (const each of holds(fieldExpr))
+                                escape(
+                                    each,
+                                    `engine bag callback field ${fieldName} boxed at ${site(fieldExpr.node)}`,
+                                );
+                    });
+                    return;
+                }
+                if (
+                    !parameter.boxedFields &&
+                    !parameter.callbacks &&
+                    !operation.spellOperands &&
+                    argument.value.type.getProperties().length > 0
+                ) {
+                    use(argument.value, fixedFields);
+                    return;
+                }
+            }
             const element =
                 parameter?.kind === "typed-array"
                     ? typedArrayElementCpp(parameter.element)
@@ -295,10 +446,19 @@ export function checkNativeUses(context: NativeUsesContext): NativeUsesResult {
                       : parameter?.kind === "absorbed"
                         ? signed(index, argument.value)
                         : undefined;
-            if (element)
+            if (
+                element ||
+                (parameter?.kind === "absorbed" && unviewed.kind === "object")
+            )
                 use(
                     argument.value,
-                    (native) => isTypedSite(native) && native.type === element,
+                    (native) =>
+                        (element !== undefined &&
+                            isTypedSite(native) &&
+                            native.type === element) ||
+                        (parameter?.kind === "absorbed" &&
+                            unviewed.kind === "object" &&
+                            isLayout(native)),
                 );
         });
     };
@@ -1062,6 +1222,123 @@ export function checkNativeUses(context: NativeUsesContext): NativeUsesResult {
                                         value.callee.receiver,
                                     );
                             }
+                        } else if (
+                            value.callee.kind === "intrinsic" &&
+                            SCHEDULERS.has(value.callee.name) &&
+                            value.arguments.every((arg) => !arg.spread)
+                        ) {
+                            const schedKind = SCHEDULERS.get(value.callee.name);
+                            const maxParams = schedKind === "frame" ? 1 : 0;
+                            const maxArgs =
+                                schedKind === "timeout" ||
+                                schedKind === "interval"
+                                    ? 2
+                                    : 1;
+                            if (
+                                value.arguments.length >= 1 &&
+                                value.arguments.length <= maxArgs
+                            )
+                                use(
+                                    value.arguments[0]!.value,
+                                    (native) =>
+                                        isFunction(native) &&
+                                        native.parameters.length <= maxParams &&
+                                        native.parameters.every((p) => !p.rest),
+                                );
+                        } else if (
+                            value.callee.kind === "intrinsic" &&
+                            (value.callee.name ===
+                                "EventTarget.prototype.addEventListener" ||
+                                value.callee.name === "addEventListener" ||
+                                value.callee.name ===
+                                    "document.addEventListener") &&
+                            value.arguments.length >= 2 &&
+                            value.arguments.length <= 3 &&
+                            value.arguments.every((arg) => !arg.spread)
+                        ) {
+                            const typeArg = unview(value.arguments[0]!.value);
+                            const listenerArg = unview(
+                                value.arguments[1]!.value,
+                            );
+                            const eventName =
+                                typeArg.kind === "constant" &&
+                                typeof typeArg.value === "string"
+                                    ? typeArg.value
+                                    : undefined;
+                            const isWindowOrDoc =
+                                value.callee.name === "addEventListener" ||
+                                value.callee.name ===
+                                    "document.addEventListener";
+                            const receiverRep = value.callee.receiver
+                                ? representation(value.callee.receiver)
+                                : undefined;
+                            const hasDomTarget =
+                                value.callee.receiver !== undefined &&
+                                ((receiverRep?.kind === "handle" &&
+                                    receiverRep.handle === "ui-element") ||
+                                    value.callee.receiver.type
+                                        .getSymbol()
+                                        ?.getName() === "HTMLCanvasElement");
+                            const hasKnownOpts =
+                                eventName !== undefined &&
+                                (value.callee.name === "addEventListener"
+                                    ? windowListenerFamily(eventName) !==
+                                          undefined &&
+                                      windowListenerFamily(eventName) !==
+                                          "custom"
+                                    : value.callee.name ===
+                                        "document.addEventListener"
+                                      ? windowListenerFamily(eventName) !==
+                                            undefined &&
+                                        windowListenerFamily(eventName) !==
+                                            "custom"
+                                      : hasDomTarget &&
+                                        domListenerFamily(eventName) !==
+                                            undefined &&
+                                        domListenerFamily(eventName) !==
+                                            "custom");
+                            const supportedEvent =
+                                eventName !== undefined &&
+                                (value.callee.name === "addEventListener"
+                                    ? windowListenerFamily(eventName) !==
+                                          undefined ||
+                                      eventName === "error" ||
+                                      eventName === "unhandledrejection"
+                                    : value.callee.name ===
+                                        "document.addEventListener"
+                                      ? eventName === "visibilitychange" ||
+                                        eventName === "pointerlockchange" ||
+                                        windowListenerFamily(eventName) !==
+                                            undefined
+                                      : hasDomTarget &&
+                                        domListenerFamily(eventName) !==
+                                            undefined &&
+                                        domListenerFamily(eventName) !==
+                                            "custom");
+                            if (
+                                supportedEvent &&
+                                listenerArg.kind === "closure" &&
+                                (isWindowOrDoc || hasDomTarget)
+                            ) {
+                                use(
+                                    value.arguments[1]!.value,
+                                    (native) =>
+                                        isFunction(native) &&
+                                        native.parameters.length <= 1 &&
+                                        native.parameters.every((p) => !p.rest),
+                                );
+                            }
+                            const optArg =
+                                value.arguments[2] &&
+                                unview(value.arguments[2].value);
+                            if (
+                                hasKnownOpts &&
+                                optArg?.kind === "object" &&
+                                !optArg.layout.fields.some(
+                                    (f) => f.name === "signal",
+                                )
+                            )
+                                use(value.arguments[2]!.value, isLayout);
                         } else if (value.callee.kind === "method") {
                             const name = value.callee.name;
                             // `object.<vector>.set(...q)` on an engine object reads
@@ -1357,6 +1634,9 @@ export function checkNativeUses(context: NativeUsesContext): NativeUsesResult {
                     case "view":
                         use(value.value);
                         return;
+                    case "await":
+                        use(value.value, isPromiseSite);
+                        return;
                 }
             },
             (statement) => {
@@ -1365,6 +1645,13 @@ export function checkNativeUses(context: NativeUsesContext): NativeUsesResult {
                         use(statement.initializer);
                         return;
                     case "return":
+                        use(
+                            statement.value,
+                            fn.async
+                                ? (native) => !isPromiseSite(native)
+                                : () => true,
+                        );
+                        return;
                     case "expression":
                         use(statement.value);
                         return;

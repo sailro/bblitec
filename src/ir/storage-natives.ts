@@ -49,6 +49,7 @@ import {
     isJsonSite,
     isLayout,
     isMapSite,
+    isPromiseSite,
     isSetSite,
     isTypedSite,
     localClosure,
@@ -66,6 +67,7 @@ import {
     type MapSite,
     type NativeElement,
     type NativeGroups,
+    type PromiseSite,
     type SetSite,
     type TypedSite,
 } from "./storage-types.js";
@@ -91,6 +93,7 @@ export function analyzeNativeAllocations(
 ): NativeGroups {
     const {
         awaitedOnly,
+        nativeAsync,
         tested,
         nodes,
         fields,
@@ -102,6 +105,7 @@ export function analyzeNativeAllocations(
         setSites,
         mapSites,
         jsonSites,
+        promiseSites,
         reshaped,
         spreads,
         field,
@@ -246,6 +250,7 @@ export function analyzeNativeAllocations(
         isDictionarySite(value) ||
         isTypedSite(value) ||
         isJsonSite(value) ||
+        isPromiseSite(value) ||
         (isFunction(value) && closureCandidates.has(value));
     /** `isCandidate` as a plain test, narrowing nothing. */
     const candidate = (value: Allocation): boolean => isCandidate(value);
@@ -299,11 +304,13 @@ export function analyzeNativeAllocations(
                   ? "dictionary"
                   : isJsonSite(native)
                     ? "json"
-                    : isTypedSite(native)
-                      ? `typed:${native.type}`
-                      : isFunction(native)
-                        ? `closure:${functionIndex(program, native)}`
-                        : "array";
+                    : isPromiseSite(native)
+                      ? "promise"
+                      : isTypedSite(native)
+                        ? `typed:${native.type}`
+                        : isFunction(native)
+                          ? `closure:${functionIndex(program, native)}`
+                          : "array";
     const keys = (layout: IrLayout) =>
         layout.fields.map((each) => each.name).join("\0");
     /** The fields of layouts held together, in their first layout's order. */
@@ -391,6 +398,8 @@ export function analyzeNativeAllocations(
         ...[...sites.values()].map((each) => each.element),
         ...[...mapSites.values()].map((each) => each.element),
         ...[...dictionarySites.values()].map((each) => each.element),
+        ...[...setSites.values()].map((each) => each.element),
+        ...[...promiseSites.values()].map((each) => each.element),
     ];
     const mixed: FlowNode[] = [];
     for (const place of places) {
@@ -1108,7 +1117,7 @@ export function analyzeNativeAllocations(
                 value.kind === "closure" &&
                 !callbacks.has(value.function) &&
                 !closureCandidates.has(value.function) &&
-                !awaitedOnly.has(value.function) &&
+                !nativeAsync.has(value.function) &&
                 !closedMethodOnly.has(value.function)
             ) {
                 const why = closureIneligibility(value.function)!;
@@ -1164,9 +1173,9 @@ export function analyzeNativeAllocations(
     };
     for (const [fn, why] of dynamicFunctions) calledDynamically(fn, why);
     // What an async function returns settles a promise value, unless
-    // each `await` of its call reads it natively (`awaitedOnly`).
+    // each call stays native (`nativeAsync`).
     for (const fn of program.functions)
-        if (fn.async && !awaitedOnly.has(fn))
+        if (fn.async && !nativeAsync.has(fn))
             escapeAll(
                 returns.get(fn)?.values ?? [],
                 `returned by ${fn.name || "an async function"} (${site(fn.declaration)}), whose promise is held as a value`,
@@ -1573,6 +1582,7 @@ export function analyzeNativeAllocations(
         ...dictionarySites.values(),
         ...typedSites.values(),
         ...jsonSites.values(),
+        ...promiseSites.values(),
         ...closureCandidates,
     ].filter(isCandidate);
     // The groups are final here: each root's members, indexed once.
@@ -1600,7 +1610,8 @@ export function analyzeNativeAllocations(
             : isArraySite(native) ||
                 isMapSite(native) ||
                 isDictionarySite(native) ||
-                isSetSite(native)
+                isSetSite(native) ||
+                isPromiseSite(native)
               ? [...native.element.values]
               : [];
     const reachesItself = (start: Native): boolean => {
@@ -1954,6 +1965,97 @@ export function analyzeNativeAllocations(
                             fields.get(`${layout.id}.${name}`)?.values ?? [],
                             `field ${name} is given a value the analysis does not follow`,
                         );
+    const promiseSitesByFunction = new Map<IrFunction, PromiseSite[]>();
+    for (const ps of promiseSites.values()) {
+        let list = promiseSitesByFunction.get(ps.function);
+        if (!list) promiseSitesByFunction.set(ps.function, (list = []));
+        list.push(ps);
+    }
+    const promiseElementKey = (element: NativeElement): string =>
+        element.kind === "group"
+            ? `group:${String(all.indexOf(element.group))}`
+            : element.representation.kind === "handle"
+              ? `handle:${element.representation.handle}`
+              : `held:${element.representation.kind}`;
+    const promiseElementKind = (
+        root: PromiseSite,
+    ): NativeElement | undefined => {
+        const sitesOf = members(root).filter(isPromiseSite);
+        if (sitesOf.length === 0) return undefined;
+        let common: NativeElement | undefined;
+        let commonKey: string | undefined;
+        for (const ps of sitesOf) {
+            const fn = ps.function;
+            const awaitedType = checker.getAwaitedType(fn.returnType);
+            if (!awaitedType) return undefined;
+            const held = [...ps.element.values];
+            const stores = placeStores.get(returns.get(fn)!) ?? [];
+            let elem: NativeElement | undefined;
+            if (held.length > 0) {
+                const groupsHeld = new Set(
+                    held.map((each) =>
+                        isCandidate(each) ? find(each) : undefined,
+                    ),
+                );
+                const [group] = groupsHeld;
+                if (
+                    groupsHeld.size === 1 &&
+                    group &&
+                    stores.every((each) => !absent(each))
+                )
+                    elem = { kind: "group", group };
+            } else {
+                const rep = representationOf(checker, awaitedType, bakedVideos);
+                const isNativePrim =
+                    rep.kind === "number" ||
+                    rep.kind === "string" ||
+                    rep.kind === "boolean" ||
+                    rep.kind === "bigint" ||
+                    (engineObjects &&
+                        rep.kind === "handle" &&
+                        rep.absent === "none");
+                if (
+                    isNativePrim &&
+                    stores.every((each) => {
+                        const r = unview(each);
+                        if (
+                            absent(r) ||
+                            r.kind === "optional-chain" ||
+                            r.kind === "element"
+                        )
+                            return false;
+                        if (representation(each).kind !== "dynamic")
+                            return true;
+                        // A property read on an un-escaped native struct whose
+                        // layouts declare the field will resolve natively after
+                        // `bindNatives`.
+                        if (r.kind === "property") {
+                            const owners = holds(r.object);
+                            return (
+                                owners.length > 0 &&
+                                owners.every(
+                                    (owner) =>
+                                        isLayout(owner) &&
+                                        isCandidate(owner) &&
+                                        !escaped.has(find(owner)) &&
+                                        fieldsOf(owner).includes(r.name),
+                                )
+                            );
+                        }
+                        return false;
+                    })
+                )
+                    elem = { kind: "held", representation: rep };
+            }
+            if (!elem) return undefined;
+            const key = promiseElementKey(elem);
+            if (common === undefined) {
+                common = elem;
+                commonKey = key;
+            } else if (commonKey !== key) return undefined;
+        }
+        return common;
+    };
     const propagatedEscaped = new Set<Native>();
     const nonSelfReaching = new Set<IrFunction>();
     // An escaped allocation's fields and elements are written by dynamic
@@ -2313,13 +2415,20 @@ export function analyzeNativeAllocations(
                 isTypedSite(native)
             )
                 escapeAll(native.element.values, holder);
-            else if (isLayout(native)) {
+            else if (isPromiseSite(native)) {
+                escapeAll(native.element.values, holder);
+                escapeAll(returns.get(native.function)?.values ?? [], holder);
+                for (const sibling of promiseSitesByFunction.get(
+                    native.function,
+                ) ?? [])
+                    escape(sibling, holder);
+            } else if (isLayout(native)) {
                 const list = fieldsByLayoutId.get(native.id);
                 if (list)
                     for (const place of list) escapeAll(place.values, holder);
             }
         }
-        for (const root of allRoots)
+        for (const root of allRoots) {
             if (isElementSite(root) && !escaped.has(root)) {
                 if (isSetSite(root) && reachesItself(root)) {
                     escape(root, "a set holding itself");
@@ -2334,11 +2443,40 @@ export function analyzeNativeAllocations(
                     escaped.has(element.group)
                 )
                     escape(root, "its elements are held dynamically");
+            } else if (isPromiseSite(root) && !escaped.has(root)) {
+                if (reachesItself(root)) {
+                    escape(root, "a promise holding itself");
+                    continue;
+                }
+                const element = promiseElementKind(root);
+                if (!element) {
+                    escape(root, "its settled value is of no one native kind");
+                } else if (
+                    element.kind === "group" &&
+                    escaped.has(element.group)
+                )
+                    escape(root, "its settled value is held dynamically");
             }
+        }
     }
     const groups = new Map<Allocation, Allocation>();
     for (const native of all)
         if (!escaped.has(find(native))) groups.set(native, find(native));
+    const settledAsync = new Set<IrFunction>();
+    for (const fn of nativeAsync) {
+        const calls = promiseSitesByFunction.get(fn);
+        if (!calls || calls.length === 0) {
+            if (awaitedOnly.has(fn)) settledAsync.add(fn);
+        } else if (calls.every((ps) => !escaped.has(find(ps)))) {
+            settledAsync.add(fn);
+        }
+    }
+    const promises = new Map<PromiseSite, NativeElement>();
+    for (const root of new Set(groups.values()))
+        if (isPromiseSite(root)) {
+            const elem = promiseElementKind(root);
+            if (elem) promises.set(root, elem);
+        }
     const elements = new Map<ElementSite, NativeElement>();
     // Each tuple group's struct, of the fields its tuple type names.
     const tuples = new Map<ArraySite, IrLayout>();
@@ -2414,5 +2552,7 @@ export function analyzeNativeAllocations(
         closedMethodCalls,
         closedMethodOnly,
         closedMethodClosures,
+        settledAsync,
+        promises,
     };
 }

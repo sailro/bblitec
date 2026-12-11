@@ -36,6 +36,7 @@ import {
     isJsonSite,
     isLayout,
     isMapSite,
+    isPromiseSite,
     isSetSite,
     isTypedSite,
     objectEntriesOf,
@@ -325,6 +326,7 @@ export function createRepresentationResolver(
                 isDictionarySite(value) ||
                 isTypedSite(value) ||
                 isJsonSite(value) ||
+                isPromiseSite(value) ||
                 isFunction(value)
                     ? nativeState!.groups.get(value)
                     : undefined,
@@ -643,7 +645,8 @@ export function createRepresentationResolver(
      * where its promise holds a value.
      */
     const settled = (fn: IrFunction): IrRepresentation | undefined => {
-        if (!awaitedOnly.has(fn)) return undefined;
+        const allowed = nativeState ? nativeState.settledAsync : awaitedOnly;
+        if (!allowed.has(fn)) return undefined;
         const type = checker.getAwaitedType(fn.returnType);
         if (!type) return undefined;
         const result = representationOf(checker, type, bakedVideos);

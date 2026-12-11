@@ -60,7 +60,8 @@ export type Allocation =
     | SetSite
     | DictionarySite
     | TypedSite
-    | JsonSite;
+    | JsonSite
+    | PromiseSite;
 
 /** What a native array or map holds: one primitive kind, or one native group's values. */
 export type NativeElement =
@@ -117,6 +118,10 @@ export interface NativeGroups {
     readonly closedMethodOnly: ReadonlySet<IrFunction>;
     /** Literal-field closure targets of closed-set method calls (need tagged closures). */
     readonly closedMethodClosures: ReadonlySet<IrFunction>;
+    /** Async functions whose calls settle a native `bbl::js::Promise<T>`. */
+    readonly settledAsync: ReadonlySet<IrFunction>;
+    /** Each native promise group's settled element kind. */
+    readonly promises: ReadonlyMap<PromiseSite, NativeElement>;
 }
 
 /** The `type` of a binary view site that is a DataView, not a typed array. */
@@ -168,6 +173,14 @@ export interface JsonSite {
     readonly node: ts.Node;
 }
 
+/** A promise returned by a direct call to an async function, held natively as `bbl::js::Promise<T>`. */
+export interface PromiseSite {
+    readonly kind: "promise-site";
+    readonly node: ts.Node;
+    readonly function: IrFunction;
+    readonly element: FlowNode;
+}
+
 /** A container whose elements the analysis follows: an array, a map's values, a dictionary's, or a set's. */
 export type ElementSite = ArraySite | MapSite | DictionarySite | SetSite;
 
@@ -215,6 +228,9 @@ export const isDictionarySite = (value: Allocation): value is DictionarySite =>
 export const isJsonSite = (value: Allocation): value is JsonSite =>
     "kind" in value && value.kind === "json-site";
 
+export const isPromiseSite = (value: Allocation): value is PromiseSite =>
+    "kind" in value && value.kind === "promise-site";
+
 export const isElementSite = (value: Allocation): value is ElementSite =>
     isArraySite(value) ||
     isMapSite(value) ||
@@ -227,7 +243,7 @@ export function describeAllocation(value: Allocation): string {
         ? `${value.class ? `class ${value.class.name}` : "object literal"} at ${site(value.site)}`
         : isFunction(value)
           ? `closure ${value.name || "(anonymous)"} at ${site(value.declaration)}`
-          : `${isArraySite(value) ? "array" : isMapSite(value) ? "map" : isSetSite(value) ? "set" : isDictionarySite(value) ? "dictionary" : isJsonSite(value) ? "json" : value.type === DATA_VIEW ? "DataView" : "typed array"} at ${site(value.node)}`;
+          : `${isArraySite(value) ? "array" : isMapSite(value) ? "map" : isSetSite(value) ? "set" : isDictionarySite(value) ? "dictionary" : isJsonSite(value) ? "json" : isPromiseSite(value) ? "promise" : value.type === DATA_VIEW ? "DataView" : "typed array"} at ${site(value.node)}`;
 }
 
 /**

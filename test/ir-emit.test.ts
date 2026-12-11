@@ -2476,3 +2476,86 @@ console.log(
     assert.doesNotMatch(cpp, /bbl::ir::json_parse\(/);
     return expectNodeOutput(t, "native-json-value", cpp, source);
 });
+
+test("keeps held async promises native as bbl::js::Promise<T> and matches Node", (t) => {
+    const source = `interface Item {
+    id: number;
+    tag: string;
+}
+async function makeItem(n: number): Promise<Item> {
+    return { id: n, tag: "v" + n };
+}
+async function loadNum(n: number): Promise<number> {
+    return n * 3;
+}
+function startItem(n: number): Promise<Item> {
+    return makeItem(n);
+}
+async function readItem(q: Promise<Item>): Promise<number> {
+    const item = await q;
+    return item.id;
+}
+async function main(): Promise<void> {
+    const p1 = makeItem(7);
+    const first = await p1;
+    const ps: Promise<Item>[] = [makeItem(1), startItem(2)];
+    let sum = first.id;
+    for (const p of ps) sum += (await p).id;
+    const holder = { pending: makeItem(4) };
+    sum += (await holder.pending).id;
+    sum += await readItem(makeItem(5));
+    let opt: Promise<number> | null = null;
+    if (sum > 0) opt = loadNum(6);
+    if (opt !== null) sum += await opt;
+    console.log(first.tag, sum);
+}
+void main();
+`;
+    const { cpp } = compileIrSource(source, {
+        fileName: "native-held-promises.ts",
+    });
+    assert.match(cpp, /bbl::js::Promise<bbl::js::Ref<native_/);
+    assert.match(cpp, /bbl::js::Promise<double>/);
+    assert.doesNotMatch(cpp, /bbl::ir::promise_object\(f[0-4]_/);
+    assert.doesNotMatch(cpp, /bbl::ir::awaited\(/);
+    return expectNodeOutput(t, "native-held-promises", cpp, source, {
+        settled: true,
+    });
+});
+
+test("keeps closures given to scheduler callbacks native and executes them", (t) => {
+    const source = `const state = { total: 0 };
+queueMicrotask(() => {
+    state.total += 10;
+});
+const bump = (): void => {
+    state.total += 100;
+    console.log(state.total);
+};
+setTimeout(() => {
+    state.total += 1;
+}, 0);
+setTimeout(bump, 0);
+`;
+    const { cpp } = compileIrSource(source, {
+        fileName: "native-scheduler-closures.ts",
+    });
+    assert.match(cpp, /bbl::ir::queue_microtask_callback\(/);
+    assert.match(cpp, /bbl::ir::set_timer_callback\(/);
+    assert.doesNotMatch(cpp, /bbl::ir::Function\(/);
+    return t.test(
+        "generated C++ runs native scheduler callbacks",
+        { skip: !native },
+        () => {
+            runGeneratedProgram(
+                native!,
+                "ir-emit/native-scheduler-closures",
+                cpp,
+                {
+                    expectedOutput: "111\n",
+                    flags: OBSERVE_CONSOLE_FLAGS,
+                },
+            );
+        },
+    );
+});

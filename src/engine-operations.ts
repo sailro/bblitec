@@ -1681,6 +1681,10 @@ export type EngineArgument =
           readonly typedArrayElements?: readonly TypedArrayElement[];
           /** Native engine-handle array element kind this bag argument accepts without boxing. */
           readonly handleListElement?: EngineObjectKind;
+          /** True when `spell` reads the outer argument as a boxed `bbl::ir::Value` instead of by fields. */
+          readonly boxesBag?: true;
+          /** Field names whose values `spell` reads via `.boxed()` rather than natively. */
+          readonly boxedFields?: readonly string[];
           /** Its native form, calling `engine()` only when the bag needs the program's engine. */
           readonly spell: (bag: SpelledField, engine: () => string) => string;
       }
@@ -3226,6 +3230,7 @@ function computeUniformScalarSetter(setter: string): EngineOperation {
 /** A `Sprite2DHandle` argument: its record, as a value. */
 const SPRITE_2D_HANDLE: EngineArgument = {
     kind: "bag",
+    boxesBag: true,
     spell: (handle) =>
         handle.boxed?.() ?? handle.fail("its handle is not held as a value."),
 };
@@ -5395,6 +5400,7 @@ const VEC3_OPERAND = {
     /** The `out` record a `...ToRef` writes, the program's value. */
     out: {
         kind: "bag",
+        boxesBag: true,
         spell: (out) =>
             out.boxed?.() ??
             out.fail("A Vec3 operation's out is not held as a value here."),
@@ -5684,6 +5690,7 @@ function audioOptionsBag(
 function soundSourceArg(): EngineArgument {
     return {
         kind: "bag",
+        boxesBag: true,
         spell: (source) => {
             const variant =
                 "std::variant<std::string, bbl::js::Array<std::string>, bbl::js::ArrayBuffer, bbl::pal::AudioBufferHandle, std::shared_ptr<bbl::SoundBuffer>>";
@@ -6827,6 +6834,7 @@ const PHYSICS_PRIVATE_OPERATIONS: Readonly<Record<string, EngineOperation>> = {
                         handle("physics-native-body"),
                         ...call.args.map((shape): EngineArgument => ({
                             kind: "bag",
+                            boxesBag: true,
                             spell: (field) =>
                                 shape === "numbers"
                                     ? havokNumbersCpp(field)
@@ -7335,6 +7343,7 @@ export const ENGINE_OPERATIONS = operations({
             handle("task"),
             {
                 kind: "bag",
+                boxesBag: true,
                 spell: (options) => options.boxed?.() ?? options.cpp,
             },
         ],
@@ -7586,6 +7595,7 @@ export const ENGINE_OPERATIONS = operations({
             },
             {
                 kind: "bag",
+                boxedFields: ["offMeshConnections"],
                 spell: (options) => navMeshBuildParamsFromBag(options),
             },
         ],
@@ -7606,6 +7616,7 @@ export const ENGINE_OPERATIONS = operations({
             handle("navigation"),
             {
                 kind: "bag",
+                boxesBag: true,
                 spell: (sources) => {
                     const boxed =
                         sources.boxed?.() ??
@@ -7617,16 +7628,15 @@ export const ENGINE_OPERATIONS = operations({
             },
             {
                 kind: "bag",
+                boxedFields: ["offMeshConnections"],
                 spell: (options) => {
                     const params = navMeshBuildParamsFromBag(options, true);
-                    const boxed =
-                        options.boxed?.() ?? `bbl::ir::Value(${options.cpp})`;
                     const flag = options.field?.("doNotReverseIndices")
                         ? (options.field("doNotReverseIndices")!.boolean?.() ??
                           `bbl::ir::truthy(${options.field("doNotReverseIndices")!.cpp})`)
                         : options.names !== undefined
                           ? "false"
-                          : `([](const bbl::ir::Value& v) -> bool { bbl::ir::PropertyCache c; const bbl::ir::Value f = bbl::ir::get(v, "doNotReverseIndices", c); const auto* b = f.get_if<bool>(); return b && *b; }(${boxed}))`;
+                          : `([](const bbl::ir::Value& v) -> bool { bbl::ir::PropertyCache c; const bbl::ir::Value f = bbl::ir::get(v, "doNotReverseIndices", c); const auto* b = f.get_if<bool>(); return b && *b; }(${options.boxed?.() ?? `bbl::ir::Value(${options.cpp})`}))`;
                     return `${params}, ${flag}`;
                 },
             },
@@ -8030,6 +8040,7 @@ export const ENGINE_OPERATIONS = operations({
             handle("engine"),
             {
                 kind: "bag",
+                boxedFields: ["path"],
                 spell: (options) => {
                     for (const name of options.names ?? [])
                         if (!TUBE.options.some((option) => option === name))
@@ -8138,7 +8149,7 @@ export const ENGINE_OPERATIONS = operations({
             handle("gpu-picker"),
             { kind: "number", precision: "double" },
             { kind: "number", precision: "double" },
-            { kind: "bag", spell: (bag) => bag.cpp },
+            { kind: "bag", boxesBag: true, spell: (bag) => bag.cpp },
         ],
         required: 3,
         spell: (engine, [picker, x, y, options]) =>
@@ -8527,7 +8538,7 @@ export const ENGINE_OPERATIONS = operations({
         features: ["text:layout"],
         parameters: [
             handle("text-data"),
-            { kind: "bag", spell: textDataUpdateCpp },
+            { kind: "bag", boxesBag: true, spell: textDataUpdateCpp },
         ],
         required: 2,
         spellNoEngine: ([data, update]) =>
@@ -10308,6 +10319,7 @@ export const ENGINE_OPERATIONS = operations({
             },
             {
                 kind: "bag",
+                boxesBag: true,
                 spell: (ranges) =>
                     `([](const bbl::ir::Value& v) -> std::optional<bbl::MeshGeometryRanges> { if (bbl::ir::is_nullish(v)) return std::nullopt; bbl::MeshGeometryRanges out{}; bbl::ir::PropertyCache cv, ci, co, cc; auto read_list = [&](const bbl::ir::Value& list, bbl::js::Array<bbl::MeshGeometryRange>& dst) { if (bbl::ir::is_nullish(list)) return; const auto len = static_cast<std::size_t>(bbl::ir::to_number(bbl::ir::get(list, "length", cc))); for (std::size_t i = 0; i < len; ++i) { const bbl::ir::Value item = bbl::ir::element(list, static_cast<double>(i)); dst.push_back(bbl::MeshGeometryRange{bbl::ir::to_number(bbl::ir::get(item, "offset", co)), bbl::ir::to_number(bbl::ir::get(item, "count", cc))}); } }; read_list(bbl::ir::get(v, "vertices", cv), out.vertices); read_list(bbl::ir::get(v, "indices", ci), out.indices); return out; }(${ranges.boxed?.() ?? `bbl::ir::Value(${ranges.cpp})`}))`,
             },
@@ -10384,6 +10396,7 @@ export const ENGINE_OPERATIONS = operations({
             { kind: "number", precision: "double" },
             {
                 kind: "bag",
+                boxesBag: true,
                 spell: (out) =>
                     out.boxed?.() ??
                     out.fail(
@@ -10616,6 +10629,7 @@ export const ENGINE_OPERATIONS = operations({
             handle("engine"),
             {
                 kind: "bag",
+                boxedFields: ["shape", "path"],
                 spell: (options) => {
                     for (const name of options.names ?? [])
                         if (
@@ -11012,6 +11026,7 @@ export const ENGINE_OPERATIONS = operations({
             handle("mesh"),
             {
                 kind: "bag",
+                boxesBag: true,
                 spell: (buffer) => {
                     const boxed =
                         buffer.boxed?.() ??
@@ -12832,7 +12847,7 @@ export const ENGINE_OPERATIONS = operations({
         features: ["material:parallax-occlusion", "material:standard"],
         parameters: [
             handle("material"),
-            { kind: "bag", spell: parallaxOcclusionPropsCpp },
+            { kind: "bag", boxesBag: true, spell: parallaxOcclusionPropsCpp },
         ],
         required: 2,
         spell: (engine, [material, props]) =>
@@ -12844,7 +12859,7 @@ export const ENGINE_OPERATIONS = operations({
         features: ["material:parallax-occlusion", "material:pbr"],
         parameters: [
             handle("material"),
-            { kind: "bag", spell: parallaxOcclusionPropsCpp },
+            { kind: "bag", boxesBag: true, spell: parallaxOcclusionPropsCpp },
         ],
         required: 2,
         spell: (engine, [material, props]) =>

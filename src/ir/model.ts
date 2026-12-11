@@ -786,6 +786,8 @@ export type IrRepresentation =
     | { readonly kind: "data-view" }
     /** Parsed JSON data storage holds natively (`bbl::js::JsonValue`). */
     | { readonly kind: "json" }
+    /** A native promise settling to `value` (`bbl::js::Promise<T>`). */
+    | { readonly kind: "promise"; readonly value: IrRepresentation }
     /** A typed array storage holds natively, of C++ elements `type`. */
     | {
           readonly kind: "typed-numbers";

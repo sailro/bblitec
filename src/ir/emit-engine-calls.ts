@@ -307,6 +307,7 @@ export function emitEngineCall(
                               value.cpp,
                               walkedMember(value, member.name).parameters
                                   .length > 0,
+                              value.nativeCallback,
                           )
                         : undefined;
                 }),
@@ -321,7 +322,13 @@ export function emitEngineCall(
                     const callback = walkedMember(value, member);
                     if (callback.parameters.length === 0)
                         return {
-                            cpp: `bbl::ir::predicate_callback(${value.cpp})`,
+                            cpp: value.nativeCallback
+                                ? value.nativeCallback({
+                                      params: [],
+                                      args: [],
+                                      result: "boolean",
+                                  })
+                                : `bbl::ir::predicate_callback(${value.cpp})`,
                             event: false,
                         };
                     // The pointer event its member is called with,
@@ -332,8 +339,16 @@ export function emitEngineCall(
                             value.expression.node,
                             eventReaderRefusal(`${name}'s ${member}`),
                         );
+                    const convert = eventRecordCpp(
+                        "pointer",
+                        use,
+                        `${name}'s ${member}`,
+                        (message) => refuse(value.expression.node, message),
+                    );
                     return {
-                        cpp: `bbl::ir::event_predicate<${recordEventCpp("pointer")}>(${value.cpp}, ${eventRecordCpp("pointer", use, `${name}'s ${member}`, (message) => refuse(value.expression.node, message))})`,
+                        cpp: value.nativeCallback
+                            ? `bbl::ir::native_event_predicate<${recordEventCpp("pointer")}>(${value.nativeCallback({ params: [{ type: "bbl::ir::Value", name: "event" }], args: [{ cpp: "event", held: "value" }], result: "boolean" })}, ${convert})`
+                            : `bbl::ir::event_predicate<${recordEventCpp("pointer")}>(${value.cpp}, ${convert})`,
                         event: true,
                     };
                 }),
@@ -365,6 +380,16 @@ export function emitEngineCall(
                     operand.expression.node,
                     `${name}'s callback is not one the engine reach walked.`,
                 );
+            if (operand.nativeCallback) {
+                if (parameter.kind === "callback")
+                    return operand.nativeCallback({ params: [], args: [] });
+                if (parameter.kind === "event-callback")
+                    return `bbl::ir::native_event_callback<${parameter.event}>(${operand.nativeCallback({ params: [{ type: "bbl::ir::Value", name: "event" }], args: [{ cpp: "event", held: "value" }] })}, [](const ${parameter.event}& record) { return ${parameter.value("record")}; })`;
+                return operand.nativeCallback({
+                    params: [{ type: "double", name: "arg0" }],
+                    args: [{ cpp: "arg0", held: "number" }],
+                });
+            }
             const callbackCpp = operand.boxed?.() ?? operand.cpp;
             // The function value the runtime calls later with no argument.
             if (parameter.kind === "callback")
@@ -394,6 +419,7 @@ export function emitEngineCall(
                         member,
                         value.cpp,
                         walkedMember(value, member.name).parameters.length > 0,
+                        value.nativeCallback,
                     ),
                 ),
                 requireEngine,

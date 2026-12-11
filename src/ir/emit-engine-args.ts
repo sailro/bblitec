@@ -47,6 +47,7 @@ import {
     type GenerationValue,
 } from "./engine.js";
 import type { EventProgram } from "./event-records.js";
+import type { NativeCallbackSpec } from "./intrinsics.js";
 import type {
     IrBinaryOperator,
     IrExpression,
@@ -353,6 +354,8 @@ export interface EngineOperand {
     readonly asHandle?: (kind: EngineObjectKind) => string;
     /** As `asHandle`, undefined the handle that names none (`T | undefined`). */
     readonly asOptionalHandle?: (kind: EngineObjectKind) => string;
+    /** Wraps a native closure operand (`heldClosure`) as a C++ callback without `bbl::ir::Function` boxing. */
+    readonly nativeCallback?: (spec: NativeCallbackSpec) => string;
 }
 
 /**
@@ -771,7 +774,7 @@ export function spellArgument(
             const lanes = colorLanes(generationValue(operand.expression));
             if (lanes)
                 return `bbl::Color4{${lanes.map(floatLiteral).join(", ")}}`;
-            // An `{ r, g, b, a }` literal whose lanes the run computes,
+            // An `{ r, g, b, a }` literal or native struct whose lanes the run computes,
             // each read once, in its source order; else a runtime colour object.
             const names = [...(objectFields(operand.expression)?.keys() ?? [])];
             const fields = names.map((name) => operand.field?.(name));
@@ -782,6 +785,18 @@ export function spellArgument(
                             `static_cast<float>(${field!.asNumber?.() ?? field!.cpp})`,
                     )
                     .join(", ")}}`;
+            if (operand.record) {
+                const recordFields = ["r", "g", "b", "a"].map((name) =>
+                    operand.record!.field(name),
+                );
+                if (recordFields.every((field) => field !== undefined))
+                    return `bbl::Color4{${recordFields
+                        .map(
+                            (field) =>
+                                `static_cast<float>(${field.asNumber?.() ?? field.cpp})`,
+                        )
+                        .join(", ")}}`;
+            }
             if (operand.boxed) return `bbl::ir::color4_of(${operand.boxed()})`;
             return refuse(
                 node,
@@ -834,7 +849,65 @@ export function spellArgument(
                 node,
                 `${operation}'s options bag is spelled at its operation's call only.`,
             );
-        case "typed-bag":
+        case "typed-bag": {
+            const fieldReader = operand.field ?? operand.record?.field;
+            if (
+                fieldReader &&
+                parameter.fields.every(
+                    (f) =>
+                        typeof f.kind === "string" || f.kind.kind === "handle",
+                )
+            ) {
+                const stores: string[] = [];
+                let allNative = true;
+                for (const field of parameter.fields) {
+                    const f = fieldReader(field.ts);
+                    if (!f || generationValue(f.expression) === undefined)
+                        continue;
+                    const target = `o.${field.cpp}`;
+                    let assign: string | undefined;
+                    if (field.kind === "bool")
+                        assign = `${target} = ${f.asBoolean?.() ?? `bbl::ir::truthy(${f.cpp})`};`;
+                    else if (field.kind === "number")
+                        assign = `${target} = ${f.asNumber?.() ?? f.cpp};`;
+                    else if (field.kind === "string")
+                        assign = `${target} = ${f.text?.() ?? f.cpp};`;
+                    else if (field.kind === "vec3")
+                        assign = `${target} = ${spellArgument({ kind: "vec3", precision: "double" }, f, operation)};`;
+                    else if (field.kind === "vec4") {
+                        const lanes = runtimeLanes(
+                            f,
+                            4,
+                            ["x", "y", "z", "w"],
+                            operation,
+                        );
+                        if (lanes)
+                            assign = `${target} = bbl::Vec4d{${lanes.join(", ")}};`;
+                    } else if (
+                        typeof field.kind === "object" &&
+                        field.kind.kind === "handle"
+                    ) {
+                        const handleExpr =
+                            f.handle === field.kind.handle
+                                ? f.cpp
+                                : f.asHandle?.(field.kind.handle);
+                        if (handleExpr) assign = `${target} = ${handleExpr};`;
+                    }
+                    if (!assign) {
+                        allNative = false;
+                        break;
+                    }
+                    if (field.presentFlag)
+                        assign = `${assign} o.${field.presentFlag} = true;`;
+                    stores.push(assign);
+                }
+                if (allNative) {
+                    const returnType = parameter.nullable
+                        ? `bbl::js::Nullable<${parameter.struct}>`
+                        : parameter.struct;
+                    return `[&]() -> ${returnType} { ${parameter.struct} o{}; ${stores.join(" ")} return o; }()`;
+                }
+            }
             return typedBagCpp(
                 operand.boxed?.() ??
                     refuse(
@@ -843,6 +916,7 @@ export function spellArgument(
                     ),
                 parameter,
             );
+        }
         case "typed-array":
             // A typed array of another class, or a list, which an
             // `ArrayLike` parameter of the pin also takes, is not spelled;
@@ -897,10 +971,22 @@ export function bagCallbackCpp(
     member: BagCallback,
     fn: string,
     declared: boolean,
+    nativeCallback?: (spec: NativeCallbackSpec) => string,
 ): string {
     const names = member.natives.map((_, index) => `argument${index}`);
     const argument =
         declared && member.argument ? member.argument(names) : undefined;
+    if (nativeCallback)
+        return nativeCallback({
+            params: member.natives.map((type, index) => ({
+                type,
+                name: names[index]!,
+            })),
+            args:
+                argument === undefined
+                    ? []
+                    : [{ cpp: argument, held: "value" }],
+        });
     const parameters = member.natives.map((type, index) =>
         argument === undefined ? type : `${type} ${names[index]}`,
     );

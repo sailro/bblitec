@@ -38,6 +38,7 @@ import {
     isJsonSite,
     isLayout,
     isMapSite,
+    isPromiseSite,
     isSetSite,
     mapIteration,
     objectEntriesOf,
@@ -47,6 +48,7 @@ import {
     type DictionarySite,
     type JsonSite,
     type MapSite,
+    type PromiseSite,
     type SetSite,
     type TypedSite,
 } from "./storage-types.js";
@@ -114,13 +116,17 @@ function memo<K, V>(map: Map<K, V>, key: K, make: () => V): V {
  * native promise of what it returns, which each `await` of its call reads
  * (`IrStorage.settled`).
  */
-function awaitedOnlyFunctions(
+function nativeAsyncCandidates(
     program: IrProgram,
     checker: ts.TypeChecker,
-): ReadonlySet<IrFunction> {
+): {
+    readonly awaitedOnly: ReadonlySet<IrFunction>;
+    readonly nativeAsync: ReadonlySet<IrFunction>;
+} {
     const awaited = new Set<IrExpression>();
     const called: [IrExpression & { kind: "call" }, IrFunction][] = [];
-    const held = new Set<IrFunction>();
+    const closureHeld = new Set<IrFunction>();
+    const heldAsValue = new Set<IrFunction>();
     const returnsPromise = new Set<IrFunction>();
     const thenable = (type: ts.Type): boolean =>
         (type.isUnion() ? type.types : [type]).some(
@@ -186,24 +192,27 @@ function awaitedOnlyFunctions(
     for (const closure of closures) {
         const local = staticClosures.get(closure);
         if (!local || read.has(local) || classValues.has(statics.get(local)!))
-            held.add(closure.function);
+            closureHeld.add(closure.function);
     }
-    // A call no `await` takes holds its promise as a value.
-    for (const [call, fn] of called)
-        if (call.optional || !awaited.has(call)) held.add(fn);
-    return new Set(
-        program.functions.filter(
-            (fn) =>
-                fn.async &&
-                !fn.generator &&
-                !fn.owner &&
-                (ts.isFunctionDeclaration(fn.declaration) ||
-                    (ts.isMethodDeclaration(fn.declaration) &&
-                        isStaticMember(fn.declaration))) &&
-                !held.has(fn) &&
-                !returnsPromise.has(fn),
-        ),
+    // An optional call or a call no `await` takes directly.
+    for (const [call, fn] of called) {
+        if (call.optional) closureHeld.add(fn);
+        if (call.optional || !awaited.has(call)) heldAsValue.add(fn);
+    }
+    const eligible = (fn: IrFunction): boolean =>
+        fn.async &&
+        !fn.generator &&
+        !fn.owner &&
+        (ts.isFunctionDeclaration(fn.declaration) ||
+            (ts.isMethodDeclaration(fn.declaration) &&
+                isStaticMember(fn.declaration))) &&
+        !closureHeld.has(fn) &&
+        !returnsPromise.has(fn);
+    const nativeAsync = new Set(program.functions.filter(eligible));
+    const awaitedOnly = new Set(
+        [...nativeAsync].filter((fn) => !heldAsValue.has(fn)),
     );
+    return { awaitedOnly, nativeAsync };
 }
 
 /**
@@ -486,6 +495,7 @@ function lenientNumberReads(
 /** The solved inclusion-based flow graph and whole-program pre-scans. */
 export interface StorageFlowResult {
     readonly awaitedOnly: ReadonlySet<IrFunction>;
+    readonly nativeAsync: ReadonlySet<IrFunction>;
     readonly entryLoops: ReadonlyMap<IrLocal, IrExpression>;
     readonly tested: ReadonlySet<object>;
     readonly numericOperands: ReadonlySet<IrExpression>;
@@ -499,6 +509,7 @@ export interface StorageFlowResult {
     readonly setSites: ReadonlyMap<ts.Node, SetSite>;
     readonly mapSites: ReadonlyMap<ts.Node, MapSite>;
     readonly jsonSites: ReadonlyMap<ts.Node, JsonSite>;
+    readonly promiseSites: ReadonlyMap<ts.Node, PromiseSite>;
     readonly slotStores: ReadonlyMap<
         FlowNode,
         readonly (IrExpression | undefined)[]
@@ -525,7 +536,10 @@ export function buildStorageFlow(
     program: IrProgram,
     checker: ts.TypeChecker,
 ): StorageFlowResult {
-    const awaitedOnly = awaitedOnlyFunctions(program, checker);
+    const { awaitedOnly, nativeAsync } = nativeAsyncCandidates(
+        program,
+        checker,
+    );
     const entryLoops = mapEntryLoops(program);
     /** What only a test reads (`testedValues`): it holds nothing together. */
     const tested = testedValues(program);
@@ -721,6 +735,15 @@ export function buildStorageFlow(
         return memo(jsonSites, at, () => ({
             kind: "json-site",
             node: at,
+        }));
+    };
+    const promiseSites = new Map<ts.Node, PromiseSite>();
+    const promiseSite = (at: ts.Node, fn: IrFunction): PromiseSite => {
+        return memo(promiseSites, at, () => ({
+            kind: "promise-site",
+            node: at,
+            function: fn,
+            element: new FlowNode(),
         }));
     };
 
@@ -1224,7 +1247,12 @@ export function buildStorageFlow(
                 for (const part of value.values) expression(part, fn);
                 break;
             case "await": {
-                flow(expression(value.value, fn), result);
+                const awaitedValue = expression(value.value, fn);
+                rule(awaitedValue, (allocation) => {
+                    if (isPromiseSite(allocation))
+                        flow(allocation.element, result);
+                    else add(result, allocation);
+                });
                 const awaited = unview(value.value);
                 if (
                     awaited.kind === "call" &&
@@ -1257,6 +1285,23 @@ export function buildStorageFlow(
     ): void {
         switch (target.kind) {
             case "function":
+                if (
+                    target.function.async &&
+                    nativeAsync.has(target.function) &&
+                    at.kind === "call" &&
+                    !at.optional
+                ) {
+                    const site = promiseSite(at.node, target.function);
+                    call(
+                        target.function,
+                        args,
+                        new FlowNode(),
+                        target.receiver && expression(target.receiver, fn),
+                    );
+                    flow(returned(target.function), site.element);
+                    add(result, site);
+                    return;
+                }
                 call(
                     target.function,
                     args,
@@ -1731,6 +1776,7 @@ export function buildStorageFlow(
 
     return {
         awaitedOnly,
+        nativeAsync,
         entryLoops,
         tested,
         numericOperands,
@@ -1744,6 +1790,7 @@ export function buildStorageFlow(
         setSites,
         mapSites,
         jsonSites,
+        promiseSites,
         slotStores,
         reshaped,
         spreads,
