@@ -295,19 +295,17 @@ main().catch(console.error);
     });
     assert.match(
         cpp,
-        /\[&\]\(auto (\w+)\) -> [^{]*\{ if \(!bbl::ir::is_nullish\(\1\)\) return [^;]*; return [^;]*; \}\([^;]*co_await /,
+        /\b(\w+) = \(co_await bbl::ir::awaited\([^)]+\)\);\s*[\r\n]+\s*\[\[maybe_unused\]\] [^\n]*\[&\]\(\) -> [^{]*\{ const auto& (\w+) = \1; if \(!bbl::ir::is_nullish\(\2\)\) return \2; return [^;]*; \}\(\);/,
     );
-    // An await past the first operand would suspend inside the lambda.
-    assert.throws(
-        () =>
-            compileIrSource(
-                source(
-                    "(Math.random() > 2 ? undefined : [1]) ?? (await pending) ?? []",
-                ),
-                { fileName: "await-logical.ts" },
-            ),
-        /`&&`\/`\|\|`\/`\?\?` past its first operand/,
-    );
+    // An await past the first operand is hoisted into a coroutine branch rather than inside a lambda.
+    const chained = compileIrSource(
+        source(
+            "(Math.random() > 2 ? undefined : [1]) ?? (await pending) ?? []",
+        ),
+        { fileName: "await-logical.ts" },
+    ).cpp;
+    assert.match(chained, /co_await bbl::ir::awaited\(/);
+    assert.doesNotMatch(chained, /\[&\]\([^)]*\)[^{]*\{[^}]*co_await /);
 });
 
 test("private names stay out of keys and JSON, and check the objects they are read on", (t) => {
@@ -1687,8 +1685,8 @@ test("a store to a library global's member that no stage consumed refuses at its
             "A store to the library's 'Math.random' is not spelled yet.",
         ],
         [
-            "globalThis.fetch = () => Promise.reject(new Error('x'));",
-            "A store to the library's 'globalThis.fetch' is not spelled yet.",
+            "JSON.parse = () => ({});",
+            "A store to the library's 'JSON.parse' is not spelled yet.",
         ],
     ] as const)
         assert.throws(
@@ -1733,7 +1731,7 @@ wait();
 `,
         "A generator's return value (its done result's value) is not spelled yet.",
         2,
-        55,
+        63,
     );
 });
 
@@ -1943,25 +1941,18 @@ void asyncCheck(false, Promise.resolve("ok"));
     assert.match(cpp, /"co_await fallback"/);
     assert.match(cpp, /"co_await async-member"/);
 
-    // A real `await` inside an immediate lambda body still refuses at the await's line.
-    assert.throws(
-        () =>
-            compileIrSource(
-                `async function bad(p: Promise<number>): Promise<unknown> {
+    // A real `await` inside an object spread is hoisted before the spread lambda.
+    const spread = compileIrSource(
+        `async function spreadAwait(p: Promise<number>): Promise<unknown> {
     const base = { x: 1 };
     return { ...base, y: await p };
 }
-void bad(Promise.resolve(1));
+void spreadAwait(Promise.resolve(1));
 `,
-                { fileName: "await-in-spread.ts" },
-            ),
-        (error: unknown) =>
-            error instanceof CompileError &&
-            error.detail.includes(
-                "An await inside an expression spelled as a lambda",
-            ) &&
-            error.line === 3,
-    );
+        { fileName: "await-in-spread.ts" },
+    ).cpp;
+    assert.match(spread, /co_await bbl::ir::awaited\(/);
+    assert.doesNotMatch(spread, /\[&\]\([^)]*\)[^{]*\{[^}]*co_await /);
 });
 
 test("carries expression precedence cleanly into conditions, logical ops, and comparisons", (t) => {
