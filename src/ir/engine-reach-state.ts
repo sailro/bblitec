@@ -407,6 +407,7 @@ export interface PreparedCallEntry {
     readonly key: PreparedKey;
     readonly features?: readonly Feature[];
     readonly textureStorage?: PreparedTextureStorage;
+    readonly engineless?: true;
     readonly spell: PreparedCall;
 }
 
@@ -422,9 +423,9 @@ export function preparedCall(
 /** Spells a prepared argument entry over `engine`. */
 export function spellPrepared(
     entry: PreparedSpellingEntry,
-    engine: string,
+    engine: () => string,
 ): string {
-    return typeof entry === "string" ? entry : entry.spell(engine);
+    return typeof entry === "string" ? entry : entry.spell(engine());
 }
 
 /**

@@ -166,6 +166,7 @@ import {
     shaderStoredTextureCpp,
     shaderUniformSlotWriteCpp,
     type SpelledField,
+    spellEngineOperation,
     spelledNumber,
     spriteCustomShaderOptionRefusal,
     ssrCompositeOutputTargetCpp,
@@ -4180,7 +4181,7 @@ export function localCubemapCall(
         plan,
         failAt(call.node),
     );
-    const spell = engineOperation(name)!.spell;
+    const op = engineOperation(name)!;
     state.preparedCalls.set(
         call,
         preparedCall(
@@ -4211,7 +4212,10 @@ export function localCubemapCall(
                         )
                     })`;
                 });
-                return spell(engine, [at(0).cpp, packet(states)]);
+                return spellEngineOperation(op, engine, [
+                    at(0).cpp,
+                    packet(states),
+                ]);
             },
         ),
     );
@@ -4237,10 +4241,11 @@ function holdEnvironment(
         preparedCall(
             preparedKey("loadEnvironment-held", environment.initializer),
             (engine, [scene]) => {
-                const load = ENGINE_OPERATIONS.loadEnvironment.spell(engine, [
-                    "scene",
-                    environment.initializer,
-                ]);
+                const load = spellEngineOperation(
+                    ENGINE_OPERATIONS.loadEnvironment,
+                    engine,
+                    ["scene", environment.initializer],
+                );
                 return `[&](auto&& scene) { return bbl::ir::hold_environment(scene, ${load}); }(${
                     scene?.cpp ??
                     refuse(
@@ -4462,7 +4467,7 @@ export function customShaderOption(
                     ? (at(1).field?.("customShader")?.cpp ??
                       unknown("customShader"))
                     : undefined;
-                return operation.spell(engine, [
+                return spellEngineOperation(operation, engine, [
                     at(0).cpp,
                     built.cpp(value, field),
                 ]);

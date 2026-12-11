@@ -1201,12 +1201,9 @@ inline void add_render_task_mesh_options(Engine& engine, TaskHandle task, MeshHa
 
 template <typename WriteFn>
 inline void write_camera_limits_value(const Value& limits, WriteFn&& write_fn) {
-    static constexpr std::array<const char*, 6> names = {
-        "lowerAlphaLimit", "upperAlphaLimit",  "lowerBetaLimit",
-        "upperBetaLimit",  "lowerRadiusLimit", "upperRadiusLimit",
-    };
+    constexpr const auto& names = bbl::shared::kCameraLimitProperties;
     unsigned int present = 0;
-    std::array<std::optional<double>, 6> values{};
+    std::array<std::optional<double>, names.size()> values{};
     if (!is_nullish(limits)) {
         for (std::size_t i = 0; i < names.size(); ++i) {
             if (has_property(limits, Value(std::string(names[i])))) {

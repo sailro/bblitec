@@ -12803,7 +12803,7 @@ void main();
         /bbl::pal::load_realm_file_texture\([^;]*bbl::js::object_url_image\([^;]*bbl::TextureAddressMode::repeat[^;]*, false, (?!true|false)[^,]+, false\)/,
         /bbl::set_standard_diffuse_texture\(/,
         // The conditional's await is a statement's, before the call.
-        /\w+_awaited = \(?co_await /,
+        /\w+___await_\d+ = \(?co_await /,
     ])
         assert.match(cpp, pattern);
     for (const feature of [
@@ -15855,7 +15855,7 @@ test("loads, updates and colours a procedural sky from options held at run time"
         cpp,
         /bbl::ir::promise_boxed\(bbl::load_procedural_sky_environment\(/,
     );
-    assert.match(cpp, /bbl::ProceduralSkyOptions result;/);
+    assert.match(cpp, /bbl::ProceduralSkyOptions \w+\{\};/);
     assert.match(cpp, /bbl::compute_procedural_sky_sun_color\(/);
     assert.match(
         cpp,

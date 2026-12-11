@@ -209,7 +209,6 @@ import { toneMappingExportNames } from "../pinned-tone-mapping.js";
 import { startContinuationHead } from "../compiler/engine-lifecycle.js";
 import { renderTaskTargetsCpp } from "../engine-operations.js";
 import {
-    NO_ENGINE_CPP,
     type EngineEmission,
     type EngineOperand,
     type EngineSpelled,
@@ -295,7 +294,7 @@ export interface EngineProgram {
         | undefined;
     /** The native functions its operations reached, defined at namespace scope. */
     readonly native: NativeDefinitions;
-    readonly emission: (engine: string) => EngineEmission;
+    readonly emission: (engine: string | undefined) => EngineEmission;
     /** What runs once the engine is created (`EngineReach.engineCreated`): its host page's markup, its surface bound. */
     readonly engineCreated: readonly string[];
     /** Whether the engine's surface is a canvas element of its host page (`EngineReach.pageSurface`). */
@@ -315,6 +314,8 @@ export interface EngineProgram {
         readonly head: string;
         /** The program's code before its own: the scene registration wrapper. */
         readonly scene: string;
+        /** Forward declaration for `bblscene::bbl_register_scene` when an engine scene is registered. */
+        readonly sceneRegistrationPrototype?: string;
         /** Inline material-plugin helper functions shared across translation units. */
         readonly materialFunctions?: string;
         /**
@@ -1002,7 +1003,11 @@ class ProgramEmitter {
     private readonly nativeStructs: ReadonlyMap<number, IrNativeStruct>;
     /** The readers of the native records read by index (`recordRead`), by struct. */
     private readonly recordReaders = new Map<number, string>();
-    private readonly shapeDefinitions: string[] = [];
+    private readonly shapeDefinitions: {
+        readonly name: string;
+        readonly proto: string;
+        readonly body: string;
+    }[] = [];
     /** The shapes direct field access checks a class's instances against (`fieldSlot`). */
     private readonly classShapes = new Map<IrClass, string>();
     /**
@@ -1032,7 +1037,10 @@ class ProgramEmitter {
     /** The string locals read through their code units (`findStringIndexes`). */
     private readonly stringIndexes = new Set<IrLocal>();
     /** The inline caches of the property and method access sites. */
-    private readonly caches: string[] = [];
+    private readonly caches: {
+        readonly name: string;
+        readonly decl: string;
+    }[] = [];
     /** The library globals read as values, each one namespace-scope function. */
     private readonly globalValues = new Map<string, string>();
     /** The classes' private names, each a `bbl::ir::PrivateName`; a method read as a value has a `bbl::ir::Method` too. */
@@ -1040,7 +1048,10 @@ class ProgramEmitter {
     private readonly privateMethodValues = new Set<IrPrivateName>();
     /** The stores that define a private field: its class's constructor's (a static one's declaration's) first. */
     private readonly privateDefinitions = new Set<IrPlace>();
-    private readonly globalDefinitions: string[] = [];
+    private readonly globalDefinitions: {
+        readonly name: string;
+        readonly decl: string;
+    }[] = [];
     /** Whether the program defines accessors: a property read may then run a getter. */
     private readonly accessorsDefined: boolean;
     /** The names the program's accessors run for (`accessorNames`). */
@@ -1054,7 +1065,10 @@ class ProgramEmitter {
     private readonly refused = new Set<IrFunction | IrClass | IrLocal>();
 
     /** The engine spelling of an engine program, over its engine's local. */
-    private readonly engineSpellings = new Map<string, EngineEmission>();
+    private readonly engineSpellings = new Map<
+        string | undefined,
+        EngineEmission
+    >();
     /** Whether the engine's local is declared at the point emission spells. */
     private engineDeclared = false;
     /** The blocks emission is inside, innermost last (`block`). */
@@ -1085,11 +1099,13 @@ class ProgramEmitter {
                 if (name === undefined) {
                     name = `shape_${layout.id}`;
                     shapesByKeys.set(keys, name);
-                    this.shapeDefinitions.push(
+                    this.shapeDefinitions.push({
+                        name,
+                        proto: `const bbl::ir::Shape& ${name}();`,
                         // A function-local static: built at its first use,
                         // where an allocation failure is the caller's.
-                        `inline const bbl::ir::Shape& ${name}() { static const bbl::ir::Shape& shape = bbl::ir::Shape::literal({${keys}}); return shape; }`,
-                    );
+                        body: `const bbl::ir::Shape& ${name}() { static const bbl::ir::Shape& shape = bbl::ir::Shape::literal({${keys}}); return shape; }`,
+                    });
                 }
                 this.shapeNames.set(layout, name);
             }
@@ -1225,6 +1241,8 @@ class ProgramEmitter {
         const emptyTemplates = (): ReadonlySet<string> => new Set();
         const zeroTemplateWeight = (): number => 0;
         const moduleParts = [...moduleGroups].map(([key, group]) => {
+            // Fast-path: each identifier token consumes >= 1 char, so totalChars < unitMaximumWeight
+            // guarantees the scanned token weight is below the split threshold.
             const totalChars = group.pieces.reduce(
                 (sum, p) => sum + p.lines.reduce((s, l) => s + l.length + 1, 0),
                 0,
@@ -1267,28 +1285,91 @@ class ProgramEmitter {
                 (header) => `#include <bblite/${header}>`,
             ),
         ];
-        const forwardDecls = [
-            ...functions.flatMap((fn) =>
-                this.lines(fn, () => [
-                    `${this.storage.settled(fn) ? this.coroutineHead(fn) : this.functionHead(fn)};`,
-                    ...(this.storage.closedMethodClosure(fn)
-                        ? [
-                              `inline constexpr char ${this.functionNames.get(fn)!}_tag = 0;`,
-                          ]
-                        : []),
-                ]),
-            ),
-            ...classes.flatMap((cls) =>
-                this.lines(cls, () => [
-                    `${this.constructorHead(cls)};`,
-                    ...(this.nativeClass(cls) === undefined
-                        ? [
-                              `bbl::ir::Value ${this.constructorNames.get(cls)!}_new(bbl::js::Array<bbl::ir::Value> arguments);`,
-                          ]
-                        : []),
-                ]),
-            ),
-        ];
+        const forwardDeclEntries: {
+            readonly names: readonly string[];
+            readonly text: string;
+        }[] = [];
+        for (const fn of functions) {
+            const settled = this.storage.settled(fn);
+            const tagged = this.storage.closedMethodClosure(fn);
+            const fnName = this.functionNames.get(fn)!;
+            const lines = this.lines(fn, () => [
+                `${settled ? this.coroutineHead(fn) : this.functionHead(fn)};`,
+                ...(tagged ? [`inline constexpr char ${fnName}_tag = 0;`] : []),
+            ]);
+            if (lines.length > 0) {
+                forwardDeclEntries.push({
+                    names: [
+                        settled ? `${fnName}_async` : fnName,
+                        ...(tagged ? [`${fnName}_tag`] : []),
+                    ],
+                    text: lines.join("\n"),
+                });
+            }
+        }
+        for (const cls of classes) {
+            const ctorName = this.constructorNames.get(cls)!;
+            const lines = this.lines(cls, () => [
+                `${this.constructorHead(cls)};`,
+            ]);
+            if (lines.length > 0) {
+                forwardDeclEntries.push({
+                    names: [ctorName],
+                    text: lines.join("\n"),
+                });
+                if (this.nativeClass(cls) === undefined) {
+                    forwardDeclEntries.push({
+                        names: [`${ctorName}_new`],
+                        text: `bbl::ir::Value ${ctorName}_new(bbl::js::Array<bbl::ir::Value> arguments);`,
+                    });
+                }
+            }
+        }
+        const globalEntries = (): {
+            readonly name: string;
+            readonly externDecl: string;
+            readonly sharedDef: string;
+            readonly standaloneDef: string;
+        }[] => {
+            const entries: {
+                readonly name: string;
+                readonly externDecl: string;
+                readonly sharedDef: string;
+                readonly standaloneDef: string;
+            }[] = [];
+            for (const local of this.globals) {
+                this.lines(local, () => {
+                    const stored = this.storedType(
+                        this.storage.representation(local),
+                    );
+                    const type = this.statics.has(local)
+                        ? stored
+                        : `bbl::ir::Binding<${stored}>`;
+                    const name = this.localBaseName(local);
+                    if (this.lazyGlobal(local)) {
+                        const body = `${type}& ${name}() { struct Slot { ${type} value{}; }; return bbl::js::realm_scratch<Slot>().value; }`;
+                        entries.push({
+                            name,
+                            externDecl: `${type}& ${name}();`,
+                            sharedDef: body,
+                            standaloneDef: `inline ${body}`,
+                        });
+                    } else {
+                        const def = this.statics.has(local)
+                            ? `thread_local ${type} ${name}{};`
+                            : `thread_local ${type} ${name};`;
+                        entries.push({
+                            name,
+                            externDecl: `extern thread_local ${type} ${name};`,
+                            sharedDef: def,
+                            standaloneDef: def,
+                        });
+                    }
+                    return [];
+                });
+            }
+            return entries;
+        };
         const classDefs = [
             // A native class has no table: its methods are called directly.
             ...dynamicClasses.flatMap((cls) =>
@@ -1311,37 +1392,20 @@ class ProgramEmitter {
                     : []),
                 "namespace bbl_program {",
                 "",
-                ...this.shapeDefinitions,
+                ...this.shapeDefinitions.map((s) => `inline ${s.body}`),
                 ...this.nativeStructDefinitions(),
                 ...this.recordReaders.values(),
-                ...[...this.globals].flatMap((local) =>
-                    this.lines(local, () => {
-                        const stored = this.storedType(
-                            this.storage.representation(local),
-                        );
-                        const type = this.statics.has(local)
-                            ? stored
-                            : `bbl::ir::Binding<${stored}>`;
-                        const name = this.localBaseName(local);
-                        return [
-                            this.lazyGlobal(local)
-                                ? `inline ${type}& ${name}() { struct Slot { ${type} value{}; }; return bbl::js::realm_scratch<Slot>().value; }`
-                                : this.statics.has(local)
-                                  ? `thread_local ${type} ${name}{};`
-                                  : `thread_local ${type} ${name};`,
-                        ];
-                    }),
-                ),
+                ...globalEntries().map((g) => g.standaloneDef),
                 ...(this.engineProgram?.facts.engineLocal
                     ? [
                           `thread_local bbl::StoredEngine ${STORED_ENGINE_HANDLE_CPP};`,
                       ]
                     : []),
-                ...this.caches,
-                ...this.globalDefinitions,
+                ...this.caches.map((c) => c.decl),
+                ...this.globalDefinitions.map((g) => g.decl),
                 ...(this.engineProgram?.native.cpp() ?? []),
                 "",
-                ...forwardDecls,
+                ...forwardDeclEntries.map((entry) => entry.text),
                 "",
                 ...classDefs,
                 ...allUnits.flatMap((u) => u.lines),
@@ -1411,11 +1475,9 @@ class ProgramEmitter {
                     sharedCacheNames.add(m[0]);
             }
         };
-        collectCaches(this.globalDefinitions);
+        collectCaches(this.globalDefinitions.map((g) => g.decl));
         collectCaches(classDefs);
         collectCaches(this.engineProgram?.native.bodies() ?? []);
-        const cacheNameOf = (decl: string): string | undefined =>
-            decl.match(/\b(cache_\d+)\b/)?.[1];
 
         const unitLocalCaches = (
             units: readonly {
@@ -1427,16 +1489,15 @@ class ProgramEmitter {
             const names: string[] = [];
             for (const u of units) {
                 for (let ci = u.cacheStart; ci < u.cacheEnd; ci++) {
-                    const decl = this.caches[ci]!;
-                    const cname = cacheNameOf(decl);
-                    if (!cname || !sharedCacheNames.has(cname)) {
+                    const { name, decl } = this.caches[ci]!;
+                    if (!sharedCacheNames.has(name)) {
                         decls.push(
                             decl.replace(
                                 /^thread_local /,
                                 "static thread_local ",
                             ),
                         );
-                        if (cname) names.push(cname);
+                        names.push(name);
                     }
                 }
             }
@@ -1573,7 +1634,7 @@ class ProgramEmitter {
                 }
                 flushChunk();
                 // Re-scan caches that entry statements may have emitted inside shared definitions.
-                collectCaches(this.globalDefinitions);
+                collectCaches(this.globalDefinitions.map((g) => g.decl));
                 collectCaches(this.engineProgram?.native.bodies() ?? []);
                 for (let k = 0; k < chunks.length; k++) {
                     const chunk = chunks[k]!;
@@ -1637,17 +1698,16 @@ class ProgramEmitter {
             cacheEnd: this.caches.length,
         };
         // Re-scan caches that `entryDefinition` may have emitted inside shared definitions.
-        collectCaches(this.globalDefinitions);
+        collectCaches(this.globalDefinitions.map((g) => g.decl));
         const sharedCacheDecls: {
             readonly name: string;
             readonly decl: string;
         }[] = [];
         const sharedCacheResets: string[] = [];
-        for (const decl of this.caches) {
-            const cname = cacheNameOf(decl);
-            if (cname && sharedCacheNames.has(cname)) {
-                sharedCacheDecls.push({ name: cname, decl: `inline ${decl}` });
-                sharedCacheResets.push(`${cname} = {};`);
+        for (const { name, decl } of this.caches) {
+            if (sharedCacheNames.has(name)) {
+                sharedCacheDecls.push({ name, decl: `inline ${decl}` });
+                sharedCacheResets.push(`${name} = {};`);
             }
         }
 
@@ -1671,49 +1731,17 @@ class ProgramEmitter {
         };
 
         // Phases 0, 1, 2: native structs (forward decl, body, gc_trace).
-        const nativeStructsList = [...this.nativeStructs.values()];
-        for (const struct of nativeStructsList) {
-            const sname = `native_${struct.id}`;
-            addDecl(0, [sname], `struct ${sname};`);
-            const fields = struct.fields.map((field, index) => ({
-                cpp: nativeFieldName(field.name, index),
-                held: this.storedHeld(field.representation),
-            }));
-            const traced = this.tracedFields(struct);
-            addDecl(
-                1,
-                [sname],
-                [
-                    `struct ${sname} {`,
-                    ...fields.map(
-                        (field) =>
-                            `    ${this.heldType(field.held)} ${field.cpp}${nativeHeld(field.held) ? "" : "{}"};`,
-                    ),
-                    ...(traced.length > 0
-                        ? [
-                              "    void gc_trace(const bbl::js::TraceVisitor& visitor) const;",
-                          ]
-                        : []),
-                    "};",
-                ].join("\n"),
-            );
-            if (traced.length > 0) {
-                addDecl(
-                    2,
-                    [sname],
-                    `inline void ${sname}::gc_trace(const bbl::js::TraceVisitor& visitor) const { ${traced.map((field) => `visitor(${field});`).join(" ")} }`,
-                );
-            }
+        for (const piece of this.nativeStructPieces()) {
+            addDecl(0, [piece.name], piece.forward);
+            addDecl(1, [piece.name], piece.body);
+            if (piece.gcTrace) addDecl(2, [piece.name], piece.gcTrace);
         }
 
         // Phase 3: shape prototypes (bodies in `sources/_shared.cpp`).
         const shapeBodies: string[] = [];
-        for (const line of this.shapeDefinitions) {
-            const brace = line.indexOf(" {");
-            const proto = `${line.slice(0, brace).replace(/^inline /, "")};`;
-            const name = proto.match(/\b(shape_\d+)\b/)?.[1];
-            addDecl(3, name ? [name] : [], proto, !name);
-            shapeBodies.push(line.replace(/^inline /, ""));
+        for (const shape of this.shapeDefinitions) {
+            addDecl(3, [shape.name], shape.proto);
+            shapeBodies.push(shape.body);
         }
 
         // Phase 4: record readers.
@@ -1723,29 +1751,9 @@ class ProgramEmitter {
 
         // Phase 5: globals (definitions in `sources/_shared.cpp`).
         const globalBodies: string[] = [];
-        for (const local of this.globals) {
-            const lines = this.lines(local, () => {
-                const stored = this.storedType(
-                    this.storage.representation(local),
-                );
-                const type = this.statics.has(local)
-                    ? stored
-                    : `bbl::ir::Binding<${stored}>`;
-                const name = this.localBaseName(local);
-                if (this.lazyGlobal(local)) {
-                    addDecl(5, [name], `${type}& ${name}();`);
-                    return [
-                        `${type}& ${name}() { struct Slot { ${type} value{}; }; return bbl::js::realm_scratch<Slot>().value; }`,
-                    ];
-                }
-                addDecl(5, [name], `extern thread_local ${type} ${name};`);
-                return [
-                    this.statics.has(local)
-                        ? `thread_local ${type} ${name}{};`
-                        : `thread_local ${type} ${name};`,
-                ];
-            });
-            globalBodies.push(...lines);
+        for (const g of globalEntries()) {
+            addDecl(5, [g.name], g.externDecl);
+            globalBodies.push(g.sharedDef);
         }
         if (this.engineProgram?.facts.engineLocal) {
             addDecl(
@@ -1766,48 +1774,13 @@ class ProgramEmitter {
         }
 
         // Phase 8: function, constructor, and dynamic-thunk forward declarations.
-        for (const fn of functions) {
-            const settled = this.storage.settled(fn);
-            const tagged = this.storage.closedMethodClosure(fn);
-            const fnName = this.functionNames.get(fn)!;
-            const lines = this.lines(fn, () => [
-                `${settled ? this.coroutineHead(fn) : this.functionHead(fn)};`,
-                ...(tagged ? [`inline constexpr char ${fnName}_tag = 0;`] : []),
-            ]);
-            if (lines.length > 0) {
-                addDecl(
-                    8,
-                    [
-                        settled ? `${fnName}_async` : fnName,
-                        ...(tagged ? [`${fnName}_tag`] : []),
-                    ],
-                    lines.join("\n"),
-                );
-            }
-        }
-        for (const cls of classes) {
-            const ctorName = this.constructorNames.get(cls)!;
-            const lines = this.lines(cls, () => [
-                `${this.constructorHead(cls)};`,
-            ]);
-            if (lines.length > 0) {
-                addDecl(8, [ctorName], lines.join("\n"));
-                if (this.nativeClass(cls) === undefined) {
-                    addDecl(
-                        8,
-                        [`${ctorName}_new`],
-                        `bbl::ir::Value ${ctorName}_new(bbl::js::Array<bbl::ir::Value> arguments);`,
-                    );
-                }
-            }
+        for (const entry of forwardDeclEntries) {
+            addDecl(8, entry.names, entry.text);
         }
 
         // Phase 9: inline library-global helpers (`firstUseGlobal`).
-        for (const line of this.globalDefinitions) {
-            const name = line.match(
-                /inline const bbl::ir::Value&\s+(\w+)\s*\(/,
-            )?.[1];
-            addDecl(9, name ? [name] : [], line, !name);
+        for (const global of this.globalDefinitions) {
+            addDecl(9, [global.name], global.decl);
         }
 
         // Phase 10: dynamic class tables (in base-before-derived order), private names, class shapes.
@@ -1918,13 +1891,10 @@ class ProgramEmitter {
             "#pragma once",
             ...headerIncludes,
             "",
-            ...((frame?.scene && frame.scene.includes("bbl_register_scene")) ||
-            (realm &&
-                this.engineProgram?.facts.engine &&
-                this.engineProgram?.facts.engineLocal)
+            ...(frame?.sceneRegistrationPrototype
                 ? [
                       "namespace bblscene {",
-                      "void bbl_register_scene(bbl::Scene& scene);",
+                      frame.sceneRegistrationPrototype,
                       "}  // namespace bblscene",
                       "",
                   ]
@@ -2305,15 +2275,15 @@ class ProgramEmitter {
                 program,
                 program.facts.realm && !program.workers?.namespace
                     ? WINDOW_DOCUMENT_ENGINE_CPP
-                    : NO_ENGINE_CPP,
+                    : undefined,
             );
         return this.engineSpelling(program, this.engineReference(local, scope));
     }
 
-    /** The engine spelling over `engine`, the C++ naming the engine there, made once. */
+    /** The engine spelling over `engine`, the C++ naming the engine there (or `undefined` when engineless), made once. */
     private engineSpelling(
         program: EngineProgram,
-        engine: string,
+        engine: string | undefined,
     ): EngineEmission {
         let spelling = this.engineSpellings.get(engine);
         if (!spelling) {
@@ -4806,7 +4776,10 @@ class ProgramEmitter {
     /** A new inline cache for an access site, declared thread-local at namespace scope. */
     private cache(kind: "PropertyCache" | "MethodCache"): string {
         const name = `cache_${this.caches.length}`;
-        this.caches.push(`thread_local bbl::ir::${kind} ${name};`);
+        this.caches.push({
+            name,
+            decl: `thread_local bbl::ir::${kind} ${name};`,
+        });
         return name;
     }
 
@@ -9298,9 +9271,10 @@ class ProgramEmitter {
         variable: string,
         value: string,
     ): string {
-        this.globalDefinitions.push(
-            `inline const bbl::ir::Value& ${variable}() { struct Slot { bbl::ir::Value value{${value}}; }; return bbl::js::realm_scratch<Slot>().value; }`,
-        );
+        this.globalDefinitions.push({
+            name: variable,
+            decl: `inline const bbl::ir::Value& ${variable}() { struct Slot { bbl::ir::Value value{${value}}; }; return bbl::js::realm_scratch<Slot>().value; }`,
+        });
         const read = `${variable}()`;
         this.globalValues.set(name, read);
         return read;
@@ -9430,18 +9404,24 @@ class ProgramEmitter {
      * The native structs, declared first since their fields reference each
      * other; one whose fields reference others traces them.
      */
-    private nativeStructDefinitions(): string[] {
-        const structs = [...this.nativeStructs.values()];
-        return [
-            ...structs.map((struct) => `struct native_${struct.id};`),
-            ...structs.flatMap((struct) => {
-                const fields = struct.fields.map((field, index) => ({
-                    cpp: nativeFieldName(field.name, index),
-                    held: this.storedHeld(field.representation),
-                }));
-                const traced = this.tracedFields(struct);
-                return [
-                    `struct native_${struct.id} {`,
+    private nativeStructPieces(): {
+        readonly name: string;
+        readonly forward: string;
+        readonly body: string;
+        readonly gcTrace?: string;
+    }[] {
+        return [...this.nativeStructs.values()].map((struct) => {
+            const name = `native_${struct.id}`;
+            const fields = struct.fields.map((field, index) => ({
+                cpp: nativeFieldName(field.name, index),
+                held: this.storedHeld(field.representation),
+            }));
+            const traced = this.tracedFields(struct);
+            return {
+                name,
+                forward: `struct ${name};`,
+                body: [
+                    `struct ${name} {`,
                     // A struct is made value-initialized; a native container
                     // field takes no initializer of its own, which would
                     // need the structs it holds complete here.
@@ -9455,18 +9435,24 @@ class ProgramEmitter {
                           ]
                         : []),
                     "};",
-                ];
-            }),
+                ].join("\n"),
+                ...(traced.length > 0
+                    ? {
+                          gcTrace: `inline void ${name}::gc_trace(const bbl::js::TraceVisitor& visitor) const { ${traced.map((field) => `visitor(${field});`).join(" ")} }`,
+                      }
+                    : {}),
+            };
+        });
+    }
+
+    private nativeStructDefinitions(): string[] {
+        const pieces = this.nativeStructPieces();
+        return [
+            ...pieces.map((p) => p.forward),
+            ...pieces.map((p) => p.body),
             // Traced once every struct is complete: a field's traceability
             // is its struct's.
-            ...structs.flatMap((struct) => {
-                const traced = this.tracedFields(struct);
-                return traced.length > 0
-                    ? [
-                          `inline void native_${struct.id}::gc_trace(const bbl::js::TraceVisitor& visitor) const { ${traced.map((field) => `visitor(${field});`).join(" ")} }`,
-                      ]
-                    : [];
-            }),
+            ...pieces.flatMap((p) => (p.gcTrace ? [p.gcTrace] : [])),
         ];
     }
 

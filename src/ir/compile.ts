@@ -49,7 +49,6 @@ import { uiElementDelete, uiElementRead, uiElementWrite } from "./emit-dom.js";
 import {
     engineEmission,
     NativeDefinitions,
-    NO_ENGINE_CPP,
     type EngineEmission,
     type EngineEmissionOptions,
 } from "./emit-engine.js";
@@ -452,25 +451,6 @@ function engineOriginated(
 ): EngineEmission {
     const emission = engineEmission(options);
     const engine = <T>(run: () => T): T => refusalOrigin("engine", run);
-    const noEngine = options.engine === NO_ENGINE_CPP;
-    const guardEngine = <T>(value: T, site: ts.Node): T => {
-        if (!noEngine || value === undefined || value === null) return value;
-        const hits = (item: unknown): boolean => {
-            if (typeof item === "string") return item.includes(NO_ENGINE_CPP);
-            if (Array.isArray(item)) return item.some(hits);
-            if (typeof item === "object" && item !== null) {
-                const record = item as {
-                    readonly cpp?: unknown;
-                    readonly statements?: unknown;
-                };
-                return hits(record.cpp) || hits(record.statements);
-            }
-            return false;
-        };
-        if (hits(value))
-            refuse(site, "An engine program without createEngine.");
-        return value;
-    };
     // A realm application's document is the window's.
     const documentEngine = options.realm
         ? WINDOW_DOCUMENT_ENGINE_CPP
@@ -478,32 +458,18 @@ function engineOriginated(
     return {
         handleType: (handle) => engine(() => emission.handleType(handle)),
         call: (name, args, node, expression) =>
-            guardEngine(
-                engine(() => emission.call(name, args, node, expression)),
-                node,
-            ),
-        inTest: (object, key) =>
-            guardEngine(
-                engine(() => emission.inTest(object, key)),
-                object.expression.node,
-            ),
+            engine(() => emission.call(name, args, node, expression)),
+        inTest: (object, key) => engine(() => emission.inTest(object, key)),
         read: (object, name, site) =>
-            guardEngine(
-                uiElementRead(
-                    object,
-                    name,
-                    documentEngine,
-                    options.realm,
-                    site.node,
-                    options.location.documentUrl,
-                ) ?? engine(() => emission.read(object, name, site)),
+            uiElementRead(
+                object,
+                name,
+                documentEngine,
+                options.realm,
                 site.node,
-            ),
-        remove: (object, name) =>
-            guardEngine(
-                uiElementDelete(object, name, documentEngine),
-                object.expression.node,
-            ),
+                options.location.documentUrl,
+            ) ?? engine(() => emission.read(object, name, site)),
+        remove: (object, name) => uiElementDelete(object, name, documentEngine),
         write: (object, name, value, site, operator) => {
             const written = uiElementWrite({
                 object,
@@ -518,21 +484,15 @@ function engineOriginated(
                 node: site.node,
                 compound: operator !== undefined,
             });
-            return guardEngine(
-                written === false
-                    ? engine(() =>
-                          emission.write(object, name, value, site, operator),
-                      )
-                    : written,
-                site.node,
-            );
+            return written === false
+                ? engine(() =>
+                      emission.write(object, name, value, site, operator),
+                  )
+                : written;
         },
         vectorComponentRead: (object, vector, component) =>
-            guardEngine(
-                engine(() =>
-                    emission.vectorComponentRead(object, vector, component),
-                ),
-                object.expression.node,
+            engine(() =>
+                emission.vectorComponentRead(object, vector, component),
             ),
         vectorComponentWrite: (
             object,
@@ -542,60 +502,33 @@ function engineOriginated(
             site,
             operator,
         ) =>
-            guardEngine(
-                engine(() =>
-                    emission.vectorComponentWrite(
-                        object,
-                        vector,
-                        component,
-                        value,
-                        site,
-                        operator,
-                    ),
+            engine(() =>
+                emission.vectorComponentWrite(
+                    object,
+                    vector,
+                    component,
+                    value,
+                    site,
+                    operator,
                 ),
-                site.node,
             ),
         vectorSet: (object, vector, args, node) =>
-            guardEngine(
-                engine(() => emission.vectorSet(object, vector, args, node)),
-                node,
-            ),
+            engine(() => emission.vectorSet(object, vector, args, node)),
         colorField: (object, name, kind) =>
-            guardEngine(
-                engine(() => emission.colorField(object, name, kind)),
-                object.expression.node,
-            ),
+            engine(() => emission.colorField(object, name, kind)),
         taskTexture: (object, site) =>
-            guardEngine(
-                engine(() => emission.taskTexture(object, site)),
-                site.node,
-            ),
+            engine(() => emission.taskTexture(object, site)),
         heldTexture: (value) => engine(() => emission.heldTexture(value)),
         nativeParticleStore: (site, value) =>
-            guardEngine(
-                engine(() => emission.nativeParticleStore(site, value)),
-                site.node,
-            ),
+            engine(() => emission.nativeParticleStore(site, value)),
         wholeRead: (site, index) =>
-            guardEngine(
-                engine(() => emission.wholeRead(site, index)),
-                site.node,
-            ),
+            engine(() => emission.wholeRead(site, index)),
         valueMethod: (object, method, args, node) =>
-            guardEngine(
-                engine(() => emission.valueMethod(object, method, args, node)),
-                node,
-            ),
+            engine(() => emission.valueMethod(object, method, args, node)),
         partsTexture: (part, node) =>
-            guardEngine(
-                engine(() => emission.partsTexture(part, node)),
-                node,
-            ),
+            engine(() => emission.partsTexture(part, node)),
         renderTargetColorTexture: (target, node) =>
-            guardEngine(
-                engine(() => emission.renderTargetColorTexture(target, node)),
-                node,
-            ),
+            engine(() => emission.renderTargetColorTexture(target, node)),
         styleAttribute: (call) => emission.styleAttribute(call),
         auditedStyle: (call) => emission.auditedStyle?.(call) === true,
         markupQuery: (call) => emission.markupQuery(call),
@@ -603,20 +536,11 @@ function engineOriginated(
         selectorAlternatives: (call) => emission.selectorAlternatives(call),
         packagedFetch: (call) => emission.packagedFetch(call),
         method: (object, method, args, node) =>
-            guardEngine(
-                engine(() => emission.method(object, method, args, node)),
-                node,
-            ),
+            engine(() => emission.method(object, method, args, node)),
         childPush: (node, child, site) =>
-            guardEngine(
-                engine(() => emission.childPush(node, child, site)),
-                site,
-            ),
+            engine(() => emission.childPush(node, child, site)),
         particleColumnWrite: (site, value) =>
-            guardEngine(
-                engine(() => emission.particleColumnWrite(site, value)),
-                site.node,
-            ),
+            engine(() => emission.particleColumnWrite(site, value)),
     };
 }
 
@@ -777,6 +701,9 @@ function engineProgram(
                           "",
                       ].join("\n")
                     : "",
+            ...(lowered.facts.engine && lowered.facts.engineLocal
+                ? { sceneRegistrationPrototype: registration.prototype }
+                : {}),
             ...(lowered.materialFunctions
                 ? { materialFunctions: lowered.materialFunctions }
                 : {}),

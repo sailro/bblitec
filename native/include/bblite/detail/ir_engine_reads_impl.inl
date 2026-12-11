@@ -64,204 +64,6 @@ template <class Read, class Write, class Env>
     return out;
 }
 
-[[nodiscard]] BBLITE_IR_ENGINE_INLINE std::optional<Value>
-loaded_light_get(Engine& engine, LightHandle handle, std::string_view key) {
-    const auto& rec = handle_at(engine.lights, handle);
-    if (key == "range")
-        return Value(static_cast<double>(rec.range));
-    if (key == "intensity")
-        return Value(rec.intensity);
-    if (key == "position") {
-        return live_vec3_value(
-            std::pair<WeakEngine, LightHandle>{WeakEngine{engine}, handle},
-            [](const auto& env, std::size_t ax) -> double {
-                const auto& p = handle_at(env.first->lights, env.second).position;
-                return static_cast<double>(ax == 0 ? p.x : ax == 1 ? p.y : p.z);
-            },
-            [](const auto& env, std::size_t ax, double value) {
-                auto& lr = handle_at(env.first->lights, env.second);
-                const float v = static_cast<float>(value);
-                if (ax == 0)
-                    lr.position.x = v;
-                else if (ax == 1)
-                    lr.position.y = v;
-                else
-                    lr.position.z = v;
-                lr.parameter_version += 1.0;
-            });
-    }
-    if (key == "diffuse")
-        return make_array(
-            {Value(rec.diffuse_color.r), Value(rec.diffuse_color.g), Value(rec.diffuse_color.b)});
-    if (key == "children")
-        return Value(Array<Value>{});
-    if (key == "_gpu" || key == "material" || key == "skeleton" || key == "thinInstances" ||
-        key == "metadata")
-        return Value();
-    if (key == "name")
-        return Value(std::string());
-    return std::nullopt;
-}
-
-/**
- * A thin-instance pool's members (thin-instance.ts): its `matrices`, `colors`,
- * `_capacity`, `_gpuBuffer`, `_colorGpuBuffer`, and active `count`.
- */
-[[nodiscard]] BBLITE_IR_ENGINE_INLINE std::optional<Value>
-thin_instance_pool_get(const ThinInstancePoolData& pool, std::string_view key) {
-    if (key == "matrices") {
-        if (const auto* matrices = std::get_if<js::F32Array>(&pool.matrices))
-            return typed_value(*matrices);
-        return typed_value(std::get<js::F64Array>(pool.matrices));
-    }
-    if (key == "colors")
-        return pool.colors ? typed_value(*pool.colors) : Value(Null{});
-    if (key == "count")
-        return Value(pool.count);
-    if (key == "_capacity")
-        return Value(pool.capacity);
-    if (key == "_gpuBuffer" || key == "_colorGpuBuffer")
-        return Value();
-    return std::nullopt;
-}
-
-[[nodiscard]] BBLITE_IR_ENGINE_INLINE std::vector<std::string>
-material_keys(const Engine& engine, MaterialHandle handle) {
-    const MaterialRecord& rec = handle_at(engine.materials, handle);
-    std::vector<std::string> out{"name", "baseColorFactor", "alphaBlend", "alpha", "doubleSided"};
-    if (rec.source_albedo_texture.has_value())
-        out.emplace_back("baseColorTexture");
-    if (rec.source_emissive_texture.has_value())
-        out.emplace_back("emissiveTexture");
-    if (rec.has_alpha_cutoff)
-        out.emplace_back("alphaCutOff");
-    return out;
-}
-
-[[nodiscard]] BBLITE_IR_ENGINE_INLINE std::optional<Value>
-material_get(const Engine& engine, MaterialHandle handle, std::string_view key) {
-    const MaterialRecord& rec = handle_at(engine.materials, handle);
-    if (key == "name")
-        return Value(rec.name);
-    if (key == "baseColorTexture")
-        return rec.source_albedo_texture ? box_engine(*rec.source_albedo_texture) : Value();
-    if (key == "emissiveTexture")
-        return rec.source_emissive_texture ? box_engine(*rec.source_emissive_texture) : Value();
-    if (key == "baseColorFactor") {
-        if (rec.source_base_color_factor && rec.source_base_color_factor->size() >= 4) {
-            const auto& f = *rec.source_base_color_factor;
-            return make_array({Value(f[0]), Value(f[1]), Value(f[2]), Value(f[3])});
-        }
-        return make_array({Value(static_cast<double>(rec.base_color_factor.r)),
-                           Value(static_cast<double>(rec.base_color_factor.g)),
-                           Value(static_cast<double>(rec.base_color_factor.b)),
-                           Value(static_cast<double>(rec.base_color_factor.a))});
-    }
-    if (key == "alphaBlend")
-        return Value(rec.alpha_mode == MaterialAlphaMode::blend);
-    if (key == "alphaCutOff")
-        return rec.has_alpha_cutoff ? Value(static_cast<double>(rec.alpha_cutoff)) : Value();
-    if (key == "alpha")
-        return Value(static_cast<double>(rec.alpha));
-    if (key == "doubleSided")
-        return Value(rec.double_sided);
-    if (key == "type")
-        return Value(std::string(rec.shader_material     ? "shader"
-                                 : rec.standard_material ? "standard"
-                                                         : "pbr"));
-    if (key == "plugins")
-        return Value();
-    return std::nullopt;
-}
-
-[[nodiscard]] BBLITE_IR_ENGINE_INLINE bool material_has(const Engine& engine, MaterialHandle handle,
-                                                        std::string_view key) {
-    const MaterialRecord& rec = handle_at(engine.materials, handle);
-    if (key == "name" || key == "baseColorFactor" || key == "alphaBlend" || key == "alpha" ||
-        key == "doubleSided" || key == "type")
-        return true;
-    if (key == "baseColorTexture")
-        return rec.source_albedo_texture.has_value();
-    if (key == "emissiveTexture")
-        return rec.source_emissive_texture.has_value();
-    if (key == "alphaCutOff")
-        return rec.has_alpha_cutoff;
-    return false;
-}
-
-BBLITE_IR_ENGINE_INLINE bool material_set(Engine& engine, MaterialHandle handle,
-                                          std::string_view key, const Value& value) {
-    MaterialRecord& rec = handle_at(engine.materials, handle);
-    if (key == "name") {
-        rec.name = to_string(value);
-        return true;
-    }
-    if (key == "alpha") {
-        rec.alpha = static_cast<float>(to_number(value));
-        ++rec.ubo_version;
-        return true;
-    }
-    if (key == "doubleSided") {
-        rec.double_sided = truthy(value);
-        rec.source_double_sided = rec.double_sided;
-        return true;
-    }
-    if (key == "alphaBlend") {
-        rec.alpha_mode = truthy(value)          ? MaterialAlphaMode::blend
-                         : rec.has_alpha_cutoff ? MaterialAlphaMode::mask
-                                                : MaterialAlphaMode::opaque;
-        return true;
-    }
-    if (key == "alphaCutOff") {
-        if (is_nullish(value)) {
-            rec.has_alpha_cutoff = false;
-            if (rec.alpha_mode == MaterialAlphaMode::mask)
-                rec.alpha_mode = MaterialAlphaMode::opaque;
-        } else {
-            rec.has_alpha_cutoff = true;
-            rec.alpha_cutoff = static_cast<float>(to_number(value));
-            if (rec.alpha_mode == MaterialAlphaMode::opaque)
-                rec.alpha_mode = MaterialAlphaMode::mask;
-        }
-        ++rec.ubo_version;
-        return true;
-    }
-    if (key == "baseColorFactor") {
-        if (!is_nullish(value)) {
-            const auto lanes = tuple_numbers(value, 4);
-            rec.base_color_factor =
-                Color4{static_cast<float>(lanes[0]), static_cast<float>(lanes[1]),
-                       static_cast<float>(lanes[2]), static_cast<float>(lanes[3])};
-            rec.source_base_color_factor = std::make_shared<std::vector<double>>(
-                std::initializer_list<double>{lanes[0], lanes[1], lanes[2], lanes[3]});
-            rec.base_color_factor_written = true;
-            ++rec.ubo_version;
-        }
-        return true;
-    }
-    if (key == "baseColorTexture") {
-        if (is_nullish(value)) {
-            rec.source_albedo_texture.reset();
-            rec.has_public_base_color_texture = false;
-        } else if (const auto tex = engine_handle_if<StoredTexture>(value)) {
-            rec.source_albedo_texture = *tex;
-            rec.has_public_base_color_texture = true;
-        }
-        return true;
-    }
-    if (key == "emissiveTexture") {
-        if (is_nullish(value)) {
-            rec.source_emissive_texture.reset();
-        } else if (const auto tex = engine_handle_if<StoredTexture>(value)) {
-            rec.source_emissive_texture = *tex;
-        }
-        return true;
-    }
-    if (key == "plugins")
-        return true;
-    return false;
-}
-
 #if BBLITE_HAS_UI
 [[nodiscard]] BBLITE_IR_ENGINE_INLINE Engine& ui_document_engine(Engine& fallback) {
 #if BBLITE_WORKERS
@@ -278,339 +80,13 @@ ui_handle_of(const EngineObject& object) {
         return *ui;
     return HandleUnion<UiElementHandle>::widen(object);
 }
-
-[[nodiscard]] BBLITE_IR_ENGINE_INLINE std::optional<Value>
-ui_element_get(Engine& engine, UiElementHandle ui, std::string_view key) {
-    Engine& ui_engine = ui_document_engine(engine);
-    if (key == "id")
-        return Value(ui_get_attribute(ui_engine, ui, "id"));
-    if (key == "className")
-        return Value(ui_get_attribute(ui_engine, ui, "class"));
-    if (key == "tagName" || key == "nodeName") {
-        std::string tag = ui_tag_name(ui_engine, ui);
-        if (!tag.empty() && tag.front() != '#') {
-            for (char& ch : tag) {
-                if (ch >= 'a' && ch <= 'z')
-                    ch = static_cast<char>(ch - 'a' + 'A');
-            }
-        }
-        return Value(std::move(tag));
-    }
-    if (key == "textContent" || key == "innerText")
-        return Value(ui_text_content(ui_engine, ui));
-    if (key == "value")
-        return Value(ui_get_form_value(ui_engine, ui));
-    if (key == "checked")
-        return Value(ui_get_checked(ui_engine, ui));
-    if (key == "disabled")
-        return Value(ui_has_attribute(ui_engine, ui, "disabled"));
-    if (key == "hidden")
-        return Value(ui_has_attribute(ui_engine, ui, "hidden"));
-    if (key == "readOnly")
-        return Value(ui_has_attribute(ui_engine, ui, "readonly"));
-    if (key == "type") {
-        std::string t = ui_get_attribute(ui_engine, ui, "type");
-        return Value(t.empty() ? std::string("text") : std::move(t));
-    }
-    if (key == "title" || key == "placeholder" || key == "src" || key == "href" || key == "alt" ||
-        key == "name")
-        return Value(ui_get_attribute(ui_engine, ui, key));
-    if (key == "ariaLabel")
-        return Value(ui_get_attribute(ui_engine, ui, "aria-label"));
-    if (key == "isConnected")
-        return Value(ui_is_connected(ui_engine, ui));
-    if (key == "isContentEditable")
-        return Value(ui_is_content_editable(ui_engine, ui));
-    if (key == "scrollLeft")
-        return Value(ui_scroll_offset(ui_engine, ui, true));
-    if (key == "scrollTop")
-        return Value(ui_scroll_offset(ui_engine, ui, false));
-    if (key == "style")
-        return box_engine(ui);
-    if (key == "parentElement" || key == "parentNode") {
-        const auto* rec = handle_find(ui_engine.ui_elements, ui);
-        if (!rec)
-            return Value(Null{});
-        const UiElementHandle parent = ui_tree_parent(*rec);
-        return parent.value != invalid_handle ? box_engine(parent) : Value(Null{});
-    }
-    if (key == "children" || key == "childNodes") {
-        const bool elements_only = (key == "children");
-        Array<Value> out;
-        if (const auto* rec = handle_find(ui_engine.ui_elements, ui)) {
-            for (const UiElementHandle child : rec->children) {
-                if (const auto* child_rec = handle_find(ui_engine.ui_elements, child);
-                    child_rec && (!elements_only || child_rec->tag != "#text"))
-                    out.push_back(box_engine(child));
-            }
-        }
-        return Value(std::move(out));
-    }
-    if (key == "firstChild" || key == "lastChild" || key == "firstElementChild" ||
-        key == "lastElementChild") {
-        const bool elements_only = (key == "firstElementChild" || key == "lastElementChild");
-        const bool from_end = (key == "lastChild" || key == "lastElementChild");
-        if (const auto* rec = handle_find(ui_engine.ui_elements, ui)) {
-            const auto& kids = rec->children;
-            for (std::size_t step = 0; step < kids.size(); ++step) {
-                const UiElementHandle child = kids[from_end ? (kids.size() - 1 - step) : step];
-                if (const auto* child_rec = handle_find(ui_engine.ui_elements, child);
-                    child_rec && (!elements_only || child_rec->tag != "#text"))
-                    return box_engine(child);
-            }
-        }
-        return Value(Null{});
-    }
-    if (key == "nextSibling" || key == "previousSibling" || key == "nextElementSibling" ||
-        key == "previousElementSibling") {
-        const bool elements_only = (key == "nextElementSibling" || key == "previousElementSibling");
-        const bool forward = (key == "nextSibling" || key == "nextElementSibling");
-        if (const auto* rec = handle_find(ui_engine.ui_elements, ui)) {
-            const UiElementHandle parent = ui_tree_parent(*rec);
-            if (const auto* parent_rec = handle_find(ui_engine.ui_elements, parent)) {
-                const auto& kids = parent_rec->children;
-                for (std::size_t i = 0; i < kids.size(); ++i) {
-                    if (kids[i] != ui)
-                        continue;
-                    if (forward) {
-                        for (std::size_t j = i + 1; j < kids.size(); ++j) {
-                            if (const auto* sib = handle_find(ui_engine.ui_elements, kids[j]);
-                                sib && (!elements_only || sib->tag != "#text"))
-                                return box_engine(kids[j]);
-                        }
-                    } else {
-                        for (std::size_t j = i; j > 0; --j) {
-                            if (const auto* sib = handle_find(ui_engine.ui_elements, kids[j - 1]);
-                                sib && (!elements_only || sib->tag != "#text"))
-                                return box_engine(kids[j - 1]);
-                        }
-                    }
-                    break;
-                }
-            }
-        }
-        return Value(Null{});
-    }
-    if (key == "nodeType") {
-        const auto* rec = handle_find(ui_engine.ui_elements, ui);
-        return Value(rec && rec->tag == "#text" ? 3.0 : 1.0);
-    }
-    if (key == "isConnected")
-        return Value(ui_is_connected(ui_engine, ui));
-#if BBLITE_HAS_DOM_INPUT
-    if (key == "setPointerCapture") {
-        Engine* target_engine = &ui_engine;
-        return ir::native_function([target_engine, ui](Array<Value> args) -> Value {
-            dom_set_pointer_capture(dom_target_value(*target_engine, DomEventTarget::node(ui.value)),
-                                    to_number(argument(args, 0)));
-            return Value();
-        });
-    }
-    if (key == "releasePointerCapture") {
-        Engine* target_engine = &ui_engine;
-        return ir::native_function([target_engine, ui](Array<Value> args) -> Value {
-            dom_release_pointer_capture(
-                dom_target_value(*target_engine, DomEventTarget::node(ui.value)),
-                to_number(argument(args, 0)));
-            return Value();
-        });
-    }
-    if (key == "hasPointerCapture") {
-        Engine* target_engine = &ui_engine;
-        return ir::native_function([target_engine, ui](Array<Value> args) -> Value {
-            return Value(dom_has_pointer_capture(
-                dom_target_value(*target_engine, DomEventTarget::node(ui.value)),
-                to_number(argument(args, 0))));
-        });
-    }
 #endif
-    if (key == "focus") {
-        Engine* target_engine = &ui_engine;
-        return ir::native_function([target_engine, ui](Array<Value>) -> Value {
-            ui_focus(*target_engine, ui);
-            return Value();
-        });
-    }
-    if (key == "blur") {
-        Engine* target_engine = &ui_engine;
-        return ir::native_function([target_engine, ui](Array<Value>) -> Value {
-            ui_blur(*target_engine, ui);
-            return Value();
-        });
-    }
-    if (key == "getAttribute") {
-        Engine* target_engine = &ui_engine;
-        return ir::native_function([target_engine, ui](Array<Value> args) -> Value {
-            const std::string name = to_string(argument(args, 0));
-            return ui_has_attribute(*target_engine, ui, name)
-                       ? Value(ui_get_attribute(*target_engine, ui, name))
-                       : Value(Null{});
-        });
-    }
-    if (key == "setAttribute") {
-        Engine* target_engine = &ui_engine;
-        return ir::native_function([target_engine, ui](Array<Value> args) -> Value {
-            ui_set_attribute(*target_engine, ui, to_string(argument(args, 0)),
-                             to_string(argument(args, 1)));
-            return Value();
-        });
-    }
-    if (key == "removeAttribute") {
-        Engine* target_engine = &ui_engine;
-        return ir::native_function([target_engine, ui](Array<Value> args) -> Value {
-            ui_remove_attribute(*target_engine, ui, to_string(argument(args, 0)));
-            return Value();
-        });
-    }
-    if (key == "hasAttribute") {
-        Engine* target_engine = &ui_engine;
-        return ir::native_function([target_engine, ui](Array<Value> args) -> Value {
-            return Value(ui_has_attribute(*target_engine, ui, to_string(argument(args, 0))));
-        });
-    }
-    if (key == "contains") {
-        Engine* target_engine = &ui_engine;
-        return ir::native_function([target_engine, ui](Array<Value> args) -> Value {
-            const Value other = argument(args, 0);
-            const auto* obj = other.get_if<EngineObject>();
-            const auto child = obj ? ui_handle_of(*obj) : std::nullopt;
-            return Value(child.has_value() && ui_contains(*target_engine, ui, *child));
-        });
-    }
-    if (key == "width" || key == "height") {
-        if (engine.ir_realm_canvas && engine.ir_realm_canvas->value == ui.value)
-            return Value(static_cast<double>(key == "width" ? engine.options.width
-                                                            : engine.options.height));
-        const auto* rec = handle_find(ui_engine.ui_elements, ui);
-        if (!rec)
-            return std::nullopt;
-        if (ui_engine.ui_gpu_canvas_size && rec->external_gpu_canvas) {
-            const auto [w, h] = ui_engine.ui_gpu_canvas_size(ui_engine, ui);
-            return Value(key == "width" ? w : h);
-        }
-        if (rec->tag == "canvas") {
-            const double value =
-                rec->canvas ? (key == "width" ? rec->canvas->width : rec->canvas->height)
-                            : (key == "width" ? 300.0 : 150.0);
-            return Value(value);
-        }
-        return std::nullopt;
-    }
-    if (key == "clientWidth" || key == "clientHeight") {
-        const auto r = ui_get_client_rect(ui_engine, ui);
-        return Value(key == "clientWidth" ? r.width : r.height);
-    }
-    if (key == "getBoundingClientRect") {
-        Engine* target_engine = &ui_engine;
-        return ir::native_function([target_engine, ui](Array<Value>) -> Value {
-            const auto r = ui_get_client_rect(*target_engine, ui);
-            static const Shape& rect_shape =
-                Shape::literal({"left", "top", "right", "bottom", "width", "height", "x", "y"});
-            return make_object(rect_shape,
-                               {Value(r.left), Value(r.top), Value(r.left + r.width),
-                                Value(r.top + r.height), Value(r.width), Value(r.height),
-                                Value(r.left), Value(r.top)});
-        });
-    }
-    return std::nullopt;
-}
 
-[[nodiscard]] BBLITE_IR_ENGINE_INLINE bool ui_element_has(std::string_view key) {
-    return key == "id" || key == "className" || key == "tagName" || key == "nodeName" ||
-           key == "textContent" || key == "innerText" || key == "innerHTML" || key == "value" ||
-           key == "checked" || key == "disabled" || key == "hidden" || key == "readOnly" ||
-           key == "title" || key == "placeholder" || key == "src" || key == "href" ||
-           key == "alt" || key == "type" || key == "name" || key == "ariaLabel" ||
-           key == "tabIndex" || key == "isConnected" || key == "isContentEditable" ||
-           key == "scrollLeft" || key == "scrollTop" || key == "style" ||
-           key == "parentElement" || key == "parentNode" || key == "children" ||
-           key == "childNodes" || key == "firstChild" || key == "lastChild" ||
-           key == "firstElementChild" || key == "lastElementChild" || key == "nextSibling" ||
-           key == "previousSibling" || key == "nextElementSibling" ||
-           key == "previousElementSibling" || key == "nodeType" ||
-           key == "setPointerCapture" || key == "releasePointerCapture" ||
-           key == "hasPointerCapture" || key == "focus" || key == "blur" ||
-           key == "getAttribute" || key == "setAttribute" || key == "removeAttribute" ||
-           key == "hasAttribute" || key == "contains" || key == "getBoundingClientRect" ||
-           key == "width" || key == "height" || key == "clientWidth" || key == "clientHeight";
-}
+} // namespace bbl::ir::detail
 
-BBLITE_IR_ENGINE_INLINE bool ui_element_set(Engine& engine, UiElementHandle ui,
-                                            std::string_view key, const Value& value) {
-    Engine& ui_engine = ui_document_engine(engine);
-    if (key == "textContent" || key == "innerText") {
-        ui_set_text(ui_engine, ui, is_nullish(value) ? std::string{} : to_string(value));
-        return true;
-    }
-    if (key == "innerHTML") {
-        ui_set_inner_html(ui_engine, ui, is_nullish(value) ? std::string{} : to_string(value));
-        return true;
-    }
-    if (key == "value") {
-        ui_set_form_value(ui_engine, ui, is_nullish(value) ? std::string{} : to_string(value));
-        return true;
-    }
-    if (key == "checked") {
-        ui_set_checked(ui_engine, ui, truthy(value));
-        return true;
-    }
-    if (key == "disabled") {
-        ui_set_boolean_attribute(ui_engine, ui, "disabled", truthy(value));
-        return true;
-    }
-    if (key == "hidden") {
-        ui_set_boolean_attribute(ui_engine, ui, "hidden", truthy(value));
-        return true;
-    }
-    if (key == "readOnly") {
-        ui_set_boolean_attribute(ui_engine, ui, "readonly", truthy(value));
-        return true;
-    }
-    if (key == "className") {
-        ui_set_attribute(ui_engine, ui, "class",
-                         is_nullish(value) ? std::string{} : to_string(value));
-        return true;
-    }
-    if (key == "ariaLabel") {
-        if (is_nullish(value))
-            ui_remove_attribute(ui_engine, ui, "aria-label");
-        else
-            ui_set_attribute(ui_engine, ui, "aria-label", to_string(value));
-        return true;
-    }
-    if (key == "id" || key == "title" || key == "placeholder" || key == "src" || key == "href" ||
-        key == "alt" || key == "type" || key == "name") {
-        ui_set_attribute(ui_engine, ui, std::string(key),
-                         is_nullish(value) ? std::string{} : to_string(value));
-        return true;
-    }
-    if (key == "tabIndex") {
-        ui_set_tab_index(ui_engine, ui, to_number(value));
-        return true;
-    }
-    if (key == "scrollLeft") {
-        ui_set_scroll_offset(ui_engine, ui, true, to_number(value));
-        return true;
-    }
-    if (key == "scrollTop") {
-        ui_set_scroll_offset(ui_engine, ui, false, to_number(value));
-        return true;
-    }
-    // `element.style` aliases the element handle in retained UI; convert camelCase CSS keys.
-    std::string css;
-    css.reserve(key.size() + 4);
-    for (const char ch : key) {
-        if (ch >= 'A' && ch <= 'Z') {
-            css.push_back('-');
-            css.push_back(static_cast<char>(ch - 'A' + 'a'));
-        } else {
-            css.push_back(ch);
-        }
-    }
-    ui_set_style_property(ui_engine, ui, std::move(css), to_string(value));
-    return true;
-}
-#endif
+#include <bblite/detail/ir_engine_property_dispatch.inl>
+
+namespace bbl::ir::detail {
 
 [[nodiscard]] inline std::unordered_map<const void*, std::weak_ptr<Object>>&
 mesh_parent_providers() {
@@ -640,52 +116,8 @@ scene_node_get(const EngineObject& object, std::string_view key) {
                               *tex);
         return std::nullopt;
     }
-    if (const auto* picking = object.get_if<PickingInfo>()) {
-        const auto vec3_opt = [](const std::optional<std::array<double, 3>>& v) -> Value {
-            if (!v)
-                return Value(Null{});
-            return make_array({Value((*v)[0]), Value((*v)[1]), Value((*v)[2])});
-        };
-        if (key == "hit")
-            return Value(picking->hit);
-        if (key == "pickedMesh")
-            return picked_node(*picking);
-        if (key == "pickedPoint")
-            return vec3_opt(picking->picked_point);
-        if (key == "thinInstanceIndex")
-            return Value(picking->thin_instance_index);
-        if (key == "distance")
-            return Value(picking->distance);
-        if (key == "faceId")
-            return Value(picking->face_id);
-        if (key == "bu")
-            return Value(picking->bu);
-        if (key == "bv")
-            return Value(picking->bv);
-        if (key == "pickedNormal")
-            return vec3_opt(picking->picked_normal);
-        if (key == "pickedNormalWorld")
-            return vec3_opt(picking->picked_normal_world);
-        if (key == "pickedFaceNormal")
-            return vec3_opt(picking->picked_face_normal);
-        if (key == "pickedFaceNormalWorld")
-            return vec3_opt(picking->picked_face_normal_world);
-        if (key == "_normalsInvalid")
-            return Value(picking->normals_invalid);
-        if (key == "ray") {
-            if (!picking->ray)
-                return Value(Null{});
-            static const Shape& ray_shape = Shape::literal({"origin", "direction", "length"});
-            return make_object(
-                ray_shape,
-                {make_array({Value(picking->ray->origin[0]), Value(picking->ray->origin[1]),
-                             Value(picking->ray->origin[2])}),
-                 make_array({Value(picking->ray->direction[0]), Value(picking->ray->direction[1]),
-                             Value(picking->ray->direction[2])}),
-                 Value(picking->ray->length)});
-        }
-        return std::nullopt;
-    }
+    if (const auto* picking = object.get_if<PickingInfo>())
+        return picking_info_get(*picking, key);
     if (object.get_if<MeshGpu>()) {
         if (key == "positionBuffer" || key == "normalBuffer" || key == "uvBuffer" ||
             key == "uv2Buffer" || key == "tangentBuffer" || key == "colorBuffer" ||
@@ -710,39 +142,8 @@ scene_node_get(const EngineObject& object, std::string_view key) {
             return box_engine(StoredEngine(*sc->engine));
         return std::nullopt;
     }
-    if (const auto* se = object.get_if<StoredEngine>()) {
-        auto& e = **se;
-        if (key == "surface")
-            return Value(true);
-        if (key == "scRT") {
-#if BBLITE_HAS_FRAME_GRAPH_RENDERER
-            return box_engine(swapchain_render_target(e));
-#else
-            return e.swapchain_target.value != invalid_handle ? box_engine(e.swapchain_target)
-                                                              : Value();
-#endif
-        }
-        if (key == "canvas")
-            return box_engine(engine_canvas(e));
-        if (key == "width")
-            return Value(static_cast<double>(e.options.width));
-        if (key == "height")
-            return Value(static_cast<double>(e.options.height));
-        if (key == "format")
-            return Value(std::string("bgra8unorm"));
-        if (key == "_renderFn") {
-            auto fn = engine_render_function(e);
-            if (!fn)
-                return Value(Null{});
-            return Value(
-                Function(js::make_closure(std::tuple<js::Callback<void(double)>>{std::move(fn)},
-                                          [](auto& env, Value, js::Array<Value> args) -> Value {
-                                              std::get<0>(env)(to_number(argument(args, 0)));
-                                              return Value();
-                                          })));
-        }
-        return std::nullopt;
-    }
+    if (const auto* se = object.get_if<StoredEngine>())
+        return stored_engine_get(*se, key);
 #if BBLITE_HAS_AUDIO
     if (const auto* ctx = object.get_if<pal::AudioContextHandle>()) {
         if (key == "setSinkId") {
@@ -780,111 +181,14 @@ scene_node_get(const EngineObject& object, std::string_view key) {
             return material_get(*engine, *mat, key);
         if (const auto* lh = object.get_if<LightHandle>())
             return loaded_light_get(*engine, *lh, key);
-        if (const auto* clh = object.get_if<ClusteredLightHandle>()) {
-            const auto& rec = clustered_light_at(*engine, *clh);
-            if (key == "range")
-                return Value(rec.range);
-            if (key == "intensity")
-                return Value(rec.intensity);
-            if (key == "angle")
-                return Value(rec.angle);
-            if (key == "position" || key == "diffuse" || key == "direction") {
-                const int field = key == "position" ? 0 : (key == "diffuse" ? 1 : 2);
-                return live_vec3_value(
-                    std::tuple<WeakEngine, ClusteredLightHandle, int>{WeakEngine{*engine}, *clh,
-                                                                      field},
-                    [](const auto& env, std::size_t ax) -> double {
-                        const auto& [w, h, fld] = env;
-                        const auto& cl = clustered_light_at(*w, h);
-                        const auto& v =
-                            fld == 0 ? cl.position : (fld == 1 ? cl.diffuse : cl.direction);
-                        return v[ax];
-                    },
-                    [](const auto& env, std::size_t ax, double value) {
-                        const auto& [w, h, fld] = env;
-                        auto& cl = clustered_light_at(*w, h);
-                        auto& v = fld == 0 ? cl.position : (fld == 1 ? cl.diffuse : cl.direction);
-                        v[ax] = value;
-                    });
-            }
-            return std::nullopt;
-        }
-        if (const auto* ch = object.get_if<CameraHandle>()) {
-            const auto& rec = handle_at(engine->cameras, *ch);
-            if (key == "target" || key == "position") {
-                const auto& v = key == "target" ? rec.target : rec.position;
-                static const Shape& v3_shape = Shape::literal({"x", "y", "z", "0", "1", "2"});
-                return make_object(v3_shape, {Value(v.x), Value(v.y), Value(v.z), Value(v.x),
-                                              Value(v.y), Value(v.z)});
-            }
-            if (key == "alpha")
-                return Value(rec.alpha);
-            if (key == "beta")
-                return Value(rec.beta);
-            if (key == "radius")
-                return Value(rec.radius);
-            if (key == "fov")
-                return Value(rec.fov);
-            if (key == "minZ" || key == "near")
-                return Value(rec.near_plane);
-            if (key == "maxZ" || key == "far")
-                return Value(rec.far_plane);
-            if (key == "inertia")
-                return Value(rec.inertia);
-            return std::nullopt;
-        }
-        if (const auto* rth = object.get_if<RenderTargetHandle>()) {
-            auto& rec = handle_at(engine->render_targets, *rth);
-            if (key == "_colorTexture") {
-                if (!rec.has_color || rec.retired)
-                    return Value(Null{});
-                if (rec.allocation == TargetAllocation::record)
-                    return nullable_engine(render_target_color_texture(*engine, *rth));
-                return box_engine(published_attachment(
-                    *engine, rec.eager_color,
-                    rec.allocation == TargetAllocation::surface ? rec.attachment_allocation : 0));
-            }
-            if (key == "_depthTexture") {
-                if (!rec.has_depth || rec.retired)
-                    return Value(Null{});
-                return box_engine(published_attachment(
-                    *engine, rec.eager_depth,
-                    rec.allocation == TargetAllocation::surface ? rec.attachment_allocation : 0));
-            }
-            if (key == "_colorView") {
-                if (!rec.has_color || rec.retired)
-                    return Value(Null{});
-                if (rec.allocation == TargetAllocation::record)
-                    return nullable_engine(render_target_color_view_object(*engine, *rth));
-                const auto tex = published_attachment(
-                    *engine, rec.eager_color,
-                    rec.allocation == TargetAllocation::surface ? rec.attachment_allocation : 0);
-                return box_engine(GpuTextureView{tex, tex.object});
-            }
-            if (key == "_depthView") {
-                if (!rec.has_depth || rec.retired)
-                    return Value(Null{});
-                const auto tex = published_attachment(
-                    *engine, rec.eager_depth,
-                    rec.allocation == TargetAllocation::surface ? rec.attachment_allocation : 0);
-                return box_engine(GpuTextureView{tex, tex.object});
-            }
-            if (key == "_width")
-                return Value(static_cast<double>(rec.swapchain || !rec.width ? engine->options.width
-                                                                             : rec.width));
-            if (key == "_height")
-                return Value(static_cast<double>(
-                    rec.swapchain || !rec.height ? engine->options.height : rec.height));
-            return std::nullopt;
-        }
-        if (const auto* th = object.get_if<TaskHandle>()) {
-            const auto& rec = handle_at(engine->frame_tasks, *th);
-            if (key == "executionEnabled")
-                return rec.execution_enabled.has_value() ? Value(*rec.execution_enabled) : Value();
-            if (key == "enabled")
-                return Value(rec.render_enabled);
-            return std::nullopt;
-        }
+        if (const auto* clh = object.get_if<ClusteredLightHandle>())
+            return clustered_light_get(*engine, *clh, key);
+        if (const auto* ch = object.get_if<CameraHandle>())
+            return camera_get(*engine, *ch, key);
+        if (const auto* rth = object.get_if<RenderTargetHandle>())
+            return render_target_get(*engine, *rth, key);
+        if (const auto* th = object.get_if<TaskHandle>())
+            return task_get(*engine, *th, key);
     }
     const auto node = scene_node_of(object);
     if (!engine || !node)
@@ -964,31 +268,21 @@ scene_node_has(const EngineObject& object, std::string_view key) {
         return key == "texture" || key == "view" || key == "sampler" || key == "width" ||
                key == "height";
     if (object.get_if<std::shared_ptr<ThinInstancePoolData>>())
-        return key == "matrices" || key == "colors" || key == "count" || key == "_capacity" ||
-               key == "_gpuBuffer" || key == "_colorGpuBuffer";
+        return thin_instance_pool_has(key);
     if (object.get_if<PickingInfo>())
-        return key == "hit" || key == "pickedMesh" || key == "pickedPoint" ||
-               key == "thinInstanceIndex" || key == "distance" || key == "faceId" || key == "bu" ||
-               key == "bv" || key == "pickedNormal" || key == "pickedNormalWorld" ||
-               key == "pickedFaceNormal" || key == "pickedFaceNormalWorld" ||
-               key == "_normalsInvalid" || key == "ray";
+        return picking_info_has(key);
     if (object.get_if<Scene>())
         return key == "surface";
     if (object.get_if<StoredEngine>())
-        return key == "surface" || key == "scRT" || key == "canvas" || key == "width" ||
-               key == "height" || key == "format" || key == "_renderFn";
+        return stored_engine_has(key);
     if (object.get_if<CameraHandle>())
-        return key == "target" || key == "position" || key == "alpha" || key == "beta" ||
-               key == "radius" || key == "fov" || key == "minZ" || key == "near" ||
-               key == "maxZ" || key == "far" || key == "inertia";
+        return camera_has(key);
     if (object.get_if<RenderTargetHandle>())
-        return key == "_colorTexture" || key == "_depthTexture" || key == "_colorView" ||
-               key == "_depthView" || key == "_width" || key == "_height";
+        return render_target_has(key);
     if (object.get_if<TaskHandle>())
-        return key == "executionEnabled" || key == "enabled";
+        return task_has(key);
     if (object.get_if<ClusteredLightHandle>())
-        return key == "range" || key == "intensity" || key == "angle" || key == "position" ||
-               key == "diffuse" || key == "direction";
+        return clustered_light_has(key);
 #if BBLITE_HAS_AUDIO
     if (object.get_if<pal::AudioContextHandle>())
         return key == "setSinkId";
@@ -1002,8 +296,7 @@ scene_node_has(const EngineObject& object, std::string_view key) {
         if (const auto* mat = object.get_if<MaterialHandle>())
             return material_has(*engine, *mat, key);
         if (object.get_if<LightHandle>()) {
-            if (key == "lightType" || key == "range" || key == "intensity" || key == "position" ||
-                key == "diffuse")
+            if (loaded_light_has_own(key))
                 return true;
             if (key == "thinInstances" || key == "metadata")
                 return false;
@@ -1038,67 +331,15 @@ scene_node_keys(const EngineObject& object) {
 
 BBLITE_IR_ENGINE_INLINE bool scene_node_set(const EngineObject& object, std::string_view key,
                                             const Value& value) {
-    if (const auto* se = object.get_if<StoredEngine>()) {
-        if (key == "_renderFn") {
-            auto& e = **se;
-            if (is_nullish(value)) {
-                set_engine_render_function(e, {});
-            } else {
-                set_engine_render_function(
-                    e, js::Callback<void(double)>(
-                           [cb = ProgramCallback<double>{value}](double now) { cb(now); }));
-            }
-            return true;
-        }
-        return false;
-    }
+    if (const auto* se = object.get_if<StoredEngine>())
+        return stored_engine_set(*se, key, value);
     Engine* engine = reads_engine().try_get();
     if (!engine)
         return false;
-    if (const auto* th = object.get_if<TaskHandle>()) {
-        auto& rec = handle_at(engine->frame_tasks, *th);
-        if (key == "executionEnabled") {
-            rec.execution_enabled =
-                is_nullish(value) ? std::nullopt : std::optional<bool>(truthy(value));
-            return true;
-        }
-        if (key == "enabled") {
-            rec.render_enabled = truthy(value);
-            return true;
-        }
-        return false;
-    }
-    if (const auto* clh = object.get_if<ClusteredLightHandle>()) {
-        auto& rec = clustered_light_at(*engine, *clh);
-        if (key == "position") {
-            const auto lanes = tuple_numbers(value, 3);
-            rec.position = js::Tuple<3>{lanes[0], lanes[1], lanes[2]};
-            return true;
-        }
-        if (key == "diffuse") {
-            const auto lanes = tuple_numbers(value, 3);
-            rec.diffuse = js::Tuple<3>{lanes[0], lanes[1], lanes[2]};
-            return true;
-        }
-        if (key == "direction") {
-            const auto lanes = tuple_numbers(value, 3);
-            rec.direction = js::Tuple<3>{lanes[0], lanes[1], lanes[2]};
-            return true;
-        }
-        if (key == "range") {
-            rec.range = to_number(value);
-            return true;
-        }
-        if (key == "intensity") {
-            rec.intensity = to_number(value);
-            return true;
-        }
-        if (key == "angle") {
-            rec.angle = to_number(value);
-            return true;
-        }
-        return false;
-    }
+    if (const auto* th = object.get_if<TaskHandle>())
+        return task_set(*engine, *th, key, value);
+    if (const auto* clh = object.get_if<ClusteredLightHandle>())
+        return clustered_light_set(*engine, *clh, key, value);
     if (const auto* mat = object.get_if<MaterialHandle>())
         return material_set(*engine, *mat, key, value);
 #if BBLITE_HAS_UI
@@ -1108,54 +349,8 @@ BBLITE_IR_ENGINE_INLINE bool scene_node_set(const EngineObject& object, std::str
     const auto node = scene_node_of(object);
     if (!node)
         return false;
-    if (const auto* lh = std::get_if<LightHandle>(&*node)) {
-        auto& rec = handle_at(engine->lights, *lh);
-        if (key == "position") {
-            const auto lanes = tuple_numbers(value, 3);
-            rec.position = Vec3{static_cast<float>(lanes[0]), static_cast<float>(lanes[1]),
-                                static_cast<float>(lanes[2])};
-            rec.parameter_version += 1.0;
-            return true;
-        }
-        if (key == "direction") {
-            const auto lanes = tuple_numbers(value, 3);
-            rec.direction = Vec3{static_cast<float>(lanes[0]), static_cast<float>(lanes[1]),
-                                 static_cast<float>(lanes[2])};
-            rec.parameter_version += 1.0;
-            return true;
-        }
-        if (key == "diffuse") {
-            const auto lanes = tuple_numbers(value, 3);
-            rec.diffuse_color = Color3d{lanes[0], lanes[1], lanes[2]};
-            rec.parameter_version += 1.0;
-            return true;
-        }
-        if (key == "specular") {
-            const auto lanes = tuple_numbers(value, 3);
-            rec.specular_color = Color3{static_cast<float>(lanes[0]), static_cast<float>(lanes[1]),
-                                        static_cast<float>(lanes[2])};
-            rec.parameter_version += 1.0;
-            return true;
-        }
-        if (key == "groundColor") {
-            const auto lanes = tuple_numbers(value, 3);
-            rec.ground_color = Color3{static_cast<float>(lanes[0]), static_cast<float>(lanes[1]),
-                                      static_cast<float>(lanes[2])};
-            rec.parameter_version += 1.0;
-            return true;
-        }
-        if (key == "range") {
-            rec.range = static_cast<float>(to_number(value));
-            rec.parameter_version += 1.0;
-            return true;
-        }
-        if (key == "intensity") {
-            rec.intensity = to_number(value);
-            rec.parameter_version += 1.0;
-            return true;
-        }
-        return false;
-    }
+    if (const auto* lh = std::get_if<LightHandle>(&*node))
+        return loaded_light_set(*engine, *lh, key, value);
 #if BBLITE_SCENE_NODE_TRANSFORMS
     if (key == "position" || key == "rotation" || key == "scaling") {
         const auto lanes = tuple_numbers(value, 3);

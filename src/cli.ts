@@ -778,6 +778,7 @@ function resolveCompileTarget(
                 ? { initialSearch: options.initialSearch }
                 : {}),
             ...(options.publicDir ? { publicDir: options.publicDir } : {}),
+            ...(options.mirrorPublicDir ? { mirrorPublicDir: true } : {}),
             ...(options.publicUrl ? { publicUrl: options.publicUrl } : {}),
             ...(options.siteUrl ? { siteUrl: options.siteUrl } : {}),
         },

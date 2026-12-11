@@ -40,6 +40,7 @@ import {
     engineCallResult,
     gpuErrorListenerCpp,
     nativeCallbackCall,
+    requireEngineCpp,
     spellArgument,
     spelledField,
     vatHandleMethodCpp,
@@ -196,7 +197,7 @@ export function emitEngineCall(
             cpp: `bbl::ir::promise_void(${realmEngineStartCpp(args[0].cpp)})`,
             value: true,
         };
-    const engine =
+    const requireEngine = (): string =>
         name === ENGINE_CALL_DISPATCH.createEngine
             ? engineCreationCpp(
                   options.title,
@@ -204,7 +205,7 @@ export function emitEngineCall(
                   options.height,
                   engineCreation(),
               )
-            : options.engine;
+            : requireEngineCpp(options.engine, node);
     // An operation spelling nothing is generation's, whose call the
     // engine reach erases: one left here would emit no expression.
     const spelledCall = (cpp: string): string =>
@@ -227,15 +228,15 @@ export function emitEngineCall(
     const profiled = (cpp: string): string =>
         profile === undefined
             ? cpp
-            : runtimeMeshCreationCpp(engine, profile, cpp);
-    const spell =
-        options.preparedCalls.get(expression)?.spell ?? operation.spellOperands;
+            : runtimeMeshCreationCpp(requireEngine(), profile, cpp);
+    const preparedEntry = options.preparedCalls.get(expression);
+    const spell = preparedEntry?.spell ?? operation.spellOperands;
     if (spell)
         return {
             cpp: profiled(
                 spelledCall(
                     spell(
-                        engine,
+                        preparedEntry?.engineless ? "" : requireEngine(),
                         args.map((operand) => spelledField(operand, name)),
                     ),
                 ),
@@ -349,7 +350,7 @@ export function emitEngineCall(
                           operand.expression.node,
                           `${name}'s pixels are not held as a value here.`,
                       ))
-                : spellPrepared(prepared, engine);
+                : spellPrepared(prepared, requireEngine);
         // An options bag, its callback members walked callbacks.
         if (parameter.kind === "bag")
             return parameter.spell(
@@ -360,7 +361,7 @@ export function emitEngineCall(
                         walkedMember(value, member.name).parameters.length > 0,
                     ),
                 ),
-                engine,
+                requireEngine,
             );
         if (parameter.kind !== "prepared")
             return spellArgument(parameter, operand, name);
@@ -369,9 +370,15 @@ export function emitEngineCall(
                 operand.expression.node,
                 `${name}'s argument has no spelling the engine reach prepared.`,
             );
-        return spellPrepared(prepared, engine);
+        return spellPrepared(prepared, requireEngine);
     });
-    const finished = profiled(spelledCall(operation.spell(engine, spelled)));
+    const finished = profiled(
+        spelledCall(
+            operation.spellNoEngine
+                ? operation.spellNoEngine(spelled)
+                : operation.spell(requireEngine(), spelled),
+        ),
+    );
     return {
         cpp: operation.held ? operation.held(finished) : finished,
         ...result,
@@ -417,7 +424,10 @@ export function emitEngineValueMethod(
                 "A GPU texture's view of a descriptor is not spelled yet.",
             );
         return {
-            cpp: gpuTextureViewCpp(options.engine, object.cpp),
+            cpp: gpuTextureViewCpp(
+                requireEngineCpp(options.engine, node),
+                object.cpp,
+            ),
             handle: "gpu-texture-view",
         };
     }
@@ -469,7 +479,7 @@ export function emitEnginePartsTexture(
             "A Texture2D of GPU parts takes a GPU texture, a view of it and a sampler here.",
         );
     return {
-        cpp: texture2DFromPartsCpp(options.engine, [
+        cpp: texture2DFromPartsCpp(requireEngineCpp(options.engine, node), [
             texture.cpp,
             view.cpp,
             sampler.cpp,
@@ -495,7 +505,7 @@ export function emitEngineRenderTargetColorTexture(
             "A RenderTarget color texture facade takes a RenderTarget here.",
         );
     return {
-        cpp: `bbl::StoredTexture{bbl::retained_render_texture(${options.engine}, bbl::render_target_texture(${rtCpp}))}`,
+        cpp: `bbl::StoredTexture{bbl::retained_render_texture(${requireEngineCpp(options.engine, node)}, bbl::render_target_texture(${rtCpp}))}`,
         handle: "texture",
     };
 }
@@ -544,9 +554,12 @@ export function emitEngineMethod(
         method === ENGINE_METHOD_DISPATCH.updateUniforms &&
         args.length === 0
     )
-        return postProcessUniformsUpdateCpp(options.engine, object.cpp);
+        return postProcessUniformsUpdateCpp(
+            requireEngineCpp(options.engine, node),
+            object.cpp,
+        );
     if (object.handle === "task" && method === "dispose" && args.length === 0)
-        return `{ auto& t = ${recordAt(`${options.engine}.frame_tasks`, object.cpp)}; if (t.dispose_override) t.dispose_override(); t.disposed = true; }`;
+        return `{ auto& t = ${recordAt(`${requireEngineCpp(options.engine, node)}.frame_tasks`, object.cpp)}; if (t.dispose_override) t.dispose_override(); t.disposed = true; }`;
     // A splat cloud's rows, replaced by a buffer's (the reach
     // reached its feature).
     if (
@@ -555,7 +568,7 @@ export function emitEngineMethod(
         args.length === 1
     )
         return `${SPLAT_DATA_UPDATE.spell(
-            options.engine,
+            requireEngineCpp(options.engine, node),
             object.cpp,
             args[0]!.arrayBuffer?.("updateData") ??
                 refuse(
@@ -564,7 +577,13 @@ export function emitEngineMethod(
                 ),
         )};`;
     if (object.handle === "vat-handle")
-        return vatHandleMethodCpp(options.engine, object, method, args, node);
+        return vatHandleMethodCpp(
+            requireEngineCpp(options.engine, node),
+            object,
+            method,
+            args,
+            node,
+        );
     // An edit gizmo part's pointer disposal.
     if (
         (object.handle === "axis-drag-gizmo" ||
@@ -572,7 +591,7 @@ export function emitEngineMethod(
         method === "_disposePointer" &&
         args.length === 0
     )
-        return `${editGizmoDisposePointerCpp(options.engine, object.cpp)}();`;
+        return `${editGizmoDisposePointerCpp(requireEngineCpp(options.engine, node), object.cpp)}();`;
     return (
         nativeCallbackCall(object, method, args) ??
         refuse(

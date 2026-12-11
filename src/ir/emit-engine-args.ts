@@ -3,9 +3,6 @@
  * (`src/ir/emit-engine*.ts`).
  */
 import ts from "typescript";
-
-/** Sentinel engine expression for programs reaching engineless operations (e.g. Recast navigation in a worker) without `createEngine`. */
-export const NO_ENGINE_CPP = "\0bbl-no-engine\0";
 import { pinnedMatrix } from "../compiler/data-types.js";
 import type { EngineObjectKind } from "../compiler/data-types/handles.js";
 import type { TaskTexture } from "../compiler/intrinsics/geometry-task-options.js";
@@ -20,6 +17,7 @@ import { doubleCpp, doubleLiteral, floatLiteral } from "../cpp-literals.js";
 import {
     GPU_ERROR_LISTENER,
     TYPED_ARRAY_ELEMENTS,
+    typedBagCpp,
     VAT_HANDLE,
     type BagCallback,
     type EngineArgument,
@@ -426,8 +424,12 @@ export interface EngineEmissionOptions {
     readonly title: string;
     readonly width: number;
     readonly height: number;
-    /** The C++ naming the program's engine (the local its `createEngine` result is held in). */
-    readonly engine: string;
+    /**
+     * The C++ naming the program's engine (the local its `createEngine` result
+     * is held in), or `undefined` when the program reaches only engineless
+     * operations without `createEngine`.
+     */
+    readonly engine: string | undefined;
     /**
      * The spellings the engine reach prepared for `prepared` arguments
      * (`src/ir/engine-reach.ts`), by argument.
@@ -830,6 +832,15 @@ export function spellArgument(
                 node,
                 `${operation}'s options bag is spelled at its operation's call only.`,
             );
+        case "typed-bag":
+            return typedBagCpp(
+                operand.boxed?.() ??
+                    refuse(
+                        node,
+                        `${parameter.struct} options are held as a value here.`,
+                    ),
+                parameter,
+            );
         case "typed-array":
             // A typed array of another class, or a list, which an
             // `ArrayLike` parameter of the pin also takes, is not spelled;
@@ -910,6 +921,13 @@ export function engineCallResult(
           : operation.primitive
             ? { primitive: operation.primitive }
             : {};
+}
+
+export function requireEngineCpp(
+    engine: string | undefined,
+    node: ts.Node,
+): string {
+    return engine ?? refuse(node, "An engine program without createEngine.");
 }
 
 /**

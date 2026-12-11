@@ -172,6 +172,17 @@ js::Array<UiElementHandle> ui_query_markup_all(Engine&, UiElementHandle,
 std::string ui_get_attribute(Engine& engine, UiElementHandle element, std::string_view name);
 /** The element's lowercase tag name (e.g. "div", "img", "#text"). */
 std::string ui_tag_name(Engine& engine, UiElementHandle element);
+/** The element's DOM `tagName`/`nodeName`: ASCII-uppercased unless it starts with `#` (e.g. `#text`). */
+[[nodiscard]] inline std::string ui_upper_tag_name(Engine& engine, UiElementHandle element) {
+    std::string tag = ui_tag_name(engine, element);
+    if (!tag.empty() && tag.front() != '#') {
+        for (char& ch : tag) {
+            if (ch >= 'a' && ch <= 'z')
+                ch = static_cast<char>(ch - 'a' + 'A');
+        }
+    }
+    return tag;
+}
 /** A URL-reflecting attribute: its value parsed against `base`, the value if that fails, else "". */
 std::string ui_get_url_attribute(Engine& engine, UiElementHandle element, std::string_view name,
                                  std::string_view base);

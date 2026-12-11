@@ -7,6 +7,7 @@ import { compileAdaptations } from "../compiler/adaptations.js";
 import { gltfGroupFieldStore } from "../compiler/assignments.js";
 import { decodedAudioCodecs } from "../compiler/audio-surface.js";
 import { pinnedHandleKind } from "../compiler/data-types/pinned-handles.js";
+import { mirrorPublicDirUrls } from "../compiler/assets.js";
 import { packagedModuleUrl } from "../compiler/deployment.js";
 import {
     packagedFetchCandidate,
@@ -62,7 +63,6 @@ import {
     fetchedBytesFiles,
     hasWindowNavigationInRealm,
     patternUrls,
-    publicDirUrls,
     reachUiPostPasses,
     urlStringsOf,
 } from "./engine-reach-ui.js";
@@ -269,7 +269,10 @@ function reachOnce(
                                           expression.node,
                                       ) ??
                                       patternUrls(state, url.value) ??
-                                      publicDirUrls(state, "fetch"))
+                                      mirrorPublicDirUrls(
+                                          state.options,
+                                          "fetch",
+                                      ))
                                     : undefined;
                             if (!urls)
                                 return refuse(
@@ -944,12 +947,13 @@ function reachOnce(
     const hostUiLines = [...hostPageMarkup.lines];
     if (
         state.facts.realm &&
+        state.options.mirrorPublicDir &&
         state.options.publicDir &&
         (state.features.has("platform:http") ||
             state.features.has("audio:static-sound") ||
             state.features.has("audio:streaming-sound"))
     ) {
-        const urls = publicDirUrls(state, "fetch");
+        const urls = mirrorPublicDirUrls(state.options, "fetch");
         if (urls && urls.length > 0) {
             const candidates = urls
                 .map((requested) => ({

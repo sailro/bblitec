@@ -1125,13 +1125,20 @@ export class RendererLowerer {
                 samplers: samplerDeclarations.map(({ name }) => name),
                 samplerDeclarations,
                 externalTextures: program.externalTextures?.length ?? 0,
-                storageBuffers:
+                storageBuffers: (
                     reflection?.storageBuffers ??
                     program.storageBuffers.map((buffer) => ({
                         ...buffer,
                         vertex: false,
                         fragment: false,
-                    })),
+                    }))
+                ).map((buffer) => ({
+                    ...buffer,
+                    type:
+                        program.storageBuffers.find(
+                            (decl) => decl.name === buffer.name,
+                        )?.type ?? "array<vec4<f32>>",
+                })),
                 topology: program.topology ?? "triangle-list",
                 instanceColors:
                     program.useThinInstanceColors === true ||
@@ -1253,13 +1260,13 @@ export class RendererLowerer {
         {${info.samplerDeclarations
             .map(
                 (decl) =>
-                    `ShaderSamplerShape{ShaderSamplerSampleType::${decl.sampleType === "depth" ? "depth" : decl.sampleType === "unfilterable-float" ? "unfilterable_float" : "float_sample"}, ShaderSamplerViewDimension::${decl.viewDimension === "2d-array" ? "texture_2d_array" : "texture_2d"}, ${decl.comparison}}`,
+                    `ShaderSamplerShape{ShaderSamplerSampleType::${decl.sampleType === "depth" ? "depth" : decl.sampleType === "unfilterable-float" ? "unfilterable_float" : "float_sample"}, ShaderSamplerViewDimension::${decl.viewDimension === "2d-array" ? "texture_2d_array" : "texture_2d"}, ${decl.comparison}, ${stringLiteral(decl.sampleType ?? "float")}, ${stringLiteral(decl.viewDimension ?? "2d")}}`,
             )
             .join(", ")}},
         {${info.storageBuffers
             .map(
                 (buffer) =>
-                    `ShaderStorageBufferInfo{"${buffer.name}", ${buffer.vertex}, ${buffer.fragment}}`,
+                    `ShaderStorageBufferInfo{"${buffer.name}", ${stringLiteral(buffer.type)}, ${buffer.vertex}, ${buffer.fragment}}`,
             )
             .join(", ")}},
         ${info.externalTextures}u,
@@ -1623,10 +1630,13 @@ struct ShaderSamplerShape {
     ShaderSamplerViewDimension view_dimension =
         ShaderSamplerViewDimension::texture_2d;
     bool comparison = false;
+    const char* sample_type_name = "float";
+    const char* view_dimension_name = "2d";
 };
 
 struct ShaderStorageBufferInfo {
     const char* name = "";
+    const char* type = "";
     bool vertex = false;
     bool fragment = false;
 };

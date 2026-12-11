@@ -406,7 +406,7 @@ function mat4FactoryOperation(
             precision: "double",
         })),
         required: arity,
-        spell: (_engine, args) =>
+        spellNoEngine: (args) =>
             `bbl::ir::typed_value(${mat4FactoryCpp(
                 name,
                 args.map((arg) => arg ?? ""),
@@ -898,7 +898,7 @@ function physicsBodyVelocitySetter(angular: boolean): EngineOperation {
             { kind: "vec3", precision: "double" },
         ],
         required: 3,
-        spell: (_engine, [world, body, velocity]) =>
+        spellNoEngine: ([world, body, velocity]) =>
             `bbl::upstream::set_physics_body_velocity(${world}, ${body}, ${velocity}, ${angular})`,
         synchronous: true,
     };
@@ -910,7 +910,7 @@ function physicsBodyVelocityRow(which: "linear" | "angular"): EngineOperation {
         features: [],
         parameters: [handle("physics-world"), handle("physics-body")],
         required: 2,
-        spell: (_engine, [world, body]) =>
+        spellNoEngine: ([world, body]) =>
             `bbl::ir::vec3_value(${physicsBodyVelocityCpp(which, world ?? "", body ?? "")})`,
         value: true,
         synchronous: true,
@@ -1045,7 +1045,7 @@ function physicsShapeQueryRow(name: PhysicsShapeQueryName): EngineOperation {
             },
         ],
         required: 2,
-        spell: (_engine, [world, args]) =>
+        spellNoEngine: ([world, args]) =>
             `bbl::ir::physics_shape_query_value(${PHYSICS_SHAPE_QUERY.cpp(name, world ?? "", args ?? "")}, ${scalar === "distance" ? "true" : "false"})`,
         value: true,
         synchronous: true,
@@ -1677,24 +1677,90 @@ export type EngineArgument =
           readonly callbacks?: readonly BagCallback[];
           /** Native typed-array element kinds this bag argument accepts without boxing. */
           readonly typedArrayElements?: readonly TypedArrayElement[];
-          /** Its native form, over the engine the operation runs on. */
-          readonly spell: (bag: SpelledField, engine: string) => string;
+          /** Its native form, calling `engine()` only when the bag needs the program's engine. */
+          readonly spell: (bag: SpelledField, engine: () => string) => string;
+      }
+    /**
+     * A declarative typed options struct read from a runtime `bbl::ir::Value`
+     * bag (`typedBagCpp`): shared C++ struct-unpacking emitter.
+     */
+    | ({ readonly kind: "typed-bag" } & TypedBagSpec);
+
+/** Field conversion kind for a declarative runtime options bag (`typedBagCpp`). */
+export type TypedBagFieldKind =
+    | "bool"
+    | "number"
+    | "string"
+    | "vec3"
+    | "vec4"
+    | {
+          readonly kind: "handle";
+          readonly handle: EngineObjectKind;
+          readonly label: string;
+      }
+    | {
+          readonly kind: "custom";
+          readonly assign: (valueVar: string, targetField: string) => string;
       };
 
-export interface EngineOperation {
+/** One field of a declarative runtime options struct (`TypedBagSpec`). */
+export interface TypedBagField {
+    readonly ts: string;
+    readonly cpp: string;
+    readonly kind: TypedBagFieldKind;
+    readonly required?: true;
+    readonly presentFlag?: string;
+}
+
+/** Declarative specification for unpacking a runtime `bbl::ir::Value` bag into a C++ struct. */
+export interface TypedBagSpec {
+    readonly struct: string;
+    readonly fields: readonly TypedBagField[];
+    readonly nullable?: true;
+    readonly nonNull?: true;
+}
+
+/** Spells a runtime `bbl::ir::Value` options bag into a C++ struct per `spec`. */
+export function typedBagCpp(boxed: string, spec: TypedBagSpec): string {
+    const reads = spec.fields.map((field, i) => {
+        const v = `f${i}`;
+        const target = `o.${field.cpp}`;
+        let assign: string;
+        if (typeof field.kind === "string") {
+            assign =
+                field.kind === "bool"
+                    ? `${target} = bbl::ir::truthy(${v});`
+                    : field.kind === "number"
+                      ? `${target} = bbl::ir::to_number(${v});`
+                      : field.kind === "string"
+                        ? `${target} = bbl::ir::to_string(${v});`
+                        : field.kind === "vec3"
+                          ? `${target} = bbl::ir::vec3_point<bbl::Vec3d>(${v});`
+                          : `${target} = bbl::ir::vec4_point<bbl::Vec4d>(${v});`;
+        } else if (field.kind.kind === "handle") {
+            assign = `${target} = bbl::ir::unbox_engine<${engineObjectCppType(field.kind.handle)}>(${v}, ${stringLiteral(field.kind.label)});`;
+        } else {
+            assign = field.kind.assign(v, target);
+        }
+        if (field.presentFlag)
+            assign = `${assign} o.${field.presentFlag} = true;`;
+        const read = `bbl::ir::PropertyCache c${i}; const bbl::ir::Value ${v} = bbl::ir::get(v, ${stringLiteral(field.ts)}, c${i});`;
+        return field.required
+            ? `${read} ${assign}`
+            : `${read} if (!bbl::ir::is_nullish(${v})) { ${assign} }`;
+    });
+    if (spec.nullable) {
+        return `([](const bbl::ir::Value& v) -> bbl::js::Nullable<${spec.struct}> { if (bbl::ir::is_nullish(v)) return std::nullopt; ${spec.struct} o{}; ${reads.join(" ")} return o; }(${boxed}))`;
+    }
+    const guard = spec.nonNull ? "" : "if (bbl::ir::is_nullish(v)) return o; ";
+    return `([](const bbl::ir::Value& v) -> ${spec.struct} { ${spec.struct} o{}; ${guard}${reads.join(" ")} return o; }(${boxed}))`;
+}
+
+interface EngineOperationCommon {
     /** Its parameters' native forms, in order. */
     readonly parameters: readonly EngineArgument[];
     /** How many leading parameters a call must pass; the rest take their default. */
     readonly required: number;
-    /**
-     * The native call: `engine` is the engine the operation runs on, each
-     * argument spelled in its parameter's form (the canvas as ""), an
-     * omitted one undefined.
-     */
-    readonly spell: (
-        engine: string,
-        args: readonly (string | undefined)[],
-    ) => string;
     /** The handle kind of its result; undefined for none. */
     readonly result?: EngineObjectKind;
     /**
@@ -1774,6 +1840,44 @@ export interface EngineOperation {
             readonly lines: readonly string[];
         };
     };
+}
+
+/**
+ * An engine operation: either `spell(engine, args)` when the native call needs
+ * the program's engine, or `spellNoEngine(args)` when it runs without one.
+ */
+export type EngineOperation = EngineOperationCommon &
+    (
+        | {
+              /**
+               * The native call: `engine` is the engine the operation runs on,
+               * each argument spelled in its parameter's form (the canvas as
+               * ""), an omitted one undefined.
+               */
+              readonly spell: (
+                  engine: string,
+                  args: readonly (string | undefined)[],
+              ) => string;
+              readonly spellNoEngine?: undefined;
+          }
+        | {
+              readonly spell?: undefined;
+              /** The native call for an operation that does not take an engine. */
+              readonly spellNoEngine: (
+                  args: readonly (string | undefined)[],
+              ) => string;
+          }
+    );
+
+/** Spells an `EngineOperation` when an engine expression is available. */
+export function spellEngineOperation(
+    operation: EngineOperation,
+    engine: string,
+    args: readonly (string | undefined)[],
+): string {
+    return operation.spellNoEngine
+        ? operation.spellNoEngine(args)
+        : operation.spell(engine, args);
 }
 
 /**
@@ -2223,7 +2327,10 @@ const ANIMATION_MANAGER_UPDATE = {
  * step and update callback; with an update callback and no engine, the
  * manager runs on the program's.
  */
-function animationManagerFromBag(bag: SpelledField, engine: string): string {
+function animationManagerFromBag(
+    bag: SpelledField,
+    engine: () => string,
+): string {
     const names =
         bag.names ??
         bag.fail("its options are spelled from an object literal only.");
@@ -2239,7 +2346,7 @@ function animationManagerFromBag(bag: SpelledField, engine: string): string {
         update &&
         (update.callback?.(ANIMATION_MANAGER_UPDATE) ??
             update.fail("its onUpdate is a callback the engine reach walked."));
-    const runsOn = named?.cpp ?? (onUpdate ? engine : undefined);
+    const runsOn = named?.cpp ?? (onUpdate ? engine() : undefined);
     return animationManagerCpp({
         ...(runsOn ? { engine: runsOn } : {}),
         fields: animationManagerFields(
@@ -2603,7 +2710,7 @@ const PREPARED_MATERIAL_PREDICATE: EngineOperation = {
     features: [],
     parameters: [{ kind: "prepared", anywhere: true }],
     required: 1,
-    spell: () => "",
+    spellNoEngine: () => "",
     value: true,
     synchronous: true,
 };
@@ -2624,7 +2731,7 @@ function meshGeometryResize(shared: boolean): EngineOperation {
             ...optionalGeometryStreams(name),
         ],
         required: 5,
-        spell: (_engine, [engine, meshes, ...streams]) =>
+        spellNoEngine: ([engine, meshes, ...streams]) =>
             meshGeometryResizeCpp(
                 shared,
                 engine ?? "",
@@ -3049,7 +3156,7 @@ function computeTaskMembership(add: boolean): EngineOperation {
         features: [COMPUTE_TASK.executionFeature],
         parameters: [handle("compute-task"), handle("compute-dispatch")],
         required: 2,
-        spell: (_engine, [task, dispatch]) =>
+        spellNoEngine: ([task, dispatch]) =>
             COMPUTE_TASK.membershipCpp(add, task ?? "", dispatch ?? ""),
         synchronous: true,
     };
@@ -3068,7 +3175,7 @@ function computeBindingDeclaration(factory: string): EngineOperation {
             { kind: "bag", spell: computeBindingOptionsCpp },
         ],
         required: 2,
-        spell: (_engine, [label, options]) =>
+        spellNoEngine: ([label, options]) =>
             COMPUTE_BINDING_DECL.callCpp(factory, label ?? "", options ?? ""),
         result: "compute-binding-decl",
         synchronous: true,
@@ -3088,7 +3195,7 @@ function computeUniformScalarSetter(setter: string): EngineOperation {
             { kind: "number", precision: "float" },
         ],
         required: 3,
-        spell: (_engine, [writer, field, value]) =>
+        spellNoEngine: ([writer, field, value]) =>
             COMPUTE_UNIFORM_WRITER.setCpp(
                 setter,
                 writer ?? "",
@@ -4139,24 +4246,38 @@ const PROCEDURAL_SKY_SCALARS = [
  * of `PROCEDURAL_SKY_SCALARS`, read once in that order, ToNumber; the
  * pin validates them.
  */
+const PROCEDURAL_SKY_BAG_SPEC: TypedBagSpec = {
+    struct: "bbl::ProceduralSkyOptions",
+    nonNull: true,
+    fields: [
+        {
+            ts: "sunDirection",
+            cpp: "sunDirection",
+            required: true,
+            kind: {
+                kind: "custom",
+                assign: (v, target) =>
+                    `for (std::size_t lane = 0; lane < 3; ++lane) ${target}[lane] = bbl::ir::tuple_number(${v}, lane);`,
+            },
+        },
+        ...PROCEDURAL_SKY_SCALARS.map((name): TypedBagField => ({
+            ts: name,
+            cpp: name,
+            kind: "number",
+            required: true,
+        })),
+    ],
+};
+
 export function proceduralSkyOptionsFromValueCpp(options: string): string {
-    const scalars = PROCEDURAL_SKY_SCALARS.map(
-        (name) => `result.${name} = bbl::ir::to_number(member("${name}"));`,
-    );
-    return `[](const bbl::ir::Value& options) { const auto member = [&](const char* key) { return bbl::ir::get(options, key); }; bbl::ProceduralSkyOptions result; const bbl::ir::Value direction = member("sunDirection"); for (std::size_t lane = 0; lane < 3; ++lane) result.sunDirection[lane] = bbl::ir::tuple_number(direction, lane); ${scalars.join(" ")} return result; }(${options})`;
+    return typedBagCpp(options, PROCEDURAL_SKY_BAG_SPEC);
 }
 
 /** Procedural sky options held as a value, spelled from an options bag. */
 function proceduralSkyOptionsBag(): EngineArgument {
     return {
-        kind: "bag",
-        spell: (options) =>
-            proceduralSkyOptionsFromValueCpp(
-                options.boxed?.() ??
-                    options.fail(
-                        "Procedural sky options are held as a value here.",
-                    ),
-            ),
+        kind: "typed-bag",
+        ...PROCEDURAL_SKY_BAG_SPEC,
     };
 }
 
@@ -4181,7 +4302,7 @@ function quaternionTupleOperation(inverse: boolean): EngineOperation {
             precision: "double",
         })),
         required: count,
-        spell: (_engine, lanes) =>
+        spellNoEngine: (lanes) =>
             `bbl::ir::tuple_value(${quaternionTupleCpp(
                 inverse,
                 lanes.map((lane) => lane ?? ""),
@@ -4551,7 +4672,7 @@ function csgOutput(
             { kind: "prepared" },
         ],
         required: partitioned ? 3 : 2,
-        spell: () => "",
+        spellNoEngine: () => "",
         ...(partitioned
             ? { value: true as const }
             : { result: "mesh" as const }),
@@ -4630,7 +4751,7 @@ const effectWrapperCreation: EngineOperation = {
     features: ["effect:wrapper"],
     parameters: [handle("engine"), { kind: "prepared" }],
     required: 2,
-    spell: (_engine, [engine, index]) =>
+    spellNoEngine: ([engine, index]) =>
         `bbl::create_effect_wrapper(${engine}, ${index})`,
     result: "effect-wrapper",
     synchronous: true,
@@ -4653,7 +4774,7 @@ const effectRenderTask: EngineOperation = {
         handle("scene"),
     ],
     required: 2,
-    spell: (_engine, [options, engine]) =>
+    spellNoEngine: ([options, engine]) =>
         `bbl::create_effect_render_task(${engine}, ${options})`,
     result: "task",
     synchronous: true,
@@ -4681,7 +4802,7 @@ const particleSprite2DRegistration: EngineOperation = {
         { kind: "absorbed" },
     ],
     required: 2,
-    spell: () => "",
+    spellNoEngine: () => "",
     synchronous: true,
 };
 
@@ -4692,7 +4813,7 @@ function splatContainerLoad(loader: string): EngineOperation {
         features: ["loader:splat", row.feature, "renderer:scene"],
         parameters: [handle("scene"), { kind: "prepared" }],
         required: 2,
-        spell: (_engine, [scene, path]) =>
+        spellNoEngine: ([scene, path]) =>
             `bbl::${row.entryPoint}(${scene}, ${path})`,
         result: "splat-mesh",
         synchronous: true,
@@ -4819,7 +4940,7 @@ function renderTargetTextureOperation(surfaceSized: boolean): EngineOperation {
             { kind: "absorbed" },
         ],
         required: 2,
-        spell: (_engine, [engine, options]) =>
+        spellNoEngine: ([engine, options]) =>
             `bbl::create_render_target_texture(${engine}, ${options}${surfaceSized ? ", true" : ""})`,
         result: "render-target-texture",
         synchronous: true,
@@ -5141,11 +5262,28 @@ function navMeshBuildParamsFromBag(
             options.fail(
                 "createNavMeshFromSources's params are held as a value here.",
             );
-        const reads = [...NAV_MESH_BUILD_PARAM_FIELDS].map(
-            ([name, field], i) =>
-                `bbl::ir::PropertyCache c${i}; const bbl::ir::Value f${i} = bbl::ir::get(v, ${stringLiteral(name)}, c${i}); if (!bbl::ir::is_nullish(f${i})) parameters.${field} = bbl::ir::to_number(f${i});`,
-        );
-        return `([](const bbl::ir::Value& v) -> bbl::pal::NavMeshBuildParams { bbl::pal::NavMeshBuildParams parameters{}; ${reads.join(" ")} bbl::ir::PropertyCache cc; const bbl::ir::Value conn = bbl::ir::get(v, "offMeshConnections", cc); if (!bbl::ir::is_nullish(conn)) parameters.off_mesh_connections = bbl::ir::off_mesh_connections<bbl::pal::NavOffMeshConnection>(conn); return parameters; }(${boxed}))`;
+        return typedBagCpp(boxed, {
+            struct: "bbl::pal::NavMeshBuildParams",
+            nonNull: true,
+            fields: [
+                ...[...NAV_MESH_BUILD_PARAM_FIELDS].map(
+                    ([ts, cpp]): TypedBagField => ({
+                        ts,
+                        cpp,
+                        kind: "number",
+                    }),
+                ),
+                {
+                    ts: "offMeshConnections",
+                    cpp: "off_mesh_connections",
+                    kind: {
+                        kind: "custom",
+                        assign: (v, target) =>
+                            `${target} = bbl::ir::off_mesh_connections<bbl::pal::NavOffMeshConnection>(${v});`,
+                    },
+                },
+            ],
+        });
     }
     const names = options.names ?? [];
     for (const name of names) {
@@ -5295,7 +5433,7 @@ function pinnedVec3Operation(
         features: [],
         parameters: operands.map(([, kind]) => VEC3_OPERAND[kind]),
         required: options.required ?? operands.length,
-        spell: (_engine, args) =>
+        spellNoEngine: (args) =>
             `${nativeName}(${args.filter((arg): arg is string => arg !== undefined).join(", ")})`,
         native: {
             name: nativeName,
@@ -5419,7 +5557,7 @@ function compositeGizmoOperations(): Record<string, EngineOperation> {
                             },
                         ],
                         required: 2,
-                        spell: (_engine, [engine, layer, options]) =>
+                        spellNoEngine: ([engine, layer, options]) =>
                             COMPOSITE_GIZMO_CPP.factory(
                                 shape,
                                 engine ?? "",
@@ -5504,7 +5642,7 @@ function soundSourceDisposalCpp(source: string): string {
 /** Field kind for an audio options struct whose fields are `bbl::js::Nullable<T>`. */
 type AudioOptionKind = "bool" | "number" | "string" | "vec3" | "vec4";
 
-/** Spells an audio option bag into its lowered C++ struct (`StaticSoundOptions`, `SpatialSoundOptions`, etc.). */
+/** Spells an audio option bag into its lowered C++ struct via declarative `typed-bag`. */
 function audioOptionsBag(
     structName: string,
     fields: readonly (readonly [
@@ -5515,29 +5653,10 @@ function audioOptionsBag(
     optionalStruct = false,
 ): EngineArgument {
     return {
-        kind: "bag",
-        spell: (bag) => {
-            const boxed =
-                bag.boxed?.() ??
-                bag.fail(`${structName} options are held as a value here.`);
-            const reads = fields.map(([tsName, cppName, kind], i) => {
-                const read = `const bbl::ir::Value f${i} = bbl::ir::get(v, ${stringLiteral(tsName)}, c${i});`;
-                const assign =
-                    kind === "bool"
-                        ? `o.${cppName} = bbl::ir::truthy(f${i});`
-                        : kind === "number"
-                          ? `o.${cppName} = bbl::ir::to_number(f${i});`
-                          : kind === "string"
-                            ? `o.${cppName} = bbl::ir::to_string(f${i});`
-                            : kind === "vec3"
-                              ? `o.${cppName} = bbl::ir::vec3_point<bbl::Vec3d>(f${i});`
-                              : `o.${cppName} = bbl::ir::vec4_point<bbl::Vec4d>(f${i});`;
-                return `bbl::ir::PropertyCache c${i}; ${read} if (!bbl::ir::is_nullish(f${i})) { ${assign} }`;
-            });
-            if (optionalStruct)
-                return `([](const bbl::ir::Value& v) -> bbl::js::Nullable<${structName}> { if (bbl::ir::is_nullish(v)) return std::nullopt; ${structName} o{}; ${reads.join(" ")} return o; }(${boxed}))`;
-            return `([](const bbl::ir::Value& v) -> ${structName} { ${structName} o{}; if (bbl::ir::is_nullish(v)) return o; ${reads.join(" ")} return o; }(${boxed}))`;
-        },
+        kind: "typed-bag",
+        struct: structName,
+        fields: fields.map(([ts, cpp, kind]) => ({ ts, cpp, kind })),
+        ...(optionalStruct ? { nullable: true as const } : {}),
     };
 }
 
@@ -5643,7 +5762,7 @@ function audioEngineOperations(): Record<string, EngineOperation> {
                 staticSoundOptions,
             ],
             required: 2,
-            spell: (_engine, [engine, source, options]) =>
+            spellNoEngine: ([engine, source, options]) =>
                 `bbl::ir::promise_boxed(bbl::create_sound_async(${engine ?? ""}, ${source ?? ""}, ${options ?? "bbl::StaticSoundOptions{}"}))`,
             value: true,
             synchronous: false,
@@ -5653,7 +5772,7 @@ function audioEngineOperations(): Record<string, EngineOperation> {
             audioLibraryRoot: true,
             parameters: [handle("static-sound"), playOptions],
             required: 1,
-            spell: (_engine, [sound, options]) =>
+            spellNoEngine: ([sound, options]) =>
                 `bbl::play_sound(${sound ?? ""}${options ? `, ${options}` : ""})`,
             synchronous: true,
         },
@@ -5662,7 +5781,7 @@ function audioEngineOperations(): Record<string, EngineOperation> {
             audioLibraryRoot: true,
             parameters: [handle("static-sound"), stopOptions],
             required: 1,
-            spell: (_engine, [sound, options]) =>
+            spellNoEngine: ([sound, options]) =>
                 `bbl::stop_sound(${sound ?? ""}${options ? `, ${options}` : ""})`,
             synchronous: true,
         },
@@ -5675,7 +5794,7 @@ function audioEngineOperations(): Record<string, EngineOperation> {
                 rampOptions,
             ],
             required: 2,
-            spell: (_engine, [sound, value, options]) =>
+            spellNoEngine: ([sound, value, options]) =>
                 `bbl::set_sound_volume(${sound ?? ""}, ${value ?? ""}${options ? `, ${options}` : ""})`,
             synchronous: true,
         },
@@ -5684,7 +5803,7 @@ function audioEngineOperations(): Record<string, EngineOperation> {
             audioLibraryRoot: true,
             parameters: [handle("static-sound")],
             required: 1,
-            spell: (_engine, [sound]) => `bbl::dispose_sound(${sound ?? ""})`,
+            spellNoEngine: ([sound]) => `bbl::dispose_sound(${sound ?? ""})`,
             synchronous: true,
         },
         enableSpatial: {
@@ -5692,7 +5811,7 @@ function audioEngineOperations(): Record<string, EngineOperation> {
             audioLibraryRoot: true,
             parameters: [handle("static-sound"), spatialOptions],
             required: 1,
-            spell: (_engine, [host, options]) =>
+            spellNoEngine: ([host, options]) =>
                 `bbl::enable_spatial(${host ?? ""}${options ? `, ${options}` : ""})`,
             synchronous: true,
         },
@@ -5704,7 +5823,7 @@ function audioEngineOperations(): Record<string, EngineOperation> {
                 { kind: "vec3", precision: "double" },
             ],
             required: 2,
-            spell: (_engine, [host, position]) =>
+            spellNoEngine: ([host, position]) =>
                 `bbl::set_spatial_position(${host ?? ""}, ${position ?? ""})`,
             synchronous: true,
         },
@@ -5716,7 +5835,7 @@ function audioEngineOperations(): Record<string, EngineOperation> {
                 { kind: "vec3", precision: "double" },
             ],
             required: 2,
-            spell: (_engine, [engine, position]) =>
+            spellNoEngine: ([engine, position]) =>
                 `bbl::set_spatial_listener_position(${engine ?? ""}, ${position ?? ""})`,
             synchronous: true,
         },
@@ -5725,7 +5844,7 @@ function audioEngineOperations(): Record<string, EngineOperation> {
             audioLibraryRoot: true,
             parameters: [handle("audio-engine")],
             required: 1,
-            spell: (_engine, [engine]) =>
+            spellNoEngine: ([engine]) =>
                 `bbl::create_audio_engine_media_stream(${engine ?? ""})`,
             result: "audio-engine-media-stream",
             synchronous: true,
@@ -5735,7 +5854,7 @@ function audioEngineOperations(): Record<string, EngineOperation> {
             audioLibraryRoot: true,
             parameters: [handle("audio-engine"), handle("audio-node")],
             required: 2,
-            spell: (_engine, [engine, node]) =>
+            spellNoEngine: ([engine, node]) =>
                 `bbl::ir::promise_boxed(${soundSourceCpp(engine ?? "", node ?? "", "bbl::SoundSourceOptions{}")})`,
             value: true,
             synchronous: false,
@@ -5746,7 +5865,7 @@ function audioEngineOperations(): Record<string, EngineOperation> {
             features: [],
             parameters: [handle("audio-engine")],
             required: 1,
-            spell: (_engine, [engine]) =>
+            spellNoEngine: ([engine]) =>
                 audioEngineDisposalCpp(AUDIO_ENGINE_DISPOSAL, engine ?? ""),
             synchronous: true,
             native: {
@@ -5759,7 +5878,7 @@ function audioEngineOperations(): Record<string, EngineOperation> {
             audioLibraryRoot: true,
             parameters: [handle("audio-source")],
             required: 1,
-            spell: (_engine, [source]) => soundSourceDisposalCpp(source ?? ""),
+            spellNoEngine: ([source]) => soundSourceDisposalCpp(source ?? ""),
             synchronous: true,
         },
         // The resume runs at the call; its promise is already settled.
@@ -5767,7 +5886,7 @@ function audioEngineOperations(): Record<string, EngineOperation> {
             features: [],
             parameters: [handle("audio-engine")],
             required: 1,
-            spell: (_engine, [engine]) =>
+            spellNoEngine: ([engine]) =>
                 `(${audioEngineUnlockCpp(engine ?? "")}, bbl::ir::promise_resolve())`,
             value: true,
             synchronous: true,
@@ -5794,7 +5913,7 @@ function displayGizmoOperations(): Record<string, EngineOperation> {
                         },
                     ],
                     required: 2,
-                    spell: (_engine, [engine, layer]) =>
+                    spellNoEngine: ([engine, layer]) =>
                         DISPLAY_GIZMO_CPP.factory(
                             shape,
                             engine ?? "",
@@ -5846,7 +5965,7 @@ function editGizmoOperations(): Record<string, EngineOperation> {
                         },
                     ],
                     required: 3,
-                    spell: (_engine, [engine, layer, options]) =>
+                    spellNoEngine: ([engine, layer, options]) =>
                         editGizmoCpp(shape, engine ?? "", layer ?? "", [
                             options ?? "",
                         ]),
@@ -6342,7 +6461,7 @@ function sceneTaskAdd(atStart: boolean): EngineOperation {
         ],
         parameters: [handle("scene"), handle("task")],
         required: 2,
-        spell: (_engine, [scene, task]) =>
+        spellNoEngine: ([scene, task]) =>
             `[&](auto default_scene) { ${DEFAULT_RENDER_TASK_FUNCTION}(default_scene); ${liveTaskAddCpp("default_scene", task ?? "", atStart)}; }(${scene})`,
         native: {
             name: DEFAULT_RENDER_TASK_FUNCTION,
@@ -6609,7 +6728,7 @@ const PHYSICS_PRIVATE_OPERATIONS: Readonly<Record<string, EngineOperation>> = {
         features: [],
         parameters: [handle("physics-body")],
         required: 1,
-        spell: (_engine, [body]) => PHYSICS_PRIVATE.bodyWorld(body ?? ""),
+        spellNoEngine: ([body]) => PHYSICS_PRIVATE.bodyWorld(body ?? ""),
         result: "physics-world",
         synchronous: true,
     },
@@ -6617,7 +6736,7 @@ const PHYSICS_PRIVATE_OPERATIONS: Readonly<Record<string, EngineOperation>> = {
         features: [],
         parameters: [handle("physics-body")],
         required: 1,
-        spell: (_engine, [body]) =>
+        spellNoEngine: ([body]) =>
             `bbl::ir::box_engine(${PHYSICS_PRIVATE.nativeBody(body ?? "")})`,
         value: true,
         synchronous: true,
@@ -6626,7 +6745,7 @@ const PHYSICS_PRIVATE_OPERATIONS: Readonly<Record<string, EngineOperation>> = {
         features: [],
         parameters: [handle("physics-world"), handle("physics-body")],
         required: 2,
-        spell: (_engine, [world, body]) =>
+        spellNoEngine: ([world, body]) =>
             `bbl::ir::Value(${PHYSICS_PRIVATE.hasBody(world ?? "", body ?? "")})`,
         value: true,
         synchronous: true,
@@ -6635,7 +6754,7 @@ const PHYSICS_PRIVATE_OPERATIONS: Readonly<Record<string, EngineOperation>> = {
         features: [],
         parameters: [handle("physics-world")],
         required: 1,
-        spell: (_engine, [world]) =>
+        spellNoEngine: ([world]) =>
             `bbl::ir::Value(${PHYSICS_PRIVATE.bodyCount(world ?? "")})`,
         value: true,
         synchronous: true,
@@ -6645,7 +6764,7 @@ const PHYSICS_PRIVATE_OPERATIONS: Readonly<Record<string, EngineOperation>> = {
         features: ["physics:thin-instances"],
         parameters: [handle("physics-world"), handle("physics-body")],
         required: 2,
-        spell: (_engine, [world, body]) =>
+        spellNoEngine: ([world, body]) =>
             `[&](const auto& world, const auto& body) -> bbl::ir::Value { if (!${PHYSICS_PRIVATE.thinEnabled("world")}) return bbl::ir::Value(); const auto count = ${PHYSICS_PRIVATE.thinCall("count", "world", "body")}; return count ? bbl::ir::Value(*count) : bbl::ir::Value(); }(${world}, ${body})`,
         value: true,
         synchronous: true,
@@ -6659,7 +6778,7 @@ const PHYSICS_PRIVATE_OPERATIONS: Readonly<Record<string, EngineOperation>> = {
             { kind: "number", precision: "double" },
         ],
         required: 3,
-        spell: (_engine, [world, body, index]) =>
+        spellNoEngine: ([world, body, index]) =>
             `[&](const auto& world, const auto& body, double index) -> bbl::ir::Value { if (!${PHYSICS_PRIVATE.thinEnabled("world")}) throw bbl::js::NamedError("TypeError", "Cannot read properties of undefined (reading 'instance')"); const auto native = ${PHYSICS_PRIVATE.thinCall("instance", "world", "body", "index")}; if (!native) return bbl::ir::Value(); return bbl::ir::box_engine(*native); }(${world}, ${body}, ${index})`,
         value: true,
         synchronous: true,
@@ -6672,7 +6791,7 @@ const PHYSICS_PRIVATE_OPERATIONS: Readonly<Record<string, EngineOperation>> = {
             { kind: "number", precision: "double" },
         ],
         required: 3,
-        spell: (_engine, [, body, state]) =>
+        spellNoEngine: ([, body, state]) =>
             `bbl::ir::Value(${PHYSICS_PRIVATE.setActive(body ?? "", state ?? "")})`,
         value: true,
         synchronous: true,
@@ -6695,7 +6814,7 @@ const PHYSICS_PRIVATE_OPERATIONS: Readonly<Record<string, EngineOperation>> = {
                         })),
                     ],
                     required: 2 + call.args.length,
-                    spell: (_engine, [, body, ...args]) =>
+                    spellNoEngine: ([, body, ...args]) =>
                         `bbl::ir::data_value(bbl::upstream::${call.native}(${[body, ...args].join(", ")}))`,
                     value: true,
                     synchronous: true,
@@ -6838,7 +6957,7 @@ function physicsShapeFilterMaskOperation(
             { kind: "number", precision: "double" },
         ],
         required: 3,
-        spell: (_engine, [world, shape, mask]) =>
+        spellNoEngine: ([world, shape, mask]) =>
             physicsShapeFilterMaskCpp(
                 name,
                 world ?? "",
@@ -7061,7 +7180,7 @@ export const ENGINE_OPERATIONS = operations({
             { kind: "prepared", anywhere: true },
         ],
         required: 1,
-        spell: (_engine, [engine]) => `bbl::create_scene_context(${engine})`,
+        spellNoEngine: ([engine]) => `bbl::create_scene_context(${engine})`,
         result: "scene",
         synchronous: true,
     },
@@ -7070,7 +7189,7 @@ export const ENGINE_OPERATIONS = operations({
         features: ["backend:sdl", "engine:gpu-task-timing"],
         parameters: [handle("engine")],
         required: 1,
-        spell: (_engine, [engine]) =>
+        spellNoEngine: ([engine]) =>
             `bbl::ir::Value(${renderTaskGpuTimingSupportedCpp(gpuTaskTimingStateCpp(engine ?? ""))})`,
         value: true,
         synchronous: true,
@@ -7085,7 +7204,7 @@ export const ENGINE_OPERATIONS = operations({
         irHeader: "ir_gpu_task_timing.hpp",
         parameters: [handle("engine")],
         required: 1,
-        spell: (_engine, [engine]) =>
+        spellNoEngine: ([engine]) =>
             `bbl::ir::render_task_gpu_timings(${gpuTaskTimingStateCpp(engine ?? "")})`,
         value: true,
         synchronous: true,
@@ -7143,7 +7262,7 @@ export const ENGINE_OPERATIONS = operations({
             },
         ],
         required: 3,
-        spell: (_engine, [engine, generator, options]) =>
+        spellNoEngine: ([engine, generator, options]) =>
             `bbl::ir::promise_void([&]() { const auto rejection = ${CSM_STATIC_CACHE.cpp(engine ?? "", generator ?? "", [options ?? ""])}; return ${CSM_STATIC_CACHE.promiseCpp("rejection")}; }())`,
         value: true,
         synchronous: false,
@@ -7165,7 +7284,7 @@ export const ENGINE_OPERATIONS = operations({
             },
         ],
         required: 2,
-        spell: (_engine, [engine, enabled]) =>
+        spellNoEngine: ([engine, enabled]) =>
             `bbl::ir::set_render_task_gpu_timing_enabled_value(${gpuTaskTimingStateCpp(engine ?? "")}, ${enabled})`,
         value: true,
         synchronous: false,
@@ -7184,7 +7303,7 @@ export const ENGINE_OPERATIONS = operations({
             },
         ],
         required: 2,
-        spell: (_engine, [engine, enabled]) =>
+        spellNoEngine: ([engine, enabled]) =>
             `bbl::set_gpu_timing_enabled(${gpuTaskTimingStateCpp(engine ?? "")}, ${enabled})`,
         synchronous: true,
     },
@@ -7200,7 +7319,7 @@ export const ENGINE_OPERATIONS = operations({
             },
         ],
         required: 2,
-        spell: (_engine, [engine, task, options]) =>
+        spellNoEngine: ([engine, task, options]) =>
             `bbl::ir::measure_render_task_overdraw_cost(${engine ?? ""}, ${task ?? ""}${options ? `, ${options}` : ""})`,
         value: true,
         synchronous: false,
@@ -7233,7 +7352,7 @@ export const ENGINE_OPERATIONS = operations({
             },
         ],
         required: 2,
-        spell: (_engine, [engine, layer, options]) =>
+        spellNoEngine: ([engine, layer, options]) =>
             BOUNDING_BOX_GIZMO.cpp(engine ?? "", layer ?? "", [
                 options ??
                     gizmoOptionsFromBag(
@@ -7264,7 +7383,7 @@ export const ENGINE_OPERATIONS = operations({
             { kind: "bag", spell: overlayTargetsFromBag },
         ],
         required: 2,
-        spell: (_engine, [scene, targets]) =>
+        spellNoEngine: ([scene, targets]) =>
             utilityLayerCpp(scene ?? "", targets ?? ""),
         result: "utility-layer",
         synchronous: true,
@@ -7287,7 +7406,7 @@ export const ENGINE_OPERATIONS = operations({
             { kind: "bag", spell: overlayTargetsFromBag },
         ],
         required: 2,
-        spell: (_engine, [base, targets]) =>
+        spellNoEngine: ([base, targets]) =>
             `bbl::create_overlay_scene(${base}, ${targets})`,
         result: "scene",
         synchronous: true,
@@ -7359,7 +7478,7 @@ export const ENGINE_OPERATIONS = operations({
             },
         ],
         required: 2,
-        spell: (_engine, [engine, canvas]) =>
+        spellNoEngine: ([engine, canvas]) =>
             ADDITIONAL_SURFACE.cpp(engine ?? "", canvas ?? ""),
         result: "surface",
         synchronous: true,
@@ -7368,7 +7487,7 @@ export const ENGINE_OPERATIONS = operations({
         features: [],
         parameters: [handle("surface")],
         required: 1,
-        spell: (_engine, [surface]) => surfaceDisposalCpp(surface ?? ""),
+        spellNoEngine: ([surface]) => surfaceDisposalCpp(surface ?? ""),
         synchronous: true,
     },
     /**
@@ -7389,7 +7508,7 @@ export const ENGINE_OPERATIONS = operations({
             },
         ],
         required: 1,
-        spell: (_engine, [surface]) =>
+        spellNoEngine: ([surface]) =>
             `(static_cast<void>(${surface}), ${detachFunctionCpp("bbl::js::Callback<void()>([]() {})")})`,
         value: true,
         detach: true,
@@ -7412,7 +7531,7 @@ export const ENGINE_OPERATIONS = operations({
             },
         ],
         required: 0,
-        spell: () => NAVIGATION_CPP.plugin(),
+        spellNoEngine: () => NAVIGATION_CPP.plugin(),
         result: "navigation",
         synchronous: true,
     },
@@ -7488,7 +7607,7 @@ export const ENGINE_OPERATIONS = operations({
             },
         ],
         required: 3,
-        spell: (_engine, [plugin, sources, paramsAndFlag]) =>
+        spellNoEngine: ([plugin, sources, paramsAndFlag]) =>
             NAVIGATION_CPP.navMeshFromSources(
                 plugin ?? "",
                 sources ?? "",
@@ -7500,7 +7619,7 @@ export const ENGINE_OPERATIONS = operations({
         features: [],
         parameters: [handle("navigation")],
         required: 1,
-        spell: (_engine, [plugin]) =>
+        spellNoEngine: ([plugin]) =>
             `bbl::ir::nav_debug_geometry_value(${NAVIGATION_CPP.debugGeometry(plugin ?? "")})`,
         value: true,
         synchronous: true,
@@ -7513,7 +7632,7 @@ export const ENGINE_OPERATIONS = operations({
             { kind: "vec3", precision: "double" },
         ],
         required: 3,
-        spell: (_engine, [plugin, start, end]) =>
+        spellNoEngine: ([plugin, start, end]) =>
             `bbl::ir::nav_raycast_value(${NAVIGATION_CPP.raycast(plugin ?? "", start ?? "", end ?? "")})`,
         value: true,
         synchronous: true,
@@ -7525,7 +7644,7 @@ export const ENGINE_OPERATIONS = operations({
             { kind: "vec3", precision: "double" },
         ],
         required: 2,
-        spell: (_engine, [plugin, position]) =>
+        spellNoEngine: ([plugin, position]) =>
             `bbl::ir::vec3_value(${NAVIGATION_CPP.closestPoint(plugin ?? "", position ?? "")})`,
         value: true,
         synchronous: true,
@@ -7539,7 +7658,7 @@ export const ENGINE_OPERATIONS = operations({
             VEC3_OPERAND.out,
         ],
         required: 4,
-        spell: (_engine, [plugin, position, halfExtents, out]) =>
+        spellNoEngine: ([plugin, position, halfExtents, out]) =>
             `bbl::ir::Value(${NAVIGATION_CPP.closestPointWithinInto(
                 plugin ?? "",
                 position ?? "",
@@ -7557,7 +7676,7 @@ export const ENGINE_OPERATIONS = operations({
             { kind: "vec3", precision: "double" },
         ],
         required: 3,
-        spell: (_engine, [plugin, start, end]) =>
+        spellNoEngine: ([plugin, start, end]) =>
             `bbl::ir::Value(${NAVIGATION_CPP.rayBlockedFast(
                 plugin ?? "",
                 start ?? "",
@@ -7570,8 +7689,7 @@ export const ENGINE_OPERATIONS = operations({
         features: [],
         parameters: [handle("navigation")],
         required: 1,
-        spell: (_engine, [plugin]) =>
-            NAVIGATION_CPP.disposePlugin(plugin ?? ""),
+        spellNoEngine: ([plugin]) => NAVIGATION_CPP.disposePlugin(plugin ?? ""),
         synchronous: true,
     },
     createNavCrowd: {
@@ -7582,7 +7700,7 @@ export const ENGINE_OPERATIONS = operations({
             { kind: "number", precision: "double" },
         ],
         required: 3,
-        spell: (_engine, [plugin, maxAgents, maxAgentRadius]) =>
+        spellNoEngine: ([plugin, maxAgents, maxAgentRadius]) =>
             NAVIGATION_CPP.crowd(
                 plugin ?? "",
                 maxAgents ?? "",
@@ -7600,7 +7718,7 @@ export const ENGINE_OPERATIONS = operations({
             { kind: "bag", spell: agentParamsFromBag },
         ],
         required: 3,
-        spell: (_engine, [crowd, position, parameters]) =>
+        spellNoEngine: ([crowd, position, parameters]) =>
             `bbl::ir::Value(static_cast<double>(${NAVIGATION_CPP.addAgent(crowd ?? "", position ?? "", parameters ?? "")}))`,
         value: true,
         synchronous: true,
@@ -7612,7 +7730,7 @@ export const ENGINE_OPERATIONS = operations({
             { kind: "number", precision: "double" },
         ],
         required: 2,
-        spell: (_engine, [crowd, index]) =>
+        spellNoEngine: ([crowd, index]) =>
             `bbl::ir::vec3_value(${NAVIGATION_CPP.agentPosition(crowd ?? "", index ?? "")})`,
         value: true,
         synchronous: true,
@@ -7672,7 +7790,7 @@ export const ENGINE_OPERATIONS = operations({
         features: ["math:normalize-vec3"],
         parameters: [VEC3_OPERAND.vec3],
         required: 1,
-        spell: (_engine, [v]) =>
+        spellNoEngine: ([v]) =>
             `bbl::ir::vec3_value(bbl::upstream::normalize_vec3_object(${v ?? ""}))`,
         value: true,
         synchronous: true,
@@ -7778,7 +7896,7 @@ export const ENGINE_OPERATIONS = operations({
             },
         ],
         required: 3,
-        spell: (_engine, [world, from, to, filter]) =>
+        spellNoEngine: ([world, from, to, filter]) =>
             `bbl::ir::physics_raycast_value(${PHYSICS_RAYCAST.cpp(world ?? "", from ?? "", to ?? "", filter)})`,
         value: true,
         synchronous: true,
@@ -7791,7 +7909,7 @@ export const ENGINE_OPERATIONS = operations({
             { kind: "vec3", precision: "double" },
         ],
         required: 3,
-        spell: (_engine, [crowd, index, destination]) =>
+        spellNoEngine: ([crowd, index, destination]) =>
             NAVIGATION_CPP.agentGoto(
                 crowd ?? "",
                 index ?? "",
@@ -7806,7 +7924,7 @@ export const ENGINE_OPERATIONS = operations({
             { kind: "number", precision: "double" },
         ],
         required: 2,
-        spell: (_engine, [crowd, delta]) =>
+        spellNoEngine: ([crowd, delta]) =>
             NAVIGATION_CPP.updateCrowd(crowd ?? "", delta ?? ""),
         synchronous: true,
     },
@@ -7819,7 +7937,7 @@ export const ENGINE_OPERATIONS = operations({
             { kind: "vec3", precision: "double" },
         ],
         required: 3,
-        spell: (_engine, [plugin, start, end]) =>
+        spellNoEngine: ([plugin, start, end]) =>
             `bbl::ir::vec3_list_value(${NAVIGATION_CPP.computePath(plugin ?? "", start ?? "", end ?? "")})`,
         value: true,
         synchronous: true,
@@ -7833,7 +7951,7 @@ export const ENGINE_OPERATIONS = operations({
             { kind: "number", precision: "double" },
         ],
         required: 4,
-        spell: (_engine, [plugin, position, halfExtents, angle]) =>
+        spellNoEngine: ([plugin, position, halfExtents, angle]) =>
             NAVIGATION_CPP.addObstacle(
                 "box",
                 plugin ?? "",
@@ -7853,7 +7971,7 @@ export const ENGINE_OPERATIONS = operations({
             { kind: "number", precision: "double" },
         ],
         required: 4,
-        spell: (_engine, [plugin, position, radius, height]) =>
+        spellNoEngine: ([plugin, position, radius, height]) =>
             NAVIGATION_CPP.addObstacle(
                 "cylinder",
                 plugin ?? "",
@@ -7868,7 +7986,7 @@ export const ENGINE_OPERATIONS = operations({
         features: [],
         parameters: [handle("navigation"), handle("navigation-obstacle")],
         required: 2,
-        spell: (_engine, [plugin, obstacle]) =>
+        spellNoEngine: ([plugin, obstacle]) =>
             NAVIGATION_CPP.removeObstacle(plugin ?? "", obstacle ?? ""),
         synchronous: true,
     },
@@ -7876,7 +7994,7 @@ export const ENGINE_OPERATIONS = operations({
         features: [],
         parameters: [handle("navigation")],
         required: 1,
-        spell: (_engine, [plugin]) =>
+        spellNoEngine: ([plugin]) =>
             NAVIGATION_CPP.updateObstacles(plugin ?? ""),
         synchronous: true,
     },
@@ -7912,7 +8030,7 @@ export const ENGINE_OPERATIONS = operations({
             },
         ],
         required: 2,
-        spell: (_engine, [engine, options]) =>
+        spellNoEngine: ([engine, options]) =>
             TUBE.cpp(engine ?? "", options ?? ""),
         result: "mesh",
         sceneMesh: "from-data",
@@ -7946,7 +8064,7 @@ export const ENGINE_OPERATIONS = operations({
             { kind: "number", precision: "double" },
         ],
         required: 3,
-        spell: (_engine, [engine, width, height]) =>
+        spellNoEngine: ([engine, width, height]) =>
             `bbl::set_engine_size(${engine ?? ""}, ${width ?? ""}, ${height ?? ""})`,
         synchronous: true,
     },
@@ -7984,7 +8102,7 @@ export const ENGINE_OPERATIONS = operations({
         features: [GPU_PICKING.feature],
         parameters: [handle("scene")],
         required: 1,
-        spell: (_engine, [scene]) => GPU_PICKING.create(scene ?? ""),
+        spellNoEngine: ([scene]) => GPU_PICKING.create(scene ?? ""),
         result: "gpu-picker",
         synchronous: true,
     },
@@ -8028,7 +8146,7 @@ export const ENGINE_OPERATIONS = operations({
             },
         ],
         required: 1,
-        spell: (_engine, [info, world]) =>
+        spellNoEngine: ([info, world]) =>
             `bbl::ir::nullable_tuple(${GPU_PICKING.normal(info ?? "", world ?? "false")})`,
         value: true,
         synchronous: true,
@@ -8050,7 +8168,7 @@ export const ENGINE_OPERATIONS = operations({
             precision: "double",
         })),
         required: 3,
-        spell: (_engine, lanes) =>
+        spellNoEngine: (lanes) =>
             `bbl::ir::tuple_value(${NORMALIZE_VEC3.tuple(lanes.filter((lane) => lane !== undefined))})`,
         value: true,
         synchronous: true,
@@ -8130,7 +8248,7 @@ export const ENGINE_OPERATIONS = operations({
             { kind: "vec3", precision: "double" },
         ],
         required: 2,
-        spell: (_engine, [scene, , gravity]) =>
+        spellNoEngine: ([scene, , gravity]) =>
             havokWorldCpp(scene ?? "", gravity),
         result: "physics-world",
         synchronous: true,
@@ -8139,7 +8257,7 @@ export const ENGINE_OPERATIONS = operations({
         features: [],
         parameters: [handle("scene")],
         required: 1,
-        spell: (_engine, [scene]) => SCENE_REGISTRATION.disposeCpp(scene ?? ""),
+        spellNoEngine: ([scene]) => SCENE_REGISTRATION.disposeCpp(scene ?? ""),
         synchronous: true,
     },
     /** The engine's own disposal (`ENGINE_DISPOSAL`). */
@@ -8147,7 +8265,7 @@ export const ENGINE_OPERATIONS = operations({
         features: [ENGINE_DISPOSAL.feature],
         parameters: [handle("engine")],
         required: 1,
-        spell: (_engine, [engine]) => ENGINE_DISPOSAL.cpp(engine ?? ""),
+        spellNoEngine: ([engine]) => ENGINE_DISPOSAL.cpp(engine ?? ""),
         synchronous: true,
     },
     /** The pin's own end of the render loop: a flag the frame conductor reads. */
@@ -8155,7 +8273,7 @@ export const ENGINE_OPERATIONS = operations({
         features: [],
         parameters: [handle("engine")],
         required: 1,
-        spell: (_engine, [engine]) => `bbl::stop_engine(${engine})`,
+        spellNoEngine: ([engine]) => `bbl::stop_engine(${engine})`,
         synchronous: true,
     },
     /** Its handler takes each `PhysicsCollisionInfo` (`PHYSICS_EVENT_INFO`). */
@@ -8174,7 +8292,7 @@ export const ENGINE_OPERATIONS = operations({
             },
         ],
         required: 2,
-        spell: (_engine, [world, callback]) =>
+        spellNoEngine: ([world, callback]) =>
             `bbl::upstream::on_physics_collision(${world}, ${callback})`,
         synchronous: true,
     },
@@ -8197,7 +8315,7 @@ export const ENGINE_OPERATIONS = operations({
             },
         ],
         required: 2,
-        spell: (_engine, [world, callback]) =>
+        spellNoEngine: ([world, callback]) =>
             `bbl::upstream::on_physics_trigger(${world}, ${callback})`,
         synchronous: true,
     },
@@ -8205,7 +8323,7 @@ export const ENGINE_OPERATIONS = operations({
         features: [],
         parameters: [handle("physics-world"), { kind: "frame-callback" }],
         required: 2,
-        spell: (_engine, [world, callback]) =>
+        spellNoEngine: ([world, callback]) =>
             `bbl::upstream::on_physics_after_step(${world}, ${callback})`,
         synchronous: true,
     },
@@ -8222,7 +8340,7 @@ export const ENGINE_OPERATIONS = operations({
             { kind: "prepared", anywhere: true },
         ],
         required: 4,
-        spell: (_engine, [world, mesh, shape, options]) =>
+        spellNoEngine: ([world, mesh, shape, options]) =>
             `bbl::upstream::create_physics_aggregate(${world}, ${mesh}, ${physicsShapeTypeCpp(shape ?? "")}, ${options})`,
         result: "physics-aggregate",
         synchronous: true,
@@ -8245,7 +8363,7 @@ export const ENGINE_OPERATIONS = operations({
         irHeader: "ir_vat.hpp",
         parameters: [handle("engine"), { kind: "absorbed" }],
         required: 2,
-        spell: () => "",
+        spellNoEngine: () => "",
         value: true,
         synchronous: true,
     },
@@ -8259,7 +8377,7 @@ export const ENGINE_OPERATIONS = operations({
         irHeader: "ir_node_particles.hpp",
         parameters: [{ kind: "absorbed" }, { kind: "absorbed" }],
         required: 1,
-        spell: () => "",
+        spellNoEngine: () => "",
         value: true,
         synchronous: true,
     },
@@ -8304,7 +8422,7 @@ export const ENGINE_OPERATIONS = operations({
             kind: "absorbed",
         })),
         required: 3,
-        spell: () => "",
+        spellNoEngine: () => "",
         result: "text-data",
         synchronous: true,
     },
@@ -8312,7 +8430,7 @@ export const ENGINE_OPERATIONS = operations({
         features: ["text:data", "text:renderable", "renderer:scene"],
         parameters: [handle("text-data"), { kind: "absorbed" }],
         required: 1,
-        spell: () => "",
+        spellNoEngine: () => "",
         result: "text-renderable",
         synchronous: true,
     },
@@ -8320,7 +8438,7 @@ export const ENGINE_OPERATIONS = operations({
         features: ["text:data", "text:renderable", "renderer:scene"],
         parameters: [handle("scene"), handle("text-renderable")],
         required: 2,
-        spell: (_engine, [scene, renderable]) =>
+        spellNoEngine: ([scene, renderable]) =>
             `bbl::add_text_renderable_to_scene(${scene}, ${renderable})`,
         synchronous: true,
     },
@@ -8338,7 +8456,7 @@ export const ENGINE_OPERATIONS = operations({
             { kind: "bag", spell: () => "" },
         ],
         required: 2,
-        spell: () => "",
+        spellNoEngine: () => "",
         value: true,
         synchronous: true,
     },
@@ -8350,7 +8468,7 @@ export const ENGINE_OPERATIONS = operations({
             { kind: "bag", spell: textLayerOptionsCpp },
         ],
         required: 1,
-        spell: (_engine, [data, options]) =>
+        spellNoEngine: ([data, options]) =>
             `bbl::create_text_layer(${data}, ${options ?? "std::nullopt"})`,
         result: "text-layer",
         synchronous: true,
@@ -8363,7 +8481,7 @@ export const ENGINE_OPERATIONS = operations({
             { kind: "bag", spell: textRendererOptionsCpp },
         ],
         required: 2,
-        spell: (_engine, [engine, options]) =>
+        spellNoEngine: ([engine, options]) =>
             `bbl::create_text_renderer(bbl::text_surface(${engine}), ${options})`,
         result: "text-renderer",
         synchronous: true,
@@ -8372,7 +8490,7 @@ export const ENGINE_OPERATIONS = operations({
         features: ["renderer:text"],
         parameters: [handle("text-renderer")],
         required: 1,
-        spell: (_engine, [renderer]) =>
+        spellNoEngine: ([renderer]) =>
             `bbl::register_text_renderer(${renderer})`,
         synchronous: true,
     },
@@ -8387,7 +8505,7 @@ export const ENGINE_OPERATIONS = operations({
             { kind: "bag", spell: textDataUpdateCpp },
         ],
         required: 2,
-        spell: (_engine, [data, update]) =>
+        spellNoEngine: ([data, update]) =>
             `bbl::update_text_data(${data}, ${update})`,
         synchronous: true,
     },
@@ -8401,7 +8519,7 @@ export const ENGINE_OPERATIONS = operations({
         features: ["text:layout", "text:weight"],
         parameters: [],
         required: 0,
-        spell: () => textWeightSetterValueCpp(),
+        spellNoEngine: () => textWeightSetterValueCpp(),
         value: true,
         synchronous: true,
     },
@@ -8415,7 +8533,7 @@ export const ENGINE_OPERATIONS = operations({
             { kind: "absorbed" },
         ],
         required: 2,
-        spell: () => "",
+        spellNoEngine: () => "",
         synchronous: true,
     },
     /** A frozen system's billboard, its set and system the reach's (`particleBillboardCpp`). */
@@ -8423,7 +8541,7 @@ export const ENGINE_OPERATIONS = operations({
         features: ["sprite:billboard", "particle:node"],
         parameters: [{ kind: "absorbed" }],
         required: 1,
-        spell: () => "",
+        spellNoEngine: () => "",
         result: "billboard-system",
         synchronous: true,
     },
@@ -8432,7 +8550,7 @@ export const ENGINE_OPERATIONS = operations({
         features: [],
         parameters: [{ kind: "absorbed" }, handle("billboard-system")],
         required: 2,
-        spell: () => "",
+        spellNoEngine: () => "",
         synchronous: true,
     },
     /** A Standard material's no-color view: a material slot of its own. */
@@ -8524,7 +8642,7 @@ export const ENGINE_OPERATIONS = operations({
             },
         ],
         required: 1,
-        spell: (_engine, [engine]) =>
+        spellNoEngine: ([engine]) =>
             `bbl::ir::capture_screenshot(${engine ?? ""})`,
         value: true,
         synchronous: false,
@@ -8534,7 +8652,7 @@ export const ENGINE_OPERATIONS = operations({
         features: ["mesh:lines", "material:shader", "renderer:scene"],
         parameters: [{ kind: "absorbed" }],
         required: 0,
-        spell: () => "",
+        spellNoEngine: () => "",
         result: "material",
         synchronous: true,
     },
@@ -8543,7 +8661,7 @@ export const ENGINE_OPERATIONS = operations({
         features: ["mesh:lines", "material:shader", "renderer:scene"],
         parameters: [handle("engine"), handle("mesh"), { kind: "absorbed" }],
         required: 3,
-        spell: () => "",
+        spellNoEngine: () => "",
         synchronous: true,
     },
     /**
@@ -8560,7 +8678,7 @@ export const ENGINE_OPERATIONS = operations({
         ],
         parameters: [handle("engine"), { kind: "prepared" }],
         required: 2,
-        spell: (_engine, [, creation]) => creation ?? "",
+        spellNoEngine: ([, creation]) => creation ?? "",
         result: "mesh",
         synchronous: true,
     },
@@ -8574,7 +8692,7 @@ export const ENGINE_OPERATIONS = operations({
         ],
         parameters: [handle("engine"), { kind: "prepared" }],
         required: 2,
-        spell: (_engine, [, creation]) => creation ?? "",
+        spellNoEngine: ([, creation]) => creation ?? "",
         result: "mesh",
         synchronous: true,
     },
@@ -8587,7 +8705,7 @@ export const ENGINE_OPERATIONS = operations({
         features: ["material:shader", "renderer:scene"],
         parameters: [{ kind: "prepared" }],
         required: 0,
-        spell: (_engine, [creation]) => creation ?? "",
+        spellNoEngine: ([creation]) => creation ?? "",
         result: "material",
         synchronous: true,
     },
@@ -8600,7 +8718,7 @@ export const ENGINE_OPERATIONS = operations({
         features: ["material:shader", "renderer:scene"],
         parameters: [{ kind: "prepared" }],
         required: 0,
-        spell: (_engine, [creation]) => creation ?? "",
+        spellNoEngine: ([creation]) => creation ?? "",
         result: "material",
         synchronous: true,
     },
@@ -8618,7 +8736,7 @@ export const ENGINE_OPERATIONS = operations({
             { kind: "number", precision: "double" },
         ],
         required: 3,
-        spell: (_engine, [scene, faces, , size]) =>
+        spellNoEngine: ([scene, faces, , size]) =>
             `bbl::load_image_skybox(${scene}, ${faces}, ${size ?? "100.0"})`,
         synchronous: true,
     },
@@ -8631,7 +8749,7 @@ export const ENGINE_OPERATIONS = operations({
         features: ["loader:gltf-variants"],
         parameters: [handle("asset"), { kind: "absorbed" }],
         required: 2,
-        spell: () => "",
+        spellNoEngine: () => "",
         synchronous: true,
     },
     /**
@@ -8648,7 +8766,7 @@ export const ENGINE_OPERATIONS = operations({
         ],
         parameters: [handle("scene"), { kind: "prepared" }],
         required: 2,
-        spell: (_engine, [scene, options]) =>
+        spellNoEngine: ([scene, options]) =>
             `bbl::add_dds_environment_background(${scene}, ${options})`,
         synchronous: true,
     },
@@ -8661,7 +8779,7 @@ export const ENGINE_OPERATIONS = operations({
         features: [],
         parameters: [handle("scene")],
         required: 1,
-        spell: (_engine, [scene]) => scene ?? "",
+        spellNoEngine: ([scene]) => scene ?? "",
         result: "frame-graph",
         synchronous: true,
     },
@@ -8672,7 +8790,7 @@ export const ENGINE_OPERATIONS = operations({
         features: [FRAME_GRAPH_TASK_BUILD.feature],
         parameters: [handle("frame-graph"), handle("task")],
         required: 2,
-        spell: (_engine, [graph, task]) =>
+        spellNoEngine: ([graph, task]) =>
             FRAME_GRAPH_TASK_BUILD.cpp(graph ?? "", task ?? ""),
         synchronous: true,
     },
@@ -8713,7 +8831,7 @@ export const ENGINE_OPERATIONS = operations({
             },
         ],
         required: 2,
-        spell: (_engine, [task, engine, options]) =>
+        spellNoEngine: ([task, engine, options]) =>
             RENDER_TASK_TRANSMISSION.cpp(
                 engine ?? "",
                 task ?? "",
@@ -8731,7 +8849,7 @@ export const ENGINE_OPERATIONS = operations({
         features: ["mesh:mirrored"],
         parameters: [handle("scene")],
         required: 1,
-        spell: (_engine, [scene]) => `bbl::enable_mirrored_meshes(${scene})`,
+        spellNoEngine: ([scene]) => `bbl::enable_mirrored_meshes(${scene})`,
         synchronous: true,
     },
     /**
@@ -8859,7 +8977,7 @@ export const ENGINE_OPERATIONS = operations({
             },
         ],
         required: 2,
-        spell: (_engine, [scene, plane]) =>
+        spellNoEngine: ([scene, plane]) =>
             SCENE_CLIP_PLANE.cpp(scene ?? "", plane ?? ""),
         synchronous: true,
     },
@@ -8867,7 +8985,7 @@ export const ENGINE_OPERATIONS = operations({
         features: [],
         parameters: [handle("scene")],
         required: 1,
-        spell: (_engine, [scene]) =>
+        spellNoEngine: ([scene]) =>
             SCENE_REGISTRATION.unregisterCpp(scene ?? ""),
         synchronous: true,
     },
@@ -8875,7 +8993,7 @@ export const ENGINE_OPERATIONS = operations({
         features: [],
         parameters: [handle("scene")],
         required: 1,
-        spell: (_engine, [scene]) => SCENE_REGISTRATION.rebuildCpp(scene ?? ""),
+        spellNoEngine: ([scene]) => SCENE_REGISTRATION.rebuildCpp(scene ?? ""),
         synchronous: true,
     },
     /** A pool's visible count (`THIN_INSTANCE_UPDATES`). */
@@ -9034,7 +9152,7 @@ export const ENGINE_OPERATIONS = operations({
         features: ["physics:thin-instances"],
         parameters: [handle("physics-world")],
         required: 1,
-        spell: (_engine, [world]) =>
+        spellNoEngine: ([world]) =>
             `bbl::upstream::enable_havok_thin_instance_physics(${world})`,
         synchronous: true,
     },
@@ -9042,7 +9160,7 @@ export const ENGINE_OPERATIONS = operations({
         features: ["physics:constraints"],
         parameters: [handle("physics-world"), handle("physics-constraint")],
         required: 2,
-        spell: (_engine, [world, constraint]) =>
+        spellNoEngine: ([world, constraint]) =>
             `bbl::upstream::release_physics_constraint(${world}, ${constraint})`,
         synchronous: true,
     },
@@ -9050,7 +9168,7 @@ export const ENGINE_OPERATIONS = operations({
         features: ["physics:thin-instances"],
         parameters: [handle("physics-world")],
         required: 1,
-        spell: (_engine, [world]) =>
+        spellNoEngine: ([world]) =>
             `bbl::upstream::enable_havok_thin_instance_advanced_physics(${world})`,
         synchronous: true,
     },
@@ -9062,7 +9180,7 @@ export const ENGINE_OPERATIONS = operations({
             { kind: "number", precision: "double" },
         ],
         required: 1,
-        spell: (_engine, [world, radius]) =>
+        spellNoEngine: ([world, radius]) =>
             `bbl::upstream::enable_havok_floating_origin(${world}, ${radius ?? "bbl::upstream::pinned_floating_origin_radius"})`,
         synchronous: true,
     },
@@ -9078,7 +9196,7 @@ export const ENGINE_OPERATIONS = operations({
             { kind: "prepared", anywhere: true },
         ],
         required: 2,
-        spell: (_engine, [, shape]) => shape ?? "",
+        spellNoEngine: ([, shape]) => shape ?? "",
         result: "physics-shape",
         synchronous: true,
     },
@@ -9091,7 +9209,7 @@ export const ENGINE_OPERATIONS = operations({
             { kind: "absorbed" },
         ],
         required: 2,
-        spell: () => "",
+        spellNoEngine: () => "",
         result: "physics-viewer",
         synchronous: true,
     },
@@ -9101,7 +9219,7 @@ export const ENGINE_OPERATIONS = operations({
         features: [...PHYSICS_DEBUG_MESH_FEATURES],
         parameters: [handle("physics-viewer"), handle("physics-body")],
         required: 2,
-        spell: () => "",
+        spellNoEngine: () => "",
         synchronous: true,
     },
     /** A body bound to a scene node: a mesh or a transform node (`physicsNodeCpp`). */
@@ -9125,7 +9243,7 @@ export const ENGINE_OPERATIONS = operations({
             { kind: "bag", spell: (flag) => spelledBoolean(flag, "A flag") },
         ],
         required: 3,
-        spell: (_engine, [world, node, motion, startsAsleep]) =>
+        spellNoEngine: ([world, node, motion, startsAsleep]) =>
             `bbl::upstream::create_physics_body(${world}, ${node}, ${motion}, ${startsAsleep ?? "false"})`,
         result: "physics-body",
         synchronous: true,
@@ -9149,7 +9267,7 @@ export const ENGINE_OPERATIONS = operations({
             },
         ],
         required: 5,
-        spell: (_engine, [world, container, parent, child, node]) =>
+        spellNoEngine: ([world, container, parent, child, node]) =>
             `bbl::upstream::add_physics_shape_child_from_parent(${world}, ${container}, ${parent}, ${child}, ${node})`,
         synchronous: true,
     },
@@ -9168,7 +9286,7 @@ export const ENGINE_OPERATIONS = operations({
             },
         ],
         required: 3,
-        spell: (_engine, [world, body, motion]) =>
+        spellNoEngine: ([world, body, motion]) =>
             `bbl::upstream::set_physics_body_motion_type(${world}, ${body}, ${motion})`,
         synchronous: true,
     },
@@ -9180,7 +9298,7 @@ export const ENGINE_OPERATIONS = operations({
             { kind: "bag", spell: (flag) => spelledBoolean(flag, "A flag") },
         ],
         required: 2,
-        spell: (_engine, [body, enabled]) =>
+        spellNoEngine: ([body, enabled]) =>
             `bbl::upstream::set_physics_body_pre_step(${body}, ${enabled})`,
         synchronous: true,
     },
@@ -9198,7 +9316,7 @@ export const ENGINE_OPERATIONS = operations({
             },
         ],
         required: 2,
-        spell: (_engine, [body, type]) =>
+        spellNoEngine: ([body, type]) =>
             `bbl::upstream::set_physics_body_prestep_type(${body}, ${type})`,
         synchronous: true,
     },
@@ -9210,7 +9328,7 @@ export const ENGINE_OPERATIONS = operations({
             { kind: "number", precision: "double" },
         ],
         required: 2,
-        spell: (_engine, [world, milliseconds]) =>
+        spellNoEngine: ([world, milliseconds]) =>
             `bbl::upstream::set_physics_timestep_ms(${world}, ${milliseconds})`,
         synchronous: true,
     },
@@ -9238,7 +9356,7 @@ export const ENGINE_OPERATIONS = operations({
             { kind: "bag", spell: optionalPhysicsPointCpp },
         ],
         required: 3,
-        spell: (_engine, [world, body, impulse, point]) =>
+        spellNoEngine: ([world, body, impulse, point]) =>
             `bbl::upstream::apply_physics_impulse(${world}, ${body}, ${impulse}, ${point ?? "std::optional<bbl::Vec3d>{}"})`,
         synchronous: true,
     },
@@ -9246,7 +9364,7 @@ export const ENGINE_OPERATIONS = operations({
         features: [],
         parameters: [handle("physics-world"), handle("physics-body")],
         required: 2,
-        spell: (_engine, [world, body]) =>
+        spellNoEngine: ([world, body]) =>
             `bbl::upstream::remove_physics_body(${world}, ${body})`,
         synchronous: true,
     },
@@ -9254,7 +9372,7 @@ export const ENGINE_OPERATIONS = operations({
         features: [],
         parameters: [handle("physics-world"), handle("physics-shape")],
         required: 2,
-        spell: (_engine, [world, shape]) =>
+        spellNoEngine: ([world, shape]) =>
             `bbl::upstream::release_physics_shape(${world}, ${shape})`,
         synchronous: true,
     },
@@ -9276,7 +9394,7 @@ export const ENGINE_OPERATIONS = operations({
             },
         ],
         required: 4,
-        spell: (_engine, [world, body, position, rotation]) =>
+        spellNoEngine: ([world, body, position, rotation]) =>
             `bbl::upstream::set_physics_body_transform(${world}, ${body}, ${position}, ${rotation})`,
         synchronous: true,
     },
@@ -9311,10 +9429,14 @@ export const ENGINE_OPERATIONS = operations({
             },
         ],
         required: 3,
-        spell: (
-            _engine,
-            [world, container, child, translation, rotation, scale],
-        ) =>
+        spellNoEngine: ([
+            world,
+            container,
+            child,
+            translation,
+            rotation,
+            scale,
+        ]) =>
             `bbl::upstream::add_physics_shape_child(${world}, ${container}, ${child}, ${translation ?? nullablePhysicsLaneCpp("vec3", undefined)}, ${rotation ?? "bbl::js::Nullable<bbl::Vec4d>{}"}, ${scale ?? nullablePhysicsLaneCpp("vec3", undefined)})`,
         synchronous: true,
     },
@@ -9326,7 +9448,7 @@ export const ENGINE_OPERATIONS = operations({
             { kind: "number", precision: "double" },
         ],
         required: 3,
-        spell: (_engine, [world, body, mass]) =>
+        spellNoEngine: ([world, body, mass]) =>
             `bbl::upstream::set_physics_body_mass(${world}, ${body}, ${mass})`,
         synchronous: true,
     },
@@ -9347,7 +9469,7 @@ export const ENGINE_OPERATIONS = operations({
             },
         ],
         required: 2,
-        spell: (_engine, [world, gravity, position]) =>
+        spellNoEngine: ([world, gravity, position]) =>
             `bbl::upstream::set_physics_gravity(${world}, ${gravity}, ${position ?? nullablePhysicsLaneCpp("vec3", undefined)})`,
         synchronous: true,
     },
@@ -9373,7 +9495,7 @@ export const ENGINE_OPERATIONS = operations({
             },
         ],
         required: 2,
-        spell: (_engine, [world, mesh]) =>
+        spellNoEngine: ([world, mesh]) =>
             `bbl::upstream::create_physics_heightfield_from_ground(${world}, ${mesh})`,
         result: "physics-shape",
         synchronous: true,
@@ -9386,7 +9508,7 @@ export const ENGINE_OPERATIONS = operations({
             handle("physics-shape"),
         ],
         required: 3,
-        spell: (_engine, [world, body, shape]) =>
+        spellNoEngine: ([world, body, shape]) =>
             `bbl::upstream::set_physics_body_shape(${world}, ${body}, ${shape})`,
         synchronous: true,
     },
@@ -9405,10 +9527,13 @@ export const ENGINE_OPERATIONS = operations({
             { kind: "unspelled" },
         ],
         required: 4,
-        spell: (
-            _engine,
-            [world, shape, friction, restitution, staticFriction],
-        ) =>
+        spellNoEngine: ([
+            world,
+            shape,
+            friction,
+            restitution,
+            staticFriction,
+        ]) =>
             `bbl::upstream::set_physics_shape_material(${world}, ${shape}, ${friction}, ${restitution}, ${staticFriction ?? nullablePhysicsLaneCpp("number", undefined)})`,
         synchronous: true,
     },
@@ -9417,7 +9542,7 @@ export const ENGINE_OPERATIONS = operations({
         features: [],
         parameters: [handle("engine"), { kind: "prepared" }],
         required: 1,
-        spell: (_engine, [engine, state]) =>
+        spellNoEngine: ([engine, state]) =>
             pooledSamplerCpp(
                 engine ?? "",
                 state ?? pooledSamplerStateCpp(new Map()),
@@ -9429,7 +9554,7 @@ export const ENGINE_OPERATIONS = operations({
         features: [],
         parameters: [handle("physics-body")],
         required: 1,
-        spell: (_engine, [body]) =>
+        spellNoEngine: ([body]) =>
             `bbl::ir::box(${physicsBodyInstanceCountCpp(body ?? "")})`,
         value: true,
         synchronous: true,
@@ -9463,7 +9588,7 @@ export const ENGINE_OPERATIONS = operations({
             },
         ],
         required: 3,
-        spell: (_engine, [world, body, overrides]) =>
+        spellNoEngine: ([world, body, overrides]) =>
             `bbl::upstream::set_physics_body_mass_properties(${world}, ${body}, ${overrides})`,
         synchronous: true,
     },
@@ -9481,7 +9606,7 @@ export const ENGINE_OPERATIONS = operations({
             { kind: "bag", spell: (flag) => spelledBoolean(flag, "A flag") },
         ],
         required: 3,
-        spell: (_engine, [world, shape, trigger]) =>
+        spellNoEngine: ([world, shape, trigger]) =>
             `bbl::upstream::set_physics_shape_is_trigger(${world}, ${shape}, ${trigger})`,
         synchronous: true,
     },
@@ -9493,7 +9618,7 @@ export const ENGINE_OPERATIONS = operations({
             { kind: "bag", spell: (flag) => spelledBoolean(flag, "A flag") },
         ],
         required: 3,
-        spell: (_engine, [world, body, enabled]) =>
+        spellNoEngine: ([world, body, enabled]) =>
             `bbl::upstream::set_physics_body_collision_events_enabled(${world}, ${body}, ${enabled})`,
         synchronous: true,
     },
@@ -9508,7 +9633,7 @@ export const ENGINE_OPERATIONS = operations({
             { kind: "vec3", precision: "double" },
         ],
         required: 4,
-        spell: (_engine, [world, body, force, location]) =>
+        spellNoEngine: ([world, body, force, location]) =>
             `bbl::upstream::apply_physics_body_force(${world}, ${body}, ${force}, ${location})`,
         synchronous: true,
     },
@@ -9517,32 +9642,28 @@ export const ENGINE_OPERATIONS = operations({
         features: ["camera:arc-rotate"],
         parameters: [
             handle("camera"),
-            {
-                kind: "bag",
-                spell: (limits) => {
-                    if (!limits.names || !limits.field) {
-                        if (limits.boxed)
-                            return `__RUNTIME_LIMITS__:${limits.boxed()}`;
-                        return limits.fail(
-                            "setCameraLimits takes its limits as an object literal.",
-                        );
-                    }
-                    const field = limits.field;
-                    return cameraLimitsCpp(
-                        CAMERA_LIMIT_PROPERTIES.map((name) => {
-                            const limit = field(name);
-                            return limit && (limit.number?.() ?? limit.cpp);
-                        }),
-                    );
-                },
-            },
+            { kind: "bag", spell: () => "" },
             handle("scene"),
         ],
         required: 2,
-        spell: (engine, [camera, limits]) =>
-            limits?.startsWith("__RUNTIME_LIMITS__:")
-                ? `bbl::ir::write_camera_limits_value(${limits.slice("__RUNTIME_LIMITS__:".length)}, [&](unsigned int present, const std::array<std::optional<double>, 6>& values) { bbl::write_camera_limits(${engine}, ${camera ?? ""}, present, values); })`
-                : cameraLimitsWrite(engine, camera ?? "", limits ?? ""),
+        spell: () => "",
+        spellOperands: (engine, [camera, limits]) => {
+            if (!limits?.names || !limits.field) {
+                if (limits?.boxed)
+                    return `bbl::ir::write_camera_limits_value(${limits.boxed()}, [&](unsigned int present, const std::array<std::optional<double>, 6>& values) { bbl::write_camera_limits(${engine}, ${camera?.cpp ?? ""}, present, values); })`;
+                return (limits ?? camera)!.fail(
+                    "setCameraLimits takes its limits as an object literal.",
+                );
+            }
+            const field = limits.field;
+            const spelled = cameraLimitsCpp(
+                CAMERA_LIMIT_PROPERTIES.map((name) => {
+                    const limit = field(name);
+                    return limit && (limit.number?.() ?? limit.cpp);
+                }),
+            );
+            return cameraLimitsWrite(engine, camera?.cpp ?? "", spelled);
+        },
         synchronous: true,
     },
     /** The free camera's control with its key lists and fast multiplier (`CONFIGURABLE_FREE_CONTROL`). */
@@ -9633,7 +9754,7 @@ export const ENGINE_OPERATIONS = operations({
         features: ["light:rect-area-lighting"],
         parameters: [handle("scene")],
         required: 1,
-        spell: () => "",
+        spellNoEngine: () => "",
         synchronous: true,
     },
     createDirectionalLight: {
@@ -9702,7 +9823,7 @@ export const ENGINE_OPERATIONS = operations({
         features: [],
         parameters: [handle("scene"), handle("scene-node")],
         required: 2,
-        spell: (_engine, [scene, resource]) =>
+        spellNoEngine: ([scene, resource]) =>
             `bbl::add_to_scene(${scene}, ${resource})`,
         synchronous: true,
     },
@@ -9712,7 +9833,7 @@ export const ENGINE_OPERATIONS = operations({
         features: [SCENE_REMOVAL.feature],
         parameters: [handle("scene"), handle("scene-node")],
         required: 2,
-        spell: (_engine, [scene, resource]) =>
+        spellNoEngine: ([scene, resource]) =>
             SCENE_REMOVAL.cpp(scene ?? "", resource ?? ""),
         synchronous: true,
     },
@@ -9728,7 +9849,7 @@ export const ENGINE_OPERATIONS = operations({
             },
         ],
         required: 1,
-        spell: (_engine, [engine, options]) =>
+        spellNoEngine: ([engine, options]) =>
             `bbl::create_sphere(${engine}, bbl::SphereOptions{${options ?? defaultOptionFields(SPHERE_OPTIONS, "double")}})`,
         result: "mesh",
         synchronous: true,
@@ -9745,7 +9866,7 @@ export const ENGINE_OPERATIONS = operations({
             },
         ],
         required: 1,
-        spell: (_engine, [engine, options]) =>
+        spellNoEngine: ([engine, options]) =>
             `bbl::create_box(${engine}, bbl::BoxOptions{${options ?? defaultOptionFields(BOX_OPTIONS, "float")}})`,
         result: "mesh",
         synchronous: true,
@@ -9762,7 +9883,7 @@ export const ENGINE_OPERATIONS = operations({
             },
         ],
         required: 1,
-        spell: (_engine, [engine, options]) =>
+        spellNoEngine: ([engine, options]) =>
             `bbl::create_ground(${engine}, bbl::GroundOptions{${options ?? defaultOptionFields(GROUND_OPTIONS, "double")}})`,
         result: "mesh",
         synchronous: true,
@@ -9781,7 +9902,7 @@ export const ENGINE_OPERATIONS = operations({
             },
         ],
         required: 2,
-        spell: (_engine, [engine, path, options]) =>
+        spellNoEngine: ([engine, path, options]) =>
             `bbl::create_ground_from_height_map(${engine}, ${options ?? defaultOptionFields(GROUND_HEIGHT_MAP_OPTIONS, "double")}, ${path})`,
         result: "mesh",
         synchronous: true,
@@ -9794,7 +9915,7 @@ export const ENGINE_OPERATIONS = operations({
             { kind: "options", options: torusOptions, precision: "double" },
         ],
         required: 1,
-        spell: (_engine, [engine, options]) =>
+        spellNoEngine: ([engine, options]) =>
             `bbl::create_torus(${engine}, bbl::TorusOptions{${options ?? defaultOptionFields(TORUS_OPTIONS, "double")}})`,
         result: "mesh",
         synchronous: true,
@@ -9906,7 +10027,7 @@ export const ENGINE_OPERATIONS = operations({
         features: ["renderer:scene", "renderer:geometry-output"],
         parameters: [{ kind: "prepared" }, handle("engine"), handle("scene")],
         required: 3,
-        spell: (_engine, [options, engine, scene]) =>
+        spellNoEngine: ([options, engine, scene]) =>
             geometryRendererTaskCpp(engine ?? "", scene ?? "", options ?? ""),
         result: "task",
         synchronous: true,
@@ -9917,7 +10038,7 @@ export const ENGINE_OPERATIONS = operations({
         features: [],
         parameters: [handle("task"), { kind: "absorbed" }],
         required: 1,
-        spell: () => "",
+        spellNoEngine: () => "",
         synchronous: true,
     },
     /** Its descriptor prepared whole by the engine reach (`decideCopyTask`). */
@@ -9925,7 +10046,7 @@ export const ENGINE_OPERATIONS = operations({
         features: ["renderer:scene", "renderer:geometry-output"],
         parameters: [{ kind: "prepared" }, handle("engine"), handle("scene")],
         required: 3,
-        spell: (_engine, [options, engine, scene]) =>
+        spellNoEngine: ([options, engine, scene]) =>
             copyToTextureTaskCpp(engine ?? "", scene ?? "", options ?? ""),
         result: "task",
         synchronous: true,
@@ -9939,7 +10060,7 @@ export const ENGINE_OPERATIONS = operations({
             handle("scene"),
         ],
         required: 3,
-        spell: (_engine, [options, engine, scene]) =>
+        spellNoEngine: ([options, engine, scene]) =>
             `bbl::create_render_task(${engine}, ${scene}, ${options})`,
         result: "task",
         synchronous: true,
@@ -9950,7 +10071,7 @@ export const ENGINE_OPERATIONS = operations({
         features: ["frame-graph:resources"],
         parameters: [handle("scene"), handle("task"), handle("task")],
         required: 3,
-        spell: (_engine, [scene, task, after]) =>
+        spellNoEngine: ([scene, task, after]) =>
             `bbl::add_task_after(${scene ?? ""}, ${task ?? ""}, ${after ?? ""})`,
         synchronous: true,
     },
@@ -9958,7 +10079,7 @@ export const ENGINE_OPERATIONS = operations({
         features: ["frame-graph:resources"],
         parameters: [handle("scene"), handle("task"), handle("task")],
         required: 3,
-        spell: (_engine, [scene, task, before]) =>
+        spellNoEngine: ([scene, task, before]) =>
             `bbl::add_task_before(${scene ?? ""}, ${task ?? ""}, ${before ?? ""})`,
         synchronous: true,
     },
@@ -9969,29 +10090,25 @@ export const ENGINE_OPERATIONS = operations({
         parameters: [
             handle("task"),
             handle("mesh"),
-            {
-                kind: "bag",
-                spell: (options) => {
-                    const mat = options.field?.("material")?.cpp;
-                    if (mat !== undefined) return mat;
-                    if (options.boxed)
-                        return `__RUNTIME_OPTIONS__:${options.boxed()}`;
-                    return options.fail(
-                        "Reached RenderTask.addMesh requires only a material override.",
-                    );
-                },
-            },
+            { kind: "bag", spell: () => "" },
         ],
         required: 2,
-        spell: (engine, [task, mesh, material]) =>
-            material?.startsWith("__RUNTIME_OPTIONS__:")
-                ? `bbl::ir::add_render_task_mesh_options(${engine}, ${task ?? ""}, ${mesh ?? ""}, ${material.slice("__RUNTIME_OPTIONS__:".length)})`
-                : renderTaskMeshAddCpp(
-                      engine,
-                      task ?? "",
-                      mesh ?? "",
-                      material,
-                  ),
+        spell: () => "",
+        spellOperands: (engine, [task, mesh, options]) => {
+            const mat = options?.field?.("material")?.cpp;
+            if (!options || mat !== undefined)
+                return renderTaskMeshAddCpp(
+                    engine,
+                    task?.cpp ?? "",
+                    mesh?.cpp ?? "",
+                    mat,
+                );
+            if (options.boxed)
+                return `bbl::ir::add_render_task_mesh_options(${engine}, ${task?.cpp ?? ""}, ${mesh?.cpp ?? ""}, ${options.boxed()})`;
+            return options.fail(
+                "Reached RenderTask.addMesh requires only a material override.",
+            );
+        },
         synchronous: true,
     },
     removeMeshFromTask: {
@@ -10007,14 +10124,14 @@ export const ENGINE_OPERATIONS = operations({
         features: [],
         parameters: [{ kind: "absorbed" }],
         required: 1,
-        spell: () => "",
+        spellNoEngine: () => "",
         synchronous: true,
     },
     setMeshoptBaseUrl: {
         features: [],
         parameters: [{ kind: "absorbed" }],
         required: 1,
-        spell: () => "",
+        spellNoEngine: () => "",
         synchronous: true,
     },
     /** Browser KTX2 decoder setup and WebGPU pipeline/uniform caching hints: native packages KTX2 and compiles pipelines ahead of time. */
@@ -10023,7 +10140,7 @@ export const ENGINE_OPERATIONS = operations({
         features: [],
         parameters: [{ kind: "absorbed" }, { kind: "absorbed" }],
         required: 1,
-        spell: () => "",
+        spellNoEngine: () => "",
         synchronous: true,
     },
     enableKtx2WorkerDecoding: {
@@ -10031,7 +10148,7 @@ export const ENGINE_OPERATIONS = operations({
         features: [],
         parameters: [{ kind: "absorbed" }],
         required: 0,
-        spell: () => "",
+        spellNoEngine: () => "",
         synchronous: true,
     },
     enableAsyncShaderPipelineCompilation: {
@@ -10039,7 +10156,7 @@ export const ENGINE_OPERATIONS = operations({
         features: [],
         parameters: [handle("engine")],
         required: 1,
-        spell: () => "",
+        spellNoEngine: () => "",
         synchronous: true,
     },
     enableShaderMaterialPipelineSharing: {
@@ -10047,7 +10164,7 @@ export const ENGINE_OPERATIONS = operations({
         features: [],
         parameters: [],
         required: 0,
-        spell: () => "",
+        spellNoEngine: () => "",
         synchronous: true,
     },
     enableShaderMaterialUniformCaching: {
@@ -10055,7 +10172,7 @@ export const ENGINE_OPERATIONS = operations({
         features: [],
         parameters: [],
         required: 0,
-        spell: () => "",
+        spellNoEngine: () => "",
         synchronous: true,
     },
     /** Browser WebGPU pipeline warm-up hint: native builds pipelines ahead of time, so this resolves immediately. */
@@ -10068,7 +10185,7 @@ export const ENGINE_OPERATIONS = operations({
             { kind: "bag", spell: () => "" },
         ],
         required: 3,
-        spell: () => `bbl::ir::promise_resolve()`,
+        spellNoEngine: () => `bbl::ir::promise_resolve()`,
         value: true,
         synchronous: true,
     },
@@ -10135,10 +10252,17 @@ export const ENGINE_OPERATIONS = operations({
             ...optionalGeometryStreams("updateMeshGeometry"),
         ],
         required: 5,
-        spell: (
-            _engine,
-            [engine, mesh, pos, norm, idx, uvs, uvs2, tangents, colors],
-        ) =>
+        spellNoEngine: ([
+            engine,
+            mesh,
+            pos,
+            norm,
+            idx,
+            uvs,
+            uvs2,
+            tangents,
+            colors,
+        ]) =>
             `bbl::update_mesh_geometry(${engine}, ${mesh}, ${pos}, ${norm}, ${idx}, ${uvs ?? "std::nullopt"}, ${uvs2 ?? "std::nullopt"}, ${tangents ?? "std::nullopt"}, ${colors ?? "std::nullopt"})`,
         synchronous: true,
     },
@@ -10164,22 +10288,19 @@ export const ENGINE_OPERATIONS = operations({
             },
         ],
         required: 5,
-        spell: (
-            _engine,
-            [
-                engine,
-                mesh,
-                pos,
-                norm,
-                idx,
-                uvs,
-                uvs2,
-                tangents,
-                colors,
-                reserve,
-                ranges,
-            ],
-        ) =>
+        spellNoEngine: ([
+            engine,
+            mesh,
+            pos,
+            norm,
+            idx,
+            uvs,
+            uvs2,
+            tangents,
+            colors,
+            reserve,
+            ranges,
+        ]) =>
             `([&]() -> bbl::ir::Value { const bbl::MeshGeometryUpdateResult r = bbl::update_mesh_geometry_capacity(${engine}, ${mesh}, ${pos}, ${norm}, ${idx}, ${uvs ?? "std::nullopt"}, ${uvs2 ?? "std::nullopt"}, ${tangents ?? "std::nullopt"}, ${colors ?? "std::nullopt"}, ${reserve ?? "std::nullopt"}, ${ranges ?? "std::nullopt"}); static const bbl::ir::Shape& s = bbl::ir::Shape::literal({"stable", "vertexCapacity", "indexCapacity"}); return bbl::ir::make_object(s, {bbl::ir::Value(r.stable), bbl::ir::Value(r.vertexCapacity), bbl::ir::Value(r.indexCapacity)}); }())`,
         value: true,
         synchronous: true,
@@ -10189,21 +10310,43 @@ export const ENGINE_OPERATIONS = operations({
         features: ["frame-graph:depth-resolve", "renderer:frame-graph"],
         parameters: [
             {
-                kind: "bag",
-                spell: (config) => {
-                    const boxed =
-                        config.boxed?.() ??
-                        config.fail(
-                            "createDepthResolveTask takes a config object.",
-                        );
-                    return `[&](const bbl::ir::Value& cfg) -> bbl::DepthResolveTaskOptions { bbl::DepthResolveTaskOptions opts{}; bbl::ir::PropertyCache c_name, c_src, c_dst; const bbl::ir::Value name = bbl::ir::get(cfg, "name", c_name); if (!name.is<bbl::ir::Undefined>()) { opts.name = bbl::ir::to_string(name); opts.named = true; } opts.source = bbl::ir::unbox_engine<bbl::RenderTargetHandle>(bbl::ir::get(cfg, "sourceTexture", c_src), "a render target"); opts.target = bbl::ir::unbox_engine<bbl::RenderTargetHandle>(bbl::ir::get(cfg, "targetTexture", c_dst), "a render target"); return opts; }(${boxed})`;
-                },
+                kind: "typed-bag",
+                struct: "bbl::DepthResolveTaskOptions",
+                nonNull: true,
+                fields: [
+                    {
+                        ts: "name",
+                        cpp: "name",
+                        kind: "string",
+                        presentFlag: "named",
+                    },
+                    {
+                        ts: "sourceTexture",
+                        cpp: "source",
+                        required: true,
+                        kind: {
+                            kind: "handle",
+                            handle: "render-target",
+                            label: "a render target",
+                        },
+                    },
+                    {
+                        ts: "targetTexture",
+                        cpp: "target",
+                        required: true,
+                        kind: {
+                            kind: "handle",
+                            handle: "render-target",
+                            label: "a render target",
+                        },
+                    },
+                ],
             },
             handle("engine"),
             handle("scene"),
         ],
         required: 3,
-        spell: (_engine, [config, engine, scene]) =>
+        spellNoEngine: ([config, engine, scene]) =>
             `bbl::create_depth_resolve_task(${engine}, ${scene}, ${config})`,
         result: "task",
         synchronous: true,
@@ -10233,7 +10376,7 @@ export const ENGINE_OPERATIONS = operations({
         features: ["material:view-gpu-release"],
         parameters: [handle("engine"), handle("material")],
         required: 2,
-        spell: (_engine, [engine, view]) =>
+        spellNoEngine: ([engine, view]) =>
             `bbl::release_material_view_gpu(${engine}, ${view})`,
         synchronous: true,
     },
@@ -10277,7 +10420,7 @@ export const ENGINE_OPERATIONS = operations({
             { kind: "prepared", anywhere: true },
         ],
         required: 4,
-        spell: (_engine, [engine, pixels, width, height, options]) =>
+        spellNoEngine: ([engine, pixels, width, height, options]) =>
             `bbl::create_texture_2d_from_pixels(${engine}, ${pixels}, ${width}, ${height}${options ? `, ${options}` : ""})`,
         result: "texture",
         synchronous: true,
@@ -10294,7 +10437,7 @@ export const ENGINE_OPERATIONS = operations({
             { kind: "prepared", anywhere: true },
         ],
         required: 5,
-        spell: (_engine, [engine, pixels, width, height, depth, options]) =>
+        spellNoEngine: ([engine, pixels, width, height, depth, options]) =>
             `bbl::create_texture_3d_from_pixels(${engine}, ${pixels}, ${width}, ${height}, ${depth}${options ? `, ${options}` : ""})`,
         result: "texture",
         synchronous: true,
@@ -10313,7 +10456,7 @@ export const ENGINE_OPERATIONS = operations({
             { kind: "number", precision: "double" },
         ],
         required: 3,
-        spell: (_engine, [engine, texture, data, ...region]) =>
+        spellNoEngine: ([engine, texture, data, ...region]) =>
             updateTexture2DFromPixelsCpp(
                 engine ?? "",
                 texture ?? "",
@@ -10345,7 +10488,7 @@ export const ENGINE_OPERATIONS = operations({
             },
         ],
         required: 1,
-        spell: (_engine, [engine, options]) =>
+        spellNoEngine: ([engine, options]) =>
             `bbl::create_torus_knot(${engine}, bbl::TorusKnotOptions{${options ?? defaultOptionFields(TORUS_KNOT_OPTIONS, "double")}})`,
         result: "mesh",
         synchronous: true,
@@ -10384,7 +10527,7 @@ export const ENGINE_OPERATIONS = operations({
             { kind: "options", options: cylinderOptions, precision: "double" },
         ],
         required: 1,
-        spell: (_engine, [engine, options]) =>
+        spellNoEngine: ([engine, options]) =>
             `bbl::create_cylinder(${engine}, bbl::CylinderOptions{${options ?? defaultOptionFields(CYLINDER_OPTIONS, "double")}})`,
         result: "mesh",
         synchronous: true,
@@ -10403,7 +10546,7 @@ export const ENGINE_OPERATIONS = operations({
             { kind: "options", options: capsuleOptions, precision: "double" },
         ],
         required: 1,
-        spell: (_engine, [engine, options]) =>
+        spellNoEngine: ([engine, options]) =>
             `bbl::create_capsule(${engine}, bbl::CapsuleOptions{${options ?? defaultOptionFields(CAPSULE_OPTIONS, "double")}})`,
         result: "mesh",
         synchronous: true,
@@ -10430,7 +10573,7 @@ export const ENGINE_OPERATIONS = operations({
             },
         ],
         required: 2,
-        spell: (_engine, [engine, paths]) =>
+        spellNoEngine: ([engine, paths]) =>
             RIBBON.cpp(engine ?? "", paths ?? ""),
         result: "mesh",
         sceneMesh: "from-data",
@@ -10476,7 +10619,7 @@ export const ENGINE_OPERATIONS = operations({
             },
         ],
         required: 2,
-        spell: (_engine, [engine, operands]) =>
+        spellNoEngine: ([engine, operands]) =>
             EXTRUDE_SHAPE.cpp(engine ?? "", [operands ?? ""]),
         result: "mesh",
         sceneMesh: "from-data",
@@ -10495,7 +10638,7 @@ export const ENGINE_OPERATIONS = operations({
         features: POLYHEDRON.features,
         parameters: [handle("engine"), { kind: "prepared", anywhere: true }],
         required: 1,
-        spell: () => "",
+        spellNoEngine: () => "",
         result: "mesh",
         synchronous: true,
     },
@@ -10513,7 +10656,7 @@ export const ENGINE_OPERATIONS = operations({
             { kind: "options", options: discOptions, precision: "double" },
         ],
         required: 1,
-        spell: (_engine, [engine, options]) =>
+        spellNoEngine: ([engine, options]) =>
             `bbl::create_disc(${engine}, bbl::DiscOptions{${options ?? defaultOptionFields(DISC_OPTIONS, "double")}})`,
         result: "mesh",
         synchronous: true,
@@ -10526,7 +10669,7 @@ export const ENGINE_OPERATIONS = operations({
             { kind: "options", options: planeOptions, precision: "float" },
         ],
         required: 1,
-        spell: (_engine, [engine, options]) =>
+        spellNoEngine: ([engine, options]) =>
             `bbl::create_plane(${engine}, bbl::PlaneOptions{${options ?? defaultOptionFields(PLANE_OPTIONS, "float")}})`,
         result: "mesh",
         synchronous: true,
@@ -10545,7 +10688,7 @@ export const ENGINE_OPERATIONS = operations({
             },
         ],
         required: 1,
-        spell: (_engine, [matrix]) =>
+        spellNoEngine: ([matrix]) =>
             `bbl::ir::nullable_typed_value(bbl::upstream::invert_mat4(${matrix ?? ""}))`,
         value: true,
         synchronous: true,
@@ -10562,7 +10705,7 @@ export const ENGINE_OPERATIONS = operations({
             { kind: "bag", spell: physicsConstraintLimitsFromBag },
         ],
         required: 4,
-        spell: (_engine, [world, parent, child, type, options, limits]) =>
+        spellNoEngine: ([world, parent, child, type, options, limits]) =>
             physicsConstraintCpp(
                 world ?? "",
                 parent ?? "",
@@ -10614,7 +10757,7 @@ export const ENGINE_OPERATIONS = operations({
             { kind: "vec3", precision: "double" },
         ],
         required: 2,
-        spell: (_engine, [forward, up]) =>
+        spellNoEngine: ([forward, up]) =>
             `[&](const auto& quaternion) { static const bbl::ir::Shape& shape = bbl::ir::Shape::literal({"x", "y", "z", "w"}); return bbl::ir::make_object(shape, {bbl::ir::Value(quaternion[0]), bbl::ir::Value(quaternion[1]), bbl::ir::Value(quaternion[2]), bbl::ir::Value(quaternion[3])}); }(${lookDirectionQuatCpp(forward ?? "", up ?? "")})`,
         value: true,
         synchronous: true,
@@ -10645,7 +10788,7 @@ export const ENGINE_OPERATIONS = operations({
             { kind: "number", precision: "float" },
         ],
         required: 4,
-        spell: (_engine, [engine, r, g, b, a]) =>
+        spellNoEngine: ([engine, r, g, b, a]) =>
             `bbl::create_solid_texture(${engine}, ${r}, ${g}, ${b}, ${a ?? "1.0f"})`,
         result: "texture",
         held: solidTextureFileCpp,
@@ -10658,7 +10801,7 @@ export const ENGINE_OPERATIONS = operations({
             { kind: "options", options: fogOptions, precision: "float" },
         ],
         required: 2,
-        spell: (_engine, [scene, options]) =>
+        spellNoEngine: ([scene, options]) =>
             `bbl::set_scene_fog(${scene}, ${options})`,
         synchronous: true,
     },
@@ -10671,7 +10814,7 @@ export const ENGINE_OPERATIONS = operations({
         features: [],
         parameters: [],
         required: 0,
-        spell: () => "",
+        spellNoEngine: () => "",
         synchronous: true,
     },
     /**
@@ -10702,7 +10845,7 @@ export const ENGINE_OPERATIONS = operations({
         features: ["loader:gltf-cpu-tangents"],
         parameters: [],
         required: 0,
-        spell: () => "",
+        spellNoEngine: () => "",
         synchronous: true,
     },
     /** Binary glTF 2.0 scene export (`exportSceneAsGlb(scene)` -> `Blob`). */
@@ -10710,7 +10853,7 @@ export const ENGINE_OPERATIONS = operations({
         features: ["export:gltf", "platform:web-objects"],
         parameters: [handle("scene")],
         required: 1,
-        spell: (_engine, [scene]) =>
+        spellNoEngine: ([scene]) =>
             `bbl::ir::make_blob_bytes(bbl::export_scene_as_glb_bytes(${scene}), "model/gltf-binary")`,
         synchronous: true,
     },
@@ -10719,7 +10862,7 @@ export const ENGINE_OPERATIONS = operations({
         features: ["renderer:scene"],
         parameters: [handle("engine"), { kind: "prepared" }],
         required: 2,
-        spell: (_engine, [engine, path]) =>
+        spellNoEngine: ([engine, path]) =>
             gltfLoadCpp(engine ?? "", path ?? "", false),
         result: "asset",
         synchronous: true,
@@ -10789,7 +10932,7 @@ export const ENGINE_OPERATIONS = operations({
             animationGroupList("bakeVat"),
         ],
         required: 3,
-        spell: (_engine, [engine, mesh, groups]) =>
+        spellNoEngine: ([engine, mesh, groups]) =>
             `bbl::bake_vat(${engine}, ${mesh}, ${groups})`,
         result: "vat-bake",
         synchronous: true,
@@ -10813,7 +10956,7 @@ export const ENGINE_OPERATIONS = operations({
             },
         ],
         required: 3,
-        spell: (_engine, [engine, mesh, baked, clip]) =>
+        spellNoEngine: ([engine, mesh, baked, clip]) =>
             `bbl::attach_vat(${engine}, ${mesh}, ${baked}, ${clip ?? "std::nullopt"})`,
         result: "vat-handle",
         synchronous: true,
@@ -10827,7 +10970,7 @@ export const ENGINE_OPERATIONS = operations({
             { kind: "number", precision: "double" },
         ],
         required: 3,
-        spell: (_engine, [engine, mesh, seconds]) =>
+        spellNoEngine: ([engine, mesh, seconds]) =>
             `bbl::set_vat_time(${engine}, ${mesh}, ${seconds})`,
         synchronous: true,
     },
@@ -10850,7 +10993,7 @@ export const ENGINE_OPERATIONS = operations({
             },
         ],
         required: 3,
-        spell: (_engine, [engine, mesh, buffer]) =>
+        spellNoEngine: ([engine, mesh, buffer]) =>
             `bbl::set_vat_instance_storage(${engine}, ${mesh}, ${buffer})`,
         synchronous: true,
     },
@@ -10860,7 +11003,7 @@ export const ENGINE_OPERATIONS = operations({
         features: [],
         parameters: [{ kind: "prepared" }, handle("engine"), handle("scene")],
         required: 3,
-        spell: () => "",
+        spellNoEngine: () => "",
         result: "task",
         synchronous: true,
     },
@@ -10872,7 +11015,7 @@ export const ENGINE_OPERATIONS = operations({
             { kind: "prepared" },
         ],
         required: 2,
-        spell: () => "",
+        spellNoEngine: () => "",
         result: "cube-texture",
         synchronous: false,
     },
@@ -10893,7 +11036,7 @@ export const ENGINE_OPERATIONS = operations({
         features: ["renderer:depth-pyramid"],
         parameters: [handle("engine"), { kind: "prepared" }],
         required: 2,
-        spell: () => "",
+        spellNoEngine: () => "",
         result: "depth-pyramid",
         synchronous: true,
     },
@@ -10902,7 +11045,7 @@ export const ENGINE_OPERATIONS = operations({
         features: ["renderer:depth-pyramid", "renderer:frame-graph"],
         parameters: [handle("engine"), handle("scene"), { kind: "prepared" }],
         required: 3,
-        spell: () => "",
+        spellNoEngine: () => "",
         result: "task",
         synchronous: true,
     },
@@ -10911,7 +11054,7 @@ export const ENGINE_OPERATIONS = operations({
         features: ["renderer:ssr", "renderer:frame-graph"],
         parameters: [{ kind: "prepared" }, handle("engine"), handle("scene")],
         required: 3,
-        spell: () => "",
+        spellNoEngine: () => "",
         result: "task",
         synchronous: true,
     },
@@ -10920,7 +11063,7 @@ export const ENGINE_OPERATIONS = operations({
         features: ["renderer:ssr", "renderer:frame-graph"],
         parameters: [{ kind: "prepared" }, handle("engine"), handle("scene")],
         required: 3,
-        spell: () => "",
+        spellNoEngine: () => "",
         result: "task",
         synchronous: true,
     },
@@ -10929,7 +11072,7 @@ export const ENGINE_OPERATIONS = operations({
         features: ["renderer:ssr", "renderer:frame-graph"],
         parameters: [{ kind: "prepared" }, handle("engine"), handle("scene")],
         required: 3,
-        spell: () => "",
+        spellNoEngine: () => "",
         result: "task",
         synchronous: true,
     },
@@ -10938,7 +11081,7 @@ export const ENGINE_OPERATIONS = operations({
         features: ["renderer:ssr"],
         parameters: [],
         required: 0,
-        spell: () => "bbl::ir::Value()",
+        spellNoEngine: () => "bbl::ir::Value()",
         synchronous: true,
     },
     getStandardSpecularTexture: {
@@ -10976,7 +11119,7 @@ export const ENGINE_OPERATIONS = operations({
         ],
         parameters: [handle("scene"), handle("engine"), { kind: "prepared" }],
         required: 3,
-        spell: () => "",
+        spellNoEngine: () => "",
         result: "volumetric-fog",
         synchronous: true,
     },
@@ -10993,7 +11136,7 @@ export const ENGINE_OPERATIONS = operations({
         features: ["renderer:volumetric-fog"],
         parameters: [handle("volumetric-fog"), { kind: "prepared" }],
         required: 2,
-        spell: () => "",
+        spellNoEngine: () => "",
         synchronous: true,
     },
     enableVolumetricFogEmissionField: {
@@ -11001,7 +11144,7 @@ export const ENGINE_OPERATIONS = operations({
         features: ["renderer:volumetric-fog"],
         parameters: [handle("volumetric-fog"), { kind: "prepared" }],
         required: 2,
-        spell: () => "",
+        spellNoEngine: () => "",
         synchronous: true,
     },
     enableVolumetricFogEnvironmentAmbient: {
@@ -11009,7 +11152,7 @@ export const ENGINE_OPERATIONS = operations({
         features: ["renderer:volumetric-fog"],
         parameters: [handle("volumetric-fog"), { kind: "prepared" }],
         required: 1,
-        spell: () => "",
+        spellNoEngine: () => "",
         result: "volumetric-fog-environment-ambient",
         synchronous: true,
     },
@@ -11018,7 +11161,7 @@ export const ENGINE_OPERATIONS = operations({
         features: ["renderer:volumetric-fog"],
         parameters: [handle("volumetric-fog"), { kind: "prepared" }],
         required: 1,
-        spell: () => "",
+        spellNoEngine: () => "",
         result: "volumetric-fog-far-field",
         synchronous: true,
     },
@@ -11030,7 +11173,7 @@ export const ENGINE_OPERATIONS = operations({
         ],
         parameters: [handle("volumetric-fog"), { kind: "prepared" }],
         required: 1,
-        spell: () => "",
+        spellNoEngine: () => "",
         result: "volumetric-fog-self-shadow",
         synchronous: true,
     },
@@ -11039,7 +11182,7 @@ export const ENGINE_OPERATIONS = operations({
         features: ["renderer:volumetric-fog"],
         parameters: [handle("volumetric-fog"), { kind: "prepared" }],
         required: 1,
-        spell: () => "",
+        spellNoEngine: () => "",
         result: "volumetric-fog-shadow-controls",
         synchronous: true,
     },
@@ -11047,7 +11190,7 @@ export const ENGINE_OPERATIONS = operations({
         features: ["material:standard-linear"],
         parameters: [handle("scene")],
         required: 1,
-        spell: (_engine, [scene]) =>
+        spellNoEngine: ([scene]) =>
             `bbl::enable_linear_standard_materials(${scene ?? ""})`,
         synchronous: true,
     },
@@ -11056,7 +11199,7 @@ export const ENGINE_OPERATIONS = operations({
         features: ["frame-graph:resources", "renderer:volumetric-fog"],
         parameters: [handle("scene"), handle("engine")],
         required: 2,
-        spell: (_engine, [scene, engineArg]) =>
+        spellNoEngine: ([scene, engineArg]) =>
             `bbl::split_linear_scene_tasks(${scene ?? ""}, ${engineArg ?? ""})`,
         result: "linear-scene-tasks",
         synchronous: true,
@@ -11066,7 +11209,7 @@ export const ENGINE_OPERATIONS = operations({
         features: ["frame-graph:resources"],
         parameters: [{ kind: "prepared" }, handle("engine"), handle("scene")],
         required: 2,
-        spell: () => "",
+        spellNoEngine: () => "",
         result: "task",
         synchronous: true,
     },
@@ -11075,7 +11218,7 @@ export const ENGINE_OPERATIONS = operations({
         features: ["renderer:volumetric-fog"],
         parameters: [handle("volumetric-fog"), { kind: "prepared" }],
         required: 1,
-        spell: () => "",
+        spellNoEngine: () => "",
         result: "task",
         synchronous: true,
     },
@@ -11084,7 +11227,7 @@ export const ENGINE_OPERATIONS = operations({
         features: [],
         parameters: [handle("scene"), handle("light"), { kind: "prepared" }],
         required: 3,
-        spell: () => "",
+        spellNoEngine: () => "",
         result: "light-cookie",
         synchronous: true,
     },
@@ -11103,7 +11246,7 @@ export const ENGINE_OPERATIONS = operations({
         ],
         parameters: [handle("scene"), handle("engine")],
         required: 2,
-        spell: (_engine, [scene]) =>
+        spellNoEngine: ([scene]) =>
             `bbl::enable_scene_transmission(${scene ?? ""})`,
         synchronous: true,
     },
@@ -11112,7 +11255,7 @@ export const ENGINE_OPERATIONS = operations({
         features: ["renderer:volumetric-fog-volumes"],
         parameters: [{ kind: "prepared" }],
         required: 1,
-        spell: () => "",
+        spellNoEngine: () => "",
         value: true,
         synchronous: true,
     },
@@ -11121,7 +11264,7 @@ export const ENGINE_OPERATIONS = operations({
         features: ["renderer:volumetric-fog-volumes"],
         parameters: [handle("engine"), { kind: "prepared" }],
         required: 2,
-        spell: () => "",
+        spellNoEngine: () => "",
         result: "texture",
         synchronous: true,
     },
@@ -11130,7 +11273,7 @@ export const ENGINE_OPERATIONS = operations({
         features: ["renderer:volumetric-fog-volumes"],
         parameters: [{ kind: "prepared" }],
         required: 1,
-        spell: () => "",
+        spellNoEngine: () => "",
         result: "fog-volume",
         synchronous: true,
     },
@@ -11142,7 +11285,7 @@ export const ENGINE_OPERATIONS = operations({
         ],
         parameters: [handle("volumetric-fog"), { kind: "prepared" }],
         required: 2,
-        spell: () => "",
+        spellNoEngine: () => "",
         synchronous: true,
     },
     enableVolumetricFogLights: {
@@ -11150,7 +11293,7 @@ export const ENGINE_OPERATIONS = operations({
         features: ["renderer:volumetric-fog", "renderer:volumetric-fog-lights"],
         parameters: [handle("volumetric-fog"), { kind: "prepared" }],
         required: 2,
-        spell: () => "",
+        spellNoEngine: () => "",
         synchronous: true,
     },
     enableVolumetricFogClusteredLights: {
@@ -11166,7 +11309,7 @@ export const ENGINE_OPERATIONS = operations({
             { kind: "prepared" },
         ],
         required: 2,
-        spell: () => "",
+        spellNoEngine: () => "",
         synchronous: true,
     },
     enableVolumetricFogTransparency: {
@@ -11194,7 +11337,7 @@ export const ENGINE_OPERATIONS = operations({
         features: ["core"],
         parameters: [handle("engine"), { kind: "number", precision: "double" }],
         required: 2,
-        spell: (_engine, [engine, delta]) =>
+        spellNoEngine: ([engine, delta]) =>
             `bbl::render_frame_step(${engine ?? ""}, ${delta ?? "0.0"})`,
         synchronous: true,
     },
@@ -11248,7 +11391,7 @@ export const ENGINE_OPERATIONS = operations({
         ],
         parameters: [handle("scene"), handle("task"), { kind: "absorbed" }],
         required: 2,
-        spell: () => "",
+        spellNoEngine: () => "",
         value: true,
         synchronous: false,
     },
@@ -11257,7 +11400,7 @@ export const ENGINE_OPERATIONS = operations({
         features: ["engine:gpu-retirement"],
         parameters: [handle("engine")],
         required: 1,
-        spell: (_engine, [engine]) =>
+        spellNoEngine: ([engine]) =>
             `bbl::ir::promise_void(${gpuIdleCpp(engine ?? "")})`,
         value: true,
         synchronous: false,
@@ -11266,7 +11409,7 @@ export const ENGINE_OPERATIONS = operations({
         features: ["environment:sky-atmosphere"],
         parameters: [proceduralSkyOptionsBag()],
         required: 1,
-        spell: (_engine, [options]) =>
+        spellNoEngine: ([options]) =>
             `[](const std::vector<double>& color) { return bbl::ir::tuple_value(bbl::js::Tuple<3>{color[0], color[1], color[2]}); }(bbl::compute_procedural_sky_sun_color(${options}))`,
         value: true,
         synchronous: true,
@@ -11276,7 +11419,7 @@ export const ENGINE_OPERATIONS = operations({
         features: ["environment:procedural-sky"],
         parameters: [handle("scene"), { kind: "absorbed" }],
         required: 2,
-        spell: () => "",
+        spellNoEngine: () => "",
         value: true,
         synchronous: false,
     },
@@ -11287,7 +11430,7 @@ export const ENGINE_OPERATIONS = operations({
             proceduralSkyOptionsBag(),
         ],
         required: 2,
-        spell: (_engine, [environment, options]) =>
+        spellNoEngine: ([environment, options]) =>
             `bbl::ir::promise_value(bbl::update_procedural_sky_environment(${environment}, ${options}), [](bool updated) { return bbl::ir::Value(updated); })`,
         value: true,
         synchronous: false,
@@ -11302,7 +11445,7 @@ export const ENGINE_OPERATIONS = operations({
             { kind: "prepared", anywhere: true },
         ],
         required: 3,
-        spell: () => "",
+        spellNoEngine: () => "",
         synchronous: true,
     },
     disposeStorageBuffer: {
@@ -11321,7 +11464,7 @@ export const ENGINE_OPERATIONS = operations({
             { kind: "number", precision: "double" },
         ],
         required: 1,
-        spell: (_engine, [buffer, offset, length]) =>
+        spellNoEngine: ([buffer, offset, length]) =>
             `bbl::ir::promise_value(${storageReadbackCpp(buffer ?? "", [optionalDouble(offset), optionalDouble(length)])}, [](const bbl::js::ArrayBuffer& bytes) { return bbl::ir::array_buffer_value(bytes); })`,
         value: true,
         synchronous: false,
@@ -11330,7 +11473,7 @@ export const ENGINE_OPERATIONS = operations({
         features: ["engine:gpu-retirement"],
         parameters: [handle("engine")],
         required: 1,
-        spell: (_engine, [engine]) =>
+        spellNoEngine: ([engine]) =>
             `bbl::ir::promise_void(${gpuResourceRetirementsCpp(engine ?? "")})`,
         value: true,
         synchronous: false,
@@ -11374,7 +11517,7 @@ export const ENGINE_OPERATIONS = operations({
             { kind: "absorbed" },
         ],
         required: 2,
-        spell: (_engine, [scene, path]) => `bbl::load_splat(${scene}, ${path})`,
+        spellNoEngine: ([scene, path]) => `bbl::load_splat(${scene}, ${path})`,
         result: "splat-mesh",
         synchronous: true,
     },
@@ -11400,7 +11543,7 @@ export const ENGINE_OPERATIONS = operations({
         features: ["light:rect-area-emission"],
         parameters: [handle("engine"), handle("texture")],
         required: 2,
-        spell: () => "",
+        spellNoEngine: () => "",
         result: "texture",
         synchronous: true,
     },
@@ -11409,7 +11552,7 @@ export const ENGINE_OPERATIONS = operations({
         features: [],
         parameters: [handle("material"), handle("texture")],
         required: 2,
-        spell: () => "",
+        spellNoEngine: () => "",
         synchronous: true,
     },
     /** Its features, file and options are `registerBabylonLoad`'s. */
@@ -11421,7 +11564,7 @@ export const ENGINE_OPERATIONS = operations({
             { kind: "prepared" },
         ],
         required: 2,
-        spell: (_engine, [engine, path, options]) =>
+        spellNoEngine: ([engine, path, options]) =>
             babylonLoadCpp(
                 engine ?? "",
                 path ?? "",
@@ -11439,7 +11582,7 @@ export const ENGINE_OPERATIONS = operations({
             { kind: "absorbed" },
         ],
         required: 2,
-        spell: (_engine, [scene, options]) =>
+        spellNoEngine: ([scene, options]) =>
             `bbl::load_hdr_environment(${scene}, ${options})`,
         synchronous: true,
     },
@@ -11452,7 +11595,7 @@ export const ENGINE_OPERATIONS = operations({
             { kind: "absorbed" },
         ],
         required: 2,
-        spell: (_engine, [scene, options]) =>
+        spellNoEngine: ([scene, options]) =>
             `bbl::load_dds_environment(${scene}, ${options})`,
         synchronous: true,
     },
@@ -11551,7 +11694,7 @@ export const ENGINE_OPERATIONS = operations({
         features: [],
         parameters: [handle("scene"), { kind: "number", precision: "float" }],
         required: 2,
-        spell: (_engine, [scene, angle]) =>
+        spellNoEngine: ([scene, angle]) =>
             `${scene}.environment.rotation_y = ${angle}`,
         synchronous: true,
     },
@@ -11564,7 +11707,7 @@ export const ENGINE_OPERATIONS = operations({
             { kind: "absorbed" },
         ],
         required: 2,
-        spell: (_engine, [scene, options]) =>
+        spellNoEngine: ([scene, options]) =>
             `bbl::load_environment(${scene}, bbl::EnvironmentOptions{${options}})`,
         synchronous: true,
     },
@@ -11577,7 +11720,7 @@ export const ENGINE_OPERATIONS = operations({
             { kind: "absorbed" },
         ],
         required: 3,
-        spell: () => "",
+        spellNoEngine: () => "",
         result: "texture",
         synchronous: true,
     },
@@ -11588,7 +11731,7 @@ export const ENGINE_OPERATIONS = operations({
         features: ["texture:compressed"],
         parameters: [handle("engine"), { kind: "absorbed" }],
         required: 2,
-        spell: () => "",
+        spellNoEngine: () => "",
         result: "texture",
         synchronous: true,
     },
@@ -11605,7 +11748,7 @@ export const ENGINE_OPERATIONS = operations({
             { kind: "absorbed" },
         ],
         required: 2,
-        spell: (_engine, [engine, load]) =>
+        spellNoEngine: ([engine, load]) =>
             `bbl::load_file_texture(${engine}, ${load})`,
         result: "texture",
         synchronous: true,
@@ -11624,7 +11767,7 @@ export const ENGINE_OPERATIONS = operations({
             { kind: "absorbed" },
         ],
         required: 2,
-        spell: () => "",
+        spellNoEngine: () => "",
         value: true,
         synchronous: false,
     },
@@ -11698,7 +11841,7 @@ export const ENGINE_OPERATIONS = operations({
         features: [],
         parameters: [handle("material"), { kind: "prepared" }],
         required: 2,
-        spell: () => "",
+        spellNoEngine: () => "",
         synchronous: true,
     },
     /** Its call is `PBR_METALLIC_REFLECTANCE`'s, which the engine reach prepares. */
@@ -11706,7 +11849,7 @@ export const ENGINE_OPERATIONS = operations({
         features: [PBR_METALLIC_REFLECTANCE.feature],
         parameters: [handle("material"), { kind: "prepared" }],
         required: 2,
-        spell: () => "",
+        spellNoEngine: () => "",
         synchronous: true,
     },
     setPbrSheen: pbrLayerOperation(
@@ -11721,7 +11864,7 @@ export const ENGINE_OPERATIONS = operations({
         features: ["material:tracking"],
         parameters: [handle("material")],
         required: 1,
-        spell: () => "",
+        spellNoEngine: () => "",
         generation: true,
         synchronous: true,
     },
@@ -11759,7 +11902,7 @@ export const ENGINE_OPERATIONS = operations({
             { kind: "prepared" },
         ],
         required: 3,
-        spell: (_engine, [engine, , material]) =>
+        spellNoEngine: ([engine, , material]) =>
             `bbl::create_node_material(${engine}, ${material})`,
         result: "material",
         synchronous: true,
@@ -11776,7 +11919,7 @@ export const ENGINE_OPERATIONS = operations({
             { kind: "prepared", anywhere: true },
         ],
         required: 2,
-        spell: (_engine, [engine, frames, options]) =>
+        spellNoEngine: ([engine, frames, options]) =>
             SPRITE_ATLAS_FROM_FRAMES.callCpp(
                 engine ?? "",
                 frames ?? "",
@@ -11794,7 +11937,7 @@ export const ENGINE_OPERATIONS = operations({
             { kind: "prepared" },
         ],
         required: 3,
-        spell: (_engine, [engine, path, options]) =>
+        spellNoEngine: ([engine, path, options]) =>
             `bbl::load_sprite_atlas(${engine}, ${path}, ${options})`,
         result: "sprite-atlas",
         synchronous: true,
@@ -11862,7 +12005,7 @@ export const ENGINE_OPERATIONS = operations({
         features: ["flow-graph:interactivity", "picking:gpu"],
         parameters: [handle("scene")],
         required: 1,
-        spell: (_engine, [scene]) =>
+        spellNoEngine: ([scene]) =>
             `bbl::enable_flow_graph_pointer_picking(${scene})`,
         synchronous: true,
     },
@@ -11883,7 +12026,7 @@ export const ENGINE_OPERATIONS = operations({
             },
         ],
         required: 2,
-        spell: (_engine, [data, text]) =>
+        spellNoEngine: ([data, text]) =>
             `bbl::update_default_text_data(${data}, ${text})`,
         synchronous: true,
     },
@@ -11914,7 +12057,7 @@ export const ENGINE_OPERATIONS = operations({
             { kind: "number", precision: "double" },
         ],
         required: 5,
-        spell: (_engine, args) =>
+        spellNoEngine: (args) =>
             hitRecordValueCpp(
                 PICKING_RAY.hit,
                 PICKING_RAY.create(args.map((each) => each ?? "")),
@@ -11976,7 +12119,7 @@ export const ENGINE_OPERATIONS = operations({
             },
         ],
         required: 2,
-        spell: (_engine, [surface, options]) =>
+        spellNoEngine: ([surface, options]) =>
             `bbl::create_sprite_renderer(${surface}, ${options})`,
         result: "sprite-renderer",
         synchronous: true,
@@ -12241,7 +12384,7 @@ export const ENGINE_OPERATIONS = operations({
             },
         ],
         required: 3,
-        spell: (_engine, [world, position, options]) =>
+        spellNoEngine: ([world, position, options]) =>
             CHARACTER_CONTROLLER.createCpp(
                 world ?? "",
                 position ?? "",
@@ -12272,7 +12415,7 @@ export const ENGINE_OPERATIONS = operations({
             },
         ],
         required: 2,
-        spell: (_engine, [controller, callback]) =>
+        spellNoEngine: ([controller, callback]) =>
             `static_cast<void>(${CHARACTER_CONTROLLER.observerAddCpp(controller ?? "", callback ?? "")})`,
         synchronous: true,
     },
@@ -12287,7 +12430,7 @@ export const ENGINE_OPERATIONS = operations({
         features: [],
         parameters: [handle("engine")],
         required: 1,
-        spell: () => "",
+        spellNoEngine: () => "",
         result: "texture",
         synchronous: true,
     },
@@ -12296,7 +12439,7 @@ export const ENGINE_OPERATIONS = operations({
         features: [],
         parameters: [],
         required: 0,
-        spell: () => "",
+        spellNoEngine: () => "",
         value: true,
         synchronous: true,
     },
@@ -12314,7 +12457,7 @@ export const ENGINE_OPERATIONS = operations({
             { kind: "number", precision: "double" },
         ],
         required: 3,
-        spell: () => "",
+        spellNoEngine: () => "",
         synchronous: true,
     },
     /**
@@ -12384,7 +12527,7 @@ export const ENGINE_OPERATIONS = operations({
             },
         ],
         required: 3,
-        spell: (_engine, [engine, width, height]) =>
+        spellNoEngine: ([engine, width, height]) =>
             `bbl::ir::sprite_render_texture(${engine}, ${width}, ${height})`,
         result: "texture",
         synchronous: true,
@@ -12430,7 +12573,7 @@ export const ENGINE_OPERATIONS = operations({
         features: [],
         parameters: [{ kind: "prepared" }],
         required: 1,
-        spell: () => "",
+        spellNoEngine: () => "",
         result: "sprite-custom-shader",
         synchronous: true,
     },
@@ -12438,7 +12581,7 @@ export const ENGINE_OPERATIONS = operations({
         features: [],
         parameters: [{ kind: "prepared" }],
         required: 1,
-        spell: () => "",
+        spellNoEngine: () => "",
         result: "billboard-custom-shader",
         synchronous: true,
     },
@@ -12452,7 +12595,7 @@ export const ENGINE_OPERATIONS = operations({
         features: ["material:pbr", "material:bent-normal"],
         parameters: [],
         required: 0,
-        spell: () => "",
+        spellNoEngine: () => "",
         synchronous: true,
     },
     /**
@@ -12544,7 +12687,7 @@ export const ENGINE_OPERATIONS = operations({
         features: [],
         parameters: [handle("material"), { kind: "prepared" }],
         required: 1,
-        spell: (_engine, [, writes]) => writes ?? "",
+        spellNoEngine: ([, writes]) => writes ?? "",
         synchronous: true,
     },
     /**
@@ -12579,7 +12722,7 @@ export const ENGINE_OPERATIONS = operations({
         irHeader: "ir_local_cubemap.hpp",
         parameters: [handle("scene"), { kind: "prepared" }],
         required: 2,
-        spell: (_engine, [, packet]) => packet ?? "",
+        spellNoEngine: ([, packet]) => packet ?? "",
         result: "pbr-local-probe-set",
         synchronous: true,
     },
@@ -12682,7 +12825,7 @@ export const ENGINE_OPERATIONS = operations({
         features: [],
         parameters: [handle("engine")],
         required: 1,
-        spell: () => "",
+        spellNoEngine: () => "",
         synchronous: true,
     },
     /** `resizeSurface(engine)`: an engine is its own primary surface, resized as `resizeEngine` resizes it. */
@@ -12690,7 +12833,7 @@ export const ENGINE_OPERATIONS = operations({
         features: [],
         parameters: [handle("engine")],
         required: 1,
-        spell: () => "",
+        spellNoEngine: () => "",
         synchronous: true,
     },
     /**
@@ -12800,7 +12943,7 @@ export const ENGINE_OPERATIONS = operations({
         features: ["sprite:billboard", "renderer:scene"],
         parameters: [handle("scene"), handle("billboard-system")],
         required: 2,
-        spell: (_engine, [scene, system]) =>
+        spellNoEngine: ([scene, system]) =>
             `bbl::add_billboard_system(${scene}, ${system})`,
         synchronous: true,
     },
@@ -12817,7 +12960,7 @@ export const ENGINE_OPERATIONS = operations({
         ],
         parameters: [handle("scene"), handle("sprite-layer")],
         required: 2,
-        spell: (_engine, [scene, layer]) =>
+        spellNoEngine: ([scene, layer]) =>
             `bbl::add_depth_hosted_sprite_layer(${scene}, ${layer})`,
         synchronous: true,
     },
@@ -12830,7 +12973,7 @@ export const ENGINE_OPERATIONS = operations({
         features: ["material:shader", "renderer:scene"],
         parameters: [{ kind: "prepared" }],
         required: 1,
-        spell: (_engine, [creation]) => creation ?? "",
+        spellNoEngine: ([creation]) => creation ?? "",
         result: "material",
         synchronous: true,
     },
@@ -12852,7 +12995,7 @@ export const ENGINE_OPERATIONS = operations({
         features: ["mesh:render-bundle-invalidation", "renderer:scene"],
         parameters: [handle("engine")],
         required: 1,
-        spell: (_engine, [engine]) =>
+        spellNoEngine: ([engine]) =>
             `bbl::invalidate_render_bundles(${engine})`,
         synchronous: true,
     },
@@ -12961,7 +13104,7 @@ export const ENGINE_OPERATIONS = operations({
         features: [EXTERNAL_TEXTURE.feature],
         parameters: [handle("video")],
         required: 1,
-        spell: (_engine, [video]) => EXTERNAL_TEXTURE.createCpp(video ?? ""),
+        spellNoEngine: ([video]) => EXTERNAL_TEXTURE.createCpp(video ?? ""),
         result: "external-texture",
         synchronous: true,
     },
@@ -12997,7 +13140,7 @@ export const ENGINE_OPERATIONS = operations({
         features: [EXTERNAL_TEXTURE.feature],
         parameters: [{ kind: "prepared" }],
         required: 1,
-        spell: (_engine, [video]) => video ?? "",
+        spellNoEngine: ([video]) => video ?? "",
         result: "video",
         synchronous: true,
     },
@@ -13006,7 +13149,7 @@ export const ENGINE_OPERATIONS = operations({
         features: [EXTERNAL_TEXTURE.feature],
         parameters: [handle("video"), { kind: "prepared", anywhere: true }],
         required: 2,
-        spell: (_engine, [video, readyState]) =>
+        spellNoEngine: ([video, readyState]) =>
             BAKED_VIDEO.readyStateCpp(video ?? "", readyState ?? ""),
         synchronous: true,
     },
@@ -13015,7 +13158,7 @@ export const ENGINE_OPERATIONS = operations({
         features: ["compute:uniform-layout"],
         parameters: [{ kind: "prepared", anywhere: true }],
         required: 1,
-        spell: (_engine, [layout]) => layout ?? "",
+        spellNoEngine: ([layout]) => layout ?? "",
         result: "compute-uniform-layout",
         synchronous: true,
     },
@@ -13029,7 +13172,7 @@ export const ENGINE_OPERATIONS = operations({
             COMPUTE_LABEL_OPTIONS,
         ],
         required: 3,
-        spell: (_engine, [task, length, count, label]) =>
+        spellNoEngine: ([task, length, count, label]) =>
             COMPUTE_UNIFORM_ARENA.createCpp(
                 task ?? "",
                 length ?? "",
@@ -13046,7 +13189,7 @@ export const ENGINE_OPERATIONS = operations({
             { kind: "number", precision: "double" },
         ],
         required: 2,
-        spell: (_engine, [arena, slot]) =>
+        spellNoEngine: ([arena, slot]) =>
             COMPUTE_UNIFORM_ARENA.slotOffsetCpp(arena ?? "", slot ?? ""),
         primitive: "number",
         synchronous: true,
@@ -13059,7 +13202,7 @@ export const ENGINE_OPERATIONS = operations({
             handle("compute-uniform-layout"),
         ],
         required: 3,
-        spell: (_engine, [arena, slot, layout]) =>
+        spellNoEngine: ([arena, slot, layout]) =>
             COMPUTE_UNIFORM_WRITER.createCpp(
                 arena ?? "",
                 slot ?? "",
@@ -13083,7 +13226,7 @@ export const ENGINE_OPERATIONS = operations({
         features: COMPUTE_SHADER.features,
         parameters: [handle("engine"), { kind: "prepared", anywhere: true }],
         required: 2,
-        spell: (_engine, [, shader]) => shader ?? "",
+        spellNoEngine: ([, shader]) => shader ?? "",
         result: "compute-shader",
         synchronous: true,
     },
@@ -13091,7 +13234,7 @@ export const ENGINE_OPERATIONS = operations({
         features: ["compute:shader"],
         parameters: [handle("compute-shader")],
         required: 1,
-        spell: (_engine, [shader]) =>
+        spellNoEngine: ([shader]) =>
             `bbl::ir::promise_void(${COMPUTE_SHADER.prepareCpp(shader ?? "")})`,
         value: true,
         synchronous: false,
@@ -13100,7 +13243,7 @@ export const ENGINE_OPERATIONS = operations({
         features: ["compute:shader"],
         parameters: [handle("compute-shader")],
         required: 1,
-        spell: (_engine, [shader]) => COMPUTE_SHADER.disposeCpp(shader ?? ""),
+        spellNoEngine: ([shader]) => COMPUTE_SHADER.disposeCpp(shader ?? ""),
         synchronous: true,
     },
     /** Its resources each one its type proves, read at run time as that one (prepared by the engine reach). */
@@ -13111,7 +13254,7 @@ export const ENGINE_OPERATIONS = operations({
             { kind: "prepared", anywhere: true },
         ],
         required: 2,
-        spell: (_engine, [shader, resources]) =>
+        spellNoEngine: ([shader, resources]) =>
             COMPUTE_BINDING_SET.createCpp(shader ?? "", resources ?? ""),
         result: "compute-binding-set",
         synchronous: true,
@@ -13120,7 +13263,7 @@ export const ENGINE_OPERATIONS = operations({
         features: [COMPUTE_BINDING_SET.feature],
         parameters: [handle("compute-binding-set")],
         required: 1,
-        spell: (_engine, [bindings]) =>
+        spellNoEngine: ([bindings]) =>
             COMPUTE_BINDING_SET.disposeCpp(bindings ?? ""),
         synchronous: true,
     },
@@ -13132,7 +13275,7 @@ export const ENGINE_OPERATIONS = operations({
             { kind: "bag", spell: computeDispatchOptionsCpp },
         ],
         required: 3,
-        spell: (_engine, [shader, bindings, options]) =>
+        spellNoEngine: ([shader, bindings, options]) =>
             COMPUTE_DISPATCH.createCpp(
                 shader ?? "",
                 bindings ?? "",
@@ -13153,7 +13296,7 @@ export const ENGINE_OPERATIONS = operations({
             { kind: "number", precision: "double" },
         ],
         required: 3,
-        spell: (_engine, [dispatch, binding, offset]) =>
+        spellNoEngine: ([dispatch, binding, offset]) =>
             COMPUTE_DISPATCH.dynamicOffsetCpp(
                 dispatch ?? "",
                 binding ?? "",
@@ -13172,7 +13315,7 @@ export const ENGINE_OPERATIONS = operations({
             },
         ],
         required: 1,
-        spell: (_engine, [engine, label]) =>
+        spellNoEngine: ([engine, label]) =>
             COMPUTE_TASK.createCpp(
                 `bbl::pal::owned_engine(${engine ?? ""})`,
                 label,
@@ -13190,7 +13333,7 @@ export const ENGINE_OPERATIONS = operations({
         irHeader: "ir_compute.hpp",
         parameters: [handle("engine"), { kind: "prepared", anywhere: true }],
         required: 2,
-        spell: (_engine, [engine, options]) =>
+        spellNoEngine: ([engine, options]) =>
             `bbl::ir::promise_boxed(${COMPUTE_STORAGE_TEXTURE.createCpp(`bbl::pal::owned_engine(${engine ?? ""})`, options ?? "")})`,
         value: true,
         synchronous: false,
@@ -13199,7 +13342,7 @@ export const ENGINE_OPERATIONS = operations({
         features: [COMPUTE_STORAGE_TEXTURE.feature],
         parameters: [handle("compute-storage-texture")],
         required: 1,
-        spell: (_engine, [texture]) =>
+        spellNoEngine: ([texture]) =>
             COMPUTE_STORAGE_TEXTURE.disposeCpp(texture ?? ""),
         synchronous: true,
     },
@@ -13219,7 +13362,7 @@ export const ENGINE_OPERATIONS = operations({
             ),
         ],
         required: 2,
-        spell: (_engine, [label, textures]) =>
+        spellNoEngine: ([label, textures]) =>
             COMPUTE_STORAGE_TEXTURE.mipmapsTaskCpp(label ?? "", textures ?? ""),
         result: "compute-task",
         synchronous: true,
@@ -13228,7 +13371,7 @@ export const ENGINE_OPERATIONS = operations({
         features: [COMPUTE_ONE_SHOT.feature],
         parameters: [handle("compute-task")],
         required: 1,
-        spell: (_engine, [task]) => COMPUTE_ONE_SHOT.createCpp(task ?? ""),
+        spellNoEngine: ([task]) => COMPUTE_ONE_SHOT.createCpp(task ?? ""),
         result: "compute-one-shot",
         synchronous: true,
     },
@@ -13236,7 +13379,7 @@ export const ENGINE_OPERATIONS = operations({
         features: [COMPUTE_ONE_SHOT.feature],
         parameters: [handle("compute-one-shot")],
         required: 1,
-        spell: (_engine, [oneShot]) =>
+        spellNoEngine: ([oneShot]) =>
             `bbl::ir::promise_void(${COMPUTE_ONE_SHOT.armCpp(oneShot ?? "")})`,
         value: true,
         synchronous: false,
@@ -13245,7 +13388,7 @@ export const ENGINE_OPERATIONS = operations({
         features: [COMPUTE_ONE_SHOT.feature],
         parameters: [handle("compute-one-shot")],
         required: 1,
-        spell: (_engine, [oneShot]) =>
+        spellNoEngine: ([oneShot]) =>
             COMPUTE_ONE_SHOT.disposeCpp(oneShot ?? ""),
         synchronous: true,
     },
@@ -13255,7 +13398,7 @@ export const ENGINE_OPERATIONS = operations({
         features: [COMPUTE_TASK.executionFeature],
         parameters: [handle("compute-task")],
         required: 1,
-        spell: (_engine, [task]) =>
+        spellNoEngine: ([task]) =>
             `bbl::ir::promise_void(${COMPUTE_TASK.prepareCpp(task ?? "")})`,
         value: true,
         synchronous: false,
@@ -13272,7 +13415,7 @@ export const ENGINE_OPERATIONS = operations({
             ),
         ],
         required: 1,
-        spell: (_engine, [tasks]) => COMPUTE_TASK.submitCpp(tasks ?? ""),
+        spellNoEngine: ([tasks]) => COMPUTE_TASK.submitCpp(tasks ?? ""),
         synchronous: true,
     },
     /**
@@ -13288,7 +13431,7 @@ export const ENGINE_OPERATIONS = operations({
             { kind: "prepared", anywhere: true },
         ],
         required: 3,
-        spell: (_engine, [engine, source, options]) =>
+        spellNoEngine: ([engine, source, options]) =>
             COMPUTE_STORAGE_BUFFER.createCpp(
                 `bbl::pal::owned_engine(${engine ?? ""})`,
                 source ?? "",
@@ -13312,7 +13455,7 @@ export const ENGINE_OPERATIONS = operations({
             { kind: "typed-array", element: "f32" },
         ],
         required: 3,
-        spell: (_engine, [writer, field, elements]) =>
+        spellNoEngine: ([writer, field, elements]) =>
             COMPUTE_UNIFORM_WRITER.setCpp(
                 "vector",
                 writer ?? "",
@@ -13334,7 +13477,7 @@ export const ENGINE_OPERATIONS = operations({
             { kind: "prepared" },
         ],
         required: 2,
-        spell: (_engine, [surface, wrapper, options]) =>
+        spellNoEngine: ([surface, wrapper, options]) =>
             `bbl::create_effect_renderer(${surface}, ${wrapper}, ${options ?? effectRendererOptionsCpp("true", EFFECT_CLEAR_COLOR_DEFAULT)})`,
         result: "effect-renderer",
         synchronous: true,
@@ -13383,7 +13526,7 @@ export const ENGINE_OPERATIONS = operations({
         features: [],
         parameters: [handle("scene"), { kind: "callback" }],
         required: 2,
-        spell: (_engine, [scene, callback]) =>
+        spellNoEngine: ([scene, callback]) =>
             `bbl::on_scene_dispose(${scene}, ${callback})`,
         synchronous: true,
     },
@@ -13415,7 +13558,7 @@ export const ENGINE_OPERATIONS = operations({
             },
         ],
         required: 0,
-        spell: (_engine, [manager]) => manager ?? animationManagerCpp(),
+        spellNoEngine: ([manager]) => manager ?? animationManagerCpp(),
         result: "animation-manager",
         synchronous: true,
     },
@@ -13428,7 +13571,7 @@ export const ENGINE_OPERATIONS = operations({
             { kind: "absorbed" },
         ],
         required: 2,
-        spell: () => "",
+        spellNoEngine: () => "",
         synchronous: true,
     },
     /** A group the engine reach spells whole (`propertyAnimationGroupCpp`) from its clip and options. */
@@ -13441,7 +13584,7 @@ export const ENGINE_OPERATIONS = operations({
             { kind: "absorbed" },
         ],
         required: 3,
-        spell: () => "",
+        spellNoEngine: () => "",
         result: "property-animation-group",
         synchronous: true,
     },
@@ -13462,7 +13605,7 @@ export const ENGINE_OPERATIONS = operations({
         features: ["animation:gltf-blending", "animation:managed-groups"],
         parameters: [handle("animation-manager")],
         required: 1,
-        spell: (_engine, [manager]) =>
+        spellNoEngine: ([manager]) =>
             `bbl::enable_animation_blending(${manager})`,
         synchronous: true,
     },
@@ -13474,14 +13617,14 @@ export const ENGINE_OPERATIONS = operations({
             { kind: "prepared", anywhere: true },
         ],
         required: 1,
-        spell: () => "",
+        spellNoEngine: () => "",
         synchronous: true,
     },
     enablePropertyAnimationBlending: {
         features: ["animation:property-blending"],
         parameters: [handle("animation-manager")],
         required: 1,
-        spell: (_engine, [manager]) =>
+        spellNoEngine: ([manager]) =>
             `bbl::enable_property_animation_blending(${manager})`,
         synchronous: true,
     },
@@ -13509,7 +13652,7 @@ export const ENGINE_OPERATIONS = operations({
             { kind: "prepared", anywhere: true },
         ],
         required: 4,
-        spell: () => "",
+        spellNoEngine: () => "",
         synchronous: true,
     },
     /** A mask generation folds into the `mask` store that takes it (`animationGroupMaskCpp`). */
@@ -13517,7 +13660,7 @@ export const ENGINE_OPERATIONS = operations({
         features: [],
         parameters: [{ kind: "absorbed" }, { kind: "absorbed" }],
         required: 1,
-        spell: () => "",
+        spellNoEngine: () => "",
         synchronous: true,
     },
     /**
@@ -13557,7 +13700,7 @@ export const ENGINE_OPERATIONS = operations({
             })),
         ],
         required: 5,
-        spell: () => "",
+        spellNoEngine: () => "",
         result: "mesh",
         synchronous: true,
     },
@@ -13569,7 +13712,7 @@ export const ENGINE_OPERATIONS = operations({
             { kind: "bag", spell: (parent) => parent.cpp },
         ],
         required: 2,
-        spell: () => "",
+        spellNoEngine: () => "",
         spellOperands: SET_PARENT.operands,
         synchronous: true,
     },
@@ -13580,7 +13723,7 @@ export const ENGINE_OPERATIONS = operations({
             { kind: "options", options: sphereOptions, precision: "double" },
         ],
         required: 0,
-        spell: (_engine, [options]) =>
+        spellNoEngine: ([options]) =>
             `bbl::ir::mesh_data_value(${MESH_DATA_CPP.sphere(options ?? defaultOptionFields(SPHERE_OPTIONS, "double"))})`,
         value: true,
         synchronous: true,
@@ -13592,7 +13735,7 @@ export const ENGINE_OPERATIONS = operations({
             { kind: "options", options: boxOptions, precision: "double" },
         ],
         required: 0,
-        spell: (_engine, [options]) =>
+        spellNoEngine: ([options]) =>
             `bbl::ir::mesh_data_value(${MESH_DATA_CPP.box(options ?? defaultOptionFields(BOX_OPTIONS, "double"))})`,
         value: true,
         synchronous: true,
@@ -13604,7 +13747,7 @@ export const ENGINE_OPERATIONS = operations({
             { kind: "options", options: cylinderOptions, precision: "double" },
         ],
         required: 0,
-        spell: (_engine, [options]) =>
+        spellNoEngine: ([options]) =>
             `bbl::ir::mesh_data_value(${MESH_DATA_CPP.cylinder(options ?? defaultOptionFields(CYLINDER_OPTIONS, "double"))})`,
         value: true,
         synchronous: true,
@@ -13632,7 +13775,7 @@ export const ENGINE_OPERATIONS = operations({
             { kind: "bag", spell: (weights) => MORPH_TARGETS.weight(weights) },
         ],
         required: 4,
-        spell: (_engine, [, target, vertexCount, weight]) =>
+        spellNoEngine: ([, target, vertexCount, weight]) =>
             `bbl::create_morph_targets(${target}, ${vertexCount}, ${weight})`,
         result: "morph-targets",
         synchronous: true,
@@ -13651,7 +13794,7 @@ export const ENGINE_OPERATIONS = operations({
             { kind: "typed-array", element: "f32" },
         ],
         required: 5,
-        spell: (_engine, [engine, joints, weights, boneCount, boneData]) =>
+        spellNoEngine: ([engine, joints, weights, boneCount, boneData]) =>
             SCENE_SKELETON.create(
                 engine ?? "",
                 joints ?? "",
@@ -13670,7 +13813,7 @@ export const ENGINE_OPERATIONS = operations({
             { kind: "typed-array", element: "f32" },
         ],
         required: 3,
-        spell: (_engine, [engine, skeleton, boneData]) =>
+        spellNoEngine: ([engine, skeleton, boneData]) =>
             SCENE_SKELETON.update(engine ?? "", skeleton ?? "", boneData ?? ""),
         synchronous: true,
     },
@@ -13682,7 +13825,7 @@ export const ENGINE_OPERATIONS = operations({
             { kind: "prepared" },
         ],
         required: 3,
-        spell: (_engine, [engine, morph, weights]) =>
+        spellNoEngine: ([engine, morph, weights]) =>
             `bbl::set_morph_target_weights(${engine}, ${morph}, ${weights})`,
         synchronous: true,
     },
@@ -13712,7 +13855,7 @@ export const ENGINE_OPERATIONS = operations({
         features: [],
         parameters: [handle("scene"), { kind: "frame-callback" }],
         required: 2,
-        spell: (_engine, [scene, callback]) =>
+        spellNoEngine: ([scene, callback]) =>
             `bbl::on_before_render(${scene}, ${callback})`,
         synchronous: true,
     },
@@ -13755,7 +13898,7 @@ export const ENGINE_OPERATIONS = operations({
         features: ["renderer:scene"],
         parameters: [handle("scene")],
         required: 1,
-        spell: (_engine, [scene]) => sceneRegistrationCpp(scene ?? ""),
+        spellNoEngine: ([scene]) => sceneRegistrationCpp(scene ?? ""),
         synchronous: true,
     },
     createPcfSpotlightShadowGenerator: shadowGeneratorFactory(
@@ -13804,7 +13947,7 @@ export const ENGINE_OPERATIONS = operations({
         ],
         parameters: [handle("scene")],
         required: 1,
-        spell: (_engine, [scene]) =>
+        spellNoEngine: ([scene]) =>
             `[&](auto default_scene) { ${DEFAULT_RENDER_TASK_FUNCTION}(default_scene); bbl::register_scene_with_shadow_support(default_scene); }(${scene})`,
         native: {
             name: DEFAULT_RENDER_TASK_FUNCTION,
@@ -13830,7 +13973,7 @@ export const ENGINE_OPERATIONS = operations({
             },
         ],
         required: 1,
-        spell: (_engine, [engine, callbacks]) =>
+        spellNoEngine: ([engine, callbacks]) =>
             callbacks
                 ? `[&] { auto registration = ${deviceRecoveryRegistrationCpp(engine ?? "")}; ${callbacks} return registration; }()`
                 : deviceRecoveryRegistrationCpp(engine ?? ""),
@@ -13841,7 +13984,7 @@ export const ENGINE_OPERATIONS = operations({
         features: ["engine:device-recovery"],
         parameters: [handle("engine")],
         required: 1,
-        spell: (_engine, [engine]) => forcedDeviceLossCpp(engine ?? ""),
+        spellNoEngine: ([engine]) => forcedDeviceLossCpp(engine ?? ""),
         synchronous: true,
     },
     startEngine: {
@@ -13849,7 +13992,7 @@ export const ENGINE_OPERATIONS = operations({
         features: ["backend:sdl"],
         parameters: [handle("engine")],
         required: 1,
-        spell: (_engine, [engine]) => `bbl::start_engine(${engine})`,
+        spellNoEngine: ([engine]) => `bbl::start_engine(${engine})`,
         synchronous: true,
     },
     /**
@@ -13869,7 +14012,7 @@ export const ENGINE_OPERATIONS = operations({
             },
         ],
         required: 1,
-        spell: (_engine, [surface, update]) => {
+        spellNoEngine: ([surface, update]) => {
             const held = `bbl::ir::held_frame_graph_context(${surface})`;
             return update
                 ? `[&](auto context) { ${FRAME_GRAPH_CONTEXT.updateCpp("*context", update)}; return context; }(${held})`
@@ -13883,7 +14026,7 @@ export const ENGINE_OPERATIONS = operations({
         features: [],
         parameters: [handle("frame-graph-context-handle")],
         required: 1,
-        spell: (_engine, [context]) =>
+        spellNoEngine: ([context]) =>
             FRAME_GRAPH_CONTEXT.registrationCpp(`*${context}`),
         synchronous: true,
     },
@@ -13941,7 +14084,7 @@ const operationsByName: ReadonlyMap<string, EngineOperation> = new Map([
             inert: true,
             parameters: [{ kind: "absorbed" }],
             required: 1,
-            spell: () => "",
+            spellNoEngine: () => "",
             synchronous: true,
         },
     ]),
@@ -14135,7 +14278,7 @@ const SCREEN_SPACE_TASK_OPERATION: EngineOperation = {
     features: [],
     parameters: [{ kind: "prepared" }, handle("engine"), handle("scene")],
     required: 3,
-    spell: () => "",
+    spellNoEngine: () => "",
     result: "task",
     synchronous: true,
 };

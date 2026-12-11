@@ -6,6 +6,7 @@ import ts from "typescript";
 import { configureDecoderBase } from "../compiler/asset-decoders.js";
 import {
     assetPathCpp,
+    mirrorPublicDirUrls,
     executedModuleReference,
     resolveBundledAsset,
     splatContainerByLoader,
@@ -150,6 +151,7 @@ import {
     SPRITE_DEPTH_HOST_REFUSAL,
     SPRITE_RENDERER_DEPTH_REFUSAL,
     sprite2DLayerOptionsCpp,
+    spellEngineOperation,
     spriteCustomShaderCpp,
     spriteCustomShaderFields,
     spriteCustomShaderProgram,
@@ -226,7 +228,6 @@ import {
     knownString,
     libraryUrlSources,
     patternUrls,
-    publicDirUrls,
     retainedClearColor,
     selectedUrls,
 } from "./engine-reach-ui.js";
@@ -1654,7 +1655,7 @@ export function operation(
                             );
                         weightsCpp = `bbl::ir::number_list(${boxed})`;
                     }
-                    return reached.spell(engine, [
+                    return spellEngineOperation(reached, engine, [
                         at(0).cpp,
                         at(1).asHandle?.("morph-targets") ?? at(1).cpp,
                         weightsCpp,
@@ -1765,7 +1766,7 @@ export function operation(
                     ? (selectedUrls(state, sourceArg) ??
                       (typeof generationUrl(state, sourceArg) !== "string"
                           ? (patternUrls(state, sourceArg) ??
-                            publicDirUrls(state, "gltf"))
+                            mirrorPublicDirUrls(state.options, "gltf"))
                           : undefined))
                     : undefined;
             if (urls && sourceArg) {
@@ -2787,7 +2788,7 @@ export function operation(
                 call,
                 preparedCall(preparedKey(name, member), (engine, operands) => {
                     const at = spelledOperand(call, name, operands);
-                    return reached.spell(engine, [
+                    return spellEngineOperation(reached, engine, [
                         at(0).cpp,
                         at(1).cpp,
                         member,
@@ -3661,7 +3662,7 @@ export function operation(
                             (literal ?? at(1).lanes?.(4) ?? fail()).map(
                                 (lane) => `static_cast<float>(${lane})`,
                             );
-                        return reached.spell(engine, [
+                        return spellEngineOperation(reached, engine, [
                             at(0).cpp,
                             `bbl::Vec4{${params.join(", ")}}`,
                         ]);

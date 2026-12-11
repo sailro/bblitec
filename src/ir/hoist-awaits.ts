@@ -7,6 +7,7 @@
 import ts from "typescript";
 import {
     freshLocalId,
+    unview,
     type IrArgument,
     type IrBlock,
     type IrCallee,
@@ -19,7 +20,7 @@ import {
 import { walker } from "./walk.js";
 
 /** Whether `expression` contains an `await` outside nested closures. */
-export function containsAwait(expression: IrExpression): boolean {
+function containsAwait(expression: IrExpression): boolean {
     let found = false;
     walker((each) => {
         if (each.kind === "await") found = true;
@@ -77,7 +78,13 @@ export function hoistNestedAwaits(
             out: IrStatement[],
         ): IrExpression => {
             const lowered = lowerExpr(expr, out, true);
-            if (lowered.kind === "local" || lowered.kind === "constant")
+            const inner = unview(lowered);
+            if (
+                inner.kind === "constant" ||
+                inner.kind === "this" ||
+                inner.kind === "closure" ||
+                (inner.kind === "local" && !inner.local.reassigned)
+            )
                 return lowered;
             const temp = makeTemp(lowered.node, lowered.type, false);
             out.push({

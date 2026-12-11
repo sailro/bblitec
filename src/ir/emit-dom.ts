@@ -90,6 +90,7 @@ import {
     unview,
 } from "./engine.js";
 import { RETAINED_INPUT_TYPES } from "../compiler/ui-authored-markup.js";
+import { requireEngineCpp } from "./emit-engine-args.js";
 import type { EngineOperand, EngineSpelled } from "./emit-engine.js";
 import { refuse, refusalOrigin } from "./refusal.js";
 
@@ -361,12 +362,13 @@ function isCanvasDataset(object: EngineOperand): boolean {
 export function uiElementRead(
     object: EngineOperand,
     name: string,
-    engine: string,
+    engineInput: string | undefined,
     realm: boolean,
     node: ts.Node,
     documentUrl: string,
 ): EngineSpelled | undefined {
     if (object.handle !== "ui-element") return undefined;
+    const engine = requireEngineCpp(engineInput, node);
     const view = viewOf(object);
     // A style property of the reviewed surface (`uiStyleSurfaceRefusal`).
     if (view === "style") {
@@ -487,7 +489,7 @@ export function uiElementRead(
         };
     if (name === "tagName" || name === "nodeName")
         return {
-            cpp: `[](std::string t) { if (!t.empty() && t[0] != '#') { for (char& c : t) { if (c >= 'a' && c <= 'z') c = static_cast<char>(c - 'a' + 'A'); } } return t; }(bbl::ui_tag_name(${engine}, ${object.cpp}))`,
+            cpp: `bbl::ui_upper_tag_name(${engine}, ${object.cpp})`,
             primitive: "string",
         };
     if (name === "localName")
@@ -622,8 +624,8 @@ export interface UiElementStore {
     readonly value: EngineOperand;
     /** Whether the stored value is held as a string. */
     readonly string: boolean;
-    /** The C++ naming the program's engine. */
-    readonly engine: string;
+    /** The C++ naming the program's engine, or `undefined` when engineless. */
+    readonly engine: string | undefined;
     /**
      * Whether the program is a realm application, whose canvas's dataset
      * is its document's (the capture waits for its `data-ready`).
@@ -730,8 +732,9 @@ export function uiElementLoadErrorListenerCpp(
  * handle's store.
  */
 export function uiElementWrite(store: UiElementStore): string | false {
-    const { object, name, value, engine, node, spelling } = store;
+    const { object, name, value, engine: engineInput, node, spelling } = store;
     if (object.handle !== "ui-element") return false;
+    const engine = requireEngineCpp(engineInput, node);
     // What the reach recorded of the store: a created `<style>`'s sheet,
     // an audited style, the strings or markups it may store, a host page's
     // link, an img's packaged source.
@@ -1084,10 +1087,10 @@ export interface UiStyleWriteInput {
 export function uiElementDelete(
     object: EngineOperand,
     name: string,
-    engine: string,
+    engine: string | undefined,
 ): string | undefined {
     return object.handle === "ui-element" && viewOf(object) === "dataset"
-        ? `${uiRemoveAttributeCpp(engine, object.cpp, stringLiteral(uiDatasetAttribute(name)))};`
+        ? `${uiRemoveAttributeCpp(requireEngineCpp(engine, object.expression.node), object.cpp, stringLiteral(uiDatasetAttribute(name)))};`
         : undefined;
 }
 

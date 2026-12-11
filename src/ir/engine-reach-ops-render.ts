@@ -5,7 +5,7 @@
 import ts from "typescript";
 import { registerSceneTopology } from "../compiler/admissions.js";
 import { CompileError } from "../compiler/compile-error.js";
-import { assetPathCpp } from "../compiler/assets.js";
+import { assetPathCpp, mirrorPublicDirUrls } from "../compiler/assets.js";
 import {
     recordMaterialDraw,
     runsForEveryRenderable,
@@ -184,6 +184,7 @@ import {
     type SpelledField,
     spelledNumber,
     spelledText,
+    spellEngineOperation,
     STANDARD_LIGHTMAP_REFUSALS,
     standardEmissiveTexture,
     storageBufferUpdateCpp,
@@ -278,7 +279,6 @@ import {
     objectUrlArgument,
     objectUrlHandleCpp,
     patternUrls,
-    publicDirUrls,
     realmTextureLoadCpp,
     retainedClearColor,
     selectedUrls,
@@ -1578,7 +1578,9 @@ export function reachRenderOperation(
                     preparedKey(name, choice ?? null, samples),
                     (engine, operands) => {
                         const at = spelledOperand(call, name, operands);
-                        const creation = reached.spell(engine, [at(0).cpp]);
+                        const creation = spellEngineOperation(reached, engine, [
+                            at(0).cpp,
+                        ]);
                         if (choice !== undefined)
                             return sceneContextCreationCpp(
                                 creation,
@@ -1835,7 +1837,8 @@ export function reachRenderOperation(
                                 ),
                                 mipmapped,
                             );
-                            return ENGINE_OPERATIONS.createRenderTarget.spell(
+                            return spellEngineOperation(
+                                ENGINE_OPERATIONS.createRenderTarget,
                                 engine,
                                 [runTime.cpp],
                             );
@@ -1940,7 +1943,10 @@ export function reachRenderOperation(
                             const targetOp = surfaceSized
                                 ? ENGINE_OPERATIONS.createSurfaceRenderTargetTexture
                                 : ENGINE_OPERATIONS.createRenderTargetTexture;
-                            return targetOp.spell(engine, [at(0).cpp, optsCpp]);
+                            return spellEngineOperation(targetOp, engine, [
+                                at(0).cpp,
+                                optsCpp,
+                            ]);
                         },
                     ),
                 );
@@ -2801,7 +2807,7 @@ export function reachRenderOperation(
                         const at = spelledOperand(call, name, operands);
                         const options = (option: string) =>
                             at(1).field?.(option);
-                        const set = reached.spell(engine, [
+                        const set = spellEngineOperation(reached, engine, [
                             at(0).cpp,
                             layer(options).arguments,
                         ]);
@@ -3035,7 +3041,7 @@ export function reachRenderOperation(
                     (engine, operands) => {
                         const at = spelledOperand(call, name, operands);
                         const level = at(2).field?.("level");
-                        return reached.spell(engine, [
+                        return spellEngineOperation(reached, engine, [
                             at(0).cpp,
                             spellTexture(at(1).cpp),
                             level
@@ -3577,7 +3583,8 @@ export function reachRenderOperation(
                             decided,
                             runTime,
                             operands[0],
-                            (struct) => reached.spell(engine, [struct]),
+                            (struct) =>
+                                spellEngineOperation(reached, engine, [struct]),
                             attach,
                         ),
                 ),
@@ -3639,7 +3646,11 @@ export function reachRenderOperation(
                             esmIndex,
                             `shadow_options_${index}`,
                             (struct) =>
-                                reached.spell(engine, ["", at(1).cpp, struct]),
+                                spellEngineOperation(reached, engine, [
+                                    "",
+                                    at(1).cpp,
+                                    struct,
+                                ]),
                             (message) => refuse(call.node, message),
                         );
                     },
@@ -3696,7 +3707,7 @@ export function reachRenderOperation(
                 preparedCall(preparedKey(name), (engine, operands) => {
                     const at = spelledOperand(call, name, operands);
                     const meshes = at(1);
-                    return reached.spell(engine, [
+                    return spellEngineOperation(reached, engine, [
                         at(0).cpp,
                         meshes.elements
                             ? `std::vector<bbl::MeshHandle>{${meshes
@@ -4002,7 +4013,7 @@ export function reachRenderOperation(
                 preparedCall(
                     preparedKey(name, index, material.textureNames),
                     (engine, [owner, , options]) =>
-                        reached.spell(engine, [
+                        spellEngineOperation(reached, engine, [
                             owner?.cpp ??
                                 refuse(call.node, `${name} takes its engine.`),
                             undefined,
@@ -4111,7 +4122,7 @@ export function reachRenderOperation(
                     preparedKey(name, cleared ? "clear" : "file"),
                     (engine, operands) => {
                         const at = spelledOperand(call, name, operands);
-                        return reached.spell(engine, [
+                        return spellEngineOperation(reached, engine, [
                             at(0).cpp,
                             spell ? spell(at(1).cpp) : "bbl::FileTexture{}",
                         ]);
@@ -4272,7 +4283,7 @@ export function reachRenderOperation(
                                 )
                             );
                         };
-                        return reached.spell(engine, [
+                        return spellEngineOperation(reached, engine, [
                             at(0).cpp,
                             `${opt("uScale")}, ${opt("vScale")}, ${opt("uOffset")}, ${opt("vOffset")}, ${opt("uAng")}, ${opt("invertY")}`,
                         ]);
@@ -4344,7 +4355,7 @@ export function reachRenderOperation(
                 selectedUrls(state, url) ??
                 (url && typeof generationUrl(state, url) !== "string"
                     ? (patternUrls(state, url) ??
-                      publicDirUrls(state, "texture"))
+                      mirrorPublicDirUrls(state.options, "texture"))
                     : undefined);
             const known = urls ? undefined : knownString(state, call, 1, name);
             const asset =
@@ -4365,7 +4376,7 @@ export function reachRenderOperation(
                     ? realmTextureLoadCpp(
                           `bbl::pal::load_realm_file_texture(${engine}, ${load})`,
                       )
-                    : reached.spell(engine, [engine, load]);
+                    : spellEngineOperation(reached, engine, [engine, load]);
             if (urls) {
                 const table = packagedAssetTableCpp(
                     urls.map((url) => ({
@@ -6862,7 +6873,7 @@ export function reachRenderOperation(
                 ) {
                     knownUrl = trial.value;
                 } else if (
-                    (publicDirUrls(state, "env", true)?.length ?? 0) > 0
+                    (mirrorPublicDirUrls(state.options, "env")?.length ?? 0) > 0
                 ) {
                     knownUrl = undefined;
                 } else if (compileError !== undefined) {
@@ -6891,7 +6902,7 @@ export function reachRenderOperation(
                         dynamicEnvUrls = selTrial.value;
                     }
                 }
-                dynamicEnvUrls ??= publicDirUrls(state, "env", true);
+                dynamicEnvUrls ??= mirrorPublicDirUrls(state.options, "env");
             }
             const url =
                 typeof knownUrl === "string"
@@ -6918,7 +6929,10 @@ export function reachRenderOperation(
                                   imageCodecForFileName(each) !== undefined,
                           );
                           if (moduleUrls.length > 0) return moduleUrls;
-                          return publicDirUrls(state, "texture", true) ?? [];
+                          return (
+                              mirrorPublicDirUrls(state.options, "texture") ??
+                              []
+                          );
                       })()
                     : undefined;
             const known = environmentOptions(
@@ -6997,7 +7011,7 @@ export function reachRenderOperation(
                                       "loadEnvironment's url is a string here.",
                                   ))
                                 : undefined;
-                            return reached.spell(engine, [
+                            return spellEngineOperation(reached, engine, [
                                 at(0).cpp,
                                 environmentLoad(state.assetRegistry, url, {
                                     ...known,

@@ -7,7 +7,6 @@
 import { engineObjectCppType } from "../compiler/data-types/handles.js";
 import { renderTextureValueCpp } from "../engine-operations.js";
 import {
-    NO_ENGINE_CPP,
     NativeDefinitions,
     type EngineEmission,
     type EngineEmissionOptions,
@@ -45,7 +44,6 @@ import {
 } from "./emit-engine-writes.js";
 
 export {
-    NO_ENGINE_CPP,
     NativeDefinitions,
     type EngineEmission,
     type EngineEmissionOptions,

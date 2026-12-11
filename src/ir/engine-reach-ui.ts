@@ -2,7 +2,7 @@
  * DOM/UI markup lowering, host-page binding, and URL/fetch helpers for
  * engine reach (`src/ir/engine-reach.ts`).
  */
-import { relative, resolve as resolvePath, sep } from "node:path";
+import { resolve as resolvePath } from "node:path";
 import ts from "typescript";
 import { resolveBundledAsset } from "../compiler/assets.js";
 import { packagedFiles } from "../compiler/asset-url-domain.js";
@@ -22,7 +22,6 @@ import {
 } from "../compiler/host-ui.js";
 import { RuntimeSearchParamsRequired } from "../compiler/search-params.js";
 import {
-    listFiles,
     packagedDirectory,
     packagedFetchCandidate,
     packagedResponseEntries,
@@ -1278,54 +1277,6 @@ export function patternUrls(
         : undefined;
 }
 
-/** Cached packaged public-dir URLs by reach state and asset family. */
-const publicDirUrlCache = new WeakMap<
-    ReachState,
-    Map<"texture" | "gltf" | "env" | "fetch", readonly string[] | undefined>
->();
-
-const publicDirFilesCache = new WeakMap<ReachState, readonly string[]>();
-
-export function publicDirUrls(
-    state: ReachState,
-    kind: "texture" | "gltf" | "env" | "fetch",
-    allowWindow = false,
-): readonly string[] | undefined {
-    if ((!allowWindow && !state.facts.realm) || !state.options.publicDir)
-        return undefined;
-    let byKind = publicDirUrlCache.get(state);
-    if (!byKind) {
-        byKind = new Map();
-        publicDirUrlCache.set(state, byKind);
-    }
-    if (byKind.has(kind)) return byKind.get(kind);
-    const accepts =
-        kind === "texture"
-            ? (source: string) =>
-                  /\.(?:png|jpe?g|webp|ktx2|basis)$/i.test(source)
-            : kind === "gltf"
-              ? (source: string) => /\.(?:glb|gltf)$/i.test(source)
-              : kind === "env"
-                ? (source: string) => /\.env$/i.test(source)
-                : () => true;
-    const root = resolvePath(state.options.publicDir);
-    let files = publicDirFilesCache.get(state);
-    if (!files) {
-        try {
-            files = listFiles(root);
-        } catch {
-            files = [];
-        }
-        publicDirFilesCache.set(state, files);
-    }
-    const urls = files
-        .filter(accepts)
-        .map((file) => `/${relative(root, file).split(sep).join("/")}`);
-    const result = urls.length > 0 ? urls : undefined;
-    byKind.set(kind, result);
-    return result;
-}
-
 /** Higher bound for packaged asset URL alternatives (e.g. sound banks, asset tables). */
 const URL_ALTERNATIVE_LIMIT = 256;
 
@@ -1501,7 +1452,7 @@ export function fetchedBytesFiles(
     state: ReachState,
     bytes: IrExpression | undefined,
 ): readonly string[] | undefined {
-    // Through the local a spilled await holds them in (`spillLeadingAwaits`).
+    // Through the local a hoisted await holds them in (`hoistNestedAwaits`).
     const awaited = bytes && heldValue(bytes);
     const read = awaited?.kind === "await" ? unview(awaited.value) : undefined;
     if (

@@ -1,4 +1,5 @@
 import { snakeCase, stringLiteral } from "../cpp-literals.js";
+import { CAMERA_LIMIT_PROPERTIES } from "./camera-setters.js";
 
 /** The generated C++20 header carrying the tables below. */
 export const SHARED_TABLES_HEADER_PATH =
@@ -183,6 +184,13 @@ ${regexpFlags.join("\n")}
             return entry.flag;
     return '\\0';
 }
+
+/** Arc-rotate camera limit property names in bitmask order (\`CAMERA_LIMIT_PROPERTIES\`). */
+${renderStringViewArray(
+    "kCameraLimitProperties",
+    CAMERA_LIMIT_PROPERTIES.map((name) => stringLiteral(name)),
+    true,
+)}
 
 } // namespace bbl::shared
 `;

@@ -27,6 +27,8 @@ import type { CompileAsset, Feature, ResolvedCompileOptions } from "./types.js";
 import type { EntryOptions } from "./entry-options.js";
 import { urlFilePath } from "../asset-source.js";
 import { stringLiteral } from "../cpp-literals.js";
+import { imageCodecForFileName } from "../image-codec-manifest.js";
+import { listFiles } from "./static-fetch.js";
 
 /**
  * What registering an asset reads of its compilation: its records, its
@@ -533,6 +535,45 @@ export function resolveBundledAsset(
         );
     }
     return source;
+}
+
+/** Asset family predicates for explicit whole-directory public mirroring (`--mirror-public-dir`). */
+export type PublicMirrorAssetKind = "texture" | "gltf" | "env" | "fetch";
+
+const mirroredPublicDirFilesCache = new Map<string, readonly string[]>();
+
+/**
+ * Lists root-relative URLs in `options.publicDir` matching `kind` when the
+ * caller explicitly opted into whole-directory mirroring (`mirrorPublicDir`).
+ * Extension classification reuses the compiler's loader predicates.
+ */
+export function mirrorPublicDirUrls(
+    options: Pick<DeploymentOptions, "publicDir" | "mirrorPublicDir">,
+    kind: PublicMirrorAssetKind,
+): readonly string[] | undefined {
+    if (!options.mirrorPublicDir || !options.publicDir) return undefined;
+    const root = resolve(options.publicDir);
+    let files = mirroredPublicDirFilesCache.get(root);
+    if (!files) {
+        try {
+            files = listFiles(root);
+        } catch {
+            files = [];
+        }
+        mirroredPublicDirFilesCache.set(root, files);
+    }
+    const accepts =
+        kind === "texture"
+            ? (source: string) => imageCodecForFileName(source) !== undefined
+            : kind === "gltf"
+              ? (source: string) => /\.(?:glb|gltf)$/i.test(source)
+              : kind === "env"
+                ? (source: string) => /\.env$/i.test(source)
+                : () => true;
+    const urls = files
+        .filter(accepts)
+        .map((file) => `/${relative(root, file).split(sep).join("/")}`);
+    return urls.length > 0 ? urls : undefined;
 }
 
 function hash(value: string): string {

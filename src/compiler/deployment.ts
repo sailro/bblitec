@@ -3,6 +3,8 @@ import { isAbsolute, relative, resolve, sep } from "node:path";
 export interface DeploymentOptions {
     /** Local directory served at the deployment URL. */
     publicDir?: string;
+    /** Explicitly mirror `publicDir` for unresolved runtime asset URLs (`--mirror-public-dir`). */
+    mirrorPublicDir?: boolean;
     /**
      * Absolute HTTP(S) URL that serves the public directory's contents:
      * a root-relative asset no public directory holds loads from beneath it.
