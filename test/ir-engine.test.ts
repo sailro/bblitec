@@ -18438,3 +18438,14 @@ console.log(Boolean(canvas));
         /surface_canvas\.value_or\(.+engine->ir_realm_canvas\.value_or\(/,
     );
 });
+
+test("typedArray engine operand unwraps optional native typed arrays from array indexing", () => {
+    const { cpp } = compileIrSource(
+        COMPUTE_PROGRAM("samples").replace(
+            'setComputeUniformVector(writer, "tint", new Float32Array([1, 0.5, 0.25, 1]));',
+            'const raw = new Float32Array(8); const views = [new Float32Array(raw.buffer, 0, 4), new Float32Array(raw.buffer, 16, 4)] as const; setComputeUniformVector(writer, "tint", views[0]);',
+        ),
+        { fileName: "optional-native-typed-array-operand.ts" },
+    );
+    assert.match(cpp, /set_compute_uniform_vector\(.+present_optional\(/);
+});

@@ -2814,15 +2814,19 @@ class ProgramEmitter {
                 ...(entry ? { entry } : {}),
                 ...(arrayElementAt ? { elementAt: arrayElementAt } : {}),
                 // A dynamic value checked to be the typed array, or a native
-                // typed array of its elements as it is.
+                // typed array of its elements (unwrapped if optional).
                 typedArray: (element, what) => {
-                    const spelled = spelledValue();
+                    const raw = spelledValue();
                     const cpp = typedArrayElementCpp(element);
                     if (
-                        spelled.held !== "value" &&
-                        typedOf(spelled.held) !== cpp
+                        raw.held !== "value" &&
+                        typedOf(this.unwrapNativeHeld(raw.held)) !== cpp
                     )
                         return undefined;
+                    const spelled =
+                        raw.held === "value"
+                            ? raw
+                            : this.presentNative(raw, expression.node);
                     const row = TYPED_ARRAY_ELEMENTS[element];
                     return "engineView" in row
                         ? `${row.engineView}(${spelled.cpp}, ${stringLiteral(what)})`
