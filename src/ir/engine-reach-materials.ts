@@ -201,6 +201,7 @@ import {
 } from "../post-process-effects.js";
 import { callSiteArgument } from "./case-split.js";
 import { hasEffects } from "./effects.js";
+import { storedTextureOperandCpp } from "./emit-engine-args.js";
 import { evaluatedOnceCpp, STORE_SPELLING_KIND } from "./engine-dispatch.js";
 import {
     argument,
@@ -2210,10 +2211,7 @@ export function textureSlotWrite(
             (engine, [target, , texture]) => {
                 if (!texture)
                     refuse(call.node, "setShaderTexture takes a texture.");
-                const textureCpp =
-                    texture.handle === "texture"
-                        ? texture.cpp
-                        : `bbl::ir::unbox_engine<bbl::StoredTexture>(${texture.cpp}, "a texture")`;
+                const textureCpp = storedTextureOperandCpp(texture);
                 return shaderStoredTextureCpp(
                     engine,
                     materialHandleCpp(target),
@@ -3235,7 +3233,8 @@ export function pbrMaterialValues(
         const local = `${prefix}_${name}`;
         bindings.push({
             field: name,
-            statement: (value) => `const auto& ${local} = ${value.cpp};`,
+            statement: (value) =>
+                `const bbl::StoredTexture ${local} = ${storedTextureOperandCpp(value)};`,
         });
         textures[slot] = local;
     }

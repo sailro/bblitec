@@ -754,8 +754,8 @@ function engineProgram(
                         : []),
                     meshProfileFallbackCpp(includes),
                     // The IR's engine helpers (`ir_engine.hpp`), in every
-                    // engine program.
-                    ...(lowered.facts.engine
+                    // engine or window-realm program (`realmBody` installs engine reads).
+                    ...(lowered.facts.engine || lowered.facts.realm
                         ? ["#include <bblite/ir_engine.hpp>"]
                         : []),
                     // Each called engine operation's own IR runtime header.

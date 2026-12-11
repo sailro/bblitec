@@ -475,6 +475,7 @@ export function uiElementRead(
     if (extent)
         return {
             cpp:
+                realm &&
                 isCanvasElement(object) &&
                 (name === "clientWidth" || name === "clientHeight")
                     ? uiCanvasClientSizeCpp(

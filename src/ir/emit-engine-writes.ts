@@ -166,6 +166,7 @@ import {
     spellArgument,
     spellDouble,
     spelledField,
+    storedTextureOperandCpp,
     type EngineEmissionOptions,
     type EngineOperand,
 } from "./emit-engine-args.js";
@@ -635,7 +636,7 @@ export function emitEngineWrite(
                 node,
                 "A diffuse texture the engine reach did not prepare.",
             );
-        return `bbl::${standardDiffuseTexture(storage).setter}(${options.engine}, ${object.cpp}, ${storedDiffuseOperand(storage, `bbl::StoredTexture{${value.cpp}}`)});`;
+        return `bbl::${standardDiffuseTexture(storage).setter}(${options.engine}, ${object.cpp}, ${storedDiffuseOperand(storage, storedTextureOperandCpp(value))});`;
     }
     // A PBR texture slot the engine reach recorded, filled through
     // its setter.
@@ -651,7 +652,7 @@ export function emitEngineWrite(
                     spelling.slot,
                     spelling.clear
                         ? "bbl::StoredTexture{}"
-                        : `bbl::StoredTexture{${value.cpp}}`,
+                        : storedTextureOperandCpp(value),
                 );
             // Through its PBR view: a Standard record ignores the
             // prop, as upstream; the material evaluates first.

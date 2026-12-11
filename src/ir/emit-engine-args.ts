@@ -913,6 +913,18 @@ export function engineCallResult(
 }
 
 /**
+ * A texture operand or spelled field as a `bbl::StoredTexture`: wrapped if
+ * already a texture handle, unboxed if held as a boxed `bbl::ir::Value`.
+ */
+export function storedTextureOperandCpp(
+    operand: Pick<EngineOperand, "cpp" | "handle">,
+): string {
+    return operand.handle === "texture"
+        ? `bbl::StoredTexture{${operand.cpp}}`
+        : `bbl::ir::unbox_engine<bbl::StoredTexture>(${operand.cpp}, "a texture")`;
+}
+
+/**
  * An operand as an options bag spelled at run time sees it; a field the
  * program writes as `undefined` is unnamed. A field that is a walked
  * callback spells through `callback`.
