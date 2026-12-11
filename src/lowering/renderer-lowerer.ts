@@ -1208,13 +1208,11 @@ export class RendererLowerer {
                 )
                 .join(", ")}}}`;
         const sourcePool = new Map<string, number>();
-        const sourcePoolList: string[] = [];
         const internSource = (text: string): number => {
             const existing = sourcePool.get(text);
             if (existing !== undefined) return existing;
-            const id = sourcePoolList.length;
+            const id = sourcePool.size;
             sourcePool.set(text, id);
-            sourcePoolList.push(text);
             return id;
         };
         const longStringExpr = (text: string): string => {
@@ -1287,8 +1285,8 @@ ${
             )
             .join("\n");
         const shaderSourceEntries =
-            shaderDeclarationLists && sourcePoolList.length > 0
-                ? `    static const std::array<std::string, ${sourcePoolList.length}> shader_sources{{\n${sourcePoolList.map((text) => `        ${longStringExpr(text)},`).join("\n")}\n    }};\n`
+            shaderDeclarationLists && sourcePool.size > 0
+                ? `    static const std::array<std::string, ${sourcePool.size}> shader_sources{{\n${[...sourcePool.keys()].map((text) => `        ${longStringExpr(text)},`).join("\n")}\n    }};\n`
                 : "";
         return {
             shaderVariantTable,

@@ -130,78 +130,14 @@ export type LoweredUiStyleRule = UiStyleSelectorShape &
         content?: UiGeneratedContent;
     };
 
-function splitTopLevelWhitespace(value: string): string[] {
-    const tokens: string[] = [];
-    let depth = 0;
-    let quote: string | null = null;
-    let start = -1;
-    for (let i = 0; i < value.length; i += 1) {
-        const ch = value[i]!;
-        if (quote) {
-            if (ch === "\\" && i + 1 < value.length) {
-                i += 1;
-            } else if (ch === quote) {
-                quote = null;
-            }
-            continue;
-        }
-        if (ch === '"' || ch === "'") {
-            if (start < 0) start = i;
-            quote = ch;
-            continue;
-        }
-        if (ch === "(") {
-            if (start < 0) start = i;
-            depth += 1;
-            continue;
-        }
-        if (ch === ")") {
-            if (depth > 0) depth -= 1;
-            continue;
-        }
-        if (depth === 0 && /\s/.test(ch)) {
-            if (start >= 0) {
-                tokens.push(value.slice(start, i));
-                start = -1;
-            }
-            continue;
-        }
-        if (start < 0) start = i;
-    }
-    if (start >= 0) tokens.push(value.slice(start));
-    return tokens;
-}
-
-function splitTopLevelSlash(token: string): [string, string | undefined] {
-    let depth = 0;
-    let quote: string | null = null;
-    for (let i = 0; i < token.length; i += 1) {
-        const ch = token[i]!;
-        if (quote) {
-            if (ch === "\\" && i + 1 < token.length) i += 1;
-            else if (ch === quote) quote = null;
-            continue;
-        }
-        if (ch === '"' || ch === "'") {
-            quote = ch;
-            continue;
-        }
-        if (ch === "(") depth += 1;
-        else if (ch === ")" && depth > 0) depth -= 1;
-        else if (ch === "/" && depth === 0)
-            return [token.slice(0, i), token.slice(i + 1)];
-    }
-    return [token, undefined];
-}
-
 function expandCssFontShorthands(css: string): string {
     return css.replace(
         /(?<![a-z0-9_-])font\s*:\s*([^;]+)\s*;?/gi,
         (full, rawValue: string) => {
             const { value: body, important } = splitUiImportant(rawValue);
             const imp = important ? " !important" : "";
-            const tokens = splitTopLevelWhitespace(body.trim());
-            if (tokens.length < 2) return full;
+            const tokens = uiCssValueTokens(body.trim(), "/");
+            if (!tokens || tokens.length < 2) return full;
             let idx = 0;
             let style: string | undefined;
             let weight: string | undefined;
@@ -225,8 +161,7 @@ function expandCssFontShorthands(css: string): string {
                 }
             }
             if (idx >= tokens.length - 1) return full;
-            const [rawSize, inlineLh] = splitTopLevelSlash(tokens[idx]!);
-            const size = rawSize.trim();
+            const size = tokens[idx]!.trim();
             if (
                 !/^(?:[0-9]+(?:\.[0-9]*)?(?:px|rem|em|%|vw|vh|vmin|vmax|pt)|(?:var|calc|clamp|min|max)\(.+\)|xx-small|x-small|small|medium|large|x-large|xx-large|smaller|larger)$/i.test(
                     size,
@@ -234,22 +169,10 @@ function expandCssFontShorthands(css: string): string {
             )
                 return full;
             idx += 1;
-            let lineHeight = inlineLh?.trim();
-            if (lineHeight === "") {
-                lineHeight = tokens[idx];
-                idx += 1;
-            } else if (
-                lineHeight === undefined &&
-                idx < tokens.length &&
-                tokens[idx]!.startsWith("/")
-            ) {
-                if (tokens[idx] === "/") {
-                    lineHeight = tokens[idx + 1];
-                    idx += 2;
-                } else {
-                    lineHeight = tokens[idx]!.slice(1);
-                    idx += 1;
-                }
+            let lineHeight: string | undefined;
+            if (idx < tokens.length && tokens[idx] === "/") {
+                lineHeight = tokens[idx + 1];
+                idx += 2;
             }
             const family = tokens.slice(idx).join(" ").trim();
             if (!family) return full;

@@ -4156,12 +4156,8 @@ public:
                                 }
 #if BBLITE_DEPTH_RESOLVE_TASK
                                 else {
-                                    FrameTaskRecord depth_task{};
-                                    depth_task.kind = FrameTaskKind::depth_resolve;
-                                    depth_task.depth_resolve.name = resolve.name + "-depth";
-                                    depth_task.depth_resolve.named = true;
-                                    depth_task.depth_resolve.source = resolve.source_texture;
-                                    depth_task.depth_resolve.target = resolve.depth_target;
+                                    const FrameTaskRecord depth_task =
+                                        pal::FrameOptions::depth_resolve_task_of(resolve);
                                     encode_depth_resolve(state, engine, encoder, depth_task,
                                                          nullptr);
                                 }
@@ -4172,17 +4168,8 @@ public:
                         if (task.kind == FrameTaskKind::linear_image_processing) {
 #if BBLITE_RENDERER_TRANSMISSION || BBLITE_RENDERER_VOLUMETRIC_FOG
                             const RenderTargetHandle linear_handle =
-                                graph_scene.state->linear_scene_tasks &&
-                                        graph_scene.state->linear_scene_tasks->source.value !=
-                                            invalid_handle
-                                    ? graph_scene.state->linear_scene_tasks->source
-                                    : (graph_scene.state->default_render_task_handle.value !=
-                                               invalid_handle
-                                           ? handle_at(
-                                                 engine.frame_tasks,
-                                                 graph_scene.state->default_render_task_handle)
-                                                 .render.target
-                                           : RenderTargetHandle{});
+                                pal::FrameOptions::linear_image_processing_source(engine,
+                                                                                  graph_scene);
                             if (linear_handle.value != invalid_handle) {
                                 const DawnRenderTarget& linear_source = pal::resolve_gpu_target(
                                     engine, state.render_targets, linear_handle, target_user);

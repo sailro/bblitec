@@ -24,3 +24,10 @@
 - [ ] Keep native values native across boundaries: a promise held as a value, object literals given to engine operations, closures given to DOM and engine callbacks.
 - [ ] Hold parsed JSON data as a native JSON value.
 - [ ] Run doom outside a window realm (about 60 ms of its startup): read a packaged `await (await fetch(url)).arrayBuffer()` in place, settle audio operations an await takes in place, and let `startedAtOnce` take an unobservable `void this.start()` method call.
+- [ ] Generate dynamic engine/DOM property dispatch in `native/include/bblite/detail/ir_engine_reads_impl.inl` from `src/compiler/properties.ts` and DOM property specs instead of maintaining hand-written switch tables.
+- [ ] Replace `publicDirUrls` fallback packaging in `src/ir/engine-reach-ui.ts` with static URL reach analysis once dynamic asset paths are covered.
+- [ ] Add a declarative typed option-bag arm to `EngineArgument` in `src/engine-operations.ts` to replace hand-written runtime bag reader lambdas.
+- [ ] Replace the `"\0bbl-no-engine\0"` sentinel with an explicit `engine: string | undefined` across `EngineEmissionOptions` and DOM/engine spellers.
+- [ ] Emit `ShaderMaterialMeta` tables directly from `CompiledShaderProgram` reflection instead of re-reflecting WGSL in `src/ir/shader-material-views.ts`.
+- [ ] Unify `hoistConditionalAwaits` and `spillLeadingAwaits` with `hoistAwaits` in `src/ir/hoist-awaits.ts` once async demo coverage and coroutine frame neutrality are verified.
+- [ ] Unify multi-TU extern declaration planning (`declEntries`) with standalone declaration emission (`buildStandalone`) in `src/ir/emit-cpp.ts`.

@@ -26,6 +26,13 @@ import {
     type CompiledShaderSampler,
     type CompiledShaderStorageBuffer,
 } from "../compiler/types.js";
+import {
+    reflectWgslModule,
+    reflectWgslStruct,
+    wgslAttributeInteger,
+    wgslEntryPoints,
+} from "../shader-ir.js";
+import { wgslVector, type WgslTypeShape } from "../wgsl-layout.js";
 import { stringLiteral } from "../cpp-literals.js";
 import { engineHandleKind } from "./storage-types.js";
 import {
@@ -48,37 +55,26 @@ import type { IrExpression, IrFunction, IrLocal } from "./model.js";
 import { closedGenerationValue } from "./shader-builders.js";
 import { substituteLocals, walker } from "./walk.js";
 
-/** Normalizes WGSL vector/scalar shorthand aliases so `vec3f` matches `vec3<f32>`. */
-function normalizeWgslType(raw: string): string {
-    const compact = raw.replace(/\s+/g, "");
-    const vecMatch = /^vec([234])([fiu])$/.exec(compact);
-    if (vecMatch) {
-        const scalar =
-            vecMatch[2] === "f" ? "f32" : vecMatch[2] === "i" ? "i32" : "u32";
-        return `vec${vecMatch[1]}<${scalar}>`;
-    }
-    return compact;
+/** Canonicalizes a parsed WGSL type shape so `vec3f` matches `vec3<f32>`. */
+function canonicalWgslType(type: WgslTypeShape): string {
+    const vector = wgslVector(type);
+    if (vector) return `vec${vector.components}<${vector.element}>`;
+    if (type.arguments.length === 0) return type.name;
+    return `${type.name}<${type.arguments.map((arg) => (typeof arg === "number" ? String(arg) : canonicalWgslType(arg))).join(",")}>`;
 }
 
-/** Extracts `@location(N)` -> normalized WGSL type from a WGSL struct body. */
+/** Extracts `@location(N)` -> canonical WGSL type from a WGSL struct declaration. */
 function structLocations(
     source: string,
     structName: string,
 ): Map<number, string> | undefined {
-    const escaped = structName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    const header = new RegExp(`\\bstruct\\s+${escaped}\\s*\\{`);
-    const match = header.exec(source);
-    if (!match) return undefined;
-    const start = match.index + match[0].length;
-    const end = source.indexOf("}", start);
-    if (end < 0) return undefined;
-    const body = source.slice(start, end);
+    const decl = reflectWgslStruct(source, structName);
+    if (!decl) return undefined;
     const out = new Map<number, string>();
-    const fieldRe =
-        /@location\(\s*(\d+)\s*\)(?:\s*@[a-zA-Z_][a-zA-Z0-9_]*(?:\([^)]*\))?)*\s*[a-zA-Z_][a-zA-Z0-9_]*\s*:\s*([a-zA-Z0-9_<>]+)/g;
-    let m: RegExpExecArray | null;
-    while ((m = fieldRe.exec(body)) !== null) {
-        out.set(Number(m[1]), normalizeWgslType(m[2]!));
+    for (const member of decl.members) {
+        const location = wgslAttributeInteger(member.attributes, "location");
+        if (location !== undefined)
+            out.set(location, canonicalWgslType(member.type.shape));
     }
     return out;
 }
@@ -86,19 +82,19 @@ function structLocations(
 /** Extracts the `@vertex` entry point's output `@location(N)` map. */
 function vertexOutputLocations(source: string): Map<number, string> {
     const out = new Map<number, string>();
-    const fnRe =
-        /@vertex\b[\s\S]*?\bfn\s+[a-zA-Z_][a-zA-Z0-9_]*\s*\([^)]*\)\s*->\s*([a-zA-Z_][a-zA-Z0-9_]*)/;
-    const m = fnRe.exec(source);
-    if (m) {
-        const structLocs = structLocations(source, m[1]!);
+    const module = reflectWgslModule(source);
+    const entry = wgslEntryPoints(module, "vertex")[0];
+    if (entry?.returnType) {
+        const directLocation = wgslAttributeInteger(
+            entry.returnAttributes,
+            "location",
+        );
+        if (directLocation !== undefined) {
+            out.set(directLocation, canonicalWgslType(entry.returnType.shape));
+            return out;
+        }
+        const structLocs = structLocations(source, entry.returnType.shape.name);
         if (structLocs) return structLocs;
-    }
-    // Fallback: scan any `@location(N)` in the vertex shader.
-    const locRe =
-        /@location\(\s*(\d+)\s*\)(?:\s*@[a-zA-Z_][a-zA-Z0-9_]*(?:\([^)]*\))?)*\s*[a-zA-Z_][a-zA-Z0-9_]*\s*:\s*([a-zA-Z0-9_<>]+)/g;
-    let lm: RegExpExecArray | null;
-    while ((lm = locRe.exec(source)) !== null) {
-        out.set(Number(lm[1]), normalizeWgslType(lm[2]!));
     }
     return out;
 }
@@ -106,24 +102,17 @@ function vertexOutputLocations(source: string): Map<number, string> {
 /** Extracts the `@fragment` entry point's required `@location(N)` input map. */
 function fragmentInputLocations(source: string): Map<number, string> {
     const out = new Map<number, string>();
-    const fnRe =
-        /@fragment\b[\s\S]*?\bfn\s+[a-zA-Z_][a-zA-Z0-9_]*\s*\(([^)]*)\)/;
-    const m = fnRe.exec(source);
-    if (!m) return out;
-    const params = m[1]!;
-    // Inline `@location(N)` parameter inputs.
-    const inlineRe =
-        /@location\(\s*(\d+)\s*\)(?:\s*@[a-zA-Z_][a-zA-Z0-9_]*(?:\([^)]*\))?)*\s*[a-zA-Z_][a-zA-Z0-9_]*\s*:\s*([a-zA-Z0-9_<>]+)/g;
-    let im: RegExpExecArray | null;
-    while ((im = inlineRe.exec(params)) !== null) {
-        out.set(Number(im[1]), normalizeWgslType(im[2]!));
-    }
-    // Struct parameter inputs (skip `@builtin(...)`).
-    const paramRe =
-        /(?:^|,)\s*(?!@builtin)(?:@[a-zA-Z_][a-zA-Z0-9_]*(?:\([^)]*\))?\s*)*[a-zA-Z_][a-zA-Z0-9_]*\s*:\s*([a-zA-Z_][a-zA-Z0-9_]*)/g;
-    let pm: RegExpExecArray | null;
-    while ((pm = paramRe.exec(params)) !== null) {
-        const structLocs = structLocations(source, pm[1]!);
+    const module = reflectWgslModule(source);
+    const entry = wgslEntryPoints(module, "fragment")[0];
+    if (!entry) return out;
+    for (const param of entry.parameters) {
+        if (param.attributes.some((attr) => attr.name === "builtin")) continue;
+        const location = wgslAttributeInteger(param.attributes, "location");
+        if (location !== undefined) {
+            out.set(location, canonicalWgslType(param.type.shape));
+            continue;
+        }
+        const structLocs = structLocations(source, param.type.shape.name);
         if (structLocs) {
             for (const [loc, type] of structLocs) out.set(loc, type);
         }
@@ -136,9 +125,15 @@ function stagesAreVaryingCompatible(
     vertexSource: string,
     fragmentSource: string,
 ): boolean {
-    const required = fragmentInputLocations(fragmentSource);
-    if (required.size === 0) return true;
-    const supplied = vertexOutputLocations(vertexSource);
+    let required: Map<number, string>;
+    let supplied: Map<number, string>;
+    try {
+        required = fragmentInputLocations(fragmentSource);
+        if (required.size === 0) return true;
+        supplied = vertexOutputLocations(vertexSource);
+    } catch {
+        return false;
+    }
     for (const [loc, type] of required) {
         const provided = supplied.get(loc);
         if (provided !== type) return false;
@@ -374,13 +369,21 @@ function findEnclosingFunction(
     return map.get(target);
 }
 
-const weakMapModuleDeclCache = new WeakMap<ReachState, Set<IrLocal>>();
+/** A module-scope `WeakMap.prototype.set(key, value)` call site. */
+export interface WeakMapSetSite {
+    readonly fn: IrFunction;
+    readonly mapLocal: IrLocal;
+    readonly call: IrExpression & { kind: "call" };
+    readonly keyExpr: IrExpression;
+    readonly valueExpr: IrExpression;
+}
 
-function moduleScopeWeakMaps(state: ReachState): Set<IrLocal> {
-    let set = weakMapModuleDeclCache.get(state);
-    if (set) return set;
-    set = new Set();
-    for (const stmt of state.program.entry.body.statements) {
+/** Module-scope `const m = new WeakMap()` locals declared in `program.entry`. */
+export function moduleScopeWeakMaps(
+    program: ReachState["program"],
+): Map<IrLocal, IrExpression> {
+    const map = new Map<IrLocal, IrExpression>();
+    for (const stmt of program.entry.body.statements) {
         if (
             stmt.kind !== "declare" ||
             stmt.local.reassigned ||
@@ -395,11 +398,42 @@ function moduleScopeWeakMaps(state: ReachState): Set<IrLocal> {
                     init.callee.name === "WeakMap")) &&
             init.arguments.length === 0
         ) {
-            set.add(stmt.local);
+            map.set(stmt.local, stmt.initializer);
         }
     }
-    weakMapModuleDeclCache.set(state, set);
-    return set;
+    return map;
+}
+
+/** All two-argument `WeakMap.prototype.set` calls targeting a local in `weakMaps`. */
+export function weakMapSetSites(
+    program: ReachState["program"],
+    weakMaps: ReadonlyMap<IrLocal, IrExpression>,
+): WeakMapSetSite[] {
+    const sites: WeakMapSetSite[] = [];
+    if (weakMaps.size === 0) return sites;
+    for (const fn of program.functions) {
+        walker((expr) => {
+            if (
+                expr.kind !== "call" ||
+                expr.callee.kind !== "intrinsic" ||
+                expr.callee.name !== "WeakMap.prototype.set" ||
+                !expr.callee.receiver ||
+                expr.arguments.length !== 2 ||
+                expr.arguments.some((a) => a.spread)
+            )
+                return;
+            const recv = unview(expr.callee.receiver);
+            if (recv.kind !== "local" || !weakMaps.has(recv.local)) return;
+            sites.push({
+                fn,
+                mapLocal: recv.local,
+                call: expr,
+                keyExpr: expr.arguments[0]!.value,
+                valueExpr: expr.arguments[1]!.value,
+            });
+        }).block(fn.body);
+    }
+    return sites;
 }
 
 /** Collects `WeakMap` side tables keyed by `ShaderMaterial`: declaration -> (variantId -> value). */
@@ -408,7 +442,7 @@ function collectShaderWeakMapTables(
     variantIdByName: ReadonlyMap<string, number>,
 ): Map<ts.Declaration, Map<number, unknown>> {
     const tables = new Map<ts.Declaration, Map<number, unknown>>();
-    const weakMaps = moduleScopeWeakMaps(state);
+    const weakMaps = moduleScopeWeakMaps(state.program);
     if (weakMaps.size === 0) return tables;
 
     const recordEntry = (
@@ -439,58 +473,41 @@ function collectShaderWeakMapTables(
         }
     };
 
-    for (const fn of state.program.functions) {
-        walker((expr) => {
-            if (
-                expr.kind !== "call" ||
-                expr.callee.kind !== "intrinsic" ||
-                expr.callee.name !== "WeakMap.prototype.set" ||
-                !expr.callee.receiver ||
-                expr.arguments.length !== 2 ||
-                expr.arguments.some((a) => a.spread)
-            )
-                return;
-            const recv = unview(expr.callee.receiver);
-            if (recv.kind !== "local" || !weakMaps.has(recv.local)) return;
-            const mapLocal = recv.local;
-            const keyArg = expr.arguments[0]!.value;
-            const valArg = expr.arguments[1]!.value;
-            // Case 1: direct `weakMap.set(material, value)` where `material` has recorded variants.
-            const directVariants = state.materialExprVariants.get(keyArg);
-            if (directVariants && directVariants.size > 0) {
-                recordEntry(mapLocal, directVariants, valArg);
-                return;
-            }
-            // Case 2: 1-hop registration helper `registerX(material, ...)` calling `weakMap.set(param, val)`.
-            const keyUnviewed = unview(keyArg);
-            if (keyUnviewed.kind !== "local") return;
-            const keyParamIndex = fn.parameters.findIndex(
-                (p) => p.local === keyUnviewed.local,
-            );
-            if (keyParamIndex < 0) return;
-            const sites = state.callSites.get(fn) ?? [];
-            for (const site of sites) {
-                if (site.kind !== "call") continue;
-                const matSiteArg = site.arguments[keyParamIndex];
-                if (!matSiteArg || matSiteArg.spread) continue;
-                const variants = state.materialExprVariants.get(
-                    matSiteArg.value,
-                );
-                if (!variants || variants.size === 0) continue;
-                const subs = new Map<IrLocal, IrExpression>();
-                for (let i = 0; i < fn.parameters.length; i++) {
-                    if (i === keyParamIndex) continue;
-                    const param = fn.parameters[i]!;
-                    const arg = site.arguments[i];
-                    if (arg && !arg.spread) {
-                        subs.set(param.local, arg.value);
-                    } else if (param.initializer) {
-                        subs.set(param.local, param.initializer);
-                    }
+    for (const setSite of weakMapSetSites(state.program, weakMaps)) {
+        const { fn, mapLocal, keyExpr: keyArg, valueExpr: valArg } = setSite;
+        // Case 1: direct `weakMap.set(material, value)` where `material` has recorded variants.
+        const directVariants = state.materialExprVariants.get(keyArg);
+        if (directVariants && directVariants.size > 0) {
+            recordEntry(mapLocal, directVariants, valArg);
+            continue;
+        }
+        // Case 2: 1-hop registration helper `registerX(material, ...)` calling `weakMap.set(param, val)`.
+        const keyUnviewed = unview(keyArg);
+        if (keyUnviewed.kind !== "local") continue;
+        const keyParamIndex = fn.parameters.findIndex(
+            (p) => p.local === keyUnviewed.local,
+        );
+        if (keyParamIndex < 0) continue;
+        const sites = state.callSites.get(fn) ?? [];
+        for (const callSite of sites) {
+            if (callSite.kind !== "call") continue;
+            const matSiteArg = callSite.arguments[keyParamIndex];
+            if (!matSiteArg || matSiteArg.spread) continue;
+            const variants = state.materialExprVariants.get(matSiteArg.value);
+            if (!variants || variants.size === 0) continue;
+            const subs = new Map<IrLocal, IrExpression>();
+            for (let i = 0; i < fn.parameters.length; i++) {
+                if (i === keyParamIndex) continue;
+                const param = fn.parameters[i]!;
+                const arg = callSite.arguments[i];
+                if (arg && !arg.spread) {
+                    subs.set(param.local, arg.value);
+                } else if (param.initializer) {
+                    subs.set(param.local, param.initializer);
                 }
-                recordEntry(mapLocal, variants, valArg, subs);
             }
-        }).block(fn.body);
+            recordEntry(mapLocal, variants, valArg, subs);
+        }
     }
     return tables;
 }

@@ -9435,7 +9435,7 @@ test("creates a PBR material from props evaluated at run time, in source order, 
         { fileName: "pbr-props.ts" },
     );
     const texture = cpp.indexOf(
-        "const auto& pbr_props_0_baseColorTexture = bbl::solid_texture_file(bbl::create_solid_texture(",
+        "const bbl::StoredTexture pbr_props_0_baseColorTexture = bbl::StoredTexture{bbl::solid_texture_file(bbl::create_solid_texture(",
     );
     const channel = cpp.indexOf(
         "const double pbr_props_0_baseColorFactor_0 = l3_channel;",
@@ -15177,7 +15177,7 @@ window.addEventListener("resize", () => draw(canvas, target));
     assert.match(
         cpp,
         new RegExp(
-            String.raw`(?:${host}\.canvas_client_width|bbl::pal::window_element_size\(\w+_canvas\)\.width)`,
+            String.raw`(?:${host}\.canvas_client_width|bbl::pal::window_element_size\(\w+_canvas\)\.width|bbl::ui_get_client_rect\(${host}, \w+_canvas\)\.unzoomed\(\)\.width)`,
         ),
     );
     for (const feature of ["backend:sdl", "renderer:canvas", "input:dom"])
@@ -15534,7 +15534,10 @@ await startEngine(engine);
 `,
         { fileName: "arm-props.ts" },
     );
-    const bound = /const auto& (pbr_props_\d+_baseColorTexture) = /.exec(cpp);
+    const bound =
+        /const bbl::StoredTexture (pbr_props_\d+_baseColorTexture) = /.exec(
+            cpp,
+        );
     assert.ok(bound, cpp);
     assert.match(
         cpp,

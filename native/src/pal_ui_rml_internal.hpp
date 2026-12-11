@@ -802,8 +802,52 @@ inline void consider_cascaded_declaration(CascadedUiDeclaration& current, std::s
     current = {specificity, source_order, std::string(declared), important};
 }
 
+/** Case-insensitive ASCII prefix test without allocating a lowered copy. */
+inline bool ascii_istarts_with(std::string_view text, std::string_view prefix) {
+    if (text.size() < prefix.size())
+        return false;
+    for (std::size_t i = 0; i < prefix.size(); ++i) {
+        const unsigned char a = static_cast<unsigned char>(text[i]);
+        const unsigned char b = static_cast<unsigned char>(prefix[i]);
+        const char la =
+            (a >= 'A' && a <= 'Z') ? static_cast<char>(a - 'A' + 'a') : static_cast<char>(a);
+        const char lb =
+            (b >= 'A' && b <= 'Z') ? static_cast<char>(b - 'A' + 'a') : static_cast<char>(b);
+        if (la != lb)
+            return false;
+    }
+    return true;
+}
+
+/** Shared non-XML HTML named entities (entity name without `&` / `;` -> UTF-8 bytes). */
+inline constexpr std::array<std::pair<std::string_view, std::string_view>, 13>
+    ui_html_named_entities{{
+        {"nbsp", "\xC2\xA0"},
+        {"ndash", "\xE2\x80\x93"},
+        {"mdash", "\xE2\x80\x94"},
+        {"lsquo", "\xE2\x80\x98"},
+        {"rsquo", "\xE2\x80\x99"},
+        {"ldquo", "\xE2\x80\x9C"},
+        {"rdquo", "\xE2\x80\x9D"},
+        {"hellip", "\xE2\x80\xA6"},
+        {"bull", "\xE2\x80\xA2"},
+        {"middot", "\xC2\xB7"},
+        {"copy", "\xC2\xA9"},
+        {"reg", "\xC2\xAE"},
+        {"times", "\xC3\x97"},
+    }};
+
+inline std::string_view ui_named_html_entity(std::string_view name) {
+    for (const auto& [entity, utf8] : ui_html_named_entities) {
+        if (entity == name)
+            return utf8;
+    }
+    return {};
+}
+
 struct ProjectedUiStyleSource {
     std::string private_declarations;
+    std::string public_declarations;
     bool declares_pointer_events = false;
 };
 
@@ -1102,11 +1146,17 @@ private:
         std::vector<GradientStop> stops;
         Rml::TextureHandle texture{};
         bool texture_cached = false;
+        std::string cache_key;
         Rml::Vector2f minimum{};
         Rml::Vector2f extent{};
         Rml::Vector2i dimensions{};
     };
-    std::unordered_map<std::string, Rml::TextureHandle> cached_gradient_textures;
+    struct CachedGradientTexture {
+        Rml::TextureHandle texture{};
+        std::size_t ref_count = 0;
+    };
+    std::unordered_map<std::string, CachedGradientTexture> cached_gradient_textures;
+    void release_gradient_texture(GradientShader& shader);
 
     static Rml::ColourbPremultiplied sample_gradient(const GradientShader& shader,
                                                      Rml::Vector2f coordinate);
@@ -1315,10 +1365,22 @@ struct UiRmlRuntime {
         UiMediaCondition media{};
     };
 
+    struct TransparentStringHash {
+        using is_transparent = void;
+        std::size_t operator()(std::string_view sv) const noexcept {
+            return std::hash<std::string_view>{}(sv);
+        }
+        std::size_t operator()(const std::string& s) const noexcept {
+            return std::hash<std::string_view>{}(s);
+        }
+    };
+
     struct StyleRuleBucketIndex {
-        std::unordered_map<std::string, std::vector<std::size_t>> by_id;
-        std::unordered_map<std::string, std::vector<std::size_t>> by_class;
-        std::unordered_map<std::string, std::vector<std::size_t>> by_tag;
+        using BucketMap = std::unordered_map<std::string, std::vector<std::size_t>,
+                                             TransparentStringHash, std::equal_to<>>;
+        BucketMap by_id;
+        BucketMap by_class;
+        BucketMap by_tag;
         std::vector<std::size_t> universal;
 
         void clear() {
@@ -1363,15 +1425,9 @@ struct UiRmlRuntime {
      */
     bool sync_media_themes();
 
-    template <typename Callback>
-    std::size_t for_each_matching_style_rule(UiElementHandle handle, Callback&& callback) const {
-        auto* origin = handle.value < projected_elements.size()
-                           ? projected_elements[handle.value].element
-                           : nullptr;
-        if (!origin || cached_element_rules.empty())
-            return active_style_rule_count;
-        std::vector<std::size_t> candidates;
-        element_rule_index.collect(*origin, candidates);
+    template <typename Visitor>
+    void for_each_candidate_rule(const std::vector<std::size_t>& candidates,
+                                 Visitor&& visitor) const {
         for (const std::size_t idx : candidates) {
             const ActiveStyleRuleRef& ref = cached_element_rules[idx];
             if (ref.style_element_index >= engine.ui_elements.size())
@@ -1379,11 +1435,24 @@ struct UiRmlRuntime {
             const auto& rules = engine.ui_elements[ref.style_element_index].style_rules;
             if (ref.rule_index >= rules.size())
                 continue;
-            const UiStyleRule& rule = rules[ref.rule_index];
-            if (!style_rule_media_matches(rule) || !style_selectors.matches(origin, ref.rule_order))
-                continue;
-            callback(rule, ref.rule_order);
+            visitor(rules[ref.rule_index], ref.rule_order);
         }
+    }
+
+    template <typename Callback>
+    std::size_t for_each_matching_style_rule(UiElementHandle handle, Callback&& callback) const {
+        auto* origin = handle.value < projected_elements.size()
+                           ? projected_elements[handle.value].element
+                           : nullptr;
+        if (!origin || cached_element_rules.empty())
+            return active_style_rule_count;
+        element_rule_index.collect(*origin, element_candidates_scratch);
+        for_each_candidate_rule(
+            element_candidates_scratch, [&](const UiStyleRule& rule, std::size_t rule_order) {
+                if (!style_rule_media_matches(rule) || !style_selectors.matches(origin, rule_order))
+                    return;
+                callback(rule, rule_order);
+            });
         return active_style_rule_count;
     }
 
@@ -1411,26 +1480,19 @@ struct UiRmlRuntime {
                                            Callback&& callback) const {
         if (cached_element_rules.empty() || handle.value >= engine.ui_elements.size())
             return active_style_rule_count;
-        std::vector<std::size_t> candidates;
-        element_rule_index.collect(engine.ui_elements[handle.value], candidates);
-        for (const std::size_t idx : candidates) {
-            const ActiveStyleRuleRef& ref = cached_element_rules[idx];
-            if (ref.style_element_index >= engine.ui_elements.size())
-                continue;
-            const auto& rules = engine.ui_elements[ref.style_element_index].style_rules;
-            if (ref.rule_index >= rules.size())
-                continue;
-            const UiStyleRule& rule = rules[ref.rule_index];
-            if (rule.hover || rule.active ||
-                (rule.focus_visible &&
-                 !(handle == engine.ui_focused_element && engine.ui_focus_visible)) ||
-                !style_rule_media_matches(rule))
-                continue;
-            if (rule.selector == UiStyleSelectorKind::Sequence
-                    ? matcher.sequence(handle, rule.sequence)
-                    : matcher.sequence(handle, ui_svg_style_sequence(rule)))
-                callback(rule, ref.rule_order);
-        }
+        element_rule_index.collect(engine.ui_elements[handle.value], element_candidates_scratch);
+        for_each_candidate_rule(
+            element_candidates_scratch, [&](const UiStyleRule& rule, std::size_t rule_order) {
+                if (rule.hover || rule.active ||
+                    (rule.focus_visible &&
+                     !(handle == engine.ui_focused_element && engine.ui_focus_visible)) ||
+                    !style_rule_media_matches(rule))
+                    return;
+                if (rule.selector == UiStyleSelectorKind::Sequence
+                        ? matcher.sequence(handle, rule.sequence)
+                        : matcher.sequence(handle, ui_svg_style_sequence(rule)))
+                    callback(rule, rule_order);
+            });
         return active_style_rule_count;
     }
 
@@ -1739,7 +1801,27 @@ struct UiRmlRuntime {
     std::vector<ActiveStyleRuleRef> cached_element_rules;
     StyleRuleBucketIndex element_rule_index;
     std::size_t active_style_rule_count = 0;
+    bool is_selector_attribute(const std::string& name, bool include_style) const;
+    void replace_projected_text_node(ProjectedUiElement& projected, const UiElementRecord& record,
+                                     Rml::Element& raw);
+    void apply_attribute_diff(const ProjectedUiElement& projected, const UiElementRecord& record,
+                              Rml::Element& raw) const;
+    void apply_checked_selected(UiElementHandle handle, Rml::Element& raw, bool checked_changed,
+                                bool selected_changed) const;
+    static bool gradient_style_property_changed(const ProjectedUiElement& projected,
+                                                const UiElementRecord& record);
+    void replay_style_properties(const ProjectedUiElement& projected, const UiElementRecord& record,
+                                 Rml::Element& raw, bool resolved_style_changed) const;
+    void record_animation_property_change(UiElementHandle handle,
+                                          const ProjectedUiElement& projected,
+                                          const UiElementRecord& record);
+    void rewrap_projected_content(UiElementHandle handle, ProjectedUiElement& projected,
+                                  const UiElementRecord& record, Rml::Element& raw,
+                                  bool text_wrapped);
+
     mutable std::vector<std::size_t> rule_candidates_scratch;
+    mutable std::vector<std::size_t> element_candidates_scratch;
+    mutable bool has_custom_transform_origin = false;
     std::unordered_set<std::string> selector_attribute_names;
     std::vector<ParameterizedKeyframeSpec> parameterized_keyframes;
     bool parameterized_keyframes_dirty = false;

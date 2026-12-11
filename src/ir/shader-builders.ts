@@ -381,6 +381,177 @@ const foldedSourceLocals = new WeakMap<
 const activeSourceLocals = new Set<IrLocal>();
 
 /**
+ * Binds `fn.parameters` from `args` (or parameter initializers) into a generation-value
+ * map using `evalArg`. Returns `undefined` when `fn` has a rest parameter.
+ */
+export function bindCallArguments(
+    fn: IrFunction,
+    args: readonly {
+        readonly value: IrExpression;
+        readonly spread?: boolean;
+    }[],
+    evalArg: (
+        expr: IrExpression,
+        param: IrLocal,
+        bound: Map<IrLocal, GenerationValue>,
+    ) => GenerationValue | typeof UNKNOWN_AT_GENERATION,
+    onBind?: (
+        param: IrLocal,
+        arg: IrExpression | undefined,
+        initializer: IrExpression | undefined,
+    ) => void,
+): Map<IrLocal, GenerationValue> | undefined {
+    const bound = new Map<IrLocal, GenerationValue>();
+    for (let i = 0; i < fn.parameters.length; i++) {
+        const param = fn.parameters[i]!;
+        if (param.rest) return undefined;
+        const arg = args[i]?.value;
+        onBind?.(param.local, arg, param.initializer);
+        if (arg) {
+            const val = evalArg(arg, param.local, bound);
+            if (val !== UNKNOWN_AT_GENERATION) bound.set(param.local, val);
+        } else if (param.initializer) {
+            const val = withPathValues(bound, () =>
+                evalArg(param.initializer!, param.local, bound),
+            );
+            if (val !== UNKNOWN_AT_GENERATION) bound.set(param.local, val);
+        } else {
+            bound.set(param.local, undefined);
+        }
+    }
+    return bound;
+}
+
+export type PureCalleeResult<T> =
+    | { readonly returned: true; readonly value: T }
+    | { readonly returned: false }
+    | undefined;
+
+/**
+ * Evaluates a pure, branch-settled function block (`return` / `if` / `block` /
+ * non-reassigned `declare`) under `bound`.
+ */
+export function evalPureCallee<T>(
+    block: IrBlock,
+    bound: Map<IrLocal, GenerationValue>,
+    ops: {
+        readonly onReturn: (value: IrExpression | undefined) => T;
+        readonly evalTest: (test: IrExpression) => boolean | undefined;
+        readonly evalDeclare: (
+            local: IrLocal,
+            initializer: IrExpression | undefined,
+        ) => boolean;
+    },
+): PureCalleeResult<T> {
+    for (const stmt of block.statements) {
+        if (stmt.kind === "return") {
+            return { returned: true, value: ops.onReturn(stmt.value) };
+        }
+        if (stmt.kind === "if") {
+            const taken = ops.evalTest(stmt.test);
+            if (taken === undefined) return undefined;
+            const branch = taken ? stmt.then : stmt.otherwise;
+            if (branch) {
+                const res = evalPureCallee(branch, bound, ops);
+                if (!res || res.returned) return res;
+            }
+            continue;
+        }
+        if (stmt.kind === "block") {
+            const res = evalPureCallee(stmt.body, bound, ops);
+            if (!res || res.returned) return res;
+            continue;
+        }
+        if (stmt.kind === "declare" && !stmt.local.reassigned) {
+            if (!ops.evalDeclare(stmt.local, stmt.initializer))
+                return undefined;
+            continue;
+        }
+        return undefined;
+    }
+    return { returned: false };
+}
+
+function closedEvalTest(
+    test: IrExpression,
+    checker: ts.TypeChecker,
+): boolean | undefined {
+    const testVal = closedGenerationValue(test, checker);
+    return testVal !== UNKNOWN_AT_GENERATION
+        ? Boolean(testVal)
+        : settledTest(test, false);
+}
+
+function closedArgValue(
+    expr: IrExpression,
+    checker: ts.TypeChecker,
+): GenerationValue | typeof UNKNOWN_AT_GENERATION {
+    const val = closedGenerationValue(expr, checker);
+    if (val !== UNKNOWN_AT_GENERATION) return val;
+    const onPath = pathMember(expr);
+    return onPath ? onPath.value : UNKNOWN_AT_GENERATION;
+}
+
+/**
+ * Evaluates a pure closure `(item, index) => ...` (with optional `const` prefix
+ * declarations) over `items` at generation time.
+ */
+function mapClosureOver(
+    mapper: IrExpression,
+    items: readonly GenerationValue[],
+    checker: ts.TypeChecker,
+    maxStatements: number,
+): GenerationValue[] | undefined {
+    if (
+        items.length > 64 ||
+        mapper.kind !== "closure" ||
+        mapper.function.async ||
+        mapper.function.generator ||
+        mapper.function.body.statements.length === 0 ||
+        mapper.function.body.statements.length > maxStatements
+    )
+        return undefined;
+    const stmts = mapper.function.body.statements;
+    const last = stmts[stmts.length - 1]!;
+    const prefix = stmts.slice(0, -1);
+    if (
+        last.kind !== "return" ||
+        !last.value ||
+        !prefix.every(
+            (s) =>
+                s.kind === "declare" &&
+                !s.local.reassigned &&
+                s.initializer !== undefined,
+        )
+    )
+        return undefined;
+    const bodyExpr = last.value;
+    const elemParam = mapper.function.parameters[0]?.local;
+    const indexParam = mapper.function.parameters[1]?.local;
+    const out: GenerationValue[] = [];
+    for (let i = 0; i < items.length; i++) {
+        const bound = new Map<IrLocal, GenerationValue>();
+        if (elemParam) bound.set(elemParam, items[i]);
+        if (indexParam) bound.set(indexParam, i);
+        for (const stmt of prefix) {
+            if (stmt.kind === "declare" && stmt.initializer) {
+                const v = withPathValues(bound, () =>
+                    closedGenerationValue(stmt.initializer!, checker),
+                );
+                if (v === UNKNOWN_AT_GENERATION) return undefined;
+                bound.set(stmt.local, v);
+            }
+        }
+        const item = withPathValues(bound, () =>
+            closedGenerationValue(bodyExpr, checker),
+        );
+        if (item === UNKNOWN_AT_GENERATION) return undefined;
+        out.push(item);
+    }
+    return out;
+}
+
+/**
  * Resolve a single property `name` directly from `source` when `source`
  * produces an object literal (or returns one from a simple pure-branch helper)
  * whose sibling fields may hold non-data values such as runtime callbacks.
@@ -451,91 +622,29 @@ function closedPropertyOf(
     if (read.kind === "call" && !read.arguments.some((arg) => arg.spread)) {
         const fn = programCallee(read);
         if (!fn || fn.async || fn.generator) return UNKNOWN_AT_GENERATION;
-        const bound = new Map<IrLocal, GenerationValue>();
-        for (let i = 0; i < fn.parameters.length; i++) {
-            const param = fn.parameters[i]!;
-            if (param.rest) return UNKNOWN_AT_GENERATION;
-            const arg = read.arguments[i];
-            let val: GenerationValue | typeof UNKNOWN_AT_GENERATION = undefined;
-            if (arg) {
-                val = closedGenerationValue(arg.value, checker);
-                if (val === UNKNOWN_AT_GENERATION) {
-                    const onPath = pathMember(arg.value);
-                    if (onPath) bound.set(param.local, onPath.value);
-                    continue;
-                }
-            }
-            if (val === undefined && param.initializer) {
-                val = withPathValues(bound, () =>
-                    closedGenerationValue(param.initializer!, checker),
-                );
-                if (val === UNKNOWN_AT_GENERATION) continue;
-            }
-            bound.set(param.local, val);
-        }
-        const evalBlock = (
-            block: IrBlock,
-        ):
-            | {
-                  readonly returned: true;
-                  readonly value:
-                      GenerationValue | typeof UNKNOWN_AT_GENERATION;
-              }
-            | { readonly returned: false }
-            | undefined => {
-            for (const stmt of block.statements) {
-                if (stmt.kind === "return") {
-                    return {
-                        returned: true,
-                        value: stmt.value
-                            ? closedPropertyOf(
-                                  stmt.value,
-                                  name,
-                                  checker,
-                                  depth + 1,
-                              )
-                            : undefined,
-                    };
-                }
-                if (stmt.kind === "if") {
-                    const testVal = closedGenerationValue(stmt.test, checker);
-                    const test =
-                        testVal !== UNKNOWN_AT_GENERATION
-                            ? Boolean(testVal)
-                            : settledTest(stmt.test, false);
-                    if (test === undefined) return undefined;
-                    const branch = test ? stmt.then : stmt.otherwise;
-                    if (branch) {
-                        const result = evalBlock(branch);
-                        if (!result || result.returned) return result;
+        const bound = bindCallArguments(fn, read.arguments, (expr) =>
+            closedArgValue(expr, checker),
+        );
+        if (!bound) return UNKNOWN_AT_GENERATION;
+        const result = withPathValues(bound, () =>
+            evalPureCallee(fn.body, bound, {
+                onReturn: (value) =>
+                    value
+                        ? closedPropertyOf(value, name, checker, depth + 1)
+                        : undefined,
+                evalTest: (test) => closedEvalTest(test, checker),
+                evalDeclare: (local, initializer) => {
+                    if (!initializer) {
+                        bound.set(local, undefined);
+                        return true;
                     }
-                    continue;
-                }
-                if (stmt.kind === "block") {
-                    const result = evalBlock(stmt.body);
-                    if (!result || result.returned) return result;
-                    continue;
-                }
-                if (stmt.kind === "declare" && !stmt.local.reassigned) {
-                    if (!stmt.initializer) {
-                        bound.set(stmt.local, undefined);
-                        continue;
-                    }
-                    const initVal = closedGenerationValue(
-                        stmt.initializer,
-                        checker,
-                    );
-                    if (initVal !== UNKNOWN_AT_GENERATION) {
-                        bound.set(stmt.local, initVal);
-                        continue;
-                    }
-                    return undefined;
-                }
-                return undefined;
-            }
-            return { returned: false };
-        };
-        const result = withPathValues(bound, () => evalBlock(fn.body));
+                    const initVal = closedGenerationValue(initializer, checker);
+                    if (initVal === UNKNOWN_AT_GENERATION) return false;
+                    bound.set(local, initVal);
+                    return true;
+                },
+            }),
+        );
         if (result?.returned) return result.value;
     }
     return UNKNOWN_AT_GENERATION;
@@ -832,33 +941,15 @@ export function closedGenerationValue(
             typeof spec.length === "number" &&
             Number.isInteger(spec.length) &&
             spec.length >= 0 &&
-            spec.length <= 64 &&
-            mapper.kind === "closure" &&
-            !mapper.function.async &&
-            !mapper.function.generator &&
-            mapper.function.body.statements.length === 1 &&
-            mapper.function.body.statements[0]!.kind === "return" &&
-            mapper.function.body.statements[0].value
+            spec.length <= 64
         ) {
-            const bodyExpr = mapper.function.body.statements[0].value;
-            const elemParam = mapper.function.parameters[0]?.local;
-            const indexParam = mapper.function.parameters[1]?.local;
-            const out: GenerationValue[] = [];
-            let allKnown = true;
-            for (let i = 0; i < spec.length; i++) {
-                const bound = new Map<IrLocal, GenerationValue>();
-                if (elemParam) bound.set(elemParam, undefined);
-                if (indexParam) bound.set(indexParam, i);
-                const item = withPathValues(bound, () =>
-                    closedGenerationValue(bodyExpr, checker),
-                );
-                if (item === UNKNOWN_AT_GENERATION) {
-                    allKnown = false;
-                    break;
-                }
-                out.push(item);
-            }
-            if (allKnown) return out;
+            const out = mapClosureOver(
+                mapper,
+                Array<GenerationValue>(spec.length).fill(undefined),
+                checker,
+                1,
+            );
+            if (out) return out;
         }
     }
     if (
@@ -945,64 +1036,9 @@ export function closedGenerationValue(
                 rawMapper.kind === "local" && !rawMapper.local.reassigned
                     ? unview(localInitializer(rawMapper.local) ?? rawMapper)
                     : rawMapper;
-            if (
-                isGenerationList(list) &&
-                list.length <= 64 &&
-                mapper.kind === "closure" &&
-                !mapper.function.async &&
-                !mapper.function.generator &&
-                mapper.function.body.statements.length > 0 &&
-                mapper.function.body.statements.length <= 8
-            ) {
-                const stmts = mapper.function.body.statements;
-                const last = stmts[stmts.length - 1]!;
-                const prefix = stmts.slice(0, -1);
-                if (
-                    last.kind === "return" &&
-                    last.value &&
-                    prefix.every(
-                        (s) =>
-                            s.kind === "declare" &&
-                            !s.local.reassigned &&
-                            s.initializer !== undefined,
-                    )
-                ) {
-                    const bodyExpr = last.value;
-                    const elemParam = mapper.function.parameters[0]?.local;
-                    const indexParam = mapper.function.parameters[1]?.local;
-                    const out: GenerationValue[] = [];
-                    let allKnown = true;
-                    for (let i = 0; i < list.length; i++) {
-                        const bound = new Map<IrLocal, GenerationValue>();
-                        if (elemParam) bound.set(elemParam, list[i]);
-                        if (indexParam) bound.set(indexParam, i);
-                        for (const stmt of prefix) {
-                            if (stmt.kind === "declare" && stmt.initializer) {
-                                const v = withPathValues(bound, () =>
-                                    closedGenerationValue(
-                                        stmt.initializer!,
-                                        checker,
-                                    ),
-                                );
-                                if (v === UNKNOWN_AT_GENERATION) {
-                                    allKnown = false;
-                                    break;
-                                }
-                                bound.set(stmt.local, v);
-                            }
-                        }
-                        if (!allKnown) break;
-                        const item = withPathValues(bound, () =>
-                            closedGenerationValue(bodyExpr, checker),
-                        );
-                        if (item === UNKNOWN_AT_GENERATION) {
-                            allKnown = false;
-                            break;
-                        }
-                        out.push(item);
-                    }
-                    if (allKnown) return out;
-                }
+            if (isGenerationList(list)) {
+                const out = mapClosureOver(mapper, list, checker, 8);
+                if (out) return out;
             }
         }
         if (read.callee.name === "Array.prototype.join") {
@@ -1554,105 +1590,53 @@ function returnedPropertyExpression(
     }
     if (read.kind === "call" && !read.arguments.some((a) => a.spread)) {
         const fn = programCallee(read);
-        if (
-            !fn ||
-            fn.async ||
-            fn.generator ||
-            fn.parameters.some((p) => p.rest) ||
-            fn.body.statements.length > 24
-        )
+        if (!fn || fn.async || fn.generator || fn.body.statements.length > 24)
             return undefined;
-        const boundVals = new Map<IrLocal, GenerationValue>();
         const exprSubs = new Map<IrLocal, IrExpression>();
-        for (let i = 0; i < fn.parameters.length; i++) {
-            const param = fn.parameters[i]!;
-            const arg = read.arguments[i]?.value;
-            if (arg) {
-                exprSubs.set(param.local, arg);
-                const val = closedGenerationValue(arg, checker);
-                if (val !== UNKNOWN_AT_GENERATION) {
-                    boundVals.set(param.local, val);
-                } else {
-                    const onPath = pathMember(arg);
-                    if (onPath) boundVals.set(param.local, onPath.value);
-                }
-            } else if (param.initializer) {
-                exprSubs.set(
-                    param.local,
-                    substituteLocals(param.initializer, exprSubs),
-                );
-                const val = withPathValues(boundVals, () =>
-                    closedGenerationValue(param.initializer!, checker),
-                );
-                if (val !== UNKNOWN_AT_GENERATION)
-                    boundVals.set(param.local, val);
-            } else {
-                boundVals.set(param.local, undefined);
-            }
-        }
-        const evalBlock = (
-            block: IrBlock,
-        ):
-            | {
-                  readonly returned: true;
-                  readonly expr: IrExpression | undefined;
-              }
-            | { readonly returned: false }
-            | undefined => {
-            for (const stmt of block.statements) {
-                if (stmt.kind === "return") {
-                    const fieldExpr = stmt.value
+        const boundVals = bindCallArguments(
+            fn,
+            read.arguments,
+            (expr) => closedArgValue(expr, checker),
+            (param, arg, initializer) => {
+                if (arg) exprSubs.set(param, arg);
+                else if (initializer)
+                    exprSubs.set(
+                        param,
+                        substituteLocals(initializer, exprSubs),
+                    );
+            },
+        );
+        if (!boundVals) return undefined;
+        const res = withPathValues(boundVals, () =>
+            evalPureCallee(fn.body, boundVals, {
+                onReturn: (value) => {
+                    const fieldExpr = value
                         ? returnedPropertyExpression(
-                              stmt.value,
+                              value,
                               name,
                               checker,
                               depth + 1,
                           )
                         : undefined;
-                    return {
-                        returned: true,
-                        expr: fieldExpr
-                            ? substituteLocals(fieldExpr, exprSubs)
-                            : undefined,
-                    };
-                }
-                if (stmt.kind === "if") {
-                    const testVal = closedGenerationValue(stmt.test, checker);
-                    const taken =
-                        testVal !== UNKNOWN_AT_GENERATION
-                            ? Boolean(testVal)
-                            : settledTest(stmt.test, false);
-                    if (taken === undefined) return undefined;
-                    const branch = taken ? stmt.then : stmt.otherwise;
-                    if (branch) {
-                        const r = evalBlock(branch);
-                        if (!r || r.returned) return r;
-                    }
-                    continue;
-                }
-                if (
-                    stmt.kind === "declare" &&
-                    !stmt.local.reassigned &&
-                    stmt.initializer
-                ) {
-                    const initVal = closedGenerationValue(
-                        stmt.initializer,
-                        checker,
-                    );
+                    return fieldExpr
+                        ? substituteLocals(fieldExpr, exprSubs)
+                        : undefined;
+                },
+                evalTest: (test) => closedEvalTest(test, checker),
+                evalDeclare: (local, initializer) => {
+                    if (!initializer) return false;
+                    const initVal = closedGenerationValue(initializer, checker);
                     if (initVal !== UNKNOWN_AT_GENERATION)
-                        boundVals.set(stmt.local, initVal);
+                        boundVals.set(local, initVal);
                     exprSubs.set(
-                        stmt.local,
-                        substituteLocals(stmt.initializer, exprSubs),
+                        local,
+                        substituteLocals(initializer, exprSubs),
                     );
-                    continue;
-                }
-                return undefined;
-            }
-            return { returned: false };
-        };
-        const res = withPathValues(boundVals, () => evalBlock(fn.body));
-        if (res?.returned) return res.expr;
+                    return true;
+                },
+            }),
+        );
+        if (res?.returned) return res.value;
     }
     return undefined;
 }
@@ -2753,6 +2737,29 @@ export function liftedBuilderVariants(
         return undefined;
     };
 
+    const toVariant = (piece: Piece): LiftedBuilderVariant => {
+        let run0 = "";
+        let run1 = "";
+        const holes: LiftedHoleSpec[] = [];
+        for (const part of piece.parts) {
+            if (typeof part === "string") {
+                run0 += part;
+                run1 += part;
+            } else {
+                const idx = holes.length;
+                holes.push(part);
+                const [s0, s1] = shaderSourceHoleSpellings(
+                    part.format,
+                    part.digits,
+                    idx,
+                );
+                run0 += s0;
+                run1 += s1;
+            }
+        }
+        return { guards: piece.guards, run0, run1, holes };
+    };
+
     for (const stmt of prefix) {
         if (stmt.kind === "if") {
             const taken = withPathValues(constSubs, () =>
@@ -2769,28 +2776,7 @@ export function liftedBuilderVariants(
             ) {
                 const early = evalPiece(first.value);
                 if (!early || early.length === 0) return undefined;
-                return early.map((piece) => {
-                    let run0 = "";
-                    let run1 = "";
-                    const holes: LiftedHoleSpec[] = [];
-                    for (const part of piece.parts) {
-                        if (typeof part === "string") {
-                            run0 += part;
-                            run1 += part;
-                        } else {
-                            const idx = holes.length;
-                            holes.push(part);
-                            const [s0, s1] = shaderSourceHoleSpellings(
-                                part.format,
-                                part.digits,
-                                idx,
-                            );
-                            run0 += s0;
-                            run1 += s1;
-                        }
-                    }
-                    return { guards: piece.guards, run0, run1, holes };
-                });
+                return early.map(toVariant);
             }
             return undefined;
         }
@@ -2838,28 +2824,7 @@ export function liftedBuilderVariants(
     );
     if (!hasAnyDynamic) return undefined;
 
-    return resultPieces.map((piece) => {
-        let run0 = "";
-        let run1 = "";
-        const holes: LiftedHoleSpec[] = [];
-        for (const part of piece.parts) {
-            if (typeof part === "string") {
-                run0 += part;
-                run1 += part;
-            } else {
-                const idx = holes.length;
-                holes.push(part);
-                const [s0, s1] = shaderSourceHoleSpellings(
-                    part.format,
-                    part.digits,
-                    idx,
-                );
-                run0 += s0;
-                run1 += s1;
-            }
-        }
-        return { guards: piece.guards, run0, run1, holes };
-    });
+    return resultPieces.map(toVariant);
 }
 
 /**

@@ -232,7 +232,8 @@ export function packagedAssetTableCpp(
         .join(", ")}}}`;
 }
 
-function listFiles(directory: string): string[] {
+/** Recursively lists all files under `directory` (sorted for deterministic output). */
+export function listFiles(directory: string): string[] {
     const result: string[] = [];
     for (const entry of readdirSync(directory, { withFileTypes: true })) {
         const path = resolve(directory, entry.name);
@@ -242,7 +243,7 @@ function listFiles(directory: string): string[] {
             result.push(path);
         }
     }
-    return result;
+    return result.sort();
 }
 
 /**

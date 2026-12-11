@@ -103,10 +103,11 @@ import {
     pinnedOperationCall,
     pinnedOperationCallee,
 } from "./frontend.js";
-import { hoistNestedAwaits } from "./hoist-awaits.js";
+import { containsAwait, hoistNestedAwaits } from "./hoist-awaits.js";
 import { knownEngineSampleCount } from "../compiler/engine-samples.js";
 import {
     engineCallName,
+    freshLocalId,
     frozenArgument,
     type IrArgument,
     type IrBlock,
@@ -645,13 +646,7 @@ function foldBrowserGeneratedStrings(
  */
 function hoistConditionalAwaits(program: IrProgram): void {
     let next = freshLocalId(program);
-    const awaits = (value: IrExpression): boolean => {
-        let found = false;
-        walker((each) => {
-            if (each.kind === "await") found = true;
-        }).expression(value);
-        return found;
-    };
+    const awaits = containsAwait;
     const steady = (value: IrExpression | undefined): boolean => {
         if (!value) return true;
         const read = unview(value);
@@ -833,13 +828,7 @@ function hoistConditionalAwaits(program: IrProgram): void {
 function spillLeadingAwaits(program: IrProgram): boolean {
     let next = freshLocalId(program);
     let spilled = false;
-    const awaits = (value: IrExpression): boolean => {
-        let found = false;
-        walker((each) => {
-            if (each.kind === "await") found = true;
-        }).expression(value);
-        return found;
-    };
+    const awaits = containsAwait;
     const steady = (value: IrExpression): boolean => {
         const read = unview(value);
         return (
@@ -1033,19 +1022,6 @@ function spillLeadingAwaits(program: IrProgram): boolean {
         });
     }
     return spilled;
-}
-
-/** A local id no function of the program uses yet. */
-function freshLocalId(program: IrProgram): number {
-    return (
-        Math.max(
-            -1,
-            ...program.functions.flatMap((fn) => [
-                ...fn.locals.map((local) => local.id),
-                ...fn.parameters.map((parameter) => parameter.local.id),
-            ]),
-        ) + 1
-    );
 }
 
 /**
@@ -2113,6 +2089,25 @@ function readsThis(methods: readonly IrFunction[]): boolean {
     return reads;
 }
 
+/** Counts reads vs allowed uses across `holders` (including forwarded parameter passes). */
+function heldUses(
+    index: HeldValueIndex,
+    holders: ReadonlySet<IrLocal>,
+    visit: (local: IrLocal) => number,
+): boolean {
+    let reads = 0;
+    let allowed = 0;
+    for (const local of holders) {
+        reads += index.reads.get(local) ?? 0;
+        const passed = index.directArgPasses.get(local);
+        if (passed)
+            for (const [param, count] of passed)
+                if (holders.has(param)) allowed += count;
+        allowed += visit(local);
+    }
+    return reads === allowed;
+}
+
 /**
  * The calls of an object's methods through the locals holding it
  * (`HeldValueIndex`): each read a call's receiver or a read of a field no
@@ -2125,14 +2120,8 @@ function holderMethodCalls(
 ): Map<IrFunction, IrExpression[]> | undefined {
     const holders = closeHeldLocals(index, roots);
     const calls = new Map<IrFunction, IrExpression[]>();
-    let reads = 0;
-    let allowed = 0;
-    for (const local of holders) {
-        reads += index.reads.get(local) ?? 0;
-        const passed = index.directArgPasses.get(local);
-        if (passed)
-            for (const [param, count] of passed)
-                if (holders.has(param)) allowed += count;
+    const ok = heldUses(index, holders, (local) => {
+        let allowed = 0;
         for (const { name, call } of index.methodCalls.get(local) ?? []) {
             const method = methods.get(name);
             if (!method) continue;
@@ -2143,8 +2132,9 @@ function holderMethodCalls(
         }
         for (const name of index.propertyReads.get(local) ?? [])
             if (!methods.has(name)) allowed++;
-    }
-    return reads === allowed ? calls : undefined;
+        return allowed;
+    });
+    return ok ? calls : undefined;
 }
 
 /**
@@ -2178,21 +2168,12 @@ function heldClosureCalls(
                     new Set([statement.local]),
                 );
                 const sites: IrExpression[] = [];
-                let reads = 0;
-                let allowed = 0;
-                for (const local of holders) {
-                    reads += index.reads.get(local) ?? 0;
-                    const passed = index.directArgPasses.get(local);
-                    if (passed)
-                        for (const [param, count] of passed)
-                            if (holders.has(param)) allowed += count;
-                    for (const call of index.valueCalls.get(local) ?? []) {
-                        sites.push(call);
-                        allowed++;
-                    }
-                }
-                if (reads === allowed && sites.length > 0)
-                    calls.set(closure.function, sites);
+                const ok = heldUses(index, holders, (local) => {
+                    const list = index.valueCalls.get(local) ?? [];
+                    for (const call of list) sites.push(call);
+                    return list.length;
+                });
+                if (ok && sites.length > 0) calls.set(closure.function, sites);
             },
         );
     return calls;
@@ -3649,9 +3630,10 @@ function generationCall(
 ): GenerationValue | typeof UNKNOWN_AT_GENERATION {
     if (call.arguments.some((argument) => argument.spread))
         return UNKNOWN_AT_GENERATION;
-    const called = programCallee(call);
-    if (call.callee.kind === "method" && call.callee.receiver) {
-        const name = call.callee.name;
+    const knownReceiverCall = (
+        receiverExpr: IrExpression,
+        name: string,
+    ): GenerationValue | typeof UNKNOWN_AT_GENERATION => {
         if (
             name !== "replace" &&
             name !== "replaceAll" &&
@@ -3659,7 +3641,7 @@ function generationCall(
             !PURE_STRING_METHODS.has(name)
         )
             return UNKNOWN_AT_GENERATION;
-        const receiver = receiverValue(call.callee.receiver, name);
+        const receiver = receiverValue(receiverExpr, name);
         if (receiver === UNKNOWN_AT_GENERATION) return UNKNOWN_AT_GENERATION;
         const values = call.arguments.map((argument) =>
             generationValue(argument.value),
@@ -3668,7 +3650,10 @@ function generationCall(
         const pattern =
             first_?.kind === "regexp" ? regExpOf(first_) : undefined;
         return knownMethodCall(receiver, name, values, pattern);
-    }
+    };
+    const called = programCallee(call);
+    if (call.callee.kind === "method" && call.callee.receiver)
+        return knownReceiverCall(call.callee.receiver, call.callee.name);
     if (called) {
         const format = holdsOnly(called.returnType, [
             "number",
@@ -3687,25 +3672,8 @@ function generationCall(
     const method = /^(?:Number|String)\.prototype\.(\w+)$/.exec(
         call.callee.name,
     );
-    if (method && call.callee.receiver) {
-        const name = method[1]!;
-        if (
-            name !== "replace" &&
-            name !== "replaceAll" &&
-            !numberFormatOf(name) &&
-            !PURE_STRING_METHODS.has(name)
-        )
-            return UNKNOWN_AT_GENERATION;
-        const receiver = receiverValue(call.callee.receiver, name);
-        if (receiver === UNKNOWN_AT_GENERATION) return UNKNOWN_AT_GENERATION;
-        const values = call.arguments.map((argument) =>
-            generationValue(argument.value),
-        );
-        const first_ = call.arguments[0] && unview(call.arguments[0].value);
-        const pattern =
-            first_?.kind === "regexp" ? regExpOf(first_) : undefined;
-        return knownMethodCall(receiver, name, values, pattern);
-    }
+    if (method && call.callee.receiver)
+        return knownReceiverCall(call.callee.receiver, method[1]!);
     // A `Math` member of numbers generation knows (`foldMathCall`, the one
     // table).
     const math = /^Math\.(\w+)$/.exec(call.callee.name);

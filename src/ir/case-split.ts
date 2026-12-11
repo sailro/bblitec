@@ -51,7 +51,9 @@ import {
 } from "./engine.js";
 import { runtimeProfileConstructionIntrinsics } from "../compiler/runtime-construction.js";
 import {
+    bindCallArguments,
     closedGenerationValue,
+    evalPureCallee,
     formattedLiftedHoleValue,
     liftedBuilderVariants,
     liftedTemplateStageVariants,
@@ -64,15 +66,23 @@ import {
     type LiftedBuilderVariant,
     type LiftedStageVariant,
 } from "./shader-builders.js";
+import {
+    moduleScopeWeakMaps,
+    weakMapSetSites,
+    type WeakMapSetSite,
+} from "./shader-material-views.js";
+import { calledFunction } from "./storage-types.js";
 import type { ShaderStage } from "../shader-ir.js";
-import type {
-    IrBlock,
-    IrExpression,
-    IrFunction,
-    IrLayout,
-    IrLocal,
-    IrProgram,
-    IrStatement,
+import {
+    freshLocalId,
+    frozenArgument,
+    type IrBlock,
+    type IrExpression,
+    type IrFunction,
+    type IrLayout,
+    type IrLocal,
+    type IrProgram,
+    type IrStatement,
 } from "./model.js";
 import { accessorNames, hasEffects, type AccessorReads } from "./effects.js";
 import {
@@ -358,14 +368,16 @@ function splitCallSites(
     ]);
     const candidates = [...sites.keys()];
     const taken = takenAsMaterial(program);
-    let next =
-        Math.max(
-            0,
-            ...program.functions.flatMap((fn) => [
-                ...fn.locals.map((local) => local.id),
-                ...fn.parameters.map((parameter) => parameter.local.id),
-            ]),
-        ) + 1;
+    let next = freshLocalId(program);
+    const callOwners = new Map<IrExpression, IrFunction>();
+    const indexCallOwners = () => {
+        callOwners.clear();
+        for (const fn of program.functions)
+            walker((expression) => {
+                if (expression.kind === "call") callOwners.set(expression, fn);
+            }).block(fn.body);
+    };
+    indexCallOwners();
     for (const fn of candidates) {
         const calls = sites.get(fn);
         if (!calls) continue;
@@ -443,38 +455,36 @@ function splitCallSites(
         // parameter it leaves out.
         const index = new Map(calls.map((call, at) => [call, at]));
         const parameters = fn.parameters.map((each) => each.local);
-        for (const caller of program.functions)
-            rewriteFunction(caller, (expression) => {
-                const at = index.get(expression);
-                if (at === undefined || expression.kind !== "call")
-                    return undefined;
-                const omitted =
-                    fn.parameters.length - expression.arguments.length;
-                return {
-                    ...expression,
-                    arguments: [
-                        ...expression.arguments,
-                        ...Array.from({ length: omitted }, () => ({
-                            spread: false,
-                            value: {
-                                kind: "constant" as const,
-                                value: undefined,
-                                node: expression.node,
-                                type: checker.getUndefinedType(),
-                            },
-                        })),
-                        {
-                            spread: false,
-                            value: {
-                                kind: "constant",
-                                value: at,
-                                node: expression.node,
-                                type: number,
-                            },
+        rewriteCallSiteOwners(program, calls, callOwners, (expression) => {
+            const at = index.get(expression);
+            if (at === undefined || expression.kind !== "call")
+                return undefined;
+            const omitted = fn.parameters.length - expression.arguments.length;
+            return {
+                ...expression,
+                arguments: [
+                    ...expression.arguments,
+                    ...Array.from({ length: omitted }, () => ({
+                        spread: false,
+                        value: {
+                            kind: "constant" as const,
+                            value: undefined,
+                            node: expression.node,
+                            type: checker.getUndefinedType(),
                         },
-                    ],
-                };
-            });
+                    })),
+                    {
+                        spread: false,
+                        value: {
+                            kind: "constant",
+                            value: at,
+                            node: expression.node,
+                            type: number,
+                        },
+                    },
+                ],
+            };
+        });
         fn.parameters.push({ local: site, rest: false });
         if (forwardsOptions) {
             info.set(fn, {
@@ -532,6 +542,7 @@ function splitCallSites(
             ...directCalls(program),
             ...localCalledFunctions(program),
         ]);
+        indexCallOwners();
     }
     return info;
 }
@@ -1803,23 +1814,11 @@ function referencedSelectors(
                 }).block(expression.function.body);
                 return;
             }
-            const isChain = expression.kind === "optional-chain";
-            const path: string[] = [];
-            let at: IrExpression = isChain
-                ? unview(expression.value)
-                : expression;
-            while (
-                at.kind === "property" &&
-                (isChain || !at.optional) &&
-                path.length < 2
-            ) {
-                path.unshift(at.name);
-                at = unview(at.object);
-            }
-            if (at.kind !== "local") return;
-            locals.add(at.local);
-            recordRead(at.local, path.join("."));
-            const alias = aliasOf.get(at.local);
+            const { local, localExpr, path } = localPropertyPath(expression);
+            if (!local || !localExpr) return;
+            locals.add(local);
+            recordRead(local, path.join("."));
+            const alias = aliasOf.get(local);
             if (alias && alias.path.length + path.length <= 2) {
                 locals.add(alias.param);
                 recordRead(alias.param, [...alias.path, ...path].join("."));
@@ -1827,9 +1826,9 @@ function referencedSelectors(
             if (path.length === 0 && narrowForwardedArgs.has(expression))
                 return;
             if (path.length >= 1) {
-                const fExprs = fieldExprs.get(at.local);
+                const fExprs = fieldExprs.get(local);
                 if (fExprs) {
-                    narrowForwardedArgs.add(at);
+                    narrowForwardedArgs.add(localExpr);
                     const exprs = fExprs.fields.get(path[0]!);
                     if (exprs) {
                         for (const ex of exprs) enqueue(ex);
@@ -1853,9 +1852,9 @@ function referencedSelectors(
                     return;
                 }
             }
-            if (!expanded.has(at.local)) {
-                expanded.add(at.local);
-                const localDeps = deps.get(at.local);
+            if (!expanded.has(local)) {
+                expanded.add(local);
+                const localDeps = deps.get(local);
                 if (localDeps) for (const dep of localDeps) enqueue(dep);
             }
         }).expression(root);
@@ -3052,22 +3051,12 @@ function parameterSelectors(
         return synth;
     };
     walker((expression) => {
-        const isChain = expression.kind === "optional-chain";
-        const path: string[] = [];
-        let at: IrExpression = isChain ? unview(expression.value) : expression;
-        while (
-            at.kind === "property" &&
-            (isChain || !at.optional) &&
-            path.length < 2
-        ) {
-            path.unshift(at.name);
-            at = unview(at.object);
-        }
-        if (at.kind === "local") {
-            if (parameters.has(at.local)) {
-                add(at.local, path, expression);
+        const { local, path } = localPropertyPath(expression);
+        if (local) {
+            if (parameters.has(local)) {
+                add(local, path, expression);
             } else if (path.length > 0) {
-                const alias = aliasOf.get(at.local);
+                const alias = aliasOf.get(local);
                 if (
                     alias &&
                     parameters.has(alias.param) &&
@@ -3454,16 +3443,90 @@ function resolveDirectCallee(
     call: IrExpression & { kind: "call" },
 ): IrFunction | undefined {
     if (call.callee.kind === "function") return call.callee.function;
-    if (call.callee.kind === "value") {
-        const target = unview(call.callee.value);
-        if (target.kind === "closure") return target.function;
-        if (target.kind === "local" && !target.local.reassigned) {
-            const init = localInitializer(target.local);
-            const unwrapped = init && unview(init);
-            if (unwrapped?.kind === "closure") return unwrapped.function;
+    if (call.callee.kind === "value") return calledFunction(call.callee.value);
+    return undefined;
+}
+
+/** Peels up to `maxDepth` property accesses off `expression` (including optional chains). */
+function localPropertyPath(
+    expression: IrExpression,
+    maxDepth = 2,
+): {
+    readonly local: IrLocal | undefined;
+    readonly localExpr: IrExpression | undefined;
+    readonly path: string[];
+} {
+    const isChain = expression.kind === "optional-chain";
+    const path: string[] = [];
+    let at: IrExpression = isChain ? unview(expression.value) : expression;
+    while (
+        at.kind === "property" &&
+        (isChain || !at.optional) &&
+        path.length < maxDepth
+    ) {
+        path.unshift(at.name);
+        at = unview(at.object);
+    }
+    return at.kind === "local"
+        ? { local: at.local, localExpr: at, path }
+        : { local: undefined, localExpr: undefined, path };
+}
+
+/** Builds a synthetic `callSite` selector over `count` call-site outcomes. */
+function makeCallSiteSelector(
+    fn: IrFunction,
+    local: IrLocal,
+    count: number,
+    numberType: ts.Type,
+): Selector {
+    return {
+        parameter: local,
+        path: [],
+        read: {
+            kind: "local",
+            local,
+            node: fn.declaration,
+            type: numberType,
+        },
+        outcomes: Array.from({ length: count }, (_, i) => i),
+    };
+}
+
+/** Binds each call site's arguments to `fn.parameters` via `partialGenerationValue`. */
+function callSiteBounds(
+    fn: IrFunction,
+    calls: readonly IrExpression[],
+    checker: ts.TypeChecker,
+): Map<IrLocal, GenerationValue>[] {
+    return calls.map((call) => {
+        if (call.kind !== "call") return new Map<IrLocal, GenerationValue>();
+        return (
+            bindCallArguments(fn, call.arguments, (expr, param) =>
+                partialGenerationValue(expr, param.type, checker),
+            ) ?? new Map<IrLocal, GenerationValue>()
+        );
+    });
+}
+
+/** Rewrites only the caller functions that contain at least one expression in `calls`. */
+function rewriteCallSiteOwners(
+    program: IrProgram,
+    calls: readonly IrExpression[],
+    callOwners: ReadonlyMap<IrExpression, IrFunction> | undefined,
+    rewrite: (
+        expression: IrExpression,
+        caller: IrFunction,
+    ) => IrExpression | undefined,
+): void {
+    const owners = new Set<IrFunction>();
+    if (callOwners) {
+        for (const call of calls) {
+            const owner = callOwners.get(call);
+            if (owner) owners.add(owner);
         }
     }
-    return undefined;
+    for (const caller of owners.size > 0 ? owners : program.functions)
+        rewriteFunction(caller, (expression) => rewrite(expression, caller));
 }
 
 /** Property paths (depth 1-2) read on `param` inside `callee.body` (and 1-hop pure sub-helpers). */
@@ -3486,33 +3549,12 @@ function helperParamPropertyReads(
         let cur = unview(expr);
         if (cur.kind === "logical" && cur.operator === "??")
             cur = unview(cur.left);
-        const isChain = cur.kind === "optional-chain";
-        if (cur.kind === "optional-chain") cur = unview(cur.value);
-        const path: string[] = [];
-        while (
-            cur.kind === "property" &&
-            (isChain || !cur.optional) &&
-            path.length < 2
-        ) {
-            path.unshift(cur.name);
-            cur = unview(cur.object);
-        }
-        return cur.kind === "local" && cur.local === param ? path : undefined;
+        const { local, path } = localPropertyPath(cur);
+        return local === param ? path : undefined;
     };
     walker((expression) => {
-        const isChain = expression.kind === "optional-chain";
-        const path: string[] = [];
-        let at: IrExpression = isChain ? unview(expression.value) : expression;
-        while (
-            at.kind === "property" &&
-            (isChain || !at.optional) &&
-            path.length < 2
-        ) {
-            path.unshift(at.name);
-            at = unview(at.object);
-        }
-        if (at.kind === "local" && at.local === param && path.length > 0)
-            push(path, expression);
+        const { local, path } = localPropertyPath(expression);
+        if (local === param && path.length > 0) push(path, expression);
         if (
             depth < 1 &&
             expression.kind === "call" &&
@@ -4251,15 +4293,10 @@ function partialGenerationValue(
             );
         }
     }
-    if (
-        at.kind === "call" &&
-        at.callee.kind === "intrinsic" &&
-        at.callee.name === "Object.freeze" &&
-        at.arguments.length === 1 &&
-        !at.arguments[0]!.spread
-    ) {
+    const frozen = frozenArgument(at);
+    if (frozen) {
         return partialGenerationValue(
-            at.arguments[0]!.value,
+            frozen,
             targetType,
             checker,
             depth + 1,
@@ -4272,109 +4309,58 @@ function partialGenerationValue(
             callee &&
             !callee.async &&
             !callee.generator &&
-            !callee.parameters.some((p) => p.rest) &&
             callee.body.statements.length > 0 &&
             callee.body.statements.length <= 16
         ) {
-            const callBound = new Map<IrLocal, GenerationValue>();
-            for (let i = 0; i < callee.parameters.length; i++) {
-                const param = callee.parameters[i]!;
-                const arg = at.arguments[i]?.value;
-                if (arg) {
-                    const v = partialGenerationValue(
+            const callBound = bindCallArguments(
+                callee,
+                at.arguments,
+                (arg, param) =>
+                    partialGenerationValue(
                         arg,
-                        param.local.type,
+                        param.type,
                         checker,
                         depth + 1,
                         seen,
-                    );
-                    if (v !== UNKNOWN_AT_GENERATION)
-                        callBound.set(param.local, v);
-                } else if (param.initializer) {
-                    const v = withPathValues(callBound, () =>
-                        partialGenerationValue(
-                            param.initializer!,
-                            param.local.type,
-                            checker,
-                            depth + 1,
-                            seen,
+                    ),
+            );
+            if (callBound) {
+                const res = evalPureCallee(callee.body, callBound, {
+                    onReturn: (value) =>
+                        value
+                            ? withPathValues(callBound, () =>
+                                  partialGenerationValue(
+                                      value,
+                                      targetType ?? expr.type,
+                                      checker,
+                                      depth + 1,
+                                      seen,
+                                  ),
+                              )
+                            : undefined,
+                    evalTest: (test) =>
+                        withPathValues(callBound, () =>
+                            settledTest(test, false),
                         ),
-                    );
-                    if (v !== UNKNOWN_AT_GENERATION)
-                        callBound.set(param.local, v);
-                } else {
-                    callBound.set(param.local, undefined);
-                }
-            }
-            const evalCalleeBlock = (
-                block: IrBlock,
-            ):
-                | {
-                      readonly returned: true;
-                      readonly value:
-                          GenerationValue | typeof UNKNOWN_AT_GENERATION;
-                  }
-                | { readonly returned: false }
-                | undefined => {
-                for (const stmt of block.statements) {
-                    if (stmt.kind === "return") {
-                        return {
-                            returned: true,
-                            value: stmt.value
-                                ? withPathValues(callBound, () =>
-                                      partialGenerationValue(
-                                          stmt.value!,
-                                          targetType ?? expr.type,
-                                          checker,
-                                          depth + 1,
-                                          seen,
-                                      ),
-                                  )
-                                : undefined,
-                        };
-                    }
-                    if (stmt.kind === "if") {
-                        const taken = withPathValues(callBound, () =>
-                            settledTest(stmt.test, false),
-                        );
-                        if (taken === undefined) return undefined;
-                        const branch = taken ? stmt.then : stmt.otherwise;
-                        if (branch) {
-                            const r = evalCalleeBlock(branch);
-                            if (!r || r.returned) return r;
-                        }
-                        continue;
-                    }
-                    if (stmt.kind === "block") {
-                        const r = evalCalleeBlock(stmt.body);
-                        if (!r || r.returned) return r;
-                        continue;
-                    }
-                    if (
-                        stmt.kind === "declare" &&
-                        !stmt.local.reassigned &&
-                        stmt.initializer
-                    ) {
+                    evalDeclare: (local, initializer) => {
+                        if (!initializer) return false;
                         const v = withPathValues(callBound, () =>
                             partialGenerationValue(
-                                stmt.initializer!,
-                                stmt.local.type,
+                                initializer,
+                                local.type,
                                 checker,
                                 depth + 1,
                                 seen,
                             ),
                         );
                         if (v !== UNKNOWN_AT_GENERATION)
-                            callBound.set(stmt.local, v);
-                        continue;
-                    }
-                    return undefined;
-                }
-                return { returned: false };
-            };
-            const res = evalCalleeBlock(callee.body);
-            if (res?.returned && res.value !== UNKNOWN_AT_GENERATION)
-                return res.value;
+                            callBound.set(local, v);
+                        return true;
+                    },
+                });
+                if (res?.returned && res.value !== UNKNOWN_AT_GENERATION)
+                    return res.value;
+            }
         }
     }
     const fillOmitted = (
@@ -5018,15 +5004,13 @@ function specializeFactoryCallers(
     }
     if (factories.size === 0) return;
 
-    let nextId =
-        Math.max(
-            0,
-            ...program.functions.flatMap((fn) => [
-                ...fn.locals.map((local) => local.id),
-                ...fn.parameters.map((parameter) => parameter.local.id),
-            ]),
-        ) + 1;
+    let nextId = freshLocalId(program);
     const numberType = checker.getNumberType();
+    const callOwners = new Map<IrExpression, IrFunction>();
+    for (const caller of program.functions)
+        walker((expression) => {
+            if (expression.kind === "call") callOwners.set(expression, caller);
+        }).block(caller.body);
 
     for (const [fn, calls] of localCalledFunctions(program)) {
         if (
@@ -5046,34 +5030,7 @@ function specializeFactoryCallers(
         )
             continue;
 
-        const siteBounds = calls.map((call) => {
-            const bound = new Map<IrLocal, GenerationValue>();
-            if (call.kind !== "call") return bound;
-            for (let j = 0; j < fn.parameters.length; j++) {
-                const param = fn.parameters[j]!;
-                const passed = call.arguments[j]?.value;
-                if (passed) {
-                    const v = partialGenerationValue(
-                        passed,
-                        param.local.type,
-                        checker,
-                    );
-                    if (v !== UNKNOWN_AT_GENERATION) bound.set(param.local, v);
-                } else if (param.initializer) {
-                    const v = withPathValues(bound, () =>
-                        partialGenerationValue(
-                            param.initializer!,
-                            param.local.type,
-                            checker,
-                        ),
-                    );
-                    if (v !== UNKNOWN_AT_GENERATION) bound.set(param.local, v);
-                } else {
-                    bound.set(param.local, undefined);
-                }
-            }
-            return bound;
-        });
+        const siteBounds = callSiteBounds(fn, calls, checker);
         if (!siteBounds.some((b) => b.size > 0)) continue;
 
         const factoryCalls: (IrExpression & { kind: "call" })[] = [];
@@ -5121,17 +5078,12 @@ function specializeFactoryCallers(
             captured: false,
             reassigned: false,
         };
-        const siteSelector: Selector = {
-            parameter: realSiteParam,
-            path: [],
-            read: {
-                kind: "local",
-                local: realSiteParam,
-                node: fn.declaration,
-                type: numberType,
-            },
-            outcomes: calls.map((_, i) => i),
-        };
+        const siteSelector = makeCallSiteSelector(
+            fn,
+            realSiteParam,
+            calls.length,
+            numberType,
+        );
         const replacements = new Map<IrExpression, IrExpression>();
         for (const fCall of factoryCalls) {
             const arms: Map<Selector, Outcome>[] = [];
@@ -5164,38 +5116,36 @@ function specializeFactoryCallers(
 
         const index = new Map(calls.map((c, i) => [c, i]));
         const origParamCount = fn.parameters.length;
-        for (const caller of program.functions) {
-            rewriteFunction(caller, (expression) => {
-                const at = index.get(expression);
-                if (at === undefined || expression.kind !== "call")
-                    return undefined;
-                const omitted = origParamCount - expression.arguments.length;
-                return {
-                    ...expression,
-                    arguments: [
-                        ...expression.arguments,
-                        ...Array.from({ length: omitted }, () => ({
-                            spread: false as const,
-                            value: {
-                                kind: "constant" as const,
-                                value: undefined,
-                                node: expression.node,
-                                type: checker.getUndefinedType(),
-                            },
-                        })),
-                        {
-                            spread: false as const,
-                            value: {
-                                kind: "constant" as const,
-                                value: at,
-                                node: expression.node,
-                                type: numberType,
-                            },
+        rewriteCallSiteOwners(program, calls, callOwners, (expression) => {
+            const at = index.get(expression);
+            if (at === undefined || expression.kind !== "call")
+                return undefined;
+            const omitted = origParamCount - expression.arguments.length;
+            return {
+                ...expression,
+                arguments: [
+                    ...expression.arguments,
+                    ...Array.from({ length: omitted }, () => ({
+                        spread: false as const,
+                        value: {
+                            kind: "constant" as const,
+                            value: undefined,
+                            node: expression.node,
+                            type: checker.getUndefinedType(),
                         },
-                    ],
-                };
-            });
-        }
+                    })),
+                    {
+                        spread: false as const,
+                        value: {
+                            kind: "constant" as const,
+                            value: at,
+                            node: expression.node,
+                            type: numberType,
+                        },
+                    },
+                ],
+            };
+        });
         fn.parameters.push({ local: realSiteParam, rest: false });
         rewriteFunction(fn, (expression) => replacements.get(expression));
     }
@@ -5217,14 +5167,7 @@ function splitCreationsByCallSites(
     wrapperCallers: ReadonlySet<IrFunction>,
     depsCache: Map<IrFunction, ReadonlyMap<IrLocal, readonly IrExpression[]>>,
 ): void {
-    let nextId =
-        Math.max(
-            0,
-            ...program.functions.flatMap((fn) => [
-                ...fn.locals.map((local) => local.id),
-                ...fn.parameters.map((parameter) => parameter.local.id),
-            ]),
-        ) + 1;
+    let nextId = freshLocalId(program);
 
     for (let pass = 0; pass < 2; pass++) {
         let changed = false;
@@ -5232,6 +5175,16 @@ function splitCreationsByCallSites(
             ...directCalls(program),
             ...localCalledFunctions(program),
         ]);
+        const callOwners = new Map<IrExpression, IrFunction>();
+        const refreshCallOwners = () => {
+            callOwners.clear();
+            for (const caller of program.functions)
+                walker((expression) => {
+                    if (expression.kind === "call")
+                        callOwners.set(expression, caller);
+                }).block(caller.body);
+        };
+        refreshCallOwners();
         const candidates = [...sites.keys()];
         for (const fn of candidates) {
             const calls = sites.get(fn);
@@ -5320,38 +5273,7 @@ function splitCreationsByCallSites(
             }
             if (unresolved.length === 0) continue;
 
-            const siteBounds: Map<IrLocal, GenerationValue>[] = calls.map(
-                (call) => {
-                    const bound = new Map<IrLocal, GenerationValue>();
-                    if (call.kind !== "call") return bound;
-                    for (let j = 0; j < fn.parameters.length; j++) {
-                        const param = fn.parameters[j]!;
-                        const passed = call.arguments[j]?.value;
-                        if (passed) {
-                            const v = partialGenerationValue(
-                                passed,
-                                param.local.type,
-                                checker,
-                            );
-                            if (v !== UNKNOWN_AT_GENERATION)
-                                bound.set(param.local, v);
-                        } else if (param.initializer) {
-                            const v = withPathValues(bound, () =>
-                                partialGenerationValue(
-                                    param.initializer!,
-                                    param.local.type,
-                                    checker,
-                                ),
-                            );
-                            if (v !== UNKNOWN_AT_GENERATION)
-                                bound.set(param.local, v);
-                        } else {
-                            bound.set(param.local, undefined);
-                        }
-                    }
-                    return bound;
-                },
-            );
+            const siteBounds = callSiteBounds(fn, calls, checker);
 
             const ownerReplacements = new Map<
                 IrFunction,
@@ -5374,17 +5296,12 @@ function splitCreationsByCallSites(
                 captured: false,
                 reassigned: false,
             };
-            const siteSelector: Selector = {
-                parameter: sitePlaceholder,
-                path: [],
-                read: {
-                    kind: "local",
-                    local: sitePlaceholder,
-                    node: fn.declaration,
-                    type: numberType,
-                },
-                outcomes: calls.map((_, i) => i),
-            };
+            const siteSelector = makeCallSiteSelector(
+                fn,
+                sitePlaceholder,
+                calls.length,
+                numberType,
+            );
 
             interface LiftedSiteDispatch {
                 readonly variantOutcomes: readonly number[];
@@ -6167,8 +6084,11 @@ function splitCreationsByCallSites(
 
                 const index = new Map(calls.map((call, at) => [call, at]));
                 const origParamCount = fn.parameters.length;
-                for (const caller of program.functions) {
-                    rewriteFunction(caller, (expression) => {
+                rewriteCallSiteOwners(
+                    program,
+                    calls,
+                    callOwners,
+                    (expression, caller) => {
                         const at = index.get(expression);
                         if (at === undefined || expression.kind !== "call")
                             return undefined;
@@ -6254,8 +6174,8 @@ function splitCreationsByCallSites(
                                 ...extraArgs,
                             ],
                         };
-                    });
-                }
+                    },
+                );
                 if (realSiteParam)
                     fn.parameters.push({ local: realSiteParam, rest: false });
                 for (const lp of realLiftedParams)
@@ -6370,6 +6290,7 @@ function splitCreationsByCallSites(
                 ...directCalls(program),
                 ...localCalledFunctions(program),
             ]);
+            refreshCallOwners();
         }
         if (!changed) break;
     }
@@ -6584,70 +6505,21 @@ function splitWeakMapRecipeCreations(
     forwardingSites: ReadonlyMap<IrFunction, ForwardedCallSiteInfo>,
 ): void {
     // 1. Collect module-scope WeakMap locals declared in `program.entry`.
-    const weakMaps = new Map<IrLocal, IrExpression>();
-    for (const stmt of program.entry.body.statements) {
-        if (
-            stmt.kind !== "declare" ||
-            stmt.local.reassigned ||
-            !stmt.initializer
-        )
-            continue;
-        const init = unview(stmt.initializer);
-        if (
-            ((init.kind === "new-intrinsic" && init.name === "WeakMap") ||
-                (init.kind === "call" &&
-                    init.callee.kind === "intrinsic" &&
-                    init.callee.name === "WeakMap")) &&
-            init.arguments.length === 0
-        ) {
-            weakMaps.set(stmt.local, stmt.initializer);
-        }
-    }
+    const weakMaps = moduleScopeWeakMaps(program);
     if (weakMaps.size === 0) return;
 
     // 2. Collect all `WeakMap.prototype.set` calls per WeakMap local.
-    interface SetSite {
-        readonly fn: IrFunction;
-        readonly call: IrExpression & { kind: "call" };
-        readonly keyExpr: IrExpression;
-        readonly valueExpr: IrExpression;
-    }
-    const setsByMap = new Map<IrLocal, SetSite[]>();
-    for (const fn of program.functions) {
-        walker((expression) => {
-            if (
-                expression.kind !== "call" ||
-                expression.callee.kind !== "intrinsic" ||
-                expression.callee.name !== "WeakMap.prototype.set" ||
-                !expression.callee.receiver ||
-                expression.arguments.length !== 2 ||
-                expression.arguments.some((a) => a.spread)
-            )
-                return;
-            const recv = unview(expression.callee.receiver);
-            if (recv.kind !== "local" || !weakMaps.has(recv.local)) return;
-            let list = setsByMap.get(recv.local);
-            if (!list) setsByMap.set(recv.local, (list = []));
-            list.push({
-                fn,
-                call: expression,
-                keyExpr: expression.arguments[0]!.value,
-                valueExpr: expression.arguments[1]!.value,
-            });
-        }).block(fn.body);
+    const setsByMap = new Map<IrLocal, WeakMapSetSite[]>();
+    for (const setSite of weakMapSetSites(program, weakMaps)) {
+        let list = setsByMap.get(setSite.mapLocal);
+        if (!list) setsByMap.set(setSite.mapLocal, (list = []));
+        list.push(setSite);
     }
 
-    let nextId =
-        Math.max(
-            0,
-            ...program.functions.flatMap((fn) => [
-                ...fn.locals.map((local) => local.id),
-                ...fn.parameters.map((parameter) => parameter.local.id),
-            ]),
-        ) + 1;
+    let nextId = freshLocalId(program);
 
     interface SiteStamp {
-        readonly setSite: SetSite;
+        readonly setSite: WeakMapSetSite;
         readonly siteValue: IrExpression;
     }
     const siteMaps = new Map<IrLocal, IrLocal>();

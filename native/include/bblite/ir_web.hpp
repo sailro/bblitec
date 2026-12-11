@@ -322,13 +322,9 @@ inline const Class abort_controller_class{"AbortController",
                                  buffer}));
 }
 
-/**
- * `view.get<Lane>(byteOffset, littleEndian)`: the lane at a byte offset
- * (ToIndex), big-endian unless `littleEndian` is truthy; a RangeError past
- * the view's end.
- */
+namespace detail {
 template <DataViewLane Lane>
-[[nodiscard]] double data_view_get(const js::DataView& data, double offset, bool endian) {
+[[nodiscard]] std::size_t data_view_lane_index(const js::DataView& data, double offset) {
     constexpr std::size_t width = Lane == DataViewLane::uint8 || Lane == DataViewLane::int8     ? 1
                                   : Lane == DataViewLane::uint16 || Lane == DataViewLane::int16 ? 2
                                   : Lane == DataViewLane::float64                               ? 8
@@ -336,22 +332,34 @@ template <DataViewLane Lane>
     const auto index = js::to_index(offset);
     if (!index || *index > data.byte_length() || width > data.byte_length() - *index)
         throw js::NamedError("RangeError", "Offset is outside the bounds of the DataView");
+    return *index;
+}
+} // namespace detail
+
+/**
+ * `view.get<Lane>(byteOffset, littleEndian)`: the lane at a byte offset
+ * (ToIndex), big-endian unless `littleEndian` is truthy; a RangeError past
+ * the view's end.
+ */
+template <DataViewLane Lane>
+[[nodiscard]] double data_view_get(const js::DataView& data, double offset, bool endian) {
+    const std::size_t index = detail::data_view_lane_index<Lane>(data, offset);
     if constexpr (Lane == DataViewLane::uint8)
-        return data.get_uint8(*index);
+        return data.get_uint8(index);
     else if constexpr (Lane == DataViewLane::int8)
-        return data.get_int8(*index);
+        return data.get_int8(index);
     else if constexpr (Lane == DataViewLane::uint16)
-        return data.get_uint16(*index, endian);
+        return data.get_uint16(index, endian);
     else if constexpr (Lane == DataViewLane::int16)
-        return data.get_int16(*index, endian);
+        return data.get_int16(index, endian);
     else if constexpr (Lane == DataViewLane::uint32)
-        return data.get_uint32(*index, endian);
+        return data.get_uint32(index, endian);
     else if constexpr (Lane == DataViewLane::int32)
-        return data.get_int32(*index, endian);
+        return data.get_int32(index, endian);
     else if constexpr (Lane == DataViewLane::float32)
-        return data.get_float32(*index, endian);
+        return data.get_float32(index, endian);
     else
-        return data.get_float64(*index, endian);
+        return data.get_float64(index, endian);
 }
 
 /** The same of a DataView object. */
@@ -370,29 +378,23 @@ template <DataViewLane Lane>
 /** `DataView.prototype.set<Lane>(byteOffset, value, littleEndian)`: bounds-checked write. */
 template <DataViewLane Lane>
 void data_view_set(js::DataView data, double offset, double value, bool endian) {
-    constexpr std::size_t width = Lane == DataViewLane::uint8 || Lane == DataViewLane::int8     ? 1
-                                  : Lane == DataViewLane::uint16 || Lane == DataViewLane::int16 ? 2
-                                  : Lane == DataViewLane::float64                               ? 8
-                                                                                                : 4;
-    const auto index = js::to_index(offset);
-    if (!index || *index > data.byte_length() || width > data.byte_length() - *index)
-        throw js::NamedError("RangeError", "Offset is outside the bounds of the DataView");
+    const std::size_t index = detail::data_view_lane_index<Lane>(data, offset);
     if constexpr (Lane == DataViewLane::uint8)
-        data.set_uint8(*index, value);
+        data.set_uint8(index, value);
     else if constexpr (Lane == DataViewLane::int8)
-        data.set_int8(*index, value);
+        data.set_int8(index, value);
     else if constexpr (Lane == DataViewLane::uint16)
-        data.set_uint16(*index, value, endian);
+        data.set_uint16(index, value, endian);
     else if constexpr (Lane == DataViewLane::int16)
-        data.set_int16(*index, value, endian);
+        data.set_int16(index, value, endian);
     else if constexpr (Lane == DataViewLane::uint32)
-        data.set_uint32(*index, value, endian);
+        data.set_uint32(index, value, endian);
     else if constexpr (Lane == DataViewLane::int32)
-        data.set_int32(*index, value, endian);
+        data.set_int32(index, value, endian);
     else if constexpr (Lane == DataViewLane::float32)
-        data.set_float32(*index, value, endian);
+        data.set_float32(index, value, endian);
     else
-        data.set_float64(*index, value, endian);
+        data.set_float64(index, value, endian);
 }
 
 /** The same of a DataView object. */

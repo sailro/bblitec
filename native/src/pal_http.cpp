@@ -1,3 +1,4 @@
+#include <bblite/js_url.hpp>
 #include <bblite/pal_http.hpp>
 
 #include <algorithm>
@@ -21,45 +22,16 @@ constexpr std::size_t maximum_request_body = 32u * 1024u * 1024u;
 
 /** Extract serialized HTTP(S) origin (`scheme://host[:port]`, default ports stripped). */
 std::string http_origin_of(std::string_view url) {
-    const std::size_t scheme_end = url.find("://");
-    if (scheme_end == std::string_view::npos)
-        return {};
-    std::string scheme(url.substr(0, scheme_end));
-    std::transform(scheme.begin(), scheme.end(), scheme.begin(),
-                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-    if (scheme != "http" && scheme != "https" && scheme != "app")
-        return {};
-    const std::size_t auth_start = scheme_end + 3;
-    const std::size_t auth_end = url.find_first_of("/?#", auth_start);
-    std::string_view authority =
-        url.substr(auth_start, auth_end == std::string_view::npos ? std::string_view::npos
-                                                                  : auth_end - auth_start);
-    if (const std::size_t at = authority.rfind('@'); at != std::string_view::npos)
-        authority.remove_prefix(at + 1);
-    if (authority.empty())
-        return {};
-    std::string host;
-    std::string port;
-    if (authority.front() == '[') {
-        const std::size_t close = authority.find(']');
-        if (close == std::string_view::npos)
-            return {};
-        host = std::string(authority.substr(0, close + 1));
-        if (close + 1 < authority.size() && authority[close + 1] == ':')
-            port = std::string(authority.substr(close + 2));
-    } else if (const std::size_t colon = authority.rfind(':'); colon != std::string_view::npos) {
-        host = std::string(authority.substr(0, colon));
-        port = std::string(authority.substr(colon + 1));
-    } else {
-        host = std::string(authority);
+    try {
+        const js::Url parsed(url);
+        const std::string proto = parsed.protocol();
+        if (proto == "http:" || proto == "https:")
+            return parsed.origin();
+        if (proto == "app:" && !parsed.host().empty())
+            return "app://" + parsed.host();
+    } catch (const js::NamedError&) {
     }
-    std::transform(host.begin(), host.end(), host.begin(),
-                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-    const bool default_port =
-        (scheme == "http" && port == "80") || (scheme == "https" && port == "443");
-    if (port.empty() || default_port)
-        return scheme + "://" + host;
-    return scheme + "://" + host + ":" + port;
+    return {};
 }
 
 std::mutex& document_origin_mutex() {

@@ -17,6 +17,7 @@ import {
     type IrProgram,
     type IrRepresentation,
     type IrStored,
+    isNullishConstant,
     localInitializer,
     unview,
 } from "./model.js";
@@ -357,13 +358,7 @@ export function analyzeNativeAllocations(
     ];
     // A place given a value the analysis does not follow (a library
     // result, an untracked parameter) holds a dynamic object then.
-    const absent = (value: IrExpression): boolean => {
-        const read = unview(value);
-        return (
-            read.kind === "constant" &&
-            (read.value === null || read.value === undefined)
-        );
-    };
+    const absent = isNullishConstant;
     // Whether a stored value may be one the analysis does not follow:
     // each value a conditional or logical expression may give.
     const untracked = (value: IrExpression): boolean => {

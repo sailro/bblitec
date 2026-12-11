@@ -572,6 +572,21 @@ const CONSOLE_METHODS = [
     "trace",
 ] as const;
 
+/** Evaluates and discards each operand in `args`, joined by `sep`. */
+function discardedArgs(
+    spelling: IntrinsicSpelling,
+    args: readonly (IntrinsicOperand | undefined)[],
+    sep: "; " | ", ",
+): string {
+    return args
+        .filter((arg): arg is IntrinsicOperand => arg !== undefined)
+        .map(
+            (arg) =>
+                `static_cast<void>(${spelling.convert(arg, "value")})${sep}`,
+        )
+        .join("");
+}
+
 /** The arguments, none spread, between `min` and `max` of them. */
 function plainArguments(
     call: IntrinsicCall,
@@ -1518,6 +1533,14 @@ function uiRows(): [string, Speller][] {
      * A retained SVG element (`svgCreationRefusal`): its tag one generation
      * knows, or read at run time where every tag a run may pass is one.
      */
+    const createTextNode: Speller = (call, spelling) => {
+        const [text] = plainArguments(call, spelling, 1, 1);
+        return {
+            cpp: `bbl::ui_create_text_node(${domEngine(spelling)}, ${spelling.string(text!)})`,
+            held: heldHandle("ui-element"),
+        };
+    };
+
     const createElementNS: Speller = (call, spelling) => {
         const [namespace, tag] = plainArguments(call, spelling, 2, 2);
         const rawNs = spelling.argument(0);
@@ -1873,26 +1896,8 @@ function uiRows(): [string, Speller][] {
         ],
         ["document.createElementNS", createElementNS],
         ["Document.prototype.createElementNS", createElementNS],
-        [
-            "document.createTextNode",
-            (call, spelling) => {
-                const [text] = plainArguments(call, spelling, 1, 1);
-                return {
-                    cpp: `bbl::ui_create_text_node(${domEngine(spelling)}, ${spelling.string(text!)})`,
-                    held: heldHandle("ui-element"),
-                };
-            },
-        ],
-        [
-            "Document.prototype.createTextNode",
-            (call, spelling) => {
-                const [text] = plainArguments(call, spelling, 1, 1);
-                return {
-                    cpp: `bbl::ui_create_text_node(${domEngine(spelling)}, ${spelling.string(text!)})`,
-                    held: heldHandle("ui-element"),
-                };
-            },
-        ],
+        ["document.createTextNode", createTextNode],
+        ["Document.prototype.createTextNode", createTextNode],
         ["document.getElementById", getElementById],
         ["Document.prototype.getElementById", getElementById],
         [
@@ -3264,6 +3269,67 @@ function domListenerRows(): [string, Speller][] {
         jsMethodArgs: string,
     ): string =>
         `if (raw_target.get_if<bbl::ir::ObjectRef>() && bbl::ir::has_property(raw_target, bbl::ir::Value(std::string(${cppStringLiteral(methodName)})))) { bbl::ir::MethodCache cache; static_cast<void>(bbl::ir::call_method(raw_target, ${cppStringLiteral(methodName)}, cache, bbl::js::Array<bbl::ir::Value>{${jsMethodArgs}})); return; } const bbl::DomEventTarget dom_target = [&]() -> bbl::DomEventTarget { if (const auto h = bbl::ir::engine_handle_if<bbl::UiElementHandle>(raw_target)) return bbl::DomEventTarget::node(h->value); if (const auto t = bbl::ir::engine_handle_if<bbl::DomEventTargetValue>(raw_target)) return t->target; if (raw_target.get_if<bbl::ir::ObjectRef>()) return bbl::DomEventTarget::window(); throw bbl::js::NamedError("TypeError", bbl::ir::type_of(raw_target) + " is not an EventTarget"); }(); `;
+    const listenerTail = (params: {
+        readonly addBody: string;
+        readonly removeBody: string;
+        readonly engineCpp: string;
+        readonly eventTypeValueCpp: string;
+        readonly methodName: string;
+        readonly options: IntrinsicOperand | undefined;
+        readonly dynamicOptions: boolean;
+        readonly resolvedTarget: { readonly dynamic: boolean };
+        readonly removing: boolean;
+        readonly spelling: IntrinsicSpelling;
+    }): {
+        readonly body: string;
+        readonly extraParam: string;
+        readonly extraArg: string;
+    } => {
+        const {
+            addBody,
+            removeBody,
+            engineCpp,
+            eventTypeValueCpp,
+            methodName,
+            options,
+            dynamicOptions,
+            resolvedTarget,
+            removing,
+            spelling,
+        } = params;
+        const needsSignal =
+            !removing &&
+            (dynamicOptions || listenerHasSignal(options, spelling));
+        const passOptionsParam =
+            dynamicOptions || (resolvedTarget.dynamic && options !== undefined);
+        const optsExpr = passOptionsParam
+            ? "listener_options"
+            : options
+              ? spelling.convert(options, "value")
+              : "";
+        const coreBody = needsSignal
+            ? `bbl::ir::with_optional_abort_signal(${optsExpr}, [&] { ${addBody}; }, [=, &engine = ${engineCpp}] { ${removeBody}; })`
+            : addBody;
+        const prelude = resolvedTarget.dynamic
+            ? dynamicTargetPrelude(
+                  methodName,
+                  [
+                      eventTypeValueCpp,
+                      "listener",
+                      ...(passOptionsParam ? ["listener_options"] : []),
+                  ].join(", "),
+              )
+            : "";
+        return {
+            body: `${prelude}${coreBody}`,
+            extraParam: passOptionsParam
+                ? ", const bbl::ir::Value listener_options"
+                : "",
+            extraArg: passOptionsParam
+                ? `, ${spelling.convert(options!, "value")}`
+                : "",
+        };
+    };
     const listen =
         (removing: boolean): Speller =>
         (call, spelling) => {
@@ -3357,40 +3423,21 @@ function domListenerRows(): [string, Speller][] {
                     changeKey && changePtr
                         ? `if (event_type == "keydown" || event_type == "keyup") { static_cast<void>(${changeKey.remove}); } else { static_cast<void>(${changePtr.remove}); }`
                         : `static_cast<void>(${(changeKey ?? changePtr)!.remove});`;
-                const needsSignal =
-                    !removing &&
-                    (dynamicOptions || listenerHasSignal(options, spelling));
-                const passOptionsParam =
-                    dynamicOptions ||
-                    (resolvedTarget.dynamic && options !== undefined);
-                const optsExpr = passOptionsParam
-                    ? "listener_options"
-                    : options
-                      ? spelling.convert(options, "value")
-                      : "";
-                const coreBody = needsSignal
-                    ? `bbl::ir::with_optional_abort_signal(${optsExpr}, [&] { ${addExpr} }, [=, &engine = ${engineCpp}] { ${removeExpr} })`
-                    : addExpr;
-                const prelude = resolvedTarget.dynamic
-                    ? dynamicTargetPrelude(
-                          methodName,
-                          [
-                              "bbl::ir::Value(event_type)",
-                              "listener",
-                              ...(passOptionsParam ? ["listener_options"] : []),
-                          ].join(", "),
-                      )
-                    : "";
-                const body = `${prelude}${coreBody}`;
+                const tail = listenerTail({
+                    addBody: addExpr,
+                    removeBody: removeExpr,
+                    engineCpp,
+                    eventTypeValueCpp: "bbl::ir::Value(event_type)",
+                    methodName,
+                    options,
+                    dynamicOptions,
+                    resolvedTarget,
+                    removing,
+                    spelling,
+                });
                 const typeCpp = spelling.convert(type!, "string");
-                const extraParam = passOptionsParam
-                    ? ", const bbl::ir::Value listener_options"
-                    : "";
-                const extraArg = passOptionsParam
-                    ? `, ${spelling.convert(options!, "value")}`
-                    : "";
                 return {
-                    cpp: `[&](${resolvedTarget.param}const std::string event_type, const bbl::ir::Value listener${extraParam}) { ${body}; }(${resolvedTarget.arg}${typeCpp}, ${spelling.convert(listener!, "value")}${extraArg})`,
+                    cpp: `[&](${resolvedTarget.param}const std::string event_type, const bbl::ir::Value listener${tail.extraParam}) { ${tail.body}; }(${resolvedTarget.arg}${typeCpp}, ${spelling.convert(listener!, "value")}${tail.extraArg})`,
                     held: "void",
                 };
             }
@@ -3511,39 +3558,20 @@ function domListenerRows(): [string, Speller][] {
                 },
             );
             // The element and the listener evaluate once, in order.
-            const needsSignal =
-                !removing &&
-                (dynamicOptions || listenerHasSignal(options, spelling));
-            const passOptionsParam =
-                dynamicOptions ||
-                (resolvedTarget.dynamic && options !== undefined);
-            const optsExpr = passOptionsParam
-                ? "listener_options"
-                : options
-                  ? spelling.convert(options, "value")
-                  : "";
-            const coreBody = needsSignal
-                ? `bbl::ir::with_optional_abort_signal(${optsExpr}, [&] { static_cast<void>(${change.add}); }, [=, &engine = ${surface ?? domEngine(spelling)}] { static_cast<void>(${change.remove}); })`
-                : `static_cast<void>(${change.add})`;
-            const prelude = resolvedTarget.dynamic
-                ? dynamicTargetPrelude(
-                      methodName,
-                      [
-                          `bbl::ir::Value(std::string(${cppStringLiteral(name)}))`,
-                          "listener",
-                          ...(passOptionsParam ? ["listener_options"] : []),
-                      ].join(", "),
-                  )
-                : "";
-            const body = `${prelude}${coreBody}`;
-            const extraParam = passOptionsParam
-                ? ", const bbl::ir::Value listener_options"
-                : "";
-            const extraArg = passOptionsParam
-                ? `, ${spelling.convert(options!, "value")}`
-                : "";
+            const tail = listenerTail({
+                addBody: `static_cast<void>(${change.add})`,
+                removeBody: `static_cast<void>(${change.remove})`,
+                engineCpp: surface ?? domEngine(spelling),
+                eventTypeValueCpp: `bbl::ir::Value(std::string(${cppStringLiteral(name)}))`,
+                methodName,
+                options,
+                dynamicOptions,
+                resolvedTarget,
+                removing,
+                spelling,
+            });
             return {
-                cpp: `[&](${resolvedTarget.param}const bbl::ir::Value listener${extraParam}) { ${body}; }(${resolvedTarget.arg}${spelling.convert(listener!, "value")}${extraArg})`,
+                cpp: `[&](${resolvedTarget.param}const bbl::ir::Value listener${tail.extraParam}) { ${tail.body}; }(${resolvedTarget.arg}${spelling.convert(listener!, "value")}${tail.extraArg})`,
                 held: "void",
             };
         };
@@ -7518,7 +7546,7 @@ export const IR_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
         (call, spelling) => {
             const [str] = plainArguments(call, spelling, 1, 1);
             return {
-                cpp: `bbl::ir::encode_uri_component(${spelling.string(str!)})`,
+                cpp: `bbl::js::encode_uri_component(${spelling.string(str!)})`,
                 held: "string",
             };
         },
@@ -7557,12 +7585,7 @@ export const IR_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
         "Date.prototype.toLocaleDateString",
         (call, spelling) => {
             const args = plainArguments(call, spelling, 0, 2);
-            const discard = args
-                .map(
-                    (a) =>
-                        `static_cast<void>(${spelling.convert(a, "value")}); `,
-                )
-                .join("");
+            const discard = discardedArgs(spelling, args, "; ");
             return {
                 cpp: `[&]() { ${discard}return bbl::ir::date_iso_string(${receiver(call, spelling, "value")}).substr(0, 10); }()`,
                 held: "string",
@@ -7573,14 +7596,11 @@ export const IR_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
         "Intl.DateTimeFormat",
         (call, spelling) => {
             const args = plainArguments(call, spelling, 0, 2);
-            const discard = args
-                .map(
-                    (a) =>
-                        `static_cast<void>(${spelling.convert(a, "value")}); `,
-                )
-                .join("");
+            const discard = discardedArgs(spelling, args, "; ");
             return {
-                cpp: `[&]() -> bbl::ir::Value { ${discard}static const bbl::ir::Shape& s = bbl::ir::Shape::literal({"format"}); return bbl::ir::make_object(s, {bbl::ir::Value(bbl::ir::Function(bbl::js::make_closure(std::tuple<>{}, [](auto&, bbl::ir::Value, bbl::js::Array<bbl::ir::Value> a) -> bbl::ir::Value { return bbl::ir::Value(a.empty() ? std::string("") : bbl::ir::to_string(a[0])); })))}); }()`,
+                cpp: discard
+                    ? `[&]() -> bbl::ir::Value { ${discard}return bbl::ir::intl_date_time_format(); }()`
+                    : "bbl::ir::intl_date_time_format()",
                 held: "value",
             };
         },
@@ -7631,11 +7651,11 @@ export const IR_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
         "requestIdleCallback",
         (call, spelling) => {
             const [cb, opts] = plainArguments(call, spelling, 1, 2);
-            const discard = opts
-                ? `static_cast<void>(${spelling.convert(opts, "value")}); `
-                : "";
+            const discard = discardedArgs(spelling, opts ? [opts] : [], "; ");
             return {
-                cpp: `[&]() -> double { ${discard}const auto fn = ${spelling.convert(cb!, "value")}; return bbl::ir::set_timer(bbl::ir::Value(bbl::ir::Function(bbl::js::make_closure(std::tuple{fn}, [](auto& env, bbl::ir::Value, bbl::js::Array<bbl::ir::Value>) -> bbl::ir::Value { static const bbl::ir::Shape& dl = bbl::ir::Shape::literal({"didTimeout", "timeRemaining"}); auto tr = bbl::ir::Value(bbl::ir::Function(bbl::js::make_closure(std::tuple<>{}, [](auto&, bbl::ir::Value, bbl::js::Array<bbl::ir::Value>) -> bbl::ir::Value { return bbl::ir::Value(16.0); }))); auto deadline = bbl::ir::make_object(dl, {bbl::ir::Value(false), tr}); if (std::get<0>(env).template is<bbl::ir::Function>()) static_cast<void>(bbl::ir::call(std::get<0>(env), bbl::ir::Value(), bbl::js::Array<bbl::ir::Value>{deadline})); return bbl::ir::Value(); }))), bbl::ir::Value(0.0), {}, false); }()`,
+                cpp: discard
+                    ? `[&]() -> double { ${discard}return bbl::ir::request_idle_callback(${spelling.convert(cb!, "value")}); }()`
+                    : `bbl::ir::request_idle_callback(${spelling.convert(cb!, "value")})`,
                 held: "number",
             };
         },

@@ -132,32 +132,21 @@ const targets = registry
           }))
     : positionals.map((path) => {
           const file = resolve(path);
-          if (isHostPagePath(file)) {
-              const pagePublicDir = sitePublicDir ?? publicDir;
-              const page = readHostPage({
-                  path: file,
-                  ...(siteRoot !== undefined ? { root: siteRoot } : {}),
-                  ...(pagePublicDir !== undefined
-                      ? { publicDir: pagePublicDir }
-                      : {}),
-              });
-              return {
-                  entry: relative(resolve(rootDir), file).replace(/\\/g, "/"),
-                  file: page.entry,
-                  options: () => ({
-                      ...hostPageCompileOptions(page),
-                      ...(publicDir !== undefined ? { publicDir } : {}),
-                      ...(publicUrl !== undefined ? { publicUrl } : {}),
-                      readAssetBytes: readAssetBytesSync,
-                  }),
-                  conditions: pinnedBuildConditions(),
-              };
-          }
+          const pagePublicDir = sitePublicDir ?? publicDir;
+          const page = isHostPagePath(file)
+              ? readHostPage({
+                    path: file,
+                    ...(siteRoot !== undefined ? { root: siteRoot } : {}),
+                    ...(pagePublicDir !== undefined
+                        ? { publicDir: pagePublicDir }
+                        : {}),
+                })
+              : undefined;
           return {
               entry: relative(resolve(rootDir), file).replace(/\\/g, "/"),
-              file,
+              file: page ? page.entry : file,
               options: () => ({
-                  fileName: file,
+                  ...(page ? hostPageCompileOptions(page) : { fileName: file }),
                   ...(publicDir !== undefined ? { publicDir } : {}),
                   ...(publicUrl !== undefined ? { publicUrl } : {}),
                   readAssetBytes: readAssetBytesSync,

@@ -1942,17 +1942,32 @@ private:
 template <typename... Args> using ProgramCallback = ProgramCallable<void(Args...)>;
 
 namespace detail {
-inline thread_local std::shared_ptr<bool> current_event_dispatch_active;
+inline thread_local std::uint64_t next_event_dispatch_generation = 0;
+inline thread_local std::vector<std::uint64_t> active_event_dispatch_generations;
+
+[[nodiscard]] inline bool event_dispatch_is_active(std::uint64_t generation) {
+    if (generation == 0)
+        return true;
+    for (auto it = active_event_dispatch_generations.rbegin();
+         it != active_event_dispatch_generations.rend(); ++it) {
+        if (*it == generation)
+            return true;
+    }
+    return false;
+}
+
 struct EventDispatchScope {
-    std::shared_ptr<bool> previous;
-    std::shared_ptr<bool> active;
-    EventDispatchScope()
-        : previous(std::move(current_event_dispatch_active)), active(std::make_shared<bool>(true)) {
-        current_event_dispatch_active = active;
+    std::uint64_t generation;
+    EventDispatchScope() : generation(++next_event_dispatch_generation) {
+        active_event_dispatch_generations.push_back(generation);
     }
     ~EventDispatchScope() {
-        *active = false;
-        current_event_dispatch_active = std::move(previous);
+        if (!active_event_dispatch_generations.empty() &&
+            active_event_dispatch_generations.back() == generation) {
+            active_event_dispatch_generations.pop_back();
+        } else {
+            std::erase(active_event_dispatch_generations, generation);
+        }
     }
 };
 inline bool (*abort_signal_hook)(const Value& signal, std::function<void()> on_abort) = nullptr;
@@ -2072,13 +2087,13 @@ template <typename Event, typename Convert>
  */
 template <typename Event>
 [[nodiscard]] Value event_method(const Event& event, void (*method)(const Event&)) {
-    auto active = detail::current_event_dispatch_active;
+    const std::uint64_t generation = detail::active_event_dispatch_generations.empty()
+                                         ? 0
+                                         : detail::active_event_dispatch_generations.back();
     return Value(Function(js::make_closure(
-        std::tuple<const Event*, void (*)(const Event&), std::shared_ptr<bool>>{&event, method,
-                                                                                std::move(active)},
+        std::tuple<const Event*, void (*)(const Event&), std::uint64_t>{&event, method, generation},
         [](auto& environment, Value, Array<Value>) -> Value {
-            const auto& guard = std::get<2>(environment);
-            if (!guard || *guard)
+            if (detail::event_dispatch_is_active(std::get<2>(environment)))
                 std::get<1>(environment)(*std::get<0>(environment));
             return Value();
         })));
@@ -2086,13 +2101,14 @@ template <typename Event>
 
 template <typename Event>
 [[nodiscard]] Value event_value_method(const Event& event, Value (*method)(const Event&)) {
-    auto active = detail::current_event_dispatch_active;
+    const std::uint64_t generation = detail::active_event_dispatch_generations.empty()
+                                         ? 0
+                                         : detail::active_event_dispatch_generations.back();
     return Value(Function(js::make_closure(
-        std::tuple<const Event*, Value (*)(const Event&), std::shared_ptr<bool>>{&event, method,
-                                                                                 std::move(active)},
+        std::tuple<const Event*, Value (*)(const Event&), std::uint64_t>{&event, method,
+                                                                         generation},
         [](auto& environment, Value, Array<Value>) -> Value {
-            const auto& guard = std::get<2>(environment);
-            if (!guard || *guard)
+            if (detail::event_dispatch_is_active(std::get<2>(environment)))
                 return std::get<1>(environment)(*std::get<0>(environment));
             return Value(Array<Value>{});
         })));
@@ -3067,8 +3083,9 @@ template <typename T>
     return T(values[js::array_index(index)]);
 }
 
-/** A native map's `map.get(key)`: none (NaN as a number) where absent. */
-template <typename K, typename V> V native_map_get(const js::Map<K, V>& map, const K& key) {
+namespace detail {
+template <typename V, typename Map, typename K>
+V native_map_get_impl(const Map& map, const K& key) {
     const auto found = map.get(key);
     // A reference's lookup is the reference, none where absent.
     if constexpr (std::is_same_v<std::remove_cvref_t<decltype(found)>, V>) {
@@ -3083,10 +3100,41 @@ template <typename K, typename V> V native_map_get(const js::Map<K, V>& map, con
     }
 }
 
-/** A native map's `map.get(key)` as a value: undefined where absent. */
-template <typename K, typename V> Value native_map_value(const js::Map<K, V>& map, const K& key) {
+template <typename V, typename Map, typename K>
+Value native_map_value_impl(const Map& map, const K& key) {
     const auto found = map.get(key);
     return found.has_value() ? box(V(*found)) : Value();
+}
+
+template <typename V, typename Map, typename K>
+[[nodiscard]] std::optional<V> native_map_find_impl(const Map& map, const K& key) {
+    if constexpr (std::is_same_v<std::remove_cvref_t<decltype(map.get(key))>, V>) {
+        if (!map.has(key))
+            return std::nullopt;
+        return map.get(key);
+    } else {
+        const auto found = map.get(key);
+        if (!found.has_value())
+            return std::nullopt;
+        return V(*found);
+    }
+}
+
+template <typename Map, typename K, typename V>
+Map native_map_set_impl(Map map, const K& key, V value) {
+    map.set(key, std::move(value));
+    return map;
+}
+} // namespace detail
+
+/** A native map's `map.get(key)`: none (NaN as a number) where absent. */
+template <typename K, typename V> V native_map_get(const js::Map<K, V>& map, const K& key) {
+    return detail::native_map_get_impl<V>(map, key);
+}
+
+/** A native map's `map.get(key)` as a value: undefined where absent. */
+template <typename K, typename V> Value native_map_value(const js::Map<K, V>& map, const K& key) {
+    return detail::native_map_value_impl<V>(map, key);
 }
 
 /**
@@ -3095,62 +3143,37 @@ template <typename K, typename V> Value native_map_value(const js::Map<K, V>& ma
  */
 template <typename K, typename V>
 [[nodiscard]] std::optional<V> native_map_find(const js::Map<K, V>& map, const K& key) {
-    if (!map.has(key))
-        return std::nullopt;
-    const auto found = map.get(key);
-    if constexpr (std::is_same_v<std::remove_cvref_t<decltype(found)>, V>)
-        return found;
-    else
-        return V(*found);
+    return detail::native_map_find_impl<V>(map, key);
 }
 
 /** A native map's `map.set(key, value)`: the map. */
 template <typename K, typename V>
 js::Map<K, V> native_map_set(js::Map<K, V> map, const K& key, V value) {
-    map.set(key, std::move(value));
-    return map;
+    return detail::native_map_set_impl(std::move(map), key, std::move(value));
 }
 
 /** A native weak map's `weakMap.get(key)`: none (NaN as a number) where absent. */
 template <typename V> V native_weak_map_get(const js::WeakMap<V>& map, const js::WeakKey& key) {
-    const auto found = map.get(key);
-    if constexpr (std::is_same_v<std::remove_cvref_t<decltype(found)>, V>) {
-        return found;
-    } else {
-        if (found.has_value())
-            return *found;
-        if constexpr (std::is_same_v<V, double>)
-            return std::numeric_limits<double>::quiet_NaN();
-        else
-            return V();
-    }
+    return detail::native_map_get_impl<V>(map, key);
 }
 
 /** A native weak map's `weakMap.get(key)` as a value: undefined where absent. */
 template <typename V>
 Value native_weak_map_value(const js::WeakMap<V>& map, const js::WeakKey& key) {
-    const auto found = map.get(key);
-    return found.has_value() ? box(V(*found)) : Value();
+    return detail::native_map_value_impl<V>(map, key);
 }
 
 /** A native weak map's `weakMap.get(key)` held as an optional: none where absent. */
 template <typename V>
 [[nodiscard]] std::optional<V> native_weak_map_find(const js::WeakMap<V>& map,
                                                     const js::WeakKey& key) {
-    if (!map.has(key))
-        return std::nullopt;
-    const auto found = map.get(key);
-    if constexpr (std::is_same_v<std::remove_cvref_t<decltype(found)>, V>)
-        return found;
-    else
-        return V(*found);
+    return detail::native_map_find_impl<V>(map, key);
 }
 
 /** A native weak map's `weakMap.set(key, value)`: the weak map. */
 template <typename V>
 js::WeakMap<V> native_weak_map_set(js::WeakMap<V> map, const js::WeakKey& key, V value) {
-    map.set(key, std::move(value));
-    return map;
+    return detail::native_map_set_impl(std::move(map), key, std::move(value));
 }
 
 namespace detail {
@@ -4270,13 +4293,10 @@ public:
             return step.done ? std::nullopt : std::optional<Value>(std::move(*step.value));
         }
         if (!custom_iterator_.is<Undefined>()) {
-            MethodCache next_cache;
-            const Value step = call_method(custom_iterator_, "next", next_cache, Array<Value>{});
-            PropertyCache done_cache;
-            if (truthy(get(step, "done", done_cache)))
+            const Value step = call_method(custom_iterator_, "next", next_cache_, Array<Value>{});
+            if (truthy(get(step, "done", done_cache_)))
                 return std::nullopt;
-            PropertyCache val_cache;
-            return get(step, "value", val_cache);
+            return get(step, "value", val_cache_);
         }
         return advance(*detail::internal_of<IteratorState>(iterator_));
     }
@@ -4286,6 +4306,9 @@ private:
     Value iterator_;
     Value custom_iterator_;
     std::optional<js::Iterator<Value>> generator_;
+    MethodCache next_cache_;
+    PropertyCache done_cache_;
+    PropertyCache val_cache_;
     bool done_ = false;
     int exceptions_ = std::uncaught_exceptions();
 };
@@ -4315,10 +4338,10 @@ namespace detail {
 [[nodiscard]] inline bool iterable(const Value& value) {
     if (const auto* collection = internal_of<Collection>(value))
         return !collection->weak();
-    if (value.is<ObjectRef>() && has_property(value, Value(std::string("@@iterator"))))
+    if (internal_of<IteratorState>(value) || internal_of<GeneratorState>(value) ||
+        typed_values(value) || value.is<Array<Value>>() || value.is<std::string>())
         return true;
-    return internal_of<IteratorState>(value) || internal_of<GeneratorState>(value) ||
-           typed_values(value) || value.is<Array<Value>>() || value.is<std::string>();
+    return value.is<ObjectRef>() && has_property(value, Value(std::string("@@iterator")));
 }
 } // namespace detail
 
@@ -4665,6 +4688,17 @@ js::TypedArray<T> native_typed_fill(js::TypedArray<T> values, double value, doub
     return values;
 }
 
+namespace detail {
+template <typename T, typename Read>
+void native_typed_set_from(js::TypedArray<T>& target, std::size_t size, double offset, Read read) {
+    const std::size_t start = js::array_index(offset);
+    if (start > target.size() || size > target.size() - start)
+        throw js::NamedError("RangeError", "offset is out of bounds");
+    for (std::size_t i = 0; i < size; ++i)
+        js::typed_array_write(target, static_cast<double>(start + i), read(i));
+}
+} // namespace detail
+
 /** `target.set(source, offset)` from another native typed array or numeric array into a native typed array. */
 template <typename T, typename U>
 void native_typed_set(js::TypedArray<T> target, const js::TypedArray<U>& source,
@@ -4673,31 +4707,22 @@ void native_typed_set(js::TypedArray<T> target, const js::TypedArray<U>& source,
         js::typed_array_set(target, source, offset);
         return;
     }
-    const std::size_t start = js::array_index(offset);
-    if (start > target.size() || source.size() > target.size() - start)
-        throw js::NamedError("RangeError", "offset is out of bounds");
-    for (std::size_t i = 0; i < source.size(); ++i)
-        js::typed_array_write(target, static_cast<double>(start + i),
-                              static_cast<double>(source.load(i)));
+    detail::native_typed_set_from(target, source.size(), offset, [&](std::size_t i) {
+        return static_cast<double>(source.load(i));
+    });
 }
 
 template <typename T>
 void native_typed_set(js::TypedArray<T> target, const js::Array<double>& source,
                       double offset = 0.0) {
-    const std::size_t start = js::array_index(offset);
-    if (start > target.size() || source.size() > target.size() - start)
-        throw js::NamedError("RangeError", "offset is out of bounds");
-    for (std::size_t i = 0; i < source.size(); ++i)
-        js::typed_array_write(target, static_cast<double>(start + i), source[i]);
+    detail::native_typed_set_from(target, source.size(), offset,
+                                  [&](std::size_t i) { return source[i]; });
 }
 
 template <typename T>
 void native_typed_set(js::TypedArray<T> target, const Array<Value>& source, double offset = 0.0) {
-    const std::size_t start = js::array_index(offset);
-    if (start > target.size() || source.size() > target.size() - start)
-        throw js::NamedError("RangeError", "offset is out of bounds");
-    for (std::size_t i = 0; i < source.size(); ++i)
-        js::typed_array_write(target, static_cast<double>(start + i), to_number(source[i]));
+    detail::native_typed_set_from(target, source.size(), offset,
+                                  [&](std::size_t i) { return to_number(source[i]); });
 }
 
 template <typename T>
@@ -5176,68 +5201,75 @@ inline void typed_set(const Value& typed, const Value& source, double offset = 0
         typed_numbers(typed, right ? "reduceRight" : "reduce"));
 }
 
+namespace detail {
+template <typename Step>
+void typed_each(const Value& typed, const char* name, const Value& callback, const Value& receiver,
+                Step step) {
+    std::visit(
+        [&](const auto& values) {
+            for (std::size_t index = 0; index < values.size(); ++index) {
+                const Value item(static_cast<double>(values.load(index)));
+                const Value outcome =
+                    call(callback, receiver,
+                         Array<Value>{item, Value(static_cast<double>(index)), typed});
+                if (!step(index, item, outcome))
+                    return;
+            }
+        },
+        typed_numbers(typed, name));
+}
+} // namespace detail
+
 /** `typed.some(callback, thisArg)` (`every` with `all`). */
 [[nodiscard]] inline bool typed_some(const Value& typed, const Value& callback, bool all = false,
                                      const Value& receiver = Value()) {
-    return std::visit(
-        [&](const auto& values) -> bool {
-            for (std::size_t index = 0; index < values.size(); ++index) {
-                const bool matched =
-                    truthy(call(callback, receiver,
-                                Array<Value>{Value(static_cast<double>(values.load(index))),
-                                             Value(static_cast<double>(index)), typed}));
-                if (matched != all)
-                    return !all;
-            }
-            return all;
-        },
-        typed_numbers(typed, all ? "every" : "some"));
+    bool result = all;
+    detail::typed_each(typed, all ? "every" : "some", callback, receiver,
+                       [&](std::size_t, const Value&, const Value& outcome) {
+                           if (truthy(outcome) != all) {
+                               result = !all;
+                               return false;
+                           }
+                           return true;
+                       });
+    return result;
 }
 
 /** `typed.forEach(callback, thisArg)`. */
 inline void typed_for_each(const Value& typed, const Value& callback,
                            const Value& receiver = Value()) {
-    std::visit(
-        [&](const auto& values) {
-            for (std::size_t index = 0; index < values.size(); ++index) {
-                static_cast<void>(call(callback, receiver,
-                                       Array<Value>{Value(static_cast<double>(values.load(index))),
-                                                    Value(static_cast<double>(index)), typed}));
-            }
-        },
-        typed_numbers(typed, "forEach"));
+    detail::typed_each(typed, "forEach", callback, receiver,
+                       [](std::size_t, const Value&, const Value&) { return true; });
 }
 
 /** `typed.find(callback, thisArg)`. */
 [[nodiscard]] inline Value typed_find(const Value& typed, const Value& callback,
                                       const Value& receiver = Value()) {
-    return std::visit(
-        [&](const auto& values) -> Value {
-            for (std::size_t index = 0; index < values.size(); ++index) {
-                const Value item(static_cast<double>(values.load(index)));
-                if (truthy(call(callback, receiver,
-                                Array<Value>{item, Value(static_cast<double>(index)), typed})))
-                    return item;
-            }
-            return Value();
-        },
-        typed_numbers(typed, "find"));
+    Value found;
+    detail::typed_each(typed, "find", callback, receiver,
+                       [&](std::size_t, const Value& item, const Value& outcome) {
+                           if (truthy(outcome)) {
+                               found = item;
+                               return false;
+                           }
+                           return true;
+                       });
+    return found;
 }
 
 /** `typed.findIndex(callback, thisArg)`. */
 [[nodiscard]] inline double typed_find_index(const Value& typed, const Value& callback,
                                              const Value& receiver = Value()) {
-    return std::visit(
-        [&](const auto& values) -> double {
-            for (std::size_t index = 0; index < values.size(); ++index) {
-                if (truthy(call(callback, receiver,
-                                Array<Value>{Value(static_cast<double>(values.load(index))),
-                                             Value(static_cast<double>(index)), typed})))
-                    return static_cast<double>(index);
-            }
-            return -1.0;
-        },
-        typed_numbers(typed, "findIndex"));
+    double found = -1.0;
+    detail::typed_each(typed, "findIndex", callback, receiver,
+                       [&](std::size_t index, const Value&, const Value& outcome) {
+                           if (truthy(outcome)) {
+                               found = static_cast<double>(index);
+                               return false;
+                           }
+                           return true;
+                       });
+    return found;
 }
 
 /** `typed.filter(callback, thisArg)`. */
@@ -6332,8 +6364,8 @@ namespace detail {
  * The elements a callback visits, bounded by the length the iteration
  * started with; a hole, and an index the array no longer has, are skipped.
  */
-template <typename Visit> void each_element(const Value& array, Visit visit) {
-    const auto values = readable_array_of(array);
+template <typename Visit>
+void each_element_in(const Value& array, const Array<Value>& values, Visit visit) {
     const std::size_t length = values.size();
     for (std::size_t index = 0; index < length; ++index) {
         if (index >= values.size() || values[index].is<Hole>())
@@ -6344,16 +6376,23 @@ template <typename Visit> void each_element(const Value& array, Visit visit) {
         visit(index, element, Array<Value>{element, Value(static_cast<double>(index)), array});
     }
 }
+
+template <typename Visit> void each_element(const Value& array, Visit visit) {
+    const auto values = readable_array_of(array);
+    each_element_in(array, values, std::move(visit));
+}
 } // namespace detail
 
 // The array and the callback are the call's arguments, held as they were passed:
 // the callback may reassign the bindings they were read from.
 /** `map`: the result has the array's length, a hole where the array has one. */
 [[nodiscard]] inline Value array_map(const Value array, const Value callback) {
-    Array<Value> result(detail::readable_array_of(array).size(), Value(Hole{}));
-    detail::each_element(array, [&](std::size_t index, const Value&, Array<Value> arguments) {
-        result[index] = call(callback, Value(), std::move(arguments));
-    });
+    const auto values = detail::readable_array_of(array);
+    Array<Value> result(values.size(), Value(Hole{}));
+    detail::each_element_in(array, values,
+                            [&](std::size_t index, const Value&, Array<Value> arguments) {
+                                result[index] = call(callback, Value(), std::move(arguments));
+                            });
     return Value(std::move(result));
 }
 
@@ -8042,9 +8081,8 @@ public:
         if (async_gen_)
             return async_gen_->next();
         if (!custom_iter_.is<Undefined>()) {
-            MethodCache next_cache;
             js::Promise<Value> step_p =
-                awaited(call_method(custom_iter_, "next", next_cache, Array<Value>{}));
+                awaited(call_method(custom_iter_, "next", next_cache_, Array<Value>{}));
             js::Promise<Result> result;
             result.adopt(step_p, [](const Value& step) -> Result {
                 PropertyCache done_cache, val_cache;
@@ -8068,6 +8106,7 @@ public:
 private:
     std::optional<js::AsyncIterator<Value>> async_gen_;
     Value custom_iter_;
+    MethodCache next_cache_;
     std::optional<Iteration> sync_iter_;
 };
 
@@ -8506,25 +8545,6 @@ inline Value typed_sort(const Value& receiver, const Value& compare_fn) {
     return receiver;
 }
 
-inline std::string encode_uri_component(const std::string& input) {
-    static constexpr char hex[] = "0123456789ABCDEF";
-    std::string out;
-    out.reserve(input.size());
-    for (unsigned char c : input) {
-        const bool safe = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
-                          (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '!' ||
-                          c == '~' || c == '*' || c == '\'' || c == '(' || c == ')';
-        if (safe) {
-            out.push_back(static_cast<char>(c));
-        } else {
-            out.push_back('%');
-            out.push_back(hex[(c >> 4) & 0xF]);
-            out.push_back(hex[c & 0xF]);
-        }
-    }
-    return out;
-}
-
 inline std::string base64_encode(const std::string& input) { return js::string_to_base64(input); }
 
 inline std::string base64_decode(const std::string& input) { return js::string_from_base64(input); }
@@ -8723,6 +8743,35 @@ inline void idb_cursor_continue(const Value& cur) {
                                     return Value();
                                 }),
         Value(0.0), {}, false));
+}
+
+/** `new Intl.DateTimeFormat(...)`: returns a formatter object with a `format(value)` method. */
+[[nodiscard]] inline Value intl_date_time_format() {
+    static const Shape& shape = Shape::literal({"format"});
+    return make_object(
+        shape, {Value(Function(
+                   js::make_closure(std::tuple<>{}, [](auto&, Value, Array<Value> args) -> Value {
+                       return Value(args.empty() ? std::string("") : to_string(args[0]));
+                   })))});
+}
+
+/** `requestIdleCallback(cb)`: schedules `cb` on a zero-delay timer with an `IdleDeadline`. */
+inline double request_idle_callback(const Value& cb) {
+    return set_timer(
+        Value(Function(js::make_closure(
+            std::tuple{cb},
+            [](auto& env, Value, Array<Value>) -> Value {
+                static const Shape& dl = Shape::literal({"didTimeout", "timeRemaining"});
+                auto tr = Value(Function(
+                    js::make_closure(std::tuple<>{}, [](auto&, Value, Array<Value>) -> Value {
+                        return Value(16.0);
+                    })));
+                auto deadline = make_object(dl, {Value(false), tr});
+                if (std::get<0>(env).template is<Function>())
+                    static_cast<void>(call(std::get<0>(env), Value(), Array<Value>{deadline}));
+                return Value();
+            }))),
+        Value(0.0), {}, false);
 }
 
 } // namespace bbl::ir

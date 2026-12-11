@@ -218,20 +218,20 @@ public:
                 edge(node);
                 return;
             }
-            const std::weak_ptr<const void> owner(value);
+        }
+        const std::weak_ptr<const void> owner(value);
+        if (payloads_) {
             if (auto* node = payloads_->find_by_owner(owner)) {
                 edge(node);
                 return;
             }
         } else if (!shared_.empty()) {
-            const std::weak_ptr<const void> owner(value);
             if (auto* node = gc::find_shared_node(shared_, owner)) {
                 edge(node);
                 return;
             }
         }
         if (discovery_) {
-            const std::weak_ptr<const void> owner(value);
             Trace trace = nullptr;
             if constexpr (!std::is_void_v<T> && requires { sizeof(T); })
                 trace = trace_value<T>;

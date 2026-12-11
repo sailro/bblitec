@@ -40,6 +40,30 @@ scene_node_name(Engine& engine, const SceneNodeHandle& node) {
  * A glTF punctual light or scene light handle's dynamic reads: scene-node keys
  * plus live light parameters (`range`, `intensity`, `position`, `diffuse`).
  */
+template <class Read, class Write, class Env>
+[[nodiscard]] Value live_vec3_value(Env base, Read, Write) {
+    static_assert(std::is_empty_v<Read> && std::is_empty_v<Write>);
+    Value out = make_literal();
+    constexpr std::array<const char*, 3> idx_keys{"0", "1", "2"};
+    constexpr std::array<const char*, 3> xyz_keys{"x", "y", "z"};
+    for (std::size_t axis = 0; axis < 3; ++axis) {
+        auto getter = Value(Function(js::make_closure(
+            std::pair<Env, std::size_t>{base, axis},
+            [](auto& env, Value, js::Array<Value>) -> Value {
+                return Value(Read{}(env.first, env.second));
+            })));
+        auto setter = Value(Function(js::make_closure(
+            std::pair<Env, std::size_t>{base, axis},
+            [](auto& env, Value, js::Array<Value> args) -> Value {
+                Write{}(env.first, env.second, to_number(argument(args, 0)));
+                return Value();
+            })));
+        define_accessor(out, idx_keys[axis], getter, setter);
+        define_accessor(out, xyz_keys[axis], getter, setter);
+    }
+    return out;
+}
+
 [[nodiscard]] BBLITE_IR_ENGINE_INLINE std::optional<Value>
 loaded_light_get(Engine& engine, LightHandle handle, std::string_view key) {
     const auto& rec = handle_at(engine.lights, handle);
@@ -48,37 +72,23 @@ loaded_light_get(Engine& engine, LightHandle handle, std::string_view key) {
     if (key == "intensity")
         return Value(rec.intensity);
     if (key == "position") {
-        Value out = make_literal();
-        const WeakEngine owner{engine};
-        constexpr std::array<const char*, 3> idx_keys{"0", "1", "2"};
-        constexpr std::array<const char*, 3> xyz_keys{"x", "y", "z"};
-        for (std::size_t axis = 0; axis < 3; ++axis) {
-            auto getter = Value(Function(js::make_closure(
-                std::tuple<WeakEngine, LightHandle, std::size_t>{owner, handle, axis},
-                [](auto& env, Value, js::Array<Value>) -> Value {
-                    const auto& [w, h, ax] = env;
-                    const auto& p = handle_at(w->lights, h).position;
-                    return Value(static_cast<double>(ax == 0 ? p.x : ax == 1 ? p.y : p.z));
-                })));
-            auto setter = Value(Function(js::make_closure(
-                std::tuple<WeakEngine, LightHandle, std::size_t>{owner, handle, axis},
-                [](auto& env, Value, js::Array<Value> args) -> Value {
-                    const auto& [w, h, ax] = env;
-                    auto& lr = handle_at(w->lights, h);
-                    const float v = static_cast<float>(to_number(argument(args, 0)));
-                    if (ax == 0)
-                        lr.position.x = v;
-                    else if (ax == 1)
-                        lr.position.y = v;
-                    else
-                        lr.position.z = v;
-                    lr.parameter_version += 1.0;
-                    return Value();
-                })));
-            define_accessor(out, idx_keys[axis], getter, setter);
-            define_accessor(out, xyz_keys[axis], getter, setter);
-        }
-        return out;
+        return live_vec3_value(
+            std::pair<WeakEngine, LightHandle>{WeakEngine{engine}, handle},
+            [](const auto& env, std::size_t ax) -> double {
+                const auto& p = handle_at(env.first->lights, env.second).position;
+                return static_cast<double>(ax == 0 ? p.x : ax == 1 ? p.y : p.z);
+            },
+            [](const auto& env, std::size_t ax, double value) {
+                auto& lr = handle_at(env.first->lights, env.second);
+                const float v = static_cast<float>(value);
+                if (ax == 0)
+                    lr.position.x = v;
+                else if (ax == 1)
+                    lr.position.y = v;
+                else
+                    lr.position.z = v;
+                lr.parameter_version += 1.0;
+            });
     }
     if (key == "diffuse")
         return make_array(
@@ -298,8 +308,12 @@ ui_element_get(Engine& engine, UiElementHandle ui, std::string_view key) {
         return Value(ui_has_attribute(ui_engine, ui, "hidden"));
     if (key == "readOnly")
         return Value(ui_has_attribute(ui_engine, ui, "readonly"));
+    if (key == "type") {
+        std::string t = ui_get_attribute(ui_engine, ui, "type");
+        return Value(t.empty() ? std::string("text") : std::move(t));
+    }
     if (key == "title" || key == "placeholder" || key == "src" || key == "href" || key == "alt" ||
-        key == "type" || key == "name")
+        key == "name")
         return Value(ui_get_attribute(ui_engine, ui, key));
     if (key == "ariaLabel")
         return Value(ui_get_attribute(ui_engine, ui, "aria-label"));
@@ -776,37 +790,22 @@ scene_node_get(const EngineObject& object, std::string_view key) {
                 return Value(rec.angle);
             if (key == "position" || key == "diffuse" || key == "direction") {
                 const int field = key == "position" ? 0 : (key == "diffuse" ? 1 : 2);
-                Value out = make_literal();
-                const WeakEngine owner{*engine};
-                const ClusteredLightHandle light = *clh;
-                constexpr std::array<const char*, 3> idx_keys{"0", "1", "2"};
-                constexpr std::array<const char*, 3> xyz_keys{"x", "y", "z"};
-                for (std::size_t axis = 0; axis < 3; ++axis) {
-                    auto getter = Value(Function(js::make_closure(
-                        std::tuple<WeakEngine, ClusteredLightHandle, int, std::size_t>{owner, light,
-                                                                                       field, axis},
-                        [](auto& env, Value, js::Array<Value>) -> Value {
-                            const auto& [w, h, fld, ax] = env;
-                            const auto& cl = clustered_light_at(*w, h);
-                            const auto& v =
-                                fld == 0 ? cl.position : (fld == 1 ? cl.diffuse : cl.direction);
-                            return Value(v[ax]);
-                        })));
-                    auto setter = Value(Function(js::make_closure(
-                        std::tuple<WeakEngine, ClusteredLightHandle, int, std::size_t>{owner, light,
-                                                                                       field, axis},
-                        [](auto& env, Value, js::Array<Value> args) -> Value {
-                            const auto& [w, h, fld, ax] = env;
-                            auto& cl = clustered_light_at(*w, h);
-                            auto& v =
-                                fld == 0 ? cl.position : (fld == 1 ? cl.diffuse : cl.direction);
-                            v[ax] = to_number(argument(args, 0));
-                            return Value();
-                        })));
-                    define_accessor(out, idx_keys[axis], getter, setter);
-                    define_accessor(out, xyz_keys[axis], getter, setter);
-                }
-                return out;
+                return live_vec3_value(
+                    std::tuple<WeakEngine, ClusteredLightHandle, int>{WeakEngine{*engine}, *clh,
+                                                                      field},
+                    [](const auto& env, std::size_t ax) -> double {
+                        const auto& [w, h, fld] = env;
+                        const auto& cl = clustered_light_at(*w, h);
+                        const auto& v =
+                            fld == 0 ? cl.position : (fld == 1 ? cl.diffuse : cl.direction);
+                        return v[ax];
+                    },
+                    [](const auto& env, std::size_t ax, double value) {
+                        const auto& [w, h, fld] = env;
+                        auto& cl = clustered_light_at(*w, h);
+                        auto& v = fld == 0 ? cl.position : (fld == 1 ? cl.diffuse : cl.direction);
+                        v[ax] = value;
+                    });
             }
             return std::nullopt;
         }
@@ -1255,28 +1254,8 @@ BBLITE_IR_ENGINE_INLINE bool scene_node_set(const EngineObject& object, std::str
             if (rec.provider_world && rec.provider_identity == identity)
                 return true;
             unlink();
-            rec.provider_world = [provider = value]() -> std::array<float, 16> {
-                PropertyCache wm_cache;
-                const Value wm = get(provider, "worldMatrix", wm_cache);
-                if (const auto* wm_obj = wm.get_if<ObjectRef>()) {
-                    if (const auto* typed = detail::typed_numbers_of((*wm_obj)->internal)) {
-                        std::array<float, 16> matrix{};
-                        for (std::size_t i = 0; i < 16; ++i)
-                            matrix[i] = static_cast<float>(
-                                to_number(detail::typed_element(*typed, static_cast<double>(i))));
-                        return matrix;
-                    }
-                }
-                std::array<float, 16> matrix{};
-                for (std::size_t i = 0; i < 16; ++i)
-                    matrix[i] =
-                        static_cast<float>(to_number(element(wm, Value(static_cast<double>(i)))));
-                return matrix;
-            };
-            rec.provider_version = [provider = value]() -> double {
-                PropertyCache ver_cache;
-                return to_number(get(provider, "worldMatrixVersion", ver_cache));
-            };
+            rec.provider_world = mesh_world_matrix_reader(value);
+            rec.provider_version = mesh_world_matrix_version_reader(value);
             rec.provider_identity = identity;
             rec.provider_seen_version.reset();
             rec.provider_world_snapshot.reset();

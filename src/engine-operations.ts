@@ -2599,6 +2599,15 @@ function optionalGeometryStreams(name: string): EngineArgument[] {
     }));
 }
 
+const PREPARED_MATERIAL_PREDICATE: EngineOperation = {
+    features: [],
+    parameters: [{ kind: "prepared", anywhere: true }],
+    required: 1,
+    spell: () => "",
+    value: true,
+    synchronous: true,
+};
+
 /** `resizeMeshGeometry` or, `shared`, `resizeSharedMeshGeometry`: every stream read at run time, an optional one possibly undefined. */
 function meshGeometryResize(shared: boolean): EngineOperation {
     const name = shared ? "resizeSharedMeshGeometry" : "resizeMeshGeometry";
@@ -8025,38 +8034,10 @@ export const ENGINE_OPERATIONS = operations({
         synchronous: true,
     },
     /** The family generation knows or checks at run time, the engine reach's answer. */
-    isPbrMaterial: {
-        features: [],
-        parameters: [{ kind: "prepared", anywhere: true }],
-        required: 1,
-        spell: () => "",
-        value: true,
-        synchronous: true,
-    },
-    isStandardMaterial: {
-        features: [],
-        parameters: [{ kind: "prepared", anywhere: true }],
-        required: 1,
-        spell: () => "",
-        value: true,
-        synchronous: true,
-    },
-    isShaderMaterial: {
-        features: [],
-        parameters: [{ kind: "prepared", anywhere: true }],
-        required: 1,
-        spell: () => "",
-        value: true,
-        synchronous: true,
-    },
-    isNodeMaterial: {
-        features: [],
-        parameters: [{ kind: "prepared", anywhere: true }],
-        required: 1,
-        spell: () => "",
-        value: true,
-        synchronous: true,
-    },
+    isPbrMaterial: PREPARED_MATERIAL_PREDICATE,
+    isStandardMaterial: PREPARED_MATERIAL_PREDICATE,
+    isShaderMaterial: PREPARED_MATERIAL_PREDICATE,
+    isNodeMaterial: PREPARED_MATERIAL_PREDICATE,
     resizeMeshGeometry: meshGeometryResize(false),
     resizeSharedMeshGeometry: meshGeometryResize(true),
     eulerXYZToQuatTuple: quaternionTupleOperation(false),

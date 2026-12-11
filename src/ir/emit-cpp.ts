@@ -1443,6 +1443,14 @@ class ProgramEmitter {
             return { decls, names };
         };
 
+        const resetNameFor = (
+            path: string,
+            localCaches: { readonly names: readonly string[] },
+        ): string | undefined =>
+            localCaches.names.length > 0
+                ? `reset_caches_${createHash("sha256").update(path).digest("hex").slice(0, 12)}`
+                : undefined;
+
         interface PlannedUnit {
             readonly source: string;
             readonly path: string;
@@ -1459,16 +1467,12 @@ class ProgramEmitter {
             for (const [partIndex, pieces] of parts.entries()) {
                 const path = uniquePath(stem, partIndex);
                 const localCaches = unitLocalCaches(pieces);
-                const resetName =
-                    localCaches.names.length > 0
-                        ? `reset_caches_${createHash("sha256").update(path).digest("hex").slice(0, 12)}`
-                        : undefined;
                 plannedUnits.push({
                     source,
                     path,
                     pieces,
                     localCaches,
-                    resetName,
+                    resetName: resetNameFor(path, localCaches),
                 });
             }
         }
@@ -1577,10 +1581,6 @@ class ProgramEmitter {
                     entryStepNames.push(stepName);
                     const path = uniquePath("sources/_entry", k);
                     const localCaches = unitLocalCaches(chunk);
-                    const resetName =
-                        localCaches.names.length > 0
-                            ? `reset_caches_${createHash("sha256").update(path).digest("hex").slice(0, 12)}`
-                            : undefined;
                     const wrappedPiece: UnitPiece = {
                         source: entryFile,
                         lines: [
@@ -1597,7 +1597,7 @@ class ProgramEmitter {
                         path,
                         pieces: [wrappedPiece],
                         localCaches,
-                        resetName,
+                        resetName: resetNameFor(path, localCaches),
                     });
                 }
             }
@@ -1613,6 +1613,9 @@ class ProgramEmitter {
         const unitResetNames = plannedUnits
             .map((u) => u.resetName)
             .filter((name): name is string => name !== undefined);
+        const entryLocalCacheStart = entryOutlined
+            ? this.caches.length
+            : entryCacheStart;
         const entryUnit = {
             source: entryFile,
             lines: this.wrapEntry(
@@ -1627,12 +1630,10 @@ class ProgramEmitter {
                         "reset_shared_caches();",
                         ...unitResetNames.map((name) => `${name}();`),
                     ],
-                    localCacheStart: entryOutlined
-                        ? this.caches.length
-                        : entryCacheStart,
+                    localCacheStart: entryLocalCacheStart,
                 },
             ),
-            cacheStart: entryOutlined ? this.caches.length : entryCacheStart,
+            cacheStart: entryLocalCacheStart,
             cacheEnd: this.caches.length,
         };
         // Re-scan caches that `entryDefinition` may have emitted inside shared definitions.
@@ -1865,11 +1866,10 @@ class ProgramEmitter {
                 else byName.set(name, [i]);
             }
         }
-        const identPattern = /[A-Za-z_]\w*/g;
         const declRefs: number[][] = declEntries.map((entryDecl) => {
             const out = new Set<number>();
-            for (const match of entryDecl.text.matchAll(identPattern)) {
-                const targets = byName.get(match[0]);
+            for (const ident of scanCode(entryDecl.text).identifiers) {
+                const targets = byName.get(ident);
                 if (!targets) continue;
                 for (const target of targets) out.add(target);
             }
@@ -1878,15 +1878,13 @@ class ProgramEmitter {
         const selectDecls = (lines: readonly string[]): string[] => {
             const selected = new Set<number>(alwaysSelected);
             const queue: number[] = [...alwaysSelected];
-            for (const line of lines) {
-                for (const match of line.matchAll(identPattern)) {
-                    const targets = byName.get(match[0]);
-                    if (!targets) continue;
-                    for (const target of targets) {
-                        if (!selected.has(target)) {
-                            selected.add(target);
-                            queue.push(target);
-                        }
+            for (const ident of scanCode(lines.join("\n")).identifiers) {
+                const targets = byName.get(ident);
+                if (!targets) continue;
+                for (const target of targets) {
+                    if (!selected.has(target)) {
+                        selected.add(target);
+                        queue.push(target);
                     }
                 }
             }
@@ -2755,9 +2753,21 @@ class ProgramEmitter {
         // `bindEffects`, one that runs code is bound before the call, in
         // source order with the tuples read lane by lane (`engineCall`).
         let spelledOnce: Spelled | undefined;
-        const spelledValue = (): Spelled => {
+        const spelledValue = (targetHeld?: Held): Spelled => {
             if (spelledOnce) return spelledOnce;
-            const spelled = this.spell(expression, scope);
+            const raw = this.spell(expression, scope);
+            const spelled =
+                targetHeld && raw.held !== targetHeld
+                    ? {
+                          cpp: this.convert(
+                              raw.cpp,
+                              raw.held,
+                              targetHeld,
+                              expression.node,
+                          ),
+                          held: targetHeld,
+                      }
+                    : raw;
             if (
                 !bindEffects ||
                 !bindings ||
@@ -3138,7 +3148,9 @@ class ProgramEmitter {
             ? this.natural(read_, "value", scope)
             : handle === "render-target"
               ? this.unconverted(expression, scope)
-              : spelledValue();
+              : spelledValue(
+                    handle === "ui-element" ? undefined : heldHandle(handle),
+                );
         const cpp = this.convert(
             spelled.cpp,
             spelled.held,
@@ -11584,16 +11596,13 @@ class ProgramEmitter {
                             engineObject === "light" &&
                             callee.name === "_bumpLightVersion"
                         ) {
-                            static_cast: {
-                                const receiver = object(
-                                    callee.receiver,
-                                    callee.optional,
-                                );
-                                statements.push(
-                                    `static_cast<void>(${receiver.cpp});`,
-                                );
-                                break static_cast;
-                            }
+                            const receiver = object(
+                                callee.receiver,
+                                callee.optional,
+                            );
+                            statements.push(
+                                `static_cast<void>(${receiver.cpp});`,
+                            );
                             return as({
                                 cpp: UNDEFINED_VALUE_CPP,
                                 held: "value",

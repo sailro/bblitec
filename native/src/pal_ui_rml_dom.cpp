@@ -839,26 +839,6 @@ void ui_set_inner_rml(Engine& engine, UiElementHandle element, std::string marku
 
 namespace {
 
-void append_utf8_codepoint(std::string& out, std::uint32_t cp) {
-    if (cp == 0 || cp > 0x10FFFFu)
-        return;
-    if (cp <= 0x7Fu) {
-        out.push_back(static_cast<char>(cp));
-    } else if (cp <= 0x7FFu) {
-        out.push_back(static_cast<char>(0xC0u | (cp >> 6)));
-        out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
-    } else if (cp <= 0xFFFFu) {
-        out.push_back(static_cast<char>(0xE0u | (cp >> 12)));
-        out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
-        out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
-    } else {
-        out.push_back(static_cast<char>(0xF0u | (cp >> 18)));
-        out.push_back(static_cast<char>(0x80u | ((cp >> 12) & 0x3Fu)));
-        out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
-        out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
-    }
-}
-
 std::string decode_html_entities(std::string_view input) {
     std::string out;
     out.reserve(input.size());
@@ -883,28 +863,8 @@ std::string decode_html_entities(std::string_view input) {
             out.push_back('"');
         } else if (ent == "apos") {
             out.push_back('\'');
-        } else if (ent == "nbsp") {
-            append_utf8_codepoint(out, 0x00A0u);
-        } else if (ent == "mdash") {
-            append_utf8_codepoint(out, 0x2014u);
-        } else if (ent == "ndash") {
-            append_utf8_codepoint(out, 0x2013u);
-        } else if (ent == "rsquo") {
-            append_utf8_codepoint(out, 0x2019u);
-        } else if (ent == "lsquo") {
-            append_utf8_codepoint(out, 0x2018u);
-        } else if (ent == "rdquo") {
-            append_utf8_codepoint(out, 0x201Du);
-        } else if (ent == "ldquo") {
-            append_utf8_codepoint(out, 0x201Cu);
-        } else if (ent == "copy") {
-            append_utf8_codepoint(out, 0x00A9u);
-        } else if (ent == "hellip") {
-            append_utf8_codepoint(out, 0x2026u);
-        } else if (ent == "times") {
-            append_utf8_codepoint(out, 0x00D7u);
-        } else if (ent == "middot") {
-            append_utf8_codepoint(out, 0x00B7u);
+        } else if (const std::string_view named = pal::ui_named_html_entity(ent); !named.empty()) {
+            out.append(named);
         } else if (ent.size() >= 2 && ent[0] == '#') {
             std::uint32_t cp = 0;
             bool ok = false;
@@ -931,8 +891,8 @@ std::string decode_html_entities(std::string_view input) {
                         ok = false;
                 }
             }
-            if (ok) {
-                append_utf8_codepoint(out, cp);
+            if (ok && cp > 0 && cp <= 0x10FFFFu) {
+                js::unicode_case::append_utf8(out, static_cast<char32_t>(cp));
             } else {
                 out.append(input.substr(i, semi - i + 1));
             }
@@ -958,15 +918,6 @@ bool is_retained_svg_tag(std::string_view tag) {
            tag == "textPath" || tag == "image";
 }
 
-std::string to_ascii_lower(std::string_view s) {
-    std::string out(s);
-    for (char& c : out) {
-        if (c >= 'A' && c <= 'Z')
-            c = static_cast<char>(c - 'A' + 'a');
-    }
-    return out;
-}
-
 } // namespace
 
 void ui_set_inner_html(Engine& engine, UiElementHandle element, std::string_view html) {
@@ -990,7 +941,7 @@ void ui_set_inner_html(Engine& engine, UiElementHandle element, std::string_view
     const auto& root_rec = ui_element(engine, element);
     std::vector<Frame> stack;
     stack.push_back(
-        {element, to_ascii_lower(root_rec.tag), root_rec.svg_namespace || root_rec.tag == "svg"});
+        {element, js::string_lower(root_rec.tag), root_rec.svg_namespace || root_rec.tag == "svg"});
 
     std::size_t pos = 0;
     const std::size_t n = html.size();
@@ -1020,7 +971,7 @@ void ui_set_inner_html(Engine& engine, UiElementHandle element, std::string_view
             while (!raw_close.empty() && (raw_close.back() == ' ' || raw_close.back() == '\t' ||
                                           raw_close.back() == '\n' || raw_close.back() == '\r'))
                 raw_close.remove_suffix(1);
-            const std::string close_tag = to_ascii_lower(raw_close);
+            const std::string close_tag = js::string_lower(std::string(raw_close));
             for (std::size_t k = stack.size(); k > 1; --k) {
                 if (stack[k - 1].lower_tag == close_tag) {
                     stack.resize(k - 1);
@@ -1044,7 +995,7 @@ void ui_set_inner_html(Engine& engine, UiElementHandle element, std::string_view
             continue;
         }
         const std::string_view raw_tag = html.substr(name_start, cur - name_start);
-        const std::string lower_tag = to_ascii_lower(raw_tag);
+        const std::string lower_tag = js::string_lower(std::string(raw_tag));
         const bool child_svg = stack.back().svg || lower_tag == "svg";
         std::string svg_tag = lower_tag == "textpath" ? std::string("textPath") : lower_tag;
         UiElementHandle child{};
@@ -1081,7 +1032,7 @@ void ui_set_inner_html(Engine& engine, UiElementHandle element, std::string_view
             }
             const std::string_view raw_attr = html.substr(a_start, cur - a_start);
             const std::string attr_name =
-                child_svg ? std::string(raw_attr) : to_ascii_lower(raw_attr);
+                child_svg ? std::string(raw_attr) : js::string_lower(std::string(raw_attr));
             std::string attr_val;
             while (cur < n && (html[cur] == ' ' || html[cur] == '\t' || html[cur] == '\n' ||
                                html[cur] == '\r'))

@@ -1221,6 +1221,36 @@ inline void write_camera_limits_value(const Value& limits, WriteFn&& write_fn) {
     write_fn(present, values);
 }
 
+namespace detail {
+[[nodiscard]] inline std::function<std::array<float, 16>()>
+mesh_world_matrix_reader(const Value& parent) {
+    return [provider = parent]() -> std::array<float, 16> {
+        PropertyCache wm_cache;
+        const Value wm = get(provider, "worldMatrix", wm_cache);
+        if (const auto* wm_obj = wm.get_if<ObjectRef>()) {
+            if (const auto* typed = detail::typed_numbers_of((*wm_obj)->internal)) {
+                std::array<float, 16> matrix{};
+                for (std::size_t i = 0; i < 16; ++i)
+                    matrix[i] = static_cast<float>(
+                        to_number(detail::typed_element(*typed, static_cast<double>(i))));
+                return matrix;
+            }
+        }
+        std::array<float, 16> matrix{};
+        for (std::size_t i = 0; i < 16; ++i)
+            matrix[i] = static_cast<float>(to_number(element(wm, Value(static_cast<double>(i)))));
+        return matrix;
+    };
+}
+
+[[nodiscard]] inline std::function<double()> mesh_world_matrix_version_reader(const Value& parent) {
+    return [provider = parent]() -> double {
+        PropertyCache ver_cache;
+        return to_number(get(provider, "worldMatrixVersion", ver_cache));
+    };
+}
+} // namespace detail
+
 inline void set_mesh_parent_value(Engine& engine, MeshHandle mesh, const Value& parent) {
     if (is_nullish(parent)) {
         set_mesh_parent(engine, mesh, MeshHandle{});
@@ -1245,30 +1275,8 @@ inline void set_mesh_parent_value(Engine& engine, MeshHandle mesh, const Value& 
         }
     }
     const void* identity = detail::remember_mesh_parent_provider(parent);
-    set_mesh_world_matrix_provider(
-        engine, mesh, identity,
-        [provider = parent]() -> std::array<float, 16> {
-            PropertyCache wm_cache;
-            const Value wm = get(provider, "worldMatrix", wm_cache);
-            if (const auto* wm_obj = wm.get_if<ObjectRef>()) {
-                if (const auto* typed = detail::typed_numbers_of((*wm_obj)->internal)) {
-                    std::array<float, 16> matrix{};
-                    for (std::size_t i = 0; i < 16; ++i)
-                        matrix[i] = static_cast<float>(
-                            to_number(detail::typed_element(*typed, static_cast<double>(i))));
-                    return matrix;
-                }
-            }
-            std::array<float, 16> matrix{};
-            for (std::size_t i = 0; i < 16; ++i)
-                matrix[i] =
-                    static_cast<float>(to_number(element(wm, Value(static_cast<double>(i)))));
-            return matrix;
-        },
-        [provider = parent]() -> double {
-            PropertyCache ver_cache;
-            return to_number(get(provider, "worldMatrixVersion", ver_cache));
-        });
+    set_mesh_world_matrix_provider(engine, mesh, identity, detail::mesh_world_matrix_reader(parent),
+                                   detail::mesh_world_matrix_version_reader(parent));
 }
 
 /** `AudioContext.prototype` exposing `setSinkId` when native audio is enabled. */

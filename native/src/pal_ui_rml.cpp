@@ -47,10 +47,9 @@ void UiSystemInterface::SetMouseCursor(const Rml::String& name) {
 
 void UiSystemInterface::JoinPath(Rml::String& translated_path, const Rml::String& document_path,
                                  const Rml::String& path) {
-    const std::string lower = js::string_lower(path);
-    if (lower.starts_with("data:") || lower.starts_with("http://") ||
-        lower.starts_with("https://") || lower.starts_with("bbl-mask://") ||
-        lower.starts_with("bbl-nearest://") || lower.starts_with("bbl-canvas://")) {
+    if (ascii_istarts_with(path, "data:") || ascii_istarts_with(path, "http://") ||
+        ascii_istarts_with(path, "https://") || ascii_istarts_with(path, "bbl-mask://") ||
+        ascii_istarts_with(path, "bbl-nearest://") || ascii_istarts_with(path, "bbl-canvas://")) {
         translated_path = path;
         return;
     }

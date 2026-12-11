@@ -407,8 +407,19 @@ export async function compileOfflineShaders(
     }
 
     const preparedDirectories: PreparedDirectory[] = [];
-    let hasError = false;
-    let firstError: unknown;
+    const failures: unknown[] = [];
+    const markFailed =
+        <Job extends { prepared: PreparedDirectory }>(
+            body: (job: Job) => Promise<void>,
+        ) =>
+        async (job: Job): Promise<void> => {
+            try {
+                await body(job);
+            } catch (error) {
+                job.prepared.failed = true;
+                throw error;
+            }
+        };
     const tintJobs: Array<{
         prepared: PreparedDirectory;
         name: string;
@@ -480,12 +491,12 @@ export async function compileOfflineShaders(
     }
 
     if (tintJobs.length > 0) {
-        await runConcurrently(
-            tintJobs,
-            concurrency,
-            ({ stage }) => stage.stem,
-            async ({ prepared, name, stage }) => {
-                try {
+        try {
+            await runConcurrently(
+                tintJobs,
+                concurrency,
+                ({ stage }) => stage.stem,
+                markFailed(async ({ prepared, name, stage }) => {
                     const { directory, tree } = prepared;
                     const source = join(directory, name);
                     const tool = requireTint();
@@ -668,15 +679,11 @@ export async function compileOfflineShaders(
                             pendingStages.delete(key);
                         }
                     }
-                } catch (error) {
-                    prepared.failed = true;
-                    if (!hasError) {
-                        hasError = true;
-                        firstError = error;
-                    }
-                }
-            },
-        );
+                }),
+            );
+        } catch (error) {
+            failures.push(error);
+        }
     }
 
     if (needsDxc && preparedDirectories.length > 0) {
@@ -688,12 +695,12 @@ export async function compileOfflineShaders(
                     .map((name) => ({ prepared, name })),
             );
         if (dxcJobs.length > 0) {
-            await runConcurrently(
-                dxcJobs,
-                concurrency,
-                ({ name }) => name,
-                async ({ prepared, name }) => {
-                    try {
+            try {
+                await runConcurrently(
+                    dxcJobs,
+                    concurrency,
+                    ({ name }) => name,
+                    markFailed(async ({ prepared, name }) => {
                         const { directory, stages, tree } = prepared;
                         const source = join(directory, name);
                         const stem = name.slice(0, -".hlsl".length);
@@ -769,15 +776,11 @@ export async function compileOfflineShaders(
                                 pendingDxil.delete(key);
                             }
                         }
-                    } catch (error) {
-                        prepared.failed = true;
-                        if (!hasError) {
-                            hasError = true;
-                            firstError = error;
-                        }
-                    }
-                },
-            );
+                    }),
+                );
+            } catch (error) {
+                failures.push(error);
+            }
         }
     }
 
@@ -822,7 +825,7 @@ export async function compileOfflineShaders(
         });
         result.directoriesCompiled++;
     }
-    if (hasError) throw firstError;
+    if (failures.length > 0) throw failures[0];
     return result;
 }
 

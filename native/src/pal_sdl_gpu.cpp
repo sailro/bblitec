@@ -409,7 +409,8 @@ void release(GpuState& state) {
         }
     }
     state.shader_task_pipelines.clear();
-    state.shader_variant_loaded.clear();
+    state.shader_variant_loaded.reset();
+    state.shader_variant_count = 0;
     state.shader_shadow_variants_reachable.clear();
     state.shader_base_vertex_buffers.clear();
     state.shader_base_attributes.clear();
@@ -423,14 +424,16 @@ void release(GpuState& state) {
 }
 
 void ensure_shader_variant(GpuState& state, std::uint32_t variant) {
-    if (!state.shader_materials_enabled || variant >= state.shader_variant_loaded.size())
+    if (!state.shader_materials_enabled || variant >= state.shader_variant_count)
+        return;
+    if (state.shader_variant_loaded[variant].load(std::memory_order_acquire))
         return;
     std::lock_guard lock(*state.shader_variant_mutex);
-    if (state.shader_variant_loaded[variant])
+    if (state.shader_variant_loaded[variant].load(std::memory_order_relaxed))
         return;
     const upstream::ShaderVariantInfo& info = upstream::shader_variant_info(variant);
     if (!info.draw_reachable) {
-        state.shader_variant_loaded[variant] = 1;
+        state.shader_variant_loaded[variant].store(1, std::memory_order_release);
         return;
     }
     const std::string vertex_name = std::string(info.name) + ".vert";
@@ -603,7 +606,7 @@ void ensure_shader_variant(GpuState& state, std::uint32_t variant) {
                 state.depth_only_fragment_shader.get()};
         }
     }
-    state.shader_variant_loaded[variant] = 1;
+    state.shader_variant_loaded[variant].store(1, std::memory_order_release);
 }
 #endif
 
@@ -1097,7 +1100,11 @@ public:
             state.shader_fragment_slots.resize(shader_variant_total);
             state.shader_vertex_texture_slots.resize(shader_variant_total);
             state.shader_fragment_texture_slots.resize(shader_variant_total);
-            state.shader_variant_loaded.assign(shader_variant_total, 0);
+            state.shader_variant_loaded =
+                std::make_unique<std::atomic<std::uint8_t>[]>(shader_variant_total);
+            for (std::uint32_t i = 0; i < shader_variant_total; ++i)
+                state.shader_variant_loaded[i].store(0, std::memory_order_relaxed);
+            state.shader_variant_count = shader_variant_total;
         }
         auto id_fragment_shader =
             !id_buffer_path.empty()
@@ -3932,51 +3939,41 @@ public:
                                 }
 #if BBLITE_DEPTH_RESOLVE_TASK
                                 else {
-                                    FrameTaskRecord depth_task{};
-                                    depth_task.kind = FrameTaskKind::depth_resolve;
-                                    depth_task.depth_resolve.name = resolve.name + "-depth";
-                                    depth_task.depth_resolve.named = true;
-                                    depth_task.depth_resolve.source = resolve.source_texture;
-                                    depth_task.depth_resolve.target = resolve.depth_target;
+                                    const FrameTaskRecord depth_task =
+                                        pal::FrameOptions::depth_resolve_task_of(resolve);
                                     encode_depth_resolve(state, engine, command, depth_task);
                                 }
 #endif
                             }
                             continue;
                         }
+#if BBLITE_RENDERER_TRANSMISSION || BBLITE_RENDERER_VOLUMETRIC_FOG
+                        const auto present_processed_color = [&](SDL_GPUTexture* linear_color) {
+                            create_processed_color(state, swapchain_format, width, height);
+                            auto present_timing = sdl_timed_pass(command, timing_sequence.pass());
+                            encode_sdl_image_processing(state, command, graph_scene, linear_color);
+                            present_timing.run();
+                            capture_texture = state.processed_color;
+                            SDL_GPUBlitInfo present_blit{};
+                            present_blit.source =
+                                SDL_GPUBlitRegion{state.processed_color, 0, 0, 0, 0, width, height};
+                            present_blit.destination =
+                                SDL_GPUBlitRegion{swapchain, 0, 0, 0, 0, width, height};
+                            present_blit.load_op = SDL_GPU_LOADOP_DONT_CARE;
+                            present_blit.flip_mode = SDL_FLIP_NONE;
+                            present_blit.filter = SDL_GPU_FILTER_NEAREST;
+                            SDL_BlitGPUTexture(command, &present_blit);
+                        };
+#endif
                         if (task.kind == FrameTaskKind::linear_image_processing) {
 #if BBLITE_RENDERER_TRANSMISSION || BBLITE_RENDERER_VOLUMETRIC_FOG
                             const RenderTargetHandle linear_handle =
-                                graph_scene.state->linear_scene_tasks &&
-                                        graph_scene.state->linear_scene_tasks->source.value !=
-                                            invalid_handle
-                                    ? graph_scene.state->linear_scene_tasks->source
-                                    : (graph_scene.state->default_render_task_handle.value !=
-                                               invalid_handle
-                                           ? handle_at(
-                                                 engine.frame_tasks,
-                                                 graph_scene.state->default_render_task_handle)
-                                                 .render.target
-                                           : RenderTargetHandle{});
+                                pal::FrameOptions::linear_image_processing_source(engine,
+                                                                                  graph_scene);
                             if (linear_handle.value != invalid_handle) {
                                 const GpuRenderTarget& linear_source = pal::resolve_gpu_target(
                                     engine, state.render_targets, linear_handle, target_user);
-                                create_processed_color(state, swapchain_format, width, height);
-                                auto present_timing =
-                                    sdl_timed_pass(command, timing_sequence.pass());
-                                encode_sdl_image_processing(state, command, graph_scene,
-                                                            linear_source.color);
-                                present_timing.run();
-                                capture_texture = state.processed_color;
-                                SDL_GPUBlitInfo present_blit{};
-                                present_blit.source = SDL_GPUBlitRegion{
-                                    state.processed_color, 0, 0, 0, 0, width, height};
-                                present_blit.destination =
-                                    SDL_GPUBlitRegion{swapchain, 0, 0, 0, 0, width, height};
-                                present_blit.load_op = SDL_GPU_LOADOP_DONT_CARE;
-                                present_blit.flip_mode = SDL_FLIP_NONE;
-                                present_blit.filter = SDL_GPU_FILTER_NEAREST;
-                                SDL_BlitGPUTexture(command, &present_blit);
+                                present_processed_color(linear_source.color);
                                 continue;
                             }
 #endif
@@ -4008,21 +4005,7 @@ public:
                             const GpuRenderTarget& linear_source =
                                 pal::resolve_gpu_target(engine, state.render_targets,
                                                         default_task.render.target, target_user);
-                            create_processed_color(state, swapchain_format, width, height);
-                            auto present_timing = sdl_timed_pass(command, timing_sequence.pass());
-                            encode_sdl_image_processing(state, command, graph_scene,
-                                                        linear_source.color);
-                            present_timing.run();
-                            capture_texture = state.processed_color;
-                            SDL_GPUBlitInfo present_blit{};
-                            present_blit.source =
-                                SDL_GPUBlitRegion{state.processed_color, 0, 0, 0, 0, width, height};
-                            present_blit.destination =
-                                SDL_GPUBlitRegion{swapchain, 0, 0, 0, 0, width, height};
-                            present_blit.load_op = SDL_GPU_LOADOP_DONT_CARE;
-                            present_blit.flip_mode = SDL_FLIP_NONE;
-                            present_blit.filter = SDL_GPU_FILTER_NEAREST;
-                            SDL_BlitGPUTexture(command, &present_blit);
+                            present_processed_color(linear_source.color);
                             continue;
                         }
 #endif

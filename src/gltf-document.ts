@@ -168,9 +168,11 @@ export function glbEmbeddedImages(bytes: Uint8Array): readonly {
         binHeader + 8 + binLength > bytes.length
     )
         return [];
-    const jsonText = new TextDecoder()
-        .decode(bytes.subarray(20, 20 + jsonLength))
-        .replace(/[\0 ]+$/g, "");
+    const rawJson = glbJsonText(
+        Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength),
+    );
+    if (rawJson === undefined) return [];
+    const jsonText = rawJson.replace(/[\0 ]+$/g, "");
     let document: JsonObject | undefined;
     try {
         document = asObject(JSON.parse(jsonText));

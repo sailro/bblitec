@@ -17,10 +17,10 @@ UiRenderRecorder::~UiRenderRecorder() {
         static_cast<void>(key);
         ReleaseTexture(cached.handle);
     }
-    for (const auto& [key, handle] : cached_gradient_textures) {
+    for (const auto& [key, entry] : cached_gradient_textures) {
         static_cast<void>(key);
-        if (handle)
-            ReleaseTexture(handle);
+        if (entry.texture)
+            ReleaseTexture(entry.texture);
     }
     cached_gradient_textures.clear();
 }
@@ -574,12 +574,25 @@ Rml::TextureHandle UiRenderRecorder::LoadTexture(Rml::Vector2i& texture_dimensio
     }
     std::vector<Rml::byte> encoded;
     Rml::String extension;
-    const std::string lower_source = js::string_lower(resolved_source);
-    if (const std::size_t data_pos = lower_source.find("data:"); data_pos != std::string::npos) {
-        const std::size_t comma = resolved_source.find(',', data_pos + 5);
-        if (comma == std::string::npos)
+    const std::string_view source_view(resolved_source);
+    std::size_t data_pos = std::string_view::npos;
+    if (ascii_istarts_with(source_view, "data:")) {
+        data_pos = 0;
+    } else {
+        for (std::size_t i = 0; i + 5 <= source_view.size(); ++i) {
+            if ((source_view[i] == 'd' || source_view[i] == 'D') &&
+                ascii_istarts_with(source_view.substr(i), "data:")) {
+                data_pos = i;
+                break;
+            }
+        }
+    }
+    if (data_pos != std::string_view::npos) {
+        const std::size_t comma = source_view.find(',', data_pos + 5);
+        if (comma == std::string_view::npos)
             return {};
-        const std::string meta = lower_source.substr(data_pos + 5, comma - (data_pos + 5));
+        const std::string meta =
+            js::string_lower(std::string(source_view.substr(data_pos + 5, comma - (data_pos + 5))));
         if (!meta.ends_with(";base64"))
             return {};
         const std::string_view mime(meta.data(), meta.size() - 7);
@@ -596,7 +609,7 @@ Rml::TextureHandle UiRenderRecorder::LoadTexture(Rml::Vector2i& texture_dimensio
         else
             return {};
         try {
-            encoded = js::base64_to_bytes(std::string_view(resolved_source).substr(comma + 1));
+            encoded = js::base64_to_bytes(source_view.substr(comma + 1));
         } catch (const js::NamedError&) {
             return {};
         }
@@ -854,30 +867,37 @@ void UiRenderRecorder::RenderShader(Rml::CompiledShaderHandle shader_handle,
 
     if (!shader.texture || shader.minimum != minimum || shader.extent != extent ||
         shader.dimensions.x != int(width) || shader.dimensions.y != int(height)) {
+        release_gradient_texture(shader);
+        const bool cacheable = static_cast<std::uint64_t>(width) * height <= 65536u;
         std::string cache_key;
-        const auto append_bytes = [&cache_key](const auto& val) {
-            cache_key.append(reinterpret_cast<const char*>(&val), sizeof(val));
-        };
-        const int fn = static_cast<int>(shader.function);
-        append_bytes(fn);
-        append_bytes(shader.repeating);
-        append_bytes(shader.p);
-        append_bytes(shader.v);
-        append_bytes(minimum);
-        append_bytes(extent);
-        append_bytes(width);
-        append_bytes(height);
-        for (const GradientStop& stop : shader.stops) {
-            append_bytes(stop.position);
-            append_bytes(stop.color);
+        if (cacheable) {
+            const auto append_bytes = [&cache_key](const auto& val) {
+                cache_key.append(reinterpret_cast<const char*>(&val), sizeof(val));
+            };
+            const int fn = static_cast<int>(shader.function);
+            append_bytes(fn);
+            append_bytes(shader.repeating);
+            append_bytes(shader.p);
+            append_bytes(shader.v);
+            append_bytes(minimum);
+            append_bytes(extent);
+            append_bytes(width);
+            append_bytes(height);
+            for (const GradientStop& stop : shader.stops) {
+                append_bytes(stop.position);
+                append_bytes(stop.color);
+            }
         }
-        if (shader.texture && !shader.texture_cached)
-            ReleaseTexture(shader.texture);
-        if (const auto found = cached_gradient_textures.find(cache_key);
-            found != cached_gradient_textures.end()) {
-            shader.texture = found->second;
-            shader.texture_cached = true;
-        } else {
+        if (cacheable) {
+            if (const auto found = cached_gradient_textures.find(cache_key);
+                found != cached_gradient_textures.end()) {
+                shader.texture = found->second.texture;
+                shader.texture_cached = true;
+                shader.cache_key = std::move(cache_key);
+                ++found->second.ref_count;
+            }
+        }
+        if (!shader.texture) {
             const UiCpuProfile::Timer timer(cpu, cpu.sample.gradient_ms);
             if (cpu.enabled)
                 ++cpu.sample.gradients;
@@ -899,11 +919,26 @@ void UiRenderRecorder::RenderShader(Rml::CompiledShaderHandle shader_handle,
             }
             shader.texture = GenerateTexture(
                 pixels, Rml::Vector2i{static_cast<int>(width), static_cast<int>(height)});
-            if (cached_gradient_textures.size() < 128 && width * height <= 65536) {
-                cached_gradient_textures.emplace(std::move(cache_key), shader.texture);
+            if (cacheable && cached_gradient_textures.size() >= 128) {
+                for (auto it = cached_gradient_textures.begin();
+                     it != cached_gradient_textures.end();) {
+                    if (it->second.ref_count == 0) {
+                        if (it->second.texture)
+                            ReleaseTexture(it->second.texture);
+                        it = cached_gradient_textures.erase(it);
+                    } else {
+                        ++it;
+                    }
+                }
+            }
+            if (cacheable && cached_gradient_textures.size() < 128) {
+                cached_gradient_textures.emplace(cache_key,
+                                                 CachedGradientTexture{shader.texture, 1});
+                shader.cache_key = std::move(cache_key);
                 shader.texture_cached = true;
             } else {
                 shader.texture_cached = false;
+                shader.cache_key.clear();
             }
         }
         shader.minimum = minimum;
@@ -921,12 +956,32 @@ void UiRenderRecorder::RenderShader(Rml::CompiledShaderHandle shader_handle,
                    shader.texture);
 }
 
+void UiRenderRecorder::release_gradient_texture(GradientShader& shader) {
+    if (!shader.texture)
+        return;
+    if (shader.texture_cached) {
+        if (const auto found = cached_gradient_textures.find(shader.cache_key);
+            found != cached_gradient_textures.end() && found->second.ref_count > 0) {
+            --found->second.ref_count;
+            if (found->second.ref_count == 0 && cached_gradient_textures.size() > 64) {
+                if (found->second.texture)
+                    ReleaseTexture(found->second.texture);
+                cached_gradient_textures.erase(found);
+            }
+        }
+        shader.cache_key.clear();
+        shader.texture_cached = false;
+    } else {
+        ReleaseTexture(shader.texture);
+    }
+    shader.texture = {};
+}
+
 void UiRenderRecorder::ReleaseShader(Rml::CompiledShaderHandle shader_handle) {
     auto* shader = reinterpret_cast<GradientShader*>(shader_handle);
     if (!shader)
         return;
-    if (shader->texture && !shader->texture_cached)
-        ReleaseTexture(shader->texture);
+    release_gradient_texture(*shader);
     delete shader;
 }
 

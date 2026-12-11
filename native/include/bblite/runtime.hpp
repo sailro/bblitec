@@ -11103,15 +11103,6 @@ inline std::uint32_t render_target_sample_count(double samples) {
         throw std::runtime_error("A render target's sample count is 1 or 4.");
     return static_cast<std::uint32_t>(samples);
 }
-/**
- * `ownsTargetTexture`: the pin's copy task rebuilds its target at every
- * frame-graph build. A surface-sized target is reallocated at each resize,
- * which is that rebuild; a fixed-size target's rebuild would clear it, which
- * is not represented.
- */
-inline CopyTaskOptions copy_task_owning_target(const Engine&, CopyTaskOptions options, bool) {
-    return options;
-}
 TaskHandle create_post_process_task(Engine& engine, PostProcessTaskOptions options);
 void update_post_process_uniforms(Engine& engine, TaskHandle task);
 /**

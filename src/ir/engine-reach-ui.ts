@@ -2,8 +2,7 @@
  * DOM/UI markup lowering, host-page binding, and URL/fetch helpers for
  * engine reach (`src/ir/engine-reach.ts`).
  */
-import { readdirSync } from "node:fs";
-import { join, relative, resolve as resolvePath, sep } from "node:path";
+import { relative, resolve as resolvePath, sep } from "node:path";
 import ts from "typescript";
 import { resolveBundledAsset } from "../compiler/assets.js";
 import { packagedFiles } from "../compiler/asset-url-domain.js";
@@ -23,6 +22,7 @@ import {
 } from "../compiler/host-ui.js";
 import { RuntimeSearchParamsRequired } from "../compiler/search-params.js";
 import {
+    listFiles,
     packagedDirectory,
     packagedFetchCandidate,
     packagedResponseEntries,
@@ -683,15 +683,18 @@ function reachInnerMarkup(
                     });
                     return;
                 }
-                if (
-                    needsRetainedTree ||
-                    (location.realm && !flat && knownMarkup === undefined)
-                ) {
+                const spellRuntime = () => {
                     reachRuntimeInnerHtmlFeatures(store);
                     storeSpellings.set(store, {
                         kind: STORE_SPELLING_KIND.runtimeInnerHtml,
                     });
                     if (owner) authored.add(owner);
+                };
+                if (
+                    needsRetainedTree ||
+                    (location.realm && !flat && knownMarkup === undefined)
+                ) {
+                    spellRuntime();
                     return;
                 }
                 if (flat && !createsFormControls(flat.source)) {
@@ -716,11 +719,7 @@ function reachInnerMarkup(
                     return;
                 }
                 if (flat && location.realm) {
-                    reachRuntimeInnerHtmlFeatures(store);
-                    storeSpellings.set(store, {
-                        kind: STORE_SPELLING_KIND.runtimeInnerHtml,
-                    });
-                    if (owner) authored.add(owner);
+                    spellRuntime();
                     return;
                 }
                 const markup =
@@ -1285,31 +1284,7 @@ const publicDirUrlCache = new WeakMap<
     Map<"texture" | "gltf" | "env" | "fetch", readonly string[] | undefined>
 >();
 
-/**
- * In a realm program with `--public-dir` configured, the closed set of
- * packaged public-directory URLs matching `kind` (`"texture"`, `"gltf"`, or
- * `"fetch"`). Returns undefined when no public directory is configured.
- */
-/** Recursively list all files under `rootDir` (sorted for deterministic output). */
-function listPublicDirFiles(rootDir: string): string[] {
-    const found: string[] = [];
-    const stack: string[] = [rootDir];
-    while (stack.length > 0) {
-        const dir = stack.pop()!;
-        let entries;
-        try {
-            entries = readdirSync(dir, { withFileTypes: true });
-        } catch {
-            continue;
-        }
-        for (const entry of entries) {
-            const full = join(dir, entry.name);
-            if (entry.isDirectory()) stack.push(full);
-            else if (entry.isFile()) found.push(full);
-        }
-    }
-    return found.sort();
-}
+const publicDirFilesCache = new WeakMap<ReachState, readonly string[]>();
 
 export function publicDirUrls(
     state: ReachState,
@@ -1334,7 +1309,16 @@ export function publicDirUrls(
                 ? (source: string) => /\.env$/i.test(source)
                 : () => true;
     const root = resolvePath(state.options.publicDir);
-    const urls = listPublicDirFiles(root)
+    let files = publicDirFilesCache.get(state);
+    if (!files) {
+        try {
+            files = listFiles(root);
+        } catch {
+            files = [];
+        }
+        publicDirFilesCache.set(state, files);
+    }
+    const urls = files
         .filter(accepts)
         .map((file) => `/${relative(root, file).split(sep).join("/")}`);
     const result = urls.length > 0 ? urls : undefined;

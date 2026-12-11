@@ -5,20 +5,21 @@
  * function, so C++ emission never places `co_await` inside an inline lambda.
  */
 import ts from "typescript";
-import type {
-    IrArgument,
-    IrBlock,
-    IrCallee,
-    IrExpression,
-    IrLocal,
-    IrPlace,
-    IrProgram,
-    IrStatement,
+import {
+    freshLocalId,
+    type IrArgument,
+    type IrBlock,
+    type IrCallee,
+    type IrExpression,
+    type IrLocal,
+    type IrPlace,
+    type IrProgram,
+    type IrStatement,
 } from "./model.js";
 import { walker } from "./walk.js";
 
 /** Whether `expression` contains an `await` outside nested closures. */
-function containsAwait(expression: IrExpression): boolean {
+export function containsAwait(expression: IrExpression): boolean {
     let found = false;
     walker((each) => {
         if (each.kind === "await") found = true;
@@ -35,14 +36,7 @@ export function hoistNestedAwaits(
     program: IrProgram,
     checker: ts.TypeChecker,
 ): void {
-    let nextId =
-        Math.max(
-            0,
-            ...program.functions.flatMap((fn) => [
-                ...fn.locals.map((local) => local.id),
-                ...fn.parameters.map((parameter) => parameter.local.id),
-            ]),
-        ) + 1;
+    let nextId = freshLocalId(program);
 
     for (const fn of program.functions) {
         if (!fn.async) continue;
@@ -94,21 +88,49 @@ export function hoistNestedAwaits(
             return ref(temp, lowered.node);
         };
 
+        const assignTemp = (
+            temp: IrLocal,
+            value: IrExpression,
+            node: ts.Node,
+            type: ts.Type,
+        ): IrStatement => ({
+            kind: "expression",
+            value: {
+                kind: "assign",
+                target: { kind: "local", local: temp },
+                value,
+                node,
+                type,
+            },
+        });
+
+        const hoistThrough = <T>(
+            items: readonly T[],
+            has: (item: T) => boolean,
+            hoist: (item: T) => T,
+        ): readonly T[] | undefined => {
+            let lastAwait = -1;
+            for (let i = 0; i < items.length; i++) {
+                if (has(items[i]!)) lastAwait = i;
+            }
+            if (lastAwait < 0) return undefined;
+            return items.map((item, i) =>
+                i <= lastAwait ? hoist(item) : item,
+            );
+        };
+
         const lowerArgs = (
             args: readonly IrArgument[],
             out: IrStatement[],
-        ): readonly IrArgument[] => {
-            let lastAwait = -1;
-            for (let i = 0; i < args.length; i++) {
-                if (containsAwait(args[i]!.value)) lastAwait = i;
-            }
-            if (lastAwait < 0) return args;
-            return args.map((arg, i) =>
-                i <= lastAwait
-                    ? { spread: arg.spread, value: hoistValue(arg.value, out) }
-                    : arg,
-            );
-        };
+        ): readonly IrArgument[] =>
+            hoistThrough(
+                args,
+                (arg) => containsAwait(arg.value),
+                (arg) => ({
+                    spread: arg.spread,
+                    value: hoistValue(arg.value, out),
+                }),
+            ) ?? args;
 
         const lowerCallee = (
             callee: IrCallee,
@@ -205,16 +227,9 @@ export function hoistNestedAwaits(
                                 };
                     const branchStmts: IrStatement[] = [];
                     const rightVal = lowerExpr(expr.right, branchStmts, false);
-                    branchStmts.push({
-                        kind: "expression",
-                        value: {
-                            kind: "assign",
-                            target: { kind: "local", local: temp },
-                            value: rightVal,
-                            node: expr.node,
-                            type: expr.type,
-                        },
-                    });
+                    branchStmts.push(
+                        assignTemp(temp, rightVal, expr.node, expr.type),
+                    );
                     out.push({
                         kind: "if",
                         test,
@@ -237,28 +252,14 @@ export function hoistNestedAwaits(
                     });
                     const thenStmts: IrStatement[] = [];
                     const thenVal = lowerExpr(expr.then, thenStmts, false);
-                    thenStmts.push({
-                        kind: "expression",
-                        value: {
-                            kind: "assign",
-                            target: { kind: "local", local: temp },
-                            value: thenVal,
-                            node: expr.node,
-                            type: expr.type,
-                        },
-                    });
+                    thenStmts.push(
+                        assignTemp(temp, thenVal, expr.node, expr.type),
+                    );
                     const elseStmts: IrStatement[] = [];
                     const elseVal = lowerExpr(expr.otherwise, elseStmts, false);
-                    elseStmts.push({
-                        kind: "expression",
-                        value: {
-                            kind: "assign",
-                            target: { kind: "local", local: temp },
-                            value: elseVal,
-                            node: expr.node,
-                            type: expr.type,
-                        },
-                    });
+                    elseStmts.push(
+                        assignTemp(temp, elseVal, expr.node, expr.type),
+                    );
                     out.push({
                         kind: "if",
                         test,
@@ -346,55 +347,34 @@ export function hoistNestedAwaits(
                     };
                 }
                 case "array": {
-                    let lastAwait = -1;
-                    for (let i = 0; i < expr.elements.length; i++) {
-                        if (containsAwait(expr.elements[i]!.value))
-                            lastAwait = i;
-                    }
-                    if (lastAwait < 0) return expr;
-                    return {
-                        ...expr,
-                        elements: expr.elements.map((el, i) =>
-                            i <= lastAwait
-                                ? {
-                                      spread: el.spread,
-                                      value: hoistValue(el.value, out),
-                                  }
-                                : el,
-                        ),
-                    };
+                    const elements = hoistThrough(
+                        expr.elements,
+                        (el) => containsAwait(el.value),
+                        (el) => ({
+                            spread: el.spread,
+                            value: hoistValue(el.value, out),
+                        }),
+                    );
+                    return elements ? { ...expr, elements } : expr;
                 }
                 case "object": {
-                    let lastAwait = -1;
-                    for (let i = 0; i < expr.fields.length; i++) {
-                        if (containsAwait(expr.fields[i]!)) lastAwait = i;
-                    }
-                    if (lastAwait < 0) return expr;
-                    return {
-                        ...expr,
-                        fields: expr.fields.map((f, i) =>
-                            i <= lastAwait ? hoistValue(f, out) : f,
-                        ),
-                    };
+                    const fields = hoistThrough(
+                        expr.fields,
+                        containsAwait,
+                        (f) => hoistValue(f, out),
+                    );
+                    return fields ? { ...expr, fields } : expr;
                 }
                 case "object-members": {
-                    let lastAwait = -1;
-                    for (let i = 0; i < expr.members.length; i++) {
-                        const m = expr.members[i]!;
-                        if (
+                    const members = hoistThrough(
+                        expr.members,
+                        (m) =>
                             (m.kind === "field" && containsAwait(m.value)) ||
                             (m.kind === "spread" && containsAwait(m.value)) ||
                             (m.kind === "keyed" &&
                                 (containsAwait(m.key) ||
-                                    containsAwait(m.value)))
-                        )
-                            lastAwait = i;
-                    }
-                    if (lastAwait < 0) return expr;
-                    return {
-                        ...expr,
-                        members: expr.members.map((m, i) => {
-                            if (i > lastAwait) return m;
+                                    containsAwait(m.value))),
+                        (m) => {
                             if (m.kind === "field" || m.kind === "spread")
                                 return {
                                     ...m,
@@ -407,14 +387,11 @@ export function hoistNestedAwaits(
                                     value: hoistValue(m.value, out),
                                 };
                             return m;
-                        }),
-                    };
+                        },
+                    );
+                    return members ? { ...expr, members } : expr;
                 }
                 case "property":
-                    return {
-                        ...expr,
-                        object: lowerExpr(expr.object, out, true),
-                    };
                 case "private":
                     return {
                         ...expr,
@@ -432,22 +409,18 @@ export function hoistNestedAwaits(
                 }
                 case "template":
                 case "tagged-template": {
-                    let lastAwait = -1;
-                    for (let i = 0; i < expr.values.length; i++) {
-                        if (containsAwait(expr.values[i]!)) lastAwait = i;
-                    }
-                    if (lastAwait < 0) return expr;
+                    const values = hoistThrough(
+                        expr.values,
+                        containsAwait,
+                        (v) => hoistValue(v, out),
+                    );
+                    return values ? { ...expr, values } : expr;
+                }
+                case "optional-chain":
                     return {
                         ...expr,
-                        values: expr.values.map((v, i) =>
-                            i <= lastAwait ? hoistValue(v, out) : v,
-                        ),
+                        value: lowerExpr(expr.value, out, true),
                     };
-                }
-                case "optional-chain": {
-                    const inner = lowerExpr(expr.value, out, true);
-                    return { ...expr, value: inner };
-                }
                 case "sequence": {
                     const lowered = expr.expressions.map((e, i) =>
                         lowerExpr(
@@ -468,124 +441,98 @@ export function hoistNestedAwaits(
             for (const stmt of block.statements) {
                 switch (stmt.kind) {
                     case "declare":
-                        if (
-                            stmt.initializer &&
-                            containsAwait(stmt.initializer)
-                        ) {
-                            const init = lowerExpr(
-                                stmt.initializer,
-                                statements,
-                                false,
-                            );
-                            statements.push({ ...stmt, initializer: init });
-                        } else {
-                            statements.push(stmt);
-                        }
+                        statements.push(
+                            stmt.initializer && containsAwait(stmt.initializer)
+                                ? {
+                                      ...stmt,
+                                      initializer: lowerExpr(
+                                          stmt.initializer,
+                                          statements,
+                                          false,
+                                      ),
+                                  }
+                                : stmt,
+                        );
                         break;
                     case "expression":
-                        if (containsAwait(stmt.value)) {
-                            const val = lowerExpr(
-                                stmt.value,
-                                statements,
-                                false,
-                            );
-                            statements.push({ ...stmt, value: val });
-                        } else {
-                            statements.push(stmt);
-                        }
+                    case "throw":
+                        statements.push(
+                            containsAwait(stmt.value)
+                                ? {
+                                      ...stmt,
+                                      value: lowerExpr(
+                                          stmt.value,
+                                          statements,
+                                          false,
+                                      ),
+                                  }
+                                : stmt,
+                        );
                         break;
                     case "return":
-                        if (stmt.value && containsAwait(stmt.value)) {
-                            const val = lowerExpr(
-                                stmt.value,
-                                statements,
-                                false,
-                            );
-                            statements.push({ ...stmt, value: val });
-                        } else {
-                            statements.push(stmt);
-                        }
+                        statements.push(
+                            stmt.value && containsAwait(stmt.value)
+                                ? {
+                                      ...stmt,
+                                      value: lowerExpr(
+                                          stmt.value,
+                                          statements,
+                                          false,
+                                      ),
+                                  }
+                                : stmt,
+                        );
                         break;
-                    case "throw":
-                        if (containsAwait(stmt.value)) {
-                            const val = lowerExpr(
-                                stmt.value,
-                                statements,
-                                false,
-                            );
-                            statements.push({ ...stmt, value: val });
-                        } else {
-                            statements.push(stmt);
-                        }
-                        break;
-                    case "if": {
-                        const test = containsAwait(stmt.test)
-                            ? lowerExpr(stmt.test, statements, true)
-                            : stmt.test;
+                    case "if":
                         statements.push({
                             ...stmt,
-                            test,
+                            test: lowerExpr(stmt.test, statements, true),
                             then: lowerBlock(stmt.then),
                             ...(stmt.otherwise
                                 ? { otherwise: lowerBlock(stmt.otherwise) }
                                 : {}),
                         });
                         break;
-                    }
                     case "block":
-                        statements.push({
-                            ...stmt,
-                            body: lowerBlock(stmt.body),
-                        });
-                        break;
                     case "labeled":
-                        statements.push({
-                            ...stmt,
-                            body: lowerBlock(stmt.body),
-                        });
-                        break;
                     case "loop":
                         statements.push({
                             ...stmt,
                             body: lowerBlock(stmt.body),
                         });
                         break;
-                    case "for-of": {
-                        const iterable = containsAwait(stmt.iterable)
-                            ? lowerExpr(stmt.iterable, statements, true)
-                            : stmt.iterable;
+                    case "for-of":
                         statements.push({
                             ...stmt,
-                            iterable,
+                            iterable: lowerExpr(
+                                stmt.iterable,
+                                statements,
+                                true,
+                            ),
                             body: lowerBlock(stmt.body),
                         });
                         break;
-                    }
-                    case "for-in": {
-                        const object = containsAwait(stmt.object)
-                            ? lowerExpr(stmt.object, statements, true)
-                            : stmt.object;
+                    case "for-in":
                         statements.push({
                             ...stmt,
-                            object,
+                            object: lowerExpr(stmt.object, statements, true),
                             body: lowerBlock(stmt.body),
                         });
                         break;
-                    }
-                    case "switch": {
-                        const discriminant = containsAwait(stmt.discriminant)
-                            ? lowerExpr(stmt.discriminant, statements, true)
-                            : stmt.discriminant;
+                    case "switch":
                         statements.push({
                             ...stmt,
-                            discriminant,
+                            discriminant: lowerExpr(
+                                stmt.discriminant,
+                                statements,
+                                true,
+                            ),
                             cases: stmt.cases.map((c) => ({
                                 ...c,
                                 body: lowerBlock(c.body),
                             })),
                         });
                         break;
-                    }
                     case "try":
                         statements.push({
                             ...stmt,

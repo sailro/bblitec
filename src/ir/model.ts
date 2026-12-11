@@ -988,6 +988,28 @@ export function recordLocalInitializer(
     localInitializers.set(local, initializer);
 }
 
+/** A local id no function of the program uses yet. */
+export function freshLocalId(program: IrProgram): number {
+    return (
+        Math.max(
+            0,
+            ...program.functions.flatMap((fn) => [
+                ...fn.locals.map((local) => local.id),
+                ...fn.parameters.map((parameter) => parameter.local.id),
+            ]),
+        ) + 1
+    );
+}
+
+/** Whether `expression` (through views) is a `null` or `undefined` constant. */
+export function isNullishConstant(expression: IrExpression): boolean {
+    const read = unview(expression);
+    return (
+        read.kind === "constant" &&
+        (read.value === null || read.value === undefined)
+    );
+}
+
 /**
  * The pinned export an engine call calls (`createSphere`): the package
  * entry's, or a subpath module's the operations table names

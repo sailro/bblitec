@@ -86,8 +86,8 @@ struct ClosureInvoker<Invoke, R (*)(Args...) noexcept(Noexcept)> {
     }
 };
 
-template <typename Environment, typename Invoke>
-[[nodiscard]] auto make_closure(Environment environment, Invoke invoke) {
+namespace detail {
+template <typename Invoke> [[nodiscard]] auto closure_invoker(Invoke invoke) {
     static_assert(std::is_empty_v<Invoke> || std::is_function_v<std::remove_pointer_t<Invoke>>,
                   "Closure invokers must not hide captures.");
     if constexpr (requires {
@@ -99,29 +99,23 @@ template <typename Environment, typename Invoke>
                   }) {
         // Keep nested lambda scope names out of callback and GC ownership RTTI.
         // Ordinary dispatch avoids the compiler's large lambda conversion thunks.
-        return Closure<Environment, decltype(+invoke)>{
-            std::move(environment), &ClosureInvoker<Invoke, decltype(+invoke)>::call};
+        return &ClosureInvoker<Invoke, decltype(+invoke)>::call;
     } else {
-        return Closure<Environment, Invoke>{std::move(environment), std::move(invoke)};
+        return invoke;
     }
+}
+} // namespace detail
+
+template <typename Environment, typename Invoke>
+[[nodiscard]] auto make_closure(Environment environment, Invoke invoke) {
+    auto fn = detail::closure_invoker(std::move(invoke));
+    return Closure<Environment, decltype(fn)>{std::move(environment), std::move(fn)};
 }
 
 template <typename Environment, typename Invoke>
 [[nodiscard]] auto make_tagged_closure(const void* tag, Environment environment, Invoke invoke) {
-    static_assert(std::is_empty_v<Invoke> || std::is_function_v<std::remove_pointer_t<Invoke>>,
-                  "Closure invokers must not hide captures.");
-    if constexpr (requires {
-                      requires std::is_empty_v<Invoke>;
-                      requires std::is_trivially_default_constructible_v<Invoke>;
-                      requires std::is_trivially_destructible_v<Invoke>;
-                      requires std::is_pointer_v<decltype(+invoke)>;
-                      requires std::is_function_v<std::remove_pointer_t<decltype(+invoke)>>;
-                  }) {
-        return TaggedClosure<Environment, decltype(+invoke)>{
-            tag, std::move(environment), &ClosureInvoker<Invoke, decltype(+invoke)>::call};
-    } else {
-        return TaggedClosure<Environment, Invoke>{tag, std::move(environment), std::move(invoke)};
-    }
+    auto fn = detail::closure_invoker(std::move(invoke));
+    return TaggedClosure<Environment, decltype(fn)>{tag, std::move(environment), std::move(fn)};
 }
 
 /** Direct recursive calls share automatic callable storage. */

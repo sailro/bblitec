@@ -65,6 +65,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -876,7 +877,8 @@ struct GpuState : SdlGpuDevice {
     std::vector<SDL_GPUVertexBufferDescription> shader_base_vertex_buffers;
     std::vector<SDL_GPUVertexAttribute> shader_base_attributes;
     std::vector<bool> shader_shadow_variants_reachable;
-    std::vector<std::uint8_t> shader_variant_loaded;
+    std::unique_ptr<std::atomic<std::uint8_t>[]> shader_variant_loaded;
+    std::size_t shader_variant_count = 0;
     std::unique_ptr<std::mutex> shader_variant_mutex = std::make_unique<std::mutex>();
     // What the compaction pass assigned each shader-material stage, by the
     // caller's own block and sampler names. The stage's contents depend on

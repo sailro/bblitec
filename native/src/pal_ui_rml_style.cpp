@@ -1010,7 +1010,8 @@ std::uint32_t ui_style_rule_specificity(const UiStyleRule& rule) {
 ProjectedUiStyleSource project_ui_style_source(std::string_view style) {
     ProjectedUiStyleSource result;
     result.private_declarations = filter_private_ui_declarations(style, true);
-    std::string public_probe = filter_private_ui_declarations(style, false);
+    result.public_declarations = filter_private_ui_declarations(style, false);
+    std::string public_probe = result.public_declarations;
     result.declares_pointer_events = !take_css_declaration(public_probe, "pointer-events").empty();
     const std::string declared_width =
         js::string_lower(take_css_declaration(public_probe, "width"));
@@ -1260,6 +1261,7 @@ void UiRmlRuntime::set_projected_property(Rml::Element& element, const std::stri
              value.find("max(") != std::string::npos || value.find("clamp(") != std::string::npos);
         if (percentage_math) {
             const std::string projected_origin = project_css(value, "--bbl-transform-origin");
+            has_custom_transform_origin = true;
             if (important)
                 set_important_inline_property(element, "--bbl-transform-origin", projected_origin);
             else
@@ -1363,6 +1365,42 @@ bool UiRmlRuntime::sync_media_themes() {
     return true;
 }
 
+namespace {
+void read_keyframe_element_vars(const UiElementRecord& record, const std::vector<std::string>& vars,
+                                std::unordered_map<std::string, std::string>& values) {
+    values.clear();
+    if (const auto it = record.attributes.find("style"); it != record.attributes.end()) {
+        for_each_css_declaration(it->second, [&](std::string_view decl) {
+            const std::size_t colon = decl.find(':');
+            if (colon == std::string_view::npos)
+                return;
+            const std::string prop(trim_css_token(decl.substr(0, colon)));
+            if (std::find(vars.begin(), vars.end(), prop) != vars.end())
+                values[prop] = std::string(trim_css_token(decl.substr(colon + 1)));
+        });
+    }
+    for (const std::string& var_name : vars) {
+        if (const auto it = record.style_properties.find(var_name);
+            it != record.style_properties.end()) {
+            values[var_name] = std::string(trim_css_token(it->second));
+        }
+    }
+}
+
+std::string keyframe_variant_key(const std::vector<std::string>& vars,
+                                 const std::unordered_map<std::string, std::string>& values) {
+    std::string key;
+    for (const std::string& var_name : vars) {
+        key += var_name;
+        key.push_back('=');
+        if (const auto it = values.find(var_name); it != values.end())
+            key += it->second;
+        key.push_back(';');
+    }
+    return key;
+}
+} // namespace
+
 void UiRmlRuntime::sync_style_sheet(bool viewport_changed) {
     if (!viewport_changed && projected_style_revision == engine.ui_style_revision &&
         document->GetStyleSheetContainer())
@@ -1446,6 +1484,7 @@ void UiRmlRuntime::sync_style_sheet(bool viewport_changed) {
             observes_focus_within ||
             ui_selector_uses_test(rule.sequence, UiSelectorTestKind::FocusWithin);
         observes_generated_content = observes_generated_content || rule.content.has_value();
+        std::string public_declarations;
         if (rule.generated != UiGeneratedPart::None) {
             std::string declarations = filter_private_ui_declarations(rule.style, true);
             const bool abs_inline =
@@ -1458,10 +1497,10 @@ void UiRmlRuntime::sync_style_sheet(bool viewport_changed) {
                      abs_inline, uses_state, rule.orientation, rule.viewport, rule.media});
                 generated_rule_sources.push_back(&rule);
             }
-        }
-        if (rule.generated == UiGeneratedPart::None && rule.range == UiRangePart::None &&
-            rule.scrollbar == UiScrollbarPart::None) {
+            public_declarations = filter_private_ui_declarations(rule.style, false);
+        } else if (rule.range == UiRangePart::None && rule.scrollbar == UiScrollbarPart::None) {
             ProjectedUiStyleSource projected_source = project_ui_style_source(rule.style);
+            public_declarations = std::move(projected_source.public_declarations);
             if (!projected_source.private_declarations.empty() ||
                 projected_source.declares_pointer_events) {
                 const bool uses_state = rule_uses_interaction_state(rule);
@@ -1472,9 +1511,11 @@ void UiRmlRuntime::sync_style_sheet(bool viewport_changed) {
                                                rule.orientation, rule.viewport, rule.media});
                 private_rule_sources.push_back(&rule);
             }
+        } else {
+            public_declarations = filter_private_ui_declarations(rule.style, false);
         }
         const std::string public_style =
-            rml_css_grid_baseline_fallback(filter_private_ui_declarations(rule.style, false));
+            rml_css_grid_baseline_fallback(std::move(public_declarations));
         require_parsed_motion(public_style);
         if (public_style.find("animation:") != std::string::npos ||
             public_style.find("animation :") != std::string::npos) {
@@ -1533,11 +1574,14 @@ void UiRmlRuntime::sync_style_sheet(bool viewport_changed) {
     bool any_private_sibling = false;
     for (std::size_t sorted_idx = 0; sorted_idx < private_order.size(); ++sorted_idx) {
         const std::size_t orig = private_order[sorted_idx];
-        const std::string sel = ui_style_rule_selector(*private_rule_sources[orig]);
-        if (!any_private_has && sel.find(":has(") != std::string::npos)
+        const std::size_t order_idx = private_rules_cache[orig].rule_order;
+        const std::string_view sel = order_idx < selectors.size()
+                                         ? std::string_view(selectors[order_idx])
+                                         : std::string_view{};
+        if (!any_private_has && sel.find(":has(") != std::string_view::npos)
             any_private_has = true;
         if (!any_private_sibling &&
-            (sel.find('+') != std::string::npos || sel.find('~') != std::string::npos))
+            (sel.find('+') != std::string_view::npos || sel.find('~') != std::string_view::npos))
             any_private_sibling = true;
         cached_private_style_rules.push_back(std::move(private_rules_cache[orig]));
         private_rule_index.add(*private_rule_sources[orig], sorted_idx);
@@ -1573,27 +1617,6 @@ void UiRmlRuntime::sync_style_sheet(bool viewport_changed) {
     // custom properties per distinct custom-property tuple present on elements.
     std::vector<ParameterizedKeyframeSpec> next_param_kf;
     if (keyframes_raw.find("var(--") != std::string::npos) {
-        const auto read_element_vars = [](const UiElementRecord& record,
-                                          const std::vector<std::string>& vars,
-                                          std::unordered_map<std::string, std::string>& values) {
-            values.clear();
-            if (const auto it = record.attributes.find("style"); it != record.attributes.end()) {
-                for_each_css_declaration(it->second, [&](std::string_view decl) {
-                    const std::size_t colon = decl.find(':');
-                    if (colon == std::string_view::npos)
-                        return;
-                    const std::string prop(trim_css_token(decl.substr(0, colon)));
-                    if (std::find(vars.begin(), vars.end(), prop) != vars.end())
-                        values[prop] = std::string(trim_css_token(decl.substr(colon + 1)));
-                });
-            }
-            for (const std::string& var_name : vars) {
-                if (const auto it = record.style_properties.find(var_name);
-                    it != record.style_properties.end()) {
-                    values[var_name] = std::string(trim_css_token(it->second));
-                }
-            }
-        };
         const auto substitute_vars =
             [](const std::string& body,
                const std::unordered_map<std::string, std::string>& values) {
@@ -1708,17 +1731,10 @@ void UiRmlRuntime::sync_style_sheet(bool viewport_changed) {
             for (const UiElementRecord& elem : engine.ui_elements) {
                 if (elem.retired)
                     continue;
-                read_element_vars(elem, spec.vars, elem_values);
+                read_keyframe_element_vars(elem, spec.vars, elem_values);
                 if (elem_values.empty())
                     continue;
-                std::string key;
-                for (const std::string& var_name : spec.vars) {
-                    key += var_name;
-                    key.push_back('=');
-                    if (const auto it = elem_values.find(var_name); it != elem_values.end())
-                        key += it->second;
-                    key.push_back(';');
-                }
+                std::string key = keyframe_variant_key(spec.vars, elem_values);
                 if (spec.variants.contains(key))
                     continue;
                 const std::size_t variant_id = spec.variants.size();
@@ -1781,38 +1797,16 @@ void UiRmlRuntime::sync_parameterized_keyframe_attrs(Rml::Element& raw,
                                                      const UiElementRecord& record) {
     if (parameterized_keyframes.empty())
         return;
+    std::unordered_map<std::string, std::string> elem_values;
     for (const ParameterizedKeyframeSpec& spec : parameterized_keyframes) {
-        std::unordered_map<std::string, std::string> elem_values;
-        if (const auto it = record.attributes.find("style"); it != record.attributes.end()) {
-            for_each_css_declaration(it->second, [&](std::string_view decl) {
-                const std::size_t colon = decl.find(':');
-                if (colon == std::string_view::npos)
-                    return;
-                const std::string prop(trim_css_token(decl.substr(0, colon)));
-                if (std::find(spec.vars.begin(), spec.vars.end(), prop) != spec.vars.end())
-                    elem_values[prop] = std::string(trim_css_token(decl.substr(colon + 1)));
-            });
-        }
-        for (const std::string& var_name : spec.vars) {
-            if (const auto it = record.style_properties.find(var_name);
-                it != record.style_properties.end()) {
-                elem_values[var_name] = std::string(trim_css_token(it->second));
-            }
-        }
+        read_keyframe_element_vars(record, spec.vars, elem_values);
         const std::string attr_name = "data-bbl-kf-" + spec.name;
         if (elem_values.empty()) {
             if (raw.HasAttribute(attr_name))
                 raw.RemoveAttribute(attr_name);
             continue;
         }
-        std::string key;
-        for (const std::string& var_name : spec.vars) {
-            key += var_name;
-            key.push_back('=');
-            if (const auto it = elem_values.find(var_name); it != elem_values.end())
-                key += it->second;
-            key.push_back(';');
-        }
+        const std::string key = keyframe_variant_key(spec.vars, elem_values);
         if (const auto found = spec.variants.find(key); found != spec.variants.end()) {
             const std::string val = std::to_string(found->second);
             if (raw.GetAttribute<Rml::String>(attr_name, "") != val)
@@ -1874,12 +1868,24 @@ void UiRmlRuntime::StyleRuleBucketIndex::collect_fields(std::string_view id, std
     if (!universal.empty())
         out.insert(out.end(), universal.begin(), universal.end());
     if (!by_id.empty() && !id.empty()) {
-        if (const auto it = by_id.find(std::string(id)); it != by_id.end())
+        if (const auto it = by_id.find(id); it != by_id.end())
             out.insert(out.end(), it->second.begin(), it->second.end());
     }
     if (!by_tag.empty() && !tag.empty()) {
-        const std::string lower_tag = js::string_lower(std::string(tag));
-        if (const auto it = by_tag.find(lower_tag); it != by_tag.end())
+        char stack_tag[32];
+        std::string heap_tag;
+        std::string_view lower_view;
+        if (tag.size() <= sizeof(stack_tag)) {
+            for (std::size_t i = 0; i < tag.size(); ++i) {
+                const char c = tag[i];
+                stack_tag[i] = (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
+            }
+            lower_view = std::string_view(stack_tag, tag.size());
+        } else {
+            heap_tag = js::string_lower(std::string(tag));
+            lower_view = heap_tag;
+        }
+        if (const auto it = by_tag.find(lower_view); it != by_tag.end())
             out.insert(out.end(), it->second.begin(), it->second.end());
     }
     if (!by_class.empty() && !classes.empty()) {
@@ -1894,7 +1900,7 @@ void UiRmlRuntime::StyleRuleBucketIndex::collect_fields(std::string_view id, std
                 ++pos;
             }
             if (begin < pos) {
-                const std::string cls(classes.data() + begin, pos - begin);
+                const std::string_view cls(classes.data() + begin, pos - begin);
                 if (const auto it = by_class.find(cls); it != by_class.end())
                     out.insert(out.end(), it->second.begin(), it->second.end());
             }
@@ -2118,7 +2124,10 @@ bool UiRmlRuntime::sync_outlines(bool styles_changed) {
 }
 
 bool UiRmlRuntime::sync_transform_origins() {
+    if (!has_custom_transform_origin)
+        return false;
     bool changed = false;
+    bool any_remaining = false;
     for (std::uint32_t index = 0; index < projected_elements.size(); ++index) {
         auto& projected = projected_elements[index];
         auto* element = projected.element;
@@ -2133,6 +2142,7 @@ bool UiRmlRuntime::sync_transform_origins() {
             }
             continue;
         }
+        any_remaining = true;
         const std::string raw = prop->ToString();
         if (raw.empty())
             continue;
@@ -2164,6 +2174,7 @@ bool UiRmlRuntime::sync_transform_origins() {
             changed = true;
         }
     }
+    has_custom_transform_origin = any_remaining;
     return changed;
 }
 

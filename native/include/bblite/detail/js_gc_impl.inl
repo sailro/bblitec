@@ -188,10 +188,14 @@ class EphemeronGraph {
         const std::size_t idx = nodes_.size();
         // Reserve all parallel arrays before mutating node state so std::bad_alloc
         // never leaves a stale graph_index or unpaired pin on an untracked node.
-        nodes_.reserve(idx + 1);
-        strong_head_.reserve(idx + 1);
-        weak_head_.reserve(idx + 1);
-        scans_.reserve(scans_.size() + 1);
+        const auto grow = [](auto& vec, std::size_t need) {
+            if (need > vec.capacity())
+                vec.reserve(std::max<std::size_t>(16, std::max(need, vec.capacity() * 2)));
+        };
+        grow(nodes_, idx + 1);
+        grow(strong_head_, idx + 1);
+        grow(weak_head_, idx + 1);
+        grow(scans_, scans_.size() + 1);
         nodes_.push_back(node);
         strong_head_.push_back(no_link);
         weak_head_.push_back(no_link);

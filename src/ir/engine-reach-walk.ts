@@ -199,6 +199,26 @@ import { refusalUnit, refuse, statementUnit } from "./refusal.js";
 import { engineHandleKind } from "./storage.js";
 import { rewriteFunction, walker, walkFunction } from "./walk.js";
 
+/** Walks an argument expression and records any reached material shader variants on it. */
+function reachedArgument(
+    state: ReachState,
+    value: IrExpression,
+): Reached | undefined {
+    const reachedArg = expression(state, value);
+    if (reachedArg?.kind === "material") {
+        const variants = shaderVariantsOf(reachedArg.value);
+        if (variants && variants.length > 0) {
+            let set = state.materialExprVariants.get(value);
+            if (!set) {
+                set = new Set();
+                state.materialExprVariants.set(value, set);
+            }
+            for (const v of variants) set.add(v);
+        }
+    }
+    return reachedArg;
+}
+
 function expression(
     state: ReachState,
     value: IrExpression,
@@ -519,47 +539,16 @@ function expression(
                     expression(state, value.callee.receiver);
                 else if (value.callee.kind === "value")
                     expression(state, value.callee.value);
-                for (const argument of value.arguments) {
-                    const reachedArg = expression(state, argument.value);
-                    if (reachedArg?.kind === "material") {
-                        const variants = shaderVariantsOf(reachedArg.value);
-                        if (variants && variants.length > 0) {
-                            let set = state.materialExprVariants.get(
-                                argument.value,
-                            );
-                            if (!set) {
-                                set = new Set();
-                                state.materialExprVariants.set(
-                                    argument.value,
-                                    set,
-                                );
-                            }
-                            for (const v of variants) set.add(v);
-                        }
-                    }
-                }
+                for (const argument of value.arguments)
+                    reachedArgument(state, argument.value);
                 const fetched = fetchedUrlOf(state, value);
                 if (fetched !== undefined)
                     return { kind: "fetched-url", url: fetched };
                 return called && runtimeReturn(state, called);
             }
-            const args = value.arguments.map((argument) => {
-                const reachedArg = expression(state, argument.value);
-                if (reachedArg?.kind === "material") {
-                    const variants = shaderVariantsOf(reachedArg.value);
-                    if (variants && variants.length > 0) {
-                        let set = state.materialExprVariants.get(
-                            argument.value,
-                        );
-                        if (!set) {
-                            set = new Set();
-                            state.materialExprVariants.set(argument.value, set);
-                        }
-                        for (const v of variants) set.add(v);
-                    }
-                }
-                return reachedArg;
-            });
+            const args = value.arguments.map((argument) =>
+                reachedArgument(state, argument.value),
+            );
             // A material or a mesh made on several paths is one creation
             // site the run constructs at each: through its runtime
             // profile, as out of run order, rather than a scene slot per
@@ -1030,23 +1019,9 @@ function expression(
                 reachUnordered(state, value);
                 return undefined;
             }
-            const args = value.arguments.map((argument) => {
-                const reachedArg = expression(state, argument.value);
-                if (reachedArg?.kind === "material") {
-                    const variants = shaderVariantsOf(reachedArg.value);
-                    if (variants && variants.length > 0) {
-                        let set = state.materialExprVariants.get(
-                            argument.value,
-                        );
-                        if (!set) {
-                            set = new Set();
-                            state.materialExprVariants.set(argument.value, set);
-                        }
-                        for (const v of variants) set.add(v);
-                    }
-                }
-                return reachedArg;
-            });
+            const args = value.arguments.map((argument) =>
+                reachedArgument(state, argument.value),
+            );
             if (state.instances.has(value.class))
                 state.severalInstances.add(value.class);
             const fields = new Map<string, Reached | undefined>();

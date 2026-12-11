@@ -16,6 +16,7 @@ import {
     type IrProgram,
     type IrStatement,
     type IrStored,
+    isNullishConstant,
     unview,
 } from "./model.js";
 import { walker, walkFunction } from "./walk.js";
@@ -362,13 +363,7 @@ function lenientNumberReads(
             checker.getIndexInfoOfType(type, ts.IndexKind.String) === undefined
         );
     };
-    const absent = (value: IrExpression): boolean => {
-        const read = unview(value);
-        return (
-            read.kind === "constant" &&
-            (read.value === null || read.value === undefined)
-        );
-    };
+    const absent = isNullishConstant;
     const store = (local: IrLocal, value: IrExpression): void => {
         const known = stores.get(local);
         if (known) known.push(value);
