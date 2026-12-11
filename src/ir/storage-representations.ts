@@ -711,7 +711,11 @@ export function createRepresentationResolver(
         const result = representationOf(checker, type, bakedVideos);
         return (
             nativeRepresentation(returns.get(fn), type) ??
-            (unboxed(result) && !returnsUnchecked(fn) ? result : undefined)
+            ((unboxed(result) ||
+                (result.kind === "handle" && result.absent === "none")) &&
+            !returnsUnchecked(fn)
+                ? result
+                : undefined)
         );
     };
 

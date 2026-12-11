@@ -2648,3 +2648,84 @@ console.log(
     assert.doesNotMatch(cpp, /bbl::ir::make_object\(/);
     return expectNodeOutput(t, "native-tagged-variants", cpp, source);
 });
+
+test("cached root shapes, indexed transitions, flat shared lookup, and dictionary read/integer caches match Node", async (t) => {
+    const source = `
+class Base {
+    baseTag: number;
+    constructor(t: number) { this.baseTag = t; }
+}
+class Child extends Base {
+    label: string;
+    constructor(t: number, l: string) {
+        super(t);
+        this.label = l;
+    }
+}
+
+// High-fanout transitions from root (> 8 distinct first keys).
+let fanoutSum = 0;
+for (let k = 0; k < 20; k++) {
+    const o: Record<string, unknown> = {};
+    const key = "k" + k;
+    o[key] = k + 1;
+    fanoutSum += Number(o[key]);
+}
+
+// Large shared shape (>= 8 properties) hit repeatedly by dynamic key lookup.
+const table: Record<string, number> = {
+    a0: 1, a1: 2, a2: 3, a3: 4, a4: 5, a5: 6, a6: 7, a7: 8, a8: 9, a9: 10,
+};
+let tableSum = 0;
+for (let i = 0; i < 10; i++) tableSum += table["a" + i] ?? 0;
+
+// Dictionary object: delete shifts slots -> read IC must invalidate on version bump.
+function readTarget(obj: Record<string, unknown>): unknown {
+    return obj.target;
+}
+const dict: Record<string, unknown> = { a: 1, b: 2, target: 42, c: 3 };
+const beforeDelete = readTarget(dict);
+delete dict.a;
+const afterDelete = readTarget(dict);
+const afterDelete2 = readTarget(dict);
+delete dict.target;
+const afterDeleteTarget = readTarget(dict);
+
+// Integer-keyed dictionary object (> 64 keys -> dictionary mode) with delete and re-insert.
+const intDict: Record<number, number> = {};
+for (let i = 0; i < 80; i++) intDict[i] = i * 3;
+const hit50 = intDict[50];
+const miss999 = intDict[999];
+delete intDict[25];
+const afterDel25 = intDict[25];
+const afterDel70 = intDict[70];
+intDict[25] = 777;
+const reinserted25 = intDict[25];
+
+// Repeated class instances reusing cached Class::root_shape.
+let instSum = 0;
+for (let i = 0; i < 5; i++) {
+    const c = new Child(i, "x" + i);
+    instSum += c.baseTag + c.label.length;
+}
+
+console.log(
+    fanoutSum,
+    tableSum,
+    beforeDelete,
+    afterDelete,
+    afterDelete2,
+    afterDeleteTarget,
+    hit50,
+    miss999,
+    afterDel25,
+    afterDel70,
+    reinserted25,
+    instSum,
+);
+`;
+    const { cpp } = compileIrSource(source, {
+        fileName: "shape-runtime-caching.ts",
+    });
+    return expectNodeOutput(t, "shape-runtime-caching", cpp, source);
+});

@@ -1780,6 +1780,16 @@ function pbrBaseColorFactor(
                     )
                     .join(" ");
             const chosen = `${local}_value`;
+            const listCpp = value.numberList?.(4);
+            if (listCpp) {
+                return [
+                    `const auto ${chosen} = ${listCpp};`,
+                    ...[0, 1, 2, 3].map(
+                        (index) =>
+                            `const double ${local}_${index} = ${chosen}[${index}];`,
+                    ),
+                ].join(" ");
+            }
             const readsLocal = unview(factor).kind === "local";
             return [
                 evaluatedOnceCpp(

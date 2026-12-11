@@ -634,7 +634,7 @@ interface Spelled {
      * the target dynamic list's C++, returns the statement pushing the
      * container's packaged walk onto it.
      */
-    readonly meshWalkFill?: (list: string) => string;
+    readonly meshWalkFill?: (list: string, nativeMeshArray?: boolean) => string;
     /** A concatenation's operands (`bbl::js::concat`'s), which an enclosing one joins into its own. */
     readonly parts?: readonly string[];
     /**
@@ -2494,6 +2494,23 @@ class ProgramEmitter {
         const spell = () => this.spell(expression, scope).cpp;
         const boxed = () =>
             this.boxed(this.spell(expression, scope), expression.node);
+        const handleList =
+            (getSpelled: () => Spelled) => (kind: EngineObjectKind) => {
+                const spelled = this.presentNativeSpelled(
+                    getSpelled(),
+                    expression.node,
+                );
+                const elem = elementsOf(spelled.held);
+                const elemHandle = elem && handleOf(elem);
+                if (
+                    elemHandle !== undefined &&
+                    (elemHandle === kind ||
+                        (kind === "scene-node" &&
+                            SCENE_NODE_HANDLES.includes(elemHandle)))
+                )
+                    return spelled.cpp;
+                return undefined;
+            };
         const arrayElementAt =
             object.kind === "array"
                 ? (index: number) => {
@@ -2515,6 +2532,7 @@ class ProgramEmitter {
                 },
                 expression,
                 boxed,
+                handleList: handleList(() => this.spell(expression, scope)),
                 elements: () =>
                     object.elements.map((element) =>
                         this.engineOperand(
@@ -2911,22 +2929,7 @@ class ProgramEmitter {
                         : undefined;
                 },
                 boxed: () => this.boxed(spelledValue(), expression.node),
-                handleList: (kind: EngineObjectKind) => {
-                    const spelled = this.presentNativeSpelled(
-                        spelledValue(),
-                        expression.node,
-                    );
-                    const elem = elementsOf(spelled.held);
-                    const elemHandle = elem && handleOf(elem);
-                    if (
-                        elemHandle !== undefined &&
-                        (elemHandle === kind ||
-                            (kind === "scene-node" &&
-                                SCENE_NODE_HANDLES.includes(elemHandle)))
-                    )
-                        return spelled.cpp;
-                    return undefined;
-                },
+                handleList: handleList(spelledValue),
                 numberList: (count) => {
                     const spelled = spelledValue();
                     const present = this.presentNativeSpelled(
@@ -2954,9 +2957,34 @@ class ProgramEmitter {
                 // (`readsRunAccessor`).
                 numberFields: (keys) => {
                     const spelled = spelledValue();
-                    const structId = structOf(
-                        this.unwrapNativeHeld(spelled.held),
-                    );
+                    const bindIfEffects = (
+                        cpp: string,
+                        type: string,
+                    ): string | undefined => {
+                        if (
+                            !hasEffects(expression, this.accessorsDefined) ||
+                            (!bindings &&
+                                !hasEffects(expression, false) &&
+                                !readsRunAccessor(
+                                    expression,
+                                    this.accessorNames,
+                                ))
+                        )
+                            return cpp;
+                        if (!bindings) return undefined;
+                        const bound = this.temporary();
+                        bindings.push({
+                            expression,
+                            statements: [
+                                this.evaluatedOnce(type, bound, cpp, {
+                                    isConst: true,
+                                }),
+                            ],
+                        });
+                        return bound;
+                    };
+                    const unwrapped = this.unwrapNativeHeld(spelled.held);
+                    const structId = structOf(unwrapped);
                     if (structId !== undefined) {
                         const struct = this.nativeStruct(structId);
                         const matched = keys.map((key) => {
@@ -2978,31 +3006,11 @@ class ProgramEmitter {
                                 spelled,
                                 expression.node,
                             );
-                            let ref = present.cpp;
-                            if (
-                                hasEffects(expression, this.accessorsDefined) &&
-                                (bindings ||
-                                    hasEffects(expression, false) ||
-                                    readsRunAccessor(
-                                        expression,
-                                        this.accessorNames,
-                                    ))
-                            ) {
-                                if (!bindings) return undefined;
-                                const bound = this.temporary();
-                                bindings.push({
-                                    expression,
-                                    statements: [
-                                        this.evaluatedOnce(
-                                            this.heldType(present.held),
-                                            bound,
-                                            ref,
-                                            { isConst: true },
-                                        ),
-                                    ],
-                                });
-                                ref = bound;
-                            }
+                            const ref = bindIfEffects(
+                                present.cpp,
+                                this.heldType(present.held),
+                            );
+                            if (ref === undefined) return undefined;
                             return matched.map((entry) =>
                                 this.numeric(
                                     {
@@ -3014,28 +3022,36 @@ class ProgramEmitter {
                             );
                         }
                     }
-                    let object = this.boxed(spelled, expression.node);
+                    const arrayElem = indexedElements(unwrapped);
                     if (
-                        hasEffects(expression, this.accessorsDefined) &&
-                        (bindings ||
-                            hasEffects(expression, false) ||
-                            readsRunAccessor(expression, this.accessorNames))
+                        arrayElem === "number" &&
+                        keys.every((key) => typeof key === "number")
                     ) {
-                        if (!bindings) return undefined;
-                        const bound = this.temporary();
-                        bindings.push({
-                            expression,
-                            statements: [
-                                this.evaluatedOnce(
-                                    "bbl::ir::Value",
-                                    bound,
-                                    object,
-                                    { isConst: true },
-                                ),
-                            ],
-                        });
-                        object = bound;
+                        const present = this.presentNative(
+                            spelled,
+                            expression.node,
+                        );
+                        const ref = bindIfEffects(
+                            present.cpp,
+                            this.heldType(present.held),
+                        );
+                        if (ref === undefined) return undefined;
+                        return keys.map(
+                            (key) =>
+                                this.nativeElement(
+                                    ref,
+                                    `${key}.0`,
+                                    arrayElem,
+                                    "number",
+                                    expression.node,
+                                ).cpp,
+                        );
                     }
+                    const object = bindIfEffects(
+                        this.boxed(spelled, expression.node),
+                        "bbl::ir::Value",
+                    );
+                    if (object === undefined) return undefined;
                     return keys.map(
                         (key) =>
                             `bbl::ir::to_number(${typeof key === "number" ? `bbl::ir::element(${object}, ${numberLiteral(key)})` : `bbl::ir::get(${object}, ${stringLiteral(key)}, ${this.cache("PropertyCache")})`})`,
@@ -6896,10 +6912,23 @@ class ProgramEmitter {
                 visit?.kind === "expression" ? unview(visit.value) : undefined;
             const list =
                 call?.kind === "call" ? call.arguments[1]?.value : undefined;
-            if (list)
+            if (list) {
+                const listHeld = this.unwrapNativeHeld(this.heldOf(list));
+                const listElements = elementsOf(listHeld);
+                const nativeMeshArray =
+                    listElements !== undefined &&
+                    handleOf(listElements) === "mesh";
                 return [
-                    spelled.meshWalkFill(this.expression(list, "value", scope)),
+                    spelled.meshWalkFill(
+                        this.expression(
+                            list,
+                            nativeMeshArray ? listHeld : "value",
+                            scope,
+                        ),
+                        nativeMeshArray,
+                    ),
                 ];
+            }
         }
         return this.elementLoop(
             this.converted(spelled, "value", statement.iterable.node),

@@ -615,10 +615,35 @@ export function storesValue(assign: {
  * native value cannot hold together (`string | number`, `unknown`,
  * `any`, a nullable primitive), or holds only `null` or `undefined`.
  */
+/** Memoized `representationOf(checker, type, bakedVideos)` per checker (pure function of `ts.Type`). */
+const representationCache = new WeakMap<
+    ts.TypeChecker,
+    [WeakMap<ts.Type, IrRepresentation>, WeakMap<ts.Type, IrRepresentation>]
+>();
+
 export function representationOf(
     checker: ts.TypeChecker,
     type: ts.Type,
     bakedVideos = false,
+): IrRepresentation {
+    let pair = representationCache.get(checker);
+    if (!pair)
+        representationCache.set(
+            checker,
+            (pair = [new WeakMap(), new WeakMap()]),
+        );
+    const cache = pair[bakedVideos ? 1 : 0];
+    const cached = cache.get(type);
+    if (cached) return cached;
+    const computed = computeRepresentationOf(checker, type, bakedVideos);
+    cache.set(type, computed);
+    return computed;
+}
+
+function computeRepresentationOf(
+    checker: ts.TypeChecker,
+    type: ts.Type,
+    bakedVideos: boolean,
 ): IrRepresentation {
     // A generic type (`HTMLElementTagNameMap[K]`) is held as its constraint
     // is where that is an engine object, an element of whichever tag.
@@ -734,7 +759,24 @@ export function representationOf(
  * declaration and dataset are its element's handle too: their operations
  * take the element.
  */
+const nativeHandleCache: [
+    WeakMap<ts.Type, HandleKind | null>,
+    WeakMap<ts.Type, HandleKind | null>,
+] = [new WeakMap(), new WeakMap()];
+
 function nativeHandleKind(
+    type: ts.Type,
+    bakedVideos: boolean,
+): HandleKind | undefined {
+    const cache = nativeHandleCache[bakedVideos ? 1 : 0];
+    const cached = cache.get(type);
+    if (cached !== undefined) return cached ?? undefined;
+    const computed = computeNativeHandleKind(type, bakedVideos);
+    cache.set(type, computed ?? null);
+    return computed;
+}
+
+function computeNativeHandleKind(
     type: ts.Type,
     bakedVideos: boolean,
 ): HandleKind | undefined {
@@ -801,7 +843,17 @@ export function presentEngineHandleKind(
  * extending one (`ArcRotateCamera` is a `Camera`), or an intersection one
  * engine object type of which narrows (`Mesh & { morphTargets?: unknown }`).
  */
+const engineHandleCache = new WeakMap<ts.Type, HandleKind | null>();
+
 export function engineHandleKind(type: ts.Type): HandleKind | undefined {
+    const cached = engineHandleCache.get(type);
+    if (cached !== undefined) return cached ?? undefined;
+    const computed = computeEngineHandleKind(type);
+    engineHandleCache.set(type, computed ?? null);
+    return computed;
+}
+
+function computeEngineHandleKind(type: ts.Type): HandleKind | undefined {
     // A union of scene nodes (`Mesh | SceneNode`) is the scene node uniting
     // them (`SCENE_NODE_HANDLES`); a union with another member is none.
     if (type.isUnion()) {

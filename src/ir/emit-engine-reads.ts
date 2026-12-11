@@ -316,8 +316,10 @@ export function emitEngineRead(
         return {
             cpp: `bbl::ir::asset_entities(${engine()}, ${object.cpp})`,
             value: true,
-            meshWalkFill: (list) =>
-                `static_cast<void>(bbl::ir::array_push(${list}, bbl::ir::collect(bbl::ir::engine_array(${walk}))));`,
+            meshWalkFill: (list, nativeMeshArray) =>
+                nativeMeshArray
+                    ? `[&](auto _bbl_dst) { for (const auto _bbl_m : ${walk}) _bbl_dst.push_back(_bbl_m); }(${list});`
+                    : `static_cast<void>(bbl::ir::array_push(${list}, bbl::ir::collect(bbl::ir::engine_array(${walk}))));`,
         };
     }
     // A composite's scalar, through its generated getter.

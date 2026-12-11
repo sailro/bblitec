@@ -56,42 +56,54 @@ export function walker(
                 else if (callee.kind === "value") expression(callee.value);
                 else if (callee.kind === "intrinsic" && callee.receiver)
                     expression(callee.receiver);
-                value.arguments.forEach((argument) =>
-                    expression(argument.value),
-                );
+                const args = value.arguments;
+                for (let i = 0; i < args.length; i++)
+                    expression(args[i]!.value);
                 break;
             }
             case "new":
-            case "new-intrinsic":
-                value.arguments.forEach((argument) =>
-                    expression(argument.value),
-                );
+            case "new-intrinsic": {
+                const args = value.arguments;
+                for (let i = 0; i < args.length; i++)
+                    expression(args[i]!.value);
                 break;
-            case "array":
-                value.elements.forEach((element) => expression(element.value));
+            }
+            case "array": {
+                const elements = value.elements;
+                for (let i = 0; i < elements.length; i++)
+                    expression(elements[i]!.value);
                 break;
-            case "object":
-                value.fields.forEach(expression);
+            }
+            case "object": {
+                const fields = value.fields;
+                for (let i = 0; i < fields.length; i++) expression(fields[i]!);
                 break;
-            case "object-members":
-                for (const member of value.members) {
+            }
+            case "object-members": {
+                const members = value.members;
+                for (let i = 0; i < members.length; i++) {
+                    const member = members[i]!;
                     if (member.kind === "keyed") expression(member.key);
                     if (member.kind !== "accessor") expression(member.value);
                 }
                 break;
-            case "construct":
+            }
+            case "construct": {
                 expression(value.target);
-                value.arguments.forEach((argument) =>
-                    expression(argument.value),
-                );
+                const args = value.arguments;
+                for (let i = 0; i < args.length; i++)
+                    expression(args[i]!.value);
                 break;
-            case "tagged-template":
+            }
+            case "tagged-template": {
                 if (value.callee.kind === "method")
                     expression(value.callee.receiver);
                 else if (value.callee.kind === "value")
                     expression(value.callee.value);
-                value.values.forEach(expression);
+                const values = value.values;
+                for (let i = 0; i < values.length; i++) expression(values[i]!);
                 break;
+            }
             case "yield":
                 if (value.value) expression(value.value);
                 break;
@@ -137,16 +149,21 @@ export function walker(
             case "update":
                 place(value.target);
                 break;
-            case "template":
-                value.values.forEach(expression);
+            case "template": {
+                const values = value.values;
+                for (let i = 0; i < values.length; i++) expression(values[i]!);
                 break;
+            }
             case "await":
             case "view":
                 expression(value.value);
                 break;
-            case "sequence":
-                value.expressions.forEach(expression);
+            case "sequence": {
+                const expressions = value.expressions;
+                for (let i = 0; i < expressions.length; i++)
+                    expression(expressions[i]!);
                 break;
+            }
             case "constant":
             case "unbound":
             case "local":
@@ -189,13 +206,16 @@ export function walker(
                 expression(value.object);
                 block(value.body);
                 break;
-            case "switch":
+            case "switch": {
                 expression(value.discriminant);
-                value.cases.forEach((clause) => {
+                const cases = value.cases;
+                for (let i = 0; i < cases.length; i++) {
+                    const clause = cases[i]!;
                     if (clause.test) expression(clause.test);
                     block(clause.body);
-                });
+                }
                 break;
+            }
             case "return":
                 if (value.value) expression(value.value);
                 break;
@@ -209,7 +229,10 @@ export function walker(
                 break;
         }
     };
-    const block = (value: IrBlock): void => value.statements.forEach(statement);
+    const block = (value: IrBlock): void => {
+        const statements = value.statements;
+        for (let i = 0; i < statements.length; i++) statement(statements[i]!);
+    };
     return { expression, block };
 }
 
@@ -276,10 +299,17 @@ export function rewriter(
 } {
     /** `values` each mapped, or `values` itself when none changed. */
     function each<T>(values: readonly T[], map: (value: T) => T): readonly T[] {
-        const mapped = values.map(map);
-        return mapped.some((value, index) => value !== values[index])
-            ? mapped
-            : values;
+        let copy: T[] | undefined;
+        for (let i = 0; i < values.length; i++) {
+            const item = values[i]!;
+            const next = map(item);
+            if (copy) copy.push(next);
+            else if (next !== item) {
+                copy = values.slice(0, i);
+                copy.push(next);
+            }
+        }
+        return copy ?? values;
     }
     const argument = (value: IrArgument): IrArgument => {
         const inner = expression(value.value);
@@ -590,9 +620,12 @@ export function rewriter(
         }
     };
     const block = (value: IrBlock): void => {
-        value.statements.forEach((child, index) => {
-            value.statements[index] = statement(child);
-        });
+        const statements = value.statements;
+        for (let i = 0; i < statements.length; i++) {
+            const child = statements[i]!;
+            const next = statement(child);
+            if (next !== child) statements[i] = next;
+        }
     };
     return { expression, block };
 }

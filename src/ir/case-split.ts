@@ -49,6 +49,7 @@ import {
     withPathValues,
     type GenerationValue,
 } from "./engine.js";
+import { engineHandleKind } from "./storage-types.js";
 import { runtimeProfileConstructionIntrinsics } from "../compiler/runtime-construction.js";
 import {
     bindCallArguments,
@@ -199,8 +200,11 @@ export function splitCreationCases(
         const storedThrough = localsStoredThrough(
             program.functions.map((fn) => fn.body),
         );
-        const walked = walkedLists(program);
-        const catalog = closedInterfaceCatalog(program, checker);
+        let walked: ReturnType<typeof walkedLists> | undefined;
+        const getWalked = () => (walked ??= walkedLists(program));
+        let catalog: ClosedInterfaceCatalog | undefined;
+        const getCatalog = () =>
+            (catalog ??= closedInterfaceCatalog(program, checker));
         const wrappers = shaderMaterialWrappers(program);
         const wrapperCallers = oneHopWrapperFunctions(program, wrappers);
         const loopSelectorCache = new Map<
@@ -215,11 +219,11 @@ export function splitCreationCases(
         // material wrappers, and calls to 1-hop wrapper helpers whose arguments
         // depend on finite selectors in scope.
         for (const fn of program.functions) {
-            const loops = enclosingLoops(fn.body);
-            const declared = declaredCreations(fn.body);
+            let loops: ReturnType<typeof enclosingLoops> | undefined;
+            let declared: ReturnType<typeof declaredCreations> | undefined;
             const splitHandles = new Map<IrLocal, readonly Arm[]>();
-            const calls = callSelectors(fn, checker);
-            const callbacks = callbackSelectors(fn, walked);
+            let calls: readonly Selector[] | undefined;
+            let callbacks: readonly Selector[] | undefined;
             let parameters: readonly Selector[] | undefined;
             rewriteFunction(fn, (expression) => {
                 const target = creationTarget(
@@ -229,6 +233,7 @@ export function splitCreationCases(
                 );
                 let split: Split | undefined;
                 if (target && target.prepared.length > 0) {
+                    loops ??= enclosingLoops(fn.body);
                     const enclosing = loops.get(expression);
                     const loopSels =
                         enclosing && enclosing.length > 0
@@ -244,9 +249,11 @@ export function splitCreationCases(
                                   fn,
                                   checker,
                                   storedThrough,
-                                  catalog,
+                                  getCatalog(),
                               ))
                             : [];
+                    calls ??= callSelectors(fn, checker);
+                    callbacks ??= callbackSelectors(fn, getWalked());
                     const groups: (readonly Selector[])[] = [];
                     if (loopSels.length > 0) groups.push(loopSels);
                     if (calls.length > 0) groups.push(calls);
@@ -273,6 +280,7 @@ export function splitCreationCases(
                 }
                 split ??= handleSplit(expression, splitHandles);
                 if (!split) return undefined;
+                declared ??= declaredCreations(fn.body);
                 const local = declared.get(expression);
                 if (local && split.arms.length > 1)
                     splitHandles.set(local, split.arms);
@@ -296,7 +304,7 @@ export function splitCreationCases(
             checker,
             reads,
             storedThrough,
-            catalog,
+            getCatalog,
             wrappers,
             wrapperCallers,
             depsCache,
@@ -977,7 +985,11 @@ function possibleConstantOutcomes(
 function callSelectors(fn: IrFunction, checker: ts.TypeChecker): Selector[] {
     return fn.parameters.flatMap(({ local, rest }) => {
         const passed =
-            rest || local.reassigned ? undefined : passedArguments(local);
+            rest ||
+            local.reassigned ||
+            engineHandleKind(local.type) !== undefined
+                ? undefined
+                : passedArguments(local);
         const perSite = passed?.map((arg) =>
             possibleConstantOutcomes(arg, checker),
         );
@@ -2887,7 +2899,6 @@ function parameterSelectors(
                 (reads.get(local) ===
                     (memberReads.get(local) ?? 0) +
                         (helperArgReads.get(local) ?? 0) ||
-                    passedArguments(local) !== undefined ||
                     finiteScalarValues(
                         checker.getNonNullableType(local.type),
                     ) !== undefined ||
@@ -2896,7 +2907,9 @@ function parameterSelectors(
                         ts.TypeFlags.String) !==
                         0 &&
                         (comparedStrings.get(local)?.size ?? 0) > 0 &&
-                        (comparedStrings.get(local)?.size ?? 0) < MAX_ARMS)),
+                        (comparedStrings.get(local)?.size ?? 0) < MAX_ARMS) ||
+                    (engineHandleKind(local.type) === undefined &&
+                        passedArguments(local) !== undefined)),
         ),
     );
     const selectors = new Map<string, Selector>();
@@ -5162,7 +5175,7 @@ function splitCreationsByCallSites(
     checker: ts.TypeChecker,
     reads: AccessorReads,
     storedThrough: ReadonlySet<IrLocal>,
-    catalog: ClosedInterfaceCatalog,
+    getCatalog: () => ClosedInterfaceCatalog,
     wrappers: ReadonlyMap<IrFunction, number>,
     wrapperCallers: ReadonlySet<IrFunction>,
     depsCache: Map<IrFunction, ReadonlyMap<IrLocal, readonly IrExpression[]>>,
@@ -5554,7 +5567,7 @@ function splitCreationsByCallSites(
                     ownerFn,
                     checker,
                     storedThrough,
-                    catalog,
+                    getCatalog(),
                 ).filter((s) => ownerParamSet.has(s.parameter));
                 const seedArgs: IrExpression[] = [];
                 if (target.composed) {

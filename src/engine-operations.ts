@@ -10596,6 +10596,7 @@ export const ENGINE_OPERATIONS = operations({
             handle("engine"),
             {
                 kind: "bag",
+                boxedFields: ["pathArray"],
                 spell: (options) => {
                     for (const name of options.names ?? [])
                         if (!RIBBON.options.some((each) => each === name))

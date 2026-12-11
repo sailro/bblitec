@@ -374,7 +374,7 @@ export interface EngineSpelled {
      * the target dynamic list's C++, returns the statement pushing the
      * container's packaged walk onto it.
      */
-    readonly meshWalkFill?: (list: string) => string;
+    readonly meshWalkFill?: (list: string, nativeMeshArray?: boolean) => string;
 }
 
 /** A native function definition: its prototype, then its lines. */

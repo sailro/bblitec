@@ -3379,8 +3379,9 @@ function domListenerRows(): [string, Speller][] {
     const dynamicTargetPrelude = (
         methodName: string,
         jsMethodArgs: string,
+        nativeListener = false,
     ): string =>
-        `if (raw_target.get_if<bbl::ir::ObjectRef>() && bbl::ir::has_property(raw_target, bbl::ir::Value(std::string(${cppStringLiteral(methodName)})))) { bbl::ir::MethodCache cache; static_cast<void>(bbl::ir::call_method(raw_target, ${cppStringLiteral(methodName)}, cache, bbl::js::Array<bbl::ir::Value>{${jsMethodArgs}})); return; } const bbl::DomEventTarget dom_target = [&]() -> bbl::DomEventTarget { if (const auto h = bbl::ir::engine_handle_if<bbl::UiElementHandle>(raw_target)) return bbl::DomEventTarget::node(h->value); if (const auto t = bbl::ir::engine_handle_if<bbl::DomEventTargetValue>(raw_target)) return t->target; if (raw_target.get_if<bbl::ir::ObjectRef>()) return bbl::DomEventTarget::window(); throw bbl::js::NamedError("TypeError", bbl::ir::type_of(raw_target) + " is not an EventTarget"); }(); `;
+        `${nativeListener ? "" : `if (raw_target.get_if<bbl::ir::ObjectRef>() && bbl::ir::has_property(raw_target, bbl::ir::Value(std::string(${cppStringLiteral(methodName)})))) { bbl::ir::MethodCache cache; static_cast<void>(bbl::ir::call_method(raw_target, ${cppStringLiteral(methodName)}, cache, bbl::js::Array<bbl::ir::Value>{${jsMethodArgs}})); return; } `}const bbl::DomEventTarget dom_target = [&]() -> bbl::DomEventTarget { if (const auto h = bbl::ir::engine_handle_if<bbl::UiElementHandle>(raw_target)) return bbl::DomEventTarget::node(h->value); if (const auto t = bbl::ir::engine_handle_if<bbl::DomEventTargetValue>(raw_target)) return t->target; if (raw_target.get_if<bbl::ir::ObjectRef>()) return bbl::DomEventTarget::window(); throw bbl::js::NamedError("TypeError", bbl::ir::type_of(raw_target) + " is not an EventTarget"); }(); `;
     const listenerTail = (params: {
         readonly addBody: string;
         readonly removeBody: string;
@@ -3391,6 +3392,7 @@ function domListenerRows(): [string, Speller][] {
         readonly dynamicOptions: boolean;
         readonly resolvedTarget: { readonly dynamic: boolean };
         readonly removing: boolean;
+        readonly nativeListener?: boolean;
         readonly spelling: IntrinsicSpelling;
     }): {
         readonly body: string;
@@ -3407,20 +3409,19 @@ function domListenerRows(): [string, Speller][] {
             dynamicOptions,
             resolvedTarget,
             removing,
+            nativeListener = false,
             spelling,
         } = params;
         const needsSignal =
             !removing &&
             (dynamicOptions || listenerHasSignal(options, spelling));
         const passOptionsParam =
-            dynamicOptions || (resolvedTarget.dynamic && options !== undefined);
-        const optsExpr = passOptionsParam
-            ? "listener_options"
-            : options
-              ? spelling.convert(options, "value")
-              : "";
+            dynamicOptions ||
+            (!nativeListener &&
+                resolvedTarget.dynamic &&
+                options !== undefined);
         const coreBody = needsSignal
-            ? `bbl::ir::with_optional_abort_signal(${optsExpr}, [&] { ${addBody}; }, [=, &engine = ${engineCpp}] { ${removeBody}; })`
+            ? `bbl::ir::with_optional_abort_signal(${passOptionsParam ? "listener_options" : options ? spelling.convert(options, "value") : ""}, [&] { ${addBody}; }, [=, &engine = ${engineCpp}] { ${removeBody}; })`
             : addBody;
         const prelude = resolvedTarget.dynamic
             ? dynamicTargetPrelude(
@@ -3430,6 +3431,7 @@ function domListenerRows(): [string, Speller][] {
                       "listener",
                       ...(passOptionsParam ? ["listener_options"] : []),
                   ].join(", "),
+                  nativeListener,
               )
             : "";
         return {
@@ -3643,9 +3645,7 @@ function domListenerRows(): [string, Speller][] {
             const surface = spelling.surfaceCanvasEngine();
             const resolvedTarget = resolveTarget(call, spelling, surface);
             const useNativeListener =
-                !removing &&
-                !resolvedTarget.dynamic &&
-                listener?.nativeCallback !== undefined;
+                !removing && listener?.nativeCallback !== undefined;
             const callback = listenerCallback(
                 family,
                 listener,
@@ -3685,6 +3685,7 @@ function domListenerRows(): [string, Speller][] {
                 dynamicOptions,
                 resolvedTarget,
                 removing,
+                nativeListener: useNativeListener,
                 spelling,
             });
             if (useNativeListener) {
@@ -4138,13 +4139,8 @@ function domTargetChange(
     );
     const needsSignal =
         !removing && (dynamicOptions || listenerHasSignal(options, spelling));
-    const optsExpr = dynamicOptions
-        ? "listener_options"
-        : options
-          ? spelling.convert(options, "value")
-          : "";
     const body = needsSignal
-        ? `bbl::ir::with_optional_abort_signal(${optsExpr}, [&] { static_cast<void>(${change.add}); }, [=] { static_cast<void>(${change.remove}); })`
+        ? `bbl::ir::with_optional_abort_signal(${dynamicOptions ? "listener_options" : options ? spelling.convert(options, "value") : ""}, [&] { static_cast<void>(${change.add}); }, [=] { static_cast<void>(${change.remove}); })`
         : `static_cast<void>(${change.add})`;
     const extraParam = dynamicOptions
         ? ", const bbl::ir::Value listener_options"

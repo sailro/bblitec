@@ -361,7 +361,24 @@ export function checkNativeUses(context: NativeUsesContext): NativeUsesResult {
                 return;
             }
             if (parameter?.kind === "prepared") {
-                if (unviewed.kind === "object") use(argument.value, isLayout);
+                if (unviewed.kind === "object") {
+                    use(argument.value, isLayout);
+                    unviewed.fields.forEach((fieldExpr, fieldIndex) => {
+                        const fieldName =
+                            unviewed.layout.fields[fieldIndex]?.name;
+                        if (
+                            fieldName !== undefined &&
+                            (fieldName === "densitySource" ||
+                                fieldName === "plugins" ||
+                                holds(fieldExpr).some(isFunction))
+                        )
+                            for (const each of holds(fieldExpr))
+                                escape(
+                                    each,
+                                    `prepared call field ${fieldName} boxed at ${site(fieldExpr.node)}`,
+                                );
+                    });
+                }
                 return;
             }
             if (parameter?.kind === "typed-bag") {

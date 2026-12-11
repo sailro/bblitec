@@ -458,6 +458,8 @@ template <class T> [[nodiscard]] T read_now(const T& value) { return value; }
  * arrays its braced definition holds, as long-lived as the class: a class
  * is constant-initialized, never built at startup.
  */
+class Shape;
+
 struct Class {
     std::string_view name;
     const Class* base;
@@ -465,6 +467,8 @@ struct Class {
     std::initializer_list<Accessor> accessors;
     ConstructThunk construct;
     std::initializer_list<Method> statics;
+    /** Cached root shape for `Shape::root(this)`, populated lock-free after first use. */
+    mutable std::atomic<const Shape*> root_shape{nullptr};
 };
 
 /** The accessor `key` an instance of `cls` runs: its class's or the nearest base's. */
@@ -523,12 +527,15 @@ public:
 
     /** The shape every object of `cls` starts with; null is an object literal's. */
     [[nodiscard]] static const Shape& root(const Class* cls) {
-        std::lock_guard<std::mutex> lock(shape_mutex());
-        static std::map<const Class*, std::unique_ptr<Shape>> roots;
-        auto& root = roots[cls];
-        if (!root)
-            root.reset(new Shape(cls, {}, false));
-        return *root;
+        if (!cls) {
+            static const Shape* const null_root = &root_locked(nullptr);
+            return *null_root;
+        }
+        if (const Shape* cached = cls->root_shape.load(std::memory_order_acquire))
+            return *cached;
+        const Shape& created = root_locked(cls);
+        cls->root_shape.store(&created, std::memory_order_release);
+        return created;
     }
 
     /** The shape this one transitions to when a property is added (unbounded, for static literals). */
@@ -549,47 +556,66 @@ public:
 
     /**
      * An object's own copy of this shape, once a property is deleted,
-     * redefined, or exceeds shared-shape caps: no transition reaches it and no
-     * inline cache keeps it.
+     * redefined, or exceeds shared-shape caps: no transition reaches it, and
+     * read caches key on its monotonic `version()`.
      */
     [[nodiscard]] std::unique_ptr<Shape> dictionary() const {
         return std::unique_ptr<Shape>(new Shape(class_, properties_, true));
     }
 
-    [[nodiscard]] bool is_dictionary() const { return dictionary_; }
+    [[nodiscard]] bool is_dictionary() const noexcept { return dictionary_; }
+    /** 0 for immutable shared shapes; a unique non-zero version for dictionary shapes, bumped on mutation. */
+    [[nodiscard]] std::uint64_t version() const noexcept { return version_; }
     /** A dictionary shape's own properties, which its object changes in place. */
     [[nodiscard]] std::vector<Property>& dictionary_properties() {
         if (!dictionary_)
             throw std::logic_error("Only a dictionary shape changes in place.");
+        version_ = next_dictionary_version();
         return properties_;
     }
 
-    /** Appends a property to a dictionary shape, keeping its key index up to date. */
+    /** Appends a property to a dictionary shape, keeping its key and integer-slot indices up to date. */
     void dictionary_push(Property property) {
         if (!dictionary_)
             throw std::logic_error("Only a dictionary shape changes in place.");
         const auto slot = static_cast<std::uint32_t>(properties_.size());
         properties_.push_back(std::move(property));
-        if (dict_index_) {
-            dict_index_->emplace(properties_.back().key, slot);
+        if (!dict_state_)
+            dict_state_ = std::make_unique<DictionaryState>();
+        if (dict_state_->index) {
+            dict_state_->index->emplace(properties_.back().key, slot);
         } else if (properties_.size() >= indexed_from) {
-            dict_index_ = std::make_unique<DictIndex>();
-            dict_index_->reserve(properties_.size());
+            dict_state_->index = std::make_unique<DictIndex>();
+            dict_state_->index->reserve(properties_.size());
             for (std::size_t at = 0; at < properties_.size(); ++at)
-                dict_index_->emplace(properties_[at].key, static_cast<std::uint32_t>(at));
+                dict_state_->index->emplace(properties_[at].key, static_cast<std::uint32_t>(at));
         }
+        if (const auto index = canonical_array_index(properties_.back().key))
+            record_integer_slot(dict_state_->integer_slots, *index, slot);
     }
 
-    /** Removes a property slot from a dictionary shape, reindexing shifted slots. */
+    /** Removes a property slot from a dictionary shape, reindexing shifted slots and bumping version. */
     void dictionary_erase(std::size_t slot) {
         if (!dictionary_)
             throw std::logic_error("Only a dictionary shape changes in place.");
-        if (dict_index_)
-            dict_index_->erase(properties_[slot].key);
+        version_ = next_dictionary_version();
+        const auto erased_index = canonical_array_index(properties_[slot].key);
+        if (dict_state_ && dict_state_->index)
+            dict_state_->index->erase(properties_[slot].key);
         properties_.erase(properties_.begin() + static_cast<std::ptrdiff_t>(slot));
-        if (dict_index_) {
-            for (std::size_t at = slot; at < properties_.size(); ++at)
-                (*dict_index_)[properties_[at].key] = static_cast<std::uint32_t>(at);
+        if (dict_state_) {
+            if (dict_state_->index) {
+                for (std::size_t at = slot; at < properties_.size(); ++at)
+                    (*dict_state_->index)[properties_[at].key] = static_cast<std::uint32_t>(at);
+            }
+            if (!dict_state_->integer_slots.empty()) {
+                if (erased_index && *erased_index < dict_state_->integer_slots.size())
+                    dict_state_->integer_slots[*erased_index] = 0;
+                const auto threshold = static_cast<std::uint32_t>(slot + 1);
+                for (auto& entry : dict_state_->integer_slots)
+                    if (entry > threshold)
+                        --entry;
+            }
         }
     }
 
@@ -603,17 +629,14 @@ public:
 
     [[nodiscard]] std::optional<std::uint32_t> find(std::string_view key) const {
         if (dictionary_) {
-            if (dict_index_) {
-                const auto found = dict_index_->find(key);
-                if (found == dict_index_->end())
+            if (dict_state_ && dict_state_->index) {
+                const auto found = dict_state_->index->find(key);
+                if (found == dict_state_->index->end())
                     return std::nullopt;
                 return found->second;
             }
         } else if (shared_lookup_ && !shared_lookup_->index.empty()) {
-            const auto found = shared_lookup_->index.find(key);
-            if (found == shared_lookup_->index.end())
-                return std::nullopt;
-            return found->second;
+            return shared_lookup_->find(key);
         }
         for (std::size_t slot = 0; slot < properties_.size(); ++slot)
             if (properties_[slot].key == key)
@@ -624,27 +647,25 @@ public:
     /**
      * The slot of the property an array index names (`"7"` for 7), where
      * the shape has one: an object keyed by ids reads it without spelling
-     * the key.
+     * the key (both shared and dictionary shapes).
      */
     [[nodiscard]] std::optional<std::uint32_t> integer_slot(double index) const {
-        if (!shared_lookup_)
+        const auto* slots = integer_slots_ptr();
+        if (!slots || !(index >= 0 && index < static_cast<double>(slots->size())))
             return std::nullopt;
-        const auto& slots = shared_lookup_->integer_slots;
-        if (!(index >= 0 && index < static_cast<double>(slots.size())))
-            return std::nullopt;
-        const auto slot = slots[static_cast<std::size_t>(index)];
+        const auto slot = (*slots)[static_cast<std::size_t>(index)];
         if (slot == 0 || static_cast<double>(static_cast<std::size_t>(index)) != index)
             return std::nullopt;
         return slot - 1;
     }
 
     /**
-     * Whether a shared shape lacks the array index `index` names: one
+     * Whether a shape lacks the array index `index` names: one
      * `integer_slots` covers (an object keyed by ids read at an id it
      * lacks).
      */
     [[nodiscard]] bool lacks_integer(double index) const {
-        return !dictionary_ && index >= 0 && index < static_cast<double>(integer_keys) &&
+        return index >= 0 && index < static_cast<double>(integer_keys) &&
                index == std::floor(index) && !integer_slot(index);
     }
 
@@ -652,13 +673,78 @@ public:
     [[nodiscard]] const Class* owner() const { return class_; }
 
 private:
+    static constexpr std::uint32_t empty_slot = std::numeric_limits<std::uint32_t>::max();
+
+    [[nodiscard]] static std::uint64_t hash_key(std::string_view key) noexcept {
+        std::uint64_t hash = 14695981039346656037ULL;
+        for (const unsigned char ch : key) {
+            hash ^= ch;
+            hash *= 1099511628211ULL;
+        }
+        return hash;
+    }
+
+    [[nodiscard]] static std::size_t table_capacity(std::size_t count) noexcept {
+        std::size_t cap = 16;
+        while (cap < count * 2)
+            cap <<= 1;
+        return cap;
+    }
+
+    [[nodiscard]] static std::optional<std::size_t>
+    canonical_array_index(std::string_view key) noexcept {
+        if (key.empty() || key.size() > 4 || (key.size() > 1 && key[0] == '0'))
+            return std::nullopt;
+        std::size_t value = 0;
+        for (const char ch : key) {
+            if (ch < '0' || ch > '9')
+                return std::nullopt;
+            value = value * 10 + static_cast<std::size_t>(ch - '0');
+        }
+        return value < integer_keys ? std::optional<std::size_t>(value) : std::nullopt;
+    }
+
+    static void record_integer_slot(std::vector<std::uint32_t>& slots, std::size_t index,
+                                    std::uint32_t slot) {
+        if (slots.size() <= index)
+            slots.resize(index + 1, 0);
+        slots[index] = slot + 1;
+    }
+
+    template <typename EnsureSlots> void populate_integer_slots(EnsureSlots&& ensure_slots) const {
+        for (std::size_t slot = 0; slot < properties_.size(); ++slot) {
+            if (const auto index = canonical_array_index(properties_[slot].key))
+                record_integer_slot(ensure_slots(), *index, static_cast<std::uint32_t>(slot));
+        }
+    }
+
+    [[nodiscard]] static const Shape& root_locked(const Class* cls) {
+        std::lock_guard<std::mutex> lock(shape_mutex());
+        static std::map<const Class*, std::unique_ptr<Shape>> roots;
+        auto& root = roots[cls];
+        if (!root)
+            root.reset(new Shape(cls, {}, false));
+        return *root;
+    }
+
+    [[nodiscard]] static std::uint64_t next_dictionary_version() noexcept {
+        static std::atomic<std::uint64_t> counter{1};
+        return counter.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    [[nodiscard]] const std::vector<std::uint32_t>* integer_slots_ptr() const noexcept {
+        if (dictionary_)
+            return dict_state_ ? &dict_state_->integer_slots : nullptr;
+        return shared_lookup_ ? &shared_lookup_->integer_slots : nullptr;
+    }
+
     struct DictKeyHash {
         using is_transparent = void;
         [[nodiscard]] std::size_t operator()(std::string_view key) const noexcept {
-            return std::hash<std::string_view>{}(key);
+            return static_cast<std::size_t>(hash_key(key));
         }
         [[nodiscard]] std::size_t operator()(const std::string& key) const noexcept {
-            return std::hash<std::string_view>{}(key);
+            return static_cast<std::size_t>(hash_key(key));
         }
     };
     struct DictKeyEqual {
@@ -669,34 +755,131 @@ private:
         }
     };
     using DictIndex = std::unordered_map<std::string, std::uint32_t, DictKeyHash, DictKeyEqual>;
-    using TransitionList = std::vector<std::pair<Property, std::unique_ptr<Shape>>>;
+    struct DictionaryState {
+        std::unique_ptr<DictIndex> index;
+        std::vector<std::uint32_t> integer_slots;
+    };
+
+    struct SlotEntry {
+        std::uint64_t hash = 0;
+        std::string_view key;
+        std::uint32_t slot = empty_slot;
+    };
     struct SharedLookup {
-        /** Each key's slot, over `properties_`'s own strings, which a shared shape never changes. */
-        std::unordered_map<std::string_view, std::uint32_t> index;
+        /** Flat open-addressed key index over `properties_`'s immutable strings. */
+        std::vector<SlotEntry> index;
         /** Each small array index's slot plus one (`integer_slot`); 0 where the shape lacks it. */
         std::vector<std::uint32_t> integer_slots;
+
+        void build_index(const std::vector<Property>& props) {
+            index.assign(table_capacity(props.size()), SlotEntry{});
+            const std::size_t mask = index.size() - 1;
+            for (std::size_t slot = 0; slot < props.size(); ++slot) {
+                const std::string_view key = props[slot].key;
+                const std::uint64_t h = hash_key(key);
+                std::size_t pos = static_cast<std::size_t>(h) & mask;
+                while (index[pos].slot != empty_slot)
+                    pos = (pos + 1) & mask;
+                index[pos] = {h, key, static_cast<std::uint32_t>(slot)};
+            }
+        }
+
+        [[nodiscard]] std::optional<std::uint32_t> find(std::string_view key) const noexcept {
+            const std::uint64_t h = hash_key(key);
+            const std::size_t mask = index.size() - 1;
+            std::size_t pos = static_cast<std::size_t>(h) & mask;
+            while (true) {
+                const auto& entry = index[pos];
+                if (entry.slot == empty_slot)
+                    return std::nullopt;
+                if (entry.hash == h && entry.key == key)
+                    return entry.slot;
+                pos = (pos + 1) & mask;
+            }
+        }
+    };
+
+    struct TransitionEntry {
+        std::uint64_t hash = 0;
+        std::string_view key;
+        const Shape* shape = nullptr;
+        bool enumerable = false;
+        bool accessor = false;
+    };
+    struct TransitionTable {
+        std::vector<std::pair<Property, std::unique_ptr<Shape>>> list;
+        /** Open-addressed lookup built once fan-out reaches `indexed_from`; keys view target shapes' immutable properties. */
+        std::vector<TransitionEntry> index;
+
+        void insert_index_entry(std::string_view key, bool enumerable, bool accessor,
+                                const Shape* shape) {
+            const std::uint64_t h = hash_key(key);
+            const std::size_t mask = index.size() - 1;
+            std::size_t pos = static_cast<std::size_t>(h) & mask;
+            while (index[pos].shape != nullptr)
+                pos = (pos + 1) & mask;
+            index[pos] = {h, key, shape, enumerable, accessor};
+        }
+
+        void rebuild_index(std::size_t capacity) {
+            index.assign(capacity, TransitionEntry{});
+            for (const auto& [property, shape] : list)
+                insert_index_entry(shape->properties().back().key, property.enumerable,
+                                   property.accessor, shape.get());
+        }
+
+        [[nodiscard]] const Shape* find(std::string_view key, bool enumerable,
+                                        bool accessor) const noexcept {
+            if (!index.empty()) {
+                const std::uint64_t h = hash_key(key);
+                const std::size_t mask = index.size() - 1;
+                std::size_t pos = static_cast<std::size_t>(h) & mask;
+                while (true) {
+                    const auto& entry = index[pos];
+                    if (entry.shape == nullptr)
+                        return nullptr;
+                    if (entry.hash == h && entry.enumerable == enumerable &&
+                        entry.accessor == accessor && entry.key == key)
+                        return entry.shape;
+                    pos = (pos + 1) & mask;
+                }
+            }
+            for (const auto& [property, shape] : list)
+                if (property.key == key && property.enumerable == enumerable &&
+                    property.accessor == accessor)
+                    return shape.get();
+            return nullptr;
+        }
     };
 
     [[nodiscard]] const Shape* transition(std::string_view key, bool enumerable, bool accessor,
                                           bool capped) const {
         std::lock_guard<std::mutex> lock(shape_mutex());
         if (transitions_) {
-            for (const auto& [property, shape] : *transitions_)
-                if (property.key == key && property.enumerable == enumerable &&
-                    property.accessor == accessor)
-                    return shape.get();
+            if (const Shape* found = transitions_->find(key, enumerable, accessor))
+                return found;
         }
         if (capped && (properties_.size() >= max_shared_properties ||
-                       (transitions_ && transitions_->size() >= max_transitions)))
+                       (transitions_ && transitions_->list.size() >= max_transitions)))
             return nullptr;
         if (!transitions_)
-            transitions_ = std::make_unique<TransitionList>();
+            transitions_ = std::make_unique<TransitionTable>();
         const Property added{std::string(key), enumerable, accessor};
         auto properties = properties_;
         properties.push_back(added);
-        transitions_->emplace_back(
-            added, std::unique_ptr<Shape>(new Shape(class_, std::move(properties), false)));
-        return transitions_->back().second.get();
+        auto created = std::unique_ptr<Shape>(new Shape(class_, std::move(properties), false));
+        const Shape* next = created.get();
+        transitions_->list.emplace_back(added, std::move(created));
+        if (!transitions_->index.empty()) {
+            if (transitions_->list.size() * 2 >= transitions_->index.size())
+                transitions_->rebuild_index(transitions_->index.size() * 2);
+            else
+                transitions_->insert_index_entry(next->properties().back().key, enumerable,
+                                                 accessor, next);
+        } else if (transitions_->list.size() >= indexed_from) {
+            transitions_->rebuild_index(128);
+        }
+        return next;
     }
 
     static std::mutex& shape_mutex() {
@@ -716,48 +899,44 @@ private:
     static constexpr std::size_t integer_keys = 1024;
 
     Shape(const Class* cls, std::vector<Property> properties, bool is_dict)
-        : class_(cls), properties_(std::move(properties)), dictionary_(is_dict) {
+        : class_(cls), properties_(std::move(properties)),
+          version_(is_dict ? next_dictionary_version() : 0), dictionary_(is_dict) {
         if (dictionary_) {
             if (properties_.size() >= indexed_from) {
-                dict_index_ = std::make_unique<DictIndex>();
-                dict_index_->reserve(properties_.size());
+                dict_state_ = std::make_unique<DictionaryState>();
+                dict_state_->index = std::make_unique<DictIndex>();
+                dict_state_->index->reserve(properties_.size());
                 for (std::size_t slot = 0; slot < properties_.size(); ++slot)
-                    dict_index_->emplace(properties_[slot].key, static_cast<std::uint32_t>(slot));
+                    dict_state_->index->emplace(properties_[slot].key,
+                                                static_cast<std::uint32_t>(slot));
             }
+            populate_integer_slots([&]() -> std::vector<std::uint32_t>& {
+                if (!dict_state_)
+                    dict_state_ = std::make_unique<DictionaryState>();
+                return dict_state_->integer_slots;
+            });
             return;
         }
         shared_count().fetch_add(1, std::memory_order_relaxed);
         if (properties_.size() >= indexed_from) {
             shared_lookup_ = std::make_unique<SharedLookup>();
-            shared_lookup_->index.reserve(properties_.size());
-            for (std::size_t slot = 0; slot < properties_.size(); ++slot)
-                shared_lookup_->index.emplace(properties_[slot].key,
-                                              static_cast<std::uint32_t>(slot));
+            shared_lookup_->build_index(properties_);
         }
-        for (std::size_t slot = 0; slot < properties_.size(); ++slot) {
-            const std::string& key = properties_[slot].key;
-            // A canonical array index: digits, no leading zero but "0".
-            if (key.empty() || key.size() > 4 || (key.size() > 1 && key[0] == '0') ||
-                !std::all_of(key.begin(), key.end(), [](char c) { return c >= '0' && c <= '9'; }))
-                continue;
-            const auto index = static_cast<std::size_t>(std::stoul(key));
-            if (index >= integer_keys)
-                continue;
+        populate_integer_slots([&]() -> std::vector<std::uint32_t>& {
             if (!shared_lookup_)
                 shared_lookup_ = std::make_unique<SharedLookup>();
-            if (shared_lookup_->integer_slots.size() <= index)
-                shared_lookup_->integer_slots.resize(index + 1, 0);
-            shared_lookup_->integer_slots[index] = static_cast<std::uint32_t>(slot + 1);
-        }
+            return shared_lookup_->integer_slots;
+        });
     }
 
     const Class* class_;
     std::vector<Property> properties_;
-    /** Immutable key/integer lookup for shared shapes; null for small non-indexed shapes and dicts. */
+    /** Immutable flat key/integer lookup for shared shapes; null for small non-indexed shapes and dicts. */
     std::unique_ptr<SharedLookup> shared_lookup_;
-    /** Key-to-slot index in dictionary mode, owning its key strings so mutations stay safe. */
-    std::unique_ptr<DictIndex> dict_index_;
-    mutable std::unique_ptr<TransitionList> transitions_;
+    /** Mutable key/integer lookup in dictionary mode; null for shared shapes and empty dicts. */
+    std::unique_ptr<DictionaryState> dict_state_;
+    mutable std::unique_ptr<TransitionTable> transitions_;
+    std::uint64_t version_ = 0;
     bool dictionary_ = false;
 };
 
@@ -1153,6 +1332,16 @@ struct PropertyCache {
     /** For a write that added the property: the shape it transitioned to. */
     const Shape* next = nullptr;
     std::uint32_t slot = 0;
+    /** 0 for shared shapes (matched by pointer); non-zero monotonic version for dictionary reads. */
+    std::uint64_t version = 0;
+
+    [[nodiscard]] bool matches_read(const Shape* current) const noexcept {
+        return next == nullptr && (version == 0 ? current == shape : current->version() == version);
+    }
+
+    [[nodiscard]] bool matches_write(const Shape* current) const noexcept {
+        return version == 0 && current == shape;
+    }
 };
 
 /** A method call's inline cache: the shape last seen and what it called. */
@@ -1176,7 +1365,8 @@ inline const Class aggregate_error_class{"AggregateError", &error_class, {}, {},
  * neither enumerable.
  */
 [[nodiscard]] inline Value make_named_error(std::string message, std::string name) {
-    const Shape& shape = Shape::root(&error_class).with("message", false).with("name", false);
+    static const Shape& shape =
+        Shape::root(&error_class).with("message", false).with("name", false);
     return Value(js::make_gc_shared<Object>(
         shape, std::vector<Value>{Value(std::move(message)), Value(std::move(name))}));
 }
@@ -1187,13 +1377,24 @@ inline const Class aggregate_error_class{"AggregateError", &error_class, {}, {},
  * its own property (`make_named_error`).
  */
 [[nodiscard]] inline Value make_error(std::string_view name, std::string message) {
-    const Class& cls = name == "TypeError"        ? type_error_class
-                       : name == "RangeError"     ? range_error_class
-                       : name == "AggregateError" ? aggregate_error_class
-                                                  : error_class;
-    if (&cls == &error_class && name != "Error")
+    if (name == "TypeError") {
+        static const Shape& shape = Shape::root(&type_error_class).with("message", false);
+        return Value(
+            js::make_gc_shared<Object>(shape, std::vector<Value>{Value(std::move(message))}));
+    }
+    if (name == "RangeError") {
+        static const Shape& shape = Shape::root(&range_error_class).with("message", false);
+        return Value(
+            js::make_gc_shared<Object>(shape, std::vector<Value>{Value(std::move(message))}));
+    }
+    if (name == "AggregateError") {
+        static const Shape& shape = Shape::root(&aggregate_error_class).with("message", false);
+        return Value(
+            js::make_gc_shared<Object>(shape, std::vector<Value>{Value(std::move(message))}));
+    }
+    if (name != "Error")
         return make_named_error(std::move(message), std::string(name));
-    const Shape& shape = Shape::root(&cls).with("message", false);
+    static const Shape& shape = Shape::root(&error_class).with("message", false);
     return Value(js::make_gc_shared<Object>(shape, std::vector<Value>{Value(std::move(message))}));
 }
 
@@ -2808,7 +3009,7 @@ inline std::map<std::size_t, Value>& function_properties() {
 [[nodiscard]] inline Value get(const Value& object, std::string_view key, PropertyCache& cache) {
     if (const auto* reference = object.get_if<ObjectRef>()) {
         const Object& target = **reference;
-        if (target.shape == cache.shape && cache.next == nullptr)
+        if (cache.matches_read(target.shape))
             return target.slots[cache.slot];
         if (target.internal.index() != 0)
             if (auto answered = detail::internal_get(target, key))
@@ -2825,8 +3026,7 @@ inline std::map<std::size_t, Value>& function_properties() {
                 const Value pair = target.slots[*slot];
                 return detail::read_accessor(self, pair);
             }
-            if (!target.shape->is_dictionary())
-                cache = {target.shape, nullptr, *slot};
+            cache = {target.shape, nullptr, *slot, target.shape->version()};
             return target.slots[*slot];
         }
         if (const auto* method = find_method(target.shape->owner(), key))
@@ -2948,7 +3148,7 @@ inline std::map<std::size_t, Value>& function_properties() {
                                          PropertyCache& cache, Value&& holder = Value()) {
     if (const auto* reference = object.get_if<ObjectRef>()) {
         const Object& target = **reference;
-        if (target.shape == cache.shape && cache.next == nullptr)
+        if (cache.matches_read(target.shape))
             return target.slots[cache.slot];
     }
     holder = get(object, key, cache);
@@ -3011,7 +3211,7 @@ inline void add_property(Object& target, std::string_view key, const Value& valu
         target.push_dictionary_property({std::string(key), true, accessor});
     } else if (const Shape* next = target.shape->try_with(key, true, accessor)) {
         if (cache)
-            *cache = {target.shape, next, static_cast<std::uint32_t>(target.slots.size())};
+            *cache = {target.shape, next, static_cast<std::uint32_t>(target.slots.size()), 0};
         target.shape = next;
     } else {
         target.push_dictionary_property({std::string(key), true, accessor});
@@ -3028,7 +3228,7 @@ inline void set(const Value& object, std::string_view key, const Value& value, P
                 Strictness strictness = Strictness::strict) {
     if (const auto* reference = object.get_if<ObjectRef>()) {
         Object& target = **reference;
-        if (target.shape == cache.shape) {
+        if (cache.matches_write(target.shape)) {
             if (cache.next) {
                 target.shape = cache.next;
                 target.slots.push_back(value);
@@ -3054,7 +3254,7 @@ inline void set(const Value& object, std::string_view key, const Value& value, P
                 return;
             }
             if (!target.shape->is_dictionary())
-                cache = {target.shape, nullptr, *slot};
+                cache = {target.shape, nullptr, *slot, 0};
             target.slots[*slot] = value;
             return;
         }
@@ -6336,7 +6536,7 @@ inline Value search_params_string_method(const Value& self, Array<Value>) {
 inline void define(const Value& object, std::string_view key, const Value& value,
                    PropertyCache& cache) {
     Object& target = **object.get_if<ObjectRef>();
-    if (target.shape == cache.shape) {
+    if (cache.matches_write(target.shape)) {
         if (cache.next) {
             target.shape = cache.next;
             target.slots.push_back(value);
@@ -6349,7 +6549,7 @@ inline void define(const Value& object, std::string_view key, const Value& value
         if (target.shape->properties()[*slot].accessor)
             target.own_properties()[*slot].accessor = false;
         else if (!target.shape->is_dictionary())
-            cache = {target.shape, nullptr, *slot};
+            cache = {target.shape, nullptr, *slot, 0};
         target.slots[*slot] = value;
         return;
     }
