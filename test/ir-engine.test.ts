@@ -14555,7 +14555,7 @@ test("copies the geometry textures an array holds, each element read as the text
     // as the value it holds, a render texture either way.
     assert.match(
         cpp,
-        /bbl::CopyTaskOptions\{"tile", bbl::ir::unbox_engine_widened<bbl::RenderTextureRef, bbl::RenderTargetHandle>\(bbl::ir::native_element\(/,
+        /bbl::CopyTaskOptions\{"tile", bbl::ir::unbox_engine_widened<bbl::RenderTextureRef, bbl::RenderTargetHandle>\(bbl::ir::element\(/,
     );
 });
 

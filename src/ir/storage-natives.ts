@@ -1742,15 +1742,21 @@ export function analyzeNativeAllocations(
                   // names, checked when stored.
                   stores.map((each) => {
                       const heldRep = representation(each);
-                      return key(
+                      const inferred =
                           heldRep.kind === "dynamic"
                               ? representationOf(
                                     checker,
                                     each.type,
                                     bakedVideos,
                                 )
-                              : heldRep,
-                      );
+                              : heldRep;
+                      if (
+                          heldRep.kind === "dynamic" &&
+                          inferred.kind === "handle" &&
+                          inferred.handle === "render-target"
+                      )
+                          return "dynamic";
+                      return key(inferred);
                   })
                 : sitesOf.map((each) => {
                       const element = isDictionarySite(each)
