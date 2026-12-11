@@ -370,6 +370,9 @@ export function checkNativeUses(context: NativeUsesContext): NativeUsesResult {
                             fieldName !== undefined &&
                             (fieldName === "densitySource" ||
                                 fieldName === "plugins" ||
+                                fieldName === "lines" ||
+                                fieldName === "points" ||
+                                fieldName === "colors" ||
                                 (fieldName === "parameters" &&
                                     unview(fieldExpr).kind !== "object") ||
                                 holds(fieldExpr).some(isFunction))

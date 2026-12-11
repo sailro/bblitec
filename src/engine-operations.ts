@@ -2811,7 +2811,7 @@ const CAMERA_DEFERRALS = [
 
 /** A predicate of no argument as a deferral the runtime calls with the press's event (`CAMERA_DEFERRALS`' `takesEvent`), which it ignores. */
 function pointerPredicateCpp(predicate: string): string {
-    return `[predicate = ${predicate}](const bbl::PlatformMouseEvent&) { return static_cast<bool>(predicate()); }`;
+    return `[predicate = ${predicate}](const bbl::PlatformMouseEvent&) mutable { return static_cast<bool>(predicate()); }`;
 }
 
 /** An options bag naming a member `CAMERA_DEFERRALS` lacks refuses with this. */

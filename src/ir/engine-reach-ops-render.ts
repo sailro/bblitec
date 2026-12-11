@@ -1196,7 +1196,7 @@ function linesCpp(
     const rows =
         options?.field?.(points ? "points" : "lines") ??
         refuse(site, "A line call's rows are not spelled here.");
-    return `bbl::ir::line_rows(${rows.cpp}, ${points})`;
+    return `bbl::ir::line_rows(${rows.boxed?.() ?? rows.cpp}, ${points})`;
 }
 
 /**

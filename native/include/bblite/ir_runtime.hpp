@@ -1588,6 +1588,9 @@ template <typename T> [[nodiscard]] bool truthy_optional(const std::optional<T>&
 }
 
 /** `value === other` for a primitive `other`: the value's alternative compared, unboxed. */
+[[nodiscard]] inline bool strict_equals(const Value& left, const Value& right) {
+    return left == right;
+}
 [[nodiscard]] inline bool strict_equals(const Value& value, bool other) {
     const auto* held = value.get_if<bool>();
     return held && *held == other;
@@ -1886,6 +1889,9 @@ template <typename T, typename U>
         },
         value.storage());
 }
+
+[[nodiscard]] inline double to_number(double value) noexcept { return value; }
+[[nodiscard]] inline double to_number(bool value) noexcept { return value ? 1.0 : 0.0; }
 
 namespace detail {
 [[nodiscard]] inline std::optional<std::size_t> own_slot(const Object& object,

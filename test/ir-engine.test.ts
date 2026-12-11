@@ -5496,7 +5496,7 @@ main().catch(console.error);
     );
     assert.match(
         cpp,
-        /bbl::attach_control\(\w+, \w+, \w+, bbl::CameraControlOptions\{\[predicate = bbl::js::make_closure\(.+\)\]\(const bbl::PlatformMouseEvent&\) \{ return static_cast<bool>\(predicate\(\)\); \}, bbl::js::make_closure\(.+\), \{\}\}\)/,
+        /bbl::attach_control\(\w+, \w+, \w+, bbl::CameraControlOptions\{\[predicate = bbl::js::make_closure\(.+\)\]\(const bbl::PlatformMouseEvent&\) mutable \{ return static_cast<bool>\(predicate\(\)\); \}, bbl::js::make_closure\(.+\), \{\}\}\)/,
     );
     assert.match(
         cpp,
