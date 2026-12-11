@@ -45,6 +45,18 @@ void UiSystemInterface::SetMouseCursor(const Rml::String& name) {
     }
 }
 
+void UiSystemInterface::JoinPath(Rml::String& translated_path, const Rml::String& document_path,
+                                 const Rml::String& path) {
+    const std::string lower = js::string_lower(path);
+    if (lower.starts_with("data:") || lower.starts_with("http://") ||
+        lower.starts_with("https://") || lower.starts_with("bbl-mask://") ||
+        lower.starts_with("bbl-nearest://") || lower.starts_with("bbl-canvas://")) {
+        translated_path = path;
+        return;
+    }
+    SystemInterface_SDL::JoinPath(translated_path, document_path, path);
+}
+
 namespace {
 
 [[maybe_unused]] std::optional<SystemFontFace>

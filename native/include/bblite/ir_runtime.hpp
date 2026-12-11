@@ -2761,11 +2761,11 @@ namespace detail {
  * another's formatted.
  */
 template <typename Use> decltype(auto) with_index_key(double index, Use&& use) {
-    constexpr std::size_t small = 1024;
-    if (index >= 0 && index < static_cast<double>(small) && index == std::floor(index)) {
-        static const std::array<std::string, small> keys = [] {
-            std::array<std::string, small> spelled;
-            for (std::size_t each = 0; each < small; ++each)
+    constexpr std::size_t cached_limit = 1024;
+    if (index >= 0 && index < static_cast<double>(cached_limit) && index == std::floor(index)) {
+        static const std::array<std::string, cached_limit> keys = [] {
+            std::array<std::string, cached_limit> spelled;
+            for (std::size_t each = 0; each < cached_limit; ++each)
                 spelled[each] = std::to_string(each);
             return spelled;
         }();
@@ -8494,59 +8494,9 @@ inline std::string encode_uri_component(const std::string& input) {
     return out;
 }
 
-inline std::string base64_encode(const std::string& input) {
-    static constexpr char table[] =
-        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    std::string out;
-    out.reserve(((input.size() + 2) / 3) * 4);
-    std::size_t i = 0;
-    while (i < input.size()) {
-        const std::uint32_t a = static_cast<unsigned char>(input[i++]);
-        const bool has_b = i < input.size();
-        const std::uint32_t b = has_b ? static_cast<unsigned char>(input[i++]) : 0u;
-        const bool has_c = i < input.size();
-        const std::uint32_t c = has_c ? static_cast<unsigned char>(input[i++]) : 0u;
-        const std::uint32_t triple = (a << 16) | (b << 8) | c;
-        out.push_back(table[(triple >> 18) & 0x3F]);
-        out.push_back(table[(triple >> 12) & 0x3F]);
-        out.push_back(has_b ? table[(triple >> 6) & 0x3F] : '=');
-        out.push_back(has_c ? table[triple & 0x3F] : '=');
-    }
-    return out;
-}
+inline std::string base64_encode(const std::string& input) { return js::string_to_base64(input); }
 
-inline std::string base64_decode(const std::string& input) {
-    auto val = [](unsigned char c) -> int {
-        if (c >= 'A' && c <= 'Z')
-            return c - 'A';
-        if (c >= 'a' && c <= 'z')
-            return c - 'a' + 26;
-        if (c >= '0' && c <= '9')
-            return c - '0' + 52;
-        if (c == '+')
-            return 62;
-        if (c == '/')
-            return 63;
-        return -1;
-    };
-    std::string out;
-    std::uint32_t buf = 0;
-    int bits = 0;
-    for (unsigned char c : input) {
-        if (c == '=')
-            break;
-        const int v = val(c);
-        if (v < 0)
-            continue;
-        buf = (buf << 6) | static_cast<std::uint32_t>(v);
-        bits += 6;
-        if (bits >= 8) {
-            bits -= 8;
-            out.push_back(static_cast<char>((buf >> bits) & 0xFF));
-        }
-    }
-    return out;
-}
+inline std::string base64_decode(const std::string& input) { return js::string_from_base64(input); }
 
 inline Value string_code_point_at(const std::string& s, double pos_d) {
     if (std::isnan(pos_d))

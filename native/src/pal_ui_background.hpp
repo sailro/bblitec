@@ -135,6 +135,162 @@ inline bool ui_background_gradient_layers(std::string_view value) {
     }
 }
 
+struct UiBackgroundUrlLayer {
+    std::string image;
+    std::string position = "0% 0%";
+    std::string size = "auto";
+    std::string repeat = "repeat";
+    std::string color = "transparent";
+};
+
+/** Parses a single-layer CSS `background` shorthand carrying a `url(...)` image. */
+inline std::optional<UiBackgroundUrlLayer> ui_background_url_layer(std::string_view value) {
+    std::vector<std::string> tokens;
+    std::string current;
+    int depth = 0;
+    char quote = 0;
+    auto flush = [&] {
+        if (!current.empty()) {
+            tokens.push_back(std::move(current));
+            current.clear();
+        }
+    };
+    for (std::size_t i = 0; i < value.size(); ++i) {
+        const char ch = value[i];
+        if (quote != 0) {
+            current.push_back(ch);
+            if (ch == '\\' && i + 1 < value.size())
+                current.push_back(value[++i]);
+            else if (ch == quote)
+                quote = 0;
+            continue;
+        }
+        if (ch == '"' || ch == '\'') {
+            quote = ch;
+            current.push_back(ch);
+            continue;
+        }
+        if (ch == '(') {
+            ++depth;
+            current.push_back(ch);
+            continue;
+        }
+        if (ch == ')') {
+            if (depth == 0)
+                return std::nullopt;
+            --depth;
+            current.push_back(ch);
+            continue;
+        }
+        if (depth == 0) {
+            if (ch == ',')
+                return std::nullopt;
+            if (ch == '/') {
+                flush();
+                tokens.emplace_back("/");
+                continue;
+            }
+            if (std::isspace(static_cast<unsigned char>(ch))) {
+                flush();
+                continue;
+            }
+        }
+        current.push_back(ch);
+    }
+    if (quote != 0 || depth != 0)
+        return std::nullopt;
+    flush();
+
+    UiBackgroundUrlLayer layer;
+    bool found_url = false;
+    bool after_slash = false;
+    std::vector<std::string> pos_tokens;
+    std::vector<std::string> size_tokens;
+    const auto is_length_or_pct = [](std::string_view lower) {
+        if (lower.empty())
+            return false;
+        const char c = lower.front();
+        return (c >= '0' && c <= '9') || c == '.' || c == '+' || c == '-' ||
+               lower.starts_with("calc(") || lower.starts_with("min(") ||
+               lower.starts_with("max(") || lower.starts_with("clamp(");
+    };
+    const auto is_pos_keyword = [](std::string_view lower) {
+        return lower == "left" || lower == "right" || lower == "top" || lower == "bottom" ||
+               lower == "center";
+    };
+    for (const std::string& token : tokens) {
+        const std::string lower = js::string_lower(token);
+        if (lower.starts_with("url(") && token.back() == ')') {
+            if (found_url)
+                return std::nullopt;
+            std::string_view inner(token.data() + 4, token.size() - 5);
+            while (!inner.empty() && std::isspace(static_cast<unsigned char>(inner.front())))
+                inner.remove_prefix(1);
+            while (!inner.empty() && std::isspace(static_cast<unsigned char>(inner.back())))
+                inner.remove_suffix(1);
+            if (inner.size() >= 2 && ((inner.front() == '"' && inner.back() == '"') ||
+                                      (inner.front() == '\'' && inner.back() == '\''))) {
+                inner.remove_prefix(1);
+                inner.remove_suffix(1);
+            }
+            if (inner.empty())
+                return std::nullopt;
+            layer.image = std::string(inner);
+            found_url = true;
+            after_slash = false;
+            continue;
+        }
+        if (token == "/") {
+            if (pos_tokens.empty() || after_slash)
+                return std::nullopt;
+            after_slash = true;
+            continue;
+        }
+        if (lower == "no-repeat" || lower == "repeat" || lower == "repeat-x" ||
+            lower == "repeat-y" || lower == "space" || lower == "round") {
+            layer.repeat = (lower == "no-repeat") ? "no-repeat" : "repeat";
+            after_slash = false;
+            continue;
+        }
+        if (lower == "scroll" || lower == "fixed" || lower == "local" || lower == "border-box" ||
+            lower == "padding-box" || lower == "content-box") {
+            after_slash = false;
+            continue;
+        }
+        if (after_slash) {
+            if (lower == "cover" || lower == "contain" || lower == "auto" ||
+                is_length_or_pct(lower)) {
+                size_tokens.push_back(lower);
+                if (lower == "cover" || lower == "contain" || size_tokens.size() == 2)
+                    after_slash = false;
+                continue;
+            }
+            after_slash = false;
+        }
+        if (pos_tokens.size() < 2 && (is_pos_keyword(lower) || is_length_or_pct(lower))) {
+            pos_tokens.push_back(token);
+            continue;
+        }
+        if (layer.color != "transparent")
+            return std::nullopt;
+        layer.color = token;
+    }
+    if (!found_url)
+        return std::nullopt;
+    if (!pos_tokens.empty()) {
+        std::string pos = pos_tokens[0];
+        if (pos_tokens.size() == 2)
+            pos += " " + pos_tokens[1];
+        layer.position = ui_background_offsets(pos);
+    }
+    if (!size_tokens.empty()) {
+        layer.size = size_tokens[0];
+        if (size_tokens.size() == 2)
+            layer.size += " " + size_tokens[1];
+    }
+    return layer;
+}
+
 /** One PAL-owned override restores the live stylesheet and source inline value on removal. */
 struct UiScopedStyleProperty {
     std::optional<Rml::Property> original, applied;

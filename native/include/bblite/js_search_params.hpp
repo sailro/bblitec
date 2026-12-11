@@ -180,37 +180,41 @@ inline std::string string_to_base64(const std::string& input) {
     return bytes_to_base64(bytes);
 }
 
-/** `atob(data)`: forgiving-base64 decode, each byte one UTF-16 unit, or an InvalidCharacterError. */
-inline std::string string_from_base64(const std::string& input) {
+/** Forgiving-base64 decode into raw bytes, or an InvalidCharacterError. */
+inline std::vector<std::uint8_t> base64_to_bytes(std::string_view input) {
     const auto invalid = [] {
         return NamedError("InvalidCharacterError",
                           "The string to be decoded is not correctly encoded.");
     };
-    std::u16string data;
-    for (const char16_t unit : string_code_units(input))
-        if (unit != 0x09 && unit != 0x0A && unit != 0x0C && unit != 0x0D && unit != 0x20)
-            data.push_back(unit);
-    if (data.size() % 4 == 0 && !data.empty() && data.back() == u'=') {
+    std::string data;
+    data.reserve(input.size());
+    for (const char ch : input) {
+        const auto byte = static_cast<unsigned char>(ch);
+        if (byte != 0x09 && byte != 0x0A && byte != 0x0C && byte != 0x0D && byte != 0x20)
+            data.push_back(ch);
+    }
+    if (data.size() % 4 == 0 && !data.empty() && data.back() == '=') {
         data.pop_back();
-        if (data.back() == u'=')
+        if (!data.empty() && data.back() == '=')
             data.pop_back();
     }
     if (data.size() % 4 == 1)
         throw invalid();
-    std::u16string output;
+    std::vector<std::uint8_t> output;
+    output.reserve(data.size() * 3 / 4);
     std::uint32_t buffer = 0;
     int bits = 0;
-    for (const char16_t unit : data) {
+    for (const char ch : data) {
         std::uint32_t value = 0;
-        if (unit >= u'A' && unit <= u'Z')
-            value = unit - u'A';
-        else if (unit >= u'a' && unit <= u'z')
-            value = unit - u'a' + 26;
-        else if (unit >= u'0' && unit <= u'9')
-            value = unit - u'0' + 52;
-        else if (unit == u'+')
+        if (ch >= 'A' && ch <= 'Z')
+            value = static_cast<std::uint32_t>(ch - 'A');
+        else if (ch >= 'a' && ch <= 'z')
+            value = static_cast<std::uint32_t>(ch - 'a' + 26);
+        else if (ch >= '0' && ch <= '9')
+            value = static_cast<std::uint32_t>(ch - '0' + 52);
+        else if (ch == '+')
             value = 62;
-        else if (unit == u'/')
+        else if (ch == '/')
             value = 63;
         else
             throw invalid();
@@ -218,9 +222,19 @@ inline std::string string_from_base64(const std::string& input) {
         bits += 6;
         if (bits >= 8) {
             bits -= 8;
-            output.push_back(static_cast<char16_t>((buffer >> bits) & 0xFFu));
+            output.push_back(static_cast<std::uint8_t>((buffer >> bits) & 0xFFu));
         }
     }
+    return output;
+}
+
+/** `atob(data)`: forgiving-base64 decode, each byte one UTF-16 unit, or an InvalidCharacterError. */
+inline std::string string_from_base64(const std::string& input) {
+    const auto bytes = base64_to_bytes(input);
+    std::u16string output;
+    output.reserve(bytes.size());
+    for (const std::uint8_t byte : bytes)
+        output.push_back(static_cast<char16_t>(byte));
     return string_from_code_units(output);
 }
 

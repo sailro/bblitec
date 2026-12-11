@@ -40,14 +40,8 @@ std::vector<std::uint8_t> read_image_source_bytes(const std::string& source) {
         if (comma == std::string::npos)
             throw std::runtime_error("Invalid data: image URL.");
         const std::string_view header(source.data(), comma);
-        if (header.find(";base64") != std::string_view::npos) {
-            const std::u16string units =
-                js::string_code_units(js::string_from_base64(source.substr(comma + 1)));
-            std::vector<std::uint8_t> bytes(units.size());
-            for (std::size_t i = 0; i < units.size(); ++i)
-                bytes[i] = static_cast<std::uint8_t>(units[i] & 0xFFu);
-            return bytes;
-        }
+        if (header.find(";base64") != std::string_view::npos)
+            return js::base64_to_bytes(std::string_view(source).substr(comma + 1));
         throw std::runtime_error("Non-base64 data: image URL is unsupported.");
     }
     if (auto packaged = pal::packaged_response(source); packaged && !packaged->path.empty())

@@ -1800,6 +1800,16 @@ void ui_set_background(Engine& engine, UiElementHandle element, std::string valu
         ui_set_style_property(engine, element, "bbl-background-image", std::move(value));
         return;
     }
+    // Single-layer `url(...)` background shorthand (with optional position/size/repeat/color).
+    if (auto layer = pal::ui_background_url_layer(value)) {
+        ui_set_style_property(engine, element, "background-color", std::move(layer->color));
+        ui_set_style_property(engine, element, "bbl-background-image", "\"" + layer->image + "\"");
+        ui_set_style_property(engine, element, "bbl-background-position",
+                              std::move(layer->position));
+        ui_set_style_property(engine, element, "bbl-background-size", std::move(layer->size));
+        ui_set_style_property(engine, element, "bbl-background-repeat", std::move(layer->repeat));
+        return;
+    }
     if (js::string_lower(value).find("gradient(") != std::string::npos)
         throw std::runtime_error("Native UI background writes represent a colour or plain "
                                  "gradient layers, not: " +

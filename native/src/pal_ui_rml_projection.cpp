@@ -8,8 +8,6 @@ namespace bbl {
 std::string inline_svg_images(std::string markup) {
 #if BBLITE_UI_SVG_IMAGES
     constexpr std::string_view marker = " data-bbl-href=\"";
-    constexpr std::string_view digits =
-        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     for (auto at = markup.find(marker); at != std::string::npos; at = markup.find(marker, at)) {
         const auto begin = at + marker.size();
         const auto end = markup.find('"', begin);
@@ -26,19 +24,8 @@ std::string inline_svg_images(std::string markup) {
             const std::string resolved = pal::resolve_ui_packaged_path(raw_href, parsed->path)
                                              .value_or(asset_path(parsed->path));
             const std::vector<std::uint8_t> bytes = pal::read_binary_file(resolved);
-            replacement = std::string(" href=\"data:") + parsed->mime + ";base64,";
-            replacement.reserve(replacement.size() + (bytes.size() + 2) / 3 * 4 + 1);
-            for (std::size_t index = 0; index < bytes.size(); index += 3) {
-                const std::size_t count = std::min<std::size_t>(3, bytes.size() - index);
-                const std::uint32_t group =
-                    (std::uint32_t(bytes[index]) << 16) |
-                    (count > 1 ? std::uint32_t(bytes[index + 1]) << 8 : 0u) |
-                    (count > 2 ? std::uint32_t(bytes[index + 2]) : 0u);
-                for (std::size_t digit = 0; digit < 4; ++digit)
-                    replacement.push_back(digit <= count ? digits[(group >> (18 - 6 * digit)) & 63]
-                                                         : '=');
-            }
-            replacement.push_back('"');
+            replacement = std::string(" href=\"data:") + parsed->mime + ";base64," +
+                          js::bytes_to_base64(bytes) + "\"";
         }
         markup.replace(at, end + 1 - at, replacement);
         at += replacement.size();

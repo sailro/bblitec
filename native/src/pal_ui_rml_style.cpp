@@ -1059,22 +1059,24 @@ std::string UiRmlRuntime::project_css_math(std::string value, std::string_view p
 }
 
 std::string UiRmlRuntime::project_css(std::string value, std::string_view property) const {
-    // resize and the SVG presentation properties but opacity, which serialize into the SVG
-    // plugin's markup, are not RmlUi's.
-    static_cast<void>(take_css_declarations(value, [](std::string_view name) {
-        return css_property_name_equals(name, "resize") ||
-               std::any_of(ui_svg_presentation_properties.begin(),
-                           ui_svg_presentation_properties.end(), [name](std::string_view svg) {
-                               return svg != "opacity" && css_property_name_equals(name, svg);
-                           });
-    }));
-    if (property == "filter" || property.starts_with(specified_custom_prefix))
-        return value;
-    if (property.empty())
+    if (property.empty()) {
+        // resize and the SVG presentation properties but opacity, which serialize into the SVG
+        // plugin's markup, are not RmlUi's.
+        static_cast<void>(take_css_declarations(value, [](std::string_view name) {
+            return css_property_name_equals(name, "resize") ||
+                   std::any_of(ui_svg_presentation_properties.begin(),
+                               ui_svg_presentation_properties.end(), [name](std::string_view svg) {
+                                   return svg != "opacity" && css_property_name_equals(name, svg);
+                               });
+        }));
         return project_css_outside_filters(
             rml_css_time_longhand_resets(rml_css_transitions(
                 with_specified_custom_properties(rml_css_background_positions(value)))),
             [this](std::string part) { return project_css_fragment(std::move(part), {}); });
+    }
+    if (property == "filter" || property.starts_with(specified_custom_prefix) ||
+        (property == "bbl-background-image" && !pal::ui_background_gradient(value)))
+        return value;
     if (property == "transition")
         value = rml_css_transition_value(value);
     if (property == "bbl-background-position")

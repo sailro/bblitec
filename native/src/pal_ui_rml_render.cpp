@@ -572,37 +572,69 @@ Rml::TextureHandle UiRenderRecorder::LoadTexture(Rml::Vector2i& texture_dimensio
         mask_tint = parsed;
         resolved_source = resolved_source.substr(slash + 1);
     }
-    Rml::FileInterface* files = Rml::GetFileInterface();
-    const std::string path = packaged_url_path(resolved_source);
-    Rml::FileHandle file{};
-    if (auto packaged = pal::resolve_ui_packaged_path(resolved_source, path)) {
-        file = files->Open(*packaged);
-    }
-    if (!file) {
-        file = files->Open(path);
-    }
-    if (!file && !path.empty() && path.front() != '/' && path.front() != '\\' &&
-        path.find("..") == Rml::String::npos && path.find(":") == Rml::String::npos) {
-        file = files->Open(asset_path(path));
-    }
-    if (!file) {
-        if (::bbl::pal::runtime_trace_enabled()) {
-            std::cerr << "[ui-tex-miss] source=" << source << " resolved=" << resolved_source
-                      << " path=" << path << "\n";
+    std::vector<Rml::byte> encoded;
+    Rml::String extension;
+    const std::string lower_source = js::string_lower(resolved_source);
+    if (const std::size_t data_pos = lower_source.find("data:"); data_pos != std::string::npos) {
+        const std::size_t comma = resolved_source.find(',', data_pos + 5);
+        if (comma == std::string::npos)
+            return {};
+        const std::string meta = lower_source.substr(data_pos + 5, comma - (data_pos + 5));
+        if (!meta.ends_with(";base64"))
+            return {};
+        const std::string_view mime(meta.data(), meta.size() - 7);
+        if (mime == "image/png")
+            extension = "png";
+        else if (mime == "image/jpeg" || mime == "image/jpg")
+            extension = "jpg";
+        else if (mime == "image/webp")
+            extension = "webp";
+        else if (mime == "image/gif")
+            extension = "gif";
+        else if (mime == "image/svg+xml")
+            extension = "svg";
+        else
+            return {};
+        try {
+            encoded = js::base64_to_bytes(std::string_view(resolved_source).substr(comma + 1));
+        } catch (const js::NamedError&) {
+            return {};
         }
-        return {};
-    }
-    files->Seek(file, 0, SEEK_END);
-    const std::size_t size = files->Tell(file);
-    files->Seek(file, 0, SEEK_SET);
-    std::vector<Rml::byte> encoded(size);
-    files->Read(encoded.data(), size, file);
-    files->Close(file);
+        if (encoded.empty())
+            return {};
+    } else {
+        Rml::FileInterface* files = Rml::GetFileInterface();
+        const std::string path = packaged_url_path(resolved_source);
+        Rml::FileHandle file{};
+        if (auto packaged = pal::resolve_ui_packaged_path(resolved_source, path)) {
+            file = files->Open(*packaged);
+        }
+        if (!file) {
+            file = files->Open(path);
+        }
+        if (!file && !path.empty() && path.front() != '/' && path.front() != '\\' &&
+            path.find("..") == Rml::String::npos && path.find(":") == Rml::String::npos) {
+            file = files->Open(asset_path(path));
+        }
+        if (!file) {
+            if (::bbl::pal::runtime_trace_enabled()) {
+                std::cerr << "[ui-tex-miss] source=" << source << " resolved=" << resolved_source
+                          << " path=" << path << "\n";
+            }
+            return {};
+        }
+        files->Seek(file, 0, SEEK_END);
+        const std::size_t size = files->Tell(file);
+        files->Seek(file, 0, SEEK_SET);
+        encoded.resize(size);
+        files->Read(encoded.data(), size, file);
+        files->Close(file);
 
-    const std::size_t extension_offset = resolved_source.rfind('.');
-    const Rml::String extension = extension_offset == Rml::String::npos
-                                      ? Rml::String{}
-                                      : resolved_source.substr(extension_offset + 1);
+        const std::size_t extension_offset = resolved_source.rfind('.');
+        extension = extension_offset == Rml::String::npos
+                        ? Rml::String{}
+                        : resolved_source.substr(extension_offset + 1);
+    }
 #if BBLITE_UI_INLINE_SVG
     if (js::string_lower(extension) == "svg" && !mask_tint) {
         const Rml::TextureHandle handle = svg_texture(texture_dimensions, encoded);
@@ -615,8 +647,9 @@ Rml::TextureHandle UiRenderRecorder::LoadTexture(Rml::Vector2i& texture_dimensio
     SDL_Surface* surface = nullptr;
     {
         std::lock_guard lock(image_decoder_mutex());
-        surface = IMG_LoadTyped_IO(SDL_IOFromConstMem(encoded.data(), static_cast<int>(size)), true,
-                                   extension.c_str());
+        surface =
+            IMG_LoadTyped_IO(SDL_IOFromConstMem(encoded.data(), static_cast<int>(encoded.size())),
+                             true, extension.c_str());
     }
     if (!surface) {
         return {};

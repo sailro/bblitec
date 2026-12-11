@@ -1,4 +1,5 @@
 #include "pal_ui_rml.cpp"
+#include <bblite/ir_runtime.hpp>
 #include <cassert>
 #undef assert
 #define assert(condition)                                                                          \
@@ -148,6 +149,27 @@ int main() try {
                Rml::Colourb(0xab, 0xcd, 0xef));
         assert(!raw(written)->GetLocalProperty("decorator"));
         assert(clip(raw(written)) == 0);
+        // Runtime `background: url("data:image/png;base64,...") center / cover no-repeat`
+        // + binary-safe Latin-1 `btoa`/`atob` round-trip (including bytes >= 0x80).
+        const std::string jpeg_sig = js::string_from_char_codes({0xFF, 0xD8, 0xFF, 0xE0});
+        assert(ir::base64_encode(jpeg_sig) == "/9j/4A==");
+        assert(ir::base64_decode("/9j/4A==") == jpeg_sig);
+        const std::string png_b64 =
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==";
+        const auto png_bytes = js::base64_to_bytes(png_b64);
+        std::vector<double> png_codes(png_bytes.begin(), png_bytes.end());
+        assert(ir::base64_encode(js::string_from_char_codes(png_codes)) == png_b64);
+        ui_set_style_property(engine, written, "width", "24px");
+        ui_set_style_property(engine, written, "height", "24px");
+        write_background("url(\"data:image/png;base64," + png_b64 + "\") center / cover no-repeat");
+        update();
+        assert(raw(written)->GetComputedValues().background_color().alpha == 0);
+        const auto data_decorator = raw(written)->GetProperty("decorator")->ToString();
+        assert(data_decorator.find("data:image/png;base64,") != std::string::npos);
+        assert(data_decorator.find("cover 50% 50%") != std::string::npos);
+        const auto& data_frame = pal::record_ui_rml_frame(runtime, 640, 480);
+        assert(std::any_of(data_frame.textures.begin(), data_frame.textures.end(),
+                           [](const auto& tex) { return tex.width == 1 && tex.height == 1; }));
         ui_set_style_property(engine, parent, "background-color", "#abcdef");
         ui_set_style_property(engine, parent, "bbl-zero-clip", "1");
         update();
