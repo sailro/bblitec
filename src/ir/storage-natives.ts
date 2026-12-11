@@ -22,6 +22,10 @@ import {
     unview,
 } from "./model.js";
 import { walkFunction } from "./walk.js";
+import {
+    NATIVE_HANDLE_ARRAY_KINDS,
+    SCENE_NODE_HANDLES,
+} from "../compiler/data-types/handles.js";
 import { typedArrayClassElementCpp } from "../compiler/data-types/typed-arrays.js";
 import type { StorageFlowResult } from "./storage-flow.js";
 import { checkNativeUses } from "./storage-native-uses.js";
@@ -452,8 +456,8 @@ export function analyzeNativeAllocations(
                 }
             }
         });
-    // A struct's field is one place across the layouts it unites: what
-    // their slots hold is one group too, to a fixed point.
+    // A struct's field (or a tuple's slot) is one place across the allocations
+    // it unites: what their slots hold is one group too, to a fixed point.
     for (let united = true; united;) {
         united = false;
         const layoutsOf = new Map<Native, IrLayout[]>();
@@ -493,6 +497,40 @@ export function analyzeNativeAllocations(
                         united = true;
                     }
             }
+        const tupleArraysOf = new Map<Native, ArraySite[]>();
+        for (const arraySite of sites.values())
+            if (isCandidate(arraySite) && arraySite.slots) {
+                const root = find(arraySite);
+                let list = tupleArraysOf.get(root);
+                if (!list) tupleArraysOf.set(root, (list = []));
+                list.push(arraySite);
+            }
+        for (const arrays of tupleArraysOf.values()) {
+            const maxSlots = Math.max(
+                0,
+                ...arrays.map((each) => each.slots?.size ?? 0),
+            );
+            for (let index = 0; index < maxSlots; index++) {
+                const values = arrays.flatMap((each) => [
+                    ...(each.slots?.get(index)?.values ?? []),
+                ]);
+                const natives = values.filter(isCandidate);
+                if (natives.length === 0) continue;
+                const kinds = new Set(natives.map(nativeKind));
+                if (natives.length !== values.length || kinds.size > 1) {
+                    escapeAll(
+                        values,
+                        `tuple slot ${index} holds values of several kinds`,
+                    );
+                    continue;
+                }
+                for (const native of natives)
+                    if (find(native) !== find(natives[0]!)) {
+                        union(native, natives[0]!);
+                        united = true;
+                    }
+            }
+        }
     }
     // A map's keys are all strings or all numbers, as every key its
     // methods take is; a weak map's keys are weak-keyable non-handle objects.
@@ -580,6 +618,20 @@ export function analyzeNativeAllocations(
                 return place ? [[each.type, place]] : [];
             }),
         ),
+        ...[...sites.values()].flatMap((arraySite): [ts.Type, FlowNode][] => {
+            if (!arraySite.slots || !ts.isExpression(arraySite.node)) return [];
+            const type =
+                checker.getContextualType(arraySite.node) ??
+                checker.getTypeAtLocation(arraySite.node);
+            const elems = boundedTupleElements(checker, type);
+            if (!elems) return [];
+            const entries: [ts.Type, FlowNode][] = [];
+            elems.forEach((elem, index) => {
+                const slot = arraySite.slots?.get(index);
+                if (slot) entries.push([elem.type, slot]);
+            });
+            return entries;
+        }),
     ];
     for (const [type, place] of typedPlaces) {
         const absent = absentOf(type);
@@ -1173,6 +1225,7 @@ export function analyzeNativeAllocations(
         equalityPairs,
         setQueries,
         boxedValueSources,
+        tupleSpreadCalls,
         indexedRecords,
         notTuples,
         lengthReads,
@@ -1284,12 +1337,17 @@ export function analyzeNativeAllocations(
                                 else if (isArraySite(held)) {
                                     stored(held.element, value.value);
                                     const index = constantIndex(target.index);
-                                    if (index !== undefined)
+                                    if (index !== undefined) {
+                                        stored(
+                                            held.slots?.get(index),
+                                            value.value,
+                                        );
                                         tupleWrites.push([
                                             held,
                                             index,
                                             value.value,
                                         ]);
+                                    }
                                 } else if (isLayout(held))
                                     for (const name of keyedFields(
                                         target.index,
@@ -1464,14 +1522,22 @@ export function analyzeNativeAllocations(
                     case "array": {
                         const arrayNode = sites.get(value.node);
                         // A spread's elements are its array's group's.
-                        value.elements.forEach((element) => {
-                            if (!element.spread)
+                        const hasSpread = value.elements.some(
+                            (each) => each.spread,
+                        );
+                        value.elements.forEach((element, index) => {
+                            if (!element.spread) {
                                 stored(arrayNode?.element, element.value);
+                                if (!hasSpread)
+                                    stored(
+                                        arrayNode?.slots?.get(index),
+                                        element.value,
+                                    );
+                            }
                         });
                         // A tuple's elements, by index.
                         if (arrayNode)
-                            if (value.elements.some((each) => each.spread))
-                                notTuples.add(arrayNode);
+                            if (hasSpread) notTuples.add(arrayNode);
                             else
                                 tupleStores.set(
                                     arrayNode,
@@ -1570,10 +1636,8 @@ export function analyzeNativeAllocations(
                 ? { kind: "group", group }
                 : undefined;
         }
-        // The one primitive kind every store gives, or, never stored,
+        // The one primitive or handle kind every store gives, or, never stored,
         // the one its type names.
-        // An element is a number, a string or a boolean (or an engine handle for
-        // sets); an engine object's array is handled separately.
         const helds = new Map<string, IrRepresentation>();
         const key = (heldRep: IrRepresentation): string => {
             const found =
@@ -1581,10 +1645,11 @@ export function analyzeNativeAllocations(
                 heldRep.kind === "string" ||
                 heldRep.kind === "boolean"
                     ? heldRep.kind
-                    : isSetSite(root) &&
+                    : (isSetSite(root) || isArraySite(root)) &&
                         engineObjects &&
                         heldRep.kind === "handle" &&
-                        heldRep.absent === "none"
+                        heldRep.absent === "none" &&
+                        NATIVE_HANDLE_ARRAY_KINDS.has(heldRep.handle)
                       ? `handle:${heldRep.handle}`
                       : undefined;
             if (found !== undefined) helds.set(found, heldRep);
@@ -1625,6 +1690,42 @@ export function analyzeNativeAllocations(
                           : "dynamic";
                   }),
         );
+        // A SceneNode[] array given mixed scene-node handles (e.g. Mesh + TransformNode)
+        // widens cleanly to `handle:scene-node`.
+        if (
+            isArraySite(root) &&
+            engineObjects &&
+            kinds.size > 1 &&
+            [...kinds].every(
+                (each) =>
+                    each.startsWith("handle:") &&
+                    (each === "handle:scene-node" ||
+                        SCENE_NODE_HANDLES.includes(
+                            each.slice("handle:".length) as never,
+                        )),
+            )
+        ) {
+            const declaredSceneNode = sitesOf.some((each) => {
+                const el = ts.isExpression(each.node)
+                    ? arrayElementType(
+                          checker,
+                          checker.getTypeAtLocation(each.node),
+                      )
+                    : undefined;
+                const rep = el && representationOf(checker, el, bakedVideos);
+                return rep?.kind === "handle" && rep.handle === "scene-node";
+            });
+            if (declaredSceneNode) {
+                kinds.clear();
+                kinds.add(
+                    key({
+                        kind: "handle",
+                        handle: "scene-node",
+                        absent: "none",
+                    }),
+                );
+            }
+        }
         // A set spread into the array gives its members.
         for (const [target, set] of spreadSets)
             if (sitesOf.includes(target)) {
@@ -1658,7 +1759,6 @@ export function analyzeNativeAllocations(
                 (each): each is ArraySite =>
                     isArraySite(each) &&
                     !notTuples.has(each) &&
-                    each.element.values.size === 0 &&
                     tupleStores.has(each),
             )
         )
@@ -1964,6 +2064,29 @@ export function analyzeNativeAllocations(
                         held.element.values,
                         `elements boxed for dynamic ${isSetSite(held) ? "iterator" : "Object.entries"} at ${site(source.node)}`,
                     );
+        for (const [spreadCall, spreadExpr, targetFn] of tupleSpreadCalls) {
+            const held = holds(spreadExpr);
+            const isNativeTuple =
+                held.length > 0 &&
+                held.every(
+                    (each) =>
+                        isArraySite(each) &&
+                        isCandidate(each) &&
+                        !escaped.has(find(each)) &&
+                        tupleOf(find(each)) !== undefined,
+                );
+            if (!isNativeTuple) {
+                escapeAll(
+                    held,
+                    `spread into a call without a native tuple at ${site(spreadCall.node)}`,
+                );
+                if (targetFn)
+                    calledDynamically(
+                        targetFn,
+                        `called with a dynamic spread at ${site(spreadCall.node)}`,
+                    );
+            }
+        }
         for (const [receiver, arg] of setQueries) {
             const sets = holds(receiver).filter(isSetSite);
             if (
@@ -2195,10 +2318,10 @@ export function analyzeNativeAllocations(
                     escape(root, "a set holding itself");
                     continue;
                 }
+                if (tupleOf(root) !== undefined) continue;
                 const element = elementKind(root);
                 if (!element) {
-                    if (tupleOf(root) === undefined)
-                        escape(root, "its elements are of no one native kind");
+                    escape(root, "its elements are of no one native kind");
                 } else if (
                     element.kind === "group" &&
                     escaped.has(element.group)
@@ -2214,9 +2337,7 @@ export function analyzeNativeAllocations(
     const tuples = new Map<ArraySite, IrLayout>();
     for (const root of new Set(groups.values()))
         if (isElementSite(root)) {
-            const element = elementKind(root);
-            if (element) elements.set(root, element);
-            else if (isArraySite(root)) {
+            if (isArraySite(root) && tupleOf(root) !== undefined) {
                 const types = boundedTupleElements(checker, tupleType(root)!)!;
                 tuples.set(root, {
                     id: program.layouts.length + tuples.size,
@@ -2227,6 +2348,9 @@ export function analyzeNativeAllocations(
                         type: each.type,
                     })),
                 });
+            } else {
+                const element = elementKind(root);
+                if (element) elements.set(root, element);
             }
         }
     const structFields = resolveNativeStructFields({

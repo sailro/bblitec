@@ -2890,6 +2890,22 @@ class ProgramEmitter {
                         : undefined;
                 },
                 boxed: () => this.boxed(spelledValue(), expression.node),
+                handleList: (kind: EngineObjectKind) => {
+                    const spelled = this.presentNativeSpelled(
+                        spelledValue(),
+                        expression.node,
+                    );
+                    const elem = elementsOf(spelled.held);
+                    const elemHandle = elem && handleOf(elem);
+                    if (
+                        elemHandle !== undefined &&
+                        (elemHandle === kind ||
+                            (kind === "scene-node" &&
+                                SCENE_NODE_HANDLES.includes(elemHandle)))
+                    )
+                        return spelled.cpp;
+                    return undefined;
+                },
                 numberList: (count) =>
                     `bbl::ir::tuple_numbers(${this.boxed(spelledValue(), expression.node)}, ${count})`,
                 // Read once per field; an operand whose read runs code is
@@ -2988,7 +3004,10 @@ class ProgramEmitter {
                               count: number,
                               check?: (size: string) => string,
                           ) => {
-                              const spelled = spelledValue();
+                              const spelled = this.presentNativeSpelled(
+                                  spelledValue(),
+                                  expression.node,
+                              );
                               const record = structOf(spelled.held);
                               if (
                                   record !== undefined &&
@@ -3544,6 +3563,67 @@ class ProgramEmitter {
         };
     }
 
+    /**
+     * Expands an engine call's or engine method's arguments, reading any
+     * fixed-length tuple spread lane by lane through `EngineOperand.lanes`.
+     */
+    private expandEngineArguments(
+        args: readonly IrArgument[],
+        scope: Scope,
+        bindings: EngineBinding[],
+        bindEffects: boolean,
+        refusal: string,
+    ): EngineOperand[] {
+        return args.flatMap((argument) => {
+            if (!argument.spread) {
+                return [
+                    this.engineOperand(
+                        argument.value,
+                        scope,
+                        bindings,
+                        bindEffects,
+                    ),
+                ];
+            }
+            const spreadType = argument.value.type;
+            if (
+                (spreadType.flags & ts.TypeFlags.Object) !== 0 &&
+                ((spreadType as ts.ObjectType).objectFlags &
+                    ts.ObjectFlags.Reference) !==
+                    0 &&
+                ((spreadType as ts.TypeReference).target.objectFlags &
+                    ts.ObjectFlags.Tuple) !==
+                    0
+            ) {
+                const elementFlags = (
+                    (spreadType as ts.TypeReference).target as ts.TupleType
+                ).elementFlags;
+                if (
+                    elementFlags.length > 0 &&
+                    elementFlags.every(
+                        (flag) => (flag & ts.ElementFlags.Required) !== 0,
+                    )
+                ) {
+                    const tuple = this.engineOperand(
+                        argument.value,
+                        scope,
+                        bindings,
+                        bindEffects,
+                    );
+                    const lanes = tuple.lanes?.(elementFlags.length);
+                    if (lanes) {
+                        return lanes.map((lane) => ({
+                            cpp: lane,
+                            expression: argument.value,
+                            asNumber: () => lane,
+                        }));
+                    }
+                }
+            }
+            refuseEngine(argument.value.node, refusal);
+        });
+    }
+
     /** A call of an engine operation (`babylon-lite#createSphere`), through the engine spelling. */
     private engineCall(
         name: string,
@@ -3555,57 +3635,13 @@ class ProgramEmitter {
         // bound beside the tuples read lane by lane.
         const spelledCall = (bindEffects: boolean) => {
             const bindings: EngineBinding[] = [];
-            const args = expression.arguments.flatMap((argument) => {
-                if (!argument.spread) {
-                    return [
-                        this.engineOperand(
-                            argument.value,
-                            scope,
-                            bindings,
-                            bindEffects,
-                        ),
-                    ];
-                }
-                const spreadType = argument.value.type;
-                if (
-                    (spreadType.flags & ts.TypeFlags.Object) !== 0 &&
-                    ((spreadType as ts.ObjectType).objectFlags &
-                        ts.ObjectFlags.Reference) !==
-                        0 &&
-                    ((spreadType as ts.TypeReference).target.objectFlags &
-                        ts.ObjectFlags.Tuple) !==
-                        0
-                ) {
-                    const elementFlags = (
-                        (spreadType as ts.TypeReference).target as ts.TupleType
-                    ).elementFlags;
-                    if (
-                        elementFlags.length > 0 &&
-                        elementFlags.every(
-                            (flag) => (flag & ts.ElementFlags.Required) !== 0,
-                        )
-                    ) {
-                        const tuple = this.engineOperand(
-                            argument.value,
-                            scope,
-                            bindings,
-                            bindEffects,
-                        );
-                        const lanes = tuple.lanes?.(elementFlags.length);
-                        if (lanes) {
-                            return lanes.map((lane) => ({
-                                cpp: lane,
-                                expression: argument.value,
-                                asNumber: () => lane,
-                            }));
-                        }
-                    }
-                }
-                refuseEngine(
-                    argument.value.node,
-                    "A spread argument of an engine operation is not spelled.",
-                );
-            });
+            const args = this.expandEngineArguments(
+                expression.arguments,
+                scope,
+                bindings,
+                bindEffects,
+                "A spread argument of an engine operation is not spelled.",
+            );
             const call = this.engine(node, scope).call(
                 name,
                 args,
@@ -4069,19 +4105,30 @@ class ProgramEmitter {
             !this.engineTypeOf(value.callee.receiver)
         )
             return undefined;
-        return this.engine(value.node, scope).method(
-            this.engineOperand(value.callee.receiver, scope),
+        const bindings: EngineBinding[] = [];
+        const receiver = this.engineOperand(
+            value.callee.receiver,
+            scope,
+            bindings,
+            true,
+            true,
+        );
+        const args = this.expandEngineArguments(
+            value.arguments,
+            scope,
+            bindings,
+            true,
+            "A spread argument of an engine object's method is not spelled.",
+        );
+        const call = this.engine(value.node, scope).method(
+            receiver,
             value.callee.name,
-            value.arguments.map((argument) => {
-                if (argument.spread)
-                    refuseEngine(
-                        argument.value.node,
-                        "A spread argument of an engine object's method is not spelled.",
-                    );
-                return this.engineOperand(argument.value, scope);
-            }),
+            args,
             value.node,
         );
+        return bindings.length > 0
+            ? `{ ${bindings.flatMap((binding) => binding.statements).join(" ")} ${call} }`
+            : call;
     }
 
     // ── conversions ───────────────────────────────────────────────────
@@ -4165,6 +4212,17 @@ class ProgramEmitter {
     }
 
     /** Unwraps an optional native operand to its present native value (`present_optional`). */
+    private presentNativeSpelled(spelled: Spelled, node: ts.Node): Spelled {
+        const inner = this.unwrapNativeHeld(spelled.held);
+        return heldEquals(inner, spelled.held)
+            ? spelled
+            : {
+                  ...spelled,
+                  cpp: this.convert(spelled.cpp, spelled.held, inner, node),
+                  held: inner,
+              };
+    }
+
     private presentNativeOperand(operand: Operand, node: ts.Node): Operand {
         const inner = this.unwrapNativeHeld(operand.held);
         if (heldEquals(inner, operand.held)) return operand;
@@ -6804,6 +6862,7 @@ class ProgramEmitter {
     private sequenced(
         operands: readonly Operand[],
         combine: (values: string[]) => Spelled,
+        bindOnce?: ReadonlySet<number>,
     ): Spelled {
         const operandAwait = operands.find(
             (operand) => operand.awaitNode,
@@ -6812,13 +6871,18 @@ class ProgramEmitter {
             const awaitNode = operandAwait ?? spelled.awaitNode;
             return awaitNode ? { ...spelled, awaitNode } : spelled;
         };
+        const hasBindOnce = (bindOnce?.size ?? 0) > 0;
         const reading = operands.filter((operand) => !operand.constant).length;
-        if (reading < 2 || !operands.some((operand) => operand.effects))
+        if (
+            !hasBindOnce &&
+            (reading < 2 || !operands.some((operand) => operand.effects))
+        )
             return withAwait(combine(operands.map((operand) => operand.cpp)));
         // A read of a local no function writes (neither captured nor global)
         // that no later operand assigns keeps its value: it needs no copy (a
         // long string's would cost its length).
         const stable = (operand: Operand, index: number): boolean => {
+            if (bindOnce?.has(index)) return false;
             const local = operand.local;
             return (
                 operand.constant ||
@@ -6838,6 +6902,7 @@ class ProgramEmitter {
             (operand, index) => !stable(operand, index),
         );
         if (
+            !hasBindOnce &&
             unstable.length <= 1 &&
             operands.every(
                 (operand) =>
@@ -10038,6 +10103,26 @@ class ProgramEmitter {
      * absence, a rest array, undefined for a missing one; extra arguments
      * are evaluated and dropped.
      */
+    /**
+     * Whether every spread argument in `args` is a native tuple struct whose
+     * lanes can be expanded directly into `parameters` without boxing.
+     */
+    private canExpandTupleSpreads(
+        parameters: readonly IrParameter[],
+        args: readonly IrArgument[],
+    ): boolean {
+        if (parameters.some((parameter) => parameter.rest)) return false;
+        return args.every((argument) => {
+            if (!argument.spread) return true;
+            const id = structOf(
+                this.unwrapNativeHeld(this.heldOf(argument.value)),
+            );
+            return (
+                id !== undefined && this.nativeStruct(id).length !== undefined
+            );
+        });
+    }
+
     private callArguments(
         parameters: readonly IrParameter[],
         args: readonly IrArgument[],
@@ -10046,9 +10131,11 @@ class ProgramEmitter {
     ): {
         readonly operands: Operand[];
         readonly spell: (values: string[]) => string[];
+        readonly bindOnce?: ReadonlySet<number>;
     } {
         const operands: Operand[] = [];
         const slots: ((values: string[]) => string)[] = [];
+        const bindOnce = new Set<number>();
         const take = (
             argument: IrArgument,
             kind: Held,
@@ -10065,17 +10152,64 @@ class ProgramEmitter {
             });
             return operands.length - 1;
         };
+        type FlatArg =
+            | { readonly kind: "expr"; readonly argument: IrArgument }
+            | {
+                  readonly kind: "lane";
+                  readonly tupleIndex: number;
+                  readonly field: {
+                      readonly cpp: string;
+                      readonly held: Held;
+                  };
+                  readonly node: ts.Node;
+              };
+        const flatArgs: FlatArg[] = [];
+        for (const argument of args) {
+            if (!argument.spread) {
+                flatArgs.push({ kind: "expr", argument });
+                continue;
+            }
+            const id = structOf(
+                this.unwrapNativeHeld(this.heldOf(argument.value)),
+            );
+            const length =
+                id !== undefined ? this.nativeStruct(id).length : undefined;
+            if (id === undefined || length === undefined)
+                return refuse(
+                    argument.value.node,
+                    "A spread argument is not spelled yet.",
+                );
+            const tupleOp = this.presentNativeOperand(
+                this.operand(argument.value, scope),
+                argument.value.node,
+            );
+            const tupleIndex = operands.length;
+            operands.push(tupleOp);
+            if (!tupleOp.local || tupleOp.effects) bindOnce.add(tupleIndex);
+            for (let i = 0; i < length; i++)
+                flatArgs.push({
+                    kind: "lane",
+                    tupleIndex,
+                    field: this.nativeField(id, String(i), argument.value.node),
+                    node: argument.value.node,
+                });
+        }
         let next = 0;
         for (const parameter of parameters) {
             if (parameter.rest) {
-                const rest = args.slice(next);
-                next = args.length;
-                if (rest.some((argument) => argument.spread))
+                const rest = flatArgs.slice(next);
+                next = flatArgs.length;
+                if (rest.some((each) => each.kind !== "expr"))
                     return refuse(
                         node,
                         "A spread into a rest parameter is not spelled yet.",
                     );
-                const indices = rest.map((argument) => take(argument, "value"));
+                const indices = rest.map((each) =>
+                    take(
+                        (each as { readonly argument: IrArgument }).argument,
+                        "value",
+                    ),
+                );
                 slots.push(
                     (values) =>
                         `bbl::ir::make_array({${indices.map((index) => values[index]!).join(", ")}})`,
@@ -10084,24 +10218,58 @@ class ProgramEmitter {
             }
             const kind = this.localHeld(parameter.local);
             const type = this.heldType(kind);
-            const argument = args[next++];
-            if (argument?.spread)
-                return refuse(
-                    argument.value.node,
-                    "A spread argument is not spelled yet.",
-                );
-            const constant = argument && constantOf(argument.value);
-            if (
-                !argument ||
-                (parameter.initializer &&
-                    constant !== undefined &&
-                    constant.value === undefined)
-            ) {
+            const item = flatArgs[next++];
+            if (!item) {
                 slots.push(() =>
                     parameter.initializer
                         ? "std::nullopt"
                         : this.undefinedAs(kind, node),
                 );
+                continue;
+            }
+            if (item.kind === "lane") {
+                const laneHeld = item.field.held;
+                const laneOptional = optionalOf(laneHeld);
+                const matchingOptional =
+                    parameter.initializer !== undefined &&
+                    laneOptional !== undefined &&
+                    laneOptional.absent === "undefined" &&
+                    heldEquals(laneOptional.value, kind);
+                const dynamic =
+                    parameter.initializer !== undefined &&
+                    !matchingOptional &&
+                    (laneHeld === "value" ||
+                        (laneOptional !== undefined &&
+                            laneOptional.absent === "undefined"));
+                slots.push((values) => {
+                    const read = `${values[item.tupleIndex]!}->${item.field.cpp}`;
+                    const targetHeld = matchingOptional
+                        ? laneHeld
+                        : dynamic
+                          ? "value"
+                          : kind;
+                    const converted = this.convert(
+                        read,
+                        laneHeld,
+                        targetHeld,
+                        item.node,
+                    );
+                    return !parameter.initializer || matchingOptional
+                        ? converted
+                        : dynamic
+                          ? this.presentArgument(converted, kind, node)
+                          : `std::optional<${type}>(${converted})`;
+                });
+                continue;
+            }
+            const argument = item.argument;
+            const constant = constantOf(argument.value);
+            if (
+                parameter.initializer &&
+                constant !== undefined &&
+                constant.value === undefined
+            ) {
+                slots.push(() => "std::nullopt");
                 continue;
             }
             // A defaulted parameter given a dynamic or optional-undefined value takes its default where it is undefined.
@@ -10132,17 +10300,13 @@ class ProgramEmitter {
                       : `std::optional<${type}>(${values[index]!})`,
             );
         }
-        for (const extra of args.slice(next)) {
-            if (extra.spread)
-                return refuse(
-                    extra.value.node,
-                    "A spread argument is not spelled yet.",
-                );
-            operands.push(this.operand(extra.value, scope));
-        }
+        for (const extra of flatArgs.slice(next))
+            if (extra.kind === "expr")
+                operands.push(this.operand(extra.argument.value, scope));
         return {
             operands,
             spell: (values) => slots.map((slot) => slot(values)),
+            ...(bindOnce.size > 0 ? { bindOnce } : {}),
         };
     }
 
@@ -10271,8 +10435,15 @@ class ProgramEmitter {
                     ? this.settledHeld(fn)
                     : held(this.resultRepresentation(fn));
                 const promise = awaited ? { promise: true as const } : {};
-                // Spread arguments bind the parameters from their array, as a dynamic call does.
-                if (expression.arguments.some((argument) => argument.spread)) {
+                // Spread arguments of non-tuple values bind through a dynamic array;
+                // native tuple spreads expand directly into the function's parameters.
+                if (
+                    expression.arguments.some((argument) => argument.spread) &&
+                    !this.canExpandTupleSpreads(
+                        fn.parameters,
+                        expression.arguments,
+                    )
+                ) {
                     const { operands, array } = this.dynamicCallArguments(
                         expression.arguments,
                         scope,
@@ -10300,17 +10471,21 @@ class ProgramEmitter {
                         ...promise,
                     };
                 }
-                const { operands, spell } = this.callArguments(
+                const { operands, spell, bindOnce } = this.callArguments(
                     fn.parameters,
                     expression.arguments,
                     scope,
                     node,
                 );
-                return this.sequenced(operands, (values) => ({
-                    cpp: `${name}(${[...environment, ...receiver, ...spell(values)].join(", ")})`,
-                    held: result,
-                    ...promise,
-                }));
+                return this.sequenced(
+                    operands,
+                    (values) => ({
+                        cpp: `${name}(${[...environment, ...receiver, ...spell(values)].join(", ")})`,
+                        held: result,
+                        ...promise,
+                    }),
+                    bindOnce,
+                );
             }
             case "super": {
                 if (!scope.self)
@@ -10762,18 +10937,22 @@ class ProgramEmitter {
                     node,
                     "A method capturing a local is not spelled yet.",
                 );
-            const { operands, spell } = this.callArguments(
+            const { operands, spell, bindOnce } = this.callArguments(
                 method.parameters,
                 args,
                 scope,
                 node,
             );
+            const shifted = bindOnce
+                ? new Set([...bindOnce].map((index) => index + 1))
+                : undefined;
             return this.sequenced(
                 [receiver, ...operands],
                 ([object, ...values]) => ({
                     cpp: `${this.functionNames.get(method)!}(${[object!, ...spell(values)].join(", ")})`,
                     held: held(this.resultRepresentation(method)),
                 }),
+                shifted,
             );
         }
         const receiverKind =
@@ -11186,12 +11365,15 @@ class ProgramEmitter {
         if (native !== undefined) {
             const fn = this.closureFunction(native);
             const cells = this.cellCaptures(fn).length;
-            const { operands, spell } = this.callArguments(
+            const { operands, spell, bindOnce } = this.callArguments(
                 fn.parameters,
                 args,
                 scope,
                 node,
             );
+            const shifted = bindOnce
+                ? new Set([...bindOnce].map((index) => index + 1))
+                : undefined;
             return this.sequenced(
                 [callee, ...operands],
                 ([environment, ...values]) => {
@@ -11209,6 +11391,7 @@ class ProgramEmitter {
                         held: held(this.resultRepresentation(fn)),
                     };
                 },
+                shifted,
             );
         }
         const { operands, array } = this.dynamicCallArguments(
@@ -12670,8 +12853,19 @@ class ProgramEmitter {
     ): Spelled {
         const node = expression.node;
         const cls = expression.class;
-        // Spread arguments construct through the class's dynamic construction.
-        if (expression.arguments.some((argument) => argument.spread)) {
+        // Spread arguments construct through the class's dynamic construction,
+        // unless every spread is a native tuple into a native class constructor.
+        const native = this.nativeClass(cls);
+        if (
+            expression.arguments.some((argument) => argument.spread) &&
+            !(
+                native !== undefined &&
+                this.canExpandTupleSpreads(
+                    this.constructorParameters(cls),
+                    expression.arguments,
+                )
+            )
+        ) {
             const { operands, array } = this.dynamicCallArguments(
                 expression.arguments,
                 scope,
@@ -12692,7 +12886,6 @@ class ProgramEmitter {
         const object = this.temporary();
         // A native class's instance is its struct, made empty for its
         // constructor to fill.
-        const native = this.nativeClass(cls);
         const kind: Held = native === undefined ? "value" : heldStruct(native);
         const instance =
             native === undefined

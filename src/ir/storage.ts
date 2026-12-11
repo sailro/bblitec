@@ -144,10 +144,11 @@ export function analyzeStorage(
     for (const root of new Set(natives.groups.values()))
         if (!isLayout(root) && !isFunction(root))
             arrayIds.set(root, arrayIds.size);
-    /** The absent value a struct group's field admits, across its layouts. */
+    /** The absent value a struct or tuple group's field admits, across its layouts. */
     const slotAbsent = (root: IrLayout, name: string): Absent => {
+        const groupLayouts = layoutsByGroup.get(root) ?? [root];
         const kinds = new Set(
-            (layoutsByGroup.get(root) ?? [])
+            groupLayouts
                 .flatMap((layout) =>
                     layout.fields
                         .filter((each) => each.name === name)

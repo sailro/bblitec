@@ -272,6 +272,8 @@ export interface SpelledField {
     ) => string;
     /** The value's first `count` number lanes, read once (`EngineOperand.numberList`). */
     readonly numberList?: (count: number) => string | undefined;
+    /** A native `bbl::js::Array<Handle>` of `kind` handles (`EngineOperand.handleList`), undefined otherwise. */
+    readonly handleList?: (kind: EngineObjectKind) => string | undefined;
     /** The value as a `bbl::ir::Value` (`EngineOperand.boxed`). */
     readonly boxed?: () => string;
     /** An object literal's field names, in source order. */
@@ -1677,6 +1679,8 @@ export type EngineArgument =
           readonly callbacks?: readonly BagCallback[];
           /** Native typed-array element kinds this bag argument accepts without boxing. */
           readonly typedArrayElements?: readonly TypedArrayElement[];
+          /** Native engine-handle array element kind this bag argument accepts without boxing. */
+          readonly handleListElement?: EngineObjectKind;
           /** Its native form, calling `engine()` only when the bag needs the program's engine. */
           readonly spell: (bag: SpelledField, engine: () => string) => string;
       }
@@ -2664,22 +2668,28 @@ export const ANIMATION_ADDITIVE = {
 } as const;
 
 /**
- * An operation's list of engine objects, an array value (`engine_array`'s):
- * their `handle` handles, each checked as it is unboxed as `kind`.
+ * An operation's list of engine objects: either a native `bbl::js::Array<Handle>`
+ * (`handleList`) or a dynamic array value (`engine_array`'s), converted to
+ * `std::vector<handle>` via `bbl::ir::engine_handles`.
  */
 function engineHandleList(
     operation: string,
     noun: string,
+    handleKind: EngineObjectKind,
     handle: string,
     kind: string,
 ): EngineArgument {
     return {
         kind: "bag",
-        spell: (list) =>
-            `bbl::ir::engine_handles<${handle}>(${
+        handleListElement: handleKind,
+        spell: (list) => {
+            const native = list.handleList?.(handleKind);
+            if (native) return `bbl::ir::engine_handles<${handle}>(${native})`;
+            return `bbl::ir::engine_handles<${handle}>(${
                 list.boxed?.() ??
                 list.fail(`${operation}'s ${noun} are an array value here.`)
-            }, "${kind}")`,
+            }, "${kind}")`;
+        },
     };
 }
 
@@ -2723,7 +2733,13 @@ function meshGeometryResize(shared: boolean): EngineOperation {
         parameters: [
             handle("engine"),
             shared
-                ? engineHandleList(name, "meshes", "bbl::MeshHandle", "a mesh")
+                ? engineHandleList(
+                      name,
+                      "meshes",
+                      "mesh",
+                      "bbl::MeshHandle",
+                      "a mesh",
+                  )
                 : handle("mesh"),
             { kind: "typed-array", element: "f32" },
             { kind: "typed-array", element: "f32" },
@@ -2747,6 +2763,7 @@ function animationGroupList(operation: string): EngineArgument {
     return engineHandleList(
         operation,
         "groups",
+        "animation-group",
         "bbl::AnimationGroupHandle",
         "an animation group",
     );
@@ -3552,13 +3569,16 @@ function spriteRendererOptionsFromBag(options: SpelledField): string {
     const field =
         options.field?.("layers") ??
         options.fail("createSpriteRenderer takes its layers.");
-    // A list with spreads, held as a value: its layers unboxed at run time.
-    const layers = field.elements?.();
+    // A native handle array, an array literal of layers, or a dynamic array value.
+    const nativeLayers = field.handleList?.("sprite-layer");
+    const layers = nativeLayers ? undefined : field.elements?.();
     const clearValue = options.field?.("clearValue");
     return spriteRendererOptionsCpp(
-        layers
-            ? `{${layers.map((layer) => layer.asHandle?.("sprite-layer") ?? layer.cpp).join(", ")}}`
-            : `bbl::ir::engine_handles<${engineObjectCppType("sprite-layer")}>(${field.cpp}, "a sprite layer")`,
+        nativeLayers
+            ? `bbl::ir::engine_handles<${engineObjectCppType("sprite-layer")}>(${nativeLayers})`
+            : layers
+              ? `{${layers.map((layer) => layer.asHandle?.("sprite-layer") ?? layer.cpp).join(", ")}}`
+              : `bbl::ir::engine_handles<${engineObjectCppType("sprite-layer")}>(${field.cpp}, "a sprite layer")`,
         options.field?.("clear")?.cpp ?? "true",
         {
             color: clearValue
@@ -7543,11 +7563,15 @@ export const ENGINE_OPERATIONS = operations({
             handle("navigation"),
             {
                 kind: "bag",
-                spell: (meshes) =>
-                    (
+                handleListElement: "mesh",
+                spell: (meshes) => {
+                    const native = meshes.handleList?.("mesh");
+                    if (native)
+                        return `bbl::ir::engine_handles<${engineObjectCppType("mesh")}>(${native})`;
+                    return `std::vector<${engineObjectCppType("mesh")}>{${(
                         meshes.elements?.() ??
                         meshes.fail(
-                            "createNavMesh's meshes are an array literal here.",
+                            "createNavMesh's meshes are an array literal or native mesh array here.",
                         )
                     )
                         .map((mesh) =>
@@ -7557,7 +7581,8 @@ export const ENGINE_OPERATIONS = operations({
                                       "createNavMesh builds over meshes.",
                                   ),
                         )
-                        .join(", "),
+                        .join(", ")}}`;
+                },
             },
             {
                 kind: "bag",
@@ -7569,7 +7594,7 @@ export const ENGINE_OPERATIONS = operations({
             NAVIGATION_CPP.navMesh(
                 engine,
                 plugin ?? "",
-                meshes ? [meshes] : [],
+                meshes ?? `std::vector<${engineObjectCppType("mesh")}>{}`,
                 parameters ?? "",
             ),
         synchronous: true,
@@ -10877,8 +10902,12 @@ export const ENGINE_OPERATIONS = operations({
         parameters: [
             {
                 kind: "bag",
-                spell: (entities) =>
-                    `bbl::js::Array<bbl::SceneNodeHandle>{${(
+                handleListElement: "scene-node",
+                spell: (entities) => {
+                    const native = entities.handleList?.("scene-node");
+                    if (native)
+                        return `bbl::ir::engine_handle_array<bbl::SceneNodeHandle>(${native})`;
+                    return `bbl::js::Array<bbl::SceneNodeHandle>{${(
                         entities.elements?.() ??
                         entities.fail(
                             "A container literal's entities are an array literal here.",
@@ -10895,7 +10924,8 @@ export const ENGINE_OPERATIONS = operations({
                                     "A container literal's entity is a scene node here.",
                                 ),
                         )
-                        .join(", ")}}`,
+                        .join(", ")}}`;
+                },
             },
         ],
         required: 1,
@@ -11981,6 +12011,7 @@ export const ENGINE_OPERATIONS = operations({
             engineHandleList(
                 "pickSprite2D",
                 "layers",
+                "sprite-layer",
                 "bbl::Sprite2DLayerHandle",
                 "a sprite layer",
             ),
@@ -13357,6 +13388,7 @@ export const ENGINE_OPERATIONS = operations({
             engineHandleList(
                 "createComputeStorageTextureMipmapsTask",
                 "textures",
+                "compute-storage-texture",
                 "std::shared_ptr<bbl::ComputeStorageTexture>",
                 "a compute storage texture",
             ),
@@ -13410,6 +13442,7 @@ export const ENGINE_OPERATIONS = operations({
             engineHandleList(
                 "submitComputeTasks",
                 "tasks",
+                "compute-task",
                 "std::shared_ptr<bbl::ComputeTask>",
                 "a compute task",
             ),

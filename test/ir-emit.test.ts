@@ -2367,3 +2367,61 @@ console.log(
     assert.match(cpp, /bbl::ir::native_set_values_iterator\(/);
     return expectNodeOutput(t, "native-sets-extended", cpp, source);
 });
+
+test("holds tuples of native objects natively and spreads native tuples into program calls", (t) => {
+    const source = `interface Point {
+    x: number;
+    y: number;
+}
+interface Tag {
+    label: string;
+}
+class Accum {
+    total = 0;
+    add(p: Point, scale: number, tag: Tag): string {
+        this.total += (p.x + p.y) * scale;
+        return tag.label + ":" + this.total;
+    }
+}
+let makeCount = 0;
+function makePair(x: number, y: number, label: string): [Point, Tag] {
+    makeCount += 1;
+    return [{ x, y }, { label }];
+}
+function combine(prefix: string, p: Point, tag: Tag, extra = 10): string {
+    return prefix + ":" + tag.label + "(" + (p.x + p.y + extra) + ")";
+}
+function sum4(a: number, b: number, c: number, d: number): number {
+    return a * 1000 + b * 100 + c * 10 + d;
+}
+
+const p1: Point = { x: 2, y: 3 };
+const t1: Tag = { label: "alpha" };
+const tuple: [Point, number, Tag] = [p1, 4, t1];
+const acc = new Accum();
+const r1 = acc.add(...tuple);
+const r2 = combine("pre", ...makePair(5, 7, "beta"));
+const r3 = combine("with", ...makePair(1, 2, "gamma"), 20);
+const vec: [number, number, number, number] = [1, 2, 3, 4];
+const closure = (a: number, b: number, c: number, d: number): number =>
+    a + b * 2 + c * 3 + d * 4;
+console.log(
+    tuple[0].x,
+    tuple[1],
+    tuple[2].label,
+    r1,
+    r2,
+    r3,
+    makeCount,
+    sum4(...vec),
+    closure(...vec),
+);
+`;
+    const { cpp } = compileIrSource(source, {
+        fileName: "native-object-tuples-and-spreads.ts",
+    });
+    assert.doesNotMatch(cpp, /bbl::ir::append_spread\(/);
+    assert.doesNotMatch(cpp, /bbl::ir::make_array\(/);
+    assert.match(cpp, /bbl::js::Ref<native_/);
+    return expectNodeOutput(t, "native-object-tuples-and-spreads", cpp, source);
+});

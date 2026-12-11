@@ -277,6 +277,8 @@ export interface EngineOperand {
         count: number,
         check?: (size: string) => string,
     ) => readonly string[] | undefined;
+    /** A native `bbl::js::Array<Handle>` matching `kind` (`SpelledField.handleList`), undefined otherwise. */
+    readonly handleList?: (kind: EngineObjectKind) => string | undefined;
     /**
      * A typed-array operand as the native `js::TypedArray` of `element`
      * (`TYPED_ARRAY_ELEMENTS`), sharing the value's
@@ -1037,6 +1039,7 @@ export function spelledField(
             : {}),
         ...(lanes ? { lanes } : {}),
         ...(operand.numberList ? { numberList: operand.numberList } : {}),
+        ...(operand.handleList ? { handleList: operand.handleList } : {}),
         ...(operand.boxed ? { boxed: operand.boxed } : {}),
         ...(callback
             ? { callback: (member: BagCallback) => callback(operand, member) }

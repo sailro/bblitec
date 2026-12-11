@@ -1,7 +1,10 @@
 import ts from "typescript";
 import { isStaticMember } from "../compiler/class-members.js";
 import { site } from "./print.js";
-import { stringLiteralValues } from "../compiler/type-facts.js";
+import {
+    fixedTupleElements,
+    stringLiteralValues,
+} from "../compiler/type-facts.js";
 import {
     classMethod,
     type IrArgument,
@@ -553,6 +556,23 @@ export function buildStorageFlow(
             element: new FlowNode(),
         }));
     };
+    const taintedSlots = new Set<ArraySite>();
+    const tupleSlot = (site: ArraySite, index: number): FlowNode => {
+        if (!site.slots) site.slots = new Map();
+        let slot = site.slots.get(index);
+        if (!slot) {
+            slot = new FlowNode();
+            site.slots.set(index, slot);
+            if (taintedSlots.has(site)) flow(site.element, slot);
+        }
+        return slot;
+    };
+    const taintSlots = (site: ArraySite): void => {
+        if (taintedSlots.has(site)) return;
+        taintedSlots.add(site);
+        if (site.slots)
+            for (const slot of site.slots.values()) flow(site.element, slot);
+    };
     /**
      * What each field slot is stored from: a value, or undefined for a
      * store the analysis does not see whole (a compound store, a copy, an
@@ -717,10 +737,31 @@ export function buildStorageFlow(
         if (self) flow(self, receiver(fn));
     };
 
-    const argumentNodes = (args: readonly IrArgument[]): FlowNode[] =>
-        args.map((arg) => {
+    const argumentNodes = (args: readonly IrArgument[]): FlowNode[] => {
+        const result: FlowNode[] = [];
+        for (const arg of args) {
             const value = expression(arg.value);
-            if (!arg.spread) return value;
+            if (!arg.spread) {
+                result.push(value);
+                continue;
+            }
+            const fixed = fixedTupleElements(checker, arg.value.type);
+            if (fixed && fixed.length > 0) {
+                for (let index = 0; index < fixed.length; index++) {
+                    const lane = new FlowNode();
+                    rule(value, (allocation) => {
+                        if (isArraySite(allocation))
+                            flow(
+                                allocation.slots
+                                    ? tupleSlot(allocation, index)
+                                    : allocation.element,
+                                lane,
+                            );
+                    });
+                    result.push(lane);
+                }
+                continue;
+            }
             // A spread hands on its array's, set's, or iterator's elements.
             const elements = new FlowNode();
             const iter = mapIteration(arg.value);
@@ -738,8 +779,10 @@ export function buildStorageFlow(
                 if (isArraySite(allocation) || isSetSite(allocation))
                     flow(allocation.element, elements);
             });
-            return elements;
-        });
+            result.push(elements);
+        }
+        return result;
+    };
 
     /**
      * The node of a place's current value, and how to store into it;
@@ -797,11 +840,19 @@ export function buildStorageFlow(
                 const into = new FlowNode();
                 expression(target.index, fn);
                 const object = expression(target.object, fn);
+                const index = constantIndex(target.index);
                 rule(object, (allocation) => {
-                    if (
-                        isArraySite(allocation) ||
-                        isDictionarySite(allocation)
-                    ) {
+                    if (isArraySite(allocation)) {
+                        flow(into, allocation.element);
+                        if (index !== undefined && allocation.slots) {
+                            const slot = tupleSlot(allocation, index);
+                            flow(into, slot);
+                            flow(slot, into);
+                        } else {
+                            taintSlots(allocation);
+                            flow(allocation.element, into);
+                        }
+                    } else if (isDictionarySite(allocation)) {
                         flow(into, allocation.element);
                         flow(allocation.element, into);
                     }
@@ -878,8 +929,16 @@ export function buildStorageFlow(
                         : undefined;
                 const values = loop && entryValues.get(loop);
                 if (values) flow(values, result);
+                const index = constantIndex(value.index);
                 rule(object, (allocation) => {
-                    if (isArraySite(allocation) || isDictionarySite(allocation))
+                    if (isArraySite(allocation))
+                        flow(
+                            index !== undefined && allocation.slots
+                                ? tupleSlot(allocation, index)
+                                : allocation.element,
+                            result,
+                        );
+                    else if (isDictionarySite(allocation))
                         flow(allocation.element, result);
                     // A computed key reads any of an object's fields.
                     else if (isLayout(allocation))
@@ -1094,8 +1153,18 @@ export function buildStorageFlow(
             case "array": {
                 const site = arraySite(value.node);
                 add(result, site);
-                for (const element of argumentNodes(value.elements))
-                    flow(element, site.element);
+                const hasSpread = value.elements.some((each) => each.spread);
+                const elements = argumentNodes(value.elements);
+                if (!hasSpread) {
+                    if (!site.slots) site.slots = new Map();
+                    elements.forEach((element, index) => {
+                        flow(element, tupleSlot(site, index));
+                        flow(element, site.element);
+                    });
+                } else {
+                    taintSlots(site);
+                    for (const element of elements) flow(element, site.element);
+                }
                 break;
             }
             case "closure":
@@ -1300,6 +1369,21 @@ export function buildStorageFlow(
             add(result, typedSite(at.node, typed.element));
             return;
         }
+        if (
+            self &&
+            (name === "Array.prototype.push" ||
+                name === "Array.prototype.unshift" ||
+                name === "Array.prototype.fill" ||
+                name === "Array.prototype.splice" ||
+                name === "Array.prototype.reverse" ||
+                name === "Array.prototype.sort" ||
+                name === "Array.prototype.shift" ||
+                name === "Array.prototype.pop" ||
+                name === "Array.prototype.copyWithin")
+        )
+            rule(self, (allocation) => {
+                if (isArraySite(allocation)) taintSlots(allocation);
+            });
         switch (name) {
             case "Array.prototype.push":
             case "Array.prototype.unshift":

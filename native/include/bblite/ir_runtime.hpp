@@ -1627,6 +1627,29 @@ template <typename T>
     return handles;
 }
 
+/** A native array of engine handles as the `std::vector<T>` an engine operation takes (zero-boxing fast path). */
+template <typename T, typename U>
+[[nodiscard]] std::vector<T> engine_handles(const js::Array<U>& values, const char* = "") {
+    std::vector<T> handles;
+    handles.reserve(values.size());
+    for (const auto& value : values)
+        handles.push_back(static_cast<T>(value));
+    return handles;
+}
+
+/** A native array of engine handles converted to `js::Array<T>` (e.g. `MeshHandle` to `SceneNodeHandle`). */
+template <typename T, typename U>
+[[nodiscard]] js::Array<T> engine_handle_array(const js::Array<U>& values) {
+    if constexpr (std::is_same_v<T, U>)
+        return values;
+    else {
+        js::Array<T> out;
+        for (const auto& value : values)
+            out.push_back(static_cast<T>(value));
+        return out;
+    }
+}
+
 [[nodiscard]] inline std::string to_string(const Value& value);
 
 /** ToNumber. */
@@ -3070,9 +3093,14 @@ template <typename F> auto native_from_length(double length, F&& callback) {
     return made;
 }
 
-/** A native primitive array's `values[index]` as a value: undefined out of range. */
+/** A native primitive or engine-handle array's `values[index]` as a value: undefined out of range. */
 template <typename T> [[nodiscard]] Value native_element(const js::Array<T>& values, double index) {
-    return js::array_has_index(values, index) ? box(T(values[js::array_index(index)])) : Value();
+    if (!js::array_has_index(values, index))
+        return Value();
+    if constexpr (HeldUnboxed<T> || std::is_same_v<T, Value>)
+        return box(T(values[js::array_index(index)]));
+    else
+        return box_engine(T(values[js::array_index(index)]));
 }
 
 /** A native array's `values[index]` held as a primitive that may be absent: none out of range. */

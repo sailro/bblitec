@@ -292,6 +292,48 @@ export const SCENE_NODE_HANDLES: readonly EngineObjectKind[] = [
     "asset-root",
 ];
 
+/**
+ * Lightweight copyable, equality-comparable engine handles safe to hold
+ * natively in `bbl::js::Array<T>` and `bbl::js::Set<T>`.
+ */
+export const NATIVE_HANDLE_ARRAY_KINDS: ReadonlySet<HandleKind> = new Set([
+    "mesh",
+    "transform-node",
+    "scene-node",
+    "light",
+    "camera",
+    "material",
+    "texture",
+    "animation-group",
+    "sprite-layer",
+    "compute-storage-texture",
+    "compute-task",
+    "ui-element",
+    "render-target",
+    "task",
+    "shadow-generator",
+    "fog-volume",
+    "physics-body",
+    "physics-constraint",
+    "physics-shape",
+    "mesh-lod-instance",
+    "audio-node",
+    "audio-param",
+    "audio-buffer",
+    "static-sound",
+    "streaming-sound",
+    "storage-buffer",
+    "uniform-buffer",
+    "compute-dispatch",
+    "compute-binding-set",
+    "compute-shader",
+    "navigation",
+    "navigation-obstacle",
+    "asset",
+    "cube-texture",
+    "light-cookie",
+]);
+
 /** The native type a value of an engine object kind is held as. */
 export function engineObjectCppType(kind: EngineObjectKind): string {
     return isResourceKind(kind)

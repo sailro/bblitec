@@ -22,10 +22,10 @@ export const NAVIGATION_CPP = {
     navMesh: (
         engine: string,
         plugin: string,
-        meshes: readonly string[],
+        meshes: string | readonly string[],
         parameters: string,
     ): string =>
-        `bbl::upstream::create_nav_mesh(${engine}, ${plugin}, std::vector<${handleCppType("mesh")}>{${meshes.join(", ")}}, ${parameters})`,
+        `bbl::upstream::create_nav_mesh(${engine}, ${plugin}, ${typeof meshes === "string" ? meshes : `std::vector<${handleCppType("mesh")}>{${meshes.join(", ")}}`}, ${parameters})`,
     navMeshFromSources: (
         plugin: string,
         sources: string,

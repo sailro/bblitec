@@ -169,6 +169,8 @@ export interface ArraySite {
     readonly kind: "array-site";
     readonly node: ts.Node;
     readonly element: FlowNode;
+    /** Per-index element slots for non-spread array literals (supports native object tuples). */
+    slots?: Map<number, FlowNode>;
 }
 
 /**

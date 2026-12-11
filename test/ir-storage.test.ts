@@ -386,12 +386,12 @@ console.log(out.length, out[0]![1]);
 
 test("unchecked element reads of nested native arrays in nullish coalescing emit native_element_optional", () => {
     const fileName = resolve("ir-storage-nested-array-nullish.ts");
-    const source = `function resolveShift(shifts: [number, number, number, number][], i: number): number {
+    const source = `function resolveShift(shifts: number[][], i: number): number {
     const applied = shifts[i] ?? [0, 0, 0, 0];
     applied[0] = 1;
     return applied[0] + applied[3];
 }
-const empty: [number, number, number, number][] = [];
+const empty: number[][] = [];
 if (Math.random() < 0) empty.push([0, 0, 0, 0]);
 console.log(resolveShift(empty, 0));
 `;

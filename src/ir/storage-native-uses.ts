@@ -1,7 +1,11 @@
 import ts from "typescript";
 import { keyIndex } from "../compiler/syntax.js";
 import { site } from "./print.js";
-import { arrayElementType, unionMembers } from "../compiler/type-facts.js";
+import {
+    arrayElementType,
+    fixedTupleElements,
+    unionMembers,
+} from "../compiler/type-facts.js";
 import {
     engineCallName,
     type IrCallee,
@@ -34,6 +38,7 @@ import {
     calledFunction,
     constantIndex,
     directCallback,
+    engineHandleKind,
     isArraySite,
     isDictionarySite,
     isFunction,
@@ -106,6 +111,11 @@ export interface NativeUsesResult {
     readonly equalityPairs: readonly [IrExpression, IrExpression][];
     readonly setQueries: readonly [IrExpression, IrExpression][];
     readonly boxedValueSources: readonly IrExpression[];
+    readonly tupleSpreadCalls: readonly [
+        IrExpression & { kind: "call" },
+        IrExpression,
+        IrFunction | undefined,
+    ][];
     readonly indexedRecords: ReadonlySet<IrLayout>;
     readonly notTuples: Set<ArraySite>;
     readonly lengthReads: ReadonlySet<ArraySite>;
@@ -153,6 +163,13 @@ export function checkNativeUses(context: NativeUsesContext): NativeUsesResult {
     // `set.has(x)` / `set.delete(x)` pairs: a native set queried with a value
     // outside its native member group escapes, and a dynamic set escapes its query arg.
     const setQueries: [IrExpression, IrExpression][] = [];
+    // Direct program / closure / method / constructor calls spreading a fixed
+    // tuple (`f(...v)`): stays native only while `v` stays a native tuple struct.
+    const tupleSpreadCalls: [
+        IrExpression & { kind: "call" },
+        IrExpression,
+        IrFunction | undefined,
+    ][] = [];
     // Native dictionaries whose `Object.entries(d)` result or sets whose
     // `set.values()`/`set.keys()` iterator is consumed dynamically rather than
     // by a native loop/spread/set construction: their elements must be boxable.
@@ -233,13 +250,31 @@ export function checkNativeUses(context: NativeUsesContext): NativeUsesResult {
                   )
                 : undefined;
         };
+        const fixedNumericTuple = (expr: IrExpression): boolean => {
+            const elements = fixedTupleElements(checker, expr.type);
+            return (
+                elements !== undefined &&
+                elements.length > 0 &&
+                elements.every(
+                    (each) =>
+                        representationOf(checker, each, bakedVideos).kind ===
+                        "number",
+                )
+            );
+        };
         call.arguments.forEach((argument, index) => {
+            if (argument.spread) {
+                if (fixedNumericTuple(argument.value))
+                    use(argument.value, isArraySite);
+                return;
+            }
             const parameter = operation.parameters[index];
-            if (
-                parameter?.kind === "bag" &&
-                parameter.typedArrayElements &&
-                !argument.spread
-            ) {
+            if (parameter?.kind === "bag" && parameter.handleListElement) {
+                use(argument.value, isArraySite);
+                breakTuple(argument.value);
+                return;
+            }
+            if (parameter?.kind === "bag" && parameter.typedArrayElements) {
                 const allowed = new Set(
                     parameter.typedArrayElements.map((each) =>
                         typedArrayElementCpp(each),
@@ -259,7 +294,7 @@ export function checkNativeUses(context: NativeUsesContext): NativeUsesResult {
                       : parameter?.kind === "absorbed"
                         ? signed(index, argument.value)
                         : undefined;
-            if (element && !argument.spread)
+            if (element)
                 use(
                     argument.value,
                     (native) => isTypedSite(native) && native.type === element,
@@ -553,24 +588,66 @@ export function checkNativeUses(context: NativeUsesContext): NativeUsesResult {
                         }
                         return;
                     }
-                    case "call":
-                        if (direct(value))
+                    case "call": {
+                        const directFn = (
+                            call: IrExpression & { kind: "call" },
+                        ): IrFunction | undefined =>
+                            call.callee.kind === "function" &&
+                            !call.callee.receiver
+                                ? call.callee.function
+                                : directLocal(call) &&
+                                    call.callee.kind === "value"
+                                  ? (calledFunction(call.callee.value) ??
+                                    undefined)
+                                  : undefined;
+                        const useCallArgs = (
+                            target: IrFunction | undefined,
+                        ): void => {
                             value.arguments.forEach((argument) => {
                                 if (!argument.spread) use(argument.value);
+                                else if (
+                                    (fixedTupleElements(
+                                        checker,
+                                        argument.value.type,
+                                    )?.length ?? 0) > 0
+                                ) {
+                                    use(argument.value, isArraySite);
+                                    tupleSpreadCalls.push([
+                                        value,
+                                        argument.value,
+                                        target,
+                                    ]);
+                                }
                             });
+                        };
+                        if (direct(value)) useCallArgs(directFn(value));
                         else if (
                             value.callee.kind === "value" &&
                             !value.optional &&
                             value.arguments.every(
-                                (argument) => !argument.spread,
+                                (argument) =>
+                                    !argument.spread ||
+                                    (fixedTupleElements(
+                                        checker,
+                                        argument.value.type,
+                                    )?.length ?? 0) > 0,
                             )
                         ) {
                             // A native closure is called directly with
-                            // what it takes.
+                            // what it takes (including native tuple spreads).
                             use(value.callee.value, isFunction);
-                            if (holds(value.callee.value).length > 0)
-                                value.arguments.forEach((argument) =>
-                                    use(argument.value),
+                            const closureHolders = holds(value.callee.value);
+                            if (
+                                closureHolders.length > 0 &&
+                                closureHolders.every(
+                                    (each) => isFunction(each) && plain(each),
+                                )
+                            )
+                                useCallArgs(
+                                    closureHolders.length === 1 &&
+                                        isFunction(closureHolders[0]!)
+                                        ? closureHolders[0]
+                                        : undefined,
                                 );
                         } else if (
                             value.callee.kind === "intrinsic" &&
@@ -893,6 +970,74 @@ export function checkNativeUses(context: NativeUsesContext): NativeUsesResult {
                             }
                         } else if (value.callee.kind === "method") {
                             const name = value.callee.name;
+                            // `object.<vector>.set(...q)` on an engine object reads
+                            // a native tuple or numeric array lane by lane (`lanes`).
+                            const vectorReceiver = unview(
+                                value.callee.receiver,
+                            );
+                            if (
+                                name === "set" &&
+                                value.arguments.length === 1 &&
+                                value.arguments[0]!.spread &&
+                                vectorReceiver.kind === "property" &&
+                                engineHandleKind(vectorReceiver.object.type) !==
+                                    undefined
+                            ) {
+                                const spreadArg = value.arguments[0]!.value;
+                                const fixed = fixedTupleElements(
+                                    checker,
+                                    spreadArg.type,
+                                );
+                                const numericSpread = fixed
+                                    ? fixed.length > 0 &&
+                                      fixed.every(
+                                          (each) =>
+                                              representationOf(
+                                                  checker,
+                                                  each,
+                                                  bakedVideos,
+                                              ).kind === "number",
+                                      )
+                                    : (() => {
+                                          const el = arrayElementType(
+                                              checker,
+                                              spreadArg.type,
+                                          );
+                                          return (
+                                              el !== undefined &&
+                                              representationOf(
+                                                  checker,
+                                                  el,
+                                                  bakedVideos,
+                                              ).kind === "number"
+                                          );
+                                      })();
+                                if (numericSpread) use(spreadArg, isArraySite);
+                            } else if (
+                                engineHandleKind(value.callee.receiver.type) !==
+                                undefined
+                            ) {
+                                for (const argument of value.arguments)
+                                    if (argument.spread) {
+                                        const fixed = fixedTupleElements(
+                                            checker,
+                                            argument.value.type,
+                                        );
+                                        if (
+                                            fixed &&
+                                            fixed.length > 0 &&
+                                            fixed.every(
+                                                (each) =>
+                                                    representationOf(
+                                                        checker,
+                                                        each,
+                                                        bakedVideos,
+                                                    ).kind === "number",
+                                            )
+                                        )
+                                            use(argument.value, isArraySite);
+                                    }
+                            }
                             use(
                                 value.callee.receiver,
                                 (native) =>
@@ -906,29 +1051,49 @@ export function checkNativeUses(context: NativeUsesContext): NativeUsesResult {
                             // a closed-set interface method takes stays native
                             // while they do.
                             const receivers = holds(value.callee.receiver);
+                            const nativeClassReceivers =
+                                receivers.length > 0 &&
+                                receivers.every(
+                                    (each) =>
+                                        isLayout(each) &&
+                                        each.class?.methods.get(name) !==
+                                            undefined &&
+                                        plain(each.class.methods.get(name)!),
+                                );
                             if (
                                 closedMethodCalls.has(value) ||
                                 (receivers.length > 0 &&
                                     (receivers.every(isMapSite) ||
-                                        receivers.every(
-                                            (each) =>
-                                                isLayout(each) &&
-                                                each.class?.methods.get(
-                                                    name,
-                                                ) !== undefined &&
-                                                plain(
-                                                    each.class.methods.get(
-                                                        name,
-                                                    )!,
-                                                ),
-                                        )))
+                                        nativeClassReceivers))
                             )
                                 value.arguments.forEach((argument) => {
                                     if (!argument.spread) use(argument.value);
+                                    else if (
+                                        nativeClassReceivers &&
+                                        (fixedTupleElements(
+                                            checker,
+                                            argument.value.type,
+                                        )?.length ?? 0) > 0
+                                    ) {
+                                        use(argument.value, isArraySite);
+                                        const sole =
+                                            receivers.length === 1 &&
+                                            isLayout(receivers[0]!)
+                                                ? receivers[0].class?.methods.get(
+                                                      name,
+                                                  )
+                                                : undefined;
+                                        tupleSpreadCalls.push([
+                                            value,
+                                            argument.value,
+                                            sole,
+                                        ]);
+                                    }
                                 });
                         }
                         engineTypedArguments(value);
                         return;
+                    }
                     // A typed array copies a native number array's or
                     // typed array's elements; a set, any native range or iterable.
                     case "new-intrinsic":
@@ -962,12 +1127,14 @@ export function checkNativeUses(context: NativeUsesContext): NativeUsesResult {
                             typedArrayClassElementCpp(value.name) &&
                             value.arguments.length === 1 &&
                             !value.arguments[0]!.spread
-                        )
+                        ) {
                             use(
                                 value.arguments[0]!.value,
                                 (native) =>
                                     isArraySite(native) || isTypedSite(native),
                             );
+                            breakTuple(value.arguments[0]!.value);
+                        }
                         return;
                     case "new":
                         if (
@@ -977,6 +1144,21 @@ export function checkNativeUses(context: NativeUsesContext): NativeUsesResult {
                         )
                             value.arguments.forEach((argument) => {
                                 if (!argument.spread) use(argument.value);
+                                else if (
+                                    (fixedTupleElements(
+                                        checker,
+                                        argument.value.type,
+                                    )?.length ?? 0) > 0
+                                ) {
+                                    use(argument.value, isArraySite);
+                                    tupleSpreadCalls.push([
+                                        value as unknown as IrExpression & {
+                                            kind: "call";
+                                        },
+                                        argument.value,
+                                        value.class.construct,
+                                    ]);
+                                }
                             });
                         return;
                     // A native array, set, or set iterator spreads its elements into one.
@@ -1126,6 +1308,7 @@ export function checkNativeUses(context: NativeUsesContext): NativeUsesResult {
         equalityPairs,
         setQueries,
         boxedValueSources,
+        tupleSpreadCalls,
         indexedRecords,
         notTuples,
         lengthReads,

@@ -18515,3 +18515,57 @@ void main();
     assert.ok(!manifest.features.includes("platform:workers"));
     assert.ok(!manifest.features.includes("platform:packaged-fetch"));
 });
+
+test("spreads native numeric tuples into engine vector .set and holds engine handle arrays natively", () => {
+    const { cpp } = compileIrSource(
+        `import {
+    createBox,
+    createEngine,
+    createSceneContext,
+    createSprite2DLayer,
+    pickSprite2D,
+    registerScene,
+    resizeSharedMeshGeometry,
+    startEngine,
+} from "babylon-lite";
+import type { Mesh, Sprite2DLayer } from "babylon-lite";
+
+function makeQuat(angle: number): [number, number, number, number] {
+    return [0, Math.sin(angle * 0.5), 0, Math.cos(angle * 0.5)];
+}
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    const m1 = createBox(engine, { size: 1 });
+    const m2 = createBox(engine, { size: 2 });
+    const q = makeQuat(0.5);
+    m1.rotationQuaternion.set(...q);
+    m2.rotationQuaternion.set(...q);
+    const meshes: Mesh[] = [m1, m2];
+    for (const mesh of meshes) mesh.position.y += 1;
+    resizeSharedMeshGeometry(
+        engine,
+        meshes,
+        new Float32Array(9),
+        new Float32Array(9),
+        new Uint32Array([0, 1, 2]),
+    );
+    const layers: Sprite2DLayer[] = [];
+    layers.push(createSprite2DLayer(engine, { capacity: 16 }));
+    const hit = pickSprite2D(layers, 10, 20);
+    console.log(meshes.length, layers.length, hit !== null);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+void main();
+`,
+        { fileName: "native-tuple-spread-and-handle-array.ts" },
+    );
+    assert.doesNotMatch(cpp, /bbl::ir::tuple_number\(/);
+    assert.match(cpp, /bbl::js::Array<bbl::MeshHandle>/);
+    assert.match(cpp, /bbl::js::Array<bbl::Sprite2DLayerHandle>/);
+    assert.match(cpp, /bbl::ir::engine_handles<bbl::MeshHandle>\(/);
+    assert.match(cpp, /bbl::ir::engine_handles<bbl::Sprite2DLayerHandle>\(/);
+    assert.doesNotMatch(cpp, /bbl::ir::box_engine<bbl::MeshHandle>/);
+});
