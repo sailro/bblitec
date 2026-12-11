@@ -467,6 +467,9 @@ ui_element_get(Engine& engine, UiElementHandle ui, std::string_view key) {
         if (engine.ir_realm_canvas && engine.ir_realm_canvas->value == ui.value)
             return Value(static_cast<double>(key == "width" ? engine.options.width
                                                             : engine.options.height));
+        const auto* rec = handle_find(ui_engine.ui_elements, ui);
+        if (!rec)
+            return std::nullopt;
         if (ui_engine.ui_gpu_canvas_size && rec->external_gpu_canvas) {
             const auto [w, h] = ui_engine.ui_gpu_canvas_size(ui_engine, ui);
             return Value(key == "width" ? w : h);
