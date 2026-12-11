@@ -522,7 +522,7 @@ export function emitEngineRead(
     }
     if (object.handle === "scene" && name === "surface") {
         return {
-            cpp: `bbl::Surface{${object.cpp}.engine, ${object.cpp}.surface_canvas.value_or(bbl::UiElementHandle{})}`,
+            cpp: `bbl::Surface{${object.cpp}.engine, ${object.cpp}.surface_canvas.value_or(${object.cpp}.engine->ir_realm_canvas.value_or(bbl::UiElementHandle{}))}`,
             handle: "surface",
         };
     }

@@ -463,6 +463,26 @@ ui_element_get(Engine& engine, UiElementHandle ui, std::string_view key) {
             return Value(child.has_value() && ui_contains(*target_engine, ui, *child));
         });
     }
+    if (key == "width" || key == "height") {
+        if (engine.ir_realm_canvas && engine.ir_realm_canvas->value == ui.value)
+            return Value(static_cast<double>(key == "width" ? engine.options.width
+                                                            : engine.options.height));
+        if (ui_engine.ui_gpu_canvas_size && rec->external_gpu_canvas) {
+            const auto [w, h] = ui_engine.ui_gpu_canvas_size(ui_engine, ui);
+            return Value(key == "width" ? w : h);
+        }
+        if (rec->tag == "canvas") {
+            const double value =
+                rec->canvas ? (key == "width" ? rec->canvas->width : rec->canvas->height)
+                            : (key == "width" ? 300.0 : 150.0);
+            return Value(value);
+        }
+        return std::nullopt;
+    }
+    if (key == "clientWidth" || key == "clientHeight") {
+        const auto r = ui_get_client_rect(ui_engine, ui);
+        return Value(key == "clientWidth" ? r.width : r.height);
+    }
     if (key == "getBoundingClientRect") {
         Engine* target_engine = &ui_engine;
         return ir::native_function([target_engine, ui](Array<Value>) -> Value {
@@ -494,7 +514,8 @@ ui_element_get(Engine& engine, UiElementHandle ui, std::string_view key) {
            key == "setPointerCapture" || key == "releasePointerCapture" ||
            key == "hasPointerCapture" || key == "focus" || key == "blur" ||
            key == "getAttribute" || key == "setAttribute" || key == "removeAttribute" ||
-           key == "hasAttribute" || key == "contains" || key == "getBoundingClientRect";
+           key == "hasAttribute" || key == "contains" || key == "getBoundingClientRect" ||
+           key == "width" || key == "height" || key == "clientWidth" || key == "clientHeight";
 }
 
 BBLITE_IR_ENGINE_INLINE bool ui_element_set(Engine& engine, UiElementHandle ui,

@@ -18420,3 +18420,21 @@ console.log(mat.vertexSource.includes("@vertex fn mainVertex"), mat.fragmentSour
         /meta->fragment_source\.assign\(vi\.fragment_source\)/,
     );
 });
+
+test("scene.surface.canvas falls back to engine.ir_realm_canvas when surface_canvas is unset", () => {
+    const { cpp } = compileIrSource(
+        `import { createEngine, createSceneContext, registerScene, startEngine } from "babylon-lite";
+const engine = await createEngine(document.getElementById("c") as HTMLCanvasElement);
+const scene = createSceneContext(engine);
+await registerScene(scene);
+await startEngine(engine);
+const canvas = scene.surface.canvas;
+console.log(Boolean(canvas));
+`,
+        { fileName: "scene-surface-canvas-fallback.ts" },
+    );
+    assert.match(
+        cpp,
+        /surface_canvas\.value_or\(.+engine->ir_realm_canvas\.value_or\(/,
+    );
+});
