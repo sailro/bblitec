@@ -100,7 +100,7 @@ export interface NativeGroups {
     /** A struct group's absent value, where a place may hold none. */
     readonly absents: ReadonlyMap<IrLayout, "null" | "undefined">;
     /** A map group's keys, or a set group's members: all strings, all numbers, or weak object keys. */
-    readonly keys: ReadonlyMap<MapSite | SetSite, "string" | "number" | "weak">;
+    readonly keys: ReadonlyMap<MapSite, "string" | "number" | "weak">;
     /** The locals holding a closure every read calls directly. */
     readonly calledLocals: ReadonlySet<import("./model.js").IrLocal>;
     /** Why each allocation held dynamically is: the rule and the site that decided it. */
@@ -141,12 +141,13 @@ export interface MapSite {
 }
 
 /**
- * A `Set` the program creates, empty or of an array (`new Set(values)`):
- * its members are primitives of the one kind its type names (`Set<string>`).
+ * A `Set` the program creates, empty or from an iterable (`new Set(values)`):
+ * `element` its members (primitives, native structs, containers, or handles).
  */
 export interface SetSite {
     readonly kind: "set-site";
     readonly node: ts.Node;
+    readonly element: FlowNode;
 }
 
 /**
@@ -160,8 +161,8 @@ export interface DictionarySite {
     readonly element: FlowNode;
 }
 
-/** A container whose elements the analysis follows: an array, a map's values, a dictionary's. */
-export type ElementSite = ArraySite | MapSite | DictionarySite;
+/** A container whose elements the analysis follows: an array, a map's values, a dictionary's, or a set's. */
+export type ElementSite = ArraySite | MapSite | DictionarySite | SetSite;
 
 /** An array the program creates: a literal, or an intrinsic's result. */
 export interface ArraySite {
@@ -203,7 +204,10 @@ export const isDictionarySite = (value: Allocation): value is DictionarySite =>
     "kind" in value && value.kind === "dictionary-site";
 
 export const isElementSite = (value: Allocation): value is ElementSite =>
-    isArraySite(value) || isMapSite(value) || isDictionarySite(value);
+    isArraySite(value) ||
+    isMapSite(value) ||
+    isDictionarySite(value) ||
+    isSetSite(value);
 
 /** An allocation and where the program makes it (`IrStorage.report`). */
 export function describeAllocation(value: Allocation): string {
@@ -298,14 +302,14 @@ export function mapMethodCall(call: IrExpression & { kind: "call" }):
 }
 
 /**
- * A `for...of` iterable that is a map's `keys()` or `values()` (`for (const
- * v of map.values())`): the map, and which of its entries' parts each step
- * gives.
+ * A `for...of` or `new Set(...)` iterable that is a map's `keys()`/`values()`
+ * or a set's `values()`/`keys()`: the collection and which part each step gives.
  */
-export function mapIteration(
-    iterable: IrExpression,
-):
-    | { readonly receiver: IrExpression; readonly part: "keys" | "values" }
+export function mapIteration(iterable: IrExpression):
+    | {
+          readonly receiver: IrExpression;
+          readonly part: "keys" | "values" | "members";
+      }
     | undefined {
     const call = unview(iterable);
     if (
@@ -320,8 +324,26 @@ export function mapIteration(
             ? "keys"
             : call.callee.name === "Map.prototype.values"
               ? "values"
-              : undefined;
+              : call.callee.name === "Set.prototype.values" ||
+                  call.callee.name === "Set.prototype.keys"
+                ? "members"
+                : undefined;
     return part && { receiver: call.callee.receiver, part };
+}
+
+/** The argument of `Object.entries(object)`, when called with one non-spread argument. */
+export function objectEntriesOf(
+    iterable: IrExpression,
+): IrExpression | undefined {
+    const call = unview(iterable);
+    return call.kind === "call" &&
+        call.callee.kind === "intrinsic" &&
+        call.callee.name === "Object.entries" &&
+        !call.callee.receiver &&
+        call.arguments.length === 1 &&
+        !call.arguments[0]!.spread
+        ? call.arguments[0]!.value
+        : undefined;
 }
 
 /** Whether native code spells a `Map.prototype` method of this name over a native map. */
@@ -357,9 +379,13 @@ export function directCallback(
         call.arguments.length === 2 &&
         lengthOnly(call.arguments[0]?.value)
             ? 1
-            : callee.receiver
-              ? nativeArrayCallbackIndex(callee.name)
-              : undefined;
+            : callee.receiver &&
+                callee.name === "Set.prototype.forEach" &&
+                call.arguments.length === 1
+              ? 0
+              : callee.receiver
+                ? nativeArrayCallbackIndex(callee.name)
+                : undefined;
     const argument = index === undefined ? undefined : call.arguments[index];
     const read =
         argument && !argument.spread ? unview(argument.value) : undefined;
@@ -394,6 +420,18 @@ export function directCallback(
  * The value type of the string index signature (`Record<string, V>`) an
  * object literal's contextual type gives it, if one.
  */
+/** The members' type of a `Set` / `ReadonlySet` type, or undefined for another type. */
+export function setMemberType(
+    checker: ts.TypeChecker,
+    type: ts.Type,
+): ts.Type | undefined {
+    const set = checker.getNonNullableType(type);
+    const name = set.getSymbol()?.getName();
+    return name === "Set" || name === "ReadonlySet"
+        ? checker.getTypeArguments(set as ts.TypeReference)[0]
+        : undefined;
+}
+
 export function dictionaryValueType(
     checker: ts.TypeChecker,
     node: ts.Node,

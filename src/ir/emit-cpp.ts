@@ -250,6 +250,7 @@ import {
     mapIteration,
     nativeMapMethod,
     nativeWeakMapMethod,
+    objectEntriesOf,
     localClosure,
     engineHandleKind,
     presentEngineHandleKind,
@@ -6293,18 +6294,61 @@ class ProgramEmitter {
                 ...this.breakLabel(target),
             ]);
         }
-        // A native map's `keys()` or `values()` (`mapIteration`): each
-        // entry's part.
+        // A native dictionary's `Object.entries(dict)` destructured in `for...of`.
+        const entriesDict =
+            entryOf(this.localHeld(statement.local)) !== undefined
+                ? objectEntriesOf(statement.iterable)
+                : undefined;
+        const dictHeld =
+            entriesDict && this.unwrapNativeHeld(this.heldOf(entriesDict));
+        const dictValue = dictHeld ? dictionaryOf(dictHeld) : undefined;
+        if (entriesDict && dictHeld && dictValue) {
+            const values = this.temporary();
+            const member = this.temporary();
+            const local = statement.local;
+            return this.withTarget(scope, "loop", statement.label, (target) => [
+                "{",
+                ...indent([
+                    `const auto ${values} = bbl::ir::record_native_entries(${this.expression(entriesDict, dictHeld, scope)});`,
+                    `for (const auto& ${member} : ${values}) {`,
+                    ...indent([
+                        this.declaration(
+                            local,
+                            this.convert(
+                                member,
+                                heldEntry("string", dictValue),
+                                this.localHeld(local),
+                                local.declaration,
+                            ),
+                        ),
+                        ...this.loopBody(
+                            this.block(statement.body, scope),
+                            target,
+                        ),
+                    ]),
+                    "}",
+                ]),
+                "}",
+                ...this.breakLabel(target),
+            ]);
+        }
+        // A native map's `keys()`/`values()` or a native set's `values()`/`keys()` (`mapIteration`).
         const iteration = mapIteration(statement.iterable);
-        const mapReceiverHeld =
+        const iterReceiverHeld =
             iteration && this.unwrapNativeHeld(this.heldOf(iteration.receiver));
         const map =
-            iteration && mapReceiverHeld
-                ? entriesOf(mapReceiverHeld)
+            iteration && iterReceiverHeld && iteration.part !== "members"
+                ? entriesOf(iterReceiverHeld)
+                : undefined;
+        const iterSetMembers =
+            iteration && iterReceiverHeld && iteration.part === "members"
+                ? membersOf(iterReceiverHeld)
                 : undefined;
         const container =
-            iteration && map ? iteration.receiver : statement.iterable;
-        const entries = map ? undefined : entriesOf(iterable);
+            iteration && (map || iterSetMembers)
+                ? iteration.receiver
+                : statement.iterable;
+        const entries = map || iterSetMembers ? undefined : entriesOf(iterable);
         const part =
             iteration && map
                 ? iteration.part === "keys"
@@ -6316,7 +6360,8 @@ class ProgramEmitter {
                 ? iteration.part === "keys"
                     ? map.key
                     : map.value
-                : (membersOf(iterable) ??
+                : (iterSetMembers ??
+                  membersOf(iterable) ??
                   (entries && heldEntry(entries.key, entries.value)));
         if (members) {
             // A native set's members or a native map's entries (each a copy
@@ -6329,7 +6374,7 @@ class ProgramEmitter {
             return this.withTarget(scope, "loop", statement.label, (target) => [
                 "{",
                 ...indent([
-                    `const auto ${values} = ${this.expression(container, map ? mapReceiverHeld! : iterable, scope)};`,
+                    `const auto ${values} = ${this.expression(container, map || iterSetMembers ? iterReceiverHeld! : iterable, scope)};`,
                     `for (const auto& ${member} : ${values}) {`,
                     ...indent([
                         this.declaration(
@@ -9788,8 +9833,11 @@ class ProgramEmitter {
             if (expression.elements.some((element) => element.spread)) {
                 const values = this.temporary();
                 const spread = (value: IrExpression): string => {
+                    const iter = mapIteration(value);
+                    const source =
+                        iter?.part === "members" ? iter.receiver : value;
                     const set = this.presentNativeOperand(
-                        this.operand(value, scope),
+                        this.operand(source, scope),
                         value.node,
                     );
                     const members = membersOf(set.held);
@@ -12181,6 +12229,95 @@ class ProgramEmitter {
         };
     }
 
+    /**
+     * `new Set(...)` as the native set `result`: empty, from a native array,
+     * set, typed array, map/set iterator (`mapIteration`), or any dynamic
+     * iterable whose items unbox to the set's native member type.
+     */
+    private nativeSetConstruction(
+        args: readonly IrArgument[],
+        result: Held,
+        scope: Scope,
+        node: ts.Node,
+    ): Spelled {
+        const member = membersOf(result)!;
+        const memberType = this.heldType(member);
+        const setType = this.heldType(result);
+        if (args.length === 0) return { cpp: `${setType}()`, held: result };
+        const [arg] = args;
+        if (args.length > 1 || !arg || arg.spread)
+            return refuse(
+                node,
+                "new Set with spread or multiple arguments as a native set is not spelled.",
+            );
+        const iter = mapIteration(arg.value);
+        if (iter) {
+            const recHeld = this.unwrapNativeHeld(this.heldOf(iter.receiver));
+            if (iter.part === "members") {
+                const recMembers = membersOf(recHeld);
+                if (recMembers && heldEquals(recMembers, member)) {
+                    const rec = this.presentNativeOperand(
+                        this.operand(iter.receiver, scope),
+                        node,
+                    );
+                    return {
+                        cpp: `bbl::ir::native_set_from_range<${memberType}>(${rec.cpp})`,
+                        held: result,
+                        ...(rec.awaitNode ? { awaitNode: rec.awaitNode } : {}),
+                    };
+                }
+            } else {
+                const map = entriesOf(recHeld);
+                if (map && !map.weak) {
+                    const rec = this.presentNativeOperand(
+                        this.operand(iter.receiver, scope),
+                        node,
+                    );
+                    const partField = iter.part === "keys" ? "first" : "second";
+                    const partHeld = iter.part === "keys" ? map.key : map.value;
+                    return {
+                        cpp: `bbl::ir::native_set_from_projected<${memberType}>(${rec.cpp}, [&](const auto& entry) { return ${this.convert(`entry.${partField}`, partHeld, member, node)}; })`,
+                        held: result,
+                        ...(rec.awaitNode ? { awaitNode: rec.awaitNode } : {}),
+                    };
+                }
+            }
+        }
+        const source = this.operand(arg.value, scope);
+        const unwrapped = this.unwrapNativeHeld(source.held);
+        const arrayElem = elementsOf(unwrapped);
+        if (arrayElem && heldEquals(arrayElem, member)) {
+            const present = this.presentNativeOperand(source, node);
+            return {
+                cpp: `${setType}(${present.cpp})`,
+                held: result,
+                ...(present.awaitNode ? { awaitNode: present.awaitNode } : {}),
+            };
+        }
+        const setElem = membersOf(unwrapped);
+        if (setElem && heldEquals(setElem, member)) {
+            const present = this.presentNativeOperand(source, node);
+            return {
+                cpp: `bbl::ir::native_set_from_range<${memberType}>(${present.cpp})`,
+                held: result,
+                ...(present.awaitNode ? { awaitNode: present.awaitNode } : {}),
+            };
+        }
+        if (typedOf(unwrapped) !== undefined && member === "number") {
+            const present = this.presentNativeOperand(source, node);
+            return {
+                cpp: `bbl::ir::native_set_from_range<double>(${present.cpp})`,
+                held: result,
+                ...(present.awaitNode ? { awaitNode: present.awaitNode } : {}),
+            };
+        }
+        return {
+            cpp: `bbl::ir::native_set_from_iterable<${memberType}>(${this.boxed(source, node)}, [&](const bbl::ir::Value& item) { return ${this.convert("item", "value", member, node)}; })`,
+            held: result,
+            ...(source.awaitNode ? { awaitNode: source.awaitNode } : {}),
+        };
+    }
+
     /** A library operation, spelled by `speller` (its row of `IR_INTRINSICS`). */
     private intrinsicCall(
         name: string,
@@ -12196,6 +12333,75 @@ class ProgramEmitter {
         const result = this.heldOf(site);
         if (name === "Object.values" && elementsOf(result))
             return this.nativeValues(args, result, scope, node);
+        const keyed = args.length === 1 ? args[0]! : undefined;
+        if (name === "Object.keys" && keyed && !keyed.spread) {
+            const unwrapped = this.unwrapNativeHeld(this.heldOf(keyed.value));
+            if (dictionaryOf(unwrapped) !== undefined) {
+                const object = this.presentNativeOperand(
+                    this.operand(keyed.value, scope),
+                    node,
+                );
+                return elementsOf(result) === "string"
+                    ? {
+                          cpp: `bbl::ir::record_keys(${object.cpp})`,
+                          held: result,
+                          ...(object.awaitNode
+                              ? { awaitNode: object.awaitNode }
+                              : {}),
+                      }
+                    : {
+                          cpp: `bbl::ir::record_keys_value(${object.cpp})`,
+                          held: "value",
+                          ...(object.awaitNode
+                              ? { awaitNode: object.awaitNode }
+                              : {}),
+                      };
+            }
+            const struct = structOf(unwrapped);
+            if (struct !== undefined) {
+                const ordered = ownKeyOrder(
+                    this.nativeStruct(struct).fields.map((field) => field.name),
+                );
+                const object = this.presentNativeOperand(
+                    this.operand(keyed.value, scope),
+                    node,
+                );
+                return elementsOf(result) === "string"
+                    ? {
+                          cpp: `(static_cast<void>(${object.cpp}), ${this.heldType(result)}{${ordered.map((key) => `std::string(${stringLiteral(key)})`).join(", ")}})`,
+                          held: result,
+                          ...(object.awaitNode
+                              ? { awaitNode: object.awaitNode }
+                              : {}),
+                      }
+                    : {
+                          cpp: `(static_cast<void>(${object.cpp}), bbl::ir::make_array({${ordered.map((key) => `bbl::ir::Value(std::string(${stringLiteral(key)}))`).join(", ")}}))`,
+                          held: "value",
+                          ...(object.awaitNode
+                              ? { awaitNode: object.awaitNode }
+                              : {}),
+                      };
+            }
+        }
+        if (name === "Object.entries" && keyed && !keyed.spread) {
+            const unwrapped = this.unwrapNativeHeld(this.heldOf(keyed.value));
+            const dictValue = dictionaryOf(unwrapped);
+            if (dictValue !== undefined) {
+                const object = this.presentNativeOperand(
+                    this.operand(keyed.value, scope),
+                    node,
+                );
+                return {
+                    cpp: `bbl::ir::record_entries(${object.cpp}, [&](const ${this.heldType(dictValue)}& entry_value) { return ${this.convert("entry_value", dictValue, "value", node)}; })`,
+                    held: "value",
+                    ...(object.awaitNode
+                        ? { awaitNode: object.awaitNode }
+                        : {}),
+                };
+            }
+        }
+        if (!receiver && name === "Set" && membersOf(result) !== undefined)
+            return this.nativeSetConstruction(args, result, scope, node);
         if (!receiver && containerOf(result)) {
             speller = nativeArrayConstruction(
                 name,
@@ -12246,29 +12452,8 @@ class ProgramEmitter {
                 node,
                 `The library operation ${name} is not spelled yet.`,
             );
-        // A native array operation calls its callback directly, and
+        // A native array or set operation calls its callback directly, and
         // `Array.from({ length }, f)` takes the length alone.
-        // A native struct's keys: its fields' names, as JavaScript orders
-        // them (array indices ascending first).
-        const keyed = args.length === 1 ? args[0]! : undefined;
-        if (name === "Object.keys" && keyed && !keyed.spread) {
-            const struct = structOf(
-                this.unwrapNativeHeld(this.heldOf(keyed.value)),
-            );
-            if (struct !== undefined) {
-                const ordered = ownKeyOrder(
-                    this.nativeStruct(struct).fields.map((field) => field.name),
-                );
-                const object = this.presentNativeOperand(
-                    this.operand(keyed.value, scope),
-                    node,
-                );
-                return {
-                    cpp: `(static_cast<void>(${object.cpp}), bbl::ir::make_array({${ordered.map((key) => `bbl::ir::Value(std::string(${stringLiteral(key)}))`).join(", ")}}))`,
-                    held: "value",
-                };
-            }
-        }
         if (receiver && typedOf(receiver.held)) {
             speller = NATIVE_TYPED_INTRINSICS.get(
                 typedArrayMethod(name)?.method ?? "",
@@ -12297,7 +12482,9 @@ class ProgramEmitter {
         }
         const native =
             elementsOf(result) !== undefined ||
-            (receiver !== undefined && elementsOf(receiver.held) !== undefined);
+            (receiver !== undefined &&
+                (elementsOf(receiver.held) !== undefined ||
+                    membersOf(receiver.held) !== undefined));
         const callback =
             native && site.kind === "call" ? directCallback(site) : undefined;
         const operands = args.map((argument, index): Operand => {
@@ -12310,17 +12497,21 @@ class ProgramEmitter {
                 return {
                     cpp: this.directLambda(
                         callback,
-                        receiver && elementsOf(receiver.held),
+                        receiver &&
+                            (elementsOf(receiver.held) ??
+                                membersOf(receiver.held)),
                         name === "Array.prototype.map" || !receiver
                             ? (elementsOf(result) ?? "value")
-                            : name === "Array.prototype.forEach"
+                            : name === "Array.prototype.forEach" ||
+                                name === "Set.prototype.forEach"
                               ? "void"
                               : name === "Array.prototype.sort"
                                 ? "number"
                                 : "truthy",
                         scope,
                         argument.value.node,
-                        name === "Array.prototype.sort",
+                        name === "Array.prototype.sort" ||
+                            name === "Set.prototype.forEach",
                     ),
                     held: "value",
                     node: argument.value.node,

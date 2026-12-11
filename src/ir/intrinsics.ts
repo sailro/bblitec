@@ -1161,6 +1161,14 @@ export const NATIVE_SET_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
         (call, spelling) => {
             const member = nativeMembers(call, spelling);
             const [given] = plainArguments(call, spelling, 1, 1);
+            if (method !== "add") {
+                const opt = optionalOf(given!.held);
+                if (opt && heldEquals(opt.value, member))
+                    return {
+                        cpp: `([&](const auto& query) { return query.has_value() && ${call.receiver!.cpp}.${method === "has" ? "has" : "erase"}(*query); }(${given!.cpp}))`,
+                        held: "boolean",
+                    };
+            }
             const value = spelling.convert(given!, member);
             // `add` returns the set.
             return method === "add"
@@ -1182,6 +1190,28 @@ export const NATIVE_SET_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
             return { cpp: `${call.receiver!.cpp}.clear()`, held: "void" };
         },
     ],
+    [
+        "Set.prototype.forEach",
+        (call, spelling) => {
+            nativeMembers(call, spelling);
+            const [callback] = plainArguments(call, spelling, 1, 1);
+            return {
+                cpp: `bbl::ir::native_set_for_each(${call.receiver!.cpp}, ${callback!.cpp})`,
+                held: "void",
+            };
+        },
+    ],
+    ...(["values", "keys"] as const).map((method): [string, Speller] => [
+        `Set.prototype.${method}`,
+        (call, spelling) => {
+            const member = nativeMembers(call, spelling);
+            plainArguments(call, spelling, 0, 0);
+            return {
+                cpp: `bbl::ir::native_set_values_iterator(${call.receiver!.cpp}, [&](const auto& member) { return ${spelling.convert({ cpp: "member", held: member, spread: false, constant: undefined }, "value")}; })`,
+                held: "value",
+            };
+        },
+    ]),
 ]);
 
 /**
@@ -1250,18 +1280,6 @@ export function nativeArrayConstruction(
         return (call, spelling) => {
             plainArguments(call, spelling, 0, 0);
             return { cpp: `${type}()`, held: result };
-        };
-    // A set, empty or of a native array's elements.
-    const setMember = membersOf(result);
-    if (name === "Set" && setMember !== undefined)
-        return (call, spelling) => {
-            const [members] = plainArguments(call, spelling, 0, 1);
-            return {
-                cpp: members
-                    ? `${type}(${spelling.convert(members, heldArray(setMember))})`
-                    : `${type}()`,
-                held: result,
-            };
         };
     if (name !== "Array" || elementsOf(result) === undefined) return undefined;
     return (call, spelling) => {

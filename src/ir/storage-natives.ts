@@ -47,10 +47,12 @@ import {
     isSetSite,
     isTypedSite,
     localClosure,
+    mapIteration,
     mapMethodCall,
     nativeMapMethod,
     nativeWeakMapMethod,
     representationOf,
+    setMemberType,
     storesValue,
     type Allocation,
     type ArraySite,
@@ -62,17 +64,6 @@ import {
     type SetSite,
     type TypedSite,
 } from "./storage-types.js";
-
-/** The members' type of a `Set` type, or undefined for another type. */
-function setMemberType(
-    checker: ts.TypeChecker,
-    type: ts.Type,
-): ts.Type | undefined {
-    const set = checker.getNonNullableType(type);
-    return set.getSymbol()?.getName() === "Set"
-        ? checker.getTypeArguments(set as ts.TypeReference)[0]
-        : undefined;
-}
 
 /**
  * The allocations native code holds: object literals of a layout never
@@ -429,7 +420,11 @@ export function analyzeNativeAllocations(
                       : []
             ).filter((each) => each.spread);
             for (const spread of valueSpreads) {
-                const sources = holds(spread.value);
+                const iter = mapIteration(spread.value);
+                const sources =
+                    iter?.part === "members"
+                        ? holds(iter.receiver)
+                        : holds(spread.value);
                 const sets = sources.filter(isSetSite);
                 for (const target of into) {
                     if (!target || !isArraySite(target)) continue;
@@ -568,27 +563,6 @@ export function analyzeNativeAllocations(
         )
             escape(map, "its keys are not all strings or all numbers");
     }
-    // A set's members are all strings or all numbers, the kind its
-    // type names, each taken as that kind.
-    for (const set of setSites.values()) {
-        const kinds = keyKinds.get(find(set)) ?? new Set();
-        const member = setMemberType(
-            checker,
-            checker.getTypeAtLocation(set.node),
-        );
-        kinds.add(
-            member
-                ? representationOf(checker, member, bakedVideos).kind
-                : "dynamic",
-        );
-        keyKinds.set(find(set), kinds);
-    }
-    for (const set of setSites.values()) {
-        const kinds = keyKinds.get(find(set))!;
-        const [kind] = kinds;
-        if (kinds.size !== 1 || (kind !== "string" && kind !== "number"))
-            escape(set, "its members are not all strings or all numbers");
-    }
     // The absent values a group's places admit; each place holds none as
     // its type admits it (`placeRepresentation`), a struct's reference to
     // none being the group's one absent value (`absents`).
@@ -664,6 +638,12 @@ export function analyzeNativeAllocations(
         "WeakMap.prototype.get",
         "WeakMap.prototype.has",
         "WeakMap.prototype.delete",
+        "Set.prototype.add",
+        "Set.prototype.has",
+        "Set.prototype.delete",
+        "Set.prototype.forEach",
+        "Set.prototype.values",
+        "Set.prototype.keys",
     ]);
     const markTracked = (expr: IrExpression | undefined): void => {
         if (expr) trackedExprs.add(expr);
@@ -1191,6 +1171,8 @@ export function analyzeNativeAllocations(
         typedCopies,
         typedCopySources,
         equalityPairs,
+        setQueries,
+        boxedValueSources,
         indexedRecords,
         notTuples,
         lengthReads,
@@ -1426,6 +1408,16 @@ export function analyzeNativeAllocations(
                                                 argument.value,
                                             );
                                     });
+                                else if (
+                                    isSetSite(held) &&
+                                    value.callee.name === "Set.prototype.add" &&
+                                    value.arguments[0] &&
+                                    !value.arguments[0].spread
+                                )
+                                    stored(
+                                        held.element,
+                                        value.arguments[0].value,
+                                    );
                         }
                         return;
                     }
@@ -1535,7 +1527,8 @@ export function analyzeNativeAllocations(
                   .flatMap((local) => holds(local))
             : isArraySite(native) ||
                 isMapSite(native) ||
-                isDictionarySite(native)
+                isDictionarySite(native) ||
+                isSetSite(native)
               ? [...native.element.values]
               : [];
     const reachesItself = (start: Native): boolean => {
@@ -1551,9 +1544,14 @@ export function analyzeNativeAllocations(
         }
         return false;
     };
-    // An array's elements are all numbers, or all one native group,
-    // which its element type names too.
-    const elementKind = (root: ElementSite): NativeElement | undefined => {
+    // An element container's elements are all one primitive (or handle for sets),
+    // or all one native group, which its element type names too.
+    const elementKind = (
+        root: ElementSite,
+        visiting = new Set<ElementSite>(),
+    ): NativeElement | undefined => {
+        if (visiting.has(root)) return undefined;
+        visiting.add(root);
         const sitesOf = members(root).filter(isElementSite);
         const held = sitesOf.flatMap((each) => [...each.element.values]);
         const stores = sitesOf.flatMap(
@@ -1574,8 +1572,8 @@ export function analyzeNativeAllocations(
         }
         // The one primitive kind every store gives, or, never stored,
         // the one its type names.
-        // An element is a number, a string or a boolean; an engine
-        // object's list is the engine's (its operations take it whole).
+        // An element is a number, a string or a boolean (or an engine handle for
+        // sets); an engine object's array is handled separately.
         const helds = new Map<string, IrRepresentation>();
         const key = (heldRep: IrRepresentation): string => {
             const found =
@@ -1583,7 +1581,12 @@ export function analyzeNativeAllocations(
                 heldRep.kind === "string" ||
                 heldRep.kind === "boolean"
                     ? heldRep.kind
-                    : undefined;
+                    : isSetSite(root) &&
+                        engineObjects &&
+                        heldRep.kind === "handle" &&
+                        heldRep.absent === "none"
+                      ? `handle:${heldRep.handle}`
+                      : undefined;
             if (found !== undefined) helds.set(found, heldRep);
             return found ?? "dynamic";
         };
@@ -1606,12 +1609,17 @@ export function analyzeNativeAllocations(
                 : sitesOf.map((each) => {
                       const element = isDictionarySite(each)
                           ? dictionaryValueType(checker, each.node)
-                          : arrayElementType(
-                                checker,
-                                ts.isExpression(each.node)
-                                    ? checker.getTypeAtLocation(each.node)
-                                    : checker.getAnyType(),
-                            );
+                          : isSetSite(each)
+                            ? setMemberType(
+                                  checker,
+                                  checker.getTypeAtLocation(each.node),
+                              )
+                            : arrayElementType(
+                                  checker,
+                                  ts.isExpression(each.node)
+                                      ? checker.getTypeAtLocation(each.node)
+                                      : checker.getAnyType(),
+                              );
                       return element
                           ? key(representationOf(checker, element, bakedVideos))
                           : "dynamic";
@@ -1619,13 +1627,15 @@ export function analyzeNativeAllocations(
         );
         // A set spread into the array gives its members.
         for (const [target, set] of spreadSets)
-            if (sitesOf.includes(target))
-                for (const member of keyKinds.get(find(set)) ?? [])
-                    kinds.add(
-                        member === "string" || member === "number"
-                            ? key({ kind: member })
-                            : "dynamic",
-                    );
+            if (sitesOf.includes(target)) {
+                const setRoot = find(set);
+                const spreadElement = isSetSite(setRoot)
+                    ? elementKind(setRoot, visiting)
+                    : undefined;
+                if (spreadElement?.kind === "held")
+                    kinds.add(key(spreadElement.representation));
+                else if (spreadElement?.kind !== "group") kinds.add("dynamic");
+            }
         const [kind] = kinds;
         const decided = kind === undefined ? undefined : helds.get(kind);
         return kinds.size === 1 && decided
@@ -1678,6 +1688,7 @@ export function analyzeNativeAllocations(
     // A typed array or a set copying an array's or typed array's
     // elements: native only while its source is.
     const copiedFrom: [TypedSite | SetSite, IrExpression][] = [];
+    const dynamicIterableSets = new Set<SetSite>();
     for (const fn of program.functions)
         walkFunction(fn, (value) => {
             if (value.kind !== "new-intrinsic" || value.name === DATA_VIEW)
@@ -1685,15 +1696,25 @@ export function analyzeNativeAllocations(
             const set = setSites.get(value.node);
             const [setMembers] = value.arguments;
             if (set && setMembers) {
-                if (
-                    setMembers.spread ||
-                    !holds(setMembers.value).some(isArraySite)
+                if (setMembers.spread) {
+                    escape(set, "a set constructed from a spread argument");
+                    return;
+                }
+                const iter = mapIteration(setMembers.value);
+                if (iter) {
+                    if (holds(iter.receiver).length > 0)
+                        copiedFrom.push([set, iter.receiver]);
+                    else dynamicIterableSets.add(set);
+                } else if (
+                    holds(setMembers.value).some(
+                        (each) =>
+                            isArraySite(each) ||
+                            isSetSite(each) ||
+                            (isTypedSite(each) && each.type !== DATA_VIEW),
+                    )
                 )
-                    escape(
-                        set,
-                        "a set of an iterable native code does not copy",
-                    );
-                else copiedFrom.push([set, setMembers.value]);
+                    copiedFrom.push([set, setMembers.value]);
+                else dynamicIterableSets.add(set);
                 return;
             }
             const typed = typedSites.get(value.node);
@@ -1753,7 +1774,16 @@ export function analyzeNativeAllocations(
             )
         );
     };
-    // The object `Object.values` reads, one plain argument.
+    // The object `Object.keys` / `Object.values` reads, one plain argument.
+    const keysOf = (
+        call: IrExpression & { kind: "call" },
+    ): IrExpression | undefined =>
+        call.callee.kind === "intrinsic" &&
+        call.callee.name === "Object.keys" &&
+        call.arguments.length === 1 &&
+        !call.arguments[0]!.spread
+            ? call.arguments[0]!.value
+            : undefined;
     const valuesOf = (
         call: IrExpression & { kind: "call" },
     ): IrExpression | undefined =>
@@ -1766,6 +1796,8 @@ export function analyzeNativeAllocations(
     const nativeCall = (call: IrExpression & { kind: "call" }): boolean => {
         const callee = call.callee;
         if (callee.kind !== "intrinsic") return false;
+        const keyed = keysOf(call);
+        if (keyed) return nativeReceiver(keyed);
         const object = valuesOf(call);
         if (object) return nativeReceiver(object);
         if (!callee.receiver)
@@ -1896,19 +1928,75 @@ export function analyzeNativeAllocations(
                     holds(owner),
                     "a typed array whose buffer a dynamic DataView reads",
                 );
-        for (const [copy, source] of copiedFrom)
+        for (const [copy, source] of copiedFrom) {
+            const sourceEscaped = holds(source).some(
+                (each) => !isCandidate(each) || escaped.has(find(each)),
+            );
+            if (isSetSite(copy)) {
+                if (escaped.has(find(copy)))
+                    escapeAll(holds(source), "copied by a dynamic set");
+                else if (sourceEscaped) {
+                    const elem = elementKind(find(copy) as SetSite);
+                    if (!elem || elem.kind === "group")
+                        escape(
+                            copy,
+                            "a set of native groups copying a dynamic source",
+                        );
+                }
+            } else if (sourceEscaped)
+                escape(copy, "a typed array copying a dynamic source");
+        }
+        for (const set of dynamicIterableSets) {
+            const root = find(set);
+            if (!escaped.has(root) && isSetSite(root)) {
+                const elem = elementKind(root);
+                if (!elem || elem.kind === "group")
+                    escape(
+                        set,
+                        "a set of native groups constructed from a dynamic iterable",
+                    );
+            }
+        }
+        for (const source of boxedValueSources)
+            for (const held of holds(source))
+                if (isDictionarySite(held) || isSetSite(held))
+                    escapeAll(
+                        held.element.values,
+                        `elements boxed for dynamic ${isSetSite(held) ? "iterator" : "Object.entries"} at ${site(source.node)}`,
+                    );
+        for (const [receiver, arg] of setQueries) {
+            const sets = holds(receiver).filter(isSetSite);
             if (
-                holds(source).some(
+                sets.some(
                     (each) => !isCandidate(each) || escaped.has(find(each)),
                 )
-            )
-                escape(
-                    copy,
-                    `a ${isSetSite(copy) ? "set" : "typed array"} copying a dynamic source`,
+            ) {
+                escapeAll(
+                    holds(arg),
+                    `queried on a dynamic set at ${site(arg.node)}`,
                 );
-            // A dynamic set copies a dynamic array.
-            else if (isSetSite(copy) && escaped.has(find(copy)))
-                escapeAll(holds(source), "copied by a dynamic set");
+                continue;
+            }
+            for (const set of sets) {
+                const root = find(set);
+                if (escaped.has(root) || !isSetSite(root)) continue;
+                const elem = elementKind(root);
+                if (elem?.kind !== "group") continue;
+                const argHeld = holds(arg);
+                if (
+                    argHeld.length === 0 ||
+                    untracked(arg) ||
+                    argHeld.some(
+                        (each) =>
+                            !isCandidate(each) || find(each) !== elem.group,
+                    )
+                )
+                    escape(
+                        set,
+                        `queried with a value outside its native member group at ${site(arg.node)}`,
+                    );
+            }
+        }
         // An object spread into a literal: native together.
         for (const [target, source] of spreads) {
             const sources = holds(source);
@@ -2091,6 +2179,7 @@ export function analyzeNativeAllocations(
                 isArraySite(native) ||
                 isMapSite(native) ||
                 isDictionarySite(native) ||
+                isSetSite(native) ||
                 isTypedSite(native)
             )
                 escapeAll(native.element.values, holder);
@@ -2102,6 +2191,10 @@ export function analyzeNativeAllocations(
         }
         for (const root of allRoots)
             if (isElementSite(root) && !escaped.has(root)) {
+                if (isSetSite(root) && reachesItself(root)) {
+                    escape(root, "a set holding itself");
+                    continue;
+                }
                 const element = elementKind(root);
                 if (!element) {
                     if (tupleOf(root) === undefined)
@@ -2165,9 +2258,9 @@ export function analyzeNativeAllocations(
                     ? "undefined"
                     : "null",
             );
-    const mapKeys = new Map<MapSite | SetSite, "string" | "number" | "weak">();
+    const mapKeys = new Map<MapSite, "string" | "number" | "weak">();
     for (const root of new Set(groups.values()))
-        if (isMapSite(root) || isSetSite(root))
+        if (isMapSite(root))
             mapKeys.set(
                 root,
                 [...keyKinds.get(root)!][0] as "string" | "number" | "weak",

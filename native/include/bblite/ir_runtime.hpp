@@ -3269,6 +3269,62 @@ template <typename V>
     return values;
 }
 
+/** A native dictionary's own keys as a dynamic JS array (`Object.keys`). */
+template <typename V>
+[[nodiscard]] Value record_keys_value(const js::Dictionary<std::string, V>& record) {
+    Array<Value> out;
+    for (const auto& key : record_keys(record))
+        out.push_back(Value(key));
+    return Value(std::move(out));
+}
+
+/** A native dictionary's own `(key, value)` pairs in `record_keys` order (`for (const [k, v] of Object.entries(dict))`). */
+template <typename V>
+[[nodiscard]] js::Array<std::pair<std::string, V>>
+record_native_entries(const js::Dictionary<std::string, V>& record) {
+    js::Array<std::pair<std::string, V>> out;
+    for (const auto& key : record_keys(record))
+        out.push_back(std::pair<std::string, V>(key, native_map_get(record, key)));
+    return out;
+}
+
+/** A native dictionary's own `[key, value]` entries as a dynamic JS array (`Object.entries`). */
+template <typename V, typename Box>
+[[nodiscard]] Value record_entries(const js::Dictionary<std::string, V>& record, Box&& box_value) {
+    Array<Value> out;
+    for (const auto& key : record_keys(record)) {
+        Array<Value> entry;
+        entry.push_back(Value(key));
+        entry.push_back(box_value(native_map_get(record, key)));
+        out.push_back(Value(std::move(entry)));
+    }
+    return Value(std::move(out));
+}
+
+/** Constructs a native `js::Set<T>` from any native range (array, set, typed array). */
+template <typename T, typename Range>
+[[nodiscard]] js::Set<T> native_set_from_range(const Range& range) {
+    js::Set<T> out;
+    for (const auto& item : range)
+        out.add(static_cast<T>(item));
+    return out;
+}
+
+/** Constructs a native `js::Set<T>` by projecting each element of a native range (e.g. map keys/values). */
+template <typename T, typename Range, typename Project>
+[[nodiscard]] js::Set<T> native_set_from_projected(const Range& range, Project&& project) {
+    js::Set<T> out;
+    for (const auto& item : range)
+        out.add(project(item));
+    return out;
+}
+
+/** `set.forEach(callback)` on a native `js::Set<T>`: live insertion-order iteration passing `(member, member)`. */
+template <typename T, typename Fn> void native_set_for_each(const js::Set<T>& set, Fn&& fn) {
+    for (const auto& member : set)
+        fn(member, member);
+}
+
 /** A native number array's `values[index]` as `number_or_nan` reads it. */
 [[nodiscard]] inline double native_number_or_nan(const js::Array<double>& values, double index) {
     return js::array_has_index(values, index) ? values[js::array_index(index)]
@@ -4378,6 +4434,27 @@ namespace detail {
             collection.put(*value, Value());
     }
     return set;
+}
+
+/** Constructs a native `js::Set<T>` from any dynamic JS iterable (string, generator, dynamic collection, etc.). */
+template <typename T, typename Convert>
+[[nodiscard]] js::Set<T> native_set_from_iterable(const Value& source, Convert&& convert) {
+    js::Set<T> out;
+    if (!is_nullish(source)) {
+        Iteration iteration(source);
+        while (auto item = iteration.next())
+            out.add(convert(*item));
+    }
+    return out;
+}
+
+/** `set.values()` / `set.keys()` on a native `js::Set<T>` as a JS iterator object. */
+template <typename T, typename Box>
+[[nodiscard]] Value native_set_values_iterator(const js::Set<T>& set, Box&& box_member) {
+    Array<Value> items;
+    for (const auto& member : set)
+        items.push_back(box_member(member));
+    return make_iterator(Value(std::move(items)), IteratorState::Kind::values);
 }
 
 [[nodiscard]] inline Value make_weak_map() {

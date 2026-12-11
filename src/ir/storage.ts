@@ -46,6 +46,7 @@ export {
     nativeWeakMapMethod,
     mapIteration,
     nativeMapMethod,
+    objectEntriesOf,
     presentEngineHandleKind,
     representationOf,
 } from "./storage-types.js";
@@ -196,10 +197,9 @@ export function analyzeStorage(
                         ? {
                               kind: "typed-set",
                               id: arrayIds.get(root)!,
-                              key: {
-                                  kind: natives.keys.get(root) as
-                                      "string" | "number",
-                              },
+                              key: elementRepresentation(
+                                  natives.elements.get(root)!,
+                              ),
                           }
                         : isMapSite(root)
                           ? {

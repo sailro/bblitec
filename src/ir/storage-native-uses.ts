@@ -13,6 +13,7 @@ import {
     type IrProgram,
     type IrRepresentation,
     type IrStored,
+    unview,
 } from "./model.js";
 import { walkFunction } from "./walk.js";
 // Read at call time only: intrinsics.ts reaches storage.ts through its imports.
@@ -44,6 +45,7 @@ import {
     mapMethodCall,
     nativeMapMethod,
     nativeWeakMapMethod,
+    objectEntriesOf,
     representationOf,
     storesValue,
     type Allocation,
@@ -102,6 +104,8 @@ export interface NativeUsesResult {
     readonly typedCopies: readonly [IrExpression, IrExpression][];
     readonly typedCopySources: readonly [IrExpression, IrExpression][];
     readonly equalityPairs: readonly [IrExpression, IrExpression][];
+    readonly setQueries: readonly [IrExpression, IrExpression][];
+    readonly boxedValueSources: readonly IrExpression[];
     readonly indexedRecords: ReadonlySet<IrLayout>;
     readonly notTuples: Set<ArraySite>;
     readonly lengthReads: ReadonlySet<ArraySite>;
@@ -146,6 +150,46 @@ export function checkNativeUses(context: NativeUsesContext): NativeUsesResult {
     // Equality comparisons (`===`, `!==`, `==`, `!=`): a native allocation
     // compared against a dynamic value escapes so reference equality boxes cleanly.
     const equalityPairs: [IrExpression, IrExpression][] = [];
+    // `set.has(x)` / `set.delete(x)` pairs: a native set queried with a value
+    // outside its native member group escapes, and a dynamic set escapes its query arg.
+    const setQueries: [IrExpression, IrExpression][] = [];
+    // Native dictionaries whose `Object.entries(d)` result or sets whose
+    // `set.values()`/`set.keys()` iterator is consumed dynamically rather than
+    // by a native loop/spread/set construction: their elements must be boxable.
+    const boxedValueSources: IrExpression[] = [];
+    // Calls consumed directly by a native `for...of`, `new Set(...)`, or array spread.
+    const nativeConsumedCalls = new Set<IrExpression>();
+    for (const fn of program.functions)
+        walkFunction(
+            fn,
+            (value) => {
+                if (
+                    value.kind === "new-intrinsic" &&
+                    value.name === "Set" &&
+                    value.arguments.length === 1 &&
+                    !value.arguments[0]!.spread &&
+                    mapIteration(value.arguments[0]!.value)
+                )
+                    nativeConsumedCalls.add(unview(value.arguments[0]!.value));
+                else if (value.kind === "array")
+                    for (const element of value.elements)
+                        if (
+                            element.spread &&
+                            mapIteration(element.value)?.part === "members"
+                        )
+                            nativeConsumedCalls.add(unview(element.value));
+            },
+            (statement) => {
+                if (statement.kind !== "for-of" || statement.await) return;
+                if (mapIteration(statement.iterable))
+                    nativeConsumedCalls.add(unview(statement.iterable));
+                if (
+                    entryLoops.has(statement.local) &&
+                    objectEntriesOf(statement.iterable)
+                )
+                    nativeConsumedCalls.add(unview(statement.iterable));
+            },
+        );
     // The uses native code spells, by the expression used.
     const uses = new Map<IrExpression, (value: Allocation) => boolean>();
     const use = (
@@ -738,9 +782,15 @@ export function checkNativeUses(context: NativeUsesContext): NativeUsesResult {
                             !value.arguments[0]!.spread
                         ) {
                             // A struct's keys are its fields' names,
-                            // where its literals share them.
+                            // where its literals share them; a dictionary's
+                            // keys are read in JS own-key order.
                             const keyedValue = value.arguments[0]!.value;
-                            use(keyedValue, isLayout);
+                            use(
+                                keyedValue,
+                                (native) =>
+                                    isLayout(native) ||
+                                    isDictionarySite(native),
+                            );
                             for (const held of holds(keyedValue))
                                 if (isCandidate(held) && isLayout(held)) {
                                     const root = find(held);
@@ -759,6 +809,16 @@ export function checkNativeUses(context: NativeUsesContext): NativeUsesResult {
                                             "its keys are read, which its literals do not share or stores may add to",
                                         );
                                 }
+                        } else if (
+                            value.callee.kind === "intrinsic" &&
+                            value.callee.name === "Object.entries" &&
+                            value.arguments.length === 1 &&
+                            !value.arguments[0]!.spread
+                        ) {
+                            const entriesArg = value.arguments[0]!.value;
+                            use(entriesArg, isDictionarySite);
+                            if (!nativeConsumedCalls.has(value))
+                                boxedValueSources.push(entriesArg);
                         } else if (
                             value.callee.kind === "intrinsic" &&
                             NATIVE_SPREAD_INTRINSICS.has(value.callee.name) &&
@@ -782,12 +842,56 @@ export function checkNativeUses(context: NativeUsesContext): NativeUsesResult {
                             );
                         else if (
                             value.callee.kind === "intrinsic" &&
-                            NATIVE_SET_INTRINSICS.has(value.callee.name)
-                        )
-                            // A native set's members are primitives,
-                            // taken as its kind.
+                            NATIVE_SET_INTRINSICS.has(value.callee.name) &&
+                            (value.callee.name !== "Set.prototype.forEach" ||
+                                directCallback(value)) &&
+                            ((value.callee.name !== "Set.prototype.values" &&
+                                value.callee.name !== "Set.prototype.keys") ||
+                                value.arguments.length === 0)
+                        ) {
                             use(value.callee.receiver, isSetSite);
-                        else if (value.callee.kind === "method") {
+                            if (
+                                value.callee.receiver &&
+                                holds(value.callee.receiver).length > 0
+                            ) {
+                                if (
+                                    (value.callee.name ===
+                                        "Set.prototype.add" ||
+                                        value.callee.name ===
+                                            "Set.prototype.has" ||
+                                        value.callee.name ===
+                                            "Set.prototype.delete") &&
+                                    value.arguments.length === 1 &&
+                                    !value.arguments[0]!.spread
+                                ) {
+                                    use(value.arguments[0]!.value);
+                                    if (
+                                        value.callee.name !==
+                                        "Set.prototype.add"
+                                    )
+                                        setQueries.push([
+                                            value.callee.receiver,
+                                            value.arguments[0]!.value,
+                                        ]);
+                                } else if (
+                                    value.callee.name ===
+                                        "Set.prototype.forEach" &&
+                                    value.arguments[0] &&
+                                    !value.arguments[0].spread
+                                )
+                                    use(value.arguments[0].value);
+                                else if (
+                                    (value.callee.name ===
+                                        "Set.prototype.values" ||
+                                        value.callee.name ===
+                                            "Set.prototype.keys") &&
+                                    !nativeConsumedCalls.has(value)
+                                )
+                                    boxedValueSources.push(
+                                        value.callee.receiver,
+                                    );
+                            }
+                        } else if (value.callee.kind === "method") {
                             const name = value.callee.name;
                             use(
                                 value.callee.receiver,
@@ -826,15 +930,35 @@ export function checkNativeUses(context: NativeUsesContext): NativeUsesResult {
                         engineTypedArguments(value);
                         return;
                     // A typed array copies a native number array's or
-                    // typed array's elements; a set, a native array's.
+                    // typed array's elements; a set, any native range or iterable.
                     case "new-intrinsic":
                         if (
                             value.name === "Set" &&
                             value.arguments.length === 1 &&
                             !value.arguments[0]!.spread
-                        )
-                            use(value.arguments[0]!.value, isArraySite);
-                        else if (
+                        ) {
+                            const source = value.arguments[0]!.value;
+                            const iter = mapIteration(source);
+                            if (iter)
+                                use(
+                                    iter.receiver,
+                                    iter.part === "members"
+                                        ? isSetSite
+                                        : (native) =>
+                                              isMapSite(native) && !native.weak,
+                                );
+                            else {
+                                use(
+                                    source,
+                                    (native) =>
+                                        isArraySite(native) ||
+                                        isSetSite(native) ||
+                                        (isTypedSite(native) &&
+                                            native.type !== DATA_VIEW),
+                                );
+                                breakTuple(source);
+                            }
+                        } else if (
                             typedArrayClassElementCpp(value.name) &&
                             value.arguments.length === 1 &&
                             !value.arguments[0]!.spread
@@ -855,17 +979,22 @@ export function checkNativeUses(context: NativeUsesContext): NativeUsesResult {
                                 if (!argument.spread) use(argument.value);
                             });
                         return;
-                    // A native array or set spreads its elements into one.
+                    // A native array, set, or set iterator spreads its elements into one.
                     case "array":
                         value.elements.forEach((element) => {
                             if (!element.spread) use(element.value);
                             else {
-                                use(
-                                    element.value,
-                                    (native) =>
-                                        array(native) || isSetSite(native),
-                                );
-                                breakTuple(element.value);
+                                const iter = mapIteration(element.value);
+                                if (iter?.part === "members")
+                                    use(iter.receiver, isSetSite);
+                                else {
+                                    use(
+                                        element.value,
+                                        (native) =>
+                                            array(native) || isSetSite(native),
+                                    );
+                                    breakTuple(element.value);
+                                }
                             }
                         });
                         return;
@@ -951,8 +1080,15 @@ export function checkNativeUses(context: NativeUsesContext): NativeUsesResult {
                         if (iteration)
                             use(
                                 iteration.receiver,
-                                (native) => isMapSite(native) && !native.weak,
+                                iteration.part === "members"
+                                    ? isSetSite
+                                    : (native) =>
+                                          isMapSite(native) && !native.weak,
                             );
+                        const entriesObject = entryLoops.has(statement.local)
+                            ? objectEntriesOf(statement.iterable)
+                            : undefined;
+                        if (entriesObject) use(entriesObject, isDictionarySite);
                         use(
                             statement.iterable,
                             (native) =>
@@ -988,6 +1124,8 @@ export function checkNativeUses(context: NativeUsesContext): NativeUsesResult {
         typedCopies,
         typedCopySources,
         equalityPairs,
+        setQueries,
+        boxedValueSources,
         indexedRecords,
         notTuples,
         lengthReads,

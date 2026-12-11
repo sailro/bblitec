@@ -37,7 +37,9 @@ import {
     isMapSite,
     isSetSite,
     isTypedSite,
+    objectEntriesOf,
     representationOf,
+    setMemberType,
     unboxed,
     type Absent,
     type Allocation,
@@ -246,10 +248,12 @@ export function createRepresentationResolver(
                 });
             const callback = expression.arguments[0]?.value;
             const element =
-                callee.kind === "intrinsic" &&
-                callee.receiver &&
-                ELEMENT_CALLBACKS.includes(callee.name)
-                    ? arrayElementType(checker, callee.receiver.type)
+                callee.kind === "intrinsic" && callee.receiver
+                    ? callee.name === "Set.prototype.forEach"
+                        ? setMemberType(checker, callee.receiver.type)
+                        : ELEMENT_CALLBACKS.includes(callee.name)
+                          ? arrayElementType(checker, callee.receiver.type)
+                          : undefined
                     : undefined;
             const [parameter] =
                 (callback && calledFunction(callback)?.parameters) ?? [];
@@ -442,7 +446,7 @@ export function createRepresentationResolver(
             nativeUnchecked,
         );
         if (native) return native;
-        // A map entry a `for...of` over a native map gives (`entryLoops`).
+        // A map or dictionary entry a `for...of` gives (`entryLoops`).
         const entryLocal = !("kind" in value)
             ? value
             : value.kind === "local"
@@ -452,6 +456,15 @@ export function createRepresentationResolver(
         const map = loop && representation(loop);
         if (map?.kind === "typed-map")
             return { kind: "map-entry", key: map.key, value: map.value };
+        const entriesDict = loop && objectEntriesOf(loop);
+        let dict = entriesDict && representation(entriesDict);
+        while (dict?.kind === "optional") dict = dict.value;
+        if (dict?.kind === "typed-dictionary")
+            return {
+                kind: "map-entry",
+                key: { kind: "string" },
+                value: dict.value,
+            };
         if (!("kind" in value))
             return unchecked.has(value)
                 ? { kind: "dynamic" }

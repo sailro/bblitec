@@ -34,7 +34,9 @@ import {
     isFunction,
     isLayout,
     isMapSite,
+    isSetSite,
     mapIteration,
+    objectEntriesOf,
     representationOf,
     type Allocation,
     type ArraySite,
@@ -676,9 +678,11 @@ export function buildStorageFlow(
     };
     const setSites = new Map<ts.Node, SetSite>();
     const setSite = (at: ts.Node): SetSite => {
-        let found = setSites.get(at);
-        if (!found) setSites.set(at, (found = { kind: "set-site", node: at }));
-        return found;
+        return memo(setSites, at, () => ({
+            kind: "set-site",
+            node: at,
+            element: new FlowNode(),
+        }));
     };
     const mapSites = new Map<ts.Node, MapSite>();
     const mapSite = (at: ts.Node, weak = false): MapSite => {
@@ -717,10 +721,22 @@ export function buildStorageFlow(
         args.map((arg) => {
             const value = expression(arg.value);
             if (!arg.spread) return value;
-            // A spread hands on its array's elements.
+            // A spread hands on its array's, set's, or iterator's elements.
             const elements = new FlowNode();
+            const iter = mapIteration(arg.value);
+            if (iter && (iter.part === "values" || iter.part === "members"))
+                rule(node(iter.receiver), (allocation) => {
+                    if (
+                        (iter.part === "values" &&
+                            isMapSite(allocation) &&
+                            !allocation.weak) ||
+                        (iter.part === "members" && isSetSite(allocation))
+                    )
+                        flow(allocation.element, elements);
+                });
             rule(value, (allocation) => {
-                if (isArraySite(allocation)) flow(allocation.element, elements);
+                if (isArraySite(allocation) || isSetSite(allocation))
+                    flow(allocation.element, elements);
             });
             return elements;
         });
@@ -903,9 +919,37 @@ export function buildStorageFlow(
                     const site = arraySite(value.node);
                     add(result, site);
                     for (const arg of args) flow(arg, site.element);
-                } else if (value.name === "Set" && args.length <= 1)
-                    add(result, setSite(value.node));
-                else if (value.name === "Map" && args.length === 0)
+                } else if (value.name === "Set" && args.length <= 1) {
+                    const site = setSite(value.node);
+                    add(result, site);
+                    const source = value.arguments[0];
+                    if (source && !source.spread) {
+                        const iter = mapIteration(source.value);
+                        if (
+                            iter &&
+                            (iter.part === "values" || iter.part === "members")
+                        ) {
+                            rule(node(iter.receiver), (allocation) => {
+                                if (
+                                    (iter.part === "values" &&
+                                        isMapSite(allocation) &&
+                                        !allocation.weak) ||
+                                    (iter.part === "members" &&
+                                        isSetSite(allocation))
+                                )
+                                    flow(allocation.element, site.element);
+                            });
+                        } else if (args[0]) {
+                            rule(args[0], (allocation) => {
+                                if (
+                                    isArraySite(allocation) ||
+                                    isSetSite(allocation)
+                                )
+                                    flow(allocation.element, site.element);
+                            });
+                        }
+                    }
+                } else if (value.name === "Map" && args.length === 0)
                     add(result, mapSite(value.node));
                 else if (value.name === "WeakMap" && args.length === 0)
                     add(result, mapSite(value.node, true));
@@ -1263,9 +1307,25 @@ export function buildStorageFlow(
                     for (const arg of args) flow(arg, element);
                 });
                 return;
-            // `set.add(v)` returns the set.
+            // `set.add(v)` stores `v` and returns the set.
             case "Set.prototype.add":
+                if (self && args[0])
+                    rule(self, (allocation) => {
+                        if (isSetSite(allocation))
+                            flow(args[0]!, allocation.element);
+                    });
                 if (self) flow(self, result);
+                return;
+            case "Set.prototype.forEach":
+                if (self)
+                    rule(self, (allocation) => {
+                        if (isSetSite(allocation))
+                            callback(
+                                0,
+                                [allocation.element, allocation.element],
+                                new FlowNode(),
+                            );
+                    });
                 return;
             case "Array.prototype.fill":
                 elements((element) => {
@@ -1316,6 +1376,10 @@ export function buildStorageFlow(
             case "Map.prototype.get":
             case "WeakMap.prototype.get":
                 values((element) => flow(element, result));
+                return;
+            // An object's keys: an array of strings.
+            case "Object.keys":
+                add(result, arraySite(at.node));
                 return;
             // An object's values: an array of its fields' or entries'.
             case "Object.values": {
@@ -1436,7 +1500,7 @@ export function buildStorageFlow(
                     : undefined;
                 if (entries) entryValues.set(statement.iterable, entries);
                 rule(iterable, (allocation) => {
-                    if (isArraySite(allocation))
+                    if (isArraySite(allocation) || isSetSite(allocation))
                         flow(allocation.element, local);
                     else if (
                         entries &&
@@ -1445,12 +1509,29 @@ export function buildStorageFlow(
                     )
                         flow(allocation.element, entries);
                 });
-                // A map's values (`mapIteration`); its keys are primitives.
+                // A map's values or a set's values/keys (`mapIteration`).
                 const iteration = mapIteration(statement.iterable);
-                if (iteration?.part === "values")
+                if (
+                    iteration?.part === "values" ||
+                    iteration?.part === "members"
+                )
                     rule(node(iteration.receiver), (allocation) => {
-                        if (isMapSite(allocation) && !allocation.weak)
+                        if (
+                            (iteration.part === "values" &&
+                                isMapSite(allocation) &&
+                                !allocation.weak) ||
+                            (iteration.part === "members" &&
+                                isSetSite(allocation))
+                        )
                             flow(allocation.element, local);
+                    });
+                const entriesObject = entries
+                    ? objectEntriesOf(statement.iterable)
+                    : undefined;
+                if (entriesObject && entries)
+                    rule(node(entriesObject), (allocation) => {
+                        if (isDictionarySite(allocation))
+                            flow(allocation.element, entries);
                     });
                 block(statement.body, fn);
                 return;

@@ -18,8 +18,6 @@
 - [ ] Profile the IR runtime's shape transitions, dictionary-object reads and `make_instance` root-shape lookups on the demos; index or cache what the profile shows costs frame time.
 - [ ] Hold arrays of engine objects natively where the engine takes the list whole.
 - [ ] Spread native tuples into engine operations (racer's `rotationQuaternion.set(...q)`, read lane by lane through `lanes` in `src/ir/emit-cpp.ts`) and into program calls (`f(...v)`); hold tuples of objects natively.
-- [ ] Keep a native dictionary native through `Object.keys` and `Object.entries`.
-- [ ] Hold sets of native values natively, with `forEach`, `values()` and construction from iterables other than arrays.
 - [ ] Hold unions of primitives and of native kinds as a native tagged variant.
 - [ ] Keep native values native across boundaries: a promise held as a value, object literals given to engine operations, closures given to DOM and engine callbacks.
 - [ ] Hold parsed JSON data as a native JSON value.

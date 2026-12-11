@@ -2228,3 +2228,142 @@ console.log(r1, r2, state.xs[0], state.xs[1], state.label, spyHits);
     assert.doesNotMatch(cpp, /bbl::ir::call_method\(/);
     return expectNodeOutput(t, "closed-interface-dispatch", cpp, source);
 });
+
+test("keeps native dictionaries native through Object.keys and Object.entries and matches Node", (t) => {
+    const source = `interface Entry {
+    tag: string;
+    score: number;
+}
+const scores: Record<string, number> = {};
+scores["b"] = 20;
+scores["2"] = 2;
+scores["a"] = 10;
+scores["0"] = 0;
+
+const keys = Object.keys(scores);
+const keyList: string[] = [];
+for (const k of keys) keyList.push(k);
+
+const entrySum: string[] = [];
+for (const [k, v] of Object.entries(scores)) entrySum.push(k + "=" + v);
+
+const dynamicEntries = Object.entries(scores);
+
+const items: Record<string, Entry> = {};
+items["beta"] = { tag: "B", score: 5 };
+items["1"] = { tag: "ONE", score: 1 };
+items["alpha"] = { tag: "A", score: 3 };
+const itemKeys = Object.keys(items);
+const itemSummary: string[] = [];
+for (const [k, v] of Object.entries(items)) {
+    v.score += 1;
+    itemSummary.push(k + ":" + v.tag + ":" + v.score);
+}
+
+console.log(
+    keyList.join(","),
+    entrySum.join(","),
+    dynamicEntries.length,
+    dynamicEntries[0]?.[0],
+    dynamicEntries[0]?.[1],
+    itemKeys.join(","),
+    itemSummary.join(","),
+    items["alpha"]?.score,
+);
+`;
+    const { cpp } = compileIrSource(source, {
+        fileName: "native-dictionary-keys-entries.ts",
+    });
+    assert.match(cpp, /bbl::js::Dictionary<std::string, double>/);
+    assert.match(cpp, /bbl::js::Dictionary<std::string, bbl::js::Ref<native_/);
+    assert.match(cpp, /bbl::ir::record_keys\(/);
+    assert.match(cpp, /bbl::ir::record_native_entries\(/);
+    assert.match(cpp, /bbl::ir::record_entries\(/);
+    assert.doesNotMatch(cpp, /bbl::ir::object_keys\(/);
+    assert.doesNotMatch(cpp, /bbl::ir::object_entries\(/);
+    return expectNodeOutput(t, "native-dictionary-keys-entries", cpp, source);
+});
+
+test("holds sets of native values natively with forEach, values(), and non-array iterables", (t) => {
+    const source = `interface Node {
+    id: number;
+    label: string;
+}
+const n1: Node = { id: 1, label: "one" };
+const n2: Node = { id: 2, label: "two" };
+const n3: Node = { id: 3, label: "three" };
+
+const nodeSet = new Set<Node>();
+nodeSet.add(n1);
+nodeSet.add(n2);
+nodeSet.add(n1);
+const copiedNodes = new Set(nodeSet);
+copiedNodes.add(n3);
+
+const viaForEach: string[] = [];
+copiedNodes.forEach((v, k) => {
+    viaForEach.push((v === k ? "same:" : "diff:") + v.id + ":" + v.label);
+});
+
+const viaValues: number[] = [];
+for (const v of copiedNodes.values()) viaValues.push(v.id);
+const spreadValues = [...copiedNodes.values()];
+
+const byName = new Map<string, Node>();
+byName.set("first", n1);
+byName.set("second", n3);
+const fromMapValues = new Set(byName.values());
+const fromMapKeys = new Set(byName.keys());
+
+const typed = new Float32Array([3, 1, 3, 2]);
+const fromTyped = new Set(typed);
+const fromString = new Set("abca");
+
+function* genNums(): Generator<number> {
+    yield 10;
+    yield 20;
+    yield 10;
+}
+const fromGen = new Set(genNums());
+const iter = fromGen.values();
+const firstGen = iter.next();
+const secondGen = iter.next();
+const thirdGen = iter.next();
+
+const flags = new Set<boolean>([true, false, true]);
+
+console.log(
+    nodeSet.size,
+    copiedNodes.has(n2),
+    copiedNodes.delete(n2),
+    copiedNodes.has(n2),
+    viaForEach.join("|"),
+    viaValues.join(","),
+    spreadValues.length,
+    fromMapValues.size,
+    fromMapValues.has(n1),
+    fromMapValues.has(n2),
+    [...fromMapKeys].join(","),
+    [...fromTyped].join(","),
+    [...fromString].join(","),
+    firstGen.value,
+    secondGen.value,
+    thirdGen.done,
+    flags.size,
+    flags.has(false),
+);
+`;
+    const { cpp } = compileIrSource(source, {
+        fileName: "native-sets-extended.ts",
+    });
+    assert.match(cpp, /bbl::js::Set<bbl::js::Ref<native_/);
+    assert.match(cpp, /bbl::js::Set<double>/);
+    assert.match(cpp, /bbl::js::Set<std::string>/);
+    assert.match(cpp, /bbl::js::Set<bool>/);
+    assert.match(cpp, /bbl::ir::native_set_for_each\(/);
+    assert.match(cpp, /bbl::ir::native_set_from_range</);
+    assert.match(cpp, /bbl::ir::native_set_from_projected</);
+    assert.match(cpp, /bbl::ir::native_set_from_iterable</);
+    assert.match(cpp, /bbl::ir::native_set_values_iterator\(/);
+    return expectNodeOutput(t, "native-sets-extended", cpp, source);
+});
