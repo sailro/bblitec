@@ -403,9 +403,12 @@ export async function compileOfflineShaders(
         checkpointPath: string;
         tree: GeneratedTree;
         nativeSources: string[];
+        failed: boolean;
     }
 
     const preparedDirectories: PreparedDirectory[] = [];
+    let hasError = false;
+    let firstError: unknown;
     const tintJobs: Array<{
         prepared: PreparedDirectory;
         name: string;
@@ -461,6 +464,7 @@ export async function compileOfflineShaders(
             checkpointPath,
             tree,
             nativeSources,
+            failed: false,
         };
         preparedDirectories.push(prepared);
         for (const name of nativeSources) {
@@ -481,177 +485,194 @@ export async function compileOfflineShaders(
             concurrency,
             ({ stage }) => stage.stem,
             async ({ prepared, name, stage }) => {
-                const { directory, tree } = prepared;
-                const source = join(directory, name);
-                const tool = requireTint();
-                const kind = stageKind(stage.stem);
-                // Shader materials carry the order their fragment inputs
-                // require. Other owned modules share position-first inputs;
-                // pinned stages retain Tint's own order.
-                const positionFirst =
-                    kind !== "compute" &&
-                    (stage.positionFirst ?? !stage.pinnedBindings);
-                const products = formats.tint.filter(
-                    (extension) =>
-                        extension !== ".demote.spv" || kind === "fragment",
-                );
-                const constants = shaderStageConstants(stage);
-                const key = sha256(
-                    `tint:${tintHash}|script:${implementationHash}|entry:${stage.entryPoint}|stage:${kind}|positionFirst:${positionFirst}|constants:${constants}|formats:${products.join(",")}|wgsl:${digestUpper(source)}`,
-                );
-                const cacheBase = join(cacheRoot, `tint-${key}`);
-                const existingStage = pendingStages.get(key);
-                if (existingStage) await existingStage;
-                if (
-                    products.every((extension) =>
-                        existsSync(`${cacheBase}${extension}`),
-                    )
-                ) {
-                    for (const extension of products)
-                        tree.write(
-                            `${stage.stem}${extension}`,
-                            readFileSync(`${cacheBase}${extension}`),
-                        );
-                    result.tintReused++;
-                    return;
-                }
-                const compileStage = async (): Promise<void> => {
-                    const outputBase = join(directory, stage.stem);
-                    const pending = (extension: string): string =>
-                        `${outputBase}${extension}.pending`;
-                    const pendingLayout = pending(".layout.json");
-                    const pendingWgsl = pending(".sdl.wgsl");
-                    const written = products.flatMap((extension) => {
-                        const option = tintProductOptions.get(extension);
-                        return option ? [{ extension, option }] : [];
-                    });
-                    const compile = (input: string) =>
-                        runCompiler(
-                            tool,
-                            [
-                                input,
-                                "--display-name",
-                                "source.wgsl",
-                                "--entry-point",
-                                stage.entryPoint,
-                                "--stage",
-                                kind,
-                                ...(positionFirst ? ["--position-first"] : []),
-                                ...(constants
-                                    ? ["--overrides", constants]
-                                    : []),
-                                ...written.flatMap(({ extension, option }) => [
-                                    option,
-                                    pending(extension),
-                                ]),
-                                "--layout-json",
-                                pendingLayout,
-                                ...(input === source
-                                    ? []
-                                    : ["--binding-layout-of", source]),
-                            ],
-                            environment,
-                            source,
-                        );
-                    try {
-                        let input = sourceAdaptations.get(source);
-                        if (!input) {
-                            const wgsl = readFileSync(source, "utf8");
-                            input = {
-                                wgsl,
-                                adaptation: prepareSdlUniformAdaptation(wgsl),
-                            };
-                            sourceAdaptations.set(source, input);
-                        }
-                        const { wgsl, adaptation: uniformAdaptation } = input;
-                        const reflection = await compile(source);
-                        const layoutRecord = parseStageLayoutRecord(
-                            readFileSync(pendingLayout, "utf8"),
-                            source,
-                        );
-                        if (!stage.pinnedBindings)
-                            assertReflectedBindings(
-                                wgsl,
-                                layoutRecord.bindings,
+                try {
+                    const { directory, tree } = prepared;
+                    const source = join(directory, name);
+                    const tool = requireTint();
+                    const kind = stageKind(stage.stem);
+                    // Shader materials carry the order their fragment inputs
+                    // require. Other owned modules share position-first inputs;
+                    // pinned stages retain Tint's own order.
+                    const positionFirst =
+                        kind !== "compute" &&
+                        (stage.positionFirst ?? !stage.pinnedBindings);
+                    const products = formats.tint.filter(
+                        (extension) =>
+                            extension !== ".demote.spv" || kind === "fragment",
+                    );
+                    const constants = shaderStageConstants(stage);
+                    const key = sha256(
+                        `tint:${tintHash}|script:${implementationHash}|entry:${stage.entryPoint}|stage:${kind}|positionFirst:${positionFirst}|constants:${constants}|formats:${products.join(",")}|wgsl:${digestUpper(source)}`,
+                    );
+                    const cacheBase = join(cacheRoot, `tint-${key}`);
+                    const existingStage = pendingStages.get(key);
+                    if (existingStage) await existingStage;
+                    if (
+                        products.every((extension) =>
+                            existsSync(`${cacheBase}${extension}`),
+                        )
+                    ) {
+                        for (const extension of products)
+                            tree.write(
+                                `${stage.stem}${extension}`,
+                                readFileSync(`${cacheBase}${extension}`),
+                            );
+                        result.tintReused++;
+                        return;
+                    }
+                    const compileStage = async (): Promise<void> => {
+                        const outputBase = join(directory, stage.stem);
+                        const pending = (extension: string): string =>
+                            `${outputBase}${extension}.pending`;
+                        const pendingLayout = pending(".layout.json");
+                        const pendingWgsl = pending(".sdl.wgsl");
+                        const written = products.flatMap((extension) => {
+                            const option = tintProductOptions.get(extension);
+                            return option ? [{ extension, option }] : [];
+                        });
+                        const compile = (input: string) =>
+                            runCompiler(
+                                tool,
+                                [
+                                    input,
+                                    "--display-name",
+                                    "source.wgsl",
+                                    "--entry-point",
+                                    stage.entryPoint,
+                                    "--stage",
+                                    kind,
+                                    ...(positionFirst
+                                        ? ["--position-first"]
+                                        : []),
+                                    ...(constants
+                                        ? ["--overrides", constants]
+                                        : []),
+                                    ...written.flatMap(
+                                        ({ extension, option }) => [
+                                            option,
+                                            pending(extension),
+                                        ],
+                                    ),
+                                    "--layout-json",
+                                    pendingLayout,
+                                    ...(input === source
+                                        ? []
+                                        : ["--binding-layout-of", source]),
+                                ],
+                                environment,
                                 source,
                             );
-                        const uniformAdapted = sdlUniformSource(
-                            uniformAdaptation,
-                            layoutRecord.uniformBuffers,
-                            source,
-                        );
-                        // The workgroup counts each dispatch binds itself,
-                        // over any uniform move.
-                        const counts =
-                            kind === "compute"
-                                ? sdlWorkgroupCountsSource(
-                                      uniformAdapted ?? wgsl,
-                                  )
-                                : undefined;
-                        const adapted = counts?.source ?? uniformAdapted;
-                        if (adapted !== undefined) {
-                            writeFileSync(pendingWgsl, `${adapted}${EOL}`);
-                            await compile(pendingWgsl);
-                            assertUniformBufferCap(
-                                parseStageLayoutRecord(
-                                    readFileSync(pendingLayout, "utf8"),
-                                    source,
-                                ).uniformBuffers,
-                                `${source} (after SDL adaptation)`,
-                            );
-                        }
-                        // A render stage's sidecar opens with its entry point
-                        // and closes with the `@binding` lines of the module
-                        // Dawn compiles, laid out as WebGPU binds it where SDL_GPU
-                        // binds the compacted slots; lines end as the tree's do.
-                        for (const { extension } of written) {
-                            const output = `${stage.stem}${extension}`;
-                            if (extension !== ".slots") {
-                                tree.write(
-                                    output,
-                                    readFileSync(pending(extension)),
-                                );
-                                continue;
+                        try {
+                            let input = sourceAdaptations.get(source);
+                            if (!input) {
+                                const wgsl = readFileSync(source, "utf8");
+                                input = {
+                                    wgsl,
+                                    adaptation:
+                                        prepareSdlUniformAdaptation(wgsl),
+                                };
+                                sourceAdaptations.set(source, input);
                             }
-                            const rows = lines(
-                                readFileSync(pending(extension), "utf8"),
+                            const { wgsl, adaptation: uniformAdaptation } =
+                                input;
+                            const reflection = await compile(source);
+                            const layoutRecord = parseStageLayoutRecord(
+                                readFileSync(pendingLayout, "utf8"),
+                                source,
                             );
-                            const slots =
+                            if (!stage.pinnedBindings)
+                                assertReflectedBindings(
+                                    wgsl,
+                                    layoutRecord.bindings,
+                                    source,
+                                );
+                            const uniformAdapted = sdlUniformSource(
+                                uniformAdaptation,
+                                layoutRecord.uniformBuffers,
+                                source,
+                            );
+                            // The workgroup counts each dispatch binds itself,
+                            // over any uniform move.
+                            const counts =
                                 kind === "compute"
-                                    ? sdlComputeSlotRoles(rows, counts?.point)
-                                    : rows;
-                            tree.write(output, `${slots.join(EOL)}${EOL}`);
-                        }
-                        // The reflection record: Tint's diagnostics for the
-                        // module, then every entry point's bindings.
-                        tree.write(
-                            `${stage.stem}.tint-reflection.txt`,
-                            `${[...lines(reflection.stderr), ...lines(reflection.stdout)].join(EOL)}${EOL}`,
-                        );
-                        for (const extension of products)
-                            cacheArtifact(
-                                `${cacheBase}${extension}`,
-                                readFileSync(`${outputBase}${extension}`),
+                                    ? sdlWorkgroupCountsSource(
+                                          uniformAdapted ?? wgsl,
+                                      )
+                                    : undefined;
+                            const adapted = counts?.source ?? uniformAdapted;
+                            if (adapted !== undefined) {
+                                writeFileSync(pendingWgsl, `${adapted}${EOL}`);
+                                await compile(pendingWgsl);
+                                assertUniformBufferCap(
+                                    parseStageLayoutRecord(
+                                        readFileSync(pendingLayout, "utf8"),
+                                        source,
+                                    ).uniformBuffers,
+                                    `${source} (after SDL adaptation)`,
+                                );
+                            }
+                            // A render stage's sidecar opens with its entry point
+                            // and closes with the `@binding` lines of the module
+                            // Dawn compiles, laid out as WebGPU binds it where SDL_GPU
+                            // binds the compacted slots; lines end as the tree's do.
+                            for (const { extension } of written) {
+                                const output = `${stage.stem}${extension}`;
+                                if (extension !== ".slots") {
+                                    tree.write(
+                                        output,
+                                        readFileSync(pending(extension)),
+                                    );
+                                    continue;
+                                }
+                                const rows = lines(
+                                    readFileSync(pending(extension), "utf8"),
+                                );
+                                const slots =
+                                    kind === "compute"
+                                        ? sdlComputeSlotRoles(
+                                              rows,
+                                              counts?.point,
+                                          )
+                                        : rows;
+                                tree.write(output, `${slots.join(EOL)}${EOL}`);
+                            }
+                            // The reflection record: Tint's diagnostics for the
+                            // module, then every entry point's bindings.
+                            tree.write(
+                                `${stage.stem}.tint-reflection.txt`,
+                                `${[...lines(reflection.stderr), ...lines(reflection.stdout)].join(EOL)}${EOL}`,
                             );
-                        result.tintCompiled++;
+                            for (const extension of products)
+                                cacheArtifact(
+                                    `${cacheBase}${extension}`,
+                                    readFileSync(`${outputBase}${extension}`),
+                                );
+                            result.tintCompiled++;
+                        } finally {
+                            for (const temporary of [
+                                ...written.map(({ extension }) =>
+                                    pending(extension),
+                                ),
+                                pendingLayout,
+                                pendingWgsl,
+                            ])
+                                rmSync(temporary, { force: true });
+                        }
+                    };
+                    const pending = compileStage();
+                    pendingStages.set(key, pending);
+                    try {
+                        await pending;
                     } finally {
-                        for (const temporary of [
-                            ...written.map(({ extension }) =>
-                                pending(extension),
-                            ),
-                            pendingLayout,
-                            pendingWgsl,
-                        ])
-                            rmSync(temporary, { force: true });
+                        if (pendingStages.get(key) === pending) {
+                            pendingStages.delete(key);
+                        }
                     }
-                };
-                const pending = compileStage();
-                pendingStages.set(key, pending);
-                try {
-                    await pending;
-                } finally {
-                    if (pendingStages.get(key) === pending) {
-                        pendingStages.delete(key);
+                } catch (error) {
+                    prepared.failed = true;
+                    if (!hasError) {
+                        hasError = true;
+                        firstError = error;
                     }
                 }
             },
@@ -659,87 +680,100 @@ export async function compileOfflineShaders(
     }
 
     if (needsDxc && preparedDirectories.length > 0) {
-        const dxcJobs = preparedDirectories.flatMap((prepared) =>
-            filesIn(prepared.directory)
-                .filter((name) => name.endsWith(".hlsl"))
-                .map((name) => ({ prepared, name })),
-        );
+        const dxcJobs = preparedDirectories
+            .filter((prepared) => !prepared.failed)
+            .flatMap((prepared) =>
+                filesIn(prepared.directory)
+                    .filter((name) => name.endsWith(".hlsl"))
+                    .map((name) => ({ prepared, name })),
+            );
         if (dxcJobs.length > 0) {
             await runConcurrently(
                 dxcJobs,
                 concurrency,
                 ({ name }) => name,
                 async ({ prepared, name }) => {
-                    const { directory, stages, tree } = prepared;
-                    const source = join(directory, name);
-                    const stem = name.slice(0, -".hlsl".length);
-                    const profile = {
-                        compute: "cs_6_0",
-                        vertex: "vs_6_0",
-                        fragment: "ps_6_0",
-                    }[stageKind(stem)];
-                    const entryPoint = stages.get(stem)?.entryPoint ?? "main";
-                    if (!tools.dxc)
-                        throw new Error("DXC is required for DXIL shaders.");
-                    const dxcPath = tools.dxc;
-                    const key = sha256(
-                        `${compilerHash}|dxil|${profile}|${entryPoint}|${dxil.flags.join(",")}|${digestUpper(source)}`,
-                    );
-                    const cachePath = join(
-                        cacheRoot,
-                        `${key}${dxil.extension}`,
-                    );
-                    const inFlight = pendingDxil.get(key);
-                    if (inFlight) {
-                        const binary = await inFlight;
-                        result.reused++;
-                        tree.write(`${stem}${dxil.extension}`, binary);
-                        return;
-                    }
-                    const cached = readValidDxil(cachePath);
-                    if (cached) {
-                        result.reused++;
-                        tree.write(`${stem}${dxil.extension}`, cached);
-                        return;
-                    }
-                    const compileDxil = async (): Promise<Buffer> => {
-                        const temporary = `${cachePath}.${process.pid}-${randomUUID()}.tmp`;
-                        try {
-                            await runCompiler(
-                                dxcPath,
-                                [
-                                    "-T",
-                                    profile,
-                                    "-E",
-                                    entryPoint,
-                                    ...dxil.flags,
-                                    "-Fo",
-                                    temporary,
-                                    source,
-                                ],
-                                environment,
-                                source,
-                            );
-                            const binary = readValidDxil(temporary);
-                            if (!binary)
-                                throw new Error(
-                                    `DXC produced an invalid DXIL binary for ${source}.`,
-                                );
-                            renameSync(temporary, cachePath);
-                            result.compiled++;
-                            return binary;
-                        } finally {
-                            rmSync(temporary, { force: true });
-                        }
-                    };
-                    const promise = compileDxil();
-                    pendingDxil.set(key, promise);
                     try {
-                        const binary = await promise;
-                        tree.write(`${stem}${dxil.extension}`, binary);
-                    } finally {
-                        if (pendingDxil.get(key) === promise) {
-                            pendingDxil.delete(key);
+                        const { directory, stages, tree } = prepared;
+                        const source = join(directory, name);
+                        const stem = name.slice(0, -".hlsl".length);
+                        const profile = {
+                            compute: "cs_6_0",
+                            vertex: "vs_6_0",
+                            fragment: "ps_6_0",
+                        }[stageKind(stem)];
+                        const entryPoint =
+                            stages.get(stem)?.entryPoint ?? "main";
+                        if (!tools.dxc)
+                            throw new Error(
+                                "DXC is required for DXIL shaders.",
+                            );
+                        const dxcPath = tools.dxc;
+                        const key = sha256(
+                            `${compilerHash}|dxil|${profile}|${entryPoint}|${dxil.flags.join(",")}|${digestUpper(source)}`,
+                        );
+                        const cachePath = join(
+                            cacheRoot,
+                            `${key}${dxil.extension}`,
+                        );
+                        const inFlight = pendingDxil.get(key);
+                        if (inFlight) {
+                            const binary = await inFlight;
+                            result.reused++;
+                            tree.write(`${stem}${dxil.extension}`, binary);
+                            return;
+                        }
+                        const cached = readValidDxil(cachePath);
+                        if (cached) {
+                            result.reused++;
+                            tree.write(`${stem}${dxil.extension}`, cached);
+                            return;
+                        }
+                        const compileDxil = async (): Promise<Buffer> => {
+                            const temporary = `${cachePath}.${process.pid}-${randomUUID()}.tmp`;
+                            try {
+                                await runCompiler(
+                                    dxcPath,
+                                    [
+                                        "-T",
+                                        profile,
+                                        "-E",
+                                        entryPoint,
+                                        ...dxil.flags,
+                                        "-Fo",
+                                        temporary,
+                                        source,
+                                    ],
+                                    environment,
+                                    source,
+                                );
+                                const binary = readValidDxil(temporary);
+                                if (!binary)
+                                    throw new Error(
+                                        `DXC produced an invalid DXIL binary for ${source}.`,
+                                    );
+                                renameSync(temporary, cachePath);
+                                result.compiled++;
+                                return binary;
+                            } finally {
+                                rmSync(temporary, { force: true });
+                            }
+                        };
+                        const promise = compileDxil();
+                        pendingDxil.set(key, promise);
+                        try {
+                            const binary = await promise;
+                            tree.write(`${stem}${dxil.extension}`, binary);
+                        } finally {
+                            if (pendingDxil.get(key) === promise) {
+                                pendingDxil.delete(key);
+                            }
+                        }
+                    } catch (error) {
+                        prepared.failed = true;
+                        if (!hasError) {
+                            hasError = true;
+                            firstError = error;
                         }
                     }
                 },
@@ -748,6 +782,7 @@ export async function compileOfflineShaders(
     }
 
     for (const prepared of preparedDirectories) {
+        if (prepared.failed) continue;
         const {
             directory,
             stages,
@@ -787,6 +822,7 @@ export async function compileOfflineShaders(
         });
         result.directoriesCompiled++;
     }
+    if (hasError) throw firstError;
     return result;
 }
 
