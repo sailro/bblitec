@@ -153,8 +153,18 @@ int main() try {
                   Rml::Style::OverscrollBehavior::Auto,
               "shorthand second axis replaces earlier longhand");
         runtime.context->ProcessMouseMove(205, 25, 0);
+        int outer_scroll_events = 0;
+        double outer_scroll_top_at_event = 0.0;
+        ui_add_event_listener(engine, outer, "scroll", [&](const PlatformMouseEvent&) {
+            ++outer_scroll_events;
+            outer_scroll_top_at_event = ui_scroll_offset(engine, outer, false);
+        });
         runtime.context->ProcessMouseWheel(Rml::Vector2f{0, 1}, 0);
         check(raw_outer->GetScrollTop() > 0, "auto restores ancestor wheel scrolling");
+        update();
+        check(outer_scroll_events > 0, "wheel scroll dispatches scroll event");
+        expectNear(outer_scroll_top_at_event, raw_outer->GetScrollTop(),
+                   "scroll listener observes updated scrollTop");
         ui_remove_style_property(engine, inner, "overscroll-behavior");
         update();
         check(raw_inner->GetComputedValues().overscroll_behavior_x() ==

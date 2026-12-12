@@ -22,7 +22,7 @@ anything not listed here must match it.
 | Erased browser promises | In a realm an `await` of one takes a turn and reads the erased value; one under an erased browser-only guard refuses |
 | Uncaught callback errors | Reach the entry handler and exit with status 1 (browsers continue) |
 | Files | Atomic replacement; iOS publishes through UIKit/file providers; FileReader loads inside `readAsText` |
-| HTTP | WinHTTP/libcurl, system TLS, no cookies/CORS/HTTP cache; WinHTTP pool 6 per server; 8 MiB queued per transfer; 32 MiB bound on fetched bodies and text/json/arrayBuffer (not streams); `statusText` is empty; a packaged response ignores an abort once its read started |
+| HTTP | WinHTTP/libcurl, system TLS, no cookies/CORS/HTTP cache; WinHTTP pool 6 per server; 8 MiB queued per transfer; 256 MiB bound on fetched bodies and text/json/arrayBuffer (not streams); `statusText` is empty; a packaged response ignores an abort once its read started |
 | HTTP timeout | Windows: 5 s without progress; libcurl: 5 s connect, then under 1 byte/s for 5 s. Realm close and abort cancel transfers; a keepalive one survives realm close (exit waits for it), its body in one 64 KiB quota per process |
 | Byte streams | Packaged responses have no headers; Blob and packaged bodies stream as one chunk (Chromium: 64 KiB chunks); compression is canonical zlib level 6, so deflate data can differ from Chromium's zlib (gzip header equal, OS byte per platform) and decompresses identically |
 | Packaged URL inference | 256 candidates; uncertain mutations, dynamic queries, traversal and encoded separators refuse |

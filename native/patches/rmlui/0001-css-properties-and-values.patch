@@ -1005,10 +1005,245 @@ index fc2c815..1e4564c 100644
  
  void PropertyDictionary::Merge(const PropertyDictionary& other, int specificity_offset)
 diff --git a/Source/Core/PropertyParserColour.cpp b/Source/Core/PropertyParserColour.cpp
-index 30c0328..2f46ead 100644
+index 30c0328..901cb3f 100644
 --- a/Source/Core/PropertyParserColour.cpp
 +++ b/Source/Core/PropertyParserColour.cpp
-@@ -534,12 +534,14 @@ bool PropertyParserColour::ParseOklabColour(Colourb& colour, const String& value
+@@ -41,6 +41,27 @@ static float InverseSRGBNonlinearTransfer(float channel)
+ 	return channel > 0.0031308f ? 1.055f * std::pow(channel, 1.0f / 2.4f) - 0.055f : 12.92f * channel;
+ }
+ 
++static float SRGBNonlinearTransfer(float channel)
++{
++	return channel <= 0.04045f ? channel / 12.92f : std::pow((channel + 0.055f) / 1.055f, 2.4f);
++}
++
++static Array<float, 4> RGBAToOklab(const Colourb& c)
++{
++	const float r = SRGBNonlinearTransfer(c.red / 255.0f);
++	const float g = SRGBNonlinearTransfer(c.green / 255.0f);
++	const float b = SRGBNonlinearTransfer(c.blue / 255.0f);
++	const float l = std::cbrt(0.4122214708f * r + 0.5363325363f * g + 0.0514459929f * b);
++	const float m = std::cbrt(0.2119034982f * r + 0.6806995451f * g + 0.1073969566f * b);
++	const float s = std::cbrt(0.0883024619f * r + 0.2817188376f * g + 0.6299787005f * b);
++	return {
++		0.2104542553f * l + 0.7936177850f * m - 0.0040720468f * s,
++		1.9779984951f * l - 2.4285922050f * m + 0.4505937099f * s,
++		0.0259040371f * l + 0.7827717662f * m - 0.8086757660f * s,
++		c.alpha / 255.0f,
++	};
++}
++
+ // Reference: https://en.wikipedia.org/wiki/CIELAB_color_space#Converting_between_CIELAB_and_CIE_XYZ_coordinates
+ static void CIELABToRGBA(Array<float, 4>& values)
+ {
+@@ -195,6 +216,11 @@ bool PropertyParserColour::ParseColour(Colourb& colour, const String& value)
+ 		if (!ParseOklabColour(colour, value))
+ 			return false;
+ 	}
++	else if (value.size() >= 10 && StringUtilities::ToLower(value.substr(0, 10)) == "color-mix(")
++	{
++		if (!ParseColorMix(colour, value))
++			return false;
++	}
+ 	else
+ 	{
+ 		// Check for the specification of an HTML colour.
+@@ -531,15 +557,209 @@ bool PropertyParserColour::ParseOklabColour(Colourb& colour, const String& value
+ 	return true;
+ }
+ 
++bool PropertyParserColour::ParseColorMix(Colourb& colour, const String& value)
++{
++	const size_t open = value.find('(');
++	const size_t close = value.find_last_not_of(" \t\r\n");
++	if (open == String::npos || close == String::npos || close <= open || value[close] != ')')
++		return false;
++	const String inner = value.substr(open + 1, close - open - 1);
++	StringList parts;
++	StringUtilities::ExpandString(parts, inner, ',', '(', ')');
++	if (parts.size() != 3)
++		return false;
++
++	StringList space_tokens;
++	StringUtilities::ExpandString(space_tokens, StringUtilities::ToLower(parts[0]), ' ', true);
++	if (space_tokens.size() < 2 || space_tokens[0] != "in")
++		return false;
++	const String& space = space_tokens[1];
++	enum class Space { Srgb, SrgbLinear, Oklab, Oklch };
++	Space mode = Space::Srgb;
++	if (space == "srgb")
++		mode = Space::Srgb;
++	else if (space == "srgb-linear")
++		mode = Space::SrgbLinear;
++	else if (space == "oklab")
++		mode = Space::Oklab;
++	else if (space == "oklch")
++		mode = Space::Oklch;
++	else
++		return false;
++
++	enum class HueMethod { Shorter, Longer, Increasing, Decreasing };
++	HueMethod hue_method = HueMethod::Shorter;
++	if (space_tokens.size() == 4 && space_tokens[3] == "hue")
++	{
++		if (space_tokens[2] == "shorter")
++			hue_method = HueMethod::Shorter;
++		else if (space_tokens[2] == "longer")
++			hue_method = HueMethod::Longer;
++		else if (space_tokens[2] == "increasing")
++			hue_method = HueMethod::Increasing;
++		else if (space_tokens[2] == "decreasing")
++			hue_method = HueMethod::Decreasing;
++		else
++			return false;
++	}
++	else if (space_tokens.size() != 2)
++	{
++		return false;
++	}
++
++	auto parse_component = [](const String& spec, Colourb& out_color, bool& has_pct, float& pct) -> bool {
++		StringList tokens;
++		StringUtilities::ExpandString(tokens, spec, ' ', '(', ')', true);
++		if (tokens.empty() || tokens.size() > 2)
++			return false;
++		auto parse_pct = [](const String& tok, float& out) -> bool {
++			if (tok.size() < 2 || tok.back() != '%')
++				return false;
++			char* end = nullptr;
++			const float v = std::strtof(tok.c_str(), &end);
++			if (!end || *end != '%' || !std::isfinite(v) || v < 0.0f || v > 100.0f)
++				return false;
++			out = v / 100.0f;
++			return true;
++		};
++		has_pct = false;
++		pct = 0.0f;
++		if (tokens.size() == 1)
++			return ParseColour(out_color, tokens[0]);
++		if (parse_pct(tokens[1], pct))
++		{
++			has_pct = true;
++			return ParseColour(out_color, tokens[0]);
++		}
++		if (parse_pct(tokens[0], pct))
++		{
++			has_pct = true;
++			return ParseColour(out_color, tokens[1]);
++		}
++		return false;
++	};
++
++	Colourb c1, c2;
++	bool has_p1 = false, has_p2 = false;
++	float p1 = 0.5f, p2 = 0.5f;
++	if (!parse_component(parts[1], c1, has_p1, p1) || !parse_component(parts[2], c2, has_p2, p2))
++		return false;
++	if (!has_p1 && !has_p2)
++	{
++		p1 = 0.5f;
++		p2 = 0.5f;
++	}
++	else if (has_p1 && !has_p2)
++	{
++		p2 = 1.0f - p1;
++	}
++	else if (!has_p1 && has_p2)
++	{
++		p1 = 1.0f - p2;
++	}
++	const float p_sum = p1 + p2;
++	if (p_sum <= 0.0f)
++		return false;
++	const float alpha_mult = p_sum < 1.0f ? p_sum : 1.0f;
++	const float w1 = p1 / p_sum;
++	const float w2 = p2 / p_sum;
++
++	const float a1 = c1.alpha / 255.0f;
++	const float a2 = c2.alpha / 255.0f;
++	const float a_interp = w1 * a1 + w2 * a2;
++	const float a_final = Math::Clamp(a_interp * alpha_mult, 0.0f, 1.0f);
++
++	auto premul_mix = [&](float v1, float v2) -> float {
++		if (a_interp <= 1e-6f)
++			return w1 * v1 + w2 * v2;
++		return (w1 * a1 * v1 + w2 * a2 * v2) / a_interp;
++	};
++
++	Array<float, 4> rgba{0.0f, 0.0f, 0.0f, a_final};
++	if (mode == Space::Srgb)
++	{
++		rgba[0] = premul_mix(c1.red / 255.0f, c2.red / 255.0f);
++		rgba[1] = premul_mix(c1.green / 255.0f, c2.green / 255.0f);
++		rgba[2] = premul_mix(c1.blue / 255.0f, c2.blue / 255.0f);
++	}
++	else if (mode == Space::SrgbLinear)
++	{
++		rgba[0] = InverseSRGBNonlinearTransfer(premul_mix(SRGBNonlinearTransfer(c1.red / 255.0f), SRGBNonlinearTransfer(c2.red / 255.0f)));
++		rgba[1] = InverseSRGBNonlinearTransfer(premul_mix(SRGBNonlinearTransfer(c1.green / 255.0f), SRGBNonlinearTransfer(c2.green / 255.0f)));
++		rgba[2] = InverseSRGBNonlinearTransfer(premul_mix(SRGBNonlinearTransfer(c1.blue / 255.0f), SRGBNonlinearTransfer(c2.blue / 255.0f)));
++	}
++	else if (mode == Space::Oklab)
++	{
++		const auto lab1 = RGBAToOklab(c1);
++		const auto lab2 = RGBAToOklab(c2);
++		Array<float, 4> out{premul_mix(lab1[0], lab2[0]), premul_mix(lab1[1], lab2[1]), premul_mix(lab1[2], lab2[2]), a_final};
++		OklabToRGBA(out);
++		rgba = out;
++	}
++	else
++	{
++		const auto lab1 = RGBAToOklab(c1);
++		const auto lab2 = RGBAToOklab(c2);
++		const float ch1 = std::hypot(lab1[1], lab1[2]);
++		const float ch2 = std::hypot(lab2[1], lab2[2]);
++		const bool h1_missing = ch1 < 1e-5f || a1 <= 1e-6f;
++		const bool h2_missing = ch2 < 1e-5f || a2 <= 1e-6f;
++		auto norm_deg = [](float d) {
++			d = std::fmod(d, 360.0f);
++			return d < 0.0f ? d + 360.0f : d;
++		};
++		float h1 = h1_missing ? 0.0f : norm_deg(std::atan2(lab1[2], lab1[1]) * (180.0f / 3.14159265358979323846f));
++		float h2 = h2_missing ? 0.0f : norm_deg(std::atan2(lab2[2], lab2[1]) * (180.0f / 3.14159265358979323846f));
++		if (h1_missing && !h2_missing)
++			h1 = h2;
++		else if (h2_missing && !h1_missing)
++			h2 = h1;
++		else if (!h1_missing && !h2_missing)
++		{
++			float diff = h2 - h1;
++			if (hue_method == HueMethod::Shorter)
++			{
++				if (diff > 180.0f) h1 += 360.0f;
++				else if (diff < -180.0f) h2 += 360.0f;
++			}
++			else if (hue_method == HueMethod::Longer)
++			{
++				if (diff > 0.0f && diff < 180.0f) h1 += 360.0f;
++				else if (diff > -180.0f && diff <= 0.0f) h2 += 360.0f;
++			}
++			else if (hue_method == HueMethod::Increasing)
++			{
++				if (h2 < h1) h2 += 360.0f;
++			}
++			else if (hue_method == HueMethod::Decreasing)
++			{
++				if (h1 < h2) h1 += 360.0f;
++			}
++		}
++		const float L = premul_mix(lab1[0], lab2[0]);
++		const float C = premul_mix(ch1, ch2);
++		const float H_rad = (w1 * h1 + w2 * h2) * (3.14159265358979323846f / 180.0f);
++		Array<float, 4> out{L, C * std::cos(H_rad), C * std::sin(H_rad), a_final};
++		OklabToRGBA(out);
++		rgba = out;
++	}
++
++	for (int i = 0; i < 4; ++i)
++		colour[i] = (byte)(Math::Clamp((int)std::lround(rgba[i] * 255.0f), 0, 255));
++	return true;
++}
++
  bool PropertyParserColour::GetColourFunctionValues(StringList& values, const String& value, bool is_comma_separated)
  {
  	size_t find = value.find('(');
@@ -1025,6 +1260,20 @@ index 30c0328..2f46ead 100644
  		!is_comma_separated);
  
  	return true;
+diff --git a/Source/Core/PropertyParserColour.h b/Source/Core/PropertyParserColour.h
+index 28e4574..12bc2b4 100644
+--- a/Source/Core/PropertyParserColour.h
++++ b/Source/Core/PropertyParserColour.h
+@@ -48,6 +48,9 @@ private:
+ 	//     or Oklch form (e.g. oklch(1.0 0.0 30) or oklch(1.0 0.0 60 / 0.5)).
+ 	static bool ParseOklabColour(Colourb& colour, const String& value);
+ 
++	// Parse a CSS Color 5 color-mix() function (in srgb / srgb-linear / oklab / oklch).
++	static bool ParseColorMix(Colourb& colour, const String& value);
++
+ 	static bool GetColourFunctionValues(StringList& values, const String& value, bool is_comma_separated);
+ };
+ 
 diff --git a/Source/Core/PropertyParserDecorator.cpp b/Source/Core/PropertyParserDecorator.cpp
 index 8249047..e60b7a6 100644
 --- a/Source/Core/PropertyParserDecorator.cpp
@@ -1116,7 +1365,7 @@ index 8249047..e60b7a6 100644
  	}
  
 diff --git a/Source/Core/PropertyParserNumber.cpp b/Source/Core/PropertyParserNumber.cpp
-index 1983d79..15c01a3 100644
+index 1983d79..666f162 100644
 --- a/Source/Core/PropertyParserNumber.cpp
 +++ b/Source/Core/PropertyParserNumber.cpp
 @@ -1,5 +1,9 @@
@@ -1197,6 +1446,20 @@ index 1983d79..15c01a3 100644
  	// Find the beginning of the unit string in 'value'.
  	size_t unit_pos = 0;
  	for (size_t i = value.size(); i--;)
+@@ -65,6 +128,13 @@ bool PropertyParserNumber::ParseValue(Property& property, const String& value, c
+ 		return false;
+ 	}
+ 
++	if (str_unit == "ch" && Any(Unit::EM & units))
++	{
++		property.value = float_value * 0.55f;
++		property.unit = Unit::EM;
++		return true;
++	}
++
+ 	const auto it = parser_data->unit_string_map.find(str_unit);
+ 	if (it == parser_data->unit_string_map.end())
+ 	{
 diff --git a/Source/Core/PropertyParserNumber.h b/Source/Core/PropertyParserNumber.h
 index 8ba3d7b..0485eca 100644
 --- a/Source/Core/PropertyParserNumber.h
@@ -1236,7 +1499,7 @@ index f336854..f540e0f 100644
  
  } // namespace Rml
 diff --git a/Source/Core/PropertySpecification.cpp b/Source/Core/PropertySpecification.cpp
-index c0f8bbe..ac3907c 100644
+index c0f8bbe..d12faf4 100644
 --- a/Source/Core/PropertySpecification.cpp
 +++ b/Source/Core/PropertySpecification.cpp
 @@ -5,8 +5,10 @@
@@ -1329,7 +1592,15 @@ index c0f8bbe..ac3907c 100644
  const ShorthandDefinition* PropertySpecification::GetShorthand(ShorthandId id) const
  {
  	if (id == ShorthandId::Invalid || (size_t)id >= shorthands.size())
-@@ -243,7 +310,12 @@ bool PropertySpecification::ParsePropertyDeclaration(PropertyDictionary& diction
+@@ -236,14 +303,19 @@ bool PropertySpecification::ParsePropertyDeclaration(PropertyDictionary& diction
+ 		StringList property_values;
+ 		// Allow empty strings for custom properties, otherwise one has to specify an extra pair of quotes for an empty string with the API.
+ 		ParsePropertyResult parse_result =
+-			(property_value.empty() ? ParsePropertyResult::Success : ParsePropertyValues(property_values, property_value, SplitOption::None));
++			(property_value.empty() ? ParsePropertyResult::Success : ParsePropertyValues(property_values, property_value, SplitOption::Comma));
+ 		switch (parse_result)
+ 		{
+ 		case ParsePropertyResult::Success: unit = Unit::STRING; break;
  		case ParsePropertyResult::ContainsVariable: unit = Unit::VAR_EXPRESSION; break;
  		case ParsePropertyResult::Error: return false;
  		}

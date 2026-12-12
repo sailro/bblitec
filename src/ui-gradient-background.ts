@@ -221,18 +221,24 @@ export function uiGradientImageList(value: string): boolean {
     });
 }
 
-/** Project gradient layers into RmlUi decorators, retaining each independent image box. */
-export function uiGradientBackground(value: string): string | undefined {
+/** Gradient layers plus optional final solid background color (CSS Backgrounds 3). */
+export function uiGradientBackgroundParts(
+    value: string,
+): { readonly decorators: string; readonly color?: string } | undefined {
     const layers: string[] = [];
-    for (const source of splitUiCssList(value)) {
+    const sources = splitUiCssList(value);
+    let color: string | undefined;
+    for (let i = 0; i < sources.length; ++i) {
+        const source = sources[i]!;
+        const isFinal = i === sources.length - 1;
         const layer = uiBackgroundLayer(source);
-        if (
-            !layer?.image ||
-            !gradient.test(layer.image) ||
-            layer.color !== undefined ||
-            layer.attachment !== "scroll"
-        )
-            return undefined;
+        if (!layer || layer.attachment !== "scroll") return undefined;
+        if (layer.color !== undefined) {
+            if (!isFinal) return undefined;
+            color = layer.color;
+            if (!layer.image) continue;
+        }
+        if (!layer.image || !gradient.test(layer.image)) return undefined;
         if (!layer.placed) {
             layers.push(layer.image);
             continue;
@@ -259,5 +265,7 @@ export function uiGradientBackground(value: string): string | undefined {
             `${layer.image} ${clip}${layer.repeat === "no-repeat" ? "" : ` ${layer.repeat}`} / ${size.join(" ")} / ${layer.position.join(" ")}${layer.origin === clip ? "" : ` / ${layer.origin}`}`,
         );
     }
-    return layers.length ? layers.join(",") : undefined;
+    return layers.length
+        ? { decorators: layers.join(","), ...(color ? { color } : {}) }
+        : undefined;
 }

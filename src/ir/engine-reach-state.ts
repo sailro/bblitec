@@ -140,6 +140,34 @@ export type RenderTargetSignature = NonNullable<Value["renderTargetSignature"]>;
  * rules (`recordSceneLight`, `recordMeshMaterial`) are the shared engine
  * operations' (`src/engine-operations.ts`).
  */
+/** One runtime uniform written onto a derived `ShaderMaterial` view (e.g. from a runtime parameter). */
+export interface ShaderViewRuntimeUniform {
+    readonly name: string;
+    readonly lanes: readonly (
+        | { readonly kind: "const"; readonly value: number }
+        | { readonly kind: "param"; readonly local: IrLocal }
+    )[];
+}
+
+/** One `(sourceVariant, discreteParams) -> derivedVariant` arm of a `ShaderMaterial` view derivation. */
+export interface ShaderViewDerivationEntry {
+    readonly sourceVariantId: number;
+    readonly derivedVariantId: number;
+    readonly transmissive: boolean;
+    readonly discreteGuards: readonly {
+        readonly paramIndex: number;
+        readonly local: IrLocal;
+        readonly value: number | string | boolean;
+    }[];
+    readonly runtimeUniforms: readonly ShaderViewRuntimeUniform[];
+}
+
+/** Compile-time derivation table for a function creating and redefining a `ShaderMaterial` view. */
+export interface ShaderViewDerivation {
+    readonly viewLocal: IrLocal;
+    readonly entries: readonly ShaderViewDerivationEntry[];
+}
+
 export interface EngineReach {
     readonly features: Set<Feature>;
     readonly featureSites: Map<Feature, string>;
@@ -220,6 +248,11 @@ export interface EngineReach {
     >;
     /** The stores by a key of several names, each name's (`keyedStore`), which emission selects by the key. */
     readonly keyedStores: ReadonlyMap<IrExpression, readonly KeyedStore[]>;
+    /** Derived `ShaderMaterial` view dispatch tables keyed by view-creating function. */
+    readonly shaderViewDerivations: ReadonlyMap<
+        IrFunction,
+        ShaderViewDerivation
+    >;
     /** Whether a live pure-2D binding draws from the seeded JS generator (`seed_random`, `js_data.hpp`). */
     readonly jsRandomReached: boolean;
     /** The program's adaptations for its ordered features. */
@@ -374,6 +407,7 @@ export interface PreparedCallEntry {
     readonly key: PreparedKey;
     readonly features?: readonly Feature[];
     readonly textureStorage?: PreparedTextureStorage;
+    readonly engineless?: true;
     readonly spell: PreparedCall;
 }
 
@@ -389,9 +423,9 @@ export function preparedCall(
 /** Spells a prepared argument entry over `engine`. */
 export function spellPrepared(
     entry: PreparedSpellingEntry,
-    engine: string,
+    engine: () => string,
 ): string {
-    return typeof entry === "string" ? entry : entry.spell(engine);
+    return typeof entry === "string" ? entry : entry.spell(engine());
 }
 
 /**
@@ -698,7 +732,11 @@ export type Reached =
 export const THIN_INSTANCE_OPERATIONS: ReadonlySet<string> = new Set([
     "setThinInstances",
     "setThinInstanceColors",
+    "setThinInstanceColor",
     "setThinInstanceCount",
+    "setThinInstanceDrawCount",
+    "enableThinInstanceDynamicDrawCount",
+    "setThinInstanceCullBoundsPad",
     "setThinInstanceMatrix",
     "flushThinInstances",
     "enableThinInstanceGpuCulling",
@@ -782,6 +820,7 @@ export const SHADER_MATERIAL_OPTIONS_REACHED: readonly string[] = [
     "defines",
     "needAlphaBlending",
     "blendMode",
+    "blend",
     "needAlphaTesting",
     "backFaceCulling",
     "depthWrite",
@@ -1186,6 +1225,7 @@ export function ssaoReachedRecord(
  */
 export interface IrEngineCreation extends EngineCreationOptions {
     readonly limitsAtRunTime?: readonly string[];
+    readonly samplesAtRunTime?: true;
 }
 
 /** A storage buffer's data: a byte length, or a typed array of an engine operation's element. */
@@ -1716,6 +1756,7 @@ export class ReachState {
     >;
     /** The strings an expression may be (`stringAlternatives`), made once. */
     alternatives: ReturnType<typeof stringAlternatives> | undefined;
+    urlAlternatives: ReturnType<typeof stringAlternatives> | undefined;
     /** The calls an await takes whole, found once. */
     awaited: Set<IrExpression> | undefined;
     /** Whether the program calls an engine operation making a mesh of its own. */
@@ -1822,6 +1863,10 @@ export class ReachState {
         Map<string, readonly IrExpression[] | undefined>
     >;
     /** What each set site stored, under the key generation knew, on every walk that reached it. */
+    /** Shader program variant names reached at each material expression (for view side tables). */
+    readonly materialExprVariants: Map<IrExpression, Set<string>>;
+    /** Derived `ShaderMaterial` view dispatch tables populated by `lowerShaderMaterialViews`. */
+    readonly shaderViewDerivations: Map<IrFunction, ShaderViewDerivation>;
     readonly mapSetValues: Map<
         IrExpression,
         {
@@ -2160,6 +2205,7 @@ export class ReachState {
             { index: number; node: ts.Node; runs: Set<string | undefined> }
         >();
         this.alternatives = undefined;
+        this.urlAlternatives = undefined;
         this.awaited = undefined;
         this.ownMeshes = undefined;
         this.depth = undefined;
@@ -2211,6 +2257,11 @@ export class ReachState {
         this.fieldMapMemo = new Map<
             ts.Symbol,
             Map<string, readonly IrExpression[] | undefined>
+        >();
+        this.materialExprVariants = new Map<IrExpression, Set<string>>();
+        this.shaderViewDerivations = new Map<
+            IrFunction,
+            ShaderViewDerivation
         >();
         this.mapSetValues = new Map<
             IrExpression,
@@ -2759,7 +2810,9 @@ export function recordEngineMsaaSamples(
     if (read.name !== ENGINE_MEMBER_DISPATCH.msaaSamples) return;
     let samples: 1 | 4 | undefined;
     if (owner?.kind === "engine") {
-        samples = owner.samples ?? 4;
+        samples =
+            owner.samples ??
+            (state.engineCreation?.samplesAtRunTime ? undefined : 4);
     } else if (engineHandleKind(read.object.type) === "engine") {
         const known = generationValue(read);
         if (known === 1 || known === 4) samples = known;

@@ -31,6 +31,8 @@ import {
     readShaderComposition,
     shaderStageConstants,
 } from "../src/shader-composition.js";
+import { lowerWgslShaderProgram } from "../src/shader-ir.js";
+import { emitNativeWgslProgram } from "../src/shader-wgsl-emitter.js";
 import { discoverDevelopmentTools } from "../src/development-tools.js";
 
 const tools = discoverDevelopmentTools();
@@ -1415,3 +1417,114 @@ test("composition parsing validates constants and extra stage identities", (t) =
         /Invalid shader stage stem/,
     );
 });
+
+test(
+    "native shader material emission prunes unused vertex outputs so D3D12 stage signatures match",
+    { skip: !tools.bbliteTint || !tools.dxc },
+    async (t) => {
+        const program = lowerWgslShaderProgram({
+            name: "pruned-varyings",
+            vertexSource: `
+struct VertexOutput {
+    @builtin(position) position: vec4<f32>,
+    @location(0) vWorldPos: vec3<f32>,
+    @location(1) vUnusedVec: vec3<f32>,
+    @location(2) @interpolate(flat) vUnusedFlat: f32,
+    @location(5) vUnusedScalar: f32,
+    @location(15) @interpolate(flat) vHostId: f32,
+};
+@vertex
+fn mainVertex(input: VertexInput) -> VertexOutput {
+    var out: VertexOutput;
+    out.position = shaderSystem.worldViewProjection * vec4<f32>(input.position, 1.0);
+    out.vWorldPos = input.position;
+    out.vUnusedVec = input.position * 2.0;
+    out.vUnusedFlat = 3.0;
+    out.vUnusedScalar = input.position.y;
+    out.vHostId = 7.0;
+    return out;
+}
+`,
+            fragmentSource: `
+struct FragIn {
+    @location(0) vWorldPos: vec3<f32>,
+    @location(15) @interpolate(flat) vHostId: f32,
+    @builtin(position) position: vec4<f32>,
+};
+@fragment
+fn mainFragment(input: FragIn) -> @location(0) vec4<f32> {
+    return vec4<f32>(input.vWorldPos + vec3<f32>(input.vHostId * 0.01), input.position.w);
+}
+`,
+            attributes: ["position"],
+            uniforms: ["worldViewProjection"],
+            samplers: [],
+            needAlphaBlending: false,
+            needAlphaTesting: false,
+            backFaceCulling: true,
+            depthWrite: true,
+        });
+        const vertexWgsl = emitNativeWgslProgram(program, "vertex");
+        const fragmentWgsl = emitNativeWgslProgram(program, "fragment");
+        assert.match(vertexWgsl, /struct BblStageVertexOutput/);
+        assert.doesNotMatch(vertexWgsl, /@location\(1\)/);
+        assert.doesNotMatch(vertexWgsl, /@location\(2\)/);
+        assert.doesNotMatch(vertexWgsl, /@location\(5\)/);
+        assert.match(vertexWgsl, /@location\(0\)/);
+        assert.match(vertexWgsl, /@location\(15\)/);
+
+        const root = fixtureRoot(t);
+        const directory = join(root, "pruned-varyings");
+        mkdirSync(directory, { recursive: true });
+        writeFileSync(
+            join(directory, "pruned-varyings.vert.native.wgsl"),
+            vertexWgsl,
+        );
+        writeFileSync(
+            join(directory, "pruned-varyings.frag.native.wgsl"),
+            fragmentWgsl,
+        );
+        writeFileSync(
+            join(directory, "composition.json"),
+            JSON.stringify({
+                modules: [
+                    {
+                        output: "pruned-varyings.vert.native.wgsl",
+                        entryPoint: "mainVertex",
+                        pinnedBindings: false,
+                        positionFirst: true,
+                    },
+                    {
+                        output: "pruned-varyings.frag.native.wgsl",
+                        entryPoint: "mainFragment",
+                        pinnedBindings: false,
+                        positionFirst: true,
+                    },
+                ],
+            }),
+        );
+        await compileOfflineShaders({
+            repositoryRoot: root,
+            directories: [directory],
+            tools,
+            target: "d3d12",
+            cold: true,
+        });
+        const vertexMembers = structureMembers(
+            readFileSync(join(directory, "pruned-varyings.vert.hlsl"), "utf8"),
+            "mainVertex_outputs",
+        );
+        const fragmentMembers = structureMembers(
+            readFileSync(join(directory, "pruned-varyings.frag.hlsl"), "utf8"),
+            "mainFragment_inputs",
+        );
+        const semantics = (members: readonly string[]) =>
+            members.map((line) => line.slice(line.lastIndexOf(":") + 1).trim());
+        assert.deepEqual(semantics(vertexMembers), [
+            "SV_Position;",
+            "TEXCOORD0;",
+            "TEXCOORD15;",
+        ]);
+        assert.deepEqual(semantics(fragmentMembers), semantics(vertexMembers));
+    },
+);

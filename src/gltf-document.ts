@@ -123,6 +123,107 @@ export function glbJsonText(bytes: Buffer): string | undefined {
     return bytes.subarray(20, 20 + jsonLength).toString("utf8");
 }
 
+const GLB_IMAGE_MEMBER_PREFIX = "glb-image:";
+
+/** Whether `bytes` opens with the 4-byte GLB magic header. */
+export function isGlb(bytes: Uint8Array): boolean {
+    return (
+        bytes.length >= 20 &&
+        new DataView(
+            bytes.buffer,
+            bytes.byteOffset,
+            bytes.byteLength,
+        ).getUint32(0, true) === GLB_MAGIC
+    );
+}
+
+/** Whether an archive member key names an image embedded in a GLB binary chunk. */
+export function isGlbImageMember(member: string): boolean {
+    return member.startsWith(GLB_IMAGE_MEMBER_PREFIX);
+}
+
+/**
+ * Each bufferView-backed image embedded in a GLB's binary chunk, keyed by its
+ * image index (`glb-image:<index>`). Returns empty for non-GLB or malformed
+ * inputs.
+ */
+export function glbEmbeddedImages(bytes: Uint8Array): readonly {
+    readonly member: string;
+    readonly name?: string;
+    readonly bytes: Uint8Array;
+}[] {
+    if (!isGlb(bytes)) return [];
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const jsonLength = view.getUint32(12, true);
+    if (
+        view.getUint32(16, true) !== GLB_JSON_CHUNK ||
+        bytes.length < 20 + jsonLength
+    )
+        return [];
+    const binHeader = 20 + jsonLength;
+    if (binHeader + 8 > bytes.length) return [];
+    const binLength = view.getUint32(binHeader, true);
+    if (
+        view.getUint32(binHeader + 4, true) !== GLB_BINARY_CHUNK ||
+        binHeader + 8 + binLength > bytes.length
+    )
+        return [];
+    const rawJson = glbJsonText(
+        Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength),
+    );
+    if (rawJson === undefined) return [];
+    const jsonText = rawJson.replace(/[\0 ]+$/g, "");
+    let document: JsonObject | undefined;
+    try {
+        document = asObject(JSON.parse(jsonText));
+    } catch {
+        return [];
+    }
+    if (!document) return [];
+    const bin = bytes.subarray(binHeader + 8, binHeader + 8 + binLength);
+    const bufferViews = Array.isArray(document.bufferViews)
+        ? document.bufferViews
+        : [];
+    const images = Array.isArray(document.images) ? document.images : [];
+    const result: {
+        readonly member: string;
+        readonly name?: string;
+        readonly bytes: Uint8Array;
+    }[] = [];
+    for (let index = 0; index < images.length; index++) {
+        const image = asObject(images[index]);
+        const viewIndex = image ? asIndex(image.bufferView) : undefined;
+        if (viewIndex === undefined) continue;
+        const bufferView = asObject(bufferViews[viewIndex]);
+        if (!bufferView) continue;
+        if (asIndex(bufferView.buffer) !== 0) continue;
+        const byteOffset = asIndex(bufferView.byteOffset) ?? 0;
+        const byteLength = asIndex(bufferView.byteLength);
+        if (byteLength === undefined || byteOffset + byteLength > bin.length)
+            continue;
+        const imageName = image ? asString(image.name) : undefined;
+        result.push({
+            member: `${GLB_IMAGE_MEMBER_PREFIX}${index}`,
+            ...(imageName === undefined ? {} : { name: imageName }),
+            bytes: bin.subarray(byteOffset, byteOffset + byteLength),
+        });
+    }
+    return result;
+}
+
+/** Extracts one GLB embedded image by its `glb-image:<index>` member key. */
+export function glbEmbeddedImage(
+    bytes: Uint8Array,
+    member: string,
+    url: string,
+): Uint8Array {
+    const found = glbEmbeddedImages(bytes).find(
+        (candidate) => candidate.member === member,
+    );
+    if (!found) throw new Error(`No embedded image '${member}' in ${url}.`);
+    return found.bytes;
+}
+
 /** The JSON document in glTF/GLB bytes, or undefined for unparseable input. */
 export function gltfDocumentFromBytes(
     bytes: Uint8Array,

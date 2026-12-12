@@ -17,6 +17,7 @@ void run_interval_callbacks(Engine&) { events.push_back(9); }
 } // namespace bbl
 
 namespace bbl::pal {
+std::string environment_variable(const char*) { return {}; }
 double monotonic_milliseconds() { return clock_time; }
 double performance_milliseconds() { return performance_time; }
 void advance_performance_milliseconds(double delta) { performance_time += delta; }

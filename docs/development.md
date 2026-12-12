@@ -130,8 +130,9 @@ Commands follow `npm run scene --`. Targets are registry IDs, local TypeScript o
   metadata reuse check, not the consumer lock.
 - Finish generation before native builds and shared-header edits before concurrent builds. Logs go in `artifacts/`.
 - Ad-hoc sources use folders by stem and diagnostic-only comparisons. `bblitec` URL/page flags: `--public-dir <dir>`
-  maps deployment-relative assets (registry scenes use pinned `lab/public`), `--public-url <url>` serves unmapped
-  root-relative ones, `--site-url <url>` sets the base (default `http://localhost/`), `--site-root <dir>` and
+  maps deployment-relative assets (registry scenes use pinned `lab/public`), `--mirror-public-dir` mirrors matching
+  loader assets from `--public-dir` when an application computes dynamic asset paths at runtime, `--public-url <url>`
+  serves unmapped root-relative ones, `--site-url <url>` sets the base (default `http://localhost/`), `--site-root <dir>` and
   `--site-public-dir <dir>` (falling back to `--public-dir`, then `--site-root`, default page directory) serve `/` for
   HTML host pages as Vite does, and `--condition <name>` selects bundler conditions.
 

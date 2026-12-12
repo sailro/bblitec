@@ -1045,6 +1045,9 @@ struct DawnState : DawnDevice {
     /** The pin's second picking module: three targets, and a fragment
      *  that reads `@builtin(primitive_index)`. */
     WGPURenderPipeline pick_detailed_pipeline = nullptr;
+#if BBLITE_GPU_INSTANCING
+    WGPURenderPipeline pick_thin_detailed_pipeline = nullptr;
+#endif
 #endif
 #if BBLITE_DEFORM_PICKING
     /** The same module with the pin's deform vertex projection spliced
@@ -1058,9 +1061,9 @@ struct DawnState : DawnDevice {
     WGPUBindGroup pick_deform_empty_group = nullptr;
 #endif
 #if BBLITE_VAT_PICKING
-    /** One advanced module per VAT arm: its empty group 2 and its bake group 3. */
+    /** One advanced module per VAT arm: basic [0] and detailed [1], empty group 2 and bake group 3. */
     struct PickVatProgram {
-        WGPURenderPipeline pipeline = nullptr;
+        std::array<WGPURenderPipeline, 2> pipelines{};
         WGPUBindGroupLayout empty_layout = nullptr;
         WGPUBindGroup empty_group = nullptr;
         WGPUBindGroupLayout layout = nullptr;
@@ -1849,6 +1852,11 @@ struct DawnState : DawnDevice {
         if (pick_detailed_pipeline) {
             wgpuRenderPipelineRelease(pick_detailed_pipeline);
         }
+#if BBLITE_GPU_INSTANCING
+        if (pick_thin_detailed_pipeline) {
+            wgpuRenderPipelineRelease(pick_thin_detailed_pipeline);
+        }
+#endif
 #endif
 #if BBLITE_DEFORM_PICKING
         for (auto& program : pick_deform_programs) {
@@ -1868,8 +1876,10 @@ struct DawnState : DawnDevice {
 #endif
 #if BBLITE_VAT_PICKING
         for (auto& program : pick_vat_programs) {
-            if (program.pipeline)
-                wgpuRenderPipelineRelease(program.pipeline);
+            for (auto pipeline : program.pipelines) {
+                if (pipeline)
+                    wgpuRenderPipelineRelease(pipeline);
+            }
             if (program.empty_group)
                 wgpuBindGroupRelease(program.empty_group);
             if (program.empty_layout)

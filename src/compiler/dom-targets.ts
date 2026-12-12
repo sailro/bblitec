@@ -45,6 +45,8 @@ const WINDOW_INTERFACES: ReadonlyMap<string, WindowInterface> = new Map<
             ["HTMLFormElement", "form"],
             ["HTMLAnchorElement", "a"],
             ["HTMLScriptElement", "script"],
+            ["HTMLStyleElement", "style"],
+            ["SVGSVGElement", "svg"],
         ] as const
     ).map(([name, tag]): [string, WindowInterface] => [
         name,
@@ -54,7 +56,21 @@ const WINDOW_INTERFACES: ReadonlyMap<string, WindowInterface> = new Map<
     ["ResizeObserver", { kind: "observer" }],
     ["MediaRecorder", { kind: "platform", typeOf: "function" }],
     ["MediaStream", { kind: "platform", typeOf: "function" }],
+    ["AudioContext", { kind: "platform", typeOf: "function" }],
+    ["webkitAudioContext", { kind: "platform", typeOf: "undefined" }],
+    ["KeyboardEvent", { kind: "platform", typeOf: "function" }],
+    ["PointerEvent", { kind: "platform", typeOf: "function" }],
+    ["localStorage", { kind: "platform", typeOf: "object" }],
     ["sessionStorage", { kind: "platform", typeOf: "object" }],
+    ["navigator", { kind: "platform", typeOf: "object" }],
+    ["location", { kind: "platform", typeOf: "object" }],
+    ["document", { kind: "platform", typeOf: "object" }],
+    ["performance", { kind: "platform", typeOf: "object" }],
+    ["screen", { kind: "platform", typeOf: "object" }],
+    ["window", { kind: "platform", typeOf: "object" }],
+    ["requestIdleCallback", { kind: "platform", typeOf: "undefined" }],
+    ["SharedArrayBuffer", { kind: "platform", typeOf: "undefined" }],
+    ["GPUAdapter", { kind: "platform", typeOf: "undefined" }],
     ["Request", { kind: "platform", typeOf: "undefined" }],
 ]);
 

@@ -61,6 +61,8 @@ export interface TaskDescriptor extends Pick<LoweringServices, "fail"> {
     property(name: string): ts.Node | undefined;
     /** The string generation knows of the property `name`. */
     knownString(name: string): string;
+    /** The string generation knows of the property `name`, or undefined where run time alone knows it. */
+    generationString?(name: string): string | undefined;
     /** The number generation knows of the property `name`. */
     knownNumber(name: string, label: string): number;
     /** The number generation knows of the property `name`, or undefined where run time alone knows it. */

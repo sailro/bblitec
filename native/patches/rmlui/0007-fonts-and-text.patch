@@ -240,10 +240,10 @@ index ea0628a..7e98b8f 100644
  	const FontMetrics& metrics = font_engine_interface->GetFontMetrics(font_face_handle);
  	const RenderBox render_box = element->GetRenderBox(element_data.paint_area);
 diff --git a/Source/Core/ElementText.cpp b/Source/Core/ElementText.cpp
-index fe1dd2e..bbf2315 100644
+index fe1dd2e..96d7ea8 100644
 --- a/Source/Core/ElementText.cpp
 +++ b/Source/Core/ElementText.cpp
-@@ -14,7 +14,6 @@
+@@ -14,31 +14,90 @@
  #include "ElementDefinition.h"
  #include "ElementStyle.h"
  #include "TransformState.h"
@@ -251,12 +251,13 @@ index fe1dd2e..bbf2315 100644
  
  namespace Rml {
  
-@@ -22,23 +21,35 @@ static bool BuildToken(String& token, const char*& token_begin, const char* stri
+ static bool BuildToken(String& token, const char*& token_begin, const char* string_end, bool first_token, bool collapse_white_space,
  	bool break_at_endline, Style::TextTransform text_transformation, bool decode_escape_characters);
- static bool LastToken(const char* token_begin, const char* string_end, bool collapse_white_space, bool break_at_endline);
- 
+-static bool LastToken(const char* token_begin, const char* string_end, bool collapse_white_space, bool break_at_endline);
+-
 -static int RoundDownToIntegerClamped(float value)
--{
++static char32_t MapUnicodeCase(char32_t cp, bool to_upper)
+ {
 -	constexpr int clamp = (1 << std::numeric_limits<float>::digits);
 -	constexpr float clamp_f = float{clamp};
 -	if (value >= clamp_f)
@@ -264,8 +265,54 @@ index fe1dd2e..bbf2315 100644
 -	if (value <= -clamp_f)
 -		return -clamp;
 -	return static_cast<int>(value);
--}
--
++	if (to_upper)
++	{
++		if (cp >= U'a' && cp <= U'z') return cp - 0x20;
++		if ((cp >= 0x00E0 && cp <= 0x00F6) || (cp >= 0x00F8 && cp <= 0x00FE)) return cp - 0x20;
++		if (cp == 0x00FF) return 0x0178;
++		if (cp == 0x0131) return U'I';
++		if ((cp >= 0x0101 && cp <= 0x012F && (cp & 1)) || (cp >= 0x0133 && cp <= 0x0137 && (cp & 1)) ||
++			(cp >= 0x013A && cp <= 0x0148 && !(cp & 1)) || (cp >= 0x014B && cp <= 0x0177 && (cp & 1)) ||
++			(cp >= 0x017A && cp <= 0x017E && !(cp & 1)))
++			return cp - 1;
++		if (cp == 0x03C2) return 0x03A3;
++		if ((cp >= 0x03B1 && cp <= 0x03C1) || (cp >= 0x03C3 && cp <= 0x03CB)) return cp - 0x20;
++		if (cp == 0x03AC) return 0x0386;
++		if (cp >= 0x03AD && cp <= 0x03AF) return cp - 0x25;
++		if (cp == 0x03CC) return 0x038C;
++		if (cp >= 0x03CD && cp <= 0x03CE) return cp - 0x3F;
++		if (cp >= 0x0430 && cp <= 0x044F) return cp - 0x20;
++		if (cp >= 0x0450 && cp <= 0x045F) return cp - 0x50;
++		if ((cp >= 0x0461 && cp <= 0x0481 && (cp & 1)) || (cp >= 0x048B && cp <= 0x04BF && (cp & 1)) ||
++			(cp >= 0x04C2 && cp <= 0x04CE && !(cp & 1)) || (cp >= 0x04D1 && cp <= 0x04FF && (cp & 1)))
++			return cp - 1;
++		return cp;
++	}
++	else
++	{
++		if (cp >= U'A' && cp <= U'Z') return cp + 0x20;
++		if ((cp >= 0x00C0 && cp <= 0x00D6) || (cp >= 0x00D8 && cp <= 0x00DE)) return cp + 0x20;
++		if (cp == 0x0178) return 0x00FF;
++		if ((cp >= 0x0100 && cp <= 0x012E && !(cp & 1)) || (cp >= 0x0132 && cp <= 0x0136 && !(cp & 1)) ||
++			(cp >= 0x0139 && cp <= 0x0147 && (cp & 1)) || (cp >= 0x014A && cp <= 0x0176 && !(cp & 1)) ||
++			(cp >= 0x0179 && cp <= 0x017D && (cp & 1)))
++			return cp + 1;
++		if ((cp >= 0x0391 && cp <= 0x03A1) || (cp >= 0x03A3 && cp <= 0x03AB)) return cp + 0x20;
++		if (cp == 0x0386) return 0x03AC;
++		if (cp >= 0x0388 && cp <= 0x038A) return cp + 0x25;
++		if (cp == 0x038C) return 0x03CC;
++		if (cp >= 0x038E && cp <= 0x038F) return cp + 0x3F;
++		if (cp >= 0x0410 && cp <= 0x042F) return cp + 0x20;
++		if (cp >= 0x0400 && cp <= 0x040F) return cp + 0x50;
++		if ((cp >= 0x0460 && cp <= 0x0480 && !(cp & 1)) || (cp >= 0x048A && cp <= 0x04BE && !(cp & 1)) ||
++			(cp >= 0x04C1 && cp <= 0x04CD && (cp & 1)) || (cp >= 0x04D0 && cp <= 0x04FE && !(cp & 1)))
++			return cp + 1;
++		return cp;
++	}
+ }
+ 
++static bool LastToken(const char* token_begin, const char* string_end, bool collapse_white_space, bool break_at_endline);
++
  struct TextOverflowResolved {
  	bool enabled = false;
  	float overflow_width = 0.f;
@@ -298,7 +345,7 @@ index fe1dd2e..bbf2315 100644
  static TextOverflowResolved ResolveTextOverflow(Element* parent, FontFaceHandle font_face_handle)
  {
  	if (!parent)
-@@ -62,14 +73,11 @@ static TextOverflowResolved ResolveTextOverflow(Element* parent, FontFaceHandle
+@@ -62,14 +121,11 @@ static TextOverflowResolved ResolveTextOverflow(Element* parent, FontFaceHandle
  		return result;
  	};
  
@@ -317,7 +364,7 @@ index fe1dd2e..bbf2315 100644
  
  	return TextOverflowResolved{
  		true,
-@@ -133,6 +141,14 @@ void ElementText::OnRender()
+@@ -133,6 +189,14 @@ void ElementText::OnRender()
  
  	RenderManager& render_manager = GetContext()->GetRenderManager();
  
@@ -332,7 +379,7 @@ index fe1dd2e..bbf2315 100644
  	// If our font effects have potentially changed, update it and force a geometry generation if necessary.
  	if (font_effects_dirty && UpdateFontEffects())
  		geometry_dirty = true;
-@@ -171,8 +187,6 @@ void ElementText::OnRender()
+@@ -171,8 +235,6 @@ void ElementText::OnRender()
  		generated_decoration = decoration_property;
  	}
  
@@ -341,7 +388,7 @@ index fe1dd2e..bbf2315 100644
  	bool render = true;
  
  	// Do a visibility test against the scissor region to avoid unnecessary render calls. Instead of handling
-@@ -204,7 +218,7 @@ void ElementText::OnRender()
+@@ -204,7 +266,7 @@ void ElementText::OnRender()
  	if (render)
  	{
  		for (size_t i = 0; i < geometry.size(); ++i)
@@ -350,7 +397,7 @@ index fe1dd2e..bbf2315 100644
  	}
  
  	if (decoration)
-@@ -245,6 +259,7 @@ bool ElementText::GenerateLine(String& line, int& line_length, float& line_width
+@@ -245,6 +307,7 @@ bool ElementText::GenerateLine(String& line, int& line_length, float& line_width
  	const TextShapingContext text_shaping_context{computed.language(), computed.direction(), computed.font_kerning(), computed.letter_spacing()};
  	TextTransform text_transform_property = computed.text_transform();
  	WordBreak word_break = computed.word_break();
@@ -358,7 +405,7 @@ index fe1dd2e..bbf2315 100644
  
  	FontEngineInterface* font_engine_interface = GetFontEngineInterface();
  
-@@ -265,20 +280,41 @@ bool ElementText::GenerateLine(String& line, int& line_length, float& line_width
+@@ -265,20 +328,41 @@ bool ElementText::GenerateLine(String& line, int& line_length, float& line_width
  		// Generate the next token and determine its pixel-length.
  		bool break_line = BuildToken(token, next_token_begin, string_end, line.empty() && trim_whitespace_prefix, collapse_white_space,
  			break_at_endline, text_transform_property, decode_escape_characters);
@@ -374,11 +421,13 @@ index fe1dd2e..bbf2315 100644
  			const bool is_last_token = LastToken(next_token_begin, string_end, collapse_white_space, break_at_endline);
 -			int max_token_width = RoundDownToIntegerClamped(maximum_line_width - (is_last_token ? line_width + right_spacing_width : line_width));
 +			float max_token_width = maximum_line_width - (is_last_token ? line_width + right_spacing_width : line_width);
-+
+ 
+-			if (token_width > max_token_width)
 +			// Spaces ending the token are removed or hang at a line end, so they never make the token overflow.
 +			bool overflows = token_width > max_token_width;
 +			if (overflows && (collapse_white_space || white_space_property == WhiteSpace::Prewrap))
-+			{
+ 			{
+-				if (word_break == WordBreak::BreakAll || (word_break == WordBreak::BreakWord && line.empty()))
 +				const size_t content_end = token.find_last_not_of(' ');
 +				const char* spaces = token.data() + (content_end == String::npos ? 0 : content_end + 1);
 +				if (spaces != token.data() + token.size())
@@ -392,11 +441,9 @@ index fe1dd2e..bbf2315 100644
 +						max_token_width;
 +				}
 +			}
- 
--			if (token_width > max_token_width)
++
 +			if (overflows)
- 			{
--				if (word_break == WordBreak::BreakAll || (word_break == WordBreak::BreakWord && line.empty()))
++			{
 +				if (word_break == WordBreak::BreakAll || ((word_break == WordBreak::BreakWord || overflow_wrap) && line.empty()))
  				{
  					// Try to break up the word
@@ -405,7 +452,7 @@ index fe1dd2e..bbf2315 100644
  					const int token_max_size = int(next_token_begin - token_begin);
  					const char* partial_string_end = token_begin + token_max_size;
  
-@@ -353,6 +389,22 @@ void ElementText::AddLine(Vector2f line_position, String line)
+@@ -353,6 +437,22 @@ void ElementText::AddLine(Vector2f line_position, String line)
  	geometry_dirty = true;
  }
  
@@ -428,7 +475,7 @@ index fe1dd2e..bbf2315 100644
  void ElementText::SuppressAutoLayout()
  {
  	dirty_layout_on_change = false;
-@@ -493,12 +545,13 @@ void ElementText::GenerateGeometry(RenderManager& render_manager, const FontFace
+@@ -493,12 +593,13 @@ void ElementText::GenerateGeometry(RenderManager& render_manager, const FontFace
  
  	for (Line& line : lines)
  	{
@@ -445,7 +492,7 @@ index fe1dd2e..bbf2315 100644
  	{
  		mesh_list.clear();
  
-@@ -512,20 +565,20 @@ void ElementText::GenerateGeometry(RenderManager& render_manager, const FontFace
+@@ -512,20 +613,20 @@ void ElementText::GenerateGeometry(RenderManager& render_manager, const FontFace
  			StringIteratorU8 view(line.text, line.text.size());
  			--view;
  
@@ -475,6 +522,26 @@ index fe1dd2e..bbf2315 100644
  		}
  	}
  
+@@ -678,6 +779,19 @@ static bool BuildToken(String& token, const char*& token_begin, const char* stri
+ 		}
+ 		else
+ 		{
++			if ((text_transformation == Style::TextTransform::Uppercase ||
++					text_transformation == Style::TextTransform::Lowercase) &&
++				static_cast<unsigned char>(character) >= 0x80)
++			{
++				const Character codepoint = StringUtilities::ToCharacter(token_begin, string_end);
++				const char32_t mapped =
++					MapUnicodeCase(static_cast<char32_t>(codepoint), text_transformation == Style::TextTransform::Uppercase);
++				token += StringUtilities::ToUTF8(static_cast<Character>(mapped));
++				const char* next = StringUtilities::SeekForwardUTF8(token_begin, string_end);
++				token_begin = (next > token_begin) ? next : (token_begin + 1);
++				continue;
++			}
++
+ 			if (text_transformation == Style::TextTransform::Uppercase)
+ 			{
+ 				if (character >= 'a' && character <= 'z')
 diff --git a/Source/Core/FontEngineDefault/FontEngineInterfaceDefault.cpp b/Source/Core/FontEngineDefault/FontEngineInterfaceDefault.cpp
 index 7f7f911..3e39531 100644
 --- a/Source/Core/FontEngineDefault/FontEngineInterfaceDefault.cpp
@@ -559,7 +626,7 @@ index 701ac95..42d73b1 100644
  		TexturedMeshList& mesh_list) override;
  
 diff --git a/Source/Core/FontEngineDefault/FontFace.cpp b/Source/Core/FontEngineDefault/FontFace.cpp
-index fec8908..f56e910 100644
+index fec8908..e103da1 100644
 --- a/Source/Core/FontEngineDefault/FontFace.cpp
 +++ b/Source/Core/FontEngineDefault/FontFace.cpp
 @@ -2,6 +2,7 @@
@@ -615,7 +682,7 @@ index fec8908..f56e910 100644
 +		if (!face)
 +			return nullptr;
 +		auto handle = MakeShared<FontFaceHandleDefault>();
-+		if (!handle->Initialize(face, size, load_default_glyphs))
++		if (!handle->Initialize(face, size, load_default_glyphs, style, weight))
 +			return nullptr;
 +		return handle;
 +	});
@@ -663,10 +730,10 @@ index 369eda5..aeb9020 100644
  
  	FontFaceHandleFreetype face;
 diff --git a/Source/Core/FontEngineDefault/FontFaceHandleDefault.cpp b/Source/Core/FontEngineDefault/FontFaceHandleDefault.cpp
-index 7be3327..eed684f 100644
+index 7be3327..486d2ec 100644
 --- a/Source/Core/FontEngineDefault/FontFaceHandleDefault.cpp
 +++ b/Source/Core/FontEngineDefault/FontFaceHandleDefault.cpp
-@@ -22,12 +22,21 @@ FontFaceHandleDefault::FontFaceHandleDefault()
+@@ -22,14 +22,26 @@ FontFaceHandleDefault::FontFaceHandleDefault()
  }
  
  FontFaceHandleDefault::~FontFaceHandleDefault()
@@ -685,11 +752,16 @@ index 7be3327..eed684f 100644
  }
  
 -bool FontFaceHandleDefault::Initialize(FontFaceHandleFreetype face, int font_size, bool load_default_glyphs)
-+bool FontFaceHandleDefault::Initialize(FontFaceHandleFreetype face, float font_size, bool load_default_glyphs)
++bool FontFaceHandleDefault::Initialize(FontFaceHandleFreetype face, float font_size, bool load_default_glyphs,
++	Style::FontStyle style, Style::FontWeight weight)
  {
  	ft_face = face;
++	face_style = style;
++	face_weight = weight;
  
-@@ -56,13 +65,13 @@ const FontGlyphMap& FontFaceHandleDefault::GetGlyphs() const
+ 	RMLUI_ASSERTMSG(layer_configurations.empty(), "Initialize must only be called once.");
+ 
+@@ -56,13 +68,13 @@ const FontGlyphMap& FontFaceHandleDefault::GetGlyphs() const
  	return glyphs;
  }
  
@@ -705,7 +777,7 @@ index 7be3327..eed684f 100644
  	for (auto it_string = StringIteratorU8(string); it_string; ++it_string)
  	{
  		Character character = *it_string;
-@@ -77,12 +86,12 @@ int FontFaceHandleDefault::GetStringWidth(StringView string, const TextShapingCo
+@@ -77,12 +89,12 @@ int FontFaceHandleDefault::GetStringWidth(StringView string, const TextShapingCo
  
  		// Adjust the cursor for this character's advance.
  		width += glyph->advance;
@@ -720,7 +792,7 @@ index 7be3327..eed684f 100644
  }
  
  int FontFaceHandleDefault::GenerateLayerConfiguration(const FontEffectList& font_effects)
-@@ -168,14 +177,14 @@ bool FontFaceHandleDefault::GenerateLayerTexture(Vector<byte>& texture_data, Vec
+@@ -168,14 +180,14 @@ bool FontFaceHandleDefault::GenerateLayerTexture(Vector<byte>& texture_data, Vec
  	return it->layer->GenerateTexture(texture_data, texture_dimensions, texture_id, glyphs);
  }
  
@@ -737,7 +809,7 @@ index 7be3327..eed684f 100644
  	bool has_set_size = false;
  	bool is_kerning_enabled = IsKerningEnabled(text_shaping_context);
  
-@@ -236,14 +245,14 @@ int FontFaceHandleDefault::GenerateString(RenderManager& render_manager, Texture
+@@ -236,14 +248,14 @@ int FontFaceHandleDefault::GenerateString(RenderManager& render_manager, Texture
  			layer->GenerateGeometry(&mesh_list[geometry_index], character, Vector2f(position.x + line_width, position.y), glyph_color);
  
  			line_width += glyph->advance;
@@ -754,7 +826,7 @@ index 7be3327..eed684f 100644
  }
  
  bool FontFaceHandleDefault::UpdateLayersOnDirty()
-@@ -293,16 +302,16 @@ void FontFaceHandleDefault::FillKerningPairCache()
+@@ -293,16 +305,16 @@ void FontFaceHandleDefault::FillKerningPairCache()
  			const bool first_iteration = (i == KerningCache_AsciiSubsetBegin && j == KerningCache_AsciiSubsetBegin);
  
  			// Fetch the kerning from the font face. Submit zero font size on subsequent iterations for performance reasons.
@@ -774,7 +846,7 @@ index 7be3327..eed684f 100644
  {
  	static_assert(' ' == 32, "Only ASCII/UTF8 character set supported.");
  
-@@ -327,7 +336,7 @@ int FontFaceHandleDefault::GetKerning(Character lhs, Character rhs, bool& has_se
+@@ -327,7 +339,7 @@ int FontFaceHandleDefault::GetKerning(Character lhs, Character rhs, bool& has_se
  	}
  
  	// Fetch it from the font face instead.
@@ -783,13 +855,13 @@ index 7be3327..eed684f 100644
  
  	// This is purely an optimization to avoid repeatedly setting the font size in FreeType, which can be a measurable performance hit.
  	has_set_size = true;
-@@ -367,15 +376,15 @@ const FontGlyph* FontFaceHandleDefault::GetOrAppendGlyph(Character& character, b
+@@ -367,15 +379,15 @@ const FontGlyph* FontFaceHandleDefault::GetOrAppendGlyph(Character& character, b
  			const int num_fallback_faces = FontProvider::CountFallbackFontFaces();
  			for (int i = 0; i < num_fallback_faces; i++)
  			{
 -				FontFaceHandleDefault* fallback_face = FontProvider::GetFallbackFontFace(i, metrics.size);
 -				if (!fallback_face || fallback_face == this)
-+				auto fallback_face = FontProvider::GetFallbackFontFace(i, metrics.size);
++				auto fallback_face = FontProvider::GetFallbackFontFace(i, metrics.size, face_style, face_weight);
 +				if (!fallback_face || fallback_face.get() == this)
  					continue;
  
@@ -803,21 +875,22 @@ index 7be3327..eed684f 100644
  					if (pair.second)
  						is_layers_dirty = true;
 diff --git a/Source/Core/FontEngineDefault/FontFaceHandleDefault.h b/Source/Core/FontEngineDefault/FontFaceHandleDefault.h
-index cf05181..4afa0ad 100644
+index cf05181..2585536 100644
 --- a/Source/Core/FontEngineDefault/FontFaceHandleDefault.h
 +++ b/Source/Core/FontEngineDefault/FontFaceHandleDefault.h
-@@ -17,8 +17,9 @@ class FontFaceHandleDefault final : public NonCopyMoveable {
+@@ -17,8 +17,10 @@ class FontFaceHandleDefault final : public NonCopyMoveable {
  public:
  	FontFaceHandleDefault();
  	~FontFaceHandleDefault();
 +	void ReleaseResources();
  
 -	bool Initialize(FontFaceHandleFreetype face, int font_size, bool load_default_glyphs);
-+	bool Initialize(FontFaceHandleFreetype face, float font_size, bool load_default_glyphs);
++	bool Initialize(FontFaceHandleFreetype face, float font_size, bool load_default_glyphs,
++		Style::FontStyle style = Style::FontStyle::Normal, Style::FontWeight weight = Style::FontWeight::Auto);
  
  	const FontMetrics& GetFontMetrics() const;
  
-@@ -30,7 +31,7 @@ public:
+@@ -30,7 +32,7 @@ public:
  	/// @param[in] prior_character The optionally-specified character that immediately precedes the string. This may have an impact on the string
  	/// width due to kerning.
  	/// @return The width, in pixels, this string will occupy if rendered with this handle.
@@ -826,7 +899,7 @@ index cf05181..4afa0ad 100644
  
  	/// Generates, if required, the layer configuration for a given list of font effects.
  	/// @param[in] font_effects The list of font effects to generate the configuration for.
-@@ -55,7 +56,7 @@ public:
+@@ -55,7 +57,7 @@ public:
  	/// @param[in] text_shaping_context Extra parameters that provide context for text shaping.
  	/// @param[in] layer_configuration Face configuration index to use for generating string.
  	/// @return The width, in pixels, of the string geometry.
@@ -835,7 +908,7 @@ index cf05181..4afa0ad 100644
  		float opacity, const TextShapingContext& text_shaping_context, int layer_configuration);
  
  	/// Version is changed whenever the layers are dirtied, requiring regeneration of string geometry.
-@@ -69,7 +70,7 @@ private:
+@@ -69,7 +71,7 @@ private:
  	void FillKerningPairCache();
  
  	// Return the kerning for a character pair.
@@ -844,7 +917,7 @@ index cf05181..4afa0ad 100644
  
  	// Returns whether kerning is enabled based on the text-shaping context.
  	bool IsKerningEnabled(const TextShapingContext& text_shaping_context) const;
-@@ -108,8 +109,8 @@ private:
+@@ -108,8 +110,8 @@ private:
  
  	// Pre-cache kerning pairs for some ascii subset of all characters.
  	using AsciiPair = uint16_t;
@@ -855,6 +928,15 @@ index cf05181..4afa0ad 100644
  	KerningPairs kerning_pair_cache;
  
  	bool has_kerning = false;
+@@ -122,6 +124,8 @@ private:
+ 	FontMetrics metrics;
+ 
+ 	FontFaceHandleFreetype ft_face;
++	Style::FontStyle face_style = Style::FontStyle::Normal;
++	Style::FontWeight face_weight = Style::FontWeight::Auto;
+ };
+ 
+ } // namespace Rml
 diff --git a/Source/Core/FontEngineDefault/FontFamily.cpp b/Source/Core/FontEngineDefault/FontFamily.cpp
 index 53134ef..ea9a4f8 100644
 --- a/Source/Core/FontEngineDefault/FontFamily.cpp
@@ -885,7 +967,7 @@ index b251029..7b14283 100644
  	/// Adds a new face to the family.
  	/// @param[in] ft_face The previously loaded FreeType face.
 diff --git a/Source/Core/FontEngineDefault/FontProvider.cpp b/Source/Core/FontEngineDefault/FontProvider.cpp
-index 94f9733..0f3524d 100644
+index 94f9733..28351b3 100644
 --- a/Source/Core/FontEngineDefault/FontProvider.cpp
 +++ b/Source/Core/FontEngineDefault/FontProvider.cpp
 @@ -47,7 +47,7 @@ FontProvider& FontProvider::Get()
@@ -897,17 +979,45 @@ index 94f9733..0f3524d 100644
  {
  	RMLUI_ASSERTMSG(family == StringUtilities::ToLower(family), "Font family name must be converted to lowercase before entering here.");
  
-@@ -65,7 +65,7 @@ int FontProvider::CountFallbackFontFaces()
+@@ -65,12 +65,20 @@ int FontProvider::CountFallbackFontFaces()
  	return (int)Get().fallback_font_faces.size();
  }
  
 -FontFaceHandleDefault* FontProvider::GetFallbackFontFace(int index, int font_size)
-+SharedPtr<FontFaceHandleDefault> FontProvider::GetFallbackFontFace(int index, float font_size)
++SharedPtr<FontFaceHandleDefault> FontProvider::GetFallbackFontFace(int index, float font_size,
++	Style::FontStyle style, Style::FontWeight weight)
  {
  	auto& faces = FontProvider::Get().fallback_font_faces;
  
+ 	if (index >= 0 && index < (int)faces.size())
+-		return faces[index]->GetHandle(font_size, false);
++	{
++		if (weight != Style::FontWeight::Auto && faces[index].family)
++		{
++			if (auto matched = faces[index].family->GetFaceHandle(style, weight, font_size))
++				return matched;
++		}
++		return faces[index].face->GetHandle(font_size, false);
++	}
+ 
+ 	return nullptr;
+ }
+@@ -239,10 +247,11 @@ auto FontProvider::AddFace(FontFaceHandleFreetype face, const String& family, St
+ 
+ 	if (face_ptr && fallback_face)
+ 	{
+-		auto it_fallback_face = std::find(fallback_font_faces.begin(), fallback_font_faces.end(), face_ptr);
++		auto it_fallback_face = std::find_if(fallback_font_faces.begin(), fallback_font_faces.end(),
++			[face_ptr](const FallbackFontFace& entry) { return entry.face == face_ptr; });
+ 		if (it_fallback_face == fallback_font_faces.end())
+ 		{
+-			fallback_font_faces.push_back(face_ptr);
++			fallback_font_faces.push_back(FallbackFontFace{face_ptr, font_family});
+ 		}
+ 	}
+ 
 diff --git a/Source/Core/FontEngineDefault/FontProvider.h b/Source/Core/FontEngineDefault/FontProvider.h
-index 7b2c139..5022e24 100644
+index 7b2c139..3e13545 100644
 --- a/Source/Core/FontEngineDefault/FontProvider.h
 +++ b/Source/Core/FontEngineDefault/FontProvider.h
 @@ -31,9 +31,9 @@ public:
@@ -922,15 +1032,32 @@ index 7b2c139..5022e24 100644
  
  	/// Adds a new font face to the database. The face's family, style and weight will be determined from the face itself.
  	static bool LoadFontFace(const String& file_name, int face_index, bool fallback_face, Style::FontWeight weight = Style::FontWeight::Auto);
-@@ -50,7 +50,7 @@ public:
+@@ -49,8 +49,10 @@ public:
+ 	/// Return the number of fallback font faces.
  	static int CountFallbackFontFaces();
  
- 	/// Return a font face handle with the given index, at the given font size.
+-	/// Return a font face handle with the given index, at the given font size.
 -	static FontFaceHandleDefault* GetFallbackFontFace(int index, int font_size);
-+	static SharedPtr<FontFaceHandleDefault> GetFallbackFontFace(int index, float font_size);
++	/// Return a font face handle with the given index, at the given font size, preferring a face from
++	/// the same fallback family that matches the requested style and weight when available.
++	static SharedPtr<FontFaceHandleDefault> GetFallbackFontFace(int index, float font_size,
++		Style::FontStyle style = Style::FontStyle::Normal, Style::FontWeight weight = Style::FontWeight::Auto);
  
  	/// Releases resources owned by sized font faces, including their textures and rendered glyphs.
  	static void ReleaseFontResources();
+@@ -67,7 +69,11 @@ private:
+ 	FontFaceLoadResult AddFace(FontFaceHandleFreetype face, const String& family, Style::FontStyle style, Style::FontWeight weight,
+ 		bool fallback_face, UniquePtr<byte[]> face_memory);
+ 
+-	using FontFaceList = Vector<FontFace*>;
++	struct FallbackFontFace {
++		FontFace* face = nullptr;
++		FontFamily* family = nullptr;
++	};
++	using FontFaceList = Vector<FallbackFontFace>;
+ 	using FontFamilyMap = UnorderedMap<String, UniquePtr<FontFamily>>;
+ 
+ 	FontFamilyMap font_families;
 diff --git a/Source/Core/FontEngineDefault/FreeTypeInterface.cpp b/Source/Core/FontEngineDefault/FreeTypeInterface.cpp
 index a46ce1d..3eeb532 100644
 --- a/Source/Core/FontEngineDefault/FreeTypeInterface.cpp

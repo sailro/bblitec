@@ -32,7 +32,7 @@ export interface IrProgram {
     functions: readonly IrFunction[];
     readonly classes: readonly IrClass[];
     /** Every object layout a creation site defines: literals, classes, closures' environments. */
-    readonly layouts: readonly IrLayout[];
+    layouts: IrLayout[];
     /**
      * The browser expressions the frontend lowered to nothing (an erased
      * browser helper's call, its result's method calls), which the
@@ -784,18 +784,29 @@ export type IrRepresentation =
       }
     /** A DataView storage holds natively (`bbl::js::DataView`). */
     | { readonly kind: "data-view" }
+    /** Parsed JSON data storage holds natively (`bbl::js::JsonValue`). */
+    | { readonly kind: "json" }
+    /** A native promise settling to `value` (`bbl::js::Promise<T>`). */
+    | { readonly kind: "promise"; readonly value: IrRepresentation }
+    /** A native tagged union of distinct primitives or native kinds (`std::variant<...>`). */
+    | {
+          readonly kind: "variant";
+          readonly members: readonly IrRepresentation[];
+          readonly absent: "none" | "null" | "undefined" | "both";
+      }
     /** A typed array storage holds natively, of C++ elements `type`. */
     | {
           readonly kind: "typed-numbers";
           readonly id: number;
           readonly type: string;
       }
-    /** A `Map` storage holds natively: its keys' and values' kinds. */
+    /** A `Map` or `WeakMap` storage holds natively: its keys' and values' kinds. */
     | {
           readonly kind: "typed-map";
           readonly id: number;
           readonly key: IrRepresentation;
           readonly value: IrRepresentation;
+          readonly weak?: true;
       }
     /**
      * An entry of a native map a `for...of` over it gives (`[key, value]`),
@@ -836,6 +847,8 @@ export interface IrNativeStruct {
          * none, which no store gives, stands for not set (a spread skips it).
          */
         readonly unset?: true;
+        /** Whether no literal, store or spread ever writes the field (always undefined). */
+        readonly neverSet?: true;
     }[];
     /** A tuple's (its fields its indices): the length its literals share. */
     readonly length?: number;
@@ -852,9 +865,22 @@ export type IrStored =
     | IrFunction
     | { readonly layout: IrLayout; readonly field: IrField };
 
+/** One concrete target of a closed-set polymorphic method dispatch site. */
+export type IrClosedMethodTarget =
+    | { readonly kind: "class-method"; readonly fn: IrFunction }
+    | { readonly kind: "closure"; readonly fn: IrFunction };
+
 /** What the whole-program storage analysis decided, which emission spells. */
 export interface IrStorage {
     representation(value: IrStored): IrRepresentation;
+    /** Closed-set polymorphic method targets for a method call site, if proven closed. */
+    closedMethodTargets(
+        call: IrExpression,
+    ): readonly IrClosedMethodTarget[] | undefined;
+    /** Whether `fn` is only invoked via closed-set method dispatch (parameters/return need not box). */
+    closedMethodOnly(fn: IrFunction): boolean;
+    /** Whether `fn` is a literal-field closure target of a closed-set method call (emits tagged closure). */
+    closedMethodClosure(fn: IrFunction): boolean;
     /**
      * The creation-site layouts whose objects can be the value, in id
      * order. Objects are shaped at run time and read through their shape;
@@ -938,6 +964,20 @@ export function unview(expression: IrExpression): IrExpression {
     return expression.kind === "view" ? unview(expression.value) : expression;
 }
 
+/** The sole non-spread argument of `Object.freeze(value)`, or undefined otherwise. */
+export function frozenArgument(
+    expression: IrExpression,
+): IrExpression | undefined {
+    const read = unview(expression);
+    return read.kind === "call" &&
+        read.callee.kind === "intrinsic" &&
+        read.callee.name === "Object.freeze" &&
+        read.arguments.length === 1 &&
+        !read.arguments[0]!.spread
+        ? read.arguments[0]!.value
+        : undefined;
+}
+
 /**
  * The initializers of the locals the program never reassigns after
  * their declaration (`const MODEL_URL = "..."`): a read of one holding a
@@ -956,6 +996,28 @@ export function recordLocalInitializer(
     initializer: IrExpression,
 ): void {
     localInitializers.set(local, initializer);
+}
+
+/** A local id no function of the program uses yet. */
+export function freshLocalId(program: IrProgram): number {
+    return (
+        Math.max(
+            0,
+            ...program.functions.flatMap((fn) => [
+                ...fn.locals.map((local) => local.id),
+                ...fn.parameters.map((parameter) => parameter.local.id),
+            ]),
+        ) + 1
+    );
+}
+
+/** Whether `expression` (through views) is a `null` or `undefined` constant. */
+export function isNullishConstant(expression: IrExpression): boolean {
+    const read = unview(expression);
+    return (
+        read.kind === "constant" &&
+        (read.value === null || read.value === undefined)
+    );
 }
 
 /**

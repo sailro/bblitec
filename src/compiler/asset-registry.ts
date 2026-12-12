@@ -12,6 +12,7 @@ import { readablePackagedAsset } from "./static-fetch.js";
 import { readAssetBytesSync } from "./asset-bytes-sync.js";
 import { isKtx2 } from "../compressed-texture-package.js";
 import { contentKey } from "../content-key.js";
+import { glbEmbeddedImages, isGlb } from "../gltf-document.js";
 import { isZip, packagedFiles, ZIP_MINIMUM_BYTES } from "../zip-archive.js";
 import {
     localAssetPath,
@@ -64,8 +65,9 @@ const contentImagesBySource = new Map<
 >();
 
 /**
- * The KTX2 images a packaged source holds, whole or as members of a zip
- * archive. A local file whose first bytes are neither is not read further.
+ * The KTX2 images a packaged source holds, whole, as members of a zip archive,
+ * or embedded as bufferView images in a GLB binary chunk. A local file whose
+ * first bytes are none of those is not read further.
  */
 function contentImages(
     source: string,
@@ -79,25 +81,39 @@ function contentImages(
     if (known?.stamp === stamp) return known.images;
     const prefix = local ? readFilePrefix(local, ZIP_MINIMUM_BYTES) : undefined;
     const images =
-        prefix && !isKtx2(prefix) && !isZip(prefix)
+        prefix && !isKtx2(prefix) && !isZip(prefix) && !isGlb(prefix)
             ? []
             : [
                   ...packagedFiles(
                       readAssetBytesSync(source, entryFileName),
                       source,
                   ),
-              ].flatMap((file) =>
-                  isKtx2(file.bytes)
-                      ? [
-                            {
-                                ...(file.member === undefined
-                                    ? {}
-                                    : { member: file.member }),
-                                key: contentKey(file.bytes),
-                            },
-                        ]
-                      : [],
-              );
+              ].flatMap((file) => {
+                  if (isKtx2(file.bytes)) {
+                      return [
+                          {
+                              ...(file.member === undefined
+                                  ? {}
+                                  : { member: file.member }),
+                              key: contentKey(file.bytes),
+                          },
+                      ];
+                  }
+                  if (file.member === undefined && isGlb(file.bytes)) {
+                      return glbEmbeddedImages(file.bytes).flatMap(
+                          (embedded) =>
+                              isKtx2(embedded.bytes)
+                                  ? [
+                                        {
+                                            member: embedded.member,
+                                            key: contentKey(embedded.bytes),
+                                        },
+                                    ]
+                                  : [],
+                      );
+                  }
+                  return [];
+              });
     contentImagesBySource.set(key, { stamp, images });
     return images;
 }

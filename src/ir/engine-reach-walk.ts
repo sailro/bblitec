@@ -8,6 +8,8 @@ import {
     frameGraphTransmissionStore,
     pbrTextureSlotProp,
 } from "../compiler/assignments.js";
+import { readAssetBytesSync } from "../compiler/asset-bytes-sync.js";
+import { gltfDocumentFromBytes } from "../gltf-document.js";
 import {
     counterWrite,
     staticIndexLoopIterations,
@@ -40,6 +42,7 @@ import {
     constructAtRunTime,
     runtimeProfileConstructionIntrinsics,
 } from "../compiler/runtime-construction.js";
+import { shaderVariantsOf } from "../compiler/values/model.js";
 import { MAX_STATIC_ITERATIONS } from "../compiler/static-expansion.js";
 import { libraryName } from "../compiler/symbols.js";
 import { unwrapExpression } from "../compiler/syntax.js";
@@ -170,6 +173,7 @@ import {
     loopIterable,
     objectField,
     objectFields,
+    renderTargetColorWrap,
     passedArguments,
     programCallee,
     returnedLast,
@@ -194,6 +198,26 @@ import {
 import { refusalUnit, refuse, statementUnit } from "./refusal.js";
 import { engineHandleKind } from "./storage.js";
 import { rewriteFunction, walker, walkFunction } from "./walk.js";
+
+/** Walks an argument expression and records any reached material shader variants on it. */
+function reachedArgument(
+    state: ReachState,
+    value: IrExpression,
+): Reached | undefined {
+    const reachedArg = expression(state, value);
+    if (reachedArg?.kind === "material") {
+        const variants = shaderVariantsOf(reachedArg.value);
+        if (variants && variants.length > 0) {
+            let set = state.materialExprVariants.get(value);
+            if (!set) {
+                set = new Set();
+                state.materialExprVariants.set(value, set);
+            }
+            for (const v of variants) set.add(v);
+        }
+    }
+    return reachedArg;
+}
 
 function expression(
     state: ReachState,
@@ -256,7 +280,12 @@ function expression(
                             state.walk.boundValue,
                         ))
                     entitiesList(state, each, value);
-            return member(state, owner, value.name);
+            const m = member(state, owner, value.name);
+            if (m) return m;
+            const fetched = fetchedUrlOf(state, value);
+            return fetched !== undefined
+                ? { kind: "fetched-url", url: fetched }
+                : undefined;
         }
         case "call": {
             // A method of a camera or of a member of one may write it.
@@ -371,15 +400,23 @@ function expression(
                     return undefined;
                 }
                 // The entry wrapper a realm program keeps asynchronous,
-                // `main().catch(handler)`: `main` runs in order, its
-                // parameters bound to its arguments, the handler out of
-                // order.
-                const caught =
+                // `main()`, `main().catch(handler)`, or `main().then(ok, err)`:
+                // `main` runs in order, its parameters bound to its arguments,
+                // any continuation/rejection handlers out of order.
+                const uncaught =
                     value.callee.kind === "intrinsic" &&
                     value.callee.name === "Promise.prototype.catch"
                         ? value.callee.receiver
-                        : undefined;
-                const wrapper = caught ?? value;
+                        : value;
+                const unthenned =
+                    uncaught?.kind === "call" &&
+                    uncaught.callee.kind === "intrinsic" &&
+                    uncaught.callee.name === "Promise.prototype.then" &&
+                    (uncaught.arguments.length === 1 ||
+                        uncaught.arguments.length === 2)
+                        ? uncaught.callee.receiver
+                        : uncaught;
+                const wrapper = unthenned ?? value;
                 if (
                     wrapper.kind === "call" &&
                     wrapper.callee.kind === "function" &&
@@ -394,8 +431,14 @@ function expression(
                         ),
                         wrapper.node,
                     );
-                    for (const argument of caught ? value.arguments : [])
-                        reachUnordered(state, argument.value);
+                    if (uncaught !== value) {
+                        for (const argument of value.arguments)
+                            reachUnordered(state, argument.value);
+                    }
+                    if (unthenned !== uncaught && uncaught?.kind === "call") {
+                        for (const argument of uncaught.arguments)
+                            reachUnordered(state, argument.value);
+                    }
                     return undefined;
                 }
                 // A post-process pass's `updateUniforms`, which engine
@@ -497,14 +540,14 @@ function expression(
                 else if (value.callee.kind === "value")
                     expression(state, value.callee.value);
                 for (const argument of value.arguments)
-                    expression(state, argument.value);
+                    reachedArgument(state, argument.value);
                 const fetched = fetchedUrlOf(state, value);
                 if (fetched !== undefined)
                     return { kind: "fetched-url", url: fetched };
                 return called && runtimeReturn(state, called);
             }
             const args = value.arguments.map((argument) =>
-                expression(state, argument.value),
+                reachedArgument(state, argument.value),
             );
             // A material or a mesh made on several paths is one creation
             // site the run constructs at each: through its runtime
@@ -843,6 +886,7 @@ function expression(
                     state,
                     value,
                     expression(state, value.target.object),
+                    (expr) => fetchedGlbJsonOf(state, expr),
                 );
                 return undefined;
             }
@@ -976,7 +1020,7 @@ function expression(
                 return undefined;
             }
             const args = value.arguments.map((argument) =>
-                expression(state, argument.value),
+                reachedArgument(state, argument.value),
             );
             if (state.instances.has(value.class))
                 state.severalInstances.add(value.class);
@@ -1014,31 +1058,88 @@ function expression(
 
 /**
  * Traces a generation-known URL through `fetch(url, ...)`, `.arrayBuffer()`,
- * `new Blob([bytes])`, `URL.createObjectURL(blob)`, and single-return fetch
- * helper functions (e.g. `fetchSponzaBytes`).
+ * `new Blob([bytes])`, `URL.createObjectURL(blob)`, `Promise.all([...])` tuple
+ * destructuring, object field returns (`{ data }`), and single-return fetch
+ * helper functions (e.g. `fetchSponzaBytes`, `fetchForestGlb`).
  */
 function fetchedUrlOf(
     state: ReachState,
     expression: IrExpression,
     bound: ReadonlyMap<IrLocal, IrExpression> = new Map(),
     depth = 0,
+    field?: string,
 ): string | undefined {
-    if (depth > 8) return undefined;
+    if (depth > 24) return undefined;
     const value = unview(expression);
     if (value.kind === "await")
-        return fetchedUrlOf(state, value.value, bound, depth + 1);
-    if (value.kind === "local") {
-        const mapped = bound.get(value.local);
-        if (mapped) return fetchedUrlOf(state, mapped, bound, depth + 1);
-        const reached = state.values.get(value.local);
-        if (reached?.kind === "fetched-url") return reached.url;
-        if (!value.local.reassigned) {
-            const init = localInitializer(value.local);
-            if (init) return fetchedUrlOf(state, init, bound, depth + 1);
+        return fetchedUrlOf(state, value.value, bound, depth + 1, field);
+    if (value.kind === "property" && field === undefined)
+        return fetchedUrlOf(state, value.object, bound, depth + 1, value.name);
+    if (value.kind === "element") {
+        const idx = generationValue(value.index);
+        if (typeof idx === "number" && Number.isInteger(idx) && idx >= 0) {
+            const resolveElement = (
+                target: IrExpression,
+                d: number,
+            ): IrExpression | undefined => {
+                if (d > 6) return undefined;
+                const u = unview(target);
+                if (u.kind === "await") return resolveElement(u.value, d + 1);
+                if (u.kind === "local" && !u.local.reassigned) {
+                    const mapped = bound.get(u.local);
+                    if (mapped) return resolveElement(mapped, d + 1);
+                    const init = localInitializer(u.local);
+                    if (init) return resolveElement(init, d + 1);
+                }
+                if (
+                    u.kind === "call" &&
+                    u.callee.kind === "intrinsic" &&
+                    u.callee.name === "Promise.all" &&
+                    u.arguments[0] &&
+                    !u.arguments[0].spread
+                ) {
+                    return resolveElement(u.arguments[0].value, d + 1);
+                }
+                if (
+                    u.kind === "array" &&
+                    !u.elements.some((each) => each.spread) &&
+                    idx < u.elements.length
+                ) {
+                    return u.elements[idx]!.value;
+                }
+                return undefined;
+            };
+            const elem = resolveElement(value.object, 0);
+            if (elem) return fetchedUrlOf(state, elem, bound, depth + 1, field);
         }
         return undefined;
     }
-    if (value.kind === "new-intrinsic" && value.name === "Blob") {
+    if (
+        field !== undefined &&
+        (value.kind === "object" || value.kind === "object-members")
+    ) {
+        const member = objectField(value, field);
+        return member
+            ? fetchedUrlOf(state, member, bound, depth + 1)
+            : undefined;
+    }
+    if (value.kind === "local") {
+        const mapped = bound.get(value.local);
+        if (mapped) return fetchedUrlOf(state, mapped, bound, depth + 1, field);
+        const reached = state.values.get(value.local);
+        if (field === undefined && reached?.kind === "fetched-url")
+            return reached.url;
+        if (!value.local.reassigned) {
+            const init = localInitializer(value.local);
+            if (init) return fetchedUrlOf(state, init, bound, depth + 1, field);
+        }
+        return undefined;
+    }
+    if (
+        field === undefined &&
+        value.kind === "new-intrinsic" &&
+        value.name === "Blob"
+    ) {
         const partsArg = value.arguments[0];
         if (!partsArg || partsArg.spread) return undefined;
         const parts = unview(partsArg.value);
@@ -1056,17 +1157,80 @@ function fetchedUrlOf(
         }
         return undefined;
     }
+    if (
+        field === undefined &&
+        value.kind === "new-intrinsic" &&
+        value.name === "Uint8Array"
+    ) {
+        const bufferArg = value.arguments[0];
+        if (!bufferArg || bufferArg.spread) return undefined;
+        return fetchedUrlOf(state, bufferArg.value, bound, depth + 1);
+    }
     if (value.kind !== "call") return undefined;
-    const resolveString = (expr: IrExpression): string | undefined => {
+    const resolveString = (
+        expr: IrExpression,
+        strBound: ReadonlyMap<IrLocal, IrExpression> = bound,
+        strDepth = 0,
+    ): string | undefined => {
+        if (strDepth > 8) return undefined;
         const u = unview(expr);
         if (u.kind === "local") {
-            const mapped = bound.get(u.local);
-            if (mapped) return resolveString(mapped);
+            const mapped = strBound.get(u.local);
+            if (mapped) return resolveString(mapped, strBound, strDepth + 1);
+            if (!u.local.reassigned) {
+                const init = localInitializer(u.local);
+                if (init) {
+                    const s = resolveString(init, strBound, strDepth + 1);
+                    if (s !== undefined) return s;
+                }
+            }
+        }
+        if (u.kind === "binary" && u.operator === "+") {
+            const l = resolveString(u.left, strBound, strDepth + 1);
+            const r = resolveString(u.right, strBound, strDepth + 1);
+            if (l !== undefined && r !== undefined) return l + r;
+        }
+        if (u.kind === "template") {
+            let out = u.strings[0] ?? "";
+            let ok = true;
+            for (let i = 0; i < u.values.length; i++) {
+                const part = resolveString(
+                    u.values[i]!,
+                    strBound,
+                    strDepth + 1,
+                );
+                if (part === undefined) {
+                    ok = false;
+                    break;
+                }
+                out += part + (u.strings[i + 1] ?? "");
+            }
+            if (ok) return out;
+        }
+        if (u.kind === "call") {
+            const fn = programCallee(u);
+            const ret = fn?.body.statements.at(-1);
+            if (fn && ret?.kind === "return" && ret.value) {
+                const next = new Map<IrLocal, IrExpression>(strBound);
+                for (const [i, param] of fn.parameters.entries()) {
+                    const arg = u.arguments[i];
+                    if (!arg || arg.spread || param.rest) continue;
+                    const raw = unview(arg.value);
+                    next.set(
+                        param.local,
+                        raw.kind === "local"
+                            ? (strBound.get(raw.local) ?? arg.value)
+                            : arg.value,
+                    );
+                }
+                const s = resolveString(ret.value, next, strDepth + 1);
+                if (s !== undefined) return s;
+            }
         }
         if (u.kind === "property") {
             const obj = unview(u.object);
             const targetObj =
-                obj.kind === "local" ? (bound.get(obj.local) ?? obj) : obj;
+                obj.kind === "local" ? (strBound.get(obj.local) ?? obj) : obj;
             const tu = unview(targetObj);
             if (tu.kind === "object-members") {
                 for (let i = tu.members.length - 1; i >= 0; i--) {
@@ -1075,12 +1239,16 @@ function fetchedUrlOf(
                         m.kind === "field" &&
                         tu.layout.fields[m.field]?.name === u.name
                     ) {
-                        return resolveString(m.value);
+                        return resolveString(m.value, strBound, strDepth + 1);
                     }
                     if (m.kind === "spread") {
                         const fld = objectField(m.value, u.name);
                         if (fld) {
-                            const s = resolveString(fld);
+                            const s = resolveString(
+                                fld,
+                                strBound,
+                                strDepth + 1,
+                            );
                             if (s !== undefined) return s;
                         }
                     }
@@ -1088,7 +1256,7 @@ function fetchedUrlOf(
             }
             const fld = objectField(targetObj, u.name);
             if (fld) {
-                const s = resolveString(fld);
+                const s = resolveString(fld, strBound, strDepth + 1);
                 if (s !== undefined) return s;
             }
             const kv = generationValue(targetObj);
@@ -1100,6 +1268,7 @@ function fetchedUrlOf(
         return typeof known === "string" ? known : undefined;
     };
     if (value.callee.kind === "intrinsic") {
+        if (field !== undefined) return undefined;
         if (value.callee.name === "URL.createObjectURL") {
             const arg = value.arguments[0];
             return arg && !arg.spread
@@ -1109,6 +1278,15 @@ function fetchedUrlOf(
         if (value.callee.name === "Body.prototype.arrayBuffer") {
             return value.callee.receiver
                 ? fetchedUrlOf(state, value.callee.receiver, bound, depth + 1)
+                : undefined;
+        }
+        if (
+            value.callee.name === "JSON.parse" ||
+            value.callee.name === "TextDecoder.prototype.decode"
+        ) {
+            const arg = value.arguments[0];
+            return arg && !arg.spread
+                ? fetchedUrlOf(state, arg.value, bound, depth + 1)
                 : undefined;
         }
         if (value.callee.name === "fetch") {
@@ -1133,7 +1311,68 @@ function fetchedUrlOf(
                 : arg.value,
         );
     }
-    return fetchedUrlOf(state, last.value, nextBound, depth + 1);
+    return fetchedUrlOf(state, last.value, nextBound, depth + 1, field);
+}
+
+/**
+ * Resolves a property-path expression rooted at the JSON chunk of a fetched
+ * GLB (`fetchedUrlOf`) to the packaged GLB's bytes and the navigated JSON value.
+ */
+function fetchedGlbJsonOf(
+    state: ReachState,
+    expression: IrExpression,
+):
+    | {
+          readonly url: string;
+          readonly bytes: Uint8Array;
+          readonly value: unknown;
+      }
+    | undefined {
+    const path: string[] = [];
+    let current: IrExpression | undefined = expression;
+    let url: string | undefined;
+    for (let depth = 0; depth < 16 && current; depth++) {
+        const u = unview(current);
+        const directUrl = fetchedUrlOf(state, u);
+        if (directUrl) {
+            url = directUrl;
+            break;
+        }
+        if (u.kind === "optional-chain") {
+            current = u.value;
+            continue;
+        }
+        if (u.kind === "property") {
+            path.push(u.name);
+            current = u.object;
+            continue;
+        }
+        if (u.kind === "local" && !u.local.reassigned) {
+            const init = localInitializer(u.local);
+            if (init) {
+                current = init;
+                continue;
+            }
+        }
+        break;
+    }
+    if (!url) return undefined;
+    let bytes: Uint8Array;
+    try {
+        bytes = readAssetBytesSync(url, state.fileName);
+    } catch {
+        return undefined;
+    }
+    const document = gltfDocumentFromBytes(bytes);
+    if (!document) return undefined;
+    let value: unknown = document;
+    for (let i = path.length - 1; i >= 0; i--) {
+        if (typeof value !== "object" || value === null || Array.isArray(value))
+            return undefined;
+        value = (value as Record<string, unknown>)[path[i]!];
+        if (value === undefined) return undefined;
+    }
+    return { url, bytes, value };
 }
 
 /** Whether a loop's body steps a generation bake (`EngineOperation.generation`). */
@@ -1958,9 +2197,14 @@ export function eraseGenerated(state: ReachState): void {
                 state.generationLocals.has(value.target.local) &&
                 !state.generationAssigns.has(value)
             )
-                refuse(
+                refusalUnit(
                     value.node,
-                    "A local only generation holds is written at run time.",
+                    () =>
+                        refuse(
+                            value.node,
+                            "A local only generation holds is written at run time.",
+                        ),
+                    () => undefined,
                 );
             // An object literal cast to an engine object (a Texture2D of
             // GPU parts) is no engine object the run could unbox.
@@ -1971,12 +2215,18 @@ export function eraseGenerated(state: ReachState): void {
                     unview(value).kind === "object-members") &&
                 !(
                     engineHandleKind(value.type) === "texture" &&
-                    texture2DParts(objectFields(value) ?? new Map())
+                    (texture2DParts(objectFields(value) ?? new Map()) ||
+                        renderTargetColorWrap(value) !== undefined)
                 )
             )
-                refuse(
+                refusalUnit(
                     value.node,
-                    `An object literal cast to a ${engineHandleKind(value.type)} is not reached yet: the IR does not build an engine object from its parts.`,
+                    () =>
+                        refuse(
+                            value.node,
+                            `An object literal cast to a ${engineHandleKind(value.type)} is not reached yet: the IR does not build an engine object from its parts.`,
+                        ),
+                    () => undefined,
                 );
         });
     if (
@@ -2434,11 +2684,16 @@ function reachCallbacks(
         const fn = callback && callbackFunction(callback);
         // The detach function an engine operation returns, natively a callback.
         if (!fn && callback && detachCall(callback)) continue;
-        if (!fn)
+        if (!fn) {
+            // In an application realm, every running function is walked by
+            // engineReach and the native callback wrappers accept any
+            // runtime bbl::ir::Value function.
+            if (callback && state.facts.realm) continue;
             refuse(
                 callback?.node ?? call.node,
                 `${name}'s callback is reached as a function literal or a local declared with one only.`,
             );
+        }
         state.callbacks.add(fn);
         reachUnorderedFunction(state, fn);
     }
@@ -3021,23 +3276,44 @@ function outOfOrderReach(
             name === "setPbrUnlit" ||
             name === "setPbrEmissive" ||
             name === "createTexture2DFromPixels" ||
+            name === "createTexture3DFromPixels" ||
             name === "createFogVolumeDensityTexture" ||
             name === "createFogVolumeNoiseData" ||
             name === "loadKtx2Texture2D" ||
             name === "loadTexture2D" ||
             name === "createRenderTarget" ||
+            name === "createRenderTargetTexture" ||
+            name === "createSurfaceRenderTargetTexture" ||
+            name === "createMipMappedRenderTarget" ||
             name === "createRenderTask" ||
             name === "createGeometryRendererTask" ||
+            name === "createEffectWrapper" ||
+            name === "createUniformEffectWrapper" ||
+            name === "createEffectRenderer" ||
+            name === "getOrCreateSampler" ||
             name === "createBloomPostProcessTask" ||
             name === "createScreenSpaceGlobalIlluminationPostProcessTask" ||
+            name === "createCopyToTextureTask" ||
+            name === "createDepthResolveTask" ||
+            name === "createDepthPyramidTask" ||
+            name === "createGenerateMipmapsTask" ||
+            name === "createEffectRenderTask" ||
+            postProcessEffect(name) !== undefined ||
+            postProcessComposite(name) !== undefined ||
             name === "addTaskAfter" ||
             name === "addTaskBefore" ||
+            name === "addMeshToTask" ||
             name === "splitLinearSceneTasks" ||
             name === "createMsaaResolveTask" ||
             name === "createVolumetricFogDustTask" ||
             name === "enableLightCookie" ||
-            name === "enableThinInstanceGpuCulling") &&
+            name === "enableThinInstanceGpuCulling" ||
+            name === "enableCsmStaticCache" ||
+            name === "loadEnvironment" ||
+            name === "createVatBakeResults") &&
             state.facts.realm) ||
+        name === "setDracoBaseUrl" ||
+        name === "setMeshoptBaseUrl" ||
         ((name === "registerScene" ||
             name === "registerSceneWithShadowSupport" ||
             name === "enableMaterialPlugins" ||
@@ -3445,12 +3721,27 @@ function mappedElementOf(
  * was declared with reached (`constructAt`), or what a program
  * function running engine operations returns (`runtimeReturn`).
  */
+/** Expressions currently being resolved by `runtimeValue`, preventing cycles through recursive functions/callbacks. */
+const activeRuntimeValues = new Set<IrExpression>();
+
 function runtimeValue(
     state: ReachState,
     value: IrExpression | undefined,
 ): Reached | undefined {
     const read = value && unview(value);
-    if (!read) return undefined;
+    if (!read || activeRuntimeValues.has(read)) return undefined;
+    activeRuntimeValues.add(read);
+    try {
+        return runtimeValueInner(state, read);
+    } finally {
+        activeRuntimeValues.delete(read);
+    }
+}
+
+function runtimeValueInner(
+    state: ReachState,
+    read: IrExpression,
+): Reached | undefined {
     if (read.kind === "await") return runtimeValue(state, read.value);
     // A method's \`this\`: its class's one instance run order built.
     if (read.kind === "this") return thisInstance(state, read);
@@ -3487,7 +3778,14 @@ function runtimeValue(
                 ? returnedLast(called)
                 : undefined;
         const value = objectField(last ? last.returned : returned, read.name);
-        return value && runtimeValue(state, value);
+        if (value) {
+            const r = runtimeValue(state, value);
+            if (r) return r;
+        }
+        const fetched = fetchedUrlOf(state, read);
+        return fetched !== undefined
+            ? { kind: "fetched-url", url: fetched }
+            : undefined;
     }
     if (read.kind === "element")
         return (
@@ -3595,101 +3893,125 @@ function reachUnorderedOnce(
     const calls: { name?: string; call: IrExpression; fn?: IrFunction }[] = [];
     const stores: IrExpression[] = [];
     const pushes: IrExpression[] = [];
-    const visit = (value: IrExpression): void => {
-        if (writesCameraType(value)) unorderedCameraWrite(state, value.node);
-        if (value.kind === "assign")
-            particle2DOriginStore(state, value, state.walk.runtimeValue);
-        particleBufferRead(state, value, state.walk.runtimeValue);
-        reachMemberFeature(state, value);
-        assetRootWrite(state, value, false);
-        if (value.kind === "property" && value.name === "entities") {
-            const owners = containerOwners(state, value.object);
-            if (owners.length > 0) {
-                for (const owner of owners) entitiesList(state, owner, value);
-            } else if (
-                state.facts.realm &&
-                pinnedHandleKind(value.object.type) === "asset"
-            ) {
-                reachFeature(state, "scene:node-hierarchy", value.node);
-                state.storeSpellings.set(value, {
-                    kind: STORE_SPELLING_KIND.assetEntities,
-                });
-            }
-        }
-        if (pushCall(value) || mapCall(value, "set")) pushes.push(value);
-        // An engine's sample count read wherever it runs.
-        if (
-            value.kind === "property" &&
-            value.name === ENGINE_MEMBER_DISPATCH.msaaSamples
-        )
-            recordEngineMsaaSamples(
-                state,
-                runtimeValue(state, value.object),
-                value,
-            );
-        // An SSAO or SSR record's setting read wherever it runs.
-        if (value.kind === "property" && ssaoMember(value))
-            ssaoRead(
-                state,
-                runtimeValue(state, value.object),
-                value,
-                value.name,
-            );
-        if (value.kind === "property" && ssrMember(value))
-            ssrRead(
-                state,
-                runtimeValue(state, value.object),
-                value,
-                value.name,
-            );
-        if (value.kind === "property" && volumetricFogMember(value))
-            volumetricFogRead(
-                state,
-                runtimeValue(state, value.object),
-                value,
-                value.name,
-            );
-        // A task's published output target, geometry texture, or composite scalar read wherever it runs.
-        const composite =
-            value.kind === "property" &&
-            engineHandleKind(value.object.type) === "task"
-                ? runtimeValue(state, value.object)
-                : undefined;
-        if (value.kind === "property" && composite) {
-            taskTargetRead(state, composite, value);
-            if (composite.kind === "geometry-task") taskTexture(state, value);
-            if (composite.kind === "post-process-task" && composite.composite)
-                compositeScalar(state, composite.composite, value.name, value);
-        }
-        const name = engineCallName(value);
-        const fn = programCallee(value);
-        const keyed = keyedStore(state, value);
-        if (name !== undefined) calls.push({ name, call: value });
-        else if (fn && state.engineFunctions.running.has(fn))
-            calls.push({ call: value, fn });
-        else if (keyed) stores.push(...keyed);
-        else if (
-            value.kind === "assign" &&
-            value.target.kind === "property" &&
-            (RECORDED_STORES.includes(value.target.name) ||
-                ssaoMember(value.target) ||
-                ssrMember(value.target) ||
-                volumetricFogMember(value.target) ||
-                isNodeInputStore(state, value.target) ||
-                state.guardedSlotStores.has(value.node) ||
-                pbrTextureSlotProp(value.target.name)?.setup === "rebuilt" ||
-                (pbrTextureSlotProp(value.target.name) !== undefined &&
-                    generationValue(value.value) === undefined) ||
-                nativeParticleSystem(state, value.target.object) ||
-                nativeRandomStore(state, value) ||
-                (engineHandleKind(value.target.object.type) === "material" &&
-                    value.target.name === "plugins") ||
-                (engineHandleKind(value.target.object.type) === "task" &&
-                    runtimeValue(state, value.target.object)?.kind ===
-                        "post-process-task"))
-        )
-            stores.push(value);
-    };
+    const visit = (value: IrExpression): void =>
+        refusalUnit(
+            undefined,
+            () => {
+                if (writesCameraType(value))
+                    unorderedCameraWrite(state, value.node);
+                if (value.kind === "assign")
+                    particle2DOriginStore(
+                        state,
+                        value,
+                        state.walk.runtimeValue,
+                    );
+                particleBufferRead(state, value, state.walk.runtimeValue);
+                reachMemberFeature(state, value);
+                assetRootWrite(state, value, false);
+                if (value.kind === "property" && value.name === "entities") {
+                    const owners = containerOwners(state, value.object);
+                    if (owners.length > 0) {
+                        for (const owner of owners)
+                            entitiesList(state, owner, value);
+                    } else if (
+                        state.facts.realm &&
+                        pinnedHandleKind(value.object.type) === "asset"
+                    ) {
+                        reachFeature(state, "scene:node-hierarchy", value.node);
+                        state.storeSpellings.set(value, {
+                            kind: STORE_SPELLING_KIND.assetEntities,
+                        });
+                    }
+                }
+                if (pushCall(value) || mapCall(value, "set"))
+                    pushes.push(value);
+                // An engine's sample count read wherever it runs.
+                if (
+                    value.kind === "property" &&
+                    value.name === ENGINE_MEMBER_DISPATCH.msaaSamples
+                )
+                    recordEngineMsaaSamples(
+                        state,
+                        runtimeValue(state, value.object),
+                        value,
+                    );
+                // An SSAO or SSR record's setting read wherever it runs.
+                if (value.kind === "property" && ssaoMember(value))
+                    ssaoRead(
+                        state,
+                        runtimeValue(state, value.object),
+                        value,
+                        value.name,
+                    );
+                if (value.kind === "property" && ssrMember(value))
+                    ssrRead(
+                        state,
+                        runtimeValue(state, value.object),
+                        value,
+                        value.name,
+                    );
+                if (value.kind === "property" && volumetricFogMember(value))
+                    volumetricFogRead(
+                        state,
+                        runtimeValue(state, value.object),
+                        value,
+                        value.name,
+                    );
+                // A task's published output target, geometry texture, or composite scalar read wherever it runs.
+                const composite =
+                    value.kind === "property" &&
+                    engineHandleKind(value.object.type) === "task"
+                        ? runtimeValue(state, value.object)
+                        : undefined;
+                if (value.kind === "property" && composite) {
+                    taskTargetRead(state, composite, value);
+                    if (composite.kind === "geometry-task")
+                        taskTexture(state, value);
+                    if (
+                        composite.kind === "post-process-task" &&
+                        composite.composite
+                    )
+                        compositeScalar(
+                            state,
+                            composite.composite,
+                            value.name,
+                            value,
+                        );
+                }
+                const name = engineCallName(value);
+                const fn = programCallee(value);
+                const keyed = keyedStore(state, value);
+                if (name !== undefined) calls.push({ name, call: value });
+                else if (fn && state.engineFunctions.running.has(fn))
+                    calls.push({ call: value, fn });
+                else if (keyed) stores.push(...keyed);
+                else if (
+                    value.kind === "assign" &&
+                    value.target.kind === "property" &&
+                    (RECORDED_STORES.includes(value.target.name) ||
+                        ssaoMember(value.target) ||
+                        ssrMember(value.target) ||
+                        volumetricFogMember(value.target) ||
+                        isNodeInputStore(state, value.target) ||
+                        state.guardedSlotStores.has(value.node) ||
+                        pbrTextureSlotProp(value.target.name)?.setup ===
+                            "rebuilt" ||
+                        (pbrTextureSlotProp(value.target.name) !== undefined &&
+                            generationValue(value.value) === undefined) ||
+                        nativeParticleSystem(state, value.target.object) ||
+                        nativeRandomStore(state, value) ||
+                        (engineHandleKind(value.target.object.type) ===
+                            "material" &&
+                            value.target.name === "plugins") ||
+                        (engineHandleKind(value.target.object.type) ===
+                            "task" &&
+                            runtimeValue(state, value.target.object)?.kind ===
+                                "post-process-task"))
+                )
+                    stores.push(value);
+            },
+            () => undefined,
+        );
     if ("node" in at) walker(visit).expression(at);
     else walker(visit).block(at);
     // Each call and store refuses once, in collect mode the others still reached.
@@ -3731,18 +4053,19 @@ function reachUnorderedOnce(
     }
     // A push or a map's set records what the run gives it
     // (`pushedElementOf`, `mappedValueOf`).
-    for (const push of pushes) {
-        const set = mapCall(push, "set");
-        if (set) {
-            recordMapSet(state, push, runtimeValue(state, set.value));
-            continue;
-        }
-        const pushed = pushCall(push);
-        const values = state.pushedValues.get(push) ?? [];
-        const reached = pushed && runtimeValue(state, pushed.value);
-        values.push(pushed?.spread ? elementOf(reached) : reached);
-        state.pushedValues.set(push, values);
-    }
+    for (const push of pushes)
+        reach(push, () => {
+            const set = mapCall(push, "set");
+            if (set) {
+                recordMapSet(state, push, runtimeValue(state, set.value));
+                return;
+            }
+            const pushed = pushCall(push);
+            const values = state.pushedValues.get(push) ?? [];
+            const reached = pushed && runtimeValue(state, pushed.value);
+            values.push(pushed?.spread ? elementOf(reached) : reached);
+            state.pushedValues.set(push, values);
+        });
     // A store records as in run order, on what the reach knows of its
     // object and value (`recordedStore`); an SSAO setting's
     // (`ssaoMember`) only on an SSAO record the reach knows, another
@@ -3760,7 +4083,9 @@ function reachUnorderedOnce(
                 stored.target.name === "plugins" &&
                 engineHandleKind(stored.target.object.type) === "material"
             )
-                return materialPluginsStore(state, stored, owner);
+                return materialPluginsStore(state, stored, owner, (expr) =>
+                    fetchedGlbJsonOf(state, expr),
+                );
             // A native set's system scalar, written at run time wherever.
             if (
                 owner?.kind === "particle-system" &&

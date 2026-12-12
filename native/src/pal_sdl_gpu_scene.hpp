@@ -65,6 +65,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -566,10 +567,11 @@ struct ShaderTaskTarget {
     std::optional<DepthCompare> depth_compare{};
 };
 
-/** Reflected texture slots mapped once to their material's sampler declarations. */
+/** Reflected texture and storage-buffer slots mapped once to their material declarations. */
 struct ShaderStageTextureSlots {
     std::vector<std::size_t> sampled;
     std::vector<std::size_t> storage;
+    std::vector<std::size_t> storage_buffers;
 };
 
 /** Custom-material pipelines follow the render task's attachment layout. */
@@ -866,6 +868,18 @@ struct GpuState : SdlGpuDevice {
     std::vector<SDL_GPUGraphicsPipeline*> shader_shadow_pipelines;
     OwnedSdlShader depth_only_fragment_shader;
     std::vector<ShaderTaskPipeline> shader_task_pipelines;
+    // Lazy shader-variant template (`ensure_shader_variant`): variants are
+    // loaded and compiled on first use rather than eagerly at startup.
+    bool shader_materials_enabled = false;
+    bool shader_task_pipelines_enabled = false;
+    SDL_GPUGraphicsPipelineCreateInfo shader_base_pipeline_info{};
+    SDL_GPUColorTargetDescription shader_base_color_target{};
+    std::vector<SDL_GPUVertexBufferDescription> shader_base_vertex_buffers;
+    std::vector<SDL_GPUVertexAttribute> shader_base_attributes;
+    std::vector<bool> shader_shadow_variants_reachable;
+    std::unique_ptr<std::atomic<std::uint8_t>[]> shader_variant_loaded;
+    std::size_t shader_variant_count = 0;
+    std::unique_ptr<std::mutex> shader_variant_mutex = std::make_unique<std::mutex>();
     // What the compaction pass assigned each shader-material stage, by the
     // caller's own block and sampler names. The stage's contents depend on
     // scene code, so this sidecar -- not the WGSL, and not the reflection
@@ -1177,6 +1191,13 @@ struct GpuState : SdlGpuDevice {
     int pick_detailed_uniform_slot = -1;
     int pick_detailed_frag_scene_slot = -1;
     int pick_detailed_frag_mesh_slot = -1;
+#if BBLITE_GPU_INSTANCING
+    SDL_GPUGraphicsPipeline* pick_thin_detailed_pipeline = nullptr;
+    int pick_thin_detailed_scene_slot = -1;
+    int pick_thin_detailed_uniform_slot = -1;
+    int pick_thin_detailed_frag_scene_slot = -1;
+    int pick_thin_detailed_frag_mesh_slot = -1;
+#endif
 #endif
 #if BBLITE_DEFORM_PICKING
     struct PickDeformProgram {
@@ -1197,8 +1218,9 @@ struct GpuState : SdlGpuDevice {
     };
 #endif
 #if BBLITE_VAT_PICKING
-    /** One advanced module per VAT arm. */
-    std::array<PickStageProgram, upstream::pick_vat_variants.size()> pick_vat_programs{};
+    /** One advanced module per VAT arm, for basic [0] and detailed [1] picks. */
+    std::array<std::array<PickStageProgram, 2>, upstream::pick_vat_variants.size()>
+        pick_vat_programs{};
 #endif
 #if BBLITE_PICK_DISCARD
     /** A composed `discard` rule's module per pipeline (regular, thin, detailed). */
@@ -1305,10 +1327,14 @@ struct GpuState : SdlGpuDevice {
 #endif
 };
 
+/** Ensures a shader-material variant's stages, reflection slots and pipelines are loaded. */
+void ensure_shader_variant(GpuState& state, std::uint32_t variant);
+
 /** A shader draw's pipeline on a task target, at its kind's front face. */
 inline SDL_GPUGraphicsPipeline* shader_task_pipeline(GpuState& state, std::uint32_t variant,
                                                      upstream::RenderPipelineKind kind,
                                                      const ShaderTaskTarget& target) {
+    ensure_shader_variant(state, variant);
     const std::size_t slot = shader_pipeline_slot(variant, kind.clockwise_front_face);
     return state.shader_task_pipelines.at(variant).get(
         state.device, target, pipeline_kind_wants_a2c(kind), kind.clockwise_front_face,
@@ -1384,6 +1410,8 @@ inline SDL_GPUTexture* sdl_shader_render_texture(const GpuState& state, const En
 void sync_shader_storage_buffers(GpuState& state, const Engine& engine,
                                  GpuBufferUploadBatch& uploads);
 
+SDL_GPUBuffer* shader_storage_buffer_at(GpuState& state, const Engine& engine,
+                                        const MaterialRecord& material, std::size_t declared_slot);
 SDL_GPUBuffer* shader_storage_buffer(GpuState& state, const Engine& engine,
                                      const MaterialRecord& material,
                                      const upstream::ShaderVariantInfo& info,

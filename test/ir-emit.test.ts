@@ -295,19 +295,17 @@ main().catch(console.error);
     });
     assert.match(
         cpp,
-        /\[&\]\(auto (\w+)\) -> [^{]*\{ if \(!bbl::ir::is_nullish\(\1\)\) return [^;]*; return [^;]*; \}\([^;]*co_await /,
+        /\b(\w+) = \(co_await bbl::ir::awaited\([^)]+\)\);\s*[\r\n]+\s*\[\[maybe_unused\]\] [^\n]*\[&\]\(\) -> [^{]*\{ const auto& (\w+) = \1; if \(!bbl::ir::is_nullish\(\2\)\) return \2; return [^;]*; \}\(\);/,
     );
-    // An await past the first operand would suspend inside the lambda.
-    assert.throws(
-        () =>
-            compileIrSource(
-                source(
-                    "(Math.random() > 2 ? undefined : [1]) ?? (await pending) ?? []",
-                ),
-                { fileName: "await-logical.ts" },
-            ),
-        /`&&`\/`\|\|`\/`\?\?` past its first operand/,
-    );
+    // An await past the first operand is hoisted into a coroutine branch rather than inside a lambda.
+    const chained = compileIrSource(
+        source(
+            "(Math.random() > 2 ? undefined : [1]) ?? (await pending) ?? []",
+        ),
+        { fileName: "await-logical.ts" },
+    ).cpp;
+    assert.match(chained, /co_await bbl::ir::awaited\(/);
+    assert.doesNotMatch(chained, /\[&\]\([^)]*\)[^{]*\{[^}]*co_await /);
 });
 
 test("private names stay out of keys and JSON, and check the objects they are read on", (t) => {
@@ -806,7 +804,7 @@ console.log("started");
     );
     assert.match(cpp, /bbl::js::Promise<double> f\d+_total_async\(/);
     assert.match(cpp, /bbl::js::Promise<std::string> f\d+_label_async\(/);
-    assert.match(cpp, /bbl::ir::Value f\d+_held\(/);
+    assert.match(cpp, /bbl::js::Promise<double> f\d+_held_async\(/);
     // Arguments evaluated into temporaries first: the coroutine's promise.
     assert.match(cpp, /co_await \[&\]\(\) -> bbl::js::Promise<double> \{/);
     return expectNodeOutput(t, "awaited-native", cpp, source, {
@@ -1635,10 +1633,6 @@ try { inner.return(undefined); } catch (error) { console.log(error === failure);
             "function* g(): Generator<number, void, number> { const x = yield 1; console.log(x); }\nconsole.log([...g()]);",
             "The value of a yield (what next(v) passes in) is not spelled yet.",
         ],
-        [
-            "async function* g(): AsyncGenerator<number> { yield 1; }\nconsole.log(typeof g);",
-            "An async generator function is not spelled yet.",
-        ],
     ] as const)
         assert.throws(
             () => compileIrSource(use, { fileName: "generator-refusals.ts" }),
@@ -1691,8 +1685,8 @@ test("a store to a library global's member that no stage consumed refuses at its
             "A store to the library's 'Math.random' is not spelled yet.",
         ],
         [
-            "globalThis.fetch = () => Promise.reject(new Error('x'));",
-            "A store to the library's 'globalThis.fetch' is not spelled yet.",
+            "JSON.parse = () => ({});",
+            "A store to the library's 'JSON.parse' is not spelled yet.",
         ],
     ] as const)
         assert.throws(
@@ -1722,7 +1716,7 @@ test("emission refuses what it does not spell at the IR node's site", () => {
         );
     refuses(
         `
-async function* wait(): AsyncGenerator<number> { yield 1; }
+function* wait(): Generator<number, number> { yield 1; return 2; }
 const value = Math.cbrt(8);
 const later = Date();
 `,
@@ -1732,12 +1726,12 @@ const later = Date();
     );
     refuses(
         `
-async function* wait(): AsyncGenerator<number> { yield 1; }
+function* wait(): Generator<number, number> { yield 1; return 2; }
 wait();
 `,
-        "An async generator function is not spelled yet.",
+        "A generator's return value (its done result's value) is not spelled yet.",
         2,
-        1,
+        63,
     );
 });
 
@@ -1947,25 +1941,18 @@ void asyncCheck(false, Promise.resolve("ok"));
     assert.match(cpp, /"co_await fallback"/);
     assert.match(cpp, /"co_await async-member"/);
 
-    // A real `await` inside an immediate lambda body still refuses at the await's line.
-    assert.throws(
-        () =>
-            compileIrSource(
-                `async function bad(p: Promise<number>): Promise<unknown> {
+    // A real `await` inside an object spread is hoisted before the spread lambda.
+    const spread = compileIrSource(
+        `async function spreadAwait(p: Promise<number>): Promise<unknown> {
     const base = { x: 1 };
     return { ...base, y: await p };
 }
-void bad(Promise.resolve(1));
+void spreadAwait(Promise.resolve(1));
 `,
-                { fileName: "await-in-spread.ts" },
-            ),
-        (error: unknown) =>
-            error instanceof CompileError &&
-            error.detail.includes(
-                "An await inside an expression spelled as a lambda",
-            ) &&
-            error.line === 3,
-    );
+        { fileName: "await-in-spread.ts" },
+    ).cpp;
+    assert.match(spread, /co_await bbl::ir::awaited\(/);
+    assert.doesNotMatch(spread, /\[&\]\([^)]*\)[^{]*\{[^}]*co_await /);
 });
 
 test("carries expression precedence cleanly into conditions, logical ops, and comparisons", (t) => {
@@ -2015,4 +2002,730 @@ console.log(check(2, 2, false, true));
     );
     assert.match(cpp, /if \(t3 == 1\.0\) t4 = 0;/);
     return expectNodeOutput(t, "precedence", cpp, source);
+});
+
+test("structural ReadonlyMap and ReadonlySet views dispatch methods as Node does", (t) => {
+    const source = `
+const backing = new Map<string, number[]>([["a", [1, 2]], ["b", [3]]]);
+const viewEntries = function* (): IterableIterator<[string, readonly number[]]> {
+    for (const [k, v] of backing) yield [k, Object.freeze([...v])];
+};
+const viewValues = function* (): IterableIterator<readonly number[]> {
+    for (const v of backing.values()) yield Object.freeze([...v]);
+};
+const mapView = Object.freeze({
+    get size() { return backing.size; },
+    get(key: string) {
+        const list = backing.get(key);
+        return list ? Object.freeze([...list]) : undefined;
+    },
+    has(key: string) { return backing.has(key); },
+    keys() { return backing.keys(); },
+    values: viewValues,
+    entries: viewEntries,
+    forEach(
+        cb: (value: readonly number[], key: string, map: ReadonlyMap<string, readonly number[]>) => void,
+        thisArg?: unknown,
+    ) {
+        for (const [k, v] of viewEntries()) cb.call(thisArg, v, k, mapView);
+    },
+    [Symbol.iterator]: viewEntries,
+}) as ReadonlyMap<string, readonly number[]>;
+
+class CustomSetView {
+    readonly #items: string[];
+    constructor(items: string[]) { this.#items = items; }
+    get size() { return this.#items.length; }
+    has(value: string) { return this.#items.includes(value); }
+    *keys(): SetIterator<string> { for (const x of this.#items) yield x; }
+    *values(): SetIterator<string> { for (const x of this.#items) yield x; }
+    *entries(): SetIterator<[string, string]> { for (const x of this.#items) yield [x, x]; }
+    forEach(cb: (value: string, key: string, set: ReadonlySet<string>) => void, thisArg?: unknown) {
+        for (const x of this.#items) cb.call(thisArg, x, x, this as unknown as ReadonlySet<string>);
+    }
+}
+
+const setView = new CustomSetView(["x", "y"]) as unknown as ReadonlySet<string>;
+console.log(
+    mapView.size,
+    mapView.has("a"),
+    mapView.has("z"),
+    mapView.get("a")?.join(","),
+    mapView.get("z"),
+    [...mapView.keys()].join("|"),
+    [...mapView.values()].map((v) => v.join("+")).join("|"),
+    [...mapView.entries()].map(([k, v]) => k + ":" + v.length).join("|"),
+    [...mapView].map(([k, v]) => k + "=" + v[0]).join("|"),
+);
+const log: string[] = [];
+const ctx = { tag: "ctx" };
+mapView.forEach(function (this: { tag: string }, v, k) {
+    log.push(this.tag + ":" + k + ":" + v.length);
+}, ctx);
+const real = new Map<string, number>([["m", 7]]);
+real.forEach(function (this: { tag: string }, v, k) {
+    log.push(this.tag + ":" + k + "=" + v);
+}, ctx);
+console.log(log.join(","));
+console.log(
+    setView.size,
+    setView.has("x"),
+    setView.has("w"),
+    [...setView.keys()].join(","),
+    [...setView.values()].join(","),
+    [...setView.entries()].map(([a, b]) => a + "/" + b).join(","),
+);
+const setLog: string[] = [];
+setView.forEach((v, k) => setLog.push(k + ":" + v));
+console.log(setLog.join(","));
+try {
+    const fn = backing.get;
+    fn.call({} as Map<string, number[]>, "a");
+    console.log("brand-missed");
+} catch (error) {
+    console.log("brand", (error as Error).name);
+}
+`;
+    const { cpp } = compileIrSource(source, {
+        fileName: "structural-collections.ts",
+    });
+    return expectNodeOutput(t, "structural-collections", cpp, source);
+});
+
+test("executes native WeakMap, 3-arg typed fill, cross-type/dynamic typed set, array length grow, optional-chain nullish coalescing, and unboxed Number predicates as Node does", (t) => {
+    const source = `
+class Counter {
+    value = 0;
+    add(n: number): number {
+        this.value += n;
+        return this.value;
+    }
+}
+const registry = new WeakMap<object, Counter>();
+const a = { tag: "a", data: new Float32Array(6) };
+const b = { tag: "b", data: new Float32Array(6) };
+function inc(owner: { tag: string; data: Float32Array }, delta: number): number {
+    let c = registry.get(owner);
+    if (!c) {
+        c = new Counter();
+        registry.set(owner, c);
+    }
+    return c.add(delta);
+}
+const src64 = new Float64Array([10, 20]);
+a.data.fill(3, 1, 5);
+a.data.set(src64, 2);
+const dynSrc = JSON.parse("[9, 8]") as number[];
+b.data.fill(1, -3);
+b.data.set(dynSrc, 1);
+
+const growable: number[] = [1, 2];
+growable.length = 4;
+growable[2] = 30;
+growable[3] = 40;
+const sparse: (number | undefined)[] = [1, undefined];
+sparse.length = 4;
+const shrinkable: number[] = [1, 2, 3, 4];
+shrinkable.length = 2;
+
+function pickOptional(flag: boolean): number[] | null {
+    return flag ? [4, 5, 6] : null;
+}
+const optA = pickOptional(true) ?? undefined;
+const optB = pickOptional(false) ?? undefined;
+
+const nums: number[] = [0, 3.5, 42, Number.NaN, Number.POSITIVE_INFINITY];
+const checks = nums.map((x) => [
+    Number.isFinite(x),
+    Number.isNaN(x),
+    Number.isInteger(x),
+    Number.isSafeInteger(x),
+    Boolean(x),
+    Number(x) === x,
+].join(","));
+
+console.log(
+    inc(a, 2),
+    inc(a, 5),
+    registry.has(a),
+    registry.has(b),
+    registry.delete(a),
+    registry.has(a),
+    a.data[0], a.data[1], a.data[2], a.data[3], a.data[4], a.data[5],
+    b.data[0], b.data[1], b.data[2], b.data[3], b.data[4], b.data[5],
+    growable.length, growable[0], growable[2], growable[3],
+    sparse.length, sparse[3] === undefined,
+    shrinkable.length, shrinkable[1],
+    optA?.length, optB?.length,
+    checks.join("|"),
+);
+`;
+    const { cpp } = compileIrSource(source, {
+        fileName: "native-debox-parity.ts",
+    });
+    assert.match(cpp, /bbl::js::WeakMap</);
+    assert.match(cpp, /bbl::ir::native_weak_map_/);
+    assert.match(cpp, /bbl::ir::native_typed_fill\(/);
+    assert.match(cpp, /bbl::ir::native_typed_set\(/);
+    assert.match(cpp, /bbl::js::array_set_length\(/);
+    assert.doesNotMatch(cpp, /bbl::ir::number_is_finite\(bbl::ir::box\(/);
+    return expectNodeOutput(t, "native-debox-parity", cpp, source);
+});
+
+test("closed-set polymorphic interface dispatch matches Node across classes, capturing closures, and this-reading literals", (t) => {
+    const source = `interface SimState {
+    xs: Float32Array;
+    label: string;
+}
+interface Driver {
+    step(state: SimState, dt: number): number;
+}
+class RealDriver implements Driver {
+    accum = 0;
+    step(state: SimState, dt: number): number {
+        this.accum += dt;
+        state.xs[0] = (state.xs[0] ?? 0) + this.accum;
+        return this.accum;
+    }
+}
+const flatDriver: Driver = {
+    step(state: SimState, dt: number): number {
+        state.xs[1] = (state.xs[1] ?? 0) + dt * 2;
+        return dt * 2;
+    },
+};
+let spyHits = 0;
+const spyDriver: Driver = {
+    step(state: SimState, dt: number): number {
+        spyHits += 1;
+        state.xs[0] = (state.xs[0] ?? 0) + dt * spyHits;
+        return spyHits;
+    },
+};
+const selfDriver = {
+    factor: 3,
+    step(state: SimState, dt: number): number {
+        state.xs[1] = (state.xs[1] ?? 0) + dt * this.factor;
+        return this.factor;
+    },
+};
+function runStep(drivers: Driver[], state: SimState, dt: number): number {
+    let sum = 0;
+    for (const driver of drivers) sum += driver.step(state, dt);
+    return sum;
+}
+const state: SimState = { xs: new Float32Array(2), label: "ok" };
+const drivers: Driver[] = [new RealDriver(), flatDriver, spyDriver, selfDriver];
+const r1 = runStep(drivers, state, 1.5);
+const r2 = runStep(drivers, state, 2.0);
+console.log(r1, r2, state.xs[0], state.xs[1], state.label, spyHits);
+`;
+    const { cpp } = compileIrSource(source, {
+        fileName: "closed-interface-dispatch.ts",
+    });
+    assert.match(cpp, /bbl::ir::calls_method\(/);
+    assert.match(cpp, /bbl::ir::calls_tagged_closure</);
+    assert.doesNotMatch(cpp, /bbl::ir::call_method\(/);
+    return expectNodeOutput(t, "closed-interface-dispatch", cpp, source);
+});
+
+test("keeps native dictionaries native through Object.keys and Object.entries and matches Node", (t) => {
+    const source = `interface Entry {
+    tag: string;
+    score: number;
+}
+const scores: Record<string, number> = {};
+scores["b"] = 20;
+scores["2"] = 2;
+scores["a"] = 10;
+scores["0"] = 0;
+
+const keys = Object.keys(scores);
+const keyList: string[] = [];
+for (const k of keys) keyList.push(k);
+
+const entrySum: string[] = [];
+for (const [k, v] of Object.entries(scores)) entrySum.push(k + "=" + v);
+
+const dynamicEntries = Object.entries(scores);
+
+const items: Record<string, Entry> = {};
+items["beta"] = { tag: "B", score: 5 };
+items["1"] = { tag: "ONE", score: 1 };
+items["alpha"] = { tag: "A", score: 3 };
+const itemKeys = Object.keys(items);
+const itemSummary: string[] = [];
+for (const [k, v] of Object.entries(items)) {
+    v.score += 1;
+    itemSummary.push(k + ":" + v.tag + ":" + v.score);
+}
+
+console.log(
+    keyList.join(","),
+    entrySum.join(","),
+    dynamicEntries.length,
+    dynamicEntries[0]?.[0],
+    dynamicEntries[0]?.[1],
+    itemKeys.join(","),
+    itemSummary.join(","),
+    items["alpha"]?.score,
+);
+`;
+    const { cpp } = compileIrSource(source, {
+        fileName: "native-dictionary-keys-entries.ts",
+    });
+    assert.match(cpp, /bbl::js::Dictionary<std::string, double>/);
+    assert.match(cpp, /bbl::js::Dictionary<std::string, bbl::js::Ref<native_/);
+    assert.match(cpp, /bbl::ir::record_keys\(/);
+    assert.match(cpp, /bbl::ir::record_native_entries\(/);
+    assert.match(cpp, /bbl::ir::record_entries\(/);
+    assert.doesNotMatch(cpp, /bbl::ir::object_keys\(/);
+    assert.doesNotMatch(cpp, /bbl::ir::object_entries\(/);
+    return expectNodeOutput(t, "native-dictionary-keys-entries", cpp, source);
+});
+
+test("holds sets of native values natively with forEach, values(), and non-array iterables", (t) => {
+    const source = `interface Node {
+    id: number;
+    label: string;
+}
+const n1: Node = { id: 1, label: "one" };
+const n2: Node = { id: 2, label: "two" };
+const n3: Node = { id: 3, label: "three" };
+
+const nodeSet = new Set<Node>();
+nodeSet.add(n1);
+nodeSet.add(n2);
+nodeSet.add(n1);
+const copiedNodes = new Set(nodeSet);
+copiedNodes.add(n3);
+
+const viaForEach: string[] = [];
+copiedNodes.forEach((v, k) => {
+    viaForEach.push((v === k ? "same:" : "diff:") + v.id + ":" + v.label);
+});
+
+const viaValues: number[] = [];
+for (const v of copiedNodes.values()) viaValues.push(v.id);
+const spreadValues = [...copiedNodes.values()];
+
+const byName = new Map<string, Node>();
+byName.set("first", n1);
+byName.set("second", n3);
+const fromMapValues = new Set(byName.values());
+const fromMapKeys = new Set(byName.keys());
+
+const typed = new Float32Array([3, 1, 3, 2]);
+const fromTyped = new Set(typed);
+const fromString = new Set("abca");
+
+function* genNums(): Generator<number> {
+    yield 10;
+    yield 20;
+    yield 10;
+}
+const fromGen = new Set(genNums());
+const iter = fromGen.values();
+const firstGen = iter.next();
+const secondGen = iter.next();
+const thirdGen = iter.next();
+
+const flags = new Set<boolean>([true, false, true]);
+
+console.log(
+    nodeSet.size,
+    copiedNodes.has(n2),
+    copiedNodes.delete(n2),
+    copiedNodes.has(n2),
+    viaForEach.join("|"),
+    viaValues.join(","),
+    spreadValues.length,
+    fromMapValues.size,
+    fromMapValues.has(n1),
+    fromMapValues.has(n2),
+    [...fromMapKeys].join(","),
+    [...fromTyped].join(","),
+    [...fromString].join(","),
+    firstGen.value,
+    secondGen.value,
+    thirdGen.done,
+    flags.size,
+    flags.has(false),
+);
+`;
+    const { cpp } = compileIrSource(source, {
+        fileName: "native-sets-extended.ts",
+    });
+    assert.match(cpp, /bbl::js::Set<bbl::js::Ref<native_/);
+    assert.match(cpp, /bbl::js::Set<double>/);
+    assert.match(cpp, /bbl::js::Set<std::string>/);
+    assert.match(cpp, /bbl::js::Set<bool>/);
+    assert.match(cpp, /bbl::ir::native_set_for_each\(/);
+    assert.match(cpp, /bbl::ir::native_set_from_range</);
+    assert.match(cpp, /bbl::ir::native_set_from_projected</);
+    assert.match(cpp, /bbl::ir::native_set_from_iterable</);
+    assert.match(cpp, /bbl::ir::native_set_values_iterator\(/);
+    return expectNodeOutput(t, "native-sets-extended", cpp, source);
+});
+
+test("holds tuples of native objects natively and spreads native tuples into program calls", (t) => {
+    const source = `interface Point {
+    x: number;
+    y: number;
+}
+interface Tag {
+    label: string;
+}
+class Accum {
+    total = 0;
+    add(p: Point, scale: number, tag: Tag): string {
+        this.total += (p.x + p.y) * scale;
+        return tag.label + ":" + this.total;
+    }
+}
+let makeCount = 0;
+function makePair(x: number, y: number, label: string): [Point, Tag] {
+    makeCount += 1;
+    return [{ x, y }, { label }];
+}
+function combine(prefix: string, p: Point, tag: Tag, extra = 10): string {
+    return prefix + ":" + tag.label + "(" + (p.x + p.y + extra) + ")";
+}
+function sum4(a: number, b: number, c: number, d: number): number {
+    return a * 1000 + b * 100 + c * 10 + d;
+}
+
+const p1: Point = { x: 2, y: 3 };
+const t1: Tag = { label: "alpha" };
+const tuple: [Point, number, Tag] = [p1, 4, t1];
+const acc = new Accum();
+const r1 = acc.add(...tuple);
+const r2 = combine("pre", ...makePair(5, 7, "beta"));
+const r3 = combine("with", ...makePair(1, 2, "gamma"), 20);
+const vec: [number, number, number, number] = [1, 2, 3, 4];
+const closure = (a: number, b: number, c: number, d: number): number =>
+    a + b * 2 + c * 3 + d * 4;
+console.log(
+    tuple[0].x,
+    tuple[1],
+    tuple[2].label,
+    r1,
+    r2,
+    r3,
+    makeCount,
+    sum4(...vec),
+    closure(...vec),
+);
+`;
+    const { cpp } = compileIrSource(source, {
+        fileName: "native-object-tuples-and-spreads.ts",
+    });
+    assert.doesNotMatch(cpp, /bbl::ir::append_spread\(/);
+    assert.doesNotMatch(cpp, /bbl::ir::make_array\(/);
+    assert.match(cpp, /bbl::js::Ref<native_/);
+    return expectNodeOutput(t, "native-object-tuples-and-spreads", cpp, source);
+});
+
+test("holds parsed JSON data as a native bbl::js::JsonValue and matches Node", (t) => {
+    const source = `const raw = '{"title":"glade","count":3,"active":true,"empty":null,"items":[{"name":"oak","w":2},{"name":"pine","w":5}]}';
+const doc = JSON.parse(raw);
+const keys = Object.keys(doc);
+let total = 0;
+const names: string[] = [];
+for (const item of doc.items) {
+    total += item.w;
+    names.push(item.name);
+}
+const pairs: string[] = [];
+for (const [k, v] of Object.entries(doc)) {
+    if (typeof v !== "object") pairs.push(k + "=" + v);
+}
+const forInKeys: string[] = [];
+for (const k in doc) forInKeys.push(k);
+
+doc.count = 4;
+doc.added = "yes";
+delete doc.empty;
+
+console.log(
+    doc.title,
+    doc.count,
+    doc.active === true,
+    doc.empty === undefined,
+    "title" in doc,
+    "empty" in doc,
+    Array.isArray(doc.items),
+    Array.isArray(doc),
+    doc.items.length,
+    total,
+    names.join(","),
+    keys.join(","),
+    pairs.join(","),
+    forInKeys.join(","),
+    JSON.stringify(doc),
+);
+`;
+    const { cpp } = compileIrSource(source, {
+        fileName: "native-json-value.ts",
+    });
+    assert.match(cpp, /bbl::js::JsonValue/);
+    assert.match(cpp, /bbl::js::json_parse\(/);
+    assert.match(cpp, /bbl::ir::json_stringify_native\(/);
+    assert.match(cpp, /bbl::ir::json_keys\(/);
+    assert.match(cpp, /bbl::ir::json_native_entries\(/);
+    assert.doesNotMatch(cpp, /bbl::ir::json_parse\(/);
+    return expectNodeOutput(t, "native-json-value", cpp, source);
+});
+
+test("keeps held async promises native as bbl::js::Promise<T> and matches Node", (t) => {
+    const source = `interface Item {
+    id: number;
+    tag: string;
+}
+async function makeItem(n: number): Promise<Item> {
+    return { id: n, tag: "v" + n };
+}
+async function loadNum(n: number): Promise<number> {
+    return n * 3;
+}
+function startItem(n: number): Promise<Item> {
+    return makeItem(n);
+}
+async function readItem(q: Promise<Item>): Promise<number> {
+    const item = await q;
+    return item.id;
+}
+async function main(): Promise<void> {
+    const p1 = makeItem(7);
+    const first = await p1;
+    const ps: Promise<Item>[] = [makeItem(1), startItem(2)];
+    let sum = first.id;
+    for (const p of ps) sum += (await p).id;
+    const holder = { pending: makeItem(4) };
+    sum += (await holder.pending).id;
+    sum += await readItem(makeItem(5));
+    let opt: Promise<number> | null = null;
+    if (sum > 0) opt = loadNum(6);
+    if (opt !== null) sum += await opt;
+    console.log(first.tag, sum);
+}
+void main();
+`;
+    const { cpp } = compileIrSource(source, {
+        fileName: "native-held-promises.ts",
+    });
+    assert.match(cpp, /bbl::js::Promise<bbl::js::Ref<native_/);
+    assert.match(cpp, /bbl::js::Promise<double>/);
+    assert.doesNotMatch(cpp, /bbl::ir::promise_object\(f[0-4]_/);
+    assert.doesNotMatch(cpp, /bbl::ir::awaited\(/);
+    return expectNodeOutput(t, "native-held-promises", cpp, source, {
+        settled: true,
+    });
+});
+
+test("keeps closures given to scheduler callbacks native and executes them", (t) => {
+    const source = `const state = { total: 0 };
+queueMicrotask(() => {
+    state.total += 10;
+});
+const bump = (): void => {
+    state.total += 100;
+    console.log(state.total);
+};
+setTimeout(() => {
+    state.total += 1;
+}, 0);
+setTimeout(bump, 0);
+`;
+    const { cpp } = compileIrSource(source, {
+        fileName: "native-scheduler-closures.ts",
+    });
+    assert.match(cpp, /bbl::ir::queue_microtask_callback\(/);
+    assert.match(cpp, /bbl::ir::set_timer_callback\(/);
+    assert.doesNotMatch(cpp, /bbl::ir::Function\(/);
+    return t.test(
+        "generated C++ runs native scheduler callbacks",
+        { skip: !native },
+        () => {
+            runGeneratedProgram(
+                native!,
+                "ir-emit/native-scheduler-closures",
+                cpp,
+                {
+                    expectedOutput: "111\n",
+                    flags: OBSERVE_CONSOLE_FLAGS,
+                },
+            );
+        },
+    );
+});
+
+test("holds unions of primitives and of native kinds as native std::variant and matches Node", (t) => {
+    const source = `function describe(v: number | string | boolean): string {
+    if (typeof v === "number") return "n:" + (v * 2);
+    if (typeof v === "string") return "s:" + v.toUpperCase();
+    return v ? "yes" : "no";
+}
+
+class Circle {
+    readonly kind = "circle";
+    radius: number;
+    constructor(r: number) {
+        this.radius = r;
+    }
+}
+class Rect {
+    readonly kind = "rect";
+    w: number;
+    h: number;
+    constructor(w: number, h: number) {
+        this.w = w;
+        this.h = h;
+    }
+}
+function area(s: Circle | Rect): number {
+    if ("radius" in s) return 3 * s.radius * s.radius;
+    return s.w * s.h;
+}
+
+interface Node {
+    value: number;
+}
+function sumMixed(x: Node | number[] | number): number {
+    if (typeof x === "number") return x;
+    if (Array.isArray(x)) {
+        let total = 0;
+        for (const n of x) total += n;
+        return total;
+    }
+    return x.value;
+}
+
+const vals: (number | string)[] = [10, "hi", 20];
+let primOut = "";
+for (const v of vals) primOut += describe(v) + "|";
+
+let opt: number | string | null = null;
+const wasNull = opt === null;
+opt = 7;
+const eq7 = opt === 7;
+opt = "ok";
+const eqOk = opt === "ok";
+
+const s1: Circle | Rect = new Circle(2);
+const s2: Circle | Rect = new Rect(3, 5);
+const kinds = s1.kind + "," + s2.kind;
+
+const m1: Node | number[] | number = { value: 11 };
+const m2: Node | number[] | number = [1, 2, 3];
+const m3: Node | number[] | number = 4;
+
+console.log(
+    primOut,
+    describe(true),
+    describe(false),
+    wasNull,
+    eq7,
+    eqOk,
+    kinds,
+    area(s1),
+    area(s2),
+    sumMixed(m1),
+    sumMixed(m2),
+    sumMixed(m3),
+);
+`;
+    const { cpp } = compileIrSource(source, {
+        fileName: "native-tagged-variants.ts",
+    });
+    assert.match(cpp, /std::variant<bool, double, std::string>/);
+    assert.match(
+        cpp,
+        /std::variant<bbl::js::Ref<native_\d+>, bbl::js::Ref<native_\d+>>/,
+    );
+    assert.match(cpp, /bbl::ir::variant_type_of\(/);
+    assert.match(cpp, /bbl::ir::variant_is_array\(/);
+    assert.doesNotMatch(cpp, /bbl::ir::make_object\(/);
+    return expectNodeOutput(t, "native-tagged-variants", cpp, source);
+});
+
+test("cached root shapes, indexed transitions, flat shared lookup, and dictionary read/integer caches match Node", async (t) => {
+    const source = `
+class Base {
+    baseTag: number;
+    constructor(t: number) { this.baseTag = t; }
+}
+class Child extends Base {
+    label: string;
+    constructor(t: number, l: string) {
+        super(t);
+        this.label = l;
+    }
+}
+
+// High-fanout transitions from root (> 8 distinct first keys).
+let fanoutSum = 0;
+for (let k = 0; k < 20; k++) {
+    const o: Record<string, unknown> = {};
+    const key = "k" + k;
+    o[key] = k + 1;
+    fanoutSum += Number(o[key]);
+}
+
+// Large shared shape (>= 8 properties) hit repeatedly by dynamic key lookup.
+const table: Record<string, number> = {
+    a0: 1, a1: 2, a2: 3, a3: 4, a4: 5, a5: 6, a6: 7, a7: 8, a8: 9, a9: 10,
+};
+let tableSum = 0;
+for (let i = 0; i < 10; i++) tableSum += table["a" + i] ?? 0;
+
+// Dictionary object: delete shifts slots -> read IC must invalidate on version bump.
+function readTarget(obj: Record<string, unknown>): unknown {
+    return obj.target;
+}
+const dict: Record<string, unknown> = { a: 1, b: 2, target: 42, c: 3 };
+const beforeDelete = readTarget(dict);
+delete dict.a;
+const afterDelete = readTarget(dict);
+const afterDelete2 = readTarget(dict);
+delete dict.target;
+const afterDeleteTarget = readTarget(dict);
+
+// Integer-keyed dictionary object (> 64 keys -> dictionary mode) with delete and re-insert.
+const intDict: Record<number, number> = {};
+for (let i = 0; i < 80; i++) intDict[i] = i * 3;
+const hit50 = intDict[50];
+const miss999 = intDict[999];
+delete intDict[25];
+const afterDel25 = intDict[25];
+const afterDel70 = intDict[70];
+intDict[25] = 777;
+const reinserted25 = intDict[25];
+
+// Repeated class instances reusing cached Class::root_shape.
+let instSum = 0;
+for (let i = 0; i < 5; i++) {
+    const c = new Child(i, "x" + i);
+    instSum += c.baseTag + c.label.length;
+}
+
+console.log(
+    fanoutSum,
+    tableSum,
+    beforeDelete,
+    afterDelete,
+    afterDelete2,
+    afterDeleteTarget,
+    hit50,
+    miss999,
+    afterDel25,
+    afterDel70,
+    reinserted25,
+    instSum,
+);
+`;
+    const { cpp } = compileIrSource(source, {
+        fileName: "shape-runtime-caching.ts",
+    });
+    return expectNodeOutput(t, "shape-runtime-caching", cpp, source);
 });

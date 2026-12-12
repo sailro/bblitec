@@ -394,7 +394,9 @@ inline void bind_stage_textures(SDL_GPURenderPass* pass, const PinnedStageSlots&
 template <typename Resolve>
 inline void bind_stage_textures(SDL_GPURenderPass* pass, const PinnedStageSlots& slots,
                                 bool fragment, const char* what, Resolve resolve) {
-    StageTextureBindingScratch scratch;
+    // Reuse capacity across draws on the render thread instead of heap-allocating
+    // binding vectors per stage per draw.
+    static thread_local StageTextureBindingScratch scratch;
     bind_stage_textures(pass, slots, fragment, what, scratch, resolve, resolve);
 }
 
@@ -806,6 +808,7 @@ public:
 
     // The queue's `submit(commandBuffers)` stays visible beside the batch's own.
     using SdlGpuWriteDevice::submit;
+    std::size_t pending_bytes() const noexcept { return bytes_size_; }
     void submit() {
         if (uploads_.empty() && texture_uploads_.empty())
             return;

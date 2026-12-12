@@ -63,14 +63,17 @@ struct CopyExternalImageDestination {
     js::Nullable<bool> premultiplied_alpha;
 };
 /**
- * The `RequestInit` the pin passes: `{ headers, signal, credentials }`, its headers a Headers
- * object. The native transport keeps no ambient credentials (no cookie jar or HTTP
+ * The `RequestInit` the pin and runtime pass: `{ signal, headers, credentials, method, body,
+ * keepalive }`. The native transport keeps no ambient credentials (no cookie jar or HTTP
  * authentication cache), so every credentials mode sends what `"omit"` sends.
  */
 struct RequestInit {
     js::AbortSignal signal;
     js::Nullable<pal::HttpHeaders> headers{};
     js::Nullable<std::string> credentials{};
+    js::Nullable<std::string> method{};
+    js::Nullable<std::string> body{};
+    bool keepalive = false;
 };
 
 /** `init.signal`: absent when the request set none. */

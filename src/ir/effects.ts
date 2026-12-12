@@ -230,19 +230,57 @@ export function readsNoState(expression: IrExpression): boolean {
 }
 
 /**
- * Whether evaluating the expression may write state: a call, an
- * assignment, a construction; and, where `reads` (the program defines
- * accessors, `definesAccessors`), a property or element read.
+ * Which property/element reads may run a getter: `false` (none), `true` (any),
+ * or the exact set of accessor property names defined in the program (`accessorNames`).
  */
-export function hasEffects(expression: IrExpression, reads: boolean): boolean {
+export type AccessorReads = boolean | ReadonlySet<string>;
+
+/**
+ * Whether evaluating the expression may write state: a call, an
+ * assignment, a construction; and, where `reads` names accessors
+ * (`definesAccessors` / `accessorNames`), a property or element read
+ * that may invoke one (unless `isPlainRead` certifies the receiver is a
+ * plain data object with no getters).
+ */
+export function hasEffects(
+    expression: IrExpression,
+    reads: AccessorReads,
+    isPlainRead?: (property: IrExpression & { kind: "property" }) => boolean,
+): boolean {
     let effects = false;
     walker((value) => {
+        if (effects) return;
         if (
-            (EFFECT_KINDS.has(value.kind) &&
-                !pureStringCall(value) &&
-                !pureNumberCall(value)) ||
-            (reads &&
-                ["property", "element", "super-property"].includes(value.kind))
+            EFFECT_KINDS.has(value.kind) &&
+            !pureStringCall(value) &&
+            !pureNumberCall(value)
+        ) {
+            effects = true;
+            return;
+        }
+        if (reads === false) return;
+        if (reads === true) {
+            if (
+                value.kind === "super-property" ||
+                value.kind === "element" ||
+                (value.kind === "property" && !isPlainRead?.(value))
+            )
+                effects = true;
+            return;
+        }
+        if (reads.size === 0) return;
+        if (
+            (value.kind === "property" &&
+                reads.has(value.name) &&
+                !isPlainRead?.(value)) ||
+            value.kind === "super-property" ||
+            (value.kind === "element" &&
+                !(
+                    value.index.kind === "constant" &&
+                    (typeof value.index.value === "number" ||
+                        typeof value.index.value === "string") &&
+                    !reads.has(String(value.index.value))
+                ))
         )
             effects = true;
     }).expression(expression);

@@ -410,6 +410,11 @@ PerformanceClockState& performance_clock_state() {
 
 } // namespace
 
+double performance_origin_milliseconds() {
+    static const double origin = monotonic_milliseconds();
+    return origin;
+}
+
 double performance_milliseconds() {
     require_runtime_execution("a clock read");
 #if BBLITE_WORKERS
@@ -419,7 +424,12 @@ double performance_milliseconds() {
             return *time;
 #endif
     auto& state = performance_clock_state();
-    return state.fixed ? state.milliseconds : monotonic_milliseconds();
+    if (state.fixed)
+        return state.milliseconds;
+    // Sequence origin initialization strictly before reading `now` so the first call never
+    // returns a negative delta under unspecified binary-operand evaluation order.
+    const double origin = performance_origin_milliseconds();
+    return std::max(0.0, monotonic_milliseconds() - origin);
 }
 
 namespace {

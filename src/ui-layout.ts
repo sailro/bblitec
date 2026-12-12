@@ -23,7 +23,7 @@ const lengthUnits = [
 ];
 const length = uiCssLength(lengthUnits, "+");
 const signedLength = uiCssLength(lengthUnits, "+-");
-const basis = `(?:auto|${length})`;
+const basis = `(?:auto|${length}|${uiResolvedLength})`;
 const direction = "(?:row|row-reverse|column|column-reverse)";
 const wrap = "(?:nowrap|wrap|wrap-reverse)";
 const ratio = String.raw`${uiCssMagnitude}(?:\s*/\s*${uiCssMagnitude})?`;
@@ -94,7 +94,7 @@ const layoutValues: ReadonlyMap<string, RegExp> = new Map([
     ],
     ...["row-gap", "column-gap"].map((property): [string, RegExp] => [
         property,
-        new RegExp(`^${length}$`),
+        new RegExp(`^(?:${length}|${uiResolvedLength})$`),
     ]),
     // A negative padding from math is clamped to zero, as CSS clamps it.
     ...["padding-top", "padding-right", "padding-bottom", "padding-left"].map(

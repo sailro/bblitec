@@ -53,6 +53,17 @@ test("the web platform seam runs fetch, image decoding and timers over the nativ
             );
             return;
         }
+        if (request.url === "/submit") {
+            const chunks: Buffer[] = [];
+            request.on("data", (chunk: Buffer) => chunks.push(chunk));
+            request.on("end", () => {
+                response.writeHead(200, { "content-type": "text/plain" });
+                response.end(
+                    `${request.method ?? "none"} ${request.headers["content-type"] ?? "none"} ${Buffer.concat(chunks).toString("utf8")}`,
+                );
+            });
+            return;
+        }
         if (request.url === "/moved") {
             response.writeHead(302, { location: "/stream" });
             response.end();
@@ -81,9 +92,11 @@ test("the web platform seam runs fetch, image decoding and timers over the nativ
     writeFileSync(packaged, packagedBytes);
     runNativeFixtureCompiler(tools, [
         "/DBBLITE_WORKERS=1",
+        "/DBBLITE_WEB_OBJECTS=1",
         "/DBBLITE_HAS_IMAGE_DECODER=1",
         "/DBBLITE_HAS_WEBP_DECODER=1",
         resolve("test/fixtures/web-platform-check.cpp"),
+        "native/src/js_gc.cpp",
         "native/src/pal_web_platform.cpp",
         "native/src/pal_http.cpp",
         "native/src/pal_image.cpp",
@@ -193,6 +206,9 @@ test("the web platform seam runs fetch, image decoding and timers over the nativ
         ...headerLines,
         // A forbidden request header is dropped.
         "echo bytes=1-2 yes none",
+        'post POST application/json {"ok":true}',
+        'ir-post POST application/json {"from":"ir"}',
+        "ir-init-refused mode=1 cache=1 redirect=1",
         ...rangeLines,
         "bitmap 1 3x2",
         "copy 1 0 12 2 3x2",

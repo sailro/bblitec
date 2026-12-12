@@ -178,6 +178,12 @@ void release(GpuState& state) {
         SDL_ReleaseGPUGraphicsPipeline(state.device, state.pick_detailed_pipeline);
         state.pick_detailed_pipeline = nullptr;
     }
+#if BBLITE_GPU_INSTANCING
+    if (state.pick_thin_detailed_pipeline) {
+        SDL_ReleaseGPUGraphicsPipeline(state.device, state.pick_thin_detailed_pipeline);
+        state.pick_thin_detailed_pipeline = nullptr;
+    }
+#endif
 #endif
 #if BBLITE_DEFORM_PICKING
     for (auto& modes : state.pick_deform_programs) {
@@ -189,10 +195,12 @@ void release(GpuState& state) {
     }
 #endif
 #if BBLITE_VAT_PICKING
-    for (auto& program : state.pick_vat_programs) {
-        if (program.pipeline)
-            SDL_ReleaseGPUGraphicsPipeline(state.device, program.pipeline);
-        program.pipeline = nullptr;
+    for (auto& modes : state.pick_vat_programs) {
+        for (auto& program : modes) {
+            if (program.pipeline)
+                SDL_ReleaseGPUGraphicsPipeline(state.device, program.pipeline);
+            program.pipeline = nullptr;
+        }
     }
 #endif
 #if BBLITE_PICK_DISCARD
@@ -401,11 +409,204 @@ void release(GpuState& state) {
         }
     }
     state.shader_task_pipelines.clear();
+    state.shader_variant_loaded.reset();
+    state.shader_variant_count = 0;
+    state.shader_shadow_variants_reachable.clear();
+    state.shader_base_vertex_buffers.clear();
+    state.shader_base_attributes.clear();
+    state.shader_materials_enabled = false;
+    state.shader_task_pipelines_enabled = false;
     state.depth_only_fragment_shader.reset();
 #if BBLITE_LOCAL_CUBEMAP
     state.local_cubemaps.clear();
 #endif
     state.release();
+}
+
+void ensure_shader_variant(GpuState& state, std::uint32_t variant) {
+    if (!state.shader_materials_enabled || variant >= state.shader_variant_count)
+        return;
+    if (state.shader_variant_loaded[variant].load(std::memory_order_acquire))
+        return;
+    std::lock_guard lock(*state.shader_variant_mutex);
+    if (state.shader_variant_loaded[variant].load(std::memory_order_relaxed))
+        return;
+    const upstream::ShaderVariantInfo& info = upstream::shader_variant_info(variant);
+    if (!info.draw_reachable) {
+        state.shader_variant_loaded[variant].store(1, std::memory_order_release);
+        return;
+    }
+    const std::string vertex_name = std::string(info.name) + ".vert";
+    const std::string fragment_name = std::string(info.name) + ".frag";
+    PinnedStage vertex_stage =
+        load_pinned_stage(state.device, vertex_name, SDL_GPU_SHADERSTAGE_VERTEX);
+    PinnedStage fragment_stage =
+        load_pinned_stage(state.device, fragment_name, SDL_GPU_SHADERSTAGE_FRAGMENT);
+    OwnedSdlShader variant_vertex_shader = std::move(vertex_stage.shader);
+    OwnedSdlShader variant_fragment_shader_owner = std::move(fragment_stage.shader);
+    SDL_GPUShader* variant_fragment_shader = variant_fragment_shader_owner.get();
+    state.shader_vertex_slots[variant] = std::move(vertex_stage.slots);
+    state.shader_fragment_slots[variant] = std::move(fragment_stage.slots);
+    const auto texture_slots = [&](const PinnedStageSlots& stage) {
+        const auto declared_slots = [&](const std::vector<std::string>& names) {
+            std::vector<std::size_t> slots;
+            slots.reserve(names.size());
+            for (const auto& name : names) {
+                const auto found =
+                    std::find_if(info.samplers.begin(), info.samplers.end(),
+                                 [&](const char* candidate) { return name == candidate; });
+                slots.push_back(found == info.samplers.end()
+                                    ? std::numeric_limits<std::size_t>::max()
+                                    : static_cast<std::size_t>(found - info.samplers.begin()));
+            }
+            return slots;
+        };
+        const auto declared_storage_slots = [&](const std::vector<std::string>& names) {
+            std::vector<std::size_t> slots;
+            slots.reserve(names.size());
+            for (const auto& name : names) {
+                const auto found =
+                    std::find_if(info.storage_buffers.begin(), info.storage_buffers.end(),
+                                 [&](const upstream::ShaderStorageBufferInfo& candidate) {
+                                     return name == candidate.name;
+                                 });
+                slots.push_back(
+                    found == info.storage_buffers.end()
+                        ? std::numeric_limits<std::size_t>::max()
+                        : static_cast<std::size_t>(found - info.storage_buffers.begin()));
+            }
+            return slots;
+        };
+        return ShaderStageTextureSlots{declared_slots(stage.textures),
+                                       declared_slots(stage.storage_textures),
+                                       declared_storage_slots(stage.storage)};
+    };
+    state.shader_vertex_texture_slots[variant] = texture_slots(state.shader_vertex_slots[variant]);
+    state.shader_fragment_texture_slots[variant] =
+        texture_slots(state.shader_fragment_slots[variant]);
+
+    if (variant_vertex_shader) {
+        SDL_GPUColorTargetDescription shader_target = state.shader_base_color_target;
+        if (info.blend) {
+            shader_target.blend_state = blend_state_from(*info.blend);
+        } else if (info.alpha_blending) {
+            shader_target.blend_state = blend_state_from(
+                info.additive_blending ? shader_additive_blend : transparent_blend);
+        }
+        SDL_GPUGraphicsPipelineCreateInfo shader_pipeline_info = state.shader_base_pipeline_info;
+        shader_pipeline_info.vertex_input_state.vertex_buffer_descriptions =
+            state.shader_base_vertex_buffers.data();
+        shader_pipeline_info.vertex_input_state.num_vertex_buffers =
+            static_cast<Uint32>(state.shader_base_vertex_buffers.size());
+        shader_pipeline_info.vertex_input_state.vertex_attributes =
+            state.shader_base_attributes.data();
+        shader_pipeline_info.vertex_input_state.num_vertex_attributes =
+            static_cast<Uint32>(state.shader_base_attributes.size());
+        shader_pipeline_info.vertex_shader = variant_vertex_shader.get();
+        shader_pipeline_info.fragment_shader = variant_fragment_shader;
+        shader_pipeline_info.rasterizer_state.cull_mode =
+            info.back_face_culling ? SDL_GPU_CULLMODE_BACK : SDL_GPU_CULLMODE_NONE;
+        shader_pipeline_info.primitive_type = info.topology == upstream::ShaderTopology::line_list
+                                                  ? SDL_GPU_PRIMITIVETYPE_LINELIST
+                                                  : SDL_GPU_PRIMITIVETYPE_TRIANGLELIST;
+        if (!info.depth_write) {
+            shader_pipeline_info.depth_stencil_state.enable_depth_write = false;
+        }
+        if (info.depth_compare) {
+            shader_pipeline_info.depth_stencil_state.compare_op =
+                gpu_depth_compare(*info.depth_compare);
+        }
+        shader_pipeline_info.rasterizer_state.enable_depth_bias =
+            info.depth_bias != 0 || info.depth_bias_slope_scale != 0.0f;
+        shader_pipeline_info.rasterizer_state.depth_bias_constant_factor =
+            static_cast<float>(info.depth_bias);
+        shader_pipeline_info.rasterizer_state.depth_bias_slope_factor = info.depth_bias_slope_scale;
+        shader_pipeline_info.target_info.color_target_descriptions = &shader_target;
+#if BBLITE_GPU_INSTANCE_COLORS
+        std::vector<SDL_GPUVertexBufferDescription> color_vertex_buffers;
+        std::vector<SDL_GPUVertexAttribute> color_attributes;
+        if (info.instance_colors) {
+            color_vertex_buffers = state.shader_base_vertex_buffers;
+            color_vertex_buffers.push_back(SDL_GPUVertexBufferDescription{
+                2, sizeof(std::array<float, 4>), SDL_GPU_VERTEXINPUTRATE_INSTANCE, 0});
+            color_attributes = state.shader_base_attributes;
+            color_attributes.push_back(SDL_GPUVertexAttribute{
+                instance_color_location, 2, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4, 0});
+            shader_pipeline_info.vertex_input_state.vertex_buffer_descriptions =
+                color_vertex_buffers.data();
+            shader_pipeline_info.vertex_input_state.num_vertex_buffers =
+                static_cast<Uint32>(color_vertex_buffers.size());
+            shader_pipeline_info.vertex_input_state.vertex_attributes = color_attributes.data();
+            shader_pipeline_info.vertex_input_state.num_vertex_attributes =
+                static_cast<Uint32>(color_attributes.size());
+        }
+#endif
+        const bool shadow_reachable = variant < state.shader_shadow_variants_reachable.size() &&
+                                      state.shader_shadow_variants_reachable[variant];
+        if (shadow_reachable && !info.depth_only_fragment && !state.depth_only_fragment_shader) {
+            gpu_error("Shader shadow caster requires the depth-only fragment");
+        }
+        for (const bool clockwise : {false, true}) {
+            using upstream::render_pipeline_clockwise;
+            if (clockwise !=
+                    render_pipeline_clockwise(upstream::RenderMaterialKind::shader, false) &&
+                clockwise != render_pipeline_clockwise(upstream::RenderMaterialKind::shader, true))
+                continue;
+            const std::size_t slot = shader_pipeline_slot(variant, clockwise);
+            SDL_GPUGraphicsPipelineCreateInfo wound_info = shader_pipeline_info;
+            wound_info.rasterizer_state.front_face = gpu_front_face(clockwise);
+            if (shadow_reachable) {
+                SDL_GPUGraphicsPipelineCreateInfo shadow_pipeline_info = wound_info;
+                shadow_pipeline_info.fragment_shader = info.depth_only_fragment
+                                                           ? variant_fragment_shader
+                                                           : state.depth_only_fragment_shader.get();
+                shadow_pipeline_info.multisample_state.sample_count = SDL_GPU_SAMPLECOUNT_1;
+                shadow_pipeline_info.depth_stencil_state.compare_op =
+                    gpu_depth_compare(pass_depth_compare(true));
+                shadow_pipeline_info.target_info.color_target_descriptions = nullptr;
+                shadow_pipeline_info.target_info.num_color_targets = 0;
+                shadow_pipeline_info.target_info.depth_stencil_format =
+                    SDL_GPU_TEXTUREFORMAT_D32_FLOAT;
+                shadow_pipeline_info.target_info.has_depth_stencil_target = true;
+                state.shader_shadow_pipelines[slot] = create_sdl_gpu_graphics_pipeline(
+                    state.device, variant_vertex_shader, &shadow_pipeline_info);
+                if (!state.shader_shadow_pipelines[slot]) {
+                    gpu_error("SDL_CreateGPUGraphicsPipeline shader shadow caster");
+                }
+            }
+            if (!variant_fragment_shader || info.depth_only_fragment)
+                continue;
+            state.shader_pipelines[slot] =
+                create_sdl_gpu_graphics_pipeline(state.device, variant_vertex_shader, &wound_info);
+            if (!state.shader_pipelines[slot]) {
+                gpu_error(
+                    ("SDL_CreateGPUGraphicsPipeline shader material [" + std::string(info.name) +
+                     "] variant=" + std::to_string(variant) +
+                     " color_targets=" + std::to_string(wound_info.target_info.num_color_targets) +
+                     " color_fmt=" + std::to_string(static_cast<int>(shader_target.format)) +
+                     " depth_fmt=" +
+                     std::to_string(static_cast<int>(wound_info.target_info.depth_stencil_format)) +
+                     " samples=" +
+                     std::to_string(static_cast<int>(wound_info.multisample_state.sample_count)) +
+                     " depth_only=" + std::to_string(info.depth_only_fragment ? 1 : 0))
+                        .c_str());
+            }
+            wound_info.multisample_state.enable_alpha_to_coverage =
+                alpha_to_coverage_enabled(true, gpu_sample_count_value(state.sample_count));
+            state.shader_a2c_pipelines[slot] =
+                create_sdl_gpu_graphics_pipeline(state.device, variant_vertex_shader, &wound_info);
+            if (!state.shader_a2c_pipelines[slot]) {
+                gpu_error("SDL_CreateGPUGraphicsPipeline alpha to coverage");
+            }
+        }
+        if (state.shader_task_pipelines_enabled) {
+            state.shader_task_pipelines[variant] = ShaderTaskPipeline{
+                std::move(variant_vertex_shader), std::move(variant_fragment_shader_owner),
+                shader_pipeline_info, info.depth_only_fragment,
+                state.depth_only_fragment_shader.get()};
+        }
+    }
+    state.shader_variant_loaded[variant].store(1, std::memory_order_release);
 }
 #endif
 
@@ -414,6 +615,17 @@ void release(GpuState& state) {
 
 namespace bbl::pal {
 #if BBLITE_HAS_PBR_RENDERER
+namespace {
+[[nodiscard]] sdl_scene::ShaderTaskTarget shadow_shader_task_target() {
+    return sdl_scene::ShaderTaskTarget{
+        SDL_GPU_TEXTUREFORMAT_INVALID,
+        SDL_GPU_TEXTUREFORMAT_D32_FLOAT,
+        SDL_GPU_SAMPLECOUNT_1,
+        pass_depth_compare(true),
+    };
+}
+} // namespace
+
 class SdlSceneRun {
 
     struct Resources {
@@ -677,10 +889,17 @@ class SdlSceneRun {
 #endif
             },
             [&](auto&& prepare, std::size_t variant) {
-                if (target)
-                    prepare([&state, variant, kind = ctx.kind, target] {
-                        static_cast<void>(shader_task_pipeline(state, variant, kind, *target));
-                    });
+                prepare([&state, variant, kind = ctx.kind, target, shadow_pass = ctx.shadow_pass] {
+                    ensure_shader_variant(state, static_cast<std::uint32_t>(variant));
+                    if (target) {
+                        static_cast<void>(shader_task_pipeline(
+                            state, static_cast<std::uint32_t>(variant), kind, *target));
+                    } else if (shadow_pass) {
+                        static_cast<void>(shader_task_pipeline(state,
+                                                               static_cast<std::uint32_t>(variant),
+                                                               kind, shadow_shader_task_target()));
+                    }
+                });
             });
     }
 
@@ -875,62 +1094,17 @@ public:
                 ? load_shader(state.device, "depth-only.frag", SDL_GPU_SHADERSTAGE_FRAGMENT, 0, 0,
                               "mainFragment")
                 : nullptr;
-        std::vector<OwnedSdlShader> shader_vertex_shaders;
-        std::vector<OwnedSdlShader> shader_fragment_shaders;
         if (use_shader_materials) {
             const std::uint32_t shader_variant_total = upstream::shader_variant_count();
-            shader_vertex_shaders.resize(shader_variant_total);
-            shader_fragment_shaders.resize(shader_variant_total);
             state.shader_vertex_slots.resize(shader_variant_total);
             state.shader_fragment_slots.resize(shader_variant_total);
             state.shader_vertex_texture_slots.resize(shader_variant_total);
             state.shader_fragment_texture_slots.resize(shader_variant_total);
-            for (std::uint32_t variant = 0; variant < shader_variant_total; ++variant) {
-                const upstream::ShaderVariantInfo& info = upstream::shader_variant_info(variant);
-                if (!info.draw_reachable)
-                    continue;
-                const std::string vertex_name = std::string(info.name) + ".vert";
-                const std::string fragment_name = std::string(info.name) + ".frag";
-                // A shader material's stage is composed from the caller's
-                // own WGSL, so which blocks and textures survive to the
-                // compiled artifact is the caller's text to decide -- a
-                // sampler read only inside a branch a define folds away is
-                // stripped, and the registers behind it move up. bblite-tint
-                // writes the slots it assigned beside the stage, so the PAL
-                // binds by that sidecar rather than by the reflection
-                // generation derived, exactly as the post-process and
-                // billboard programs already do.
-                PinnedStage vertex_stage =
-                    load_pinned_stage(state.device, vertex_name, SDL_GPU_SHADERSTAGE_VERTEX);
-                PinnedStage fragment_stage =
-                    load_pinned_stage(state.device, fragment_name, SDL_GPU_SHADERSTAGE_FRAGMENT);
-                shader_vertex_shaders[variant] = std::move(vertex_stage.shader);
-                shader_fragment_shaders[variant] = std::move(fragment_stage.shader);
-                state.shader_vertex_slots[variant] = std::move(vertex_stage.slots);
-                state.shader_fragment_slots[variant] = std::move(fragment_stage.slots);
-                const auto texture_slots = [&](const PinnedStageSlots& stage) {
-                    const auto declared_slots = [&](const std::vector<std::string>& names) {
-                        std::vector<std::size_t> slots;
-                        slots.reserve(names.size());
-                        for (const auto& name : names) {
-                            const auto found = std::find_if(
-                                info.samplers.begin(), info.samplers.end(),
-                                [&](const char* candidate) { return name == candidate; });
-                            slots.push_back(
-                                found == info.samplers.end()
-                                    ? std::numeric_limits<std::size_t>::max()
-                                    : static_cast<std::size_t>(found - info.samplers.begin()));
-                        }
-                        return slots;
-                    };
-                    return ShaderStageTextureSlots{declared_slots(stage.textures),
-                                                   declared_slots(stage.storage_textures)};
-                };
-                state.shader_vertex_texture_slots[variant] =
-                    texture_slots(state.shader_vertex_slots[variant]);
-                state.shader_fragment_texture_slots[variant] =
-                    texture_slots(state.shader_fragment_slots[variant]);
-            }
+            state.shader_variant_loaded =
+                std::make_unique<std::atomic<std::uint8_t>[]>(shader_variant_total);
+            for (std::uint32_t i = 0; i < shader_variant_total; ++i)
+                state.shader_variant_loaded[i].store(0, std::memory_order_relaxed);
+            state.shader_variant_count = shader_variant_total;
         }
         auto id_fragment_shader =
             !id_buffer_path.empty()
@@ -1086,152 +1260,14 @@ public:
             state.shader_a2c_pipelines.resize(shader_slot_total, nullptr);
             state.shader_shadow_pipelines.resize(shader_slot_total, nullptr);
             state.shader_task_pipelines.resize(shader_variant_total);
-            for (std::uint32_t variant = 0; variant < shader_variant_total; ++variant) {
-                const auto& variant_vertex_shader = shader_vertex_shaders[variant];
-                SDL_GPUShader* variant_fragment_shader = shader_fragment_shaders[variant].get();
-                if (!variant_vertex_shader) {
-                    continue;
-                }
-                const upstream::ShaderVariantInfo& info = upstream::shader_variant_info(variant);
-                // The pinned shader-pipeline mapping: needAlphaBlending
-                // selects the src-alpha/one-minus-src-alpha blend,
-                // backFaceCulling selects the cull mode, and
-                // depthWrite=false turns depth writes off.
-                SDL_GPUColorTargetDescription shader_target = color_target;
-                if (info.blend) {
-                    shader_target.blend_state = blend_state_from(*info.blend);
-                } else if (info.alpha_blending) {
-                    shader_target.blend_state = blend_state_from(
-                        info.additive_blending ? shader_additive_blend : transparent_blend);
-                }
-                SDL_GPUGraphicsPipelineCreateInfo shader_pipeline_info = pipeline_info;
-                shader_pipeline_info.vertex_shader = variant_vertex_shader.get();
-                shader_pipeline_info.fragment_shader = variant_fragment_shader;
-                shader_pipeline_info.rasterizer_state.cull_mode =
-                    info.back_face_culling ? SDL_GPU_CULLMODE_BACK : SDL_GPU_CULLMODE_NONE;
-                // The material's own primitive: the pin builds a shader
-                // pipeline at `material._topology ?? "triangle-list"`, and
-                // a line material is the one reached material that names
-                // the second one.
-                shader_pipeline_info.primitive_type =
-                    info.topology == upstream::ShaderTopology::line_list
-                        ? SDL_GPU_PRIMITIVETYPE_LINELIST
-                        : SDL_GPU_PRIMITIVETYPE_TRIANGLELIST;
-                if (!info.depth_write) {
-                    shader_pipeline_info.depth_stencil_state.enable_depth_write = false;
-                }
-                if (info.depth_compare) {
-                    shader_pipeline_info.depth_stencil_state.compare_op =
-                        gpu_depth_compare(*info.depth_compare);
-                }
-                shader_pipeline_info.rasterizer_state.enable_depth_bias =
-                    info.depth_bias != 0 || info.depth_bias_slope_scale != 0.0f;
-                shader_pipeline_info.rasterizer_state.depth_bias_constant_factor =
-                    static_cast<float>(info.depth_bias);
-                shader_pipeline_info.rasterizer_state.depth_bias_slope_factor =
-                    info.depth_bias_slope_scale;
-                shader_pipeline_info.target_info.color_target_descriptions = &shader_target;
-#if BBLITE_GPU_INSTANCE_COLORS
-                // A material reading the per-instance RGBA stream draws
-                // through a widened vertex input: the shared layout plus
-                // the lane the pin's own thin-instance module appends,
-                // in its own tightly-packed instance buffer. Only this
-                // family declares it, so every other pipeline keeps the
-                // layout it had.
-                std::array<SDL_GPUVertexBufferDescription, 3> color_vertex_buffers{};
-                std::array<SDL_GPUVertexAttribute, attributes.size() + 1> color_attributes{};
-                if (info.instance_colors) {
-                    std::copy(vertex_buffers.begin(), vertex_buffers.end(),
-                              color_vertex_buffers.begin());
-                    color_vertex_buffers[2].slot = 2;
-                    color_vertex_buffers[2].pitch = sizeof(std::array<float, 4>);
-                    color_vertex_buffers[2].input_rate = SDL_GPU_VERTEXINPUTRATE_INSTANCE;
-                    std::copy(attributes.begin(), attributes.end(), color_attributes.begin());
-                    color_attributes[attributes.size()] = SDL_GPUVertexAttribute{
-                        instance_color_location, 2, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4, 0};
-                    shader_pipeline_info.vertex_input_state.vertex_buffer_descriptions =
-                        color_vertex_buffers.data();
-                    shader_pipeline_info.vertex_input_state.num_vertex_buffers =
-                        static_cast<Uint32>(color_vertex_buffers.size());
-                    shader_pipeline_info.vertex_input_state.vertex_attributes =
-                        color_attributes.data();
-                    shader_pipeline_info.vertex_input_state.num_vertex_attributes =
-                        static_cast<Uint32>(color_attributes.size());
-                }
-#endif
-                // The pin keeps a depth-only caster's fragment when requested
-                // so its discard mask still executes. Otherwise SDL requires
-                // the existing no-output fragment in place of no stage. The pipeline
-                // targets the generator's one-sample depth32 texture and uses
-                // its standard-Z comparison, just like the composed families.
-                if (render_features.shader_shadow_variants[variant] && !info.depth_only_fragment &&
-                    !state.depth_only_fragment_shader) {
-                    gpu_error("Shader shadow caster requires the depth-only fragment");
-                }
-                // One set per front face the family winds a mesh at, without
-                // and with its winding mark (`render_pipeline_clockwise`).
-                for (const bool clockwise : {false, true}) {
-                    using upstream::render_pipeline_clockwise;
-                    if (clockwise != render_pipeline_clockwise(upstream::RenderMaterialKind::shader,
-                                                               false) &&
-                        clockwise !=
-                            render_pipeline_clockwise(upstream::RenderMaterialKind::shader, true))
-                        continue;
-                    const std::size_t slot = shader_pipeline_slot(variant, clockwise);
-                    SDL_GPUGraphicsPipelineCreateInfo wound_info = shader_pipeline_info;
-                    wound_info.rasterizer_state.front_face = gpu_front_face(clockwise);
-                    if (render_features.shader_shadow_variants[variant]) {
-                        SDL_GPUGraphicsPipelineCreateInfo shadow_pipeline_info = wound_info;
-                        shadow_pipeline_info.fragment_shader =
-                            info.depth_only_fragment ? variant_fragment_shader
-                                                     : state.depth_only_fragment_shader.get();
-                        shadow_pipeline_info.multisample_state.sample_count = SDL_GPU_SAMPLECOUNT_1;
-                        shadow_pipeline_info.depth_stencil_state.compare_op =
-                            gpu_depth_compare(pass_depth_compare(true));
-                        shadow_pipeline_info.target_info.color_target_descriptions = nullptr;
-                        shadow_pipeline_info.target_info.num_color_targets = 0;
-                        shadow_pipeline_info.target_info.depth_stencil_format =
-                            SDL_GPU_TEXTUREFORMAT_D32_FLOAT;
-                        shadow_pipeline_info.target_info.has_depth_stencil_target = true;
-                        state.shader_shadow_pipelines[slot] = create_sdl_gpu_graphics_pipeline(
-                            state.device, variant_vertex_shader, &shadow_pipeline_info);
-                        if (!state.shader_shadow_pipelines[slot]) {
-                            gpu_error("SDL_CreateGPUGraphicsPipeline shader shadow caster");
-                        }
-                    }
-                    // `fragment.present` describes the reflected custom-uniform
-                    // block, not whether the shader has a fragment stage. A
-                    // colour shader with no fragment uniforms still needs its
-                    // ordinary pipeline; the shadow pipeline above is an
-                    // additional depth-only view, never a replacement for it.
-                    if (!variant_fragment_shader)
-                        continue;
-                    state.shader_pipelines[slot] = create_sdl_gpu_graphics_pipeline(
-                        state.device, variant_vertex_shader, &wound_info);
-                    if (!state.shader_pipelines[slot]) {
-                        gpu_error("SDL_CreateGPUGraphicsPipeline shader material");
-                    }
-                    // The one a2c rule (shared GPU helpers): coverage needs
-                    // samples to spread across, so a single-sample run draws
-                    // the same un-cut pixels Dawn does instead of a2c's
-                    // implicit 0.5 cutoff.
-                    wound_info.multisample_state.enable_alpha_to_coverage =
-                        alpha_to_coverage_enabled(true, gpu_sample_count_value(state.sample_count));
-                    state.shader_a2c_pipelines[slot] = create_sdl_gpu_graphics_pipeline(
-                        state.device, variant_vertex_shader, &wound_info);
-                    if (!state.shader_a2c_pipelines[slot]) {
-                        gpu_error("SDL_CreateGPUGraphicsPipeline alpha to coverage");
-                    }
-                }
-                if (!variant_fragment_shader)
-                    continue;
-                if (scenes_run_frame_graphs(active_registered_scenes)) {
-                    state.shader_task_pipelines[variant] = ShaderTaskPipeline{
-                        std::move(shader_vertex_shaders[variant]),
-                        std::move(shader_fragment_shaders[variant]), shader_pipeline_info,
-                        info.depth_only_fragment, state.depth_only_fragment_shader.get()};
-                }
-            }
+            state.shader_materials_enabled = true;
+            state.shader_task_pipelines_enabled =
+                scenes_run_frame_graphs(active_registered_scenes) || use_shader_shadow_material;
+            state.shader_base_pipeline_info = pipeline_info;
+            state.shader_base_color_target = color_target;
+            state.shader_base_vertex_buffers.assign(vertex_buffers.begin(), vertex_buffers.end());
+            state.shader_base_attributes.assign(attributes.begin(), attributes.end());
+            state.shader_shadow_variants_reachable = render_features.shader_shadow_variants;
         }
         state.geometry_tasks.resize(engine.frame_tasks.size());
         if (scenes_run_frame_graphs(active_registered_scenes)) {
@@ -1319,8 +1355,6 @@ public:
         image_processing_vertex.shader.reset();
         image_processing_fragment.shader.reset();
 #endif
-        shader_vertex_shaders.clear();
-        shader_fragment_shaders.clear();
         id_fragment_shader.reset();
         cluster_fragment_shader.reset();
 
@@ -1482,11 +1516,13 @@ public:
             state.overlay_meshes, overlay_topology_versions, state.shared_material_images,
             prepare_image, [&](const upstream::RenderItem& item) {
                 GpuMesh mesh = upload_sdl_gpu_scene_mesh(state, engine, item, &startup_uploads);
-                startup_uploads.submit();
+                if (startup_uploads.pending_bytes() >= 16u * 1024u * 1024u)
+                    startup_uploads.submit();
                 return mesh;
             });
         while (uploads.advance())
             co_yield false;
+        startup_uploads.submit();
         cpu_startup_mark("mesh-uploads");
         task_draw_lists.resize(engine.frame_tasks.size());
 
@@ -2429,6 +2465,10 @@ public:
                         };
                         const auto pipeline_for = [&](upstream::RenderPipelineKind kind,
                                                       std::uint32_t shader_variant) {
+                            if (pipeline_kind_traits(kind).family ==
+                                upstream::RenderMaterialKind::shader) {
+                                ensure_shader_variant(state, shader_variant);
+                            }
                             if (shader_target && pipeline_kind_traits(kind).family ==
                                                      upstream::RenderMaterialKind::shader) {
                                 return shader_task_pipeline(state, shader_variant, kind,
@@ -2440,8 +2480,15 @@ public:
                                  shader_target->samples != state.sample_count))
                                 throw std::runtime_error(
                                     "Grid task pipelines require the frame attachment formats and sample count.");
-                            return secondary_pipeline_for(secondary, kind, shader_variant,
-                                                          "task dispatch");
+                            SDL_GPUGraphicsPipeline* pipeline = secondary_pipeline_for(
+                                secondary, kind, shader_variant, "task dispatch");
+                            if (!pipeline && shadow_generator &&
+                                pipeline_kind_traits(kind).family ==
+                                    upstream::RenderMaterialKind::shader) {
+                                return shader_task_pipeline(state, shader_variant, kind,
+                                                            shadow_shader_task_target());
+                            }
+                            return pipeline;
                         };
 #if BBLITE_PINNED_MATERIALS
                         // The pass's scene and lights blocks, once per pass
@@ -2735,23 +2782,30 @@ public:
                                         };
                                     push_stage_block(shader_info.vertex, false);
                                     push_stage_block(shader_info.fragment, true);
+                                    const auto& vertex_declared =
+                                        state.shader_vertex_texture_slots[draw_item.shader_variant];
+                                    const auto& fragment_declared =
+                                        state.shader_fragment_texture_slots[draw_item
+                                                                                .shader_variant];
                                     bind_stage_storage(
                                         task_pass,
                                         state.shader_vertex_slots[draw_item.shader_variant], false,
                                         "shader material vertex stage",
                                         state.storage_binding_scratch,
-                                        [&](const std::string& name, std::size_t) {
-                                            return shader_storage_buffer(state, engine, *material,
-                                                                         shader_info, name);
+                                        [&](const std::string&, std::size_t packed) {
+                                            return shader_storage_buffer_at(
+                                                state, engine, *material,
+                                                vertex_declared.storage_buffers[packed]);
                                         });
                                     bind_stage_storage(
                                         task_pass,
                                         state.shader_fragment_slots[draw_item.shader_variant], true,
                                         "shader material fragment stage",
                                         state.storage_binding_scratch,
-                                        [&](const std::string& name, std::size_t) {
-                                            return shader_storage_buffer(state, engine, *material,
-                                                                         shader_info, name);
+                                        [&](const std::string&, std::size_t packed) {
+                                            return shader_storage_buffer_at(
+                                                state, engine, *material,
+                                                fragment_declared.storage_buffers[packed]);
                                         });
                                     bind_shader_material_textures(state, task_pass, draw_context,
                                                                   engine, draw_item.material,
@@ -3841,6 +3895,97 @@ public:
                             continue;
                         }
 #endif
+                        if (task.kind == FrameTaskKind::msaa_resolve) {
+                            const MsaaResolveTaskOptions& resolve = task.msaa_resolve;
+                            const RenderTargetRecord& src_rec = pal::resolve_render_target(
+                                engine, resolve.source_texture, target_user);
+                            const GpuRenderTarget& src_gpu = pal::resolve_gpu_target(
+                                engine, state.render_targets, resolve.source_texture, target_user);
+                            const auto resolve_timing =
+                                sdl_timed_pass(command, timing_sequence.pass());
+                            if (target_sample_count(state, src_rec) == SDL_GPU_SAMPLECOUNT_1) {
+                                SDL_GPUCopyPass* copy_pass = SDL_BeginGPUCopyPass(command);
+                                SDL_GPUTextureLocation src_loc{};
+                                src_loc.texture = target_texture(resolve.source_texture, false);
+                                SDL_GPUTextureLocation dst_loc{};
+                                dst_loc.texture = target_texture(resolve.output_target, false);
+                                SDL_CopyGPUTextureToTexture(copy_pass, &src_loc, &dst_loc,
+                                                            src_gpu.width, src_gpu.height, 1,
+                                                            false);
+                                SDL_EndGPUCopyPass(copy_pass);
+                            } else {
+                                SDL_GPUColorTargetInfo color_target{};
+                                color_target.texture =
+                                    target_texture(resolve.source_texture, false);
+                                color_target.load_op = SDL_GPU_LOADOP_LOAD;
+                                color_target.store_op = SDL_GPU_STOREOP_RESOLVE_AND_STORE;
+                                color_target.resolve_texture =
+                                    target_texture(resolve.output_target, false);
+                                SdlRenderPass pass{
+                                    SDL_BeginGPURenderPass(command, &color_target, 1, nullptr)};
+                            }
+                            if (resolve.resolve_depth &&
+                                resolve.depth_target.value != invalid_handle) {
+                                if (target_sample_count(state, src_rec) == SDL_GPU_SAMPLECOUNT_1) {
+                                    SDL_GPUCopyPass* copy_pass = SDL_BeginGPUCopyPass(command);
+                                    SDL_GPUTextureLocation src_loc{};
+                                    src_loc.texture = target_texture(resolve.source_texture, true);
+                                    SDL_GPUTextureLocation dst_loc{};
+                                    dst_loc.texture = target_texture(resolve.depth_target, true);
+                                    SDL_CopyGPUTextureToTexture(copy_pass, &src_loc, &dst_loc,
+                                                                src_gpu.width, src_gpu.height, 1,
+                                                                false);
+                                    SDL_EndGPUCopyPass(copy_pass);
+                                }
+#if BBLITE_DEPTH_RESOLVE_TASK
+                                else {
+                                    const FrameTaskRecord depth_task =
+                                        pal::FrameOptions::depth_resolve_task_of(resolve);
+                                    encode_depth_resolve(state, engine, command, depth_task);
+                                }
+#endif
+                            }
+                            continue;
+                        }
+#if BBLITE_RENDERER_TRANSMISSION || BBLITE_RENDERER_VOLUMETRIC_FOG
+                        const auto present_processed_color = [&](SDL_GPUTexture* linear_color) {
+                            create_processed_color(state, swapchain_format, width, height);
+                            auto present_timing = sdl_timed_pass(command, timing_sequence.pass());
+                            encode_sdl_image_processing(state, command, graph_scene, linear_color);
+                            present_timing.run();
+                            capture_texture = state.processed_color;
+                            SDL_GPUBlitInfo present_blit{};
+                            present_blit.source =
+                                SDL_GPUBlitRegion{state.processed_color, 0, 0, 0, 0, width, height};
+                            present_blit.destination =
+                                SDL_GPUBlitRegion{swapchain, 0, 0, 0, 0, width, height};
+                            present_blit.load_op = SDL_GPU_LOADOP_DONT_CARE;
+                            present_blit.flip_mode = SDL_FLIP_NONE;
+                            present_blit.filter = SDL_GPU_FILTER_NEAREST;
+                            SDL_BlitGPUTexture(command, &present_blit);
+                        };
+#endif
+                        if (task.kind == FrameTaskKind::linear_image_processing) {
+#if BBLITE_RENDERER_TRANSMISSION || BBLITE_RENDERER_VOLUMETRIC_FOG
+                            const RenderTargetHandle linear_handle =
+                                pal::FrameOptions::linear_image_processing_source(engine,
+                                                                                  graph_scene);
+                            if (linear_handle.value != invalid_handle) {
+                                const GpuRenderTarget& linear_source = pal::resolve_gpu_target(
+                                    engine, state.render_targets, linear_handle, target_user);
+                                present_processed_color(linear_source.color);
+                                continue;
+                            }
+#endif
+                            timing_sequence.passless();
+                            continue;
+                        }
+                        if (task.kind == FrameTaskKind::linear_after_opaque ||
+                            task.kind == FrameTaskKind::linear_transparent ||
+                            task.kind == FrameTaskKind::volumetric_fog_dust) {
+                            timing_sequence.passless();
+                            continue;
+                        }
                         const CopyTaskOptions& copy = task.copy;
                         if (frame_options.skip_copy_task(copy)) {
                             timing_sequence.passless();
@@ -3860,21 +4005,7 @@ public:
                             const GpuRenderTarget& linear_source =
                                 pal::resolve_gpu_target(engine, state.render_targets,
                                                         default_task.render.target, target_user);
-                            create_processed_color(state, swapchain_format, width, height);
-                            auto present_timing = sdl_timed_pass(command, timing_sequence.pass());
-                            encode_sdl_image_processing(state, command, graph_scene,
-                                                        linear_source.color);
-                            present_timing.run();
-                            capture_texture = state.processed_color;
-                            SDL_GPUBlitInfo present_blit{};
-                            present_blit.source =
-                                SDL_GPUBlitRegion{state.processed_color, 0, 0, 0, 0, width, height};
-                            present_blit.destination =
-                                SDL_GPUBlitRegion{swapchain, 0, 0, 0, 0, width, height};
-                            present_blit.load_op = SDL_GPU_LOADOP_DONT_CARE;
-                            present_blit.flip_mode = SDL_FLIP_NONE;
-                            present_blit.filter = SDL_GPU_FILTER_NEAREST;
-                            SDL_BlitGPUTexture(command, &present_blit);
+                            present_processed_color(linear_source.color);
                             continue;
                         }
 #endif
@@ -4192,6 +4323,9 @@ public:
 #endif
             const auto pipeline_for = [&](upstream::RenderPipelineKind kind,
                                           std::uint32_t shader_variant) {
+                if (pipeline_kind_traits(kind).family == upstream::RenderMaterialKind::shader) {
+                    ensure_shader_variant(state, shader_variant);
+                }
                 return secondary_pipeline_for(
                     SecondaryPipelines{
                         &state.shader_pipelines,
@@ -4437,19 +4571,25 @@ public:
                             };
                         push_stage_block(shader_info.vertex, false);
                         push_stage_block(shader_info.fragment, true);
+                        const auto& vertex_declared =
+                            state.shader_vertex_texture_slots[item.shader_variant];
+                        const auto& fragment_declared =
+                            state.shader_fragment_texture_slots[item.shader_variant];
                         bind_stage_storage(pass, state.shader_vertex_slots[item.shader_variant],
                                            false, "shader material vertex stage",
                                            state.storage_binding_scratch,
-                                           [&](const std::string& name, std::size_t) {
-                                               return shader_storage_buffer(
-                                                   state, engine, *material, shader_info, name);
+                                           [&](const std::string&, std::size_t packed) {
+                                               return shader_storage_buffer_at(
+                                                   state, engine, *material,
+                                                   vertex_declared.storage_buffers[packed]);
                                            });
                         bind_stage_storage(pass, state.shader_fragment_slots[item.shader_variant],
                                            true, "shader material fragment stage",
                                            state.storage_binding_scratch,
-                                           [&](const std::string& name, std::size_t) {
-                                               return shader_storage_buffer(
-                                                   state, engine, *material, shader_info, name);
+                                           [&](const std::string&, std::size_t packed) {
+                                               return shader_storage_buffer_at(
+                                                   state, engine, *material,
+                                                   fragment_declared.storage_buffers[packed]);
                                            });
                         bind_shader_material_textures(state, pass, *pass_scene, engine,
                                                       item.material, item.shader_variant, mesh);

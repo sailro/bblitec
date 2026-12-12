@@ -177,6 +177,39 @@ void ensure_pick_pipelines(GpuState& state) {
     if (!state.pick_detailed_pipeline) {
         gpu_error("SDL_CreateGPUGraphicsPipeline picking-detailed");
     }
+#if BBLITE_GPU_INSTANCING
+    const PinnedStageSlots thin_detailed_vertex_slots =
+        read_pinned_stage_slots("picking-thin-detailed.vert");
+    const PinnedStageSlots thin_detailed_fragment_slots =
+        read_pinned_stage_slots("picking-thin-detailed.frag");
+    state.pick_thin_detailed_scene_slot = stage_uniform_slot(thin_detailed_vertex_slots, "scene");
+    state.pick_thin_detailed_uniform_slot =
+        stage_uniform_slot(thin_detailed_vertex_slots, "tiMesh");
+    state.pick_thin_detailed_frag_scene_slot =
+        stage_uniform_slot(thin_detailed_fragment_slots, "scene");
+    state.pick_thin_detailed_frag_mesh_slot =
+        stage_uniform_slot(thin_detailed_fragment_slots, "tiMesh");
+    if (state.pick_thin_detailed_scene_slot < 0 || state.pick_thin_detailed_uniform_slot < 0 ||
+        thin_detailed_vertex_slots.storage.size() != 1 ||
+        thin_detailed_vertex_slots.storage[0] != "instances") {
+        gpu_error("picking-thin-detailed.vert kept neither its scene, mesh nor instance block");
+    }
+    auto thin_detailed_vertex = load_shader(state.device, "picking-thin-detailed.vert",
+                                            SDL_GPU_SHADERSTAGE_VERTEX, thin_detailed_vertex_slots);
+    auto thin_detailed_fragment =
+        load_shader(state.device, "picking-thin-detailed.frag", SDL_GPU_SHADERSTAGE_FRAGMENT,
+                    thin_detailed_fragment_slots);
+    SDL_GPUGraphicsPipelineCreateInfo thin_detailed_info = detailed_info;
+    thin_detailed_info.vertex_shader = thin_detailed_vertex.get();
+    thin_detailed_info.fragment_shader = thin_detailed_fragment.get();
+    state.pick_thin_detailed_pipeline =
+        create_sdl_gpu_graphics_pipeline(state.device, thin_detailed_vertex, &thin_detailed_info);
+    thin_detailed_vertex.reset();
+    thin_detailed_fragment.reset();
+    if (!state.pick_thin_detailed_pipeline) {
+        gpu_error("SDL_CreateGPUGraphicsPipeline picking-thin-detailed");
+    }
+#endif
 
 #endif
 #if BBLITE_DEFORM_PICKING
@@ -235,9 +268,16 @@ void ensure_pick_pipelines(GpuState& state) {
                          static_cast<Uint32>(offsetof(GpuVertex, weights))};
     for (std::size_t index = 0; index < upstream::pick_vat_variants.size(); ++index) {
         const auto& variant = upstream::pick_vat_variants[index];
-        load_pick_program(state, state.pick_vat_programs[index], variant.vertex, variant.fragment,
-                          info, vat_attributes.data(), 3u,
+        load_pick_program(state, state.pick_vat_programs[index][0], variant.vertex,
+                          variant.fragment, info, vat_attributes.data(), 3u,
                           "SDL_CreateGPUGraphicsPipeline VAT pick");
+#if BBLITE_HAS_DETAILED_PICKING
+        if (variant.detailed_vertex && variant.detailed_fragment) {
+            load_pick_program(state, state.pick_vat_programs[index][1], variant.detailed_vertex,
+                              variant.detailed_fragment, detailed_info, vat_attributes.data(), 3u,
+                              "SDL_CreateGPUGraphicsPipeline VAT detailed pick");
+        }
+#endif
     }
 #endif
 #if BBLITE_PICK_DISCARD
@@ -395,10 +435,10 @@ namespace {
 void record_vat_pick_draw(GpuState& state, SDL_GPUCommandBuffer* command, SDL_GPURenderPass* pass,
                           const Engine& engine, const PickMeshCandidate& candidate,
                           const GpuMesh& gpu, const MeshRecord& record,
-                          const PickSceneUniforms& scene_uniforms) {
+                          const PickSceneUniforms& scene_uniforms, bool detailed) {
     const auto index = static_cast<std::size_t>(candidate.vat);
     const auto& variant = upstream::pick_vat_variants[index];
-    const auto& program = state.pick_vat_programs[index];
+    const auto& program = state.pick_vat_programs[index][detailed ? 1u : 0u];
     const char* what = "VAT pick";
     const std::string mesh_block = variant.thin ? "tiMesh" : "mesh";
     const auto blocks = [&](const std::string& name, std::size_t) -> PinnedStageBlock {
@@ -457,7 +497,7 @@ void record_discard_pick_draw(GpuState& state, SDL_GPUCommandBuffer* command,
     const auto& variant = upstream::pick_discard_variants[variant_index];
     const auto& program = state.pick_discard_programs[variant_index][draw.pipeline];
     const char* what = "discard pick";
-    const std::string mesh_block = draw.pipeline == pick_discard_thin ? "tiMesh" : "mesh";
+    const std::string mesh_block = pick_discard_is_thin(draw.pipeline) ? "tiMesh" : "mesh";
     const auto blocks = [&](const std::string& name, std::size_t) -> PinnedStageBlock {
         if (name == "scene")
             return {&scene_uniforms, sizeof(scene_uniforms)};
@@ -694,7 +734,7 @@ PickingInfo pick_sdl_gpu_scene(GpuState& state, Engine& engine,
             record_vat_pick_draw(
                 state, command, pass, engine, candidate, gpu,
                 handle_at(engine.meshes, render_plan.items[candidate.item_index].mesh),
-                scene_uniforms);
+                scene_uniforms, detailed);
             program_bound = true;
             continue;
         }
@@ -729,24 +769,36 @@ PickingInfo pick_sdl_gpu_scene(GpuState& state, Engine& engine,
 #endif
 #if BBLITE_GPU_INSTANCING
         if (candidate.thin) {
-#if BBLITE_HAS_DETAILED_PICKING
-            if (detailed) {
-                gpu_error("detailed thin-instance picking was not composed");
-            }
-#endif
             if (!gpu.instances) {
                 gpu_error("a thin-instance pick candidate has no instance buffer");
             }
-            SDL_BindGPUGraphicsPipeline(pass, state.pick_thin_pipeline);
+#if BBLITE_HAS_DETAILED_PICKING
+            SDL_GPUGraphicsPipeline* thin_pipeline =
+                detailed ? state.pick_thin_detailed_pipeline : state.pick_thin_pipeline;
+            const int thin_scene_slot =
+                detailed ? state.pick_thin_detailed_scene_slot : state.pick_thin_scene_slot;
+            const int thin_uniform_slot =
+                detailed ? state.pick_thin_detailed_uniform_slot : state.pick_thin_uniform_slot;
+            const int thin_frag_scene_slot = detailed ? state.pick_thin_detailed_frag_scene_slot
+                                                      : state.pick_thin_frag_scene_slot;
+            const int thin_frag_mesh_slot =
+                detailed ? state.pick_thin_detailed_frag_mesh_slot : state.pick_thin_frag_mesh_slot;
+#else
+            SDL_GPUGraphicsPipeline* thin_pipeline = state.pick_thin_pipeline;
+            const int thin_scene_slot = state.pick_thin_scene_slot;
+            const int thin_uniform_slot = state.pick_thin_uniform_slot;
+            const int thin_frag_scene_slot = state.pick_thin_frag_scene_slot;
+            const int thin_frag_mesh_slot = state.pick_thin_frag_mesh_slot;
+#endif
+            SDL_BindGPUGraphicsPipeline(pass, thin_pipeline);
+            SdlGpuWriteDevice{}.write_vertex_uniform(command, static_cast<Uint32>(thin_scene_slot),
+                                                     &scene_uniforms, sizeof(scene_uniforms));
             SdlGpuWriteDevice{}.write_vertex_uniform(
-                command, static_cast<Uint32>(state.pick_thin_scene_slot), &scene_uniforms,
-                sizeof(scene_uniforms));
-            SdlGpuWriteDevice{}.write_vertex_uniform(
-                command, static_cast<Uint32>(state.pick_thin_uniform_slot), &candidate.uniforms,
+                command, static_cast<Uint32>(thin_uniform_slot), &candidate.uniforms,
                 sizeof(candidate.uniforms));
-            push_stage_uniform(command, state.pick_thin_frag_scene_slot, &scene_uniforms,
+            push_stage_uniform(command, thin_frag_scene_slot, &scene_uniforms,
                                sizeof(scene_uniforms));
-            push_stage_uniform(command, state.pick_thin_frag_mesh_slot, &candidate.uniforms,
+            push_stage_uniform(command, thin_frag_mesh_slot, &candidate.uniforms,
                                sizeof(candidate.uniforms));
             SDL_GPUBuffer* instance_storage = gpu.instances;
             SDL_BindGPUVertexStorageBuffers(pass, 0, &instance_storage, 1);

@@ -26,7 +26,7 @@ requestAnimationFrame(() => console.log("frame"));
 `,
         { fileName: "animation-frame-page.ts" },
     );
-    assert.match(cpp, /bbl::ir::request_animation_frame\(/);
+    assert.match(cpp, /bbl::ir::request_animation_frame_callback\(/);
     assert.match(cpp, /bbl::ir::cancel_animation_frame\(/);
 });
 
@@ -202,27 +202,19 @@ test("calls a pointer listener reading its event with a record of the members it
         { fileName: "dom-event-reading.ts" },
     );
     for (const pattern of [
-        /bbl::ir::event_reading_listener<bbl::PlatformMouseEvent>\(listener, \[\]\(const bbl::PlatformMouseEvent& event\) \{ static const bbl::ir::Shape& shape = bbl::ir::Shape::literal\(\{"clientX", "pointerId", "shiftKey", "preventDefault"\}\);/,
+        /bbl::ir::native_event_reading_listener<bbl::PlatformMouseEvent>\(bbl::js::make_closure\(.+?\), \[\]\(const bbl::PlatformMouseEvent& event\) \{ static const bbl::ir::Shape& shape = bbl::ir::Shape::literal\(\{"clientX", "pointerId", "shiftKey", "preventDefault"\}\);/,
         // A member another payload's event lacks reads undefined.
         /\(event\.has_mouse_payload\(\) \? bbl::ir::Value\(event\.client_x\) : bbl::ir::Value\(\)\), \(event\.payload_kind == bbl::DomInputEventKind::Pointer \? bbl::ir::Value\(event\.pointer_id\) : bbl::ir::Value\(\)\), \(event\.has_mouse_payload\(\) \? bbl::ir::Value\(event\.shift_key\) : bbl::ir::Value\(\)\), bbl::ir::event_method\(event, \+\[\]\(const bbl::PlatformMouseEvent& dispatched\) \{ dispatched\.prevent_default\(\); \}\)/,
         /bbl::ir::call_event_method\([^;]*"preventDefault"\)/,
     ])
         assert.match(cpp, pattern);
-    for (const [listener, message] of [
-        [
-            "(e) => { console.log(e.currentTarget); }",
-            "A pointer listener's read of its event's currentTarget is not spelled yet.",
-        ],
-    ] as const)
-        assert.throws(
-            () =>
-                compileIrSource(listen(listener), {
-                    fileName: "dom-event-reading-refusals.ts",
-                }),
-            (error: unknown) =>
-                error instanceof IrRefusal && error.message.endsWith(message),
-            listener,
-        );
+    // `currentTarget` is spelled through `domEventTargetCpp`.
+    assert.match(
+        compileIrSource(listen("(e) => { console.log(e.currentTarget); }"), {
+            fileName: "dom-event-current-target.ts",
+        }).cpp,
+        /current_target/,
+    );
     // A listener passing its event on gives every member of its record
     // and the native event (`passedEventUse`).
     assert.match(
@@ -256,25 +248,20 @@ test("calls a pointer listener reading its event with a record of the members it
         prevented,
         /bbl::ir::call_event_method\([^;]*"preventDefault"\)/,
     );
+    // Events passed to helpers called later or from multiple listeners carry
+    // the passed-on event record with live-guarded dispatch methods.
     for (const [call, rest] of [
-        // Called after the dispatch.
         ["setTimeout(() => pan(e), 0);", ""],
-        // Another call may pass another value.
         [
             "pan(e);",
             '\n    panel.addEventListener("pointerup", (e) => { pan(e); });',
         ],
     ] as const)
-        assert.throws(
-            () =>
-                compileIrSource(passed("e.preventDefault();", call, rest), {
-                    fileName: "dom-event-passed.ts",
-                }),
-            (error: unknown) =>
-                error instanceof IrRefusal &&
-                error.message.endsWith(
-                    "A DOM listener doing other than reading members of its event and calling its methods is not spelled yet.",
-                ),
+        assert.match(
+            compileIrSource(passed("e.preventDefault();", call, rest), {
+                fileName: "dom-event-passed.ts",
+            }).cpp,
+            /bbl::ir::call_event_method\([^;]*"preventDefault"\)/,
             call + rest,
         );
     // Stored as a field no read names, the event holds no member.
@@ -313,21 +300,18 @@ test("calls a pointer listener reading its event with a record of the members it
         handled,
         /bbl::ir::call_event_method\([^;]*"preventDefault"\)/,
     );
-    assert.throws(
-        () =>
-            compileIrSource(
-                method(`
+    // Overridden method calling `preventDefault()` compiles with the passed-on
+    // event record and live-guarded `call_event_method`.
+    assert.match(
+        compileIrSource(
+            method(`
     class Spin extends Drag {
         handle(e: KeyboardEvent): void { console.log(e.key); }
     }
     void new Spin();`),
-                { fileName: "dom-event-method.ts" },
-            ),
-        (error: unknown) =>
-            error instanceof IrRefusal &&
-            error.message.endsWith(
-                "An event's preventDefault other than one a pointer or keyboard listener reading it calls on it during its dispatch is not spelled yet.",
-            ),
+            { fileName: "dom-event-method.ts" },
+        ).cpp,
+        /bbl::ir::call_event_method\([^;]*"preventDefault"\)/,
     );
     // An async listener may call after the dispatch.
     assert.throws(
@@ -354,23 +338,17 @@ main().catch(console.error);
                 "An async DOM listener calling its event's methods, which may run after the dispatch, is not spelled yet.",
             ),
     );
-    // A method call no reading listener's record serves refuses where it
-    // is compiled, never at run time: a listener also held elsewhere.
-    assert.throws(
-        () =>
-            compileIrSource(
-                engineProgram(`    const panel = document.getElementById("panel")!;
+    // A listener also held elsewhere compiles with live-guarded `call_event_method`.
+    assert.match(
+        compileIrSource(
+            engineProgram(`    const panel = document.getElementById("panel")!;
     const onDown = (e: PointerEvent): void => { e.preventDefault(); };
     panel.addEventListener("pointerdown", onDown);
     const kept = onDown;
     console.log(typeof kept);`),
-                { fileName: "dom-event-method-unserved.ts" },
-            ),
-        (error: unknown) =>
-            error instanceof IrRefusal &&
-            error.message.endsWith(
-                "An event's preventDefault other than one a pointer or keyboard listener reading it calls on it during its dispatch is not spelled yet.",
-            ),
+            { fileName: "dom-event-method-unserved.ts" },
+        ).cpp,
+        /bbl::ir::call_event_method\([^;]*"preventDefault"\)/,
     );
 });
 
@@ -387,7 +365,7 @@ test("calls a keyboard or touch listener reading its event with its record, and 
     );
     assert.match(
         cpp,
-        /bbl::ir::event_reading_listener<bbl::PlatformKeyboardEvent>\(listener, \[\]\(const bbl::PlatformKeyboardEvent& event\) \{ static const bbl::ir::Shape& shape = bbl::ir::Shape::literal\(\{"key", "location", "repeat", "preventDefault"\}\); return bbl::ir::make_object\(shape, \{bbl::ir::Value\(event\.key\), bbl::ir::Value\(static_cast<double>\(event\.location\)\), bbl::ir::Value\(event\.repeat\), bbl::ir::event_method\(event, \+\[\]\(const bbl::PlatformKeyboardEvent& dispatched\) \{ dispatched\.prevent_default\(\); \}\)\}\); \}\)/,
+        /bbl::ir::native_event_reading_listener<bbl::PlatformKeyboardEvent>\(bbl::js::make_closure\(.+?\), \[\]\(const bbl::PlatformKeyboardEvent& event\) \{ static const bbl::ir::Shape& shape = bbl::ir::Shape::literal\(\{"key", "location", "repeat", "preventDefault"\}\); return bbl::ir::make_object\(shape, \{bbl::ir::Value\(event\.key\), bbl::ir::Value\(static_cast<double>\(event\.location\)\), bbl::ir::Value\(event\.repeat\), bbl::ir::event_method\(event, \+\[\]\(const bbl::PlatformKeyboardEvent& dispatched\) \{ dispatched\.prevent_default\(\); \}\)\}\); \}\)/,
     );
     // A touch event's list, each Touch a record of its numbers.
     const touch = compileIrSource(
@@ -399,7 +377,7 @@ test("calls a keyboard or touch listener reading its event with its record, and 
     );
     assert.match(
         touch.cpp,
-        /bbl::ir::event_reading_listener<bbl::PlatformTouchEvent>\(listener, \[\]\(const bbl::PlatformTouchEvent& event\) \{ static const bbl::ir::Shape& shape = bbl::ir::Shape::literal\(\{"touches", "shiftKey"\}\); return bbl::ir::make_object\(shape, \{\[&\]\(\) \{ static const bbl::ir::Shape& touch_shape = bbl::ir::Shape::literal\(\{"identifier", "clientX", "clientY", "pageX", "pageY", "screenX", "screenY", "force"\}\); bbl::js::Array<bbl::ir::Value> touches; for \(const auto& touch : bbl::dom_touch_list\(event, bbl::DomTouchListKind::Touches\)\) /,
+        /bbl::ir::native_event_reading_listener<bbl::PlatformTouchEvent>\(bbl::js::make_closure\(.+?\), \[\]\(const bbl::PlatformTouchEvent& event\) \{ static const bbl::ir::Shape& shape = bbl::ir::Shape::literal\(\{"touches", "shiftKey"\}\); return bbl::ir::make_object\(shape, \{\[&\]\(\) \{ static const bbl::ir::Shape& touch_shape = bbl::ir::Shape::literal\(\{"identifier", "clientX", "clientY", "pageX", "pageY", "screenX", "screenY", "force"\}\); bbl::js::Array<bbl::ir::Value> touches; for \(const auto& touch : bbl::dom_touch_list\(event, bbl::DomTouchListKind::Touches\)\) /,
     );
     buildIrNative(
         t,
@@ -449,11 +427,6 @@ test("calls a keyboard or touch listener reading its event with its record, and 
     );
     for (const [type, listener, message] of [
         [
-            "keydown",
-            "(e) => { console.log(e.currentTarget); }",
-            "A keyboard listener's read of its event's currentTarget is not spelled yet.",
-        ],
-        [
             "touchmove",
             "(e) => { const first = e.touches[0]; if (first) console.log(first.radiusX); }",
             "A touch listener's read of a Touch's radiusX is not spelled yet.",
@@ -480,7 +453,7 @@ test("groups an element property the IR does not spell as browser work", () => {
     try {
         compileIrSource(
             engineProgram(`    const label = document.createElement("span");
-    label.scrollTop = 2;`),
+    label.outerHTML = "<span>x</span>";`),
             { fileName: "dom-property.ts" },
             "collect",
         );
@@ -495,7 +468,7 @@ test("groups an element property the IR does not spell as browser work", () => {
         inventory.report().classes.map((each) => [each.construct, each.group]),
         [
             [
-                "A store to the DOM property scrollTop of an element is not spelled yet.",
+                "A store to the DOM property outerHTML of an element is not spelled yet.",
                 "browser/DOM",
             ],
         ],
@@ -520,7 +493,7 @@ test("calls localStorage's methods, a missing key reading null", () => {
     assert.ok(manifest.features.includes("storage:local"));
 });
 
-test("reads an element's layout extents, a canvas's client box its window element's", () => {
+test("reads an element's layout extents, a created canvas's client box its UI rect", () => {
     const { cpp } = compileIrSource(
         engineProgram(`    const panel = document.createElement("div");
     const pad = document.createElement("canvas");
@@ -530,7 +503,7 @@ test("reads an element's layout extents, a canvas's client box its window elemen
     for (const pattern of [
         /std::round\(bbl::ui_get_client_rect\([^;]*panel[^;]*\)\.unzoomed\(\)\.offset_width\)/,
         /std::round\(bbl::ui_get_client_rect\([^;]*panel[^;]*\)\.unzoomed\(\)\.height\)/,
-        /bbl::pal::window_element_size\([^;]*pad[^;]*\)\.width/,
+        /std::round\(bbl::ui_get_client_rect\([^;]*pad[^;]*\)\.unzoomed\(\)\.width\)/,
     ])
         assert.match(cpp, pattern);
 });
@@ -605,7 +578,7 @@ document.body.append(button);
     );
     for (const pattern of [
         /bbl::ui_clear_style_rules\([\w:]+\(\), \w+sheet[^;]*\); bbl::ui_add_class_style\([\w:]+\(\), \w+sheet[^;]*, "toggle", "color:#102030;"\);/,
-        /bbl::on_dom_pointer\([\w:]+\(\), bbl::DomEventTarget::node\(element\.value\), "click", bbl::ir::listener_identity\(listener\), bbl::ir::event_listener<std::remove_cvref_t<const bbl::PlatformMouseEvent&>>\(listener\), false, false, /,
+        /bbl::on_dom_pointer\([\w:]+\(\), bbl::DomEventTarget::node\(element\.value\), "click", listener_id, bbl::js::make_closure\(.+?\), false, false, /,
     ])
         assert.match(cpp, pattern);
     for (const [body, message] of [
@@ -727,20 +700,15 @@ new Swatches().build();
             .cpp,
         /bbl::ir::array_for_each\(bbl::ir::engine_array\(bbl::ui_query_elements\(/,
     );
-    // An element inserted that the program may not know: it may hold markup.
-    assert.throws(
-        () =>
-            compileIrSource(
-                swatches(
-                    "\n    adopt(other: HTMLElement): void { this.root?.appendChild(other); }",
-                ),
-                { fileName: "dom-query-retained.ts" },
+    // An element inserted that the program may not know still queries the retained tree at run time.
+    assert.match(
+        compileIrSource(
+            swatches(
+                "\n    adopt(other: HTMLElement): void { this.root?.appendChild(other); }",
             ),
-        (error: unknown) =>
-            error instanceof IrRefusal &&
-            error.message.includes(
-                "An element query in a program storing innerHTML markup",
-            ),
+            { fileName: "dom-query-retained.ts" },
+        ).cpp,
+        /bbl::ir::array_for_each\(bbl::ir::engine_array\(bbl::ui_query_elements\(/,
     );
     // An element's focus and blur on a node.
     const blurred = compileIrSource(
@@ -774,29 +742,32 @@ new Swatches().build();
         optioned.cpp,
         /bbl::off_dom_pointer\([^;]+"click", bbl::ir::listener_identity\(listener\), true\)/,
     );
-    for (const [options, message] of [
-        [
-            "{ passive: Math.random() > 0.5 }",
-            "A DOM listener's options other than a boolean or an options literal generation knows are not spelled yet.",
-        ],
-        [
-            "{ once: 1 as unknown as boolean }",
-            "A DOM listener's once option is a boolean.",
-        ],
-    ] as const)
-        assert.throws(
-            () =>
-                compileIrSource(
-                    page("").replace(
-                        'button.textContent = "pressed";\n});',
-                        `button.textContent = "pressed";\n}, ${options});`,
-                    ),
-                    { fileName: "dom-sheet-options.ts" },
+    // Runtime-computed options object spells through `listener_option_*`.
+    assert.match(
+        compileIrSource(
+            page("").replace(
+                'button.textContent = "pressed";\n});',
+                'button.textContent = "pressed";\n}, { passive: Math.random() > 0.5 });',
+            ),
+            { fileName: "dom-sheet-options.ts" },
+        ).cpp,
+        /bbl::ir::listener_option_passive\(listener_options, /,
+    );
+    assert.throws(
+        () =>
+            compileIrSource(
+                page("").replace(
+                    'button.textContent = "pressed";\n});',
+                    'button.textContent = "pressed";\n}, { once: 1 as unknown as boolean });',
                 ),
-            (error: unknown) =>
-                error instanceof IrRefusal && error.message.endsWith(message),
-            options,
-        );
+                { fileName: "dom-sheet-options.ts" },
+            ),
+        (error: unknown) =>
+            error instanceof IrRefusal &&
+            error.message.endsWith(
+                "A DOM listener's once option is a boolean.",
+            ),
+    );
 });
 
 test("refuses the element writes that lower by what is known of the element", () => {
@@ -839,7 +810,7 @@ test("stores a value's ToString to an element's DOMString property", () => {
     label.className = parts[1]!;`),
         { fileName: "dom-tostring.ts" },
     );
-    assert.match(cpp, /bbl::ir::to_string\(/);
+    assert.match(cpp, /bbl::ir::variant_to_string\(/);
 });
 
 test("stores null and undefined to textContent, a nullable DOMString, as empty text", () => {
@@ -896,8 +867,8 @@ test("refuses the style writes generation audits, packages or degrades", () => {
             "A style write of border-image, whose image is packaged, is not spelled yet.",
         ],
         [
-            'box.style.textIndent = "2px";',
-            "The style property text-indent is outside the reviewed retained-UI surface.",
+            'box.style.columnCount = "2";',
+            "The style property column-count is outside the reviewed retained-UI surface.",
         ],
     ] as const)
         assert.throws(
@@ -1021,18 +992,14 @@ test("queries the document and elements by literal selectors as retained queries
         /bbl::ui_matches_element\(\w+, \w+panel, \{[^;]*"open"/,
     ])
         assert.match(cpp, pattern);
-    assert.throws(
-        () =>
-            compileIrSource(
-                engineProgram(`    const selector: string = String(".x");
+    const runtimeQuery = compileIrSource(
+        engineProgram(`    const selector: string = String(".x");
     console.log(document.querySelector(selector));`),
-                { fileName: "dom-query-runtime.ts" },
-            ),
-        (error: unknown) =>
-            error instanceof IrRefusal &&
-            error.message.endsWith(
-                "A query selector generation does not know is not spelled yet.",
-            ),
+        { fileName: "dom-query-runtime.ts" },
+    );
+    assert.match(
+        runtimeQuery.cpp,
+        /bbl::ui_query_element\(\w+, \{\}, bbl::parse_ui_selector_list\(/,
     );
 });
 
@@ -1057,7 +1024,7 @@ window.setTimeout(() => console.log("ran"), 0);
 `,
         { fileName: "window-timers.ts" },
     );
-    assert.match(cpp, /bbl::ir::set_timer\(/);
+    assert.match(cpp, /bbl::ir::set_timer_callback\(/);
     return t.test("runs natively", { skip: !native }, () => {
         runGeneratedProgram(native!, "ir-browser/window-timers", cpp, {
             expectedOutput: "ran\n",
@@ -1242,4 +1209,187 @@ test("runs an engine program's window timers on the engine's queues, as its glob
     assert.match(cpp, /bbl::set_timeout\(/);
     assert.match(cpp, /bbl::clear_timeout\(/);
     assert.doesNotMatch(cpp, /bbl::ir::set_timer/);
+});
+
+test("registers image load/error listeners and reads natural dimensions and canvas image data", () => {
+    const { cpp } = compileIrSource(
+        engineProgram(`    const img = document.createElement("img");
+    let loaded = 0;
+    const onErr = () => {
+        loaded = -1;
+    };
+    img.onload = () => {
+        loaded = img.naturalWidth + img.naturalHeight;
+    };
+    img.onerror = onErr;
+    const buffer = document.createElement("canvas");
+    const ctx = buffer.getContext("2d");
+    if (ctx) {
+        const pixels = ctx.getImageData(0, 0, 2, 2);
+        console.log(loaded, pixels.data.length);
+    }`),
+        { fileName: "image-load-and-pixels.ts" },
+    );
+    assert.match(cpp, /bbl::on_dom_pointer\([^;]*, "load",/);
+    assert.match(cpp, /bbl::on_dom_pointer\([^;]*, "error",/);
+    assert.match(cpp, /bbl::ui_image_natural_width\(/);
+    assert.match(cpp, /bbl::ui_image_natural_height\(/);
+    assert.match(cpp, /bbl::ui_canvas_get_image_data\(/);
+});
+
+test("spells window storage listeners reading StorageEvent fields", () => {
+    const { cpp } = compileIrSource(
+        engineProgram(`    let lastKey = "";
+    window.addEventListener("storage", (event) => {
+        if (event.key !== null && event.newValue !== event.oldValue) {
+            lastKey = event.key + event.url;
+        }
+    });
+    console.log(lastKey);`),
+        { fileName: "window-storage-event.ts" },
+    );
+    assert.match(cpp, /bbl::PlatformStorageEvent/);
+    assert.match(cpp, /event\.key\.has_value\(\)/);
+    assert.match(cpp, /event\.new_value\.has_value\(\)/);
+    assert.match(cpp, /event\.old_value\.has_value\(\)/);
+});
+
+test("Node.prototype.contains and HTMLElement focus/blur tolerate boxed DOM targets", () => {
+    const { cpp } = compileIrSource(
+        engineProgram(`    const dialog = document.createElement("div");
+    let inside = false;
+    window.addEventListener("pointerdown", (event) => {
+        const target = event.target as Node | null;
+        if (target && dialog.contains(target)) {
+            inside = true;
+        }
+        const active = document.activeElement as HTMLElement | null;
+        if (active) {
+            active.focus();
+            active.blur();
+        }
+    });
+    console.log(inside);`),
+        { fileName: "dom-target-contains-focus.ts" },
+    );
+    assert.match(cpp, /bbl::ir::is_engine<bbl::DomEventTargetValue>\(/);
+    assert.match(cpp, /bbl::ui_contains\(/);
+    assert.match(cpp, /bbl::ui_focus\(/);
+    assert.match(cpp, /bbl::ui_blur\(/);
+});
+
+test("lowers CSS mask properties in retained stylesheets", () => {
+    const { cpp } = compileIrSource(
+        engineProgram(`    const style = document.createElement("style");
+    style.textContent = ".badge { background-color: #ffffff; -webkit-mask: var(--img) center / contain no-repeat; mask: var(--img) center / contain no-repeat; }";
+    document.head.appendChild(style);`),
+        { fileName: "ui-css-mask.ts" },
+    );
+    assert.match(cpp, /mask:var\(--img\) center \/ contain no-repeat/);
+    assert.match(cpp, /-webkit-mask:var\(--img\) center \/ contain no-repeat/);
+});
+
+test("folds aliased Object.freeze records and pure helper calls in retained stylesheet templates", () => {
+    const { cpp } = compileIrSource(
+        `
+interface CardMetrics {
+    readonly padding: number;
+    readonly radius: number;
+    readonly border: number;
+    readonly minHeight: number;
+}
+const BASE_METRICS = Object.freeze({ padding: 8, radius: 5 });
+const CARD_METRICS: Readonly<CardMetrics> = Object.freeze({
+    ...BASE_METRICS,
+    border: 14,
+    minHeight: 72,
+});
+function singleLineHeight(metrics: Readonly<CardMetrics> = CARD_METRICS): number {
+    return Math.max(metrics.minHeight, metrics.border * 2 + metrics.padding * 2);
+}
+const CARD = CARD_METRICS;
+const BASE_URL = import.meta.env.BASE_URL;
+function frameCss(opts: { border?: number; radius?: number } = {}): string {
+    const border = opts.border ?? 16;
+    const radius = opts.radius ?? 4;
+    const prefix = BASE_URL.length > 0 ? "solid" : "dashed";
+    return \`border: \${border}px \${prefix} transparent; border-radius: \${radius}px;\`;
+}
+const CARD_CSS = \`
+.notice-card {
+    min-height: \${CARD.minHeight}px;
+    padding: \${CARD.padding}px \${Math.max(CARD.padding, 22 + 4)}px;
+    \${frameCss({ border: CARD.border, radius: CARD.radius })}
+    opacity: 0;
+    visibility: hidden;
+}
+\`;
+function installStyle(id: string, css: string, refresh = false): HTMLStyleElement {
+    let style = document.getElementById(id) as HTMLStyleElement | null;
+    if (!style) {
+        style = document.createElement("style");
+        style.id = id;
+        style.textContent = css;
+        document.head.appendChild(style);
+    } else if (refresh) {
+        style.textContent = css;
+    }
+    return style;
+}
+console.log(singleLineHeight(), CARD_METRICS);
+installStyle("plain", ".plain-card { color: #332211; }");
+installStyle("notice", CARD_CSS);
+`,
+        { fileName: "ui-frozen-record-sheet.ts" },
+    );
+    assert.match(
+        cpp,
+        /ui_add_class_style\([^;]*, "plain-card", "color:#332211;"\)/,
+    );
+    assert.match(
+        cpp,
+        /ui_add_class_style\([^;]*, "notice-card", "min-height:72px;padding:8px 26px;/,
+    );
+    assert.match(cpp, /border:14px solid transparent;border-radius:5px;/);
+    assert.match(cpp, /opacity:0;visibility:hidden;/);
+});
+
+test("does not fold Object.freeze over a previously mutated object literal", () => {
+    assert.throws(
+        () =>
+            compileIrSource(
+                `
+const mutable = { border: 10 };
+mutable.border = 24;
+const frozen = Object.freeze(mutable);
+const style = document.createElement("style");
+style.textContent = \`.mut-card { border-width: \${frozen.border}px; }\`;
+document.head.appendChild(style);
+`,
+                { fileName: "ui-mutated-before-freeze.ts" },
+            ),
+        /A <style> element's text is a sheet generation knows here/,
+    );
+});
+
+test("passed-on DOM pointer listeners receive timeStamp, isTrusted and pointer record fields", () => {
+    const { cpp } = compileIrSource(
+        `
+const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+function onPointer(e: PointerEvent): void {
+    console.log(e.timeStamp, e.isTrusted, e.defaultPrevented, e.currentTarget, e.relatedTarget);
+}
+function attach(target: EventTarget, name: string, handler: EventListener): void {
+    target.addEventListener(name, handler);
+}
+attach(canvas, "pointerdown", onPointer as EventListener);
+`,
+        { fileName: "ui-passed-pointer-event.ts" },
+    );
+    assert.match(cpp, /"timeStamp"/);
+    assert.match(cpp, /event\.dom->time_stamp/);
+    assert.match(cpp, /"isTrusted"/);
+    assert.match(cpp, /event\.dom->trusted/);
+    assert.match(cpp, /"currentTarget"/);
+    assert.match(cpp, /"defaultPrevented"/);
 });

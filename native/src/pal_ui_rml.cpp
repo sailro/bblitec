@@ -45,6 +45,17 @@ void UiSystemInterface::SetMouseCursor(const Rml::String& name) {
     }
 }
 
+void UiSystemInterface::JoinPath(Rml::String& translated_path, const Rml::String& document_path,
+                                 const Rml::String& path) {
+    if (ascii_istarts_with(path, "data:") || ascii_istarts_with(path, "http://") ||
+        ascii_istarts_with(path, "https://") || ascii_istarts_with(path, "bbl-mask://") ||
+        ascii_istarts_with(path, "bbl-nearest://") || ascii_istarts_with(path, "bbl-canvas://")) {
+        translated_path = path;
+        return;
+    }
+    SystemInterface_SDL::JoinPath(translated_path, document_path, path);
+}
+
 namespace {
 
 [[maybe_unused]] std::optional<SystemFontFace>
@@ -224,6 +235,25 @@ UiRmlRuntime::UiRmlRuntime(Engine& engine, SDL_Window* window, std::uint32_t wid
                          fallback->face_index != system_regular->face_index)) {
             load_rml_font(*fallback, fallback->family, 400, true);
         }
+#if defined(_WIN32)
+        // Register optional Windows CJK fallback faces so multilingual UI text renders cleanly,
+        // along with their bold faces so weight-matched fallback lookup renders bold CJK/Hangul.
+        for (const auto& candidates :
+             {std::initializer_list<std::string_view>{"Microsoft YaHei UI", "Microsoft YaHei"},
+              std::initializer_list<std::string_view>{"Yu Gothic UI", "Meiryo", "MS Gothic"},
+              std::initializer_list<std::string_view>{"Malgun Gothic"}}) {
+            if (const auto cjk = first_system_font(candidates, 400);
+                cjk && (cjk->path != system_regular->path ||
+                        cjk->face_index != system_regular->face_index)) {
+                load_rml_font(*cjk, cjk->family, 400, true);
+                if (const auto cjk_bold = find_system_font(cjk->family, 700);
+                    cjk_bold &&
+                    (cjk_bold->path != cjk->path || cjk_bold->face_index != cjk->face_index)) {
+                    load_rml_font(*cjk_bold, cjk->family, 700, false);
+                }
+            }
+        }
+#endif
 #if defined(__linux__)
         // Noto's two symbol faces cover complementary Unicode ranges:
         // Symbols 2 omits the ordinary directional arrows in Symbols.
@@ -343,6 +373,8 @@ UiRmlRuntime::UiRmlRuntime(Engine& engine, SDL_Window* window, std::uint32_t wid
             context->Update();
         }
         update_intrinsic_widths();
+        if (sync_transform_origins())
+            context->Update();
 #if BBLITE_HAS_DOM_INPUT
         auto& input = dom_input(engine);
         input.hit_path = [this](double x, double y) {
@@ -370,13 +402,69 @@ UiRmlRuntime::UiRmlRuntime(Engine& engine, SDL_Window* window, std::uint32_t wid
             const Rml::Vector2f size{context->GetDimensions()};
             if (x < 0 || y < 0 || point.x > size.x || point.y > size.y)
                 return std::nullopt;
-            // The display's own hit test leaves ordinary elements transparent until a
-            // listener opts them in (`element_style`); CSS hit-tests every element whose
-            // pointer-events are not none, so the root's inherited none is lifted for the
-            // query.
-            document->SetProperty("pointer-events", "auto");
-            context->Update();
-            auto* hit = context->GetElementAtPoint(point);
+            // Pure-read CSS hit test lifting the root document's synthetic
+            // `pointer-events:none` without mutating document style or running
+            // `context->Update()`.
+            struct HitCandidate {
+                Rml::Element* element = nullptr;
+                float z_index = 0.0f;
+                std::size_t order = 0;
+            };
+            const auto walk = [&](const auto& self, Rml::Element* el, bool inherited_pe,
+                                  bool is_root) -> Rml::Element* {
+                const auto& style = el->GetComputedValues();
+                if (style.display() == Rml::Style::Display::None)
+                    return nullptr;
+                bool effective_pe = inherited_pe;
+                if (style.pointer_events() == Rml::Style::PointerEvents::Auto) {
+                    effective_pe = true;
+                } else if (!is_root &&
+                           el->GetLocalProperty(Rml::PropertyId::PointerEvents) != nullptr) {
+                    effective_pe = false;
+                }
+                bool children_clipped = false;
+                if (!is_root && (style.overflow_x() != Rml::Style::Overflow::Visible ||
+                                 style.overflow_y() != Rml::Style::Overflow::Visible)) {
+                    Rml::Vector2f local = point;
+                    if (el->Project(local)) {
+                        const Rml::Vector2f pad_pos = el->GetAbsoluteOffset(Rml::BoxArea::Padding);
+                        const Rml::Vector2f pad_size = el->GetBox().GetSize(Rml::BoxArea::Padding);
+                        if (local.x < pad_pos.x || local.y < pad_pos.y ||
+                            local.x > pad_pos.x + pad_size.x || local.y > pad_pos.y + pad_size.y)
+                            children_clipped = true;
+                    }
+                }
+                const int count = el->GetNumChildren(false);
+                if (count > 0) {
+                    std::vector<HitCandidate> children;
+                    children.reserve(static_cast<std::size_t>(count));
+                    for (int i = 0; i < count; ++i) {
+                        Rml::Element* child = el->GetChild(i);
+                        if (!child || rmlui_dynamic_cast<Rml::ElementText*>(child))
+                            continue;
+                        if (children_clipped &&
+                            child->GetComputedValues().position() != Rml::Style::Position::Fixed)
+                            continue;
+                        children.push_back(
+                            {child, child->GetZIndex(), static_cast<std::size_t>(i)});
+                    }
+                    std::stable_sort(children.begin(), children.end(),
+                                     [](const HitCandidate& a, const HitCandidate& b) {
+                                         if (a.z_index != b.z_index)
+                                             return a.z_index > b.z_index;
+                                         return a.order > b.order;
+                                     });
+                    for (const auto& candidate : children) {
+                        if (Rml::Element* hit = self(self, candidate.element, effective_pe, false))
+                            return hit;
+                    }
+                }
+                if (effective_pe && style.visibility() == Rml::Style::Visibility::Visible &&
+                    el->IsPointWithinElement(point))
+                    return el;
+                return nullptr;
+            };
+            Rml::Element* hit = document ? walk(walk, document, true, true) : nullptr;
             std::optional<DomEventTarget> found = DomEventTarget::document();
             if (this->engine.dom_input->canvas_background &&
                 (!hit || hit == document || hit == document_body ||
@@ -388,8 +476,6 @@ UiRmlRuntime::UiRmlRuntime(Engine& engine, SDL_Window* window, std::uint32_t wid
                         found = target;
                         break;
                     }
-            document->RemoveProperty("pointer-events");
-            context->Update();
             return found;
         };
         input.focus_path = [this] {
@@ -398,7 +484,24 @@ UiRmlRuntime::UiRmlRuntime(Engine& engine, SDL_Window* window, std::uint32_t wid
             // A shape takes the keys its root's element holds focus for.
             if (const auto shape = delegated_focus())
                 return dom_ui_path(this->engine, *shape);
-            return event_path(context->GetFocusElement());
+            Rml::Element* focused = context->GetFocusElement();
+            if (!focused || focused == document || focused == document_body ||
+                focused == context->GetRootElement()) {
+                Rml::Element* primary_canvas = nullptr;
+                std::size_t canvas_count = 0;
+                const std::size_t limit =
+                    std::min(this->engine.ui_elements.size(), projected_elements.size());
+                for (std::size_t i = 0; i < limit; ++i) {
+                    const auto& rec = this->engine.ui_elements[i];
+                    if (rec.external_gpu_canvas && projected_elements[i].element) {
+                        primary_canvas = projected_elements[i].element;
+                        ++canvas_count;
+                    }
+                }
+                if (canvas_count == 1 && primary_canvas)
+                    return event_path(primary_canvas);
+            }
+            return event_path(focused);
         };
         input.can_activate = [this](DomEventTarget target) {
             if (target.kind != DomEventTargetKind::Element)
@@ -528,9 +631,19 @@ bool UiRmlRuntime::sync_text_form_metrics() {
 void substitute_css(const Rml::String& property, Rml::String& value) {
     if (!substitution_runtime)
         throw std::runtime_error("CSS variable substitution needs the retained UI runtime.");
-    // Substituted values were projected when set: only math and colours over var() remain.
+    // Substituted values were projected when set: only math, colours, and
+    // percentage scale factors over var() remain.
     constexpr std::string_view pending[] = {"calc(", "min(", "max(", "clamp(", "bbl-css-color("};
-    if (std::none_of(std::begin(pending), std::end(pending), [&](std::string_view token) {
+    const bool has_scale_percent =
+        (property == "transform" || property == "bbl-transform" || property == "scale") &&
+        value.find('%') != Rml::String::npos;
+    const bool has_font_family =
+        property == "font-family" &&
+        (value.find(',') != Rml::String::npos || value.find("system-ui") != Rml::String::npos ||
+         value.find("sans-serif") != Rml::String::npos ||
+         value.find("monospace") != Rml::String::npos);
+    if (!has_scale_percent && !has_font_family &&
+        std::none_of(std::begin(pending), std::end(pending), [&](std::string_view token) {
             return value.find(token) != Rml::String::npos;
         }))
         return;
@@ -561,7 +674,8 @@ std::optional<UiRmlNextUpdate> ui_rml_next_update(const UiRmlRuntime& runtime) {
                            runtime.context->GetNextUpdateDelay()};
 }
 
-void update_ui_rml_runtime(UiRmlRuntime& runtime, std::uint32_t width, std::uint32_t height) {
+void update_ui_rml_runtime(UiRmlRuntime& runtime, std::uint32_t width, std::uint32_t height,
+                           bool defer_scroll_dispatch) {
     auto& cpu = runtime.render_interface.cpu;
     double checkpoint = cpu.now();
     if (cpu.enabled)
@@ -585,12 +699,19 @@ void update_ui_rml_runtime(UiRmlRuntime& runtime, std::uint32_t width, std::uint
         runtime.style_trace_written = false;
     if (cpu.enabled && tree_changed)
         ++cpu.sample.changed;
-    if (tree_changed || viewport_changed)
-        runtime.sync_style_sheet(viewport_changed);
+    const bool style_sheet_changed =
+        viewport_changed || runtime.parameterized_keyframes_dirty ||
+        runtime.projected_style_revision != runtime.engine.ui_style_revision;
+    if (tree_changed || viewport_changed || runtime.parameterized_keyframes_dirty)
+        runtime.sync_style_sheet(viewport_changed || runtime.parameterized_keyframes_dirty);
     const bool media_changed = runtime.sync_media_themes();
     const bool text_only =
         tree_changed && !media_changed && !viewport_changed && runtime.sync_text_updates();
-    if ((tree_changed && !text_only) || media_changed || viewport_changed) {
+    const bool inline_only = tree_changed && !text_only && !media_changed && !viewport_changed &&
+                             !style_sheet_changed && runtime.sync_inline_updates();
+    if (media_changed || viewport_changed)
+        runtime.private_style_rules_dirty = true;
+    if ((tree_changed && !text_only && !inline_only) || media_changed || viewport_changed) {
         if (cpu.enabled)
             ++cpu.sample.full;
         runtime.sync_tree();
@@ -607,6 +728,7 @@ void update_ui_rml_runtime(UiRmlRuntime& runtime, std::uint32_t width, std::uint
     }
     cpu.split(cpu.sample.projection, checkpoint);
     runtime.listen_transitions();
+    runtime.listen_scrolls();
     runtime.context->Update();
     if (runtime.restore_stopped_animation_declarations())
         runtime.context->Update();
@@ -619,70 +741,179 @@ void update_ui_rml_runtime(UiRmlRuntime& runtime, std::uint32_t width, std::uint
         runtime.context->Update();
     if (runtime.sync_focus_within())
         runtime.context->Update();
-    const bool hover_changed = runtime.sync_hover_states();
+    std::vector<std::uint32_t> hover_changed_indices;
+    const bool hover_changed = runtime.sync_hover_states(&hover_changed_indices);
     const bool containers_changed = runtime.sync_container_queries();
-    if (hover_changed || containers_changed) {
+    bool hover_private_changed = false;
+    if (containers_changed) {
         if (cpu.enabled)
             ++cpu.sample.reproject;
         // Public conditional declarations are handled by RmlUi itself. Re-run the
         // private projection so intrinsic widths and decorators observe the
         // same active selector set.
+        runtime.private_style_rules_dirty = true;
         runtime.sync_tree();
         runtime.context->Update();
         root_font_changed = runtime.sync_root_font_math() || root_font_changed;
+    } else if (hover_changed) {
+        hover_private_changed = runtime.sync_hover_private_styles(hover_changed_indices);
+        if (hover_private_changed) {
+            if (cpu.enabled)
+                ++cpu.sample.reproject;
+            runtime.context->Update();
+            root_font_changed = runtime.sync_root_font_math() || root_font_changed;
+        }
     }
+    const bool localized_tree_sync =
+        tree_changed && !media_changed && !viewport_changed && !style_sheet_changed &&
+        !root_font_changed && !focus_changed && !containers_changed && !hover_changed &&
+        !runtime.last_sync_was_full && !runtime.last_sync_dirty_roots.empty();
+    const bool localized_hover_sync =
+        hover_changed && !media_changed && !viewport_changed && !style_sheet_changed &&
+        !root_font_changed && !focus_changed && !containers_changed &&
+        (!tree_changed || (!runtime.last_sync_was_full && !runtime.last_sync_dirty_roots.empty()));
+    std::vector<UiElementHandle> localized_roots;
+    const std::vector<UiElementHandle>* dirty_handles = nullptr;
+    if (localized_tree_sync) {
+        dirty_handles = &runtime.last_sync_dirty_roots;
+    } else if (localized_hover_sync) {
+        if (tree_changed)
+            localized_roots = runtime.last_sync_dirty_roots;
+        for (const std::uint32_t idx : hover_changed_indices) {
+            if (idx >= runtime.engine.ui_elements.size())
+                continue;
+            const auto& rec = runtime.engine.ui_elements[idx];
+            localized_roots.push_back(UiElementHandle{idx, rec.generation});
+            // Include following siblings only when a rule uses sibling combinators (+/~).
+            if (runtime.any_private_rule_uses_sibling) {
+                const UiElementHandle parent = rec.parent;
+                if (parent.value < runtime.engine.ui_elements.size()) {
+                    const auto& siblings = runtime.engine.ui_elements[parent.value].children;
+                    bool after = false;
+                    for (const UiElementHandle sib : siblings) {
+                        if (after)
+                            localized_roots.push_back(sib);
+                        else if (sib.value == idx)
+                            after = true;
+                    }
+                }
+            }
+        }
+        if (!localized_roots.empty())
+            dirty_handles = &localized_roots;
+    }
+    std::vector<Rml::Element*> dirty_rml_roots;
+    if (dirty_handles) {
+        dirty_rml_roots.reserve(dirty_handles->size());
+        for (const UiElementHandle h : *dirty_handles) {
+            if (h.value < runtime.projected_elements.size() &&
+                runtime.projected_elements[h.value].element)
+                dirty_rml_roots.push_back(runtime.projected_elements[h.value].element);
+        }
+    }
+    const bool pure_text_localized = text_only && localized_tree_sync;
     bool generated_changed = false;
-    if (tree_changed || media_changed || viewport_changed || root_font_changed || focus_changed ||
-        hover_changed || containers_changed) {
-        generated_changed = runtime.sync_generated_content();
+    if (!pure_text_localized &&
+        (tree_changed || media_changed || viewport_changed || root_font_changed || focus_changed ||
+         containers_changed ||
+         (hover_changed && runtime.any_generated_rule_uses_interaction_state))) {
+        generated_changed = runtime.sync_generated_content(dirty_handles);
         if (generated_changed) {
             runtime.context->Update();
             // New boxes receive their computed display in the first update.
             // A second pass creates anonymous flex text items when required.
-            if (runtime.sync_generated_content())
+            if (runtime.sync_generated_content(dirty_handles))
                 runtime.context->Update();
         }
     }
-    if (runtime.sync_text_wrappers())
-        runtime.context->Update();
-    if (runtime.sync_control_states())
-        runtime.context->Update();
+    const bool ui_dirty = tree_changed || media_changed || viewport_changed || root_font_changed ||
+                          focus_changed || hover_changed || containers_changed || generated_changed;
+    bool post_decorations_changed = false;
+    if (ui_dirty && !pure_text_localized) {
+        if (runtime.sync_text_wrappers(dirty_handles))
+            post_decorations_changed = true;
+        if (runtime.sync_control_states(dirty_handles ? &dirty_rml_roots : nullptr))
+            post_decorations_changed = true;
+    }
     if (runtime.select_top_layer.sync(*runtime.context))
-        runtime.context->Update();
-    if (focus_changed || hover_changed || media_changed || viewport_changed || generated_changed ||
-        containers_changed) {
+        post_decorations_changed = true;
+    if (media_changed || viewport_changed || generated_changed || containers_changed ||
+        ((focus_changed || hover_changed) && runtime.sheet_has_interaction_text_gradient)) {
         runtime.invalidate_gradient_text();
     }
-    if (runtime.sync_svg_current_colors()) {
-        runtime.context->Update();
+    if (ui_dirty && !pure_text_localized) {
+        if (runtime.sync_svg_current_colors())
+            post_decorations_changed = true;
+        if (runtime.refresh_gradient_text())
+            post_decorations_changed = true;
     }
-    if (runtime.refresh_gradient_text())
-        runtime.context->Update();
-    if (runtime.background_styles.sync(*runtime.document))
+    const bool background_changed =
+        pure_text_localized ? false
+        : dirty_handles     ? runtime.background_styles.sync_subtrees(dirty_rml_roots)
+                            : runtime.background_styles.sync(*runtime.document, ui_dirty, ui_dirty);
+    if (post_decorations_changed || background_changed)
         runtime.context->Update();
     const bool canvas_layout_changed = std::exchange(runtime.canvas_layout_changed, false);
     const bool layout_changed = canvas_layout_changed || tree_changed || viewport_changed ||
                                 root_font_changed || media_changed || generated_changed ||
-                                containers_changed || hover_changed;
+                                containers_changed || hover_private_changed;
+    const bool intrinsic_changed =
+        runtime.any_intrinsic_dirty || canvas_layout_changed || viewport_changed ||
+        root_font_changed || media_changed || generated_changed || containers_changed ||
+        (tree_changed && !text_only && (!inline_only || runtime.inline_touched_intrinsic));
     cpu.split(cpu.sample.decorations, checkpoint);
-    if (layout_changed)
-        runtime.update_intrinsic_widths();
+    if (intrinsic_changed)
+        runtime.update_intrinsic_widths(viewport_changed || root_font_changed);
     cpu.split(cpu.sample.intrinsic, checkpoint);
     // Scrolling needs the settled layout; client rectangles then report the scrolled boxes.
     const bool scrolled = runtime.sync_scroll_requests();
     if (scrolled)
         runtime.context->Update();
-    runtime.sync_client_rects(layout_changed || scrolled);
+    const bool has_scroll_events = !runtime.scrolled_elements.empty();
+    runtime.sync_client_rects(
+        layout_changed || scrolled || has_scroll_events || (hover_changed && !dirty_handles),
+        (!layout_changed && !scrolled && !has_scroll_events && hover_changed) ? dirty_handles
+                                                                              : nullptr);
+    if (has_scroll_events && !defer_scroll_dispatch)
+        runtime.dispatch_scrolled_elements();
     cpu.split(cpu.sample.rectangles, checkpoint);
-    if (layout_changed || focus_changed) {
-        runtime.sync_outlines(!text_only || focus_changed || hover_changed || containers_changed ||
-                              generated_changed);
-        runtime.context->Update();
+    if (layout_changed || focus_changed || hover_private_changed) {
+        // Full sync_tree() already populates projected.outline / outline_offset;
+        // only re-evaluate outline rules when post-tree focus/generated states changed.
+        const bool outlines_changed = runtime.sync_outlines(focus_changed || generated_changed);
+        const bool origins_changed = runtime.sync_transform_origins();
+        if (outlines_changed || origins_changed)
+            runtime.context->Update();
     }
-    if (runtime.update_gradient_text())
+    const bool gradient_changed = runtime.update_gradient_text();
+    if (gradient_changed)
         runtime.context->Update();
+    runtime.last_update_mutated = ui_dirty || background_changed || scrolled || has_scroll_events ||
+                                  canvas_layout_changed || gradient_changed ||
+                                  runtime.last_metrics_changed;
     cpu.split(cpu.sample.outlines, checkpoint);
 }
+
+bool ui_rml_last_metrics_changed(const UiRmlRuntime& runtime) {
+    return runtime.last_metrics_changed;
+}
+
+bool ui_rml_last_mutated(const UiRmlRuntime& runtime) { return runtime.last_update_mutated; }
+
+double ui_rml_next_update_delay(const UiRmlRuntime& runtime) {
+    return runtime.context ? runtime.context->GetNextUpdateDelay()
+                           : std::numeric_limits<double>::infinity();
+}
+
+bool ui_rml_has_visible_animation(const UiRmlRuntime& runtime) {
+    return runtime.context && runtime.context->HasVisibleActiveAnimations();
+}
+
+const UiRenderFrame& cached_ui_rml_frame(const UiRmlRuntime& runtime) {
+    return runtime.render_interface.frame;
+}
+
+void dispatch_ui_rml_scrolls(UiRmlRuntime& runtime) { runtime.dispatch_scrolled_elements(); }
 
 } // namespace pal
 } // namespace bbl

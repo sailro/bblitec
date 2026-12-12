@@ -240,6 +240,172 @@ int main() try {
         at(2900);
         check(close_to(raw(brief)->GetComputedValues().group_opacity() * 100, 0, "brief end"),
               "the brief transition ends");
+
+        // Toggle switch pseudo-element transition: left: calc(100% - 23px) <-> left: 3px
+        // with overshooting cubic-bezier(.2, .9, .3, 1.6), plus a simultaneous out-of-flow
+        // margin-left rule change while another element dirties layout on the same frame.
+        ui_add_class_style(engine, sheet, "sw",
+                           "position:relative;width:48px;height:26px;flex:0 0 auto;");
+        ui_add_style_rule(
+            engine, sheet,
+            UiStyleRule{
+                .selector = UiStyleSelectorKind::Sequence,
+                .primary = ".sw input",
+                .style = "position:absolute;top:0;right:0;bottom:0;left:0;width:100%;"
+                         "height:100%;margin:0;opacity:0;z-index:2;",
+                .sequence = {
+                    {UiSelectorRelation::Self, {{UiSelectorTestKind::Class, "sw", ""}}},
+                    {UiSelectorRelation::Descendant, {{UiSelectorTestKind::Tag, "input", ""}}},
+                }});
+        ui_add_class_style(engine, sheet, "sw-knob",
+                           "position:absolute;top:0;right:0;bottom:0;left:0;box-sizing:border-box;"
+                           "transition:background 180ms ease;");
+        ui_add_style_rule(
+            engine, sheet,
+            UiStyleRule{
+                .selector = UiStyleSelectorKind::Sequence,
+                .primary = ".sw-knob",
+                .style = "position:absolute;top:3px;left:3px;width:20px;height:20px;"
+                         "transition:left 220ms cubic-bezier(.2, .9, .3, 1.6);",
+                .sequence =
+                    {
+                        {UiSelectorRelation::Self, {{UiSelectorTestKind::Class, "sw-knob", ""}}},
+                    },
+                .generated = UiGeneratedPart::After,
+                .content = UiGeneratedContent{true, {{UiContentPartKind::Text, ""}}}});
+        ui_add_style_rule(
+            engine, sheet,
+            UiStyleRule{
+                .selector = UiStyleSelectorKind::Sequence,
+                .primary = ".sw input:checked + .sw-knob",
+                .style = "left:calc(100% - 23px);",
+                .sequence =
+                    {
+                        {UiSelectorRelation::Self, {{UiSelectorTestKind::Class, "sw", ""}}},
+                        {UiSelectorRelation::Descendant,
+                         {{UiSelectorTestKind::Tag, "input", ""},
+                          {UiSelectorTestKind::Checked, "", ""}}},
+                        {UiSelectorRelation::Next, {{UiSelectorTestKind::Class, "sw-knob", ""}}},
+                    },
+                .generated = UiGeneratedPart::After});
+        ui_add_class_style(engine, sheet, "abs-margin-off",
+                           "position:absolute;top:340px;left:100px;width:20px;height:20px;"
+                           "margin-left:0px;");
+        ui_add_class_style(engine, sheet, "abs-margin-on", "margin-left:-23px;");
+        const auto sw = ui_create_element(engine, "span");
+        ui_set_attribute(engine, sw, "class", "sw");
+        ui_set_attribute(engine, sw, "style", "position:absolute;top:300px;left:100px;");
+        const auto sw_input = ui_create_element(engine, "input");
+        ui_set_attribute(engine, sw_input, "type", "checkbox");
+        ui_set_checked(engine, sw_input, true);
+        const auto sw_knob = ui_create_element(engine, "span");
+        ui_set_attribute(engine, sw_knob, "class", "sw-knob");
+        ui_append_child(engine, sw, sw_input);
+        ui_append_child(engine, sw, sw_knob);
+        ui_append_to_root(engine, sw);
+        const auto abs_margin = make("", "abs-margin-off abs-margin-on");
+        const auto dirty_peer =
+            make("position:absolute;top:380px;left:10px;width:20px;height:10px;", "");
+        at(3000);
+        auto* raw_knob = raw(sw_knob);
+        Rml::Element* raw_after = nullptr;
+        for (int i = 0; i < raw_knob->GetNumChildren(); ++i) {
+            if (raw_knob->GetChild(i)->GetPseudoElement() == Rml::Element::PseudoElement::After)
+                raw_after = raw_knob->GetChild(i);
+        }
+        check(raw_after != nullptr, "switch ::after generated element exists");
+        const auto after_rel_x = [&] {
+            return raw_after->GetAbsoluteOffset(Rml::BoxArea::Border).x -
+                   raw_knob->GetAbsoluteOffset(Rml::BoxArea::Border).x;
+        };
+        check(close_to(after_rel_x(), 25.f, "switch initial ON left"),
+              "switch ::after starts at calc(100% - 23px) == 25px");
+        check(close_to(left(abs_margin), 77.f, "abs-margin initial"),
+              "out-of-flow element applies initial negative margin-left");
+        // Toggle OFF while dirty_peer also dirties layout in the same frame.
+        ui_set_style_property(engine, dirty_peer, "width", "40px");
+        ui_toggle_class(engine, abs_margin, "abs-margin-on", false);
+        ui_set_checked(engine, sw_input, false);
+        at(3000);
+        check(
+            close_to(left(abs_margin), 100.f, "abs-margin cleared"),
+            "cached out-of-flow element relayouts when margin-left changes alongside a dirty peer");
+        for (int step = 1; step <= 25; ++step)
+            at(3000 + step * 16);
+        check(close_to(after_rel_x(), 3.f, "switch OFF final left"),
+              "switch ::after settles at left:3px after ON->OFF transition");
+        // Toggle back ON
+        ui_set_checked(engine, sw_input, true);
+        at(3500);
+        for (int step = 1; step <= 25; ++step)
+            at(3500 + step * 16);
+        check(close_to(after_rel_x(), 25.f, "switch ON final left"),
+              "switch ON final left settles at 25px after OFF->ON transition");
+
+        // Fixed centered flex card with overflow-y:auto, opacity 0->1 + bbl-transform transition,
+        // and multi-line var()/calc() filter matching authored stylesheet emission.
+        ui_add_class_style(engine, sheet, "card-host", "--vw: 12.8px; --vh: 7.2px; --night: 0;");
+        ui_add_class_style(
+            engine, sheet, "help-card",
+            "position:absolute;left:50%;top:50%;z-index:24;display:flex;flex-direction:column;"
+            "gap:16px;box-sizing:border-box;max-width:calc(92 * var(--vw));"
+            "max-height:calc(92 * var(--vh));overflow-y:auto;padding:26px 36px 22px;"
+            "border-radius:5px;color:#5d4630;background-clip:border-box;bbl-background-image:none;"
+            "bbl-background-size:auto;bbl-background-position:0% 0%;bbl-background-repeat:repeat;"
+            "bbl-background-origin:padding-box;bbl-background-attachment:scroll;"
+            "background-color:transparent;"
+            "bbl-background-image:linear-gradient(180deg, rgba(255, 252, 245, 0.97), rgba(255, 238, 206, 0.97));"
+            "border-image:none;border:1px solid rgba(176, 138, 88, 0.36);"
+            "box-shadow:0 14px 38px rgba(60, 45, 30, 0.30), inset 0 1px 0 rgba(255, 255, 255, 0.9), inset 0 -2px 5px rgba(180, 140, 90, 0.16);"
+            "cursor:pointer;pointer-events:none;opacity:0;"
+            "bbl-transform:translate(-50%, -50%) scale(0.96);"
+            "transition:opacity 320ms ease, bbl-transform 320ms ease;"
+            "filter:brightness(calc(1 - var(--night) * 0.26))\n"
+            "    sepia(calc(var(--night) * 0.28))\n"
+            "    saturate(calc(1 - var(--night) * 0.08))\n"
+            "    drop-shadow(0 0 calc(var(--night) * 12px) rgba(255, 172, 88, calc(var(--night) * 0.2)));;"
+            "--bbl-authored-display:1;");
+        ui_add_style_rule(
+            engine, sheet,
+            UiStyleRule{
+                .selector = UiStyleSelectorKind::CompoundClass,
+                .primary = "help-card",
+                .secondary = "is-on",
+                .style =
+                    "opacity:1;bbl-transform:translate(-50%, -50%) scale(1);pointer-events:auto;"});
+        const auto card_host = make("", "card-host");
+        const auto help_card = ui_create_element(engine, "div");
+        ui_set_attribute(engine, help_card, "class", "help-card");
+        const auto help_title = ui_create_element(engine, "div");
+        ui_set_text(engine, help_title, "CAMERA CONTROLS");
+        const auto help_body = ui_create_element(engine, "div");
+        ui_set_attribute(engine, help_body, "style", "display:grid;gap:10px;");
+        const auto help_row = ui_create_element(engine, "div");
+        ui_set_attribute(engine, help_row, "style", "display:flex;align-items:center;gap:14px;");
+        const auto help_lbl = ui_create_element(engine, "span");
+        ui_set_text(engine, help_lbl, "Left-button drag to rotate");
+        ui_append_child(engine, help_row, help_lbl);
+        ui_append_child(engine, help_body, help_row);
+        ui_append_child(engine, help_card, help_title);
+        ui_append_child(engine, help_card, help_body);
+        ui_append_child(engine, card_host, help_card);
+        at(4000);
+        const auto& frame_before = pal::record_ui_rml_frame(runtime, 640, 480);
+        const std::size_t draws_before = frame_before.draws.size();
+        ui_set_class(engine, help_card, "is-on", true);
+        at(4016);
+        for (int step = 1; step <= 30; ++step)
+            at(4016 + step * 16);
+        const auto& frame_after = pal::record_ui_rml_frame(runtime, 640, 480);
+        auto* card_el = raw(help_card);
+        const auto card_sz = card_el->GetBox().GetSize(Rml::BoxArea::Border);
+        const float card_op = card_el->GetComputedValues().group_opacity();
+        const auto card_rect = ui_get_client_rect(engine, help_card);
+        check(card_sz.x > 100.f && card_sz.y > 40.f, "help card has non-zero laid-out box");
+        check(card_op > 0.95f, "help card opacity transitions to 1");
+        check(card_rect.left > 0.f && card_rect.top > 0.f && card_rect.width > 100.f,
+              "help card client rect is centered on screen");
+        check(frame_after.draws.size() > draws_before, "help card emits draws when is-on is added");
     }
     SDL_DestroyWindow(window);
     SDL_Quit();

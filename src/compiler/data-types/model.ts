@@ -56,6 +56,7 @@ export type HandleKind =
     | "flow-graph-runtime"
     | "audio-buffer"
     | "audio-engine"
+    | "audio-engine-media-stream"
     | "audio-source"
     | "static-sound"
     | "audio-bus"

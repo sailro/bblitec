@@ -108,6 +108,10 @@ int main() {
     assert(sample.width_fallback == 2 && sample.cache_hits == 0 && sample.mapping == 2);
 
     // A finite hot set must evict old runs, and oversized runs must remain uncached.
+    const std::size_t default_max_entries = engine.shape_cache_max_entries;
+    const std::size_t default_max_bytes = engine.shape_cache_max_bytes;
+    engine.shape_cache_max_entries = 256;
+    engine.shape_cache_max_bytes = 64 * 1024;
     for (int index = 0; index < 260; ++index)
         engine.GetStringWidth(segoe, "Cache entry " + std::to_string(index), context,
                               Rml::Character::Null);
@@ -129,6 +133,8 @@ int main() {
                               Rml::Character::Null);
     // Fewer than 256 entries still evict when owned strings/vectors exceed 64 KiB.
     assert(engine.take_cpu_sample().cache_evictions > 0);
+    engine.shape_cache_max_entries = default_max_entries;
+    engine.shape_cache_max_bytes = default_max_bytes;
     assert(std::abs(engine.GetStringWidth(consolas, "ABCDEFGHIJKLMNOPQRSTUVWXYZ", context,
                                           Rml::Character::Null) -
                     186) < .5f);

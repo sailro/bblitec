@@ -322,13 +322,36 @@ export function resolveNativeStructFields(
             ),
         );
 
-    // A tuple's fields: the one value every store at its index gives,
-    // optional where a literal lacks the index, else a dynamic value.
+    // A tuple's fields: a native group where every allocation at its index
+    // belongs to one native group, else the one primitive/handle kind every
+    // store gives (optional where a literal lacks the index), else dynamic.
     for (const [root, layout] of tuples) {
         const arrays = members(root).filter(isArraySite);
         structFields.set(
             layout,
             layout.fields.map((each, index): NativeField => {
+                const held = arrays.flatMap((site) => [
+                    ...(site.slots?.get(index)?.values ?? []),
+                ]);
+                const lackedIndex = arrays.some(
+                    (site) => tupleStores.get(site)!.length <= index,
+                );
+                const native = held.find(isCandidate);
+                if (
+                    !lackedIndex &&
+                    native &&
+                    groups.has(native) &&
+                    held.every(
+                        (value) =>
+                            isCandidate(value) &&
+                            groups.get(value) === groups.get(native),
+                    )
+                )
+                    return {
+                        name: each.name,
+                        kind: "group",
+                        group: find(native),
+                    };
                 const stores = [
                     ...arrays.flatMap(
                         (site) => tupleStores.get(site)![index] ?? [],
@@ -340,14 +363,12 @@ export function resolveNativeStructFields(
                         .map(([, , value]) => value),
                 ];
                 const kinds = new Set(stores.map(storeKey));
-                const decided = withAbsent(
-                    kinds,
-                    arrays.some(
-                        (site) => tupleStores.get(site)!.length <= index,
-                    ),
-                );
+                const decided = withAbsent(kinds, lackedIndex);
                 const [kind] = decided;
-                return decided.size === 1 && kind && heldFields.has(kind)
+                return held.length === 0 &&
+                    decided.size === 1 &&
+                    kind &&
+                    heldFields.has(kind)
                     ? {
                           name: each.name,
                           kind: "held",
@@ -356,7 +377,10 @@ export function resolveNativeStructFields(
                     : {
                           name: each.name,
                           kind: "value",
-                          stores: [...kinds],
+                          stores: [
+                              ...kinds,
+                              ...(held.length > 0 ? ["an allocation"] : []),
+                          ],
                       };
             }),
         );

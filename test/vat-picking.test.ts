@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+    composeDetailedThinInstancePickingShader,
     composeVatPickingShaders,
     vatPickingHeader,
 } from "../src/pinned-picking-shaders.js";
@@ -95,8 +96,35 @@ test("VAT picking composes each reached pin projection arm through the advanced 
     }
     assert.match(
         vatPickingHeader(variants),
-        /PickVatVariant, 3>[\s\S]*\{true, true, "picking-vat-2.vert", "picking-vat-2.frag"\}/,
+        /PickVatVariant, 3>[\s\S]*\{true, true, "picking-vat-2.vert", "picking-vat-2.frag", nullptr, nullptr\}/,
     );
+    const detailedVariants = await composeVatPickingShaders({
+        regular: true,
+        thinTexture: true,
+        thinStorage: true,
+        detailed: true,
+    });
+    assert.match(
+        vatPickingHeader(detailedVariants),
+        /PickVatVariant, 3>[\s\S]*\{true, true, "picking-vat-2.vert", "picking-vat-2.frag", "picking-vat-detailed-2.vert", "picking-vat-detailed-2.frag"\}/,
+    );
+    for (const variant of detailedVariants) {
+        assert.ok(
+            variant.detailedModule,
+            "detailed VAT variant emits a detailed module",
+        );
+        assert.equal(
+            variant.detailedModule.includes("@builtin(primitive_index)"),
+            true,
+        );
+        assert.equal(
+            variant.detailedModule.includes("@location(2) detail"),
+            true,
+        );
+    }
+    const detailedThin = await composeDetailedThinInstancePickingShader();
+    assert.equal(detailedThin.includes("@builtin(primitive_index)"), true);
+    assert.equal(detailedThin.includes("tiMesh"), true);
     assert.deepEqual(
         await composeVatPickingShaders({
             regular: false,

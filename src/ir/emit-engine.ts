@@ -17,9 +17,11 @@ import {
     emitEngineCall,
     emitEngineMethod,
     emitEnginePartsTexture,
+    emitEngineRenderTargetColorTexture,
     emitEngineValueMethod,
 } from "./emit-engine-calls.js";
 import {
+    emitEngineAuditedStyle,
     emitEngineAuthoredMarkup,
     emitEngineSelectorAlternatives,
     emitEngineColorField,
@@ -89,6 +91,7 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
             emitEngineTaskTexture(options, object, site),
         heldTexture: renderTextureValueCpp,
         styleAttribute: (call) => emitEngineStyleAttribute(options, call),
+        auditedStyle: (call) => emitEngineAuditedStyle(options, call),
         markupQuery: (call) => emitEngineMarkupQuery(options, call),
         authoredMarkup: (call) => emitEngineAuthoredMarkup(options, call),
         selectorAlternatives: (call) =>
@@ -102,6 +105,8 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
             emitEngineValueMethod(options, object, method, args, node),
         partsTexture: (part, node) =>
             emitEnginePartsTexture(options, part, node),
+        renderTargetColorTexture: (target, node) =>
+            emitEngineRenderTargetColorTexture(options, target, node),
         method: (object, method, args, node) =>
             emitEngineMethod(options, object, method, args, node),
     };

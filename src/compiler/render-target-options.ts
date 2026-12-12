@@ -50,6 +50,22 @@ export const renderTargetColorFormat: TableOption = {
     label: "color_format",
 };
 
+/** Runtime color format lookup from a JS string value, reusing `nativeTextureFormats`. */
+export function renderTargetColorFormatRuntimeCpp(boxedExpr: string): string {
+    const arms = [...nativeTextureFormats]
+        .map(
+            ([pin, native]) =>
+                `if (f == ${JSON.stringify(pin)}) return bbl::TextureFormatClass::${native};`,
+        )
+        .join(" ");
+    return `([](const bbl::ir::Value& v) -> bbl::TextureFormatClass { const std::string f = bbl::ir::to_string(v); ${arms} throw std::runtime_error("Unsupported render target color format '" + f + "'."); }(${boxedExpr}))`;
+}
+
+/** Runtime sample count lookup (`1u` or `4u`) from a JS number/undefined value. */
+export function renderTargetSamplesRuntimeCpp(boxedExpr: string): string {
+    return `([](const bbl::ir::Value& v) -> std::uint32_t { if (v.is<bbl::ir::Undefined>()) return 1u; const double n = bbl::ir::to_number(v); if (n == 1.0) return 1u; if (n == 4.0) return 4u; throw std::runtime_error("A render attachment's sample count must be 1 or 4."); }(${boxedExpr}))`;
+}
+
 export const renderTargetDepthFormat: TableOption = {
     table: spelled(
         [

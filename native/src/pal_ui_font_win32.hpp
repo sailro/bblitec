@@ -19,10 +19,13 @@
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
+#include <cstring>
+#include <list>
 #include <map>
 #include <memory>
 #include <stdexcept>
 #include <tuple>
+#include <unordered_map>
 #include <vector>
 
 namespace bbl::pal {
@@ -43,6 +46,8 @@ public:
         cpu_sample = {};
         return sample;
     }
+    std::size_t shape_cache_max_entries = 16384;
+    std::size_t shape_cache_max_bytes = 8 * 1024 * 1024;
 
 private:
     const bool cpu_profile = [] {
@@ -111,15 +116,45 @@ private:
     };
     using ShapeKey = std::tuple<std::string, std::string, Rml::Style::Direction,
                                 Rml::Style::FontKerning, std::uint32_t>;
+    using ShapeKeyView = std::tuple<std::string_view, std::string_view, Rml::Style::Direction,
+                                    Rml::Style::FontKerning, std::uint32_t>;
+    struct ShapeKeyHash {
+        using is_transparent = void;
+        static std::size_t combine(std::size_t seed, std::size_t value) noexcept {
+            return seed ^ (value + 0x9e3779b97f4a7c15ULL + (seed << 6) + (seed >> 2));
+        }
+        template <typename Key> std::size_t operator()(const Key& key) const noexcept {
+            std::size_t h = std::hash<std::string_view>{}(std::get<0>(key));
+            h = combine(h, std::hash<std::string_view>{}(std::get<1>(key)));
+            h = combine(h, static_cast<std::size_t>(std::get<2>(key)));
+            h = combine(h, static_cast<std::size_t>(std::get<3>(key)));
+            h = combine(h, static_cast<std::size_t>(std::get<4>(key)));
+            return h;
+        }
+    };
+    struct ShapeKeyEqual {
+        using is_transparent = void;
+        template <typename Left, typename Right>
+        bool operator()(const Left& left, const Right& right) const noexcept {
+            return std::get<4>(left) == std::get<4>(right) &&
+                   std::get<2>(left) == std::get<2>(right) &&
+                   std::get<3>(left) == std::get<3>(right) &&
+                   std::string_view(std::get<0>(left)) == std::string_view(std::get<0>(right)) &&
+                   std::string_view(std::get<1>(left)) == std::string_view(std::get<1>(right));
+        }
+    };
     struct ShapedRun {
         std::vector<UINT16> glyphs;
         std::vector<Rml::Vector2f> positions;
         float width = 0;
     };
+    struct CachedRun;
+    using ShapeCacheMap = std::unordered_map<ShapeKey, CachedRun, ShapeKeyHash, ShapeKeyEqual>;
+    using ShapeLruList = std::list<ShapeCacheMap::iterator>;
     struct CachedRun {
         ShapedRun run;
         std::size_t bytes = 0;
-        std::uint64_t used = 0;
+        ShapeLruList::iterator lru;
     };
     struct Face {
         Rml::FontFaceHandle fallback_handle;
@@ -129,9 +164,9 @@ private:
         std::map<std::tuple<UINT16, int, unsigned>, Glyph> glyphs;
         std::map<Rml::FontEffectsHandle, Rml::FontEffectList> effects;
         std::map<std::pair<Glyph*, std::size_t>, UiFontEffectRaster> effect_rasters;
-        std::map<ShapeKey, CachedRun, std::less<>> shapes;
+        ShapeCacheMap shapes;
+        ShapeLruList shape_lru;
         std::size_t shape_bytes = 0;
-        std::uint64_t shape_clock = 0;
     };
     struct ScriptAnalysis final : IDWriteTextAnalysisSource, IDWriteTextAnalysisSink {
         const std::wstring& text;
@@ -481,12 +516,12 @@ private:
                                 const Rml::TextShapingContext& context, ShapedRun& scratch) {
         // Face fixes the immutable font source, style, weight and size. The
         // borrowed lookup key avoids string allocation on a positive hit.
-        const auto key =
-            std::tuple{std::string_view(text.begin(), text.size()),
-                       std::string_view(context.language), context.text_direction,
-                       context.font_kerning, std::bit_cast<std::uint32_t>(context.letter_spacing)};
+        const ShapeKeyView key{std::string_view(text.begin(), text.size()),
+                               std::string_view(context.language), context.text_direction,
+                               context.font_kerning,
+                               std::bit_cast<std::uint32_t>(context.letter_spacing)};
         if (auto found = face.shapes.find(key); found != face.shapes.end()) {
-            found->second.used = ++face.shape_clock;
+            face.shape_lru.splice(face.shape_lru.begin(), face.shape_lru, found->second.lru);
             if (cpu_profile)
                 ++cpu_sample.cache_hits;
             return &found->second.run;
@@ -496,7 +531,8 @@ private:
         if (!indices(face, text, scratch.glyphs))
             return nullptr;
         scratch.width = shape(face, text, context, scratch.glyphs, scratch.positions);
-        constexpr std::size_t max_entries = 256, max_bytes = 64 * 1024;
+        const std::size_t max_entries = shape_cache_max_entries;
+        const std::size_t max_bytes = shape_cache_max_bytes;
         const auto vector_bytes = scratch.glyphs.capacity() * sizeof(UINT16) +
                                   scratch.positions.capacity() * sizeof(Rml::Vector2f);
         if (text.size() + context.language.size() + vector_bytes > max_bytes) {
@@ -513,21 +549,19 @@ private:
                 ++cpu_sample.cache_oversized;
             return &scratch;
         }
-        while (!face.shapes.empty() &&
+        while (!face.shape_lru.empty() &&
                (face.shapes.size() >= max_entries || face.shape_bytes + bytes > max_bytes)) {
-            const auto oldest = std::min_element(face.shapes.begin(), face.shapes.end(),
-                                                 [](const auto& left, const auto& right) {
-                                                     return left.second.used < right.second.used;
-                                                 });
+            const auto oldest = face.shape_lru.back();
+            face.shape_lru.pop_back();
             face.shape_bytes -= oldest->second.bytes;
             face.shapes.erase(oldest);
             if (cpu_profile)
                 ++cpu_sample.cache_evictions;
         }
         auto inserted =
-            face.shapes
-                .emplace(std::move(owned), CachedRun{std::move(scratch), bytes, ++face.shape_clock})
-                .first;
+            face.shapes.emplace(std::move(owned), CachedRun{std::move(scratch), bytes, {}}).first;
+        face.shape_lru.push_front(inserted);
+        inserted->second.lru = face.shape_lru.begin();
         face.shape_bytes += bytes;
         return &inserted->second.run;
     }
@@ -633,10 +667,36 @@ public:
         const CpuTimer timer(cpu_profile, cpu_sample.widths, cpu_sample.width_ms);
         auto& face = *static_cast<Face*>(handle.get());
         if (face.source && prior != Rml::Character::Null) {
-            const auto prefix = Rml::StringUtilities::ToUTF8(prior);
-            const auto joined = prefix + Rml::String(text.begin(), text.end());
-            return std::max(0.f, GetStringWidth(handle, joined, context, Rml::Character::Null) -
-                                     GetStringWidth(handle, prefix, context, Rml::Character::Null));
+            char prefix_buf[8];
+            std::size_t prefix_len = 0;
+            const auto cp = static_cast<std::uint32_t>(prior);
+            if (cp < 0x80u) {
+                prefix_buf[0] = static_cast<char>(cp);
+                prefix_len = 1;
+            } else {
+                const auto prefix = Rml::StringUtilities::ToUTF8(prior);
+                prefix_len = (std::min)(prefix.size(), sizeof(prefix_buf));
+                std::memcpy(prefix_buf, prefix.data(), prefix_len);
+            }
+            const Rml::StringView prefix_view(prefix_buf, prefix_buf + prefix_len);
+            char stack_joined[256];
+            if (prefix_len + text.size() <= sizeof(stack_joined)) {
+                std::memcpy(stack_joined, prefix_buf, prefix_len);
+                if (!text.empty())
+                    std::memcpy(stack_joined + prefix_len, text.begin(), text.size());
+                const Rml::StringView joined_view(stack_joined,
+                                                  stack_joined + prefix_len + text.size());
+                return std::max(
+                    0.f, GetStringWidth(handle, joined_view, context, Rml::Character::Null) -
+                             GetStringWidth(handle, prefix_view, context, Rml::Character::Null));
+            }
+            Rml::String joined;
+            joined.reserve(prefix_len + text.size());
+            joined.append(prefix_buf, prefix_len);
+            joined.append(text.begin(), text.size());
+            return std::max(0.f,
+                            GetStringWidth(handle, joined, context, Rml::Character::Null) -
+                                GetStringWidth(handle, prefix_view, context, Rml::Character::Null));
         }
         ShapedRun scratch;
         const auto* run = face.source ? shaped_run(face, text, context, scratch) : nullptr;
@@ -758,6 +818,7 @@ public:
             face.effect_rasters.clear();
             face.effects.clear();
             face.glyphs.clear();
+            face.shape_lru.clear();
             face.shapes.clear();
             face.shape_bytes = 0;
         });

@@ -62,6 +62,7 @@ const handleCppTypes: Record<HandleKind, string> = {
     "flow-graph-runtime": "std::shared_ptr<bbl::FlowGraphRuntime>",
     "audio-buffer": "bbl::pal::AudioBufferHandle",
     "audio-engine": "bbl::AudioEngineHandle",
+    "audio-engine-media-stream": "std::shared_ptr<bbl::AudioEngineMediaStream>",
     "audio-source": "std::shared_ptr<bbl::AudioInputSource>",
     "static-sound": "std::shared_ptr<bbl::StaticSound>",
     "audio-bus": "std::shared_ptr<bbl::AudioBus>",
@@ -290,6 +291,48 @@ export const SCENE_NODE_HANDLES: readonly EngineObjectKind[] = [
     "transform-node",
     "asset-root",
 ];
+
+/**
+ * Lightweight copyable, equality-comparable engine handles safe to hold
+ * natively in `bbl::js::Array<T>` and `bbl::js::Set<T>`.
+ */
+export const NATIVE_HANDLE_ARRAY_KINDS: ReadonlySet<HandleKind> = new Set([
+    "mesh",
+    "transform-node",
+    "scene-node",
+    "light",
+    "camera",
+    "material",
+    "texture",
+    "animation-group",
+    "sprite-layer",
+    "compute-storage-texture",
+    "compute-task",
+    "ui-element",
+    "render-target",
+    "task",
+    "shadow-generator",
+    "fog-volume",
+    "physics-body",
+    "physics-constraint",
+    "physics-shape",
+    "mesh-lod-instance",
+    "audio-node",
+    "audio-param",
+    "audio-buffer",
+    "static-sound",
+    "streaming-sound",
+    "storage-buffer",
+    "uniform-buffer",
+    "compute-dispatch",
+    "compute-binding-set",
+    "compute-shader",
+    "navigation",
+    "navigation-obstacle",
+    "asset",
+    "cube-texture",
+    "light-cookie",
+]);
 
 /** The native type a value of an engine object kind is held as. */
 export function engineObjectCppType(kind: EngineObjectKind): string {

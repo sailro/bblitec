@@ -31,3 +31,6 @@ export const GLOBAL_DEFINE_PROPERTY = "Object.defineProperty(globalThis)";
 
 /** The intrinsic a realm's harness hook is (`windowHook`). */
 export const WINDOW_HOOK = "globalThis.<hook>";
+
+/** A synchronous packaged `fetch(url)` -> `arrayBuffer()` read (`foldPackagedFetches`). */
+export const READ_PACKAGED_ARRAY_BUFFER = "fetch.packagedArrayBuffer";

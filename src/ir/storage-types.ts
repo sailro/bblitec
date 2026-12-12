@@ -9,6 +9,7 @@ import {
     valueKindOf,
 } from "../compiler/type-facts.js";
 import {
+    classMethod,
     type IrBinaryOperator,
     type IrExpression,
     type IrFunction,
@@ -59,7 +60,9 @@ export type Allocation =
     | MapSite
     | SetSite
     | DictionarySite
-    | TypedSite;
+    | TypedSite
+    | JsonSite
+    | PromiseSite;
 
 /** What a native array or map holds: one primitive kind, or one native group's values. */
 export type NativeElement =
@@ -99,14 +102,29 @@ export interface NativeGroups {
     readonly structFields: ReadonlyMap<IrLayout, readonly NativeField[]>;
     /** A struct group's absent value, where a place may hold none. */
     readonly absents: ReadonlyMap<IrLayout, "null" | "undefined">;
-    /** A map group's keys, or a set group's members: all strings, or all numbers. */
-    readonly keys: ReadonlyMap<MapSite | SetSite, "string" | "number">;
+    /** A map group's keys, or a set group's members: all strings, all numbers, or weak object keys. */
+    readonly keys: ReadonlyMap<MapSite, "string" | "number" | "weak">;
     /** The locals holding a closure every read calls directly. */
     readonly calledLocals: ReadonlySet<import("./model.js").IrLocal>;
     /** Why each allocation held dynamically is: the rule and the site that decided it. */
     readonly dynamic: ReadonlyMap<Allocation, string>;
     /** Each tuple group's struct, one field per index (`tupleOf`). */
     readonly tuples: ReadonlyMap<ArraySite, IrLayout>;
+    /** Closed-set polymorphic method dispatch targets per call site. */
+    readonly closedMethodCalls: ReadonlyMap<
+        IrExpression,
+        readonly import("./model.js").IrClosedMethodTarget[]
+    >;
+    /** Functions only invoked through closed-set method dispatch. */
+    readonly closedMethodOnly: ReadonlySet<IrFunction>;
+    /** Literal-field closure targets of closed-set method calls (need tagged closures). */
+    readonly closedMethodClosures: ReadonlySet<IrFunction>;
+    /** Async functions whose calls settle a native `bbl::js::Promise<T>`. */
+    readonly settledAsync: ReadonlySet<IrFunction>;
+    /** Each native promise group's settled element kind. */
+    readonly promises: ReadonlyMap<PromiseSite, NativeElement>;
+    /** Places holding a native tagged variant of multiple native kinds or native + primitives. */
+    readonly variantPlaces: ReadonlySet<FlowNode>;
 }
 
 /** The `type` of a binary view site that is a DataView, not a typed array. */
@@ -123,20 +141,22 @@ export interface TypedSite {
     readonly element: FlowNode;
 }
 
-/** A `Map` the program creates empty (`new Map()`): `element` its values. */
+/** A `Map` or `WeakMap` the program creates empty: `element` its values. */
 export interface MapSite {
     readonly kind: "map-site";
     readonly node: ts.Node;
     readonly element: FlowNode;
+    readonly weak?: true;
 }
 
 /**
- * A `Set` the program creates, empty or of an array (`new Set(values)`):
- * its members are primitives of the one kind its type names (`Set<string>`).
+ * A `Set` the program creates, empty or from an iterable (`new Set(values)`):
+ * `element` its members (primitives, native structs, containers, or handles).
  */
 export interface SetSite {
     readonly kind: "set-site";
     readonly node: ts.Node;
+    readonly element: FlowNode;
 }
 
 /**
@@ -150,14 +170,30 @@ export interface DictionarySite {
     readonly element: FlowNode;
 }
 
-/** A container whose elements the analysis follows: an array, a map's values, a dictionary's. */
-export type ElementSite = ArraySite | MapSite | DictionarySite;
+/** Parsed JSON data the program creates (`JSON.parse(text)`), held natively as `bbl::js::JsonValue`. */
+export interface JsonSite {
+    readonly kind: "json-site";
+    readonly node: ts.Node;
+}
+
+/** A promise returned by a direct call to an async function, held natively as `bbl::js::Promise<T>`. */
+export interface PromiseSite {
+    readonly kind: "promise-site";
+    readonly node: ts.Node;
+    readonly function: IrFunction;
+    readonly element: FlowNode;
+}
+
+/** A container whose elements the analysis follows: an array, a map's values, a dictionary's, or a set's. */
+export type ElementSite = ArraySite | MapSite | DictionarySite | SetSite;
 
 /** An array the program creates: a literal, or an intrinsic's result. */
 export interface ArraySite {
     readonly kind: "array-site";
     readonly node: ts.Node;
     readonly element: FlowNode;
+    /** Per-index element slots for non-spread array literals (supports native object tuples). */
+    slots?: Map<number, FlowNode>;
 }
 
 /**
@@ -192,8 +228,17 @@ export const isSetSite = (value: Allocation): value is SetSite =>
 export const isDictionarySite = (value: Allocation): value is DictionarySite =>
     "kind" in value && value.kind === "dictionary-site";
 
+export const isJsonSite = (value: Allocation): value is JsonSite =>
+    "kind" in value && value.kind === "json-site";
+
+export const isPromiseSite = (value: Allocation): value is PromiseSite =>
+    "kind" in value && value.kind === "promise-site";
+
 export const isElementSite = (value: Allocation): value is ElementSite =>
-    isArraySite(value) || isMapSite(value) || isDictionarySite(value);
+    isArraySite(value) ||
+    isMapSite(value) ||
+    isDictionarySite(value) ||
+    isSetSite(value);
 
 /** An allocation and where the program makes it (`IrStorage.report`). */
 export function describeAllocation(value: Allocation): string {
@@ -201,7 +246,7 @@ export function describeAllocation(value: Allocation): string {
         ? `${value.class ? `class ${value.class.name}` : "object literal"} at ${site(value.site)}`
         : isFunction(value)
           ? `closure ${value.name || "(anonymous)"} at ${site(value.declaration)}`
-          : `${isArraySite(value) ? "array" : isMapSite(value) ? "map" : isSetSite(value) ? "set" : isDictionarySite(value) ? "dictionary" : value.type === DATA_VIEW ? "DataView" : "typed array"} at ${site(value.node)}`;
+          : `${isArraySite(value) ? "array" : isMapSite(value) ? "map" : isSetSite(value) ? "set" : isDictionarySite(value) ? "dictionary" : isJsonSite(value) ? "json" : isPromiseSite(value) ? "promise" : value.type === DATA_VIEW ? "DataView" : "typed array"} at ${site(value.node)}`;
 }
 
 /**
@@ -258,32 +303,44 @@ export function calledFunction(value: IrExpression): IrFunction | undefined {
     return undefined;
 }
 
-/** A call's `Map.prototype` method name and receiver, where it may be one. */
-export function mapMethodCall(
-    call: IrExpression & { kind: "call" },
-): { readonly name: string; readonly receiver: IrExpression } | undefined {
+/** A call's `Map.prototype` or `WeakMap.prototype` method name and receiver, where it may be one. */
+export function mapMethodCall(call: IrExpression & { kind: "call" }):
+    | {
+          readonly name: string;
+          readonly receiver: IrExpression;
+          readonly weak?: boolean;
+      }
+    | undefined {
     const callee = call.callee;
-    if (callee.kind === "intrinsic" && callee.receiver)
-        return callee.name.startsWith("Map.prototype.")
-            ? {
-                  name: callee.name.slice("Map.prototype.".length),
-                  receiver: callee.receiver,
-              }
-            : undefined;
+    if (callee.kind === "intrinsic" && callee.receiver) {
+        if (callee.name.startsWith("Map.prototype."))
+            return {
+                name: callee.name.slice("Map.prototype.".length),
+                receiver: callee.receiver,
+                weak: false,
+            };
+        if (callee.name.startsWith("WeakMap.prototype."))
+            return {
+                name: callee.name.slice("WeakMap.prototype.".length),
+                receiver: callee.receiver,
+                weak: true,
+            };
+        return undefined;
+    }
     return callee.kind === "method"
         ? { name: callee.name, receiver: callee.receiver }
         : undefined;
 }
 
 /**
- * A `for...of` iterable that is a map's `keys()` or `values()` (`for (const
- * v of map.values())`): the map, and which of its entries' parts each step
- * gives.
+ * A `for...of` or `new Set(...)` iterable that is a map's `keys()`/`values()`
+ * or a set's `values()`/`keys()`: the collection and which part each step gives.
  */
-export function mapIteration(
-    iterable: IrExpression,
-):
-    | { readonly receiver: IrExpression; readonly part: "keys" | "values" }
+export function mapIteration(iterable: IrExpression):
+    | {
+          readonly receiver: IrExpression;
+          readonly part: "keys" | "values" | "members";
+      }
     | undefined {
     const call = unview(iterable);
     if (
@@ -298,13 +355,36 @@ export function mapIteration(
             ? "keys"
             : call.callee.name === "Map.prototype.values"
               ? "values"
-              : undefined;
+              : call.callee.name === "Set.prototype.values" ||
+                  call.callee.name === "Set.prototype.keys"
+                ? "members"
+                : undefined;
     return part && { receiver: call.callee.receiver, part };
+}
+
+/** The argument of `Object.entries(object)`, when called with one non-spread argument. */
+export function objectEntriesOf(
+    iterable: IrExpression,
+): IrExpression | undefined {
+    const call = unview(iterable);
+    return call.kind === "call" &&
+        call.callee.kind === "intrinsic" &&
+        call.callee.name === "Object.entries" &&
+        !call.callee.receiver &&
+        call.arguments.length === 1 &&
+        !call.arguments[0]!.spread
+        ? call.arguments[0]!.value
+        : undefined;
 }
 
 /** Whether native code spells a `Map.prototype` method of this name over a native map. */
 export function nativeMapMethod(name: string): boolean {
     return NATIVE_MAP_INTRINSICS.has(`Map.prototype.${name}`);
+}
+
+/** Whether native code spells a `WeakMap.prototype` method of this name over a native weak map. */
+export function nativeWeakMapMethod(name: string): boolean {
+    return NATIVE_MAP_INTRINSICS.has(`WeakMap.prototype.${name}`);
 }
 
 /**
@@ -330,9 +410,13 @@ export function directCallback(
         call.arguments.length === 2 &&
         lengthOnly(call.arguments[0]?.value)
             ? 1
-            : callee.receiver
-              ? nativeArrayCallbackIndex(callee.name)
-              : undefined;
+            : callee.receiver &&
+                callee.name === "Set.prototype.forEach" &&
+                call.arguments.length === 1
+              ? 0
+              : callee.receiver
+                ? nativeArrayCallbackIndex(callee.name)
+                : undefined;
     const argument = index === undefined ? undefined : call.arguments[index];
     const read =
         argument && !argument.spread ? unview(argument.value) : undefined;
@@ -367,6 +451,18 @@ export function directCallback(
  * The value type of the string index signature (`Record<string, V>`) an
  * object literal's contextual type gives it, if one.
  */
+/** The members' type of a `Set` / `ReadonlySet` type, or undefined for another type. */
+export function setMemberType(
+    checker: ts.TypeChecker,
+    type: ts.Type,
+): ts.Type | undefined {
+    const set = checker.getNonNullableType(type);
+    const name = set.getSymbol()?.getName();
+    return name === "Set" || name === "ReadonlySet"
+        ? checker.getTypeArguments(set as ts.TypeReference)[0]
+        : undefined;
+}
+
 export function dictionaryValueType(
     checker: ts.TypeChecker,
     node: ts.Node,
@@ -381,11 +477,110 @@ export function dictionaryValueType(
         : undefined;
 }
 
-/** Whether a representation holds its value unboxed. */
+/** Whether a representation holds its value unboxed (a primitive, or a non-undefined primitive variant). */
 export function unboxed(representation: IrRepresentation): boolean {
-    return ["number", "string", "boolean", "bigint"].includes(
-        representation.kind,
+    if (["number", "string", "boolean", "bigint"].includes(representation.kind))
+        return true;
+    return (
+        representation.kind === "variant" &&
+        (representation.absent === "none" ||
+            representation.absent === "null") &&
+        representation.members.every((member) =>
+            ["number", "string", "boolean", "bigint"].includes(member.kind),
+        )
     );
+}
+
+/** Whether a type's non-nullish members can include a given allocation (for narrowing a variant). */
+export function matchesNarrowedType(
+    checker: ts.TypeChecker,
+    allocation: Allocation,
+    type: ts.Type,
+    fieldsOf: (layout: IrLayout) => readonly string[],
+): boolean {
+    if ((type.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !== 0)
+        return true;
+    const present = presentMembers(type);
+    if (present.length === 0) return false;
+    return present.some((member) => {
+        if (isLayout(allocation)) {
+            if (heldKind(checker, member) !== "object") return false;
+            if (allocation.class) {
+                const classSymbol = allocation.class.declaration.name
+                    ? checker.getSymbolAtLocation(
+                          allocation.class.declaration.name,
+                      )
+                    : undefined;
+                if (
+                    classSymbol &&
+                    member.getSymbol() &&
+                    (member.getSymbol()!.flags & ts.SymbolFlags.Class) !== 0
+                )
+                    return member.getSymbol() === classSymbol;
+            }
+            const layoutFieldNames = new Set(fieldsOf(allocation));
+            const requiredProps = member
+                .getProperties()
+                .filter((prop) => (prop.flags & ts.SymbolFlags.Optional) === 0);
+            return requiredProps.every((prop) => {
+                const name = prop.getName();
+                return (
+                    layoutFieldNames.has(name) ||
+                    (allocation.class !== undefined &&
+                        (classMethod(allocation.class, name) !== undefined ||
+                            allocation.class.accessors.has(name)))
+                );
+            });
+        }
+        if (isArraySite(allocation))
+            return heldKind(checker, member) === "array";
+        if (isMapSite(allocation))
+            return (
+                member.getSymbol()?.getName() ===
+                (allocation.weak ? "WeakMap" : "Map")
+            );
+        if (isSetSite(allocation))
+            return member.getSymbol()?.getName() === "Set";
+        if (isDictionarySite(allocation))
+            return heldKind(checker, member) === "object";
+        if (isTypedSite(allocation)) {
+            const symName = member.getSymbol()?.getName() ?? "";
+            return allocation.type === DATA_VIEW
+                ? symName === "DataView"
+                : symName !== "" &&
+                      member.getSymbol() !== undefined &&
+                      heldKind(checker, member) === "object";
+        }
+        if (isPromiseSite(allocation))
+            return member.getSymbol()?.getName() === "Promise";
+        if (isFunction(allocation))
+            return heldKind(checker, member) === "function";
+        if (isJsonSite(allocation))
+            return (
+                nativeHandleKind(member, false) === undefined &&
+                pinnedResourceValueKind(member) === undefined
+            );
+        return true;
+    });
+}
+
+/** Primitive kinds in a type's non-nullish members (e.g. `["number", "string"]` for `Box | number | string`). */
+export function primitiveUnionMembers(
+    checker: ts.TypeChecker,
+    type: ts.Type,
+): readonly ("number" | "string" | "boolean" | "bigint")[] {
+    const found = new Set<"number" | "string" | "boolean" | "bigint">();
+    for (const member of presentMembers(type)) {
+        const k = heldKind(checker, member);
+        if (
+            k === "number" ||
+            k === "string" ||
+            k === "boolean" ||
+            k === "bigint"
+        )
+            found.add(k);
+    }
+    return [...found].sort();
 }
 
 /** The array index a key's type names (`spec[2]`, `t[I]` with `const I = 1`), if one. */
@@ -420,10 +615,35 @@ export function storesValue(assign: {
  * native value cannot hold together (`string | number`, `unknown`,
  * `any`, a nullable primitive), or holds only `null` or `undefined`.
  */
+/** Memoized `representationOf(checker, type, bakedVideos)` per checker (pure function of `ts.Type`). */
+const representationCache = new WeakMap<
+    ts.TypeChecker,
+    [WeakMap<ts.Type, IrRepresentation>, WeakMap<ts.Type, IrRepresentation>]
+>();
+
 export function representationOf(
     checker: ts.TypeChecker,
     type: ts.Type,
     bakedVideos = false,
+): IrRepresentation {
+    let pair = representationCache.get(checker);
+    if (!pair)
+        representationCache.set(
+            checker,
+            (pair = [new WeakMap(), new WeakMap()]),
+        );
+    const cache = pair[bakedVideos ? 1 : 0];
+    const cached = cache.get(type);
+    if (cached) return cached;
+    const computed = computeRepresentationOf(checker, type, bakedVideos);
+    cache.set(type, computed);
+    return computed;
+}
+
+function computeRepresentationOf(
+    checker: ts.TypeChecker,
+    type: ts.Type,
+    bakedVideos: boolean,
 ): IrRepresentation {
     // A generic type (`HTMLElementTagNameMap[K]`) is held as its constraint
     // is where that is an engine object, an element of whichever tag.
@@ -456,18 +676,39 @@ export function representationOf(
     if (handles.size === 1 && handle !== undefined)
         return { kind: "handle", handle, absent };
     const kinds = new Set(present.map((member) => heldKind(checker, member)));
-    if (kinds.size !== 1) return { kind: "dynamic" };
+    if (kinds.size !== 1) {
+        const primitiveKinds = [...kinds].filter(
+            (k): k is "number" | "string" | "boolean" | "bigint" =>
+                k === "number" ||
+                k === "string" ||
+                k === "boolean" ||
+                k === "bigint",
+        );
+        if (
+            primitiveKinds.length === kinds.size &&
+            primitiveKinds.length >= 2
+        ) {
+            primitiveKinds.sort();
+            return {
+                kind: "variant",
+                members: primitiveKinds.map((kind) => ({ kind })),
+                absent,
+            };
+        }
+        return { kind: "dynamic" };
+    }
     const kind = [...kinds][0]!;
     switch (kind) {
         case "number":
         case "string":
         case "boolean":
         case "bigint":
-            // An absent one of one kind (null, or undefined) is optional.
+            // An absent one of one kind (null, or undefined) is optional;
+            // both null and undefined is a tagged variant.
             return absent === "none"
                 ? { kind }
                 : absent === "both"
-                  ? { kind: "dynamic" }
+                  ? { kind: "variant", members: [{ kind }], absent: "both" }
                   : { kind: "optional", value: { kind }, absent };
         case "array": {
             const elements = present.map(
@@ -518,7 +759,24 @@ export function representationOf(
  * declaration and dataset are its element's handle too: their operations
  * take the element.
  */
+const nativeHandleCache: [
+    WeakMap<ts.Type, HandleKind | null>,
+    WeakMap<ts.Type, HandleKind | null>,
+] = [new WeakMap(), new WeakMap()];
+
 function nativeHandleKind(
+    type: ts.Type,
+    bakedVideos: boolean,
+): HandleKind | undefined {
+    const cache = nativeHandleCache[bakedVideos ? 1 : 0];
+    const cached = cache.get(type);
+    if (cached !== undefined) return cached ?? undefined;
+    const computed = computeNativeHandleKind(type, bakedVideos);
+    cache.set(type, computed ?? null);
+    return computed;
+}
+
+function computeNativeHandleKind(
     type: ts.Type,
     bakedVideos: boolean,
 ): HandleKind | undefined {
@@ -585,7 +843,17 @@ export function presentEngineHandleKind(
  * extending one (`ArcRotateCamera` is a `Camera`), or an intersection one
  * engine object type of which narrows (`Mesh & { morphTargets?: unknown }`).
  */
+const engineHandleCache = new WeakMap<ts.Type, HandleKind | null>();
+
 export function engineHandleKind(type: ts.Type): HandleKind | undefined {
+    const cached = engineHandleCache.get(type);
+    if (cached !== undefined) return cached ?? undefined;
+    const computed = computeEngineHandleKind(type);
+    engineHandleCache.set(type, computed ?? null);
+    return computed;
+}
+
+function computeEngineHandleKind(type: ts.Type): HandleKind | undefined {
     // A union of scene nodes (`Mesh | SceneNode`) is the scene node uniting
     // them (`SCENE_NODE_HANDLES`); a union with another member is none.
     if (type.isUnion()) {

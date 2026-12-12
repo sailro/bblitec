@@ -13,12 +13,28 @@
 // and a baked readback's pixels are spelled here too, as is the atlas of a
 // SpriteAtlas the program built as data (`sprite_atlas_of`).
 
+#include <bblite/features/has_audio.hpp>
+#include <bblite/features/has_dom_input.hpp>
 #include <bblite/features/has_gamepad.hpp>
 #include <bblite/features/has_image_decoder.hpp>
+#include <bblite/features/has_ui.hpp>
 #include <bblite/features/scene_node_transforms.hpp>
+#include <bblite/features/workers.hpp>
 #include <bblite/ir_runtime.hpp>
 #include <bblite/pal.hpp>
+#if BBLITE_HAS_AUDIO
+#include <bblite/pal_audio.hpp>
+#endif
+#if BBLITE_HAS_DOM_INPUT
+#include <bblite/pal_dom_events.hpp>
+#endif
 #include <bblite/pal_texture_texels.hpp>
+#if BBLITE_HAS_UI
+#include <bblite/pal_ui.hpp>
+#if BBLITE_WORKERS
+#include <bblite/pal_window_realm.hpp>
+#endif
+#endif
 #include <bblite/runtime.hpp>
 
 #include <unordered_map>
@@ -34,6 +50,12 @@ inline void add_to_scene(Scene&, CameraHandle) {}
 
 namespace bbl::ir {
 
+#if BBLITE_SEPARATE_RUNTIME_UNITS
+#define BBLITE_IR_ENGINE_INLINE
+#else
+#define BBLITE_IR_ENGINE_INLINE inline
+#endif
+
 /**
  * A pick's `pickedMesh` as a program value: the mesh or splat mesh it hit,
  * null for a miss and for a billboard sprite (the pin hangs that on
@@ -41,13 +63,239 @@ namespace bbl::ir {
  */
 [[nodiscard]] inline Value picked_node(const PickingInfo& info) {
     if (info.picked_kind == PickedNodeKind::mesh)
-        return box_engine(picked_mesh(info));
+        return box_engine(MeshHandle{info.picked_index});
     if (info.picked_kind == PickedNodeKind::splat_mesh)
         return box_engine(SplatMeshHandle{info.picked_index});
     return Value(js::Null{});
 }
 
 namespace detail {
+[[nodiscard]] BBLITE_IR_ENGINE_INLINE const void*
+remember_mesh_parent_provider(const Value& parent);
+} // namespace detail
+
+/**
+ * `mesh.parent` read off a mesh handle: returns whichever parent lane is set
+ * (mesh, transform node, light, or registered `IWorldMatrixProvider`), else null.
+ */
+[[nodiscard]] BBLITE_IR_ENGINE_INLINE Value mesh_parent_value(const Engine& engine,
+                                                              MeshHandle mesh);
+
+/**
+ * `pickAsync(picker, x, y, options)`: forwards `filter`, `ignore`, and any
+ * generation-composed `discard` rule to `bbl::gpu_pick`.
+ */
+[[nodiscard]] inline PickingInfo gpu_pick_with_options(Engine& engine, GpuPickerHandle picker,
+                                                       double x, double y, const Value& options) {
+    if (is_nullish(options))
+        return gpu_pick(engine, picker, x, y);
+    Engine::PickOptions native_options;
+    PropertyCache filter_cache;
+    const Value filter = get(options, "filter", filter_cache);
+    if (!is_nullish(filter)) {
+        native_options.filter = [filter](MeshHandle mesh) -> bool {
+            return truthy(call(filter, Value(), Array<Value>{box_engine(mesh)}));
+        };
+    }
+    PropertyCache ignore_cache;
+    const Value ignore = get(options, "ignore", ignore_cache);
+    if (!is_nullish(ignore)) {
+        const auto append_ignore = [&](const Value& entry) {
+            if (is_nullish(entry))
+                return;
+            if (const auto direct_mesh = engine_handle_if<MeshHandle>(entry)) {
+                native_options.ignore.push_back(Engine::PickIgnore{*direct_mesh, {}, {}});
+                return;
+            }
+            PropertyCache mesh_cache;
+            const Value mesh_value = get(entry, "mesh", mesh_cache);
+            const auto mesh = engine_handle_if<MeshHandle>(mesh_value);
+            if (!mesh)
+                return;
+            Engine::PickIgnore item{*mesh, {}, {}};
+            PropertyCache idx_cache;
+            const Value idx_value = get(entry, "thinInstanceIndex", idx_cache);
+            if (!is_nullish(idx_value)) {
+                const double idx = to_number(idx_value);
+                if (std::isfinite(idx))
+                    item.thin_instance_index = idx;
+            }
+            PropertyCache range_cache;
+            const Value range_value = get(entry, "thinInstanceRange", range_cache);
+            if (!is_nullish(range_value)) {
+                const double start = to_number(element(range_value, Value(0.0)));
+                const double count = to_number(element(range_value, Value(1.0)));
+                if (std::isfinite(start) && std::isfinite(count))
+                    item.thin_instance_range = std::array<double, 2>{start, count};
+            }
+            native_options.ignore.push_back(item);
+        };
+        if (const auto* arr = ignore.get_if<Array<Value>>()) {
+            for (const Value& entry : *arr)
+                append_ignore(entry);
+        } else if (engine_handle_if<MeshHandle>(ignore).has_value()) {
+            append_ignore(ignore);
+        } else {
+            PropertyCache len_cache;
+            const Value len_value = get(ignore, "length", len_cache);
+            if (const auto* len = len_value.get_if<double>();
+                len && std::isfinite(*len) && *len >= 0.0) {
+                const auto count = static_cast<std::size_t>(*len);
+                for (std::size_t i = 0; i < count; ++i)
+                    append_ignore(element(ignore, Value(static_cast<double>(i))));
+            } else {
+                append_ignore(ignore);
+            }
+        }
+    }
+    PropertyCache discard_cache;
+    const Value discard = get(options, "discard", discard_cache);
+    if (!is_nullish(discard)) {
+        PropertyCache key_cache;
+        const std::string key = to_string(get(discard, "key", key_cache));
+        if (has_pick_discard_rule(key)) {
+            Engine::PickDiscard rule;
+            rule.key = key;
+            PropertyCache wgsl_cache;
+            rule.wgsl = to_string(get(discard, "wgsl", wgsl_cache));
+            PropertyCache adjust_cache;
+            const Value adjust = get(discard, "worldAdjustWgsl", adjust_cache);
+            if (!is_nullish(adjust))
+                rule.world_adjust_wgsl = to_string(adjust);
+            PropertyCache vd_cache;
+            const Value vd = get(discard, "vertexData", vd_cache);
+            if (!is_nullish(vd))
+                rule.vertex_data = to_string(vd);
+            PropertyCache storage_cache;
+            const Value storage = get(discard, "storage", storage_cache);
+            if (!is_nullish(storage)) {
+                PropertyCache slen_cache;
+                const Value slen = get(storage, "length", slen_cache);
+                const std::size_t count =
+                    slen.is<double>() && std::isfinite(to_number(slen)) && to_number(slen) > 0.0
+                        ? static_cast<std::size_t>(to_number(slen))
+                        : 0u;
+                for (std::size_t i = 0; i < count; ++i) {
+                    const Value entry = element(storage, Value(static_cast<double>(i)));
+                    PropertyCache name_cache;
+                    PropertyCache type_cache;
+                    PropertyCache vertex_cache;
+                    PropertyCache data_cache;
+                    Engine::PickDiscardStorage item;
+                    item.name = to_string(get(entry, "name", name_cache));
+                    item.type = to_string(get(entry, "type", type_cache));
+                    item.vertex = truthy(get(entry, "vertex", vertex_cache));
+                    const Value data_fn = get(entry, "data", data_cache);
+                    item.data =
+                        [data_fn](MeshHandle mesh) -> std::optional<std::vector<std::uint8_t>> {
+                        const Value result = call(data_fn, Value(), Array<Value>{box_engine(mesh)});
+                        if (is_nullish(result))
+                            return std::nullopt;
+                        if (const auto* obj = result.get_if<ObjectRef>()) {
+                            if (const auto* buf = std::get_if<js::ArrayBuffer>(&(*obj)->internal)) {
+                                const auto* ptr = buf->data();
+                                return std::vector<std::uint8_t>(ptr, ptr + buf->byte_length());
+                            }
+                            if (const auto* numbers = detail::typed_numbers_of((*obj)->internal)) {
+                                return std::visit(
+                                    [](const auto& typed) -> std::vector<std::uint8_t> {
+                                        const auto* ptr =
+                                            typed.buffer().data() + typed.byte_offset();
+                                        return std::vector<std::uint8_t>(ptr,
+                                                                         ptr + typed.byte_length());
+                                    },
+                                    *numbers);
+                            }
+                        }
+                        return std::nullopt;
+                    };
+                    rule.storage.push_back(std::move(item));
+                }
+            }
+            native_options.discard = std::move(rule);
+        }
+    }
+    return gpu_pick(engine, picker, x, y, native_options);
+}
+
+/** `ExtrasAsMetadata` (`{ gltf: { extras } }`) when a glTF node/mesh carries extras, else undefined. */
+[[nodiscard]] inline Value gltf_metadata_value(const std::optional<std::string>& extras_json) {
+    if (!extras_json)
+        return Value();
+    static const Shape& gltf_shape = Shape::literal({"extras"});
+    static const Shape& metadata_shape = Shape::literal({"gltf"});
+    return make_object(metadata_shape, {make_object(gltf_shape, {json_parse(*extras_json)})});
+}
+
+[[nodiscard]] inline Value mesh_metadata_value(const Engine& engine, MeshHandle mesh) {
+    return gltf_metadata_value(handle_at(engine.meshes, mesh).gltf_extras_json);
+}
+
+[[nodiscard]] inline Value scene_node_metadata_value(const Engine& engine,
+                                                     const SceneNodeHandle& node) {
+    if (const auto* mesh = std::get_if<MeshHandle>(&node))
+        return mesh_metadata_value(engine, *mesh);
+    if (const auto* transform = std::get_if<TransformNodeHandle>(&node))
+        return gltf_metadata_value(handle_at(engine.transform_nodes, *transform).gltf_extras_json);
+    return Value();
+}
+
+[[nodiscard]] inline bool scene_node_has_metadata(const Engine& engine,
+                                                  const SceneNodeHandle& node) {
+    if (const auto* mesh = std::get_if<MeshHandle>(&node))
+        return handle_at(engine.meshes, *mesh).gltf_extras_json.has_value();
+    if (const auto* transform = std::get_if<TransformNodeHandle>(&node))
+        return handle_at(engine.transform_nodes, *transform).gltf_extras_json.has_value();
+    return false;
+}
+
+namespace detail {
+[[nodiscard]] inline WeakEngine& reads_engine();
+
+/**
+ * Widens a DOM event target (`DomEventTargetValue`) referencing an element,
+ * canvas, or text node to its `UiElementHandle` so dynamic event handlers
+ * (`event.target`) interoperate seamlessly with element/node APIs.
+ */
+template <> struct HandleUnion<UiElementHandle> : std::true_type {
+    static std::optional<UiElementHandle> widen(const EngineObject& object) {
+        const auto* target = object.get_if<DomEventTargetValue>();
+        if (!target || !target->engine || target->owner_lifetime.expired())
+            return std::nullopt;
+        const Engine& engine = *target->engine;
+        const UiElementHandle element = target->target.kind == DomEventTargetKind::Element
+                                            ? ui_element_handle_at(engine, target->target.element)
+                                        : target->target.kind == DomEventTargetKind::Canvas
+                                            ? engine.primary_canvas
+                                            : UiElementHandle{};
+        const auto* record = handle_find(engine.ui_elements, element);
+        if (!record || record->retired)
+            return std::nullopt;
+        return element;
+    }
+};
+
+/**
+ * Widens a `UiElementHandle` to `DomEventTargetValue` so dynamic DOM element
+ * values interoperate seamlessly with event-target APIs (`Node.contains`,
+ * `EventTarget`, `MutationObserver`, etc.).
+ */
+template <> struct HandleUnion<DomEventTargetValue> : std::true_type {
+    static std::optional<DomEventTargetValue> widen(const EngineObject& object) {
+        const auto* ui = object.get_if<UiElementHandle>();
+        if (!ui || ui->value == invalid_handle)
+            return std::nullopt;
+#if BBLITE_HAS_UI && BBLITE_WORKERS
+        Engine* engine = &pal::window_document_engine();
+#else
+        Engine* engine = reads_engine().try_get();
+#endif
+        if (!engine)
+            return std::nullopt;
+        return dom_target_value(*engine, DomEventTarget::node(ui->value));
+    }
+};
+
 /** A data SpriteAtlas record's `[x, y]` lane pair named `key`. */
 [[nodiscard]] inline Vec2d data_atlas_lanes(const Value& record, std::string_view key,
                                             PropertyCache& cache) {
@@ -158,9 +406,20 @@ template <class T> [[nodiscard]] T uniform_lanes(const T& value) { return value;
 [[nodiscard]] inline std::vector<double> uniform_lanes(const Value& value) {
     if (const auto* values = value.get_if<Array<Value>>()) {
         std::vector<double> lanes;
+        lanes.reserve(values->size());
         for (const Value& lane : *values)
             lanes.push_back(to_number(lane));
         return lanes;
+    }
+    if (const auto* ref = value.get_if<ObjectRef>()) {
+        if (const auto* typed = detail::typed_numbers_of((*ref)->internal)) {
+            const std::size_t len = detail::typed_length(*typed);
+            std::vector<double> lanes;
+            lanes.reserve(len);
+            for (std::size_t i = 0; i < len; ++i)
+                lanes.push_back(to_number(detail::typed_element(*typed, static_cast<double>(i))));
+            return lanes;
+        }
     }
     if (value.is<double>())
         return {to_number(value)};
@@ -179,6 +438,34 @@ template <class T> [[nodiscard]] T uniform_lanes(const T& value) { return value;
                               static_cast<double>(bytes[index]));
     static const Shape& shape = Shape::literal({"data"});
     return make_object(shape, {typed_value(std::move(pixels))});
+}
+
+/**
+ * A packaged asset read synchronously into an `ArrayBuffer` (`foldPackagedFetches`).
+ */
+[[nodiscard]] inline Value read_packaged_array_buffer(const std::string& path) {
+    return array_buffer_value(js::ArrayBuffer(pal::read_binary_file(path)));
+}
+
+/**
+ * Drains a microtask-only promise (such as a settled-in-place audio creation)
+ * synchronously on a local `EventLoop`, returning its resolved value or
+ * rethrowing its rejection without requiring an application window realm.
+ */
+template <typename T, typename Make> [[nodiscard]] inline T run_settled_promise(Make&& make) {
+    pal::EventLoop loop;
+    std::optional<T> settled;
+    std::exception_ptr error;
+    loop.run_while_pending([&] {
+        make().observe(
+            js::Callback<void(const T&)>([&](const T& value) { settled = value; }),
+            js::Callback<void(std::exception_ptr)>([&](std::exception_ptr err) { error = err; }));
+    });
+    if (error)
+        std::rethrow_exception(error);
+    if (!settled)
+        throw std::logic_error("Expected an immediately settled promise.");
+    return std::move(*settled);
 }
 
 /**
@@ -354,148 +641,48 @@ namespace detail {
     return js::realm_scratch<Slot>().engine;
 }
 
-/** The scene node an engine object is, where it is one. */
-[[nodiscard]] inline std::optional<SceneNodeHandle> scene_node_of(const EngineObject& object) {
-    if (const auto* scene_node = object.get_if<SceneNodeHandle>())
-        return *scene_node;
-    if (const auto* mesh = object.get_if<MeshHandle>())
-        return SceneNodeHandle(*mesh);
-    if (const auto* node = object.get_if<TransformNodeHandle>())
-        return SceneNodeHandle(*node);
-    if (const auto* asset = object.get_if<AssetHandle>())
-        return SceneNodeHandle(*asset);
-    if (const auto* light = object.get_if<LightHandle>())
-        return SceneNodeHandle(*light);
-    return std::nullopt;
-}
-
-/** A scene node's name: a mesh's, a transform node's, an imported root's own node's, or a light's. */
-[[nodiscard]] inline std::optional<Value> scene_node_name(Engine& engine,
-                                                          const SceneNodeHandle& node) {
-    if (const auto* mesh = std::get_if<MeshHandle>(&node))
-        return Value(handle_at(engine.meshes, *mesh).name);
-    if (const auto* transform = std::get_if<TransformNodeHandle>(&node))
-        return Value(handle_at(engine.transform_nodes, *transform).name);
-    if (std::holds_alternative<LightHandle>(node))
-        return Value(std::string());
-    const AssetRecord& asset = engine.assets.at(std::get<AssetHandle>(node).value);
-    if (asset.root_node.value == invalid_handle)
-        return std::nullopt;
-    return Value(handle_at(engine.transform_nodes, asset.root_node).name);
-}
-
-/**
- * A glTF punctual light the loader appended to its container's entities
- * (gltf-feature-lights-punctual.ts): a scene node of no children, named "",
- * holding no geometry or material (light-base.ts's `createLightBase`).
- */
-[[nodiscard]] inline std::optional<Value> loaded_light_get(std::string_view key) {
-    if (key == "children")
-        return Value(Array<Value>{});
-    if (key == "_gpu" || key == "material" || key == "skeleton")
-        return Value();
-    if (key == "name")
-        return Value(std::string());
-    return std::nullopt;
-}
-
-/**
- * A thin-instance pool's members (thin-instance.ts): its `matrices`, the
- * program's typed array sharing the pool's buffer, which a write then
- * `flushThinInstances` uploads, and its active `count`.
- */
-[[nodiscard]] inline std::optional<Value> thin_instance_pool_get(const ThinInstancePoolData& pool,
-                                                                 std::string_view key) {
-    if (key == "matrices") {
-        if (const auto* matrices = std::get_if<js::F32Array>(&pool.matrices))
-            return typed_value(*matrices);
-        return typed_value(std::get<js::F64Array>(pool.matrices));
-    }
-    if (key == "count")
-        return Value(pool.count);
-    return std::nullopt;
-}
-
-[[nodiscard]] inline std::optional<Value> scene_node_get(const EngineObject& object,
-                                                         std::string_view key) {
-    if (const auto* pool = object.get_if<std::shared_ptr<ThinInstancePoolData>>())
-        return thin_instance_pool_get(**pool, key);
-    Engine* engine = reads_engine().try_get();
-    if (engine && object.get_if<LightHandle>())
-        return loaded_light_get(key);
-    const auto node = scene_node_of(object);
-    if (!engine || !node)
-        return std::nullopt;
-    const auto* mesh = std::get_if<MeshHandle>(&*node);
-#if BBLITE_SCENE_NODE_TRANSFORMS
-    // The traversal the node helpers generate (`scene:node-hierarchy`).
-    if (key == "children")
-        return scene_node_children_value(*engine, *node);
-    if (auto lane = scene_node_lane(*engine, *node, key))
-        return lane;
-#endif
-    if (key == "_gpu")
-        return mesh ? box_engine(MeshGpu{*mesh}) : Value();
-    if (key == "material")
-        return mesh ? box_engine(handle_at(engine->meshes, *mesh).material) : Value();
-    // The pin's loader sets it on a skinned node's mesh; attachVat drops it.
-    if (key == "skeleton")
-        return mesh && handle_at(engine->meshes, *mesh).skeleton_attached
-                   ? box_engine(MeshSkeleton{*mesh})
-                   : Value();
-    if (key == "name")
-        return scene_node_name(*engine, *node);
-    // A mesh's thin-instance pool, undefined until `setThinInstances` sets one.
-    if (key == "thinInstances") {
-        if (!mesh || !handle_at(engine->meshes, *mesh).thin_instances)
-            return Value();
-        return box_engine(handle_at(engine->meshes, *mesh).thin_instances);
-    }
-    return std::nullopt;
-}
-
-/**
- * A scene node's `in` test, `mesh` whether it is a mesh: every scene node
- * (the pin's `SceneNode`) has its `children`, `name` and
- * `rotationQuaternion`; only a mesh carries geometry and a material slot
- * (load-gltf.ts's `buildTightGltfMesh`), a transform node, the imported
- * root and a loaded light (`createLightBase`) neither; only a light has
- * its `lightType`.
- */
-[[nodiscard]] inline std::optional<bool> scene_node_has_key(bool mesh, std::string_view key) {
-    if (key == "children" || key == "name" || key == "rotationQuaternion")
-        return true;
-    if (key == "_gpu" || key == "material")
-        return mesh;
-    if (key == "lightType")
-        return false;
-    return std::nullopt;
-}
-
-[[nodiscard]] inline std::optional<bool> scene_node_has(const EngineObject& object,
-                                                        std::string_view key) {
-    Engine* engine = reads_engine().try_get();
-    if (engine && object.get_if<LightHandle>())
-        return key == "lightType" ? std::optional<bool>(true) : scene_node_has_key(false, key);
-    const auto node = scene_node_of(object);
-    if (!engine || !node)
-        return std::nullopt;
-    return scene_node_has_key(std::holds_alternative<MeshHandle>(*node), key);
-}
-
+[[nodiscard]] BBLITE_IR_ENGINE_INLINE std::optional<Value>
+scene_node_name(Engine& engine, const SceneNodeHandle& node);
+[[nodiscard]] BBLITE_IR_ENGINE_INLINE std::optional<bool> scene_node_has_key(bool mesh,
+                                                                             std::string_view key);
+[[nodiscard]] BBLITE_IR_ENGINE_INLINE std::optional<Value>
+scene_node_get(const EngineObject& object, std::string_view key);
+[[nodiscard]] BBLITE_IR_ENGINE_INLINE std::optional<bool> scene_node_has(const EngineObject& object,
+                                                                         std::string_view key);
+[[nodiscard]] BBLITE_IR_ENGINE_INLINE std::optional<std::vector<std::string>>
+scene_node_keys(const EngineObject& object);
+BBLITE_IR_ENGINE_INLINE bool scene_node_set(const EngineObject& object, std::string_view key,
+                                            const Value& value);
+[[nodiscard]] BBLITE_IR_ENGINE_INLINE bool scene_node_equal(const EngineObject& left,
+                                                            const EngineObject& right);
 } // namespace detail
 
-/** The engine that dynamic reads answer through, until its scope ends (`install_engine_object_reads`). */
+/**
+ * The engine that dynamic reads answer through (`install_engine_object_reads`).
+ * While the installed engine remains alive (e.g. held by `stored_engine` past a
+ * `try` block or async startup coroutine in a realm app), dynamic reads continue
+ * answering through it; once the engine is destroyed, `WeakEngine` expires
+ * automatically and teardown restores any previous live engine.
+ */
 class EngineObjectReadsScope {
 public:
-    explicit EngineObjectReadsScope(Engine& engine) noexcept
-        : previous_(std::exchange(detail::reads_engine(), WeakEngine{engine})) {}
+    explicit EngineObjectReadsScope(Engine& engine, StoredEngine* reset_slot = nullptr) noexcept
+        : installed_(engine), previous_(std::exchange(detail::reads_engine(), installed_)),
+          reset_slot_(reset_slot) {}
     EngineObjectReadsScope(const EngineObjectReadsScope&) = delete;
     EngineObjectReadsScope& operator=(const EngineObjectReadsScope&) = delete;
-    ~EngineObjectReadsScope() { detail::reads_engine() = previous_; }
+    ~EngineObjectReadsScope() {
+        const bool stack_engine = reset_slot_ && !reset_slot_->owner();
+        if (stack_engine)
+            *reset_slot_ = {};
+        if ((stack_engine || !installed_.live()) && detail::reads_engine() == installed_)
+            detail::reads_engine() = previous_;
+    }
 
 private:
+    WeakEngine installed_;
     WeakEngine previous_;
+    StoredEngine* reset_slot_ = nullptr;
 };
 
 /**
@@ -505,9 +692,29 @@ private:
  * are answered where the program generates the node helpers
  * (`BBLITE_SCENE_NODE_TRANSFORMS`). The returned scope ends them with the engine's own.
  */
-[[nodiscard]] inline EngineObjectReadsScope install_engine_object_reads(Engine& engine) {
-    engine_object_reads() = {&detail::scene_node_get, &detail::scene_node_has};
-    return EngineObjectReadsScope(engine);
+[[nodiscard]] inline EngineObjectReadsScope
+install_engine_object_reads(Engine& engine, StoredEngine* reset_slot = nullptr) {
+    auto& reads = engine_object_reads();
+    reads.get = &detail::scene_node_get;
+    reads.has = &detail::scene_node_has;
+    reads.keys = &detail::scene_node_keys;
+    reads.set = &detail::scene_node_set;
+    reads.equal = &detail::scene_node_equal;
+    return EngineObjectReadsScope(engine, reset_slot);
+}
+
+/** `event.composedPath()` as a JS Array of retained UI element handles and Document/Window targets. */
+template <typename Event> [[nodiscard]] Value event_composed_path_value(const Event& event) {
+    Array<Value> out;
+#if BBLITE_HAS_DOM_INPUT
+    for (const auto& target : dom_event_composed_path(event)) {
+        const UiElementHandle element = dom_target_retained_element(target);
+        out.push_back(element.value != invalid_handle ? box_engine(element) : box_engine(target));
+    }
+#else
+    static_cast<void>(event);
+#endif
+    return Value(std::move(out));
 }
 
 /**
@@ -591,6 +798,10 @@ struct TextureUvRecord {
 }
 
 [[nodiscard]] inline TextureUvRecord texture_uv_record(SpriteRenderTexture& texture) {
+    return {texture.uv_transform, texture.uv_invert_y};
+}
+
+[[nodiscard]] inline TextureUvRecord texture_uv_record(CsmReceiverTexture& texture) {
     return {texture.uv_transform, texture.uv_invert_y};
 }
 
@@ -898,6 +1109,72 @@ inline void set_fog_volume_options_distance_fade(FogVolumeOptions& o, const ir::
     o.distance_fade[1] = ir::unbox<double>(ir::get(v, "1"));
 }
 
+/** Populate `FogVolumeOptions` from a dynamic/spread JS options object at runtime. */
+inline void populate_fog_volume_options_from_value(FogVolumeOptions& o, const ir::Value& b) {
+    if (ir::is_nullish(b))
+        return;
+    auto read_vec3 = [](const ir::Value& v) -> Vec3 {
+        const auto lanes = ir::tuple_numbers(v, 3);
+        return Vec3{static_cast<float>(lanes[0]), static_cast<float>(lanes[1]),
+                    static_cast<float>(lanes[2])};
+    };
+    auto read_color3 = [](const ir::Value& v) -> Color3 {
+        const auto lanes = ir::tuple_numbers(v, 3);
+        return Color3{static_cast<float>(lanes[0]), static_cast<float>(lanes[1]),
+                      static_cast<float>(lanes[2])};
+    };
+    if (const auto v = ir::get(b, "name"); !ir::is_nullish(v))
+        o.name = ir::to_string(v);
+    if (const auto v = ir::get(b, "shape"); !ir::is_nullish(v))
+        o.shape = ir::to_string(v);
+    if (const auto v = ir::get(b, "size"); !ir::is_nullish(v))
+        o.size = read_vec3(v);
+    if (const auto v = ir::get(b, "space"); !ir::is_nullish(v))
+        o.space = ir::to_string(v);
+    if (const auto v = ir::get(b, "enabled"); !ir::is_nullish(v))
+        o.enabled = ir::truthy(v);
+    const auto density = ir::get(b, "density");
+    if (!ir::is_nullish(density))
+        o.density = ir::to_number(density);
+    const auto max_density = ir::get(b, "maxDensity");
+    o.max_density = !ir::is_nullish(max_density) ? ir::to_number(max_density) : o.density;
+    if (const auto v = ir::get(b, "albedo"); !ir::is_nullish(v))
+        o.albedo = read_color3(v);
+    if (const auto v = ir::get(b, "height"); !ir::is_nullish(v))
+        o.height = ir::to_number(v);
+    if (const auto v = ir::get(b, "heightFalloff"); !ir::is_nullish(v))
+        o.height_falloff = ir::to_number(v);
+    if (const auto v = ir::get(b, "edgeFade"); !ir::is_nullish(v))
+        o.edge_fade = ir::to_number(v);
+    if (const auto v = ir::get(b, "blendMode"); !ir::is_nullish(v))
+        o.blend_mode = ir::to_string(v);
+    if (const auto v = ir::get(b, "distanceFade"); !ir::is_nullish(v))
+        set_fog_volume_options_distance_fade(o, v);
+    if (const auto bounds = ir::get(b, "bounds"); !ir::is_nullish(bounds)) {
+        const auto mn = ir::get(bounds, "min");
+        const auto mx = ir::get(bounds, "max");
+        if (!ir::is_nullish(mn) && !ir::is_nullish(mx)) {
+            o.has_bounds = true;
+            o.bounds_min = read_vec3(mn);
+            o.bounds_max = read_vec3(mx);
+        }
+    }
+    if (const auto mask = ir::get(b, "densityMask"); !ir::is_nullish(mask)) {
+        const auto tex = ir::get(mask, "texture");
+        if (!ir::is_nullish(tex)) {
+            o.density_mask_texture = ir::unbox_engine<StoredTexture>(tex, "a Texture3D");
+            if (const auto til = ir::get(mask, "tiling"); !ir::is_nullish(til))
+                o.density_mask_tiling = read_vec3(til);
+            else
+                o.density_mask_tiling = Vec3{1.0f, 1.0f, 1.0f};
+            if (const auto off = ir::get(mask, "offset"); !ir::is_nullish(off))
+                o.density_mask_offset = read_vec3(off);
+            else
+                o.density_mask_offset = Vec3{0.0f, 0.0f, 0.0f};
+        }
+    }
+}
+
 inline void set_fog_volume_options_distance_fade(FogVolumeOptions& o, const js::Array<double>& v) {
     o.has_distance_fade = v.size() >= 2;
     if (o.has_distance_fade) {
@@ -929,4 +1206,162 @@ inline void set_fog_volume_distance_fade(Engine& engine, FogVolumeHandle volume,
     }
 }
 
+namespace ir {
+
+[[nodiscard]] inline Color4 color4_of(const Value& value) {
+    PropertyCache rc, gc, bc, ac;
+    const Value a = get(value, "a", ac);
+    return Color4{
+        static_cast<float>(to_number(get(value, "r", rc))),
+        static_cast<float>(to_number(get(value, "g", gc))),
+        static_cast<float>(to_number(get(value, "b", bc))),
+        a.is<Undefined>() ? 1.0f : static_cast<float>(to_number(a)),
+    };
+}
+
+inline void add_render_task_mesh_options(Engine& engine, TaskHandle task, MeshHandle mesh,
+                                         const Value& options) {
+    if (!is_nullish(options)) {
+        PropertyCache mat_cache;
+        const Value mat = get(options, "material", mat_cache);
+        if (!is_nullish(mat)) {
+            add_render_task_mesh(engine, task, mesh,
+                                 unbox_engine<MaterialHandle>(mat, "a material"), true);
+            return;
+        }
+    }
+    add_render_task_mesh(engine, task, mesh, handle_at(engine.meshes, mesh).material, false);
+}
+
+template <typename WriteFn>
+inline void write_camera_limits_value(const Value& limits, WriteFn&& write_fn) {
+    constexpr const auto& names = bbl::shared::kCameraLimitProperties;
+    unsigned int present = 0;
+    std::array<std::optional<double>, names.size()> values{};
+    if (!is_nullish(limits)) {
+        for (std::size_t i = 0; i < names.size(); ++i) {
+            if (has_property(limits, Value(std::string(names[i])))) {
+                present |= (1u << i);
+                PropertyCache cache;
+                const Value v = get(limits, names[i], cache);
+                if (!is_nullish(v))
+                    values[i] = to_number(v);
+            }
+        }
+    }
+    write_fn(present, values);
+}
+
+namespace detail {
+[[nodiscard]] inline std::function<std::array<float, 16>()>
+mesh_world_matrix_reader(const Value& parent) {
+    return [provider = parent]() -> std::array<float, 16> {
+        PropertyCache wm_cache;
+        const Value wm = get(provider, "worldMatrix", wm_cache);
+        if (const auto* wm_obj = wm.get_if<ObjectRef>()) {
+            if (const auto* typed = detail::typed_numbers_of((*wm_obj)->internal)) {
+                std::array<float, 16> matrix{};
+                for (std::size_t i = 0; i < 16; ++i)
+                    matrix[i] = static_cast<float>(
+                        to_number(detail::typed_element(*typed, static_cast<double>(i))));
+                return matrix;
+            }
+        }
+        std::array<float, 16> matrix{};
+        for (std::size_t i = 0; i < 16; ++i)
+            matrix[i] = static_cast<float>(to_number(element(wm, Value(static_cast<double>(i)))));
+        return matrix;
+    };
+}
+
+[[nodiscard]] inline std::function<double()> mesh_world_matrix_version_reader(const Value& parent) {
+    return [provider = parent]() -> double {
+        PropertyCache ver_cache;
+        return to_number(get(provider, "worldMatrixVersion", ver_cache));
+    };
+}
+} // namespace detail
+
+inline void set_mesh_parent_value(Engine& engine, MeshHandle mesh, const Value& parent) {
+    if (is_nullish(parent)) {
+        set_mesh_parent(engine, mesh, MeshHandle{});
+        return;
+    }
+    if (const auto m = engine_handle_if<MeshHandle>(parent)) {
+        set_mesh_parent(engine, mesh, *m);
+        return;
+    }
+    if (const auto tn = engine_handle_if<TransformNodeHandle>(parent)) {
+        set_mesh_parent(engine, mesh, *tn);
+        return;
+    }
+    if (const auto sn = engine_handle_if<SceneNodeHandle>(parent)) {
+        if (const auto* m = std::get_if<MeshHandle>(&*sn)) {
+            set_mesh_parent(engine, mesh, *m);
+            return;
+        }
+        if (const auto* tn = std::get_if<TransformNodeHandle>(&*sn)) {
+            set_mesh_parent(engine, mesh, *tn);
+            return;
+        }
+    }
+    const void* identity = detail::remember_mesh_parent_provider(parent);
+    set_mesh_world_matrix_provider(engine, mesh, identity, detail::mesh_world_matrix_reader(parent),
+                                   detail::mesh_world_matrix_version_reader(parent));
+}
+
+/** `AudioContext.prototype` exposing `setSinkId` when native audio is enabled. */
+[[nodiscard]] inline Value audio_context_prototype() {
+#if BBLITE_HAS_AUDIO
+    static const Shape& shape = Shape::literal({"setSinkId"});
+    return make_object(
+        shape, {Value(Function(js::make_closure(
+                   std::tuple<>{}, [](auto&, Value self, Array<Value> args) -> Value {
+                       if (const auto* obj = self.get_if<EngineObject>()) {
+                           if (const auto* ctx = obj->get_if<pal::AudioContextHandle>()) {
+                               try {
+                                   pal::audio_set_sink_id(*ctx, to_string(argument(args, 0)));
+                                   return promise_resolve(Value());
+                               } catch (...) {
+                                   return promise_reject(caught(std::current_exception()));
+                               }
+                           }
+                       }
+                       return promise_resolve(Value());
+                   })))});
+#else
+    return make_literal();
+#endif
+}
+
+/** `navigator.mediaDevices` exposing `enumerateDevices()` for native audio output devices. */
+[[nodiscard]] inline Value navigator_media_devices() {
+#if BBLITE_HAS_AUDIO
+    static const Shape& device_shape = Shape::literal({"deviceId", "kind", "label", "groupId"});
+    static const Shape& md_shape =
+        Shape::literal({"enumerateDevices", "addEventListener", "removeEventListener"});
+    const auto noop = Value(Function(js::make_closure(
+        std::tuple<>{}, [](auto&, Value, Array<Value>) -> Value { return Value(); })));
+    const auto enumerate =
+        Value(Function(js::make_closure(std::tuple<>{}, [](auto&, Value, Array<Value>) -> Value {
+            Array<Value> list;
+            for (const auto& info : pal::audio_enumerate_output_devices()) {
+                list.push_back(make_object(
+                    device_shape, {Value(info.device_id), Value(std::string("audiooutput")),
+                                   Value(info.label), Value(std::string{})}));
+            }
+            return promise_resolve(Value(std::move(list)));
+        })));
+    return make_object(md_shape, {enumerate, noop, noop});
+#else
+    return Value();
+#endif
+}
+
+} // namespace ir
+
 } // namespace bbl
+
+#if !BBLITE_SEPARATE_RUNTIME_UNITS
+#include <bblite/detail/ir_engine_reads_impl.inl>
+#endif

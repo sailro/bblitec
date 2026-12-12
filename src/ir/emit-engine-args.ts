@@ -17,6 +17,7 @@ import { doubleCpp, doubleLiteral, floatLiteral } from "../cpp-literals.js";
 import {
     GPU_ERROR_LISTENER,
     TYPED_ARRAY_ELEMENTS,
+    typedBagCpp,
     VAT_HANDLE,
     type BagCallback,
     type EngineArgument,
@@ -46,6 +47,7 @@ import {
     type GenerationValue,
 } from "./engine.js";
 import type { EventProgram } from "./event-records.js";
+import type { NativeCallbackSpec } from "./intrinsics.js";
 import type {
     IrBinaryOperator,
     IrExpression,
@@ -180,6 +182,8 @@ export interface EngineEmission {
     heldTexture(value: string): string;
     /** The declarations the reach lowered for the call `setAttribute("style", known)`; undefined for another call. */
     styleAttribute(call: IrExpression): string | undefined;
+    /** Whether the reach audited a style property call (`setProperty`). */
+    auditedStyle?(call: IrExpression): boolean;
     /** The elements of known markup the query `call` finds (the reach's); undefined for another call. */
     markupQuery(call: IrExpression): MarkupQuerySpelling | undefined;
     /** The authored-markup alternatives for `insertAdjacentHTML`; undefined for another call. */
@@ -203,6 +207,11 @@ export interface EngineEmission {
     /** A `Texture2D` of GPU parts (`TEXTURE2D_PARTS`), each part by name. */
     partsTexture(
         part: (name: string) => EngineOperand,
+        node: ts.Node,
+    ): EngineSpelled;
+    /** A `Texture2D` wrapping a `RenderTarget`'s color attachment (`retained_render_texture`). */
+    renderTargetColorTexture(
+        target: EngineOperand,
         node: ts.Node,
     ): EngineSpelled;
     /** `object.<method>(...)` on a handle-held object, as a statement. */
@@ -258,6 +267,8 @@ export interface EngineOperand {
     readonly entry?: (name: string) => EngineOperand | undefined;
     /** An array literal operand's elements, spelled when asked. */
     readonly elements?: () => readonly EngineOperand[];
+    /** One non-spread element of an array literal operand (including arrays with spreads). */
+    readonly elementAt?: (index: number) => EngineOperand | undefined;
     /**
      * The first `count` elements of an array-valued operand as native
      * doubles, the operand evaluated once; undefined when it is not
@@ -267,6 +278,8 @@ export interface EngineOperand {
         count: number,
         check?: (size: string) => string,
     ) => readonly string[] | undefined;
+    /** A native `bbl::js::Array<Handle>` matching `kind` (`SpelledField.handleList`), undefined otherwise. */
+    readonly handleList?: (kind: EngineObjectKind) => string | undefined;
     /**
      * A typed-array operand as the native `js::TypedArray` of `element`
      * (`TYPED_ARRAY_ELEMENTS`), sharing the value's
@@ -341,6 +354,8 @@ export interface EngineOperand {
     readonly asHandle?: (kind: EngineObjectKind) => string;
     /** As `asHandle`, undefined the handle that names none (`T | undefined`). */
     readonly asOptionalHandle?: (kind: EngineObjectKind) => string;
+    /** Wraps a native closure operand (`heldClosure`) as a C++ callback without `bbl::ir::Function` boxing. */
+    readonly nativeCallback?: (spec: NativeCallbackSpec) => string;
 }
 
 /**
@@ -359,7 +374,7 @@ export interface EngineSpelled {
      * the target dynamic list's C++, returns the statement pushing the
      * container's packaged walk onto it.
      */
-    readonly meshWalkFill?: (list: string) => string;
+    readonly meshWalkFill?: (list: string, nativeMeshArray?: boolean) => string;
 }
 
 /** A native function definition: its prototype, then its lines. */
@@ -383,13 +398,28 @@ export class NativeDefinitions {
         return name;
     }
 
+    /** Their named definitions, in insertion order. */
+    entries(): readonly [string, NativeDefinition][] {
+        return [...this.definitions.entries()];
+    }
+
+    /** Their prototypes. */
+    prototypes(): string[] {
+        return [...this.definitions.values()].map(
+            (definition) => definition.prototype,
+        );
+    }
+
+    /** Their definitions. */
+    bodies(): string[] {
+        return [...this.definitions.values()].flatMap(
+            (definition) => definition.lines,
+        );
+    }
+
     /** Their prototypes, then their definitions. */
     cpp(): string[] {
-        const definitions = [...this.definitions.values()];
-        return [
-            ...definitions.map((definition) => definition.prototype),
-            ...definitions.flatMap((definition) => definition.lines),
-        ];
+        return [...this.prototypes(), ...this.bodies()];
     }
 }
 
@@ -399,8 +429,12 @@ export interface EngineEmissionOptions {
     readonly title: string;
     readonly width: number;
     readonly height: number;
-    /** The C++ naming the program's engine (the local its `createEngine` result is held in). */
-    readonly engine: string;
+    /**
+     * The C++ naming the program's engine (the local its `createEngine` result
+     * is held in), or `undefined` when the program reaches only engineless
+     * operations without `createEngine`.
+     */
+    readonly engine: string | undefined;
     /**
      * The spellings the engine reach prepared for `prepared` arguments
      * (`src/ir/engine-reach.ts`), by argument.
@@ -618,9 +652,11 @@ export function recordBoolean(
 
 /** The light kind a light's static type names (`DirectionalLight`). */
 export function lightKind(expression: IrExpression): LightKind | undefined {
-    const name = expression.type.getSymbol()?.getName();
-    return lightKinds.find(
-        (kind) => lightKindFacts[kind].interfaceName === name,
+    const names = expression.type.isIntersection()
+        ? expression.type.types.map((t) => t.getSymbol()?.getName())
+        : [expression.type.getSymbol()?.getName()];
+    return lightKinds.find((kind) =>
+        names.includes(lightKindFacts[kind].interfaceName),
     );
 }
 
@@ -738,21 +774,34 @@ export function spellArgument(
             const lanes = colorLanes(generationValue(operand.expression));
             if (lanes)
                 return `bbl::Color4{${lanes.map(floatLiteral).join(", ")}}`;
-            // An `{ r, g, b, a }` literal whose lanes the run computes,
-            // each read once, in its source order.
+            // An `{ r, g, b, a }` literal or native struct whose lanes the run computes,
+            // each read once, in its source order; else a runtime colour object.
             const names = [...(objectFields(operand.expression)?.keys() ?? [])];
             const fields = names.map((name) => operand.field?.(name));
-            if (names.join() !== "r,g,b,a" || fields.some((field) => !field))
-                return refuse(
-                    node,
-                    `${operation} takes an { r, g, b, a } colour generation knows, or a literal of those four in that order, here.`,
+            if (names.join() === "r,g,b,a" && !fields.some((field) => !field))
+                return `bbl::Color4{${fields
+                    .map(
+                        (field) =>
+                            `static_cast<float>(${field!.asNumber?.() ?? field!.cpp})`,
+                    )
+                    .join(", ")}}`;
+            if (operand.record) {
+                const recordFields = ["r", "g", "b", "a"].map((name) =>
+                    operand.record!.field(name),
                 );
-            return `bbl::Color4{${fields
-                .map(
-                    (field) =>
-                        `static_cast<float>(${field!.asNumber?.() ?? field!.cpp})`,
-                )
-                .join(", ")}}`;
+                if (recordFields.every((field) => field !== undefined))
+                    return `bbl::Color4{${recordFields
+                        .map(
+                            (field) =>
+                                `static_cast<float>(${field.asNumber?.() ?? field.cpp})`,
+                        )
+                        .join(", ")}}`;
+            }
+            if (operand.boxed) return `bbl::ir::color4_of(${operand.boxed()})`;
+            return refuse(
+                node,
+                `${operation} takes an { r, g, b, a } colour generation knows, or a literal of those four in that order, here.`,
+            );
         }
         case "vec2":
         case "vec3":
@@ -800,6 +849,74 @@ export function spellArgument(
                 node,
                 `${operation}'s options bag is spelled at its operation's call only.`,
             );
+        case "typed-bag": {
+            const fieldReader = operand.field ?? operand.record?.field;
+            if (
+                fieldReader &&
+                parameter.fields.every(
+                    (f) =>
+                        typeof f.kind === "string" || f.kind.kind === "handle",
+                )
+            ) {
+                const stores: string[] = [];
+                let allNative = true;
+                for (const field of parameter.fields) {
+                    const f = fieldReader(field.ts);
+                    if (!f || generationValue(f.expression) === undefined)
+                        continue;
+                    const target = `o.${field.cpp}`;
+                    let assign: string | undefined;
+                    if (field.kind === "bool")
+                        assign = `${target} = ${f.asBoolean?.() ?? `bbl::ir::truthy(${f.cpp})`};`;
+                    else if (field.kind === "number")
+                        assign = `${target} = ${f.asNumber?.() ?? f.cpp};`;
+                    else if (field.kind === "string")
+                        assign = `${target} = ${f.text?.() ?? f.cpp};`;
+                    else if (field.kind === "vec3")
+                        assign = `${target} = ${spellArgument({ kind: "vec3", precision: "double" }, f, operation)};`;
+                    else if (field.kind === "vec4") {
+                        const lanes = runtimeLanes(
+                            f,
+                            4,
+                            ["x", "y", "z", "w"],
+                            operation,
+                        );
+                        if (lanes)
+                            assign = `${target} = bbl::Vec4d{${lanes.join(", ")}};`;
+                    } else if (
+                        typeof field.kind === "object" &&
+                        field.kind.kind === "handle"
+                    ) {
+                        const handleExpr =
+                            f.handle === field.kind.handle
+                                ? f.cpp
+                                : f.asHandle?.(field.kind.handle);
+                        if (handleExpr) assign = `${target} = ${handleExpr};`;
+                    }
+                    if (!assign) {
+                        allNative = false;
+                        break;
+                    }
+                    if (field.presentFlag)
+                        assign = `${assign} o.${field.presentFlag} = true;`;
+                    stores.push(assign);
+                }
+                if (allNative) {
+                    const returnType = parameter.nullable
+                        ? `bbl::js::Nullable<${parameter.struct}>`
+                        : parameter.struct;
+                    return `[&]() -> ${returnType} { ${parameter.struct} o{}; ${stores.join(" ")} return o; }()`;
+                }
+            }
+            return typedBagCpp(
+                operand.boxed?.() ??
+                    refuse(
+                        node,
+                        `${parameter.struct} options are held as a value here.`,
+                    ),
+                parameter,
+            );
+        }
         case "typed-array":
             // A typed array of another class, or a list, which an
             // `ArrayLike` parameter of the pin also takes, is not spelled;
@@ -854,10 +971,22 @@ export function bagCallbackCpp(
     member: BagCallback,
     fn: string,
     declared: boolean,
+    nativeCallback?: (spec: NativeCallbackSpec) => string,
 ): string {
     const names = member.natives.map((_, index) => `argument${index}`);
     const argument =
         declared && member.argument ? member.argument(names) : undefined;
+    if (nativeCallback)
+        return nativeCallback({
+            params: member.natives.map((type, index) => ({
+                type,
+                name: names[index]!,
+            })),
+            args:
+                argument === undefined
+                    ? []
+                    : [{ cpp: argument, held: "value" }],
+        });
     const parameters = member.natives.map((type, index) =>
         argument === undefined ? type : `${type} ${names[index]}`,
     );
@@ -882,6 +1011,25 @@ export function engineCallResult(
             : {};
 }
 
+export function requireEngineCpp(
+    engine: string | undefined,
+    node: ts.Node,
+): string {
+    return engine ?? refuse(node, "An engine program without createEngine.");
+}
+
+/**
+ * A texture operand or spelled field as a `bbl::StoredTexture`: wrapped if
+ * already a texture handle, unboxed if held as a boxed `bbl::ir::Value`.
+ */
+export function storedTextureOperandCpp(
+    operand: Pick<EngineOperand, "cpp" | "handle">,
+): string {
+    return operand.handle === "texture"
+        ? `bbl::StoredTexture{${operand.cpp}}`
+        : `bbl::ir::unbox_engine<bbl::StoredTexture>(${operand.cpp}, "a texture")`;
+}
+
 /**
  * An operand as an options bag spelled at run time sees it; a field the
  * program writes as `undefined` is unnamed. A field that is a walked
@@ -892,7 +1040,7 @@ export function spelledField(
     operation: string,
     callback?: (value: EngineOperand, member: BagCallback) => string,
 ): SpelledField {
-    const { elements, lanes, entry } = operand;
+    const { elements, elementAt, lanes, entry } = operand;
     const field = operand.field ?? operand.record?.field;
     const fields = objectFields(operand.expression);
     const names = fields ? [...fields.keys()] : operand.record?.names;
@@ -909,6 +1057,12 @@ export function spelledField(
         ...(generationValue(operand.expression) === null
             ? { isNull: true as const }
             : {}),
+        ...(() => {
+            const known = generationValue(operand.expression);
+            return typeof known === "string" || typeof known === "number"
+                ? { knownPrimitive: known }
+                : {};
+        })(),
         ...(operand.handle ? { handle: operand.handle } : {}),
         ...(operand.asOptionalHandle
             ? { optionalHandle: operand.asOptionalHandle }
@@ -961,8 +1115,17 @@ export function spelledField(
                       ),
               }
             : {}),
+        ...(elementAt
+            ? {
+                  elementAt: (index: number) => {
+                      const element = elementAt(index);
+                      return element && spelledField(element, operation);
+                  },
+              }
+            : {}),
         ...(lanes ? { lanes } : {}),
         ...(operand.numberList ? { numberList: operand.numberList } : {}),
+        ...(operand.handleList ? { handleList: operand.handleList } : {}),
         ...(operand.boxed ? { boxed: operand.boxed } : {}),
         ...(callback
             ? { callback: (member: BagCallback) => callback(operand, member) }

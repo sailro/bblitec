@@ -295,6 +295,7 @@ export function uiCssMathRefusal(
             new MathShape(
                 body,
                 CSS_LAYOUT_PERCENTAGE_PROPERTIES.has(property) ||
+                    property === "transform-origin" ||
                     (layers && depthAt(value, match.index) === 0),
             ).read();
         } catch (error) {

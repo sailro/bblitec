@@ -1,0 +1,505 @@
+#pragma once
+
+#include <bblite/features/has_frame_graph_renderer.hpp>
+#include <bblite/ir_engine.hpp>
+
+namespace bbl::ir::detail {
+
+/** The scene node an engine object is, where it is one. */
+[[nodiscard]] BBLITE_IR_ENGINE_INLINE std::optional<SceneNodeHandle>
+scene_node_of(const EngineObject& object) {
+    if (const auto* scene_node = object.get_if<SceneNodeHandle>())
+        return *scene_node;
+    if (const auto* mesh = object.get_if<MeshHandle>())
+        return SceneNodeHandle(*mesh);
+    if (const auto* node = object.get_if<TransformNodeHandle>())
+        return SceneNodeHandle(*node);
+    if (const auto* asset = object.get_if<AssetHandle>())
+        return SceneNodeHandle(*asset);
+    if (const auto* light = object.get_if<LightHandle>())
+        return SceneNodeHandle(*light);
+    return std::nullopt;
+}
+
+/** A scene node's name: a mesh's, a transform node's, an imported root's own node's, or a light's. */
+[[nodiscard]] BBLITE_IR_ENGINE_INLINE std::optional<Value>
+scene_node_name(Engine& engine, const SceneNodeHandle& node) {
+    if (const auto* mesh = std::get_if<MeshHandle>(&node))
+        return Value(handle_at(engine.meshes, *mesh).name);
+    if (const auto* transform = std::get_if<TransformNodeHandle>(&node))
+        return Value(handle_at(engine.transform_nodes, *transform).name);
+    if (std::holds_alternative<LightHandle>(node))
+        return Value(std::string());
+    const AssetRecord& asset = engine.assets.at(std::get<AssetHandle>(node).value);
+    if (asset.root_node.value == invalid_handle)
+        return std::nullopt;
+    return Value(handle_at(engine.transform_nodes, asset.root_node).name);
+}
+
+/**
+ * A glTF punctual light or scene light handle's dynamic reads: scene-node keys
+ * plus live light parameters (`range`, `intensity`, `position`, `diffuse`).
+ */
+template <class Read, class Write, class Env>
+[[nodiscard]] Value live_vec3_value(Env base, Read, Write) {
+    static_assert(std::is_empty_v<Read> && std::is_empty_v<Write>);
+    Value out = make_literal();
+    constexpr std::array<const char*, 3> idx_keys{"0", "1", "2"};
+    constexpr std::array<const char*, 3> xyz_keys{"x", "y", "z"};
+    for (std::size_t axis = 0; axis < 3; ++axis) {
+        auto getter = Value(Function(js::make_closure(
+            std::pair<Env, std::size_t>{base, axis},
+            [](auto& env, Value, js::Array<Value>) -> Value {
+                return Value(Read{}(env.first, env.second));
+            })));
+        auto setter = Value(Function(js::make_closure(
+            std::pair<Env, std::size_t>{base, axis},
+            [](auto& env, Value, js::Array<Value> args) -> Value {
+                Write{}(env.first, env.second, to_number(argument(args, 0)));
+                return Value();
+            })));
+        define_accessor(out, idx_keys[axis], getter, setter);
+        define_accessor(out, xyz_keys[axis], getter, setter);
+    }
+    return out;
+}
+
+#if BBLITE_HAS_UI
+[[nodiscard]] BBLITE_IR_ENGINE_INLINE Engine& ui_document_engine(Engine& fallback) {
+#if BBLITE_WORKERS
+    static_cast<void>(fallback);
+    return pal::window_document_engine();
+#else
+    return fallback;
+#endif
+}
+
+[[nodiscard]] BBLITE_IR_ENGINE_INLINE std::optional<UiElementHandle>
+ui_handle_of(const EngineObject& object) {
+    if (const auto* ui = object.get_if<UiElementHandle>())
+        return *ui;
+    return HandleUnion<UiElementHandle>::widen(object);
+}
+#endif
+
+} // namespace bbl::ir::detail
+
+#include <bblite/detail/ir_engine_property_dispatch.inl>
+
+namespace bbl::ir::detail {
+
+[[nodiscard]] inline std::unordered_map<const void*, std::weak_ptr<Object>>&
+mesh_parent_providers() {
+    return js::realm_scratch<std::unordered_map<const void*, std::weak_ptr<Object>>>();
+}
+
+[[nodiscard]] BBLITE_IR_ENGINE_INLINE const void*
+remember_mesh_parent_provider(const Value& parent) {
+    if (const auto* obj = parent.get_if<ObjectRef>()) {
+        const void* identity = obj->get();
+        mesh_parent_providers()[identity] = *obj;
+        return identity;
+    }
+    return nullptr;
+}
+
+[[nodiscard]] BBLITE_IR_ENGINE_INLINE std::optional<Value>
+scene_node_get(const EngineObject& object, std::string_view key) {
+    if (const auto* pool = object.get_if<std::shared_ptr<ThinInstancePoolData>>())
+        return thin_instance_pool_get(**pool, key);
+    if (const auto* tex = object.get_if<StoredTexture>()) {
+        if (key == "width")
+            return std::visit([](const auto& t) { return Value(static_cast<double>(t.width)); },
+                              *tex);
+        if (key == "height")
+            return std::visit([](const auto& t) { return Value(static_cast<double>(t.height)); },
+                              *tex);
+        return std::nullopt;
+    }
+    if (const auto* picking = object.get_if<PickingInfo>())
+        return picking_info_get(*picking, key);
+    if (object.get_if<MeshGpu>()) {
+        if (key == "positionBuffer" || key == "normalBuffer" || key == "uvBuffer" ||
+            key == "uv2Buffer" || key == "tangentBuffer" || key == "colorBuffer" ||
+            key == "indexBuffer") {
+            return Value();
+        }
+        return std::nullopt;
+    }
+    if (const auto* gti = object.get_if<GpuTextureIdentity>()) {
+        if (key == "format")
+            return Value(std::string(gti->texels ? "rgba32float" : "rgba8unorm"));
+        if (key == "width")
+            return Value(gti->texels ? static_cast<double>(gti->texels->width) : 0.0);
+        if (key == "height")
+            return Value(gti->texels ? static_cast<double>(gti->texels->height) : 0.0);
+        if (key == "mipLevelCount" || key == "depthOrArrayLayers" || key == "sampleCount")
+            return Value(1.0);
+        return std::nullopt;
+    }
+    if (const auto* sc = object.get_if<Scene>()) {
+        if (key == "surface" && sc->engine)
+            return box_engine(StoredEngine(*sc->engine));
+        return std::nullopt;
+    }
+    if (const auto* se = object.get_if<StoredEngine>())
+        return stored_engine_get(*se, key);
+#if BBLITE_HAS_AUDIO
+    if (const auto* ctx = object.get_if<pal::AudioContextHandle>()) {
+        if (key == "setSinkId") {
+            const pal::AudioContextHandle handle = *ctx;
+            return ir::native_function([handle](Array<Value> args) -> Value {
+                try {
+                    pal::audio_set_sink_id(handle, to_string(argument(args, 0)));
+                    return promise_resolve(Value());
+                } catch (...) {
+                    return promise_reject(caught(std::current_exception()));
+                }
+            });
+        }
+        return Value();
+    }
+#endif
+    Engine* engine = reads_engine().try_get();
+    if (engine) {
+#if BBLITE_HAS_UI
+        if (const auto ui = ui_handle_of(object)) {
+            if (auto answered = ui_element_get(*engine, *ui, key))
+                return answered;
+        }
+#if BBLITE_HAS_DOM_INPUT
+        if (const auto* target = object.get_if<DomEventTargetValue>()) {
+            if (key == "isContentEditable")
+                return Value(target->target.kind == DomEventTargetKind::Window ||
+                                     target->target.kind == DomEventTargetKind::Document
+                                 ? false
+                                 : dom_target_is_content_editable(*target));
+        }
+#endif
+#endif
+        if (const auto* mat = object.get_if<MaterialHandle>())
+            return material_get(*engine, *mat, key);
+        if (const auto* lh = object.get_if<LightHandle>())
+            return loaded_light_get(*engine, *lh, key);
+        if (const auto* clh = object.get_if<ClusteredLightHandle>())
+            return clustered_light_get(*engine, *clh, key);
+        if (const auto* ch = object.get_if<CameraHandle>())
+            return camera_get(*engine, *ch, key);
+        if (const auto* rth = object.get_if<RenderTargetHandle>())
+            return render_target_get(*engine, *rth, key);
+        if (const auto* th = object.get_if<TaskHandle>())
+            return task_get(*engine, *th, key);
+    }
+    const auto node = scene_node_of(object);
+    if (!engine || !node)
+        return std::nullopt;
+    if (const auto* lh = std::get_if<LightHandle>(&*node))
+        return loaded_light_get(*engine, *lh, key);
+    const auto* mesh = std::get_if<MeshHandle>(&*node);
+#if BBLITE_SCENE_NODE_TRANSFORMS
+    // The traversal the node helpers generate (`scene:node-hierarchy`).
+    if (key == "children")
+        return scene_node_children_value(*engine, *node);
+    if (auto lane = scene_node_lane(*engine, *node, key))
+        return lane;
+#endif
+    if (key == "parent") {
+        if (mesh)
+            return mesh_parent_value(*engine, *mesh);
+        if (const auto* tn = std::get_if<TransformNodeHandle>(&*node)) {
+            const auto& rec = handle_at(engine->transform_nodes, *tn);
+            return rec.parent.value != invalid_handle ? box_engine(rec.parent) : Value(Null{});
+        }
+        return Value(Null{});
+    }
+    if (key == "_gpu")
+        return mesh ? box_engine(MeshGpu{*mesh}) : Value();
+    if (key == "material")
+        return mesh ? box_engine(handle_at(engine->meshes, *mesh).material) : Value();
+    // The pin's loader sets it on a skinned node's mesh; attachVat drops it.
+    if (key == "skeleton")
+        return mesh && handle_at(engine->meshes, *mesh).skeleton_attached
+                   ? box_engine(MeshSkeleton{*mesh})
+                   : Value();
+    if (key == "name")
+        return scene_node_name(*engine, *node);
+    if (key == "metadata")
+        return scene_node_metadata_value(*engine, *node);
+    // A mesh's thin-instance pool, undefined until `setThinInstances` sets one.
+    if (key == "thinInstances") {
+        if (!mesh || !handle_at(engine->meshes, *mesh).thin_instances)
+            return Value();
+        return box_engine(handle_at(engine->meshes, *mesh).thin_instances);
+    }
+    if (mesh) {
+        const auto& cs = handle_at(engine->meshes, *mesh).cpu_streams;
+        if (key == "_cpuPositions")
+            return cs && cs->positions ? typed_value(*cs->positions) : Value();
+        if (key == "_cpuNormals")
+            return cs && cs->normals ? typed_value(*cs->normals) : Value();
+        if (key == "_cpuUvs")
+            return cs && cs->uvs ? typed_value(*cs->uvs) : Value();
+        if (key == "_cpuIndices")
+            return cs && cs->indices ? typed_value(*cs->indices) : Value();
+        if (key == "_cpuUv2s" || key == "_cpuTangents" || key == "_cpuColors" ||
+            key == "_cpuGpuIndices")
+            return Value();
+    }
+    return std::nullopt;
+}
+
+[[nodiscard]] BBLITE_IR_ENGINE_INLINE std::optional<bool>
+scene_node_has_key(bool mesh, std::string_view key) {
+    if (key == "children" || key == "name" || key == "rotationQuaternion" || key == "parent")
+        return true;
+    if (key == "_gpu" || key == "material")
+        return mesh;
+    if (key == "lightType")
+        return false;
+    return std::nullopt;
+}
+
+[[nodiscard]] BBLITE_IR_ENGINE_INLINE std::optional<bool>
+scene_node_has(const EngineObject& object, std::string_view key) {
+    if (object.get_if<StoredTexture>() || object.get_if<FileTexture>() ||
+        object.get_if<PixelsTexture>() || object.get_if<SolidTexture>() ||
+        object.get_if<RenderTexture>() || object.get_if<SpriteRenderTexture>() ||
+        object.get_if<CsmReceiverTexture>())
+        return key == "texture" || key == "view" || key == "sampler" || key == "width" ||
+               key == "height";
+    if (object.get_if<std::shared_ptr<ThinInstancePoolData>>())
+        return thin_instance_pool_has(key);
+    if (object.get_if<PickingInfo>())
+        return picking_info_has(key);
+    if (object.get_if<Scene>())
+        return key == "surface";
+    if (object.get_if<StoredEngine>())
+        return stored_engine_has(key);
+    if (object.get_if<CameraHandle>())
+        return camera_has(key);
+    if (object.get_if<RenderTargetHandle>())
+        return render_target_has(key);
+    if (object.get_if<TaskHandle>())
+        return task_has(key);
+    if (object.get_if<ClusteredLightHandle>())
+        return clustered_light_has(key);
+#if BBLITE_HAS_AUDIO
+    if (object.get_if<pal::AudioContextHandle>())
+        return key == "setSinkId";
+#endif
+#if BBLITE_HAS_UI
+    if (ui_handle_of(object))
+        return ui_element_has(key);
+#endif
+    Engine* engine = reads_engine().try_get();
+    if (engine) {
+        if (const auto* mat = object.get_if<MaterialHandle>())
+            return material_has(*engine, *mat, key);
+        if (object.get_if<LightHandle>()) {
+            if (loaded_light_has_own(key))
+                return true;
+            if (key == "thinInstances" || key == "metadata")
+                return false;
+            return scene_node_has_key(false, key).value_or(false);
+        }
+    }
+    const auto node = scene_node_of(object);
+    if (!engine || !node) {
+        if (const auto wh = engine_object_reads().worker_has)
+            if (const auto answered = wh(object, key))
+                return answered;
+        return false;
+    }
+    if (key == "metadata")
+        return scene_node_has_metadata(*engine, *node);
+    if (key == "thinInstances") {
+        const auto* mesh = std::get_if<MeshHandle>(&*node);
+        return mesh && handle_at(engine->meshes, *mesh).thin_instances != nullptr;
+    }
+    return scene_node_has_key(std::holds_alternative<MeshHandle>(*node), key).value_or(false);
+}
+
+[[nodiscard]] BBLITE_IR_ENGINE_INLINE std::optional<std::vector<std::string>>
+scene_node_keys(const EngineObject& object) {
+    Engine* engine = reads_engine().try_get();
+    if (!engine)
+        return std::nullopt;
+    if (const auto* mat = object.get_if<MaterialHandle>())
+        return material_keys(*engine, *mat);
+    return std::nullopt;
+}
+
+BBLITE_IR_ENGINE_INLINE bool scene_node_set(const EngineObject& object, std::string_view key,
+                                            const Value& value) {
+    if (const auto* se = object.get_if<StoredEngine>())
+        return stored_engine_set(*se, key, value);
+    Engine* engine = reads_engine().try_get();
+    if (!engine)
+        return false;
+    if (const auto* th = object.get_if<TaskHandle>())
+        return task_set(*engine, *th, key, value);
+    if (const auto* clh = object.get_if<ClusteredLightHandle>())
+        return clustered_light_set(*engine, *clh, key, value);
+    if (const auto* mat = object.get_if<MaterialHandle>())
+        return material_set(*engine, *mat, key, value);
+#if BBLITE_HAS_UI
+    if (const auto ui = ui_handle_of(object))
+        return ui_element_set(*engine, *ui, key, value);
+#endif
+    const auto node = scene_node_of(object);
+    if (!node)
+        return false;
+    if (const auto* lh = std::get_if<LightHandle>(&*node))
+        return loaded_light_set(*engine, *lh, key, value);
+#if BBLITE_SCENE_NODE_TRANSFORMS
+    if (key == "position" || key == "rotation" || key == "scaling") {
+        const auto lanes = tuple_numbers(value, 3);
+        const Vec3d v3{lanes[0], lanes[1], lanes[2]};
+        if (key == "position") {
+            set_scene_node_position_component(*engine, *node, 0, v3.x);
+            set_scene_node_position_component(*engine, *node, 1, v3.y);
+            set_scene_node_position_component(*engine, *node, 2, v3.z);
+        } else if (key == "rotation") {
+            set_scene_node_rotation_component(*engine, *node, 0, static_cast<float>(v3.x));
+            set_scene_node_rotation_component(*engine, *node, 1, static_cast<float>(v3.y));
+            set_scene_node_rotation_component(*engine, *node, 2, static_cast<float>(v3.z));
+        } else {
+            set_scene_node_scaling_component(*engine, *node, 0, static_cast<float>(v3.x));
+            set_scene_node_scaling_component(*engine, *node, 1, static_cast<float>(v3.y));
+            set_scene_node_scaling_component(*engine, *node, 2, static_cast<float>(v3.z));
+        }
+        return true;
+    }
+#endif
+    if (const auto* mesh = std::get_if<MeshHandle>(&*node)) {
+        if (key == "material") {
+            if (const auto mat = engine_handle_if<MaterialHandle>(value)) {
+                handle_at(engine->meshes, *mesh).material = *mat;
+                return true;
+            }
+            if (value.is<ObjectRef>()) {
+                const MaterialHandle existing = handle_at(engine->meshes, *mesh).material;
+                MaterialRecord cloned =
+                    (existing.value != invalid_handle && existing.value < engine->materials.size())
+                        ? engine->materials[existing.value]
+                        : MaterialRecord{};
+                ++cloned.ubo_version;
+                engine->materials.push_back(std::move(cloned));
+                const MaterialHandle next{static_cast<std::uint32_t>(engine->materials.size() - 1)};
+                each_own_property(value, {}, [&](const std::string& prop, const Value& prop_val) {
+                    static_cast<void>(material_set(*engine, next, prop, prop_val));
+                });
+                handle_at(engine->meshes, *mesh).material = next;
+                return true;
+            }
+        }
+        if (key == "name") {
+            handle_at(engine->meshes, *mesh).name = to_string(value);
+            return true;
+        }
+        if (key == "parent") {
+            MeshRecord& rec = handle_at(engine->meshes, *mesh);
+            const auto unlink = [&]() {
+                if (MeshRecord* old_m = handle_find(engine->meshes, rec.parent)) {
+                    std::erase(old_m->parented_meshes, *mesh);
+                    std::erase(old_m->children, *mesh);
+                }
+                if (TransformNodeRecord* old_tn =
+                        handle_find(engine->transform_nodes, rec.transform_parent)) {
+                    std::erase(old_tn->parented_meshes, *mesh);
+                }
+                if (LightRecord* old_l = handle_find(engine->lights, rec.light_parent)) {
+                    std::erase(old_l->parented_meshes, *mesh);
+                }
+                clear_mesh_world_matrix_provider(rec);
+                rec.parent = MeshHandle{};
+                rec.transform_parent = TransformNodeHandle{};
+                rec.light_parent = LightHandle{};
+                rec.parent_world.reset();
+            };
+            if (is_nullish(value)) {
+                unlink();
+                mark_provider_child_dirty(*engine, *mesh);
+                return true;
+            }
+            if (const auto m = engine_handle_if<MeshHandle>(value)) {
+                if (rec.parent == *m && !rec.provider_world &&
+                    rec.transform_parent.value == invalid_handle &&
+                    rec.light_parent.value == invalid_handle)
+                    return true;
+                unlink();
+                rec.parent = *m;
+                if (MeshRecord* p = handle_find(engine->meshes, *m))
+                    p->parented_meshes.push_back(*mesh);
+                mark_provider_child_dirty(*engine, *mesh);
+                return true;
+            }
+            if (const auto tn = engine_handle_if<TransformNodeHandle>(value)) {
+                if (rec.transform_parent == *tn && !rec.provider_world &&
+                    rec.parent.value == invalid_handle && rec.light_parent.value == invalid_handle)
+                    return true;
+                unlink();
+                rec.transform_parent = *tn;
+                if (TransformNodeRecord* p = handle_find(engine->transform_nodes, *tn))
+                    p->parented_meshes.push_back(*mesh);
+                mark_provider_child_dirty(*engine, *mesh);
+                return true;
+            }
+            const void* identity = remember_mesh_parent_provider(value);
+            if (rec.provider_world && rec.provider_identity == identity)
+                return true;
+            unlink();
+            rec.provider_world = mesh_world_matrix_reader(value);
+            rec.provider_version = mesh_world_matrix_version_reader(value);
+            rec.provider_identity = identity;
+            rec.provider_seen_version.reset();
+            rec.provider_world_snapshot.reset();
+            if (std::find(engine->provider_meshes.begin(), engine->provider_meshes.end(), *mesh) ==
+                engine->provider_meshes.end()) {
+                engine->provider_meshes.push_back(*mesh);
+            }
+            mark_provider_child_dirty(*engine, *mesh);
+            return true;
+        }
+    }
+    return false;
+}
+
+[[nodiscard]] BBLITE_IR_ENGINE_INLINE bool scene_node_equal(const EngineObject& left,
+                                                            const EngineObject& right) {
+#if BBLITE_HAS_UI
+    if (const auto a = ui_handle_of(left)) {
+        if (const auto b = ui_handle_of(right))
+            return *a == *b;
+    }
+#else
+    static_cast<void>(left);
+    static_cast<void>(right);
+#endif
+    return false;
+}
+
+} // namespace bbl::ir::detail
+
+namespace bbl::ir {
+
+[[nodiscard]] BBLITE_IR_ENGINE_INLINE Value mesh_parent_value(const Engine& engine,
+                                                              MeshHandle mesh) {
+    const MeshRecord& rec = handle_at(engine.meshes, mesh);
+    if (rec.parent.value != invalid_handle)
+        return box_engine(rec.parent);
+    if (rec.transform_parent.value != invalid_handle)
+        return box_engine(rec.transform_parent);
+    if (rec.light_parent.value != invalid_handle)
+        return box_engine(rec.light_parent);
+    if (rec.provider_identity != nullptr) {
+        const auto& providers = detail::mesh_parent_providers();
+        if (const auto it = providers.find(rec.provider_identity); it != providers.end()) {
+            if (auto locked = it->second.lock())
+                return Value(std::move(locked));
+        }
+    }
+    return Value(Null{});
+}
+
+} // namespace bbl::ir

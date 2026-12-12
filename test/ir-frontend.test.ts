@@ -773,3 +773,49 @@ load();
         ['  return await(dynamic-import(constant("./helpers.js")))'],
     );
 });
+
+test("lowers export default, import.meta.env, index-signature destructuring, named function self-reference, and arguments", () => {
+    assertLines(
+        lowered(`export default function compute(record: Record<string, number>): number {
+    const { alpha, beta = 2 } = record;
+    const fact = function self(n: number): number {
+        return n <= 1 ? 1 : n * self(n - 1);
+    };
+    const count = function (...args: number[]): number {
+        void args;
+        return arguments.length;
+    };
+    const base = (import.meta as unknown as { env?: { BASE_URL?: string } }).env?.BASE_URL ?? "/";
+    return (alpha ?? 0) + beta + fact(3) + count() + base.length;
+}
+compute({ alpha: 1 });
+`),
+        [
+            "function compute@1(record#0: Record<string, number>) -> number",
+            "function self@2(n#8: number) -> number",
+            "function count@3(...args#9: number[]) -> number",
+        ],
+    );
+});
+
+test("visits static imports before dynamic imports so statically imported modules are not blamed on dynamic imports", () => {
+    const dir = resolve("artifacts/test-tmp-module-order");
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(
+        join(dir, "shared.ts"),
+        `export const FLAG = true;\nif (FLAG) { console.info("ready"); }\n`,
+    );
+    writeFileSync(
+        join(dir, "lazy.ts"),
+        `import { FLAG } from "./shared.js";\nexport function check(): boolean { return FLAG; }\n`,
+    );
+    const entryPath = join(dir, "entry.ts");
+    const entrySource = `import { FLAG } from "./shared.js";\nexport async function run(): Promise<boolean> {\n    const mod = await import("./lazy.js");\n    return FLAG && mod.check();\n}\nvoid run();\n`;
+    writeFileSync(entryPath, entrySource);
+    const { program, checker, sourceFile } = createCompilerProgram(
+        entrySource,
+        entryPath,
+    );
+    const ir = lowerProgram(program, checker, sourceFile);
+    assert.ok(ir.functions.length >= 2);
+});

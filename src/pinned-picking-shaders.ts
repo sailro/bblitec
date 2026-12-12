@@ -46,6 +46,7 @@ interface AdvancedMeshShaderExports {
     pickingThinInstanceShaderSource(options?: {
         discardWgsl?: string;
         storage?: readonly unknown[];
+        detailed?: boolean;
         _vertexProjection?: unknown;
     }): string;
 }
@@ -131,6 +132,14 @@ export async function composeThinInstancePickingShader(): Promise<string> {
         advancedMeshShaderModule,
     );
     return pinned.pickingThinInstanceShaderSource({});
+}
+
+/** The detailed picking module for a thin-instanced candidate (`detailed: true`). */
+export async function composeDetailedThinInstancePickingShader(): Promise<string> {
+    const pinned = await importPinnedModule<AdvancedMeshShaderExports>(
+        advancedMeshShaderModule,
+    );
+    return pinned.pickingThinInstanceShaderSource({ detailed: true });
 }
 
 /**
@@ -334,6 +343,7 @@ export interface VatPickingShader {
     thin: boolean;
     instanceStorage: boolean;
     module: string;
+    detailedModule?: string;
 }
 
 /**
@@ -349,6 +359,7 @@ export async function composeVatPickingShaders(options: {
     regular: boolean;
     thinTexture: boolean;
     thinStorage: boolean;
+    detailed?: boolean;
 }): Promise<VatPickingShader[]> {
     const arms = [
         ...(options.regular ? [[false, false] as const] : []),
@@ -412,6 +423,22 @@ export async function composeVatPickingShaders(options: {
                 detailed: false,
                 _vertexProjection: projection.shader,
             }),
+            ...(options.detailed
+                ? {
+                      detailedModule: advanced.pickingShaderVariantSource(
+                          thin,
+                          {
+                              discardWgsl: undefined,
+                              worldAdjustWgsl: undefined,
+                              storage: undefined,
+                              vertexDataComponents: 0,
+                              exposeVertexData: false,
+                              detailed: true,
+                              _vertexProjection: projection.shader,
+                          },
+                      ),
+                  }
+                : {}),
         });
     }
     return result;
@@ -429,9 +456,11 @@ struct PickVatVariant {
     bool instance_storage;
     const char* vertex;
     const char* fragment;
+    const char* detailed_vertex;
+    const char* detailed_fragment;
 };
 inline constexpr std::array<PickVatVariant, ${variants.length}> pick_vat_variants{{
-${variants.map((variant, index) => `    {${variant.thin}, ${variant.instanceStorage}, "picking-vat-${index}.vert", "picking-vat-${index}.frag"},`).join("\n")}
+${variants.map((variant, index) => `    {${variant.thin}, ${variant.instanceStorage}, "picking-vat-${index}.vert", "picking-vat-${index}.frag", ${variant.detailedModule === undefined ? "nullptr, nullptr" : `"picking-vat-detailed-${index}.vert", "picking-vat-detailed-${index}.frag"`}},`).join("\n")}
 }};
 }
 `;
@@ -454,6 +483,8 @@ export interface PickDiscardShader {
     thin?: string;
     /** The detailed mesh module, where a pick is detailed. */
     detailed?: string;
+    /** The advanced detailed thin-instance module, where thin instances pick in detailed mode. */
+    thinDetailed?: string;
     /** The regular and detailed modules for a mesh without the `vertexData` attribute. */
     regularBare?: string;
     detailedBare?: string;
@@ -464,6 +495,7 @@ export const pickDiscardPipelines = [
     "regular",
     "thin",
     "detailed",
+    "thinDetailed",
     "regularBare",
     "detailedBare",
 ] as const;
@@ -529,7 +561,14 @@ export async function composePickDiscardShaders(
                 ? undefined
                 : pipeline.vertexDataLayout(rule.vertexData, undefined);
         const components = layout?.components ?? 0;
-        const thin = options.thin ? { thin: variant(true, 0, false) } : {};
+        const thin = options.thin
+            ? {
+                  thin: variant(true, 0, false),
+                  ...(options.detailed
+                      ? { thinDetailed: variant(true, 0, true) }
+                      : {}),
+              }
+            : {};
         if (
             rule.worldAdjustWgsl === undefined &&
             rule.vertexData === undefined &&

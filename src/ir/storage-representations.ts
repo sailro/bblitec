@@ -1,4 +1,5 @@
 import ts from "typescript";
+import { libraryName } from "../compiler/symbols.js";
 import {
     arrayElementType,
     stringLiteralValues,
@@ -20,6 +21,7 @@ import {
     isHandleKind,
     SCENE_NODE_HANDLES,
 } from "../compiler/data-types/handles.js";
+import { typedArrayClassElementCpp } from "../compiler/data-types/typed-arrays.js";
 import { engineOperation, FRAME_GRAPH_CONTEXT } from "../engine-operations.js";
 import type { StorageFlowResult } from "./storage-flow.js";
 import {
@@ -31,11 +33,17 @@ import {
     isArraySite,
     isDictionarySite,
     isFunction,
+    isJsonSite,
     isLayout,
     isMapSite,
+    isPromiseSite,
     isSetSite,
     isTypedSite,
+    matchesNarrowedType,
+    objectEntriesOf,
+    primitiveUnionMembers,
     representationOf,
+    setMemberType,
     unboxed,
     type Absent,
     type Allocation,
@@ -85,7 +93,7 @@ export function placeRepresentation(
     native: IrRepresentation,
     absent: Absent,
 ): IrRepresentation {
-    if (absent === "none") return native;
+    if (absent === "none" || native.kind === "json") return native;
     // A struct reference to none is null, undefined where the place
     // also admits both: an optional reference. Another native value
     // admitting both is an optional of an optional: none undefined, an
@@ -244,10 +252,12 @@ export function createRepresentationResolver(
                 });
             const callback = expression.arguments[0]?.value;
             const element =
-                callee.kind === "intrinsic" &&
-                callee.receiver &&
-                ELEMENT_CALLBACKS.includes(callee.name)
-                    ? arrayElementType(checker, callee.receiver.type)
+                callee.kind === "intrinsic" && callee.receiver
+                    ? callee.name === "Set.prototype.forEach"
+                        ? setMemberType(checker, callee.receiver.type)
+                        : ELEMENT_CALLBACKS.includes(callee.name)
+                          ? arrayElementType(checker, callee.receiver.type)
+                          : undefined
                     : undefined;
             const [parameter] =
                 (callback && calledFunction(callback)?.parameters) ?? [];
@@ -300,6 +310,7 @@ export function createRepresentationResolver(
     const nativeRepresentation = (
         place: FlowNode | undefined,
         type: ts.Type,
+        uncheckedNonNullLocal = false,
     ): IrRepresentation | undefined => {
         if (
             !nativeState ||
@@ -308,23 +319,86 @@ export function createRepresentationResolver(
             place.values.size === 0
         )
             return undefined;
-        const roots = new Set(
-            [...place.values].map((value) =>
-                isLayout(value) ||
-                isArraySite(value) ||
-                isMapSite(value) ||
-                isSetSite(value) ||
-                isDictionarySite(value) ||
-                isTypedSite(value) ||
-                isFunction(value)
-                    ? nativeState!.groups.get(value)
-                    : undefined,
-            ),
+        const allValues = [...place.values];
+        const allMapped = allValues.map((value) =>
+            isLayout(value) ||
+            isArraySite(value) ||
+            isMapSite(value) ||
+            isSetSite(value) ||
+            isDictionarySite(value) ||
+            isTypedSite(value) ||
+            isJsonSite(value) ||
+            isPromiseSite(value) ||
+            isFunction(value)
+                ? nativeState!.groups.get(value)
+                : undefined,
         );
-        const [root] = roots;
-        return roots.size === 1 && root
-            ? placeRepresentation(groupRepresentationFn(root), absentOf(type))
-            : undefined;
+        if (allMapped.some((root) => !root)) return undefined;
+        const distinctRoots = new Set(allMapped as Allocation[]);
+        const prims = primitiveUnionMembers(checker, type);
+        if (distinctRoots.size === 1 && prims.length === 0) {
+            const [root] = distinctRoots;
+            const groupRep = groupRepresentationFn(root!);
+            const absent =
+                uncheckedNonNullLocal && groupRep.kind !== "struct"
+                    ? "undefined"
+                    : absentOf(type);
+            return placeRepresentation(groupRep, absent);
+        }
+        // `JsonValue` natively carries JS primitives/null/undefined; never wrap
+        // it in a `std::variant` with primitives or other native kinds.
+        if ([...distinctRoots].some(isJsonSite)) return undefined;
+        // Multi-root or native + primitive union: filter by narrowed `type`.
+        const activeValues = allValues.filter((value) =>
+            matchesNarrowedType(checker, value, type, fieldsOf),
+        );
+        const activeRoots = new Set<Allocation>();
+        for (const value of activeValues) {
+            const root = nativeState.groups.get(value);
+            if (!root) return undefined;
+            activeRoots.add(root);
+        }
+        const absent = uncheckedNonNullLocal
+            ? absentOf(type) === "null" || absentOf(type) === "both"
+                ? "both"
+                : "undefined"
+            : absentOf(type);
+        if (activeRoots.size === 0 && prims.length > 0) {
+            if (prims.length === 1) {
+                const kind = prims[0]!;
+                return absent === "none"
+                    ? { kind }
+                    : absent === "both"
+                      ? { kind: "variant", members: [{ kind }], absent: "both" }
+                      : { kind: "optional", value: { kind }, absent };
+            }
+            return {
+                kind: "variant",
+                members: prims.map((kind) => ({ kind })),
+                absent,
+            };
+        }
+        if (activeRoots.size === 1 && prims.length === 0) {
+            const [root] = activeRoots;
+            const groupRep = groupRepresentationFn(root!);
+            const singleAbsent =
+                uncheckedNonNullLocal && groupRep.kind !== "struct"
+                    ? "undefined"
+                    : absentOf(type);
+            return placeRepresentation(groupRep, singleAbsent);
+        }
+        if (activeRoots.size + prims.length >= 2) {
+            const members: IrRepresentation[] = [];
+            for (const root of activeRoots) {
+                const rep = groupRepresentationFn(root);
+                members.push(
+                    rep.kind === "struct" ? { ...rep, absent: "none" } : rep,
+                );
+            }
+            for (const kind of prims) members.push({ kind });
+            return { kind: "variant", members, absent };
+        }
+        return undefined;
     };
 
     /** The field `name` of the native struct `object` holds, where it holds one. */
@@ -361,7 +435,22 @@ export function createRepresentationResolver(
         );
     };
 
+    const representationCache = new Map<IrStored, IrRepresentation>();
+    const uncheckedCache = new Map<IrExpression, boolean>();
+    const clearRepresentationMemo = (): void => {
+        representationCache.clear();
+        uncheckedCache.clear();
+    };
+
     const representation = (value: IrStored): IrRepresentation => {
+        const cached = representationCache.get(value);
+        if (cached !== undefined) return cached;
+        const result = computeRepresentation(value);
+        representationCache.set(value, result);
+        return result;
+    };
+
+    const computeRepresentation = (value: IrStored): IrRepresentation => {
         if ("body" in value) {
             const result = representationOf(
                 checker,
@@ -401,9 +490,26 @@ export function createRepresentationResolver(
         if ("kind" in value && value.kind === "logical" && tested.has(value))
             return { kind: "boolean" };
         // An allocation storage holds natively.
-        const native = nativeRepresentation(storedNode(value), value.type);
+        const valueLocal = !("kind" in value)
+            ? value
+            : value.kind === "local"
+              ? value.local
+              : undefined;
+        const nativeUnchecked =
+            (valueLocal !== undefined &&
+                unchecked.has(valueLocal) &&
+                absentOf(valueLocal.type) === "none") ||
+            ("kind" in value &&
+                value.kind === "element" &&
+                absentOf(value.type) === "none" &&
+                mayBeUnchecked(value));
+        const native = nativeRepresentation(
+            storedNode(value),
+            value.type,
+            nativeUnchecked,
+        );
         if (native) return native;
-        // A map entry a `for...of` over a native map gives (`entryLoops`).
+        // A map or dictionary entry a `for...of` gives (`entryLoops`).
         const entryLocal = !("kind" in value)
             ? value
             : value.kind === "local"
@@ -413,6 +519,21 @@ export function createRepresentationResolver(
         const map = loop && representation(loop);
         if (map?.kind === "typed-map")
             return { kind: "map-entry", key: map.key, value: map.value };
+        const entriesDict = loop && objectEntriesOf(loop);
+        let dict = entriesDict && representation(entriesDict);
+        while (dict?.kind === "optional") dict = dict.value;
+        if (dict?.kind === "typed-dictionary")
+            return {
+                kind: "map-entry",
+                key: { kind: "string" },
+                value: dict.value,
+            };
+        if (dict?.kind === "json")
+            return {
+                kind: "map-entry",
+                key: { kind: "string" },
+                value: { kind: "json" },
+            };
         if (!("kind" in value))
             return unchecked.has(value)
                 ? { kind: "dynamic" }
@@ -440,18 +561,22 @@ export function createRepresentationResolver(
                 return object;
         }
         // A native struct's primitive field is held as the struct holds it;
-        // a native array's length is a number.
-        if (
-            value.kind === "property" &&
-            ((value.name === "length" &&
-                (representation(value.object).kind === "typed-array" ||
-                    representation(value.object).kind === "typed-numbers")) ||
+        // a native array's length or map/set size is a number (including when
+        // held in an optional wrapper from an unchecked read).
+        if (value.kind === "property") {
+            let objRep = representation(value.object);
+            while (objRep.kind === "optional") objRep = objRep.value;
+            if (
+                (value.name === "length" &&
+                    (objRep.kind === "typed-array" ||
+                        objRep.kind === "typed-numbers")) ||
                 (value.name === "size" &&
-                    ["typed-map", "typed-set"].includes(
-                        representation(value.object).kind,
-                    )))
-        )
-            return { kind: "number" };
+                    ((objRep.kind === "typed-map" &&
+                        !(objRep as { readonly weak?: true }).weak) ||
+                        objRep.kind === "typed-set"))
+            )
+                return { kind: "number" };
+        }
         // A field held dynamically is read as its type and stores say; a
         // tuple's element at a constant index is its field.
         if (value.kind === "property" || value.kind === "element") {
@@ -466,6 +591,24 @@ export function createRepresentationResolver(
             if (field?.kind === "held") return field.representation;
         }
         if (isPublishedGeometryTexture(value)) return { kind: "dynamic" };
+        // A WebIDL constructor's `.prototype` is typed as its interface in
+        // lib.dom.d.ts (e.g. `AudioContext.prototype: AudioContext`), never a
+        // live native handle.
+        if (
+            (value.kind === "global" && value.name.endsWith(".prototype")) ||
+            (value.kind === "property" &&
+                value.name === "prototype" &&
+                unview(value.object).kind === "global")
+        )
+            return { kind: "dynamic" };
+        // `getComputedStyle(el)` returns a JS style snapshot object rather than
+        // a retained element handle.
+        if (
+            value.kind === "call" &&
+            value.callee.kind === "intrinsic" &&
+            value.callee.name === "getComputedStyle"
+        )
+            return { kind: "dynamic" };
         const checked = produced(
             value.type,
             value.kind === "local"
@@ -476,16 +619,30 @@ export function createRepresentationResolver(
         // value held dynamic, is read as it is held. A number read whose
         // consumer takes undefined as NaN is held as a number, its
         // undefined NaN (`IrStorage.lenient`).
+        const owner =
+            value.kind === "property" ? unview(value.object) : undefined;
+        const ownerIsEngine =
+            value.kind === "property" &&
+            (["handle", "resource"].includes(
+                representation(value.object).kind,
+            ) ||
+                (!(owner?.kind === "local" && unchecked.has(owner.local)) &&
+                    ["handle", "resource"].includes(
+                        representationOf(
+                            checker,
+                            value.object.type,
+                            bakedVideos,
+                        ).kind,
+                    )));
         return (unboxed(checked) &&
             mayBeUnchecked(value) &&
             !(checked.kind === "number" && lenient(value))) ||
             (checked.kind === "handle" &&
                 ((value.kind === "local" && unchecked.has(value.local)) ||
+                    (value.kind === "element" && mayBeUnchecked(value)) ||
                     (value.kind === "property" &&
                         uncheckedFields.has(value.name) &&
-                        !["handle", "resource"].includes(
-                            representation(value.object).kind,
-                        ))))
+                        !ownerIsEngine)))
             ? { kind: "dynamic" }
             : checked;
     };
@@ -547,13 +704,18 @@ export function createRepresentationResolver(
      * where its promise holds a value.
      */
     const settled = (fn: IrFunction): IrRepresentation | undefined => {
-        if (!awaitedOnly.has(fn)) return undefined;
+        const allowed = nativeState ? nativeState.settledAsync : awaitedOnly;
+        if (!allowed.has(fn)) return undefined;
         const type = checker.getAwaitedType(fn.returnType);
         if (!type) return undefined;
         const result = representationOf(checker, type, bakedVideos);
         return (
             nativeRepresentation(returns.get(fn), type) ??
-            (unboxed(result) && !returnsUnchecked(fn) ? result : undefined)
+            ((unboxed(result) ||
+                (result.kind === "handle" && result.absent === "none")) &&
+            !returnsUnchecked(fn)
+                ? result
+                : undefined)
         );
     };
 
@@ -567,6 +729,14 @@ export function createRepresentationResolver(
      * value is never held unboxed.
      */
     const mayBeUnchecked = (value: IrExpression): boolean => {
+        const cached = uncheckedCache.get(value);
+        if (cached !== undefined) return cached;
+        const result = computeMayBeUnchecked(value);
+        uncheckedCache.set(value, result);
+        return result;
+    };
+
+    const computeMayBeUnchecked = (value: IrExpression): boolean => {
         // What a part passes on: a value that may be unchecked, whatever its
         // type (`last && same(last)` returns an absent `last`), or one held
         // dynamic though its checked type is unboxed.
@@ -598,20 +768,150 @@ export function createRepresentationResolver(
             // partial record): the read is undefined until the analysis
             // proves the field present.
             case "property": {
-                // A native struct's primitive field is always present.
+                // A native struct's (or struct-variant's) primitive field is always present.
                 const field = nativeField(value.object, value.name);
                 if (field) return field.kind === "value";
-                // A string's or an array's length is always a number.
-                const object = representation(value.object).kind;
-                return !(
-                    (value.name === "length" &&
-                        (object === "string" ||
-                            object === "array" ||
-                            object === "typed-array" ||
-                            object === "typed-numbers")) ||
-                    (value.name === "size" &&
-                        (object === "typed-map" || object === "typed-set"))
-                );
+                const objVariant = representation(value.object);
+                if (
+                    objVariant.kind === "variant" &&
+                    objVariant.absent === "none" &&
+                    objVariant.members.length > 0 &&
+                    objVariant.members.every((m) => m.kind === "struct") &&
+                    nativeState
+                ) {
+                    if (!structFieldsById) {
+                        structFieldsById = new Map();
+                        for (const [
+                            layout,
+                            structSlots,
+                        ] of nativeState.structFields)
+                            structFieldsById.set(
+                                layout.id,
+                                new Map(
+                                    structSlots.map((each) => [
+                                        each.name,
+                                        each,
+                                    ]),
+                                ),
+                            );
+                    }
+                    const fieldsMatch = objVariant.members.every((m) => {
+                        if (m.kind !== "struct") return false;
+                        const f = structFieldsById!.get(m.id)?.get(value.name);
+                        return f !== undefined && f.kind !== "value";
+                    });
+                    if (fieldsMatch) return false;
+                }
+                // A string's, array's, or typed array's length, a buffer/view's
+                // byte metrics, and a Map/Set's size are always numbers — even
+                // when the container itself is held dynamically.
+                const objectRep = representation(value.object);
+                const object = objectRep.kind;
+                const objectType = value.object.type;
+                const hasGuaranteedMembers = (
+                    predicate: (member: ts.Type) => boolean,
+                ): boolean => {
+                    if (absentOf(objectType) !== "none") return false;
+                    const members = objectType.isUnion()
+                        ? objectType.types
+                        : [objectType];
+                    return members.length > 0 && members.every(predicate);
+                };
+                if (
+                    value.name === "length" &&
+                    (object === "string" ||
+                        object === "array" ||
+                        object === "typed-array" ||
+                        object === "typed-numbers" ||
+                        hasGuaranteedMembers((member) => {
+                            if ((member.flags & ts.TypeFlags.StringLike) !== 0)
+                                return true;
+                            if (
+                                checker.isArrayType(member) ||
+                                checker.isTupleType(member)
+                            )
+                                return true;
+                            const lib = libraryName(member);
+                            return (
+                                lib === "Array" ||
+                                lib === "ReadonlyArray" ||
+                                (lib !== undefined &&
+                                    typedArrayClassElementCpp(lib) !==
+                                        undefined)
+                            );
+                        }))
+                )
+                    return false;
+                if (
+                    (value.name === "byteLength" ||
+                        value.name === "byteOffset") &&
+                    hasGuaranteedMembers((member) => {
+                        const lib = libraryName(member);
+                        return (
+                            lib === "ArrayBuffer" ||
+                            lib === "SharedArrayBuffer" ||
+                            lib === "DataView" ||
+                            (lib !== undefined &&
+                                typedArrayClassElementCpp(lib) !== undefined)
+                        );
+                    })
+                )
+                    return false;
+                if (
+                    value.name === "size" &&
+                    ((objectRep.kind === "typed-map" && !objectRep.weak) ||
+                        object === "typed-set" ||
+                        hasGuaranteedMembers((member) => {
+                            const lib = libraryName(member);
+                            return (
+                                lib === "Map" ||
+                                lib === "ReadonlyMap" ||
+                                lib === "Set" ||
+                                lib === "ReadonlySet"
+                            );
+                        }))
+                )
+                    return false;
+                // Non-DOM engine handle scalar properties (`camera.radius`,
+                // `light.intensity`, `mesh.visibility`) and their vector lanes
+                // (`camera.target.x`, `mesh.position.y`) are native C++ fields.
+                const valueRepKind = representationOf(
+                    checker,
+                    value.type,
+                    bakedVideos,
+                ).kind;
+                if (
+                    (valueRepKind === "number" || valueRepKind === "boolean") &&
+                    ((objectRep.kind === "handle" &&
+                        objectRep.handle !== "ui-element") ||
+                        objectRep.kind === "resource")
+                ) {
+                    const prop = objectType.getProperty(value.name);
+                    if (prop && (prop.flags & ts.SymbolFlags.Optional) === 0)
+                        return false;
+                }
+                if (
+                    valueRepKind === "number" &&
+                    value.object.kind === "property" &&
+                    ["x", "y", "z", "w", "r", "g", "b", "a"].includes(
+                        value.name,
+                    )
+                ) {
+                    const ownerRep = representation(value.object.object);
+                    if (
+                        (ownerRep.kind === "handle" &&
+                            ownerRep.handle !== "ui-element") ||
+                        ownerRep.kind === "resource"
+                    ) {
+                        const prop = value.object.type.getProperty(value.name);
+                        if (
+                            prop &&
+                            (prop.flags & ts.SymbolFlags.Optional) === 0
+                        )
+                            return false;
+                    }
+                }
+                return true;
             }
             case "call":
                 return (
@@ -738,6 +1038,7 @@ export function createRepresentationResolver(
         uncheckedFields.clear();
         resultUnchecked.clear();
         resultDynamicHandle.clear();
+        clearRepresentationMemo();
         for (let changed = true; changed;) {
             changed = false;
             for (const [local, value] of stores) {
@@ -763,20 +1064,30 @@ export function createRepresentationResolver(
                         : held.kind === "handle"
                           ? otherEngineObject(representation(local), value) ||
                             isPublishedGeometryTexture(value) ||
-                            (held.handle === "render-target" &&
+                            ((held.handle === "render-target" ||
+                                (held.handle === "ui-element" &&
+                                    libraryName(local.type) ===
+                                        "CSSStyleDeclaration")) &&
                                 representation(value).kind === "dynamic") ||
                             ["object", "object-members", "array"].includes(
                                 unview(value).kind,
-                            )
+                            ) ||
+                            (unview(value).kind === "element" &&
+                                mayBeUnchecked(value))
                           : // A primitive that may be undefined holds an
                             // unchecked undefined as none.
                             !(
-                                held.kind === "optional" &&
-                                held.absent === "undefined" &&
-                                unboxed(held.value)
+                                (held.kind === "optional" &&
+                                    held.absent === "undefined" &&
+                                    unboxed(held.value)) ||
+                                (held.kind === "variant" &&
+                                    (held.absent === "undefined" ||
+                                        held.absent === "both") &&
+                                    held.members.every(unboxed))
                             ) && mayBeUnchecked(value)
                 ) {
                     unchecked.add(local);
+                    clearRepresentationMemo();
                     changed = true;
                 }
             }
@@ -788,6 +1099,7 @@ export function createRepresentationResolver(
                     representation(value).kind === "dynamic"
                 ) {
                     uncheckedFields.add(name);
+                    clearRepresentationMemo();
                     changed = true;
                 }
         }

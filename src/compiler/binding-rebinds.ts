@@ -1,5 +1,5 @@
 import ts from "typescript";
-import { forEachAnalysisNode, someAnalysisNode } from "./analysis-walk.js";
+import { forEachAnalysisNode } from "./analysis-walk.js";
 import { declaredSymbol, valueSymbolOf } from "./symbols.js";
 import { directCallOf, writeSites, type WriteSite } from "./syntax.js";
 import { hoistedVarWrites } from "./var-bindings.js";
@@ -82,9 +82,40 @@ export function isRebound(
     return bindingRebinds(checker, sourceFiles, symbol).length > 0;
 }
 
+const fileIdentifiersCache = new WeakMap<
+    ts.TypeChecker,
+    WeakMap<ts.SourceFile, ReadonlyMap<ts.Symbol, readonly ts.Identifier[]>>
+>();
+
+/** Non-type identifiers in `file`, grouped by their declared symbol. */
+function fileIdentifiersBySymbol(
+    checker: ts.TypeChecker,
+    file: ts.SourceFile,
+): ReadonlyMap<ts.Symbol, readonly ts.Identifier[]> {
+    let files = fileIdentifiersCache.get(checker);
+    if (!files) fileIdentifiersCache.set(checker, (files = new WeakMap()));
+    const cached = files.get(file);
+    if (cached) return cached;
+    const bySymbol = new Map<ts.Symbol, ts.Identifier[]>();
+    forEachAnalysisNode(
+        file,
+        (node) => {
+            if (!ts.isIdentifier(node)) return;
+            const symbol = declaredSymbol(checker, node);
+            if (!symbol) return;
+            const list = bySymbol.get(symbol);
+            if (list) list.push(node);
+            else bySymbol.set(symbol, [node]);
+        },
+        { types: "skip" },
+    );
+    files.set(file, bySymbol);
+    return bySymbol;
+}
+
 const directCallBindingCache = new WeakMap<
     ts.TypeChecker,
-    WeakMap<ts.Node, WeakMap<ts.Identifier, boolean>>
+    WeakMap<ts.Node, WeakMap<ts.Node, WeakMap<ts.Identifier, boolean>>>
 >();
 
 /**
@@ -99,34 +130,37 @@ export function bindingIsOnlyCalledDirectly(
     scope: ts.Node,
     caller?: ts.Node,
 ): boolean {
-    const key = caller ?? scope;
+    const callerKey = caller ?? scope;
     let scopes = directCallBindingCache.get(checker);
     if (!scopes) directCallBindingCache.set(checker, (scopes = new WeakMap()));
-    let bindings = scopes.get(key);
-    if (!bindings) scopes.set(key, (bindings = new WeakMap()));
-    const cached = caller === undefined ? bindings.get(name) : undefined;
+    let byCaller = scopes.get(scope);
+    if (!byCaller) scopes.set(scope, (byCaller = new WeakMap()));
+    let bindings = byCaller.get(callerKey);
+    if (!bindings) byCaller.set(callerKey, (bindings = new WeakMap()));
+    const cached = bindings.get(name);
     if (cached !== undefined) return cached;
     const symbol = declaredSymbol(checker, name);
-    const onlyCalled =
-        !!symbol &&
-        !someAnalysisNode(
-            scope,
-            (node) => {
-                if (
-                    !ts.isIdentifier(node) ||
-                    node === name ||
-                    declaredSymbol(checker, node) !== symbol
-                )
-                    return false;
-                const call = directCallOf(node);
-                return (
-                    !call ||
-                    (caller !== undefined &&
-                        ts.findAncestor(call, ts.isFunctionLike) !== caller)
-                );
-            },
-            { types: "skip" },
-        );
-    if (caller === undefined) bindings.set(name, onlyCalled);
+    let onlyCalled = false;
+    if (symbol) {
+        const occurrences =
+            fileIdentifiersBySymbol(checker, scope.getSourceFile()).get(
+                symbol,
+            ) ?? [];
+        onlyCalled = true;
+        for (const node of occurrences) {
+            if (node === name || node.pos < scope.pos || node.end > scope.end)
+                continue;
+            const call = directCallOf(node);
+            if (
+                !call ||
+                (caller !== undefined &&
+                    ts.findAncestor(call, ts.isFunctionLike) !== caller)
+            ) {
+                onlyCalled = false;
+                break;
+            }
+        }
+    }
+    bindings.set(name, onlyCalled);
     return onlyCalled;
 }

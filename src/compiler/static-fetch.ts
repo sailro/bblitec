@@ -210,8 +210,13 @@ export function packagedAssetLookupCpp(
 ): string {
     return (
         `([&](const std::string& key) -> std::string { ` +
+        `std::string_view suffix = key; ` +
+        `if (key.starts_with("http://") || key.starts_with("https://")) { ` +
+        `const auto slash = key.find('/', key.find("://") + 3); ` +
+        `if (slash != std::string::npos) suffix = std::string_view(key).substr(slash); ` +
+        `} ` +
         `for (const auto& [source, output] : ${tableCpp}) ` +
-        `if (source == key) return bbl::asset_path(std::string(output)); ` +
+        `if (source == key || source == suffix) return bbl::asset_path(std::string(output)); ` +
         `throw std::runtime_error("Unknown packaged asset: " + key); ` +
         `})(${keyCpp})`
     );
@@ -227,7 +232,8 @@ export function packagedAssetTableCpp(
         .join(", ")}}}`;
 }
 
-function listFiles(directory: string): string[] {
+/** Recursively lists all files under `directory` (sorted for deterministic output). */
+export function listFiles(directory: string): string[] {
     const result: string[] = [];
     for (const entry of readdirSync(directory, { withFileTypes: true })) {
         const path = resolve(directory, entry.name);
@@ -237,7 +243,7 @@ function listFiles(directory: string): string[] {
             result.push(path);
         }
     }
-    return result;
+    return result.sort();
 }
 
 /**

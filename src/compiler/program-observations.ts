@@ -1228,13 +1228,43 @@ const views = new WeakMap<
  * earlier would reorder the checker's unions, and the properties mapped
  * over them.
  */
+/** Syntax-only scan for `CollectionSite` nodes, reusing cached `observations` when available. */
+const collectionSitesCache = new WeakMap<
+    ts.Program,
+    readonly CollectionSite[]
+>();
+
+function collectionSitesOf(program: ts.Program): readonly CollectionSite[] {
+    const existing = observations.get(program);
+    if (existing) return existing.collectionSites;
+    const cached = collectionSitesCache.get(program);
+    if (cached) return cached;
+    const sites: CollectionSite[] = [];
+    for (const source of program.getSourceFiles())
+        if (!source.isDeclarationFile)
+            forEachAnalysisNode(
+                source,
+                (node) => {
+                    if (isCollectionSite(node)) sites.push(node);
+                },
+                { types: "skip" },
+            );
+    collectionSitesCache.set(program, sites);
+    return sites;
+}
+
 export function collectionViews(
     program: ts.Program,
 ): ReadonlyMap<ts.Type, readonly CollectionView[]> {
     const known = views.get(program);
     if (known) return known;
-    const checker = programChecker(program);
+    const sites = collectionSitesOf(program);
     const found = new Map<ts.Type, CollectionView[]>();
+    if (sites.length === 0) {
+        views.set(program, found);
+        return found;
+    }
+    const checker = programChecker(program);
     const view = (
         site: ts.Node,
         typeNode: ts.TypeNode,
@@ -1253,7 +1283,7 @@ export function collectionViews(
         else if (!list.some((implementation) => implementation.own === own))
             list.push({ own, site });
     };
-    for (const site of programObservations(program).collectionSites)
+    for (const site of sites)
         if (isTypeAssertion(site))
             view(site, site.type, assertedOperand(checker, site));
         else view(site, site.type, site.initializer);

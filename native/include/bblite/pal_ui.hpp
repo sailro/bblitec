@@ -155,6 +155,8 @@ std::optional<DomEventTarget> ui_element_from_point(Engine& engine, double x, do
 std::string ui_computed_style(Engine& engine, UiElementHandle element, std::string_view property);
 void ui_set_text(Engine& engine, UiElementHandle element, std::string text);
 void ui_set_inner_rml(Engine& engine, UiElementHandle element, std::string markup);
+/** Parse an HTML/SVG fragment at runtime into retained child elements. */
+void ui_set_inner_html(Engine& engine, UiElementHandle element, std::string_view html);
 UiElementHandle ui_query_markup(Engine& engine, UiElementHandle owner, std::uint32_t node_id,
                                 std::string_view tag);
 struct UiMarkupNode {
@@ -168,6 +170,19 @@ js::Array<UiElementHandle> ui_query_markup_all(Engine&, UiElementHandle,
                                                std::initializer_list<UiMarkupNode>,
                                                const UiSelectorTest&);
 std::string ui_get_attribute(Engine& engine, UiElementHandle element, std::string_view name);
+/** The element's lowercase tag name (e.g. "div", "img", "#text"). */
+std::string ui_tag_name(Engine& engine, UiElementHandle element);
+/** The element's DOM `tagName`/`nodeName`: ASCII-uppercased unless it starts with `#` (e.g. `#text`). */
+[[nodiscard]] inline std::string ui_upper_tag_name(Engine& engine, UiElementHandle element) {
+    std::string tag = ui_tag_name(engine, element);
+    if (!tag.empty() && tag.front() != '#') {
+        for (char& ch : tag) {
+            if (ch >= 'a' && ch <= 'z')
+                ch = static_cast<char>(ch - 'a' + 'A');
+        }
+    }
+    return tag;
+}
 /** A URL-reflecting attribute: its value parsed against `base`, the value if that fails, else "". */
 std::string ui_get_url_attribute(Engine& engine, UiElementHandle element, std::string_view name,
                                  std::string_view base);
@@ -290,7 +305,7 @@ void ui_on_click(Engine& engine, UiElementHandle element, std::function<void()> 
 void ui_click(Engine& engine, UiElementHandle element, bool trusted = false);
 /** A link's default action: the realm's `location.assign` of its href. */
 void ui_set_link_navigation(Engine& engine, void (*navigate)(const std::string& url));
-void ui_focus(Engine& engine, UiElementHandle element, bool visible = true);
+void ui_focus(Engine& engine, UiElementHandle element, std::optional<bool> visible = std::nullopt);
 /** HTMLElement.blur(): unfocuses the element only while it is the focused element. */
 void ui_blur(Engine& engine, UiElementHandle element);
 /** HTMLInputElement/HTMLTextAreaElement select(): selects the control's whole text. */
@@ -584,7 +599,9 @@ void destroy_ui_rml_runtime(UiRmlRuntime* runtime) noexcept;
 
 /** Returns true when the event should continue to the canvas/scene. */
 bool handle_ui_rml_event(UiRmlRuntime& runtime, SDL_Event& event);
-void update_ui_rml_runtime(UiRmlRuntime& runtime, std::uint32_t width, std::uint32_t height);
+void update_ui_rml_runtime(UiRmlRuntime& runtime, std::uint32_t width, std::uint32_t height,
+                           bool defer_scroll_dispatch = false);
+void dispatch_ui_rml_scrolls(UiRmlRuntime& runtime);
 /**
  * The time CSS animations and transitions evaluate at: a Window display
  * runs its application realm's published capture time; without one they

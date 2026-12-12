@@ -28,6 +28,7 @@ test("CSS math refusals follow the shapes the native math folds", () => {
             "background",
             "linear-gradient(red, blue) 6px 6px / calc(100% - 6px) calc(100% - 12px) no-repeat",
         ],
+        ["transform-origin", "calc(100% - 30px) 0"],
     ])
         assert.equal(
             uiCssMathRefusal(property!, value!),
@@ -35,7 +36,7 @@ test("CSS math refusals follow the shapes the native math folds", () => {
             `${property}: ${value}`,
         );
     for (const [property, value] of [
-        ["transform-origin", "calc(100% - 30px) 0"],
+        ["border-radius", "calc(50% - 2px)"],
         ["width", "min(10px,50%,calc(100% - 4px))"],
         ["width", "max(1px,min(50%,20px))"],
         ["width", "calc(50% * 50%)"],

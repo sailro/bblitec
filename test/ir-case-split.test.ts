@@ -96,8 +96,8 @@ main().catch(console.error);
     const surface = ir.functions.find((fn) => fn.name === "surface");
     assert.ok(surface, dump);
     const calls = engineCalls(surface, "createShaderMaterial");
-    // 2 (tall) * 2 (glow PRESENT | undefined) * 3 (bright true | false | undefined) = 12 arms.
-    assert.equal(calls.length, 12, dump);
+    // 2 (tall) * 2 (glow PRESENT | undefined) * 2 (bright truthy | !== true) = 8 arms.
+    assert.equal(calls.length, 8, dump);
     for (const call of calls) {
         assert.equal(typeof constantField(call, "vertexSource"), "string");
         assert.equal(typeof constantField(call, "fragmentSource"), "string");
@@ -442,4 +442,720 @@ main().catch(console.error);
         return attributes.elements.length;
     });
     assert.deepEqual(lengths, [2, 1]);
+});
+
+test("lifts a conditional pure-formatter shader builder passed through a material helper", () => {
+    const { ir, dump } = staged(
+        `import { addToScene, createArcRotateCamera, createBox, createEngine, createSceneContext, createShaderMaterial, registerScene, startEngine, wgsl } from "babylon-lite";
+import type { ShaderMaterial } from "babylon-lite";
+const HEADER = \`struct VertexInput { @location(0) position: vec3<f32>, };
+struct VertexOutput { @builtin(position) position: vec4<f32>, };\`;
+const FRAGMENT = ${JSON.stringify(FRAGMENT)};
+const fmtFloat = (value: number): string => Number.isInteger(value) ? value.toFixed(1) : String(value);
+const buildVertex = (cfg: { scale: number; boost: number }): string => {
+    const boostExpr = cfg.boost > 0 ? \`\${fmtFloat(cfg.boost)}\` : "0.0";
+    return \`@vertex fn mainVertex(input: VertexInput) -> VertexOutput {
+  var out: VertexOutput;
+  let s = \${fmtFloat(cfg.scale)} + \${boostExpr};
+  out.position = shaderSystem.worldViewProjection * vec4<f32>(input.position * s, 1.0);
+  return out;
+}\`;
+};
+const STATIC_VERT = \`@vertex fn mainVertex(input: VertexInput) -> VertexOutput {
+  var out: VertexOutput;
+  out.position = shaderSystem.worldViewProjection * vec4<f32>(input.position, 1.0);
+  return out;
+}\`;
+function makeHelper(opts: { name: string; vertexSource: string }): ShaderMaterial {
+    return createShaderMaterial({
+        name: opts.name,
+        vertexSource: wgsl\`\${\`\${HEADER}\\n\${opts.vertexSource}\`}\`,
+        fragmentSource: FRAGMENT,
+        attributes: ["position"],
+        uniforms: ["worldViewProjection"],
+    });
+}
+async function main(): Promise<void> {
+    const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const cfg = JSON.parse('{"scale":1.5,"boost":0.25}') as { scale: number; boost: number };
+    const a = createBox(engine, 1);
+    a.material = makeHelper({ name: "dynamic", vertexSource: buildVertex(cfg) });
+    addToScene(scene, a);
+    const b = createBox(engine, 1);
+    b.material = makeHelper({ name: "static", vertexSource: STATIC_VERT });
+    addToScene(scene, b);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        "case-split-lifted-helper.ts",
+    );
+    const helper = ir.functions.find((fn) => fn.name === "makeHelper");
+    assert.ok(helper, dump);
+    const calls = engineCalls(helper, "createShaderMaterial");
+    // 2 variants for buildVertex(cfg) + 1 static call site = 3 concrete creations.
+    assert.equal(calls.length, 3, dump);
+    for (const call of calls) {
+        const vs = unview(
+            objectField(call.arguments[0]!.value, "vertexSource")!,
+        );
+        assert.equal(vs.kind, "constant", dump);
+    }
+});
+
+test("specializes createShaderMaterial reading from a WeakMap recipe registry", () => {
+    const { ir, dump } = staged(
+        `import { addToScene, createArcRotateCamera, createBox, createEngine, createSceneContext, createShaderMaterial, registerScene, startEngine } from "babylon-lite";
+import type { ShaderMaterial, ShaderMaterialOptions } from "babylon-lite";
+const VERTEX_A = ${JSON.stringify(VERTEX.replace("HEIGHT", "1.0"))};
+const VERTEX_B = ${JSON.stringify(VERTEX.replace("HEIGHT", "2.0"))};
+const FRAGMENT = ${JSON.stringify(FRAGMENT)};
+const recipes = new WeakMap<ShaderMaterial, { readonly options: ShaderMaterialOptions }>();
+function createTracked(options: ShaderMaterialOptions): ShaderMaterial {
+    const mat = createShaderMaterial(options);
+    recipes.set(mat, { options });
+    return mat;
+}
+function deriveVariant(source: ShaderMaterial): ShaderMaterial {
+    const recipe = recipes.get(source)!;
+    return createShaderMaterial({
+        ...recipe.options,
+        name: \`\${recipe.options.name}-derived\`,
+        fragmentSource: FRAGMENT,
+    });
+}
+async function main(): Promise<void> {
+    const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const a = createTracked({ name: "a", vertexSource: VERTEX_A, fragmentSource: FRAGMENT, attributes: ["position"], uniforms: ["worldViewProjection"] });
+    const b = createTracked({ name: "b", vertexSource: VERTEX_B, fragmentSource: FRAGMENT, attributes: ["position"], uniforms: ["worldViewProjection"] });
+    const box = createBox(engine, 1);
+    box.material = deriveVariant(a);
+    addToScene(scene, box);
+    const box2 = createBox(engine, 1);
+    box2.material = deriveVariant(b);
+    addToScene(scene, box2);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        "case-split-weakmap-recipe.ts",
+    );
+    const derive = ir.functions.find((fn) => fn.name === "deriveVariant");
+    assert.ok(derive, dump);
+    const calls = engineCalls(derive, "createShaderMaterial");
+    assert.equal(calls.length, 2, dump);
+    for (const call of calls) {
+        const vs = unview(
+            objectField(call.arguments[0]!.value, "vertexSource")!,
+        );
+        assert.equal(vs.kind, "constant", dump);
+    }
+});
+
+test("folds partial-record closed builders and lifts partial-record numeric lanes in call-site splits", () => {
+    const { ir, dump } = staged(
+        `import { addToScene, createArcRotateCamera, createBox, createEngine, createSceneContext, createShaderMaterial, registerScene, startEngine, wgsl } from "babylon-lite";
+import type { ShaderMaterial } from "babylon-lite";
+const fmt = (value: number): string => Number.isInteger(value) ? value.toFixed(1) : String(value);
+interface StyleOpts {
+    readonly name: string;
+    readonly useScale: boolean;
+    readonly color: readonly [number, number, number];
+    readonly stripe?: { readonly count: number; readonly pitch: number };
+}
+function buildVert(opts: Pick<StyleOpts, "useScale">): string {
+    return \`struct VertexInput { @location(0) position: vec3<f32>, };
+struct VertexOutput { @builtin(position) position: vec4<f32>, };
+@vertex fn mainVertex(input: VertexInput) -> VertexOutput {
+  var out: VertexOutput;
+  out.position = shaderSystem.worldViewProjection * vec4<f32>(input.position * \${opts.useScale ? "2.0" : "1.0"}, 1.0);
+  return out;
+}\`;
+}
+function buildFrag(stripe?: { readonly count: number; readonly pitch: number }): string {
+    const mod = stripe ? \`abs(fract(input.position.x * \${fmt(stripe.count)} / \${fmt(stripe.pitch)}) - 0.5)\` : "0.0";
+    return \`struct VertexOutput { @builtin(position) position: vec4<f32>, };
+@fragment fn mainFragment(input: VertexOutput) -> @location(0) vec4<f32> {
+  let m = \${mod};
+  return vec4<f32>(shaderUniforms.uColor * (1.0 - m), 1.0);
+}\`;
+}
+function makeStyled(opts: StyleOpts): ShaderMaterial {
+    return createShaderMaterial({
+        name: opts.name,
+        vertexSource: wgsl\`\${buildVert(opts)}\`,
+        fragmentSource: wgsl\`\${buildFrag(opts.stripe)}\`,
+        attributes: ["position"],
+        uniforms: [
+            "worldViewProjection",
+            { name: "uColor", type: "vec3<f32>", defaultValue: opts.color },
+        ],
+    });
+}
+async function main(): Promise<void> {
+    const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const runtime = JSON.parse('{"pitch":0.4,"r":0.8}') as { pitch: number; r: number };
+    const a = createBox(engine, 1);
+    a.material = makeStyled({ name: "plain", useScale: false, color: [runtime.r, 0.5, 0.2] });
+    addToScene(scene, a);
+    const b = createBox(engine, 1);
+    b.material = makeStyled({ name: "striped", useScale: true, color: [runtime.r, 0.4, 0.3], stripe: { count: 3, pitch: runtime.pitch } });
+    addToScene(scene, b);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        "case-split-partial-record-builder.ts",
+    );
+    const makeStyled = ir.functions.find((fn) => fn.name === "makeStyled");
+    assert.ok(makeStyled, dump);
+    const calls = engineCalls(makeStyled, "createShaderMaterial");
+    assert.equal(calls.length, 2, dump);
+    for (const call of calls) {
+        const vs = unview(
+            objectField(call.arguments[0]!.value, "vertexSource")!,
+        );
+        const fs = unview(
+            objectField(call.arguments[0]!.value, "fragmentSource")!,
+        );
+        assert.equal(vs.kind, "constant", dump);
+        assert.equal(fs.kind, "constant", dump);
+    }
+});
+
+test("collapses truthy-only optional booleans from 3 outcomes to 2", () => {
+    const { ir, dump } = staged(
+        `import { addToScene, createArcRotateCamera, createBox, createEngine, createSceneContext, createShaderMaterial, registerScene, startEngine } from "babylon-lite";
+import type { ShaderMaterial } from "babylon-lite";
+const VERTEX = ${JSON.stringify(VERTEX)};
+const FRAGMENT = ${JSON.stringify(FRAGMENT)};
+function make(opts: { a?: boolean; b?: boolean; c?: boolean; d?: boolean }): ShaderMaterial {
+    const h = \`\${opts.a ? 1 : 0}.\${opts.b ?? false ? 1 : 0}\${opts.c === true ? 1 : 0}\${opts.d !== false ? 1 : 0}\`;
+    return createShaderMaterial({
+        name: "opt-bools",
+        vertexSource: VERTEX.replace("HEIGHT", h),
+        fragmentSource: FRAGMENT,
+        attributes: ["position"],
+        uniforms: ["worldViewProjection"],
+    });
+}
+async function main(): Promise<void> {
+    const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const r = JSON.parse('{}') as { a?: boolean; b?: boolean; c?: boolean; d?: boolean };
+    const box = createBox(engine, 1);
+    box.material = make(r);
+    addToScene(scene, box);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        "case-split-opt-bool-collapse.ts",
+    );
+    const make = ir.functions.find((fn) => fn.name === "make");
+    assert.ok(make, dump);
+    // 4 optional booleans collapse from 3^4 = 81 to 2^4 = 16 (within MAX_ARMS).
+    assert.equal(engineCalls(make, "createShaderMaterial").length, 16, dump);
+});
+
+test("prunes throwing guard arms, follows local property aliases, and lifts symbolic arithmetic formatters", () => {
+    const { ir, dump } = staged(
+        `import { addToScene, createArcRotateCamera, createBox, createEngine, createSceneContext, createShaderMaterial, registerScene, startEngine, wgsl } from "babylon-lite";
+import type { ShaderMaterial } from "babylon-lite";
+const VERTEX = ${JSON.stringify(VERTEX)};
+const fmt = (value: number): string => Number.isInteger(value) ? value.toFixed(1) : String(value);
+function tonePrelude(drift: number): string {
+    return \`fn tintFactor() -> f32 { return mix(\${fmt(1 - drift)}, \${fmt(1 + drift)}, 0.5); }\`;
+}
+function makeGuarded(opts: {
+    readonly name: string;
+    readonly drift: number;
+    readonly requirePair?: boolean;
+    readonly pair?: { readonly alt: boolean };
+}): ShaderMaterial {
+    if (opts.requirePair && !opts.pair) throw new Error("pair required");
+    const pair = opts.pair;
+    const h = pair ? (pair.alt ? "2.0" : "1.5") : "1.0";
+    return createShaderMaterial({
+        name: opts.name,
+        vertexSource: wgsl\`\${VERTEX.replace("HEIGHT", h)}\`,
+        fragmentSource: wgsl\`\${tonePrelude(opts.drift)}
+struct VertexOutput { @builtin(position) position: vec4<f32>, };
+@fragment fn mainFragment(input: VertexOutput) -> @location(0) vec4<f32> {
+  return vec4<f32>(shaderUniforms.uTint * tintFactor(), 1.0);
+}\`,
+        attributes: ["position"],
+        uniforms: ["worldViewProjection", { name: "uTint", type: "vec3<f32>", defaultValue: [1, 1, 1] }],
+    });
+}
+async function main(): Promise<void> {
+    const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const cfg = JSON.parse('{"drift":0.2,"alt":true}') as { drift: number; alt: boolean };
+    const a = createBox(engine, 1);
+    a.material = makeGuarded({ name: "a", drift: cfg.drift });
+    addToScene(scene, a);
+    const b = createBox(engine, 1);
+    b.material = makeGuarded({ name: "b", drift: cfg.drift, requirePair: true, pair: { alt: cfg.alt } });
+    addToScene(scene, b);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        "case-split-guard-alias-symbolic.ts",
+    );
+    const makeGuarded = ir.functions.find((fn) => fn.name === "makeGuarded");
+    assert.ok(makeGuarded, dump);
+    const calls = engineCalls(makeGuarded, "createShaderMaterial");
+    assert.equal(calls.length, 3, dump);
+    for (const call of calls) {
+        const vs = unview(
+            objectField(call.arguments[0]!.value, "vertexSource")!,
+        );
+        const fs = unview(
+            objectField(call.arguments[0]!.value, "fragmentSource")!,
+        );
+        assert.equal(vs.kind, "constant", dump);
+        assert.equal(fs.kind, "constant", dump);
+        assert.ok(
+            typeof fs.value === "string" &&
+                fs.value.includes("shaderUniforms.bblDynamic"),
+            dump,
+        );
+    }
+});
+
+test("ignores unrelated conditional spreads in WeakMap recipe specialization", () => {
+    const { ir, dump } = staged(
+        `import { addToScene, createArcRotateCamera, createBox, createEngine, createSceneContext, createShaderMaterial, registerScene, startEngine } from "babylon-lite";
+import type { ShaderMaterial, ShaderMaterialOptions } from "babylon-lite";
+const VERTEX_A = ${JSON.stringify(VERTEX.replace("HEIGHT", "1.0"))};
+const VERTEX_B = ${JSON.stringify(VERTEX.replace("HEIGHT", "2.0"))};
+const FRAGMENT = ${JSON.stringify(FRAGMENT)};
+const recipes = new WeakMap<ShaderMaterial, { readonly options: ShaderMaterialOptions; readonly bind?: (m: ShaderMaterial) => void }>();
+function createTracked(options: ShaderMaterialOptions, bind?: (m: ShaderMaterial) => void): ShaderMaterial {
+    const mat = createShaderMaterial(options);
+    recipes.set(mat, { options, ...(bind ? { bind } : {}) });
+    return mat;
+}
+function deriveVariant(source: ShaderMaterial): ShaderMaterial {
+    const recipe = recipes.get(source)!;
+    return createShaderMaterial({
+        ...recipe.options,
+        name: \`\${recipe.options.name}-derived\`,
+        fragmentSource: FRAGMENT,
+    });
+}
+async function main(): Promise<void> {
+    const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const flag = JSON.parse('{"b":true}') as { b: boolean };
+    const a = createTracked(
+        { name: "a", vertexSource: VERTEX_A, fragmentSource: FRAGMENT, attributes: ["position"], uniforms: ["worldViewProjection"] },
+        flag.b ? (_m) => {} : undefined,
+    );
+    const b = createTracked({ name: "b", vertexSource: VERTEX_B, fragmentSource: FRAGMENT, attributes: ["position"], uniforms: ["worldViewProjection"] });
+    const box = createBox(engine, 1);
+    box.material = deriveVariant(a);
+    addToScene(scene, box);
+    const box2 = createBox(engine, 1);
+    box2.material = deriveVariant(b);
+    addToScene(scene, box2);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        "case-split-weakmap-unrelated-spread.ts",
+    );
+    const derive = ir.functions.find((fn) => fn.name === "deriveVariant");
+    assert.ok(derive, dump);
+    const calls = engineCalls(derive, "createShaderMaterial");
+    assert.equal(calls.length, 2, dump);
+    for (const call of calls) {
+        const vs = unview(
+            objectField(call.arguments[0]!.value, "vertexSource")!,
+        );
+        assert.equal(vs.kind, "constant", dump);
+    }
+});
+
+test("folds string indexing, settled-if partial record helpers, and reassigned shader stage locals", () => {
+    const { ir, dump } = staged(
+        `import { addToScene, createArcRotateCamera, createBox, createEngine, createSceneContext, createShaderMaterial, registerScene, startEngine, wgsl } from "babylon-lite";
+import type { ShaderMaterial } from "babylon-lite";
+const AXES = [[0, 1, 2], [1, 0, 2]] as const;
+const SWIZZLES = AXES.map((axes) => axes.map((i) => "xyz"[i]).join(""));
+const HEADER = \`fn pickAxis(v: vec3<f32>) -> vec3<f32> { return v.\${SWIZZLES[1]}; }\`;
+const VERTEX = ${JSON.stringify(VERTEX.replace("HEIGHT", "1.0"))};
+const fmt = (value: number): string => Number.isInteger(value) ? value.toFixed(1) : String(value);
+function seedWgsl(drift: number | null): string {
+    return drift === null
+        ? "fn seedGain() -> f32 { return 1.0; }"
+        : \`fn seedGain() -> f32 { return mix(\${fmt(1 - drift)}, \${fmt(1 + drift)}, 0.5); }\`;
+}
+function laneFor(baseVertex: string, drift: number | undefined): {
+    readonly vertex: string;
+    readonly prelude: string;
+    readonly uniforms: readonly string[];
+} {
+    if (drift === undefined) {
+        return { vertex: baseVertex, prelude: seedWgsl(null), uniforms: ["worldViewProjection"] };
+    }
+    return { vertex: baseVertex, prelude: seedWgsl(drift), uniforms: ["worldViewProjection"] };
+}
+function makeSurface(opts: { readonly name: string; readonly drift?: number; readonly invert?: boolean }): ShaderMaterial {
+    const lane = laneFor(VERTEX, opts.drift);
+    let fragmentSource = \`\${HEADER}\\n\${lane.prelude}
+struct VertexOutput { @builtin(position) position: vec4<f32>, };
+@fragment fn mainFragment(input: VertexOutput) -> @location(0) vec4<f32> {
+  return vec4<f32>(pickAxis(vec3<f32>(1.0)) * seedGain(), 1.0);
+}\`;
+    if (opts.invert) {
+        fragmentSource = fragmentSource.replace("seedGain()", "(1.0 - seedGain())");
+    }
+    return createShaderMaterial({
+        name: opts.name,
+        vertexSource: wgsl\`\${lane.vertex}\`,
+        fragmentSource: wgsl\`\${fragmentSource}\`,
+        attributes: ["position"],
+        uniforms: [...lane.uniforms],
+    });
+}
+async function main(): Promise<void> {
+    const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const runtime = JSON.parse('{"d":0.15}') as { d?: number };
+    const a = createBox(engine, 1);
+    a.material = makeSurface({ name: "plain" });
+    addToScene(scene, a);
+    const b = createBox(engine, 1);
+    b.material = makeSurface({ name: "seeded", drift: runtime.d ?? 0.1 });
+    addToScene(scene, b);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        "case-split-string-index-reaching-stage.ts",
+    );
+    const makeSurface = ir.functions.find((fn) => fn.name === "makeSurface");
+    assert.ok(makeSurface, dump);
+    const calls = engineCalls(makeSurface, "createShaderMaterial");
+    assert.equal(calls.length, 2, dump);
+    for (const call of calls) {
+        const vs = unview(
+            objectField(call.arguments[0]!.value, "vertexSource")!,
+        );
+        const fs = unview(
+            objectField(call.arguments[0]!.value, "fragmentSource")!,
+        );
+        assert.equal(vs.kind, "constant", dump);
+        assert.equal(fs.kind, "constant", dump);
+        assert.ok(
+            typeof fs.value === "string" && fs.value.includes("v.yxz"),
+            dump,
+        );
+    }
+});
+
+test("narrows forwarded object literal dependencies to fields actually read by shader helpers", () => {
+    const { ir, dump } = staged(
+        `import { addToScene, createArcRotateCamera, createBox, createEngine, createSceneContext, createShaderMaterial, registerScene, startEngine, wgsl } from "babylon-lite";
+import type { ShaderMaterial } from "babylon-lite";
+const VERTEX = ${JSON.stringify(VERTEX)};
+const FRAGMENT = ${JSON.stringify(FRAGMENT)};
+function buildVertex(cfg: { readonly a?: boolean; readonly b?: boolean }): string {
+    return VERTEX.replace("HEIGHT", \`\${cfg.a ? 2 : 1}.\${cfg.b ? 5 : 0}\`);
+}
+function makeField(opts: {
+    readonly a: boolean;
+    readonly b: boolean;
+    readonly unused1?: boolean;
+    readonly unused2?: boolean;
+    readonly unused3?: boolean;
+    readonly unused4?: boolean;
+}): ShaderMaterial {
+    const cfg = {
+        a: opts.a,
+        b: opts.b,
+        ...(opts.unused1 ? { u1: 1 } : {}),
+        ...(opts.unused2 ? { u2: 2 } : {}),
+        ...(opts.unused3 ? { u3: 3 } : {}),
+        ...(opts.unused4 ? { u4: 4 } : {}),
+    };
+    return createShaderMaterial({
+        name: "narrowed",
+        vertexSource: wgsl\`\${buildVertex(cfg)}\`,
+        fragmentSource: FRAGMENT,
+        attributes: ["position"],
+        uniforms: ["worldViewProjection"],
+    });
+}
+async function main(): Promise<void> {
+    const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const r = JSON.parse('{"a":true,"b":false}') as { a: boolean; b: boolean; unused1?: boolean; unused2?: boolean; unused3?: boolean; unused4?: boolean };
+    const box = createBox(engine, 1);
+    box.material = makeField(r);
+    addToScene(scene, box);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        "case-split-forwarded-object-narrowing.ts",
+    );
+    const makeField = ir.functions.find((fn) => fn.name === "makeField");
+    assert.ok(makeField, dump);
+    // Only a and b are read by buildVertex -> 4 arms instead of 2^6 = 64 (> MAX_ARMS).
+    assert.equal(
+        engineCalls(makeField, "createShaderMaterial").length,
+        4,
+        dump,
+    );
+});
+
+test("expands local array spreads containing nested conditional runtime-default uniform helpers", () => {
+    const { ir, dump } = staged(
+        `import { addToScene, createArcRotateCamera, createBox, createEngine, createSceneContext, createShaderMaterial, registerScene, startEngine, wgsl } from "babylon-lite";
+import type { ShaderMaterial, ShaderUniformOption } from "babylon-lite";
+const VERTEX = ${JSON.stringify(VERTEX)};
+const FRAGMENT = ${JSON.stringify(FRAGMENT)};
+let RUNTIME_EXTENT = 100;
+function extraUniformDecls(): ShaderUniformOption[] {
+    return [{ name: "uExtra", type: "vec4<f32>", defaultValue: [RUNTIME_EXTENT, 0, 0, 1] }];
+}
+function makeMat(opts: { readonly sway?: { readonly sub?: boolean; readonly amp: number } }): ShaderMaterial {
+    const sub = opts.sway ? opts.sway.sub !== false : false;
+    const swayUniforms: ShaderUniformOption[] = opts.sway
+        ? [
+              { name: "uWind", type: "vec4<f32>", defaultValue: [0.5, 1.0, 0, 0] },
+              ...(sub ? extraUniformDecls() : []),
+          ]
+        : [];
+    const vs = VERTEX.replace("HEIGHT", opts.sway ? (sub ? "3.0" : "2.0") : "1.0");
+    return createShaderMaterial({
+        name: "local-spread",
+        vertexSource: wgsl\`\${vs}\`,
+        fragmentSource: wgsl\`\${FRAGMENT}\`,
+        attributes: ["position"],
+        uniforms: [
+            "worldViewProjection",
+            { name: "uTint", type: "vec3<f32>", defaultValue: [1, 1, 1] },
+            ...swayUniforms,
+        ],
+    });
+}
+async function main(): Promise<void> {
+    RUNTIME_EXTENT = 250;
+    const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const cfg = JSON.parse('{"amp":0.2}') as { amp: number };
+    const a = createBox(engine, 1);
+    a.material = makeMat({});
+    addToScene(scene, a);
+    const b = createBox(engine, 1);
+    b.material = makeMat({ sway: { amp: cfg.amp } });
+    addToScene(scene, b);
+    const c = createBox(engine, 1);
+    c.material = makeMat({ sway: { amp: cfg.amp, sub: false } });
+    addToScene(scene, c);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        "case-split-local-spread-runtime-default.ts",
+    );
+    const makeMat = ir.functions.find((fn) => fn.name === "makeMat");
+    assert.ok(makeMat, dump);
+    const calls = engineCalls(makeMat, "createShaderMaterial");
+    assert.equal(calls.length, 3, dump);
+    for (const call of calls) {
+        const uniforms = unview(
+            objectField(call.arguments[0]!.value, "uniforms")!,
+        );
+        assert.equal(uniforms.kind, "array", dump);
+        // None of the arms should still reference the local `swayUniforms` spread.
+        assert.ok(
+            uniforms.elements.every(
+                (el) => !(el.spread && unview(el.value).kind === "local"),
+            ),
+            dump,
+        );
+    }
+});
+
+test("records multi-variant ShaderMaterial assignment onto an unknown-profile mesh with runtime layout check", () => {
+    const { ir, dump } = staged(
+        `import { addToScene, createArcRotateCamera, createBox, createEngine, createSceneContext, createShaderMaterial, registerScene, startEngine, wgsl } from "babylon-lite";
+import type { Mesh, ShaderMaterial } from "babylon-lite";
+const VERTEX = ${JSON.stringify(VERTEX)};
+const FRAGMENT = ${JSON.stringify(FRAGMENT)};
+function makeMat(alt: boolean): ShaderMaterial {
+    const vs = VERTEX.replace("HEIGHT", alt ? "2.0" : "1.0");
+    return createShaderMaterial({
+        name: "runtime-choice",
+        vertexSource: wgsl\`\${vs}\`,
+        fragmentSource: wgsl\`\${FRAGMENT}\`,
+        attributes: ["position"],
+        uniforms: ["worldViewProjection"],
+    });
+}
+function applyToUnknownMesh(mesh: Mesh, alt: boolean): void {
+    mesh.material = makeMat(alt);
+}
+async function main(): Promise<void> {
+    const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const cfg = JSON.parse('{"alt":true}') as { alt: boolean };
+    const meshes: Mesh[] = [createBox(engine, 1)];
+    for (const m of meshes) {
+        applyToUnknownMesh(m, cfg.alt);
+        addToScene(scene, m);
+    }
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        "case-split-runtime-shader-unknown-mesh.ts",
+    );
+    const makeMat = ir.functions.find((fn) => fn.name === "makeMat");
+    assert.ok(makeMat, dump);
+    assert.equal(engineCalls(makeMat, "createShaderMaterial").length, 2, dump);
+});
+
+test("keeps unknown fields in partial object literals out of fillOmitted so numeric fields lift and union fields split", () => {
+    const { ir, dump } = staged(
+        `import { addToScene, createArcRotateCamera, createBox, createEngine, createSceneContext, createShaderMaterial, registerScene, startEngine, wgsl } from "babylon-lite";
+const VERTEX = ${JSON.stringify(VERTEX)};
+const fmt = (v: number): string => (Number.isInteger(v) ? v.toFixed(1) : String(v));
+interface Twist { readonly strands: number; readonly lay: number; }
+function fragFor(twist?: Twist): string {
+    return twist
+        ? \`struct VertexOutput { @builtin(position) position: vec4<f32>, };
+@fragment fn mainFragment(input: VertexOutput) -> @location(0) vec4<f32> {
+  return vec4<f32>(shaderUniforms.uTint * (\${fmt(twist.strands)} / \${fmt(twist.lay)}), 1.0);
+}\`
+        : ${JSON.stringify(FRAGMENT)};
+}
+function makeMat(opts: { twist?: Twist; mode?: { readonly src: "a" | "b" } }) {
+    const vs = VERTEX.replace("HEIGHT", opts.mode?.src === "a" ? "2.0" : "1.0");
+    return createShaderMaterial({
+        name: "partial-fields",
+        vertexSource: wgsl\`\${vs}\`,
+        fragmentSource: wgsl\`\${fragFor(opts.twist)}\`,
+        attributes: ["position"],
+        uniforms: ["worldViewProjection", { name: "uTint", type: "vec3<f32>", defaultValue: [1, 1, 1] }],
+        useThinInstanceColors: opts.mode?.src === "b",
+    });
+}
+async function main(): Promise<void> {
+    const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const cfg = JSON.parse('{"lay":0.5,"flag":true}') as { lay: number; flag: boolean };
+    const a = createBox(engine, 1);
+    a.material = makeMat({ twist: { strands: 3, lay: cfg.lay } });
+    addToScene(scene, a);
+    const b = createBox(engine, 1);
+    b.material = makeMat({ mode: { src: cfg.flag ? "a" : "b" } });
+    addToScene(scene, b);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        "case-split-partial-object-unknown-fields.ts",
+    );
+    const makeMat = ir.functions.find((fn) => fn.name === "makeMat");
+    assert.ok(makeMat, dump);
+    const calls = engineCalls(makeMat, "createShaderMaterial");
+    assert.equal(calls.length, 3, dump);
+    for (const call of calls) {
+        const fs = objectField(call.arguments[0]!.value, "fragmentSource")!;
+        assert.equal(fs.kind, "constant", dump);
+        assert.ok(
+            typeof fs.value === "string" && !fs.value.includes("undefined"),
+            dump,
+        );
+    }
+});
+
+test("omits impossible PRESENT arms with undefined required fields on optional record parameters", () => {
+    const { ir, dump } = staged(
+        `import { addToScene, createArcRotateCamera, createBox, createEngine, createSceneContext, createShaderMaterial, registerScene, startEngine, wgsl } from "babylon-lite";
+const FRAGMENT = ${JSON.stringify(FRAGMENT)};
+interface Placement { readonly key: string; readonly helper: string; readonly fnName: string; }
+const vertFor = (p?: Placement): string => \`\${p?.helper ?? ""}
+struct VertexOutput { @builtin(position) position: vec4<f32>, };
+@vertex fn mainVertex(input: VertexInput) -> VertexOutput {
+  var out: VertexOutput;
+  let pos = \${p ? \`\${p.fnName}(input.position)\` : "input.position"};
+  out.position = shaderSystem.worldViewProjection * vec4<f32>(pos, 1.0);
+  return out;
+}\`;
+function makeMask(p?: Placement) {
+    return createShaderMaterial({
+        name: p ? \`mask-\${p.key}\` : "mask",
+        vertexSource: wgsl\`\${vertFor(p)}\`,
+        fragmentSource: wgsl\`\${FRAGMENT}\`,
+        attributes: ["position"],
+        uniforms: ["worldViewProjection", { name: "uTint", type: "vec3<f32>", defaultValue: [1, 1, 1] }],
+    });
+}
+async function main(): Promise<void> {
+    const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const cfg = JSON.parse('{"tag":"a"}') as { tag: string };
+    const a = createBox(engine, 1);
+    a.material = makeMask();
+    addToScene(scene, a);
+    const b = createBox(engine, 1);
+    b.material = makeMask({
+        key: \`k-\${cfg.tag}\`,
+        helper: "fn customPos(p: vec3<f32>) -> vec3<f32> { return p * 2.0; }",
+        fnName: "customPos",
+    });
+    addToScene(scene, b);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        "case-split-optional-record-required-fields.ts",
+    );
+    const makeMask = ir.functions.find((fn) => fn.name === "makeMask");
+    assert.ok(makeMask, dump);
+    const calls = engineCalls(makeMask, "createShaderMaterial");
+    assert.equal(calls.length, 2, dump);
+    for (const call of calls) {
+        const vs = objectField(call.arguments[0]!.value, "vertexSource")!;
+        assert.equal(vs.kind, "constant", dump);
+        assert.ok(
+            typeof vs.value === "string" && !vs.value.includes("undefined"),
+            dump,
+        );
+    }
 });

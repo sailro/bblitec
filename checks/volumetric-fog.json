@@ -1,7 +1,6 @@
 {
   "scene": "volumetric-fog",
-  "notes": "Volumetric Fog demo at the golden pose (frame 180): toggling Fog: On removes volumetric light shafts and haze; toggling Fog shadows: On disables volumetric shadow occlusion. gpuDebug is false because SDL_gpu.c:1275 rejects GRAPHICS_STORAGE_READ on MSAA depth textures in debug mode.",
-  "gpuDebug": false,
+  "notes": "Volumetric Fog demo at the golden pose (frame 180): toggling Fog: On removes volumetric light shafts and haze; toggling Fog shadows: On disables volumetric shadow occlusion.",
   "capture": false,
   "timeoutMs": 120000,
   "phases": [

@@ -64,22 +64,57 @@ interface StandardMaterialSetters {
  * its lifted source numbers and its samplers with its externalTextures,
  * which the pin's lists do not hold.
  */
-const shaderDeclarationNamesCpp = `const std::vector<std::string>& shader_declaration_names(
+const shaderDeclarationNamesCpp = `static const std::shared_ptr<ShaderMaterialMeta>& shader_variant_meta(std::uint32_t variant) {
+    static const std::vector<std::shared_ptr<ShaderMaterialMeta>> variant_metas = []() {
+        std::vector<std::shared_ptr<ShaderMaterialMeta>> table(upstream::shader_variant_count());
+        for (std::uint32_t v = 0; v < upstream::shader_variant_count(); ++v) {
+            const auto& vi = upstream::shader_variant_info(v);
+            auto meta = std::make_shared<ShaderMaterialMeta>();
+            const std::size_t declared_uniforms = vi.uniform_slots.size() > vi.lifted_uniforms
+                ? vi.uniform_slots.size() - vi.lifted_uniforms : 0u;
+            meta->uniform_decls.reserve(declared_uniforms);
+            for (std::size_t i = 0; i < declared_uniforms; ++i)
+                meta->uniform_decls.push_back({vi.uniform_slots[i].name, vi.uniform_slots[i].type});
+            meta->storage_buffer_decls.reserve(vi.storage_buffers.size());
+            for (const auto& s : vi.storage_buffers)
+                meta->storage_buffer_decls.push_back({s.name, s.type});
+            const std::size_t declared_samplers = vi.samplers.size() > vi.external_textures
+                ? vi.samplers.size() - vi.external_textures : 0u;
+            meta->sampler_decls.reserve(declared_samplers);
+            for (std::size_t i = 0; i < declared_samplers; ++i) {
+                const char* sample_type =
+                    i < vi.sampler_shapes.size() ? vi.sampler_shapes[i].sample_type_name : "float";
+                const char* view_dim =
+                    i < vi.sampler_shapes.size() ? vi.sampler_shapes[i].view_dimension_name : "2d";
+                meta->sampler_decls.push_back({vi.samplers[i], sample_type, view_dim});
+            }
+            meta->attributes.assign(vi.attributes.begin(), vi.attributes.end());
+            meta->vertex_source.assign(vi.vertex_source);
+            meta->fragment_source.assign(vi.fragment_source);
+            table[v] = std::move(meta);
+        }
+        return table;
+    }();
+    return variant_metas.at(variant);
+}
+
+const std::vector<std::string>& shader_declaration_names(
     Engine& engine, MaterialHandle material, ShaderDeclarationList list) {
-    // Each variant's lists, indexed by ShaderDeclarationList.
+    // Each variant's lists, indexed by ShaderDeclarationList, derived from shader_variant_meta.
     static const auto variants = [] {
         std::vector<std::array<std::vector<std::string>, 4>> built(upstream::shader_variant_count());
         for (std::uint32_t variant = 0; variant < built.size(); ++variant) {
-            const auto& info = upstream::shader_variant_info(variant);
+            const auto& meta = *shader_variant_meta(variant);
             const auto names = [&](ShaderDeclarationList which) -> std::vector<std::string>& {
                 return built[variant][static_cast<std::size_t>(which)];
             };
-            for (auto slot = info.uniform_slots.begin(); slot != info.uniform_slots.end() - info.lifted_uniforms; ++slot)
-                names(ShaderDeclarationList::uniforms).emplace_back(slot->name);
-            names(ShaderDeclarationList::samplers).assign(info.samplers.begin(), info.samplers.end() - info.external_textures);
-            for (const auto& slot : info.storage_buffers)
-                names(ShaderDeclarationList::storage_buffers).emplace_back(slot.name);
-            names(ShaderDeclarationList::attributes).assign(info.attributes.begin(), info.attributes.end());
+            for (const auto& d : meta.uniform_decls)
+                names(ShaderDeclarationList::uniforms).push_back(d.name);
+            for (const auto& d : meta.sampler_decls)
+                names(ShaderDeclarationList::samplers).push_back(d.name);
+            for (const auto& d : meta.storage_buffer_decls)
+                names(ShaderDeclarationList::storage_buffers).push_back(d.name);
+            names(ShaderDeclarationList::attributes) = meta.attributes;
         }
         return built;
     }();
@@ -790,7 +825,7 @@ ${rangeUpdates ? lowerShaderUniformRangeUpdates(this.context) : ""}
 // double-sided, needAlphaTesting, depthWrite) and its system uniforms'
 // dependencies; a material view derived from another program takes them
 // the same way.
-void apply_shader_material_variant(
+${declarationLists ? "static const std::shared_ptr<ShaderMaterialMeta>& shader_variant_meta(std::uint32_t variant);\n\n" : ""}void apply_shader_material_variant(
     MaterialRecord& material,
     std::uint32_t variant) {
     const upstream::ShaderVariantInfo& info =
@@ -805,7 +840,12 @@ void apply_shader_material_variant(
     material.shader_system_dependencies = info.system_dependencies;
     // shaderSystemDependencies: the packet's union of its slots' bits.
     material.shader_system_dependency_mask = 0;
-    for (const auto bits : info.system_dependencies) material.shader_system_dependency_mask |= bits;
+    for (const auto bits : info.system_dependencies) material.shader_system_dependency_mask |= bits;${
+        declarationLists
+            ? `
+    material.shader_meta = shader_variant_meta(variant);`
+            : ""
+    }
 }
 
 // The reflected uniform layout carries the createShaderMaterial
@@ -1100,8 +1140,31 @@ void set_shader_pixels_texture(
     MaterialHandle material,
     std::uint32_t slot,
     const PixelsTexture& texture) {
+    require_planar_pixels_texture(texture);
+    MaterialRecord& record = shader_material(engine, material);
+    const auto [slots, at] = shader_slot_owner(engine, record, ShaderDeclarationList::samplers, slot);
+    if (at < slots.shader_textures.size()) {
+        const FileTexture& previous = slots.shader_textures[at];
+        const bool render_bound = at < slots.shader_render_textures.size() &&
+                                  slots.shader_render_textures[at].has_value();
+#if BBLITE_SHADOWS_CSM
+        const bool csm_bound = at < slots.shader_csm_textures.size() &&
+                               slots.shader_csm_textures[at].value != invalid_handle;
+#else
+        constexpr bool csm_bound = false;
+#endif
+        if (!render_bound && !csm_bound && previous.data.pixels == texture.rgba.state() &&
+            previous.data.sampler == texture.sampler && previous.data.srgb == texture.srgb &&
+            previous.data.rgba_width == texture.width &&
+            previous.data.rgba_height == texture.height &&
+            previous.data.uv_transform == texture.uv_transform &&
+            previous.data.uv_invert_y == texture.uv_invert_y &&
+            !previous.data.invert_y && !previous.data.premultiply_alpha &&
+            !previous.data.gpu_source)
+            return;
+    }
     FileTexture normalized;
-    normalized.data = pixels_texture_data(texture);
+    normalized.data = pixels_texture_image(texture);
     set_shader_texture(engine, material, slot, std::move(normalized));
 }
 
@@ -1123,6 +1186,12 @@ void set_shader_pixels_texture(
                 if (!stored.source)
                     throw std::runtime_error("Stored render textures require a render-target owner.");
                 set_shader_render_texture(engine, material, slot, stored.source->reference);
+            } else if constexpr (std::is_same_v<T, CsmReceiverTexture>) {
+#if BBLITE_SHADOWS_CSM
+                set_shader_csm_texture(engine, material, slot, stored.generator);
+#else
+                throw std::runtime_error("CSM receiver textures require CSM shadows.");
+#endif
             } else {
                 throw std::runtime_error(
                     "Sprite render textures bind to sprite atlases and renderers, not shader material slots.");

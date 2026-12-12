@@ -18,6 +18,7 @@
 #include "pal_window.hpp"
 #include "pal_gpu_dispatch.hpp"
 #include "pal_file_io.hpp"
+#include "pal_ui_packaged_mirror.hpp"
 #if BBLITE_HAS_AUDIO
 #include <bblite/pal_audio.hpp>
 #endif
@@ -48,6 +49,11 @@
 #endif
 
 namespace bbl::pal {
+bool ui_rml_last_metrics_changed(const UiRmlRuntime& runtime);
+bool ui_rml_last_mutated(const UiRmlRuntime& runtime);
+double ui_rml_next_update_delay(const UiRmlRuntime& runtime);
+bool ui_rml_has_visible_animation(const UiRmlRuntime& runtime);
+const UiRenderFrame& cached_ui_rml_frame(const UiRmlRuntime& runtime);
 namespace {
 struct WindowScreenshotCheckpoint {
     long frame;
@@ -1207,6 +1213,7 @@ void submit_window_request(WindowWork perform, std::function<void(const std::str
         if (host.stopping)
             throw WorkerTerminated{};
         host.window_requests.push_back(std::move(request));
+        host.wake.notify_all();
     } catch (...) {
         loop.cancel_completion(id);
         throw;
@@ -1413,6 +1420,44 @@ namespace {
 enum class DocumentPublication { post, await_display, render, query };
 
 /** Publish the document's changes, stamped with the realm's fixed capture time. */
+void apply_host_layout(WindowDocument& doc, const std::shared_ptr<const LayoutSnapshot>& layout) {
+    if (doc.layout == layout || !layout)
+        return;
+    doc.layout = layout;
+    for (std::size_t index = 0;
+         index < layout->elements.size() && index < doc.engine.ui_elements.size(); ++index) {
+        const auto& laid = layout->elements[index];
+        auto& record = doc.engine.ui_elements[index];
+        record.client_rect = laid.rectangle;
+        record.content_box = laid.content_box;
+        record.computed_style = laid.style;
+        for (auto* lengths : {&record.computed_style.padding, &record.computed_style.border_width})
+            for (double& length : *lengths)
+                length /= layout->pixel_ratio;
+    }
+    for (const auto& [index, canvas] : doc.canvases) {
+        if (index >= layout->elements.size())
+            continue;
+        const auto& box = layout->elements[index].rectangle;
+        const auto target = doc.input_targets.find(index);
+        const auto engine =
+            target != doc.input_targets.end() ? target->second.engine.lock() : nullptr;
+        if (engine) {
+            if (target->second.engine_canvas) {
+                engine->canvas_client_width = box.width / layout->pixel_ratio;
+                engine->canvas_client_height = box.height / layout->pixel_ratio;
+                // Keep the engine canvas backing store and `canvas.width`/`height`
+                // synchronized immediately so DOM `resize` listeners observe the new size.
+                if (engine->resize_surface)
+                    engine->resize_surface(*engine);
+            }
+        } else if (box.width > 0 && box.height > 0) {
+            canvas->resize_layout(static_cast<std::uint32_t>(std::round(box.width)),
+                                  static_cast<std::uint32_t>(std::round(box.height)));
+        }
+    }
+}
+
 void publish_window_document(DocumentPublication mode) {
     auto& doc = current_document();
     auto& host = *doc.host;
@@ -1487,40 +1532,7 @@ void publish_window_document(DocumentPublication mode) {
     }
     const auto layout = host.layout;
     lock.unlock();
-    if (doc.layout != layout && layout) {
-        doc.layout = layout;
-        for (std::size_t index = 0;
-             index < layout->elements.size() && index < doc.engine.ui_elements.size(); ++index) {
-            const auto& laid = layout->elements[index];
-            auto& record = doc.engine.ui_elements[index];
-            record.client_rect = laid.rectangle;
-            record.content_box = laid.content_box;
-            record.computed_style = laid.style;
-            for (auto* lengths :
-                 {&record.computed_style.padding, &record.computed_style.border_width})
-                for (double& length : *lengths)
-                    length /= layout->pixel_ratio;
-        }
-        for (const auto& [index, canvas] : doc.canvases) {
-            if (index >= layout->elements.size())
-                continue;
-            const auto& box = layout->elements[index].rectangle;
-            const auto target = doc.input_targets.find(index);
-            const auto engine =
-                target != doc.input_targets.end() ? target->second.engine.lock() : nullptr;
-            if (engine) {
-                // The engine's next frame head resizes its backing store
-                // from its own canvas's client box (`resizeSurface`).
-                if (target->second.engine_canvas) {
-                    engine->canvas_client_width = box.width / layout->pixel_ratio;
-                    engine->canvas_client_height = box.height / layout->pixel_ratio;
-                }
-            } else if (box.width > 0 && box.height > 0) {
-                canvas->resize_layout(static_cast<std::uint32_t>(std::round(box.width)),
-                                      static_cast<std::uint32_t>(std::round(box.height)));
-            }
-        }
-    }
+    apply_host_layout(doc, layout);
 }
 
 /**
@@ -1536,6 +1548,7 @@ void render_window_document() {
 } // namespace
 
 void update_window_document(bool wait) {
+    sync_ui_packaged_responses();
     publish_window_document(wait ? DocumentPublication::await_display : DocumentPublication::post);
 }
 namespace {
@@ -1789,6 +1802,7 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
         // This thread's SDL events announce the gamepads the realm reads.
         init_flags |= SDL_INIT_GAMEPAD;
 #endif
+        SDL_SetHint(SDL_HINT_MOUSE_FOCUS_CLICKTHROUGH, "1");
         if (!SDL_Init(init_flags))
             throw std::runtime_error(SDL_GetError());
         struct Quit {
@@ -1912,6 +1926,9 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                             return;
                         }
                         if (const auto* event = dynamic_cast<WindowDomEvent*>(packet.get())) {
+                            // Adopt any newer display layout (and resize engine backing stores)
+                            // before DOM listeners such as `window` `resize` read canvas sizes.
+                            apply_host_layout(current_document(), window_host_layout());
                             event->batch->dispatch(window_document_engine(),
                                                    [](auto& callback, const auto& payload) {
                                                        EventLoop::current().dispatch_callback(
@@ -2036,6 +2053,15 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
             int width = 0, height = 0;
             // The realm time of the display's latest update.
             std::optional<double> updated_time;
+            bool ui_mutated_since_present = true;
+            bool ui_has_visible_anim = false;
+            double ui_next_update_due_ms = 0.0;
+            double last_present_ms = 0.0;
+            double last_hidden_anim_ms = 0.0;
+            bool ui_recorded_valid = false;
+            int recorded_width = 0, recorded_height = 0;
+            bool recorded_canvas_focused = false, recorded_ui_focus_visible = false;
+            UiElementHandle recorded_focused_element{};
             const auto update_layout = [&] {
                 if (!SDL_GetWindowSizeInPixels(window.get(), &width, &height))
                     throw std::runtime_error(SDL_GetError());
@@ -2051,6 +2077,7 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                     updated_time = services->time;
                     hit_point = services->hit_point;
                 }
+                const bool had_snapshot = snapshot != nullptr;
                 // Under the fixed capture clock CSS animations run at the
                 // application realm's latest published or rendered time.
                 if (updated_time)
@@ -2070,7 +2097,16 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                 // page reads the motion preference itself, only while a sheet observes it.
                 next_layout.input = platform_input_capabilities();
                 supply_ui_rml_media_device(*ui, std::nullopt, next_layout.input);
-                update_ui_rml_runtime(*ui, width, height);
+                update_ui_rml_runtime(*ui, width, height, true);
+                const double rml_delay = ui_rml_next_update_delay(*ui);
+                ui_has_visible_anim = ui_rml_has_visible_animation(*ui);
+                if (std::isfinite(rml_delay))
+                    ui_next_update_due_ms =
+                        monotonic_milliseconds() + std::max(0.0, rml_delay * 1000.0);
+                else
+                    ui_next_update_due_ms = std::numeric_limits<double>::infinity();
+                if (ui_rml_last_mutated(*ui))
+                    ui_mutated_since_present = true;
                 const auto hit_target =
                     hit_point && display.dom_input && display.dom_input->element_at
                         ? display.dom_input->element_at(hit_point->first, hit_point->second)
@@ -2079,7 +2115,8 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                 // The document lays out in the page viewport, which the realm reads as its window.
                 next_layout.width = display.ui_page_viewport.pixels.width;
                 next_layout.height = display.ui_page_viewport.pixels.height;
-                if (services->screen_requested.load()) {
+                const bool screen_requested = services->screen_requested.load();
+                if (screen_requested) {
                     const auto display_id = SDL_GetDisplayForWindow(window.get());
                     SDL_Rect bounds{}, available{};
                     const auto* mode = SDL_GetCurrentDisplayMode(display_id);
@@ -2098,17 +2135,27 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                         static_cast<double>(std::popcount(red) + std::popcount(green) +
                                             std::popcount(blue))};
                 }
-                next_layout.elements.clear();
-                next_layout.elements.reserve(display.ui_elements.size());
+                const bool layout_inputs_changed =
+                    !layout || ui_rml_last_metrics_changed(*ui) || had_snapshot ||
+                    (screen_requested && layout->screen != next_layout.screen) ||
+                    layout->width != next_layout.width || layout->height != next_layout.height ||
+                    layout->pixel_ratio != next_layout.pixel_ratio ||
+                    layout->input != next_layout.input ||
+                    layout->elements.size() != display.ui_elements.size();
+                if (layout_inputs_changed) {
+                    next_layout.elements.clear();
+                    next_layout.elements.reserve(display.ui_elements.size());
+                    for (const auto& record : display.ui_elements) {
+                        next_layout.elements.push_back(
+                            {record.client_rect, record.content_box, record.computed_style});
+                    }
+                    if (!layout || !layout->equals(next_layout))
+                        layout = std::make_shared<LayoutSnapshot>(next_layout);
+                }
                 next_pointer_states.clear();
                 next_pointer_states.reserve(display.ui_elements.size());
-                for (const auto& record : display.ui_elements) {
-                    next_layout.elements.push_back(
-                        {record.client_rect, record.content_box, record.computed_style});
+                for (const auto& record : display.ui_elements)
                     next_pointer_states.push_back(record.pointer_states);
-                }
-                if (!layout || !layout->equals(next_layout))
-                    layout = std::make_shared<LayoutSnapshot>(next_layout);
                 if (!pointer_states || *pointer_states != next_pointer_states)
                     pointer_states =
                         std::make_shared<const std::vector<std::uint8_t>>(next_pointer_states);
@@ -2122,6 +2169,7 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                     services->next_update = next_update;
                 }
                 services->wake.notify_all();
+                dispatch_ui_rml_scrolls(*ui);
                 return true;
             };
             // Waits until the realm has handled every document input packet
@@ -2162,9 +2210,11 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                 serve_window_requests(*services, window.get(), page_fullscreen, display);
                 serve_message_box(*services, window.get());
                 SDL_Event event;
+                bool polled_any_event = false;
                 for (;;) {
                     if (!poll_sdl_event(&event))
                         break;
+                    polled_any_event = true;
                     if (is_emulated_pointer_event(event))
                         continue;
                     if (event.type == SDL_EVENT_QUIT ||
@@ -2202,14 +2252,38 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                             break;
                         if (!move && batch->default_prevented) {
                             end_withheld_ui_press(display, event);
+                            if (event.type == SDL_EVENT_MOUSE_BUTTON_UP) {
+                                const auto prev_capture = pointer_capture;
+                                pointer_buttons &= ~SDL_BUTTON_MASK(event.button.button);
+                                if (!pointer_buttons)
+                                    pointer_capture = {};
+                                if (prev_capture.value != invalid_handle && layout &&
+                                    prev_capture.value < layout->elements.size()) {
+                                    const auto& box =
+                                        handle_at(layout->elements, prev_capture).rectangle;
+                                    auto packet = std::make_unique<WindowPointerEvent>();
+                                    packet->element = prev_capture;
+                                    packet->pointer = event;
+                                    packet->buttons = pointer_buttons;
+                                    packet->pointer.button.x -=
+                                        static_cast<float>(box.left / layout->pixel_ratio);
+                                    packet->pointer.button.y -=
+                                        static_cast<float>(box.top / layout->pixel_ratio);
+                                    services->inbox->post(std::move(packet));
+                                }
+                            }
                             continue;
                         }
                     }
                     const auto focused = display.ui_focused_element;
                     const bool focus_visible = display.ui_focus_visible;
+                    const bool focus_modality = display.ui_focus_modality_keyboard;
                     const bool reaches_canvas = handle_ui_rml_event(*ui, event);
+                    if (!move || event.motion.state != 0 || pointer_buttons != 0)
+                        ui_mutated_since_present = true;
                     if (display.ui_focused_element != focused ||
-                        display.ui_focus_visible != focus_visible) {
+                        display.ui_focus_visible != focus_visible ||
+                        display.ui_focus_modality_keyboard != focus_modality) {
                         auto focus = std::make_unique<WindowFocusEvent>();
                         focus->element = display.ui_focused_element;
                         focus->visible = display.ui_focus_visible;
@@ -2292,6 +2366,12 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                     const bool down = event.type == SDL_EVENT_MOUSE_BUTTON_DOWN;
                     const bool up = event.type == SDL_EVENT_MOUSE_BUTTON_UP;
                     const bool wheel = event.type == SDL_EVENT_MOUSE_WHEEL;
+                    if (move && pointer_buttons != 0 &&
+                        (event.motion.state & pointer_buttons) == 0) {
+                        pointer_buttons &= event.motion.state;
+                        if (!pointer_buttons)
+                            pointer_capture = {};
+                    }
                     if (down && event.button.button == SDL_BUTTON_LEFT)
                         keyboard_canvas = {};
                     if (!(move || down || up || wheel) ||
@@ -2343,9 +2423,40 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                 if (finished)
                     break;
                 const double input_finished = cpu_profile ? monotonic_milliseconds() : 0;
-                if (!update_layout()) {
-                    SDL_Delay(1);
-                    continue;
+                bool layout_requested = !layout || polled_any_event || fixed_clock;
+                if (!layout_requested) {
+                    int cur_w = 0, cur_h = 0;
+                    if (!SDL_GetWindowSizeInPixels(window.get(), &cur_w, &cur_h) ||
+                        cur_w != width || cur_h != height)
+                        layout_requested = true;
+                }
+                if (!layout_requested) {
+                    std::lock_guard lock(services->mutex);
+                    if (services->requested > services->completed ||
+                        services->hit_point.has_value() || services->pending != nullptr)
+                        layout_requested = true;
+                }
+                const double now_ms = monotonic_milliseconds();
+                const bool interactive_live_canvas =
+                    !fixed_clock && frame_options.frame_budget() == 0 && !latest.empty();
+                const double anim_interval_ms = ui_has_visible_anim ? 16.0 : 100.0;
+                const double anim_anchor_ms =
+                    ui_has_visible_anim ? last_present_ms : last_hidden_anim_ms;
+                const bool anim_due =
+                    std::isfinite(ui_next_update_due_ms) &&
+                    (!repaint_batch || repaint_batch->ready()) && now_ms >= ui_next_update_due_ms &&
+                    (!interactive_live_canvas || now_ms - anim_anchor_ms >= anim_interval_ms);
+                if (layout_requested || anim_due) {
+                    if (!update_layout()) {
+                        SDL_Delay(1);
+                        continue;
+                    }
+                    if (anim_due) {
+                        if (ui_has_visible_anim)
+                            ui_mutated_since_present = true;
+                        else
+                            last_hidden_anim_ms = now_ms;
+                    }
                 }
                 const double layout_finished = cpu_profile ? monotonic_milliseconds() : 0;
                 // Release completed image leases before waking their producers.
@@ -2384,6 +2495,7 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                 }
                 std::vector<WindowCanvasFrame> frames;
                 bool canvases_ready = false;
+                bool canvas_updated = false;
                 {
                     std::lock_guard lock(services->mutex);
                     // A frame its realm ended without publishing presents
@@ -2401,8 +2513,10 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                             continue;
                         }
                         ++presenting;
-                        if (auto frame = canvas->surface->take_frame())
+                        if (auto frame = canvas->surface->take_frame()) {
                             latest.insert_or_assign(index, std::move(*frame));
+                            canvas_updated = true;
+                        }
                         if (const auto found = latest.find(index);
                             found != latest.end() && index < layout->elements.size()) {
                             frames.push_back({UiElementHandle{index}, found->second});
@@ -2452,11 +2566,38 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                 const bool capture = canvases_ready && source_ready &&
                                      !frame_options.screenshot_path.empty() &&
                                      (capture_ready || checkpoint_ready);
+                const bool skip_redundant_present = !fixed_clock &&
+                                                    frame_options.frame_budget() == 0 && !capture &&
+                                                    presented > 0 && !frames.empty() && !frozen &&
+                                                    !canvas_updated && !ui_mutated_since_present;
                 bool did_present = false;
+                bool overlapped_tick = false;
                 double record_ms = 0, present_ms = 0;
-                if (presenter_ready) {
+                if (presenter_ready && !skip_redundant_present) {
+                    if (interactive_live_canvas && !layout_requested && !anim_due &&
+                        canvas_updated && ui_has_visible_anim &&
+                        std::isfinite(ui_next_update_due_ms) &&
+                        monotonic_milliseconds() >= ui_next_update_due_ms) {
+                        if (update_layout() && ui_has_visible_anim)
+                            ui_mutated_since_present = true;
+                    }
                     const double record_started = cpu_profile ? monotonic_milliseconds() : 0;
-                    const auto& recorded = record_ui_rml_frame(*ui, width, height);
+                    const bool must_record_ui =
+                        !ui_recorded_valid || ui_mutated_since_present || capture ||
+                        recorded_width != width || recorded_height != height ||
+                        recorded_canvas_focused != display.canvas_focused ||
+                        recorded_ui_focus_visible != display.ui_focus_visible ||
+                        recorded_focused_element != display.ui_focused_element;
+                    const auto& recorded = must_record_ui ? record_ui_rml_frame(*ui, width, height)
+                                                          : cached_ui_rml_frame(*ui);
+                    if (must_record_ui) {
+                        ui_recorded_valid = true;
+                        recorded_width = width;
+                        recorded_height = height;
+                        recorded_canvas_focused = display.canvas_focused;
+                        recorded_ui_focus_visible = display.ui_focus_visible;
+                        recorded_focused_element = display.ui_focused_element;
+                    }
                     if (cpu_profile)
                         record_ms = monotonic_milliseconds() - record_started;
                     std::optional<UiRenderFrame> canvas_capture;
@@ -2481,11 +2622,25 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                     if (capture)
                         screenshot_path = checkpoint_ready ? next_checkpoint->path
                                                            : frame_options.screenshot_path;
-                    const double present_started = cpu_profile ? monotonic_milliseconds() : 0;
                     const auto& visible = canvas_capture ? *canvas_capture : recorded;
                     const auto views = window_canvas_views(visible, frames);
+                    if (interactive_live_canvas && !capture && batched_repaints && repaint_batch &&
+                        repaint_batch->ready()) {
+                        const auto tick_time =
+                            compositor_clock.available()
+                                ? compositor_clock.take_latest().value_or(EventLoop::Clock::now())
+                                : EventLoop::Clock::now();
+                        repaint_batch = services->animation_frames->tick(tick_time);
+                        next_repaint.reset();
+                        overlapped_tick = true;
+                    }
+                    const double present_started = cpu_profile ? monotonic_milliseconds() : 0;
                     did_present =
                         presenter->present(frames, views ? *views : visible, screenshot_path);
+                    if (did_present) {
+                        ui_mutated_since_present = false;
+                        last_present_ms = monotonic_milliseconds();
+                    }
                     if (cpu_profile)
                         present_ms = monotonic_milliseconds() - present_started;
                     if (did_present && capture && checkpoint_ready) {
@@ -2500,8 +2655,15 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                 }
                 if (did_present) {
                     if (batched_repaints) {
-                        repaint_batch.reset();
+                        if (!overlapped_tick)
+                            repaint_batch.reset();
                     } else {
+                        services->animation_frames->tick(EventLoop::Clock::now());
+                    }
+                } else if (skip_redundant_present) {
+                    if (batched_repaints && repaint_batch && repaint_batch->ready()) {
+                        repaint_batch.reset();
+                    } else if (!batched_repaints) {
                         services->animation_frames->tick(EventLoop::Clock::now());
                     }
                 }

@@ -70,11 +70,15 @@ namespace detail {
 [[nodiscard]] inline Value construct_data_view(Array<Value> arguments);
 template <DataViewLane Lane>
 [[nodiscard]] Value data_view_get_method(const Value& self, Array<Value> arguments);
+template <DataViewLane Lane>
+[[nodiscard]] Value data_view_set_method(const Value& self, Array<Value> arguments);
 [[nodiscard]] inline Value data_view_byte_length(const Value& self, Array<Value> arguments);
 [[nodiscard]] inline Value data_view_byte_offset(const Value& self, Array<Value> arguments);
 [[nodiscard]] inline Value data_view_buffer(const Value& self, Array<Value> arguments);
 [[nodiscard]] inline Value construct_text_decoder(Array<Value> arguments);
 [[nodiscard]] inline Value text_decoder_decode_method(const Value& self, Array<Value> arguments);
+[[nodiscard]] inline Value construct_text_encoder(Array<Value> arguments);
+[[nodiscard]] inline Value text_encoder_encode_method(const Value& self, Array<Value> arguments);
 template <double DomRectState::* Member>
 [[nodiscard]] Value dom_rect_get(const Value& self, Array<Value> arguments);
 template <double DomRectState::* Member>
@@ -115,7 +119,15 @@ inline const Class data_view_class{
      {"getUint32", &detail::data_view_get_method<DataViewLane::uint32>},
      {"getInt32", &detail::data_view_get_method<DataViewLane::int32>},
      {"getFloat32", &detail::data_view_get_method<DataViewLane::float32>},
-     {"getFloat64", &detail::data_view_get_method<DataViewLane::float64>}},
+     {"getFloat64", &detail::data_view_get_method<DataViewLane::float64>},
+     {"setUint8", &detail::data_view_set_method<DataViewLane::uint8>},
+     {"setInt8", &detail::data_view_set_method<DataViewLane::int8>},
+     {"setUint16", &detail::data_view_set_method<DataViewLane::uint16>},
+     {"setInt16", &detail::data_view_set_method<DataViewLane::int16>},
+     {"setUint32", &detail::data_view_set_method<DataViewLane::uint32>},
+     {"setInt32", &detail::data_view_set_method<DataViewLane::int32>},
+     {"setFloat32", &detail::data_view_set_method<DataViewLane::float32>},
+     {"setFloat64", &detail::data_view_set_method<DataViewLane::float64>}},
     {{"byteLength", &detail::data_view_byte_length, nullptr},
      {"byteOffset", &detail::data_view_byte_offset, nullptr},
      {"buffer", &detail::data_view_buffer, nullptr}},
@@ -127,6 +139,13 @@ inline const Class text_decoder_class{"TextDecoder",
                                       {{"decode", &detail::text_decoder_decode_method}},
                                       {},
                                       &detail::construct_text_decoder,
+                                      {}};
+
+inline const Class text_encoder_class{"TextEncoder",
+                                      nullptr,
+                                      {{"encode", &detail::text_encoder_encode_method}},
+                                      {},
+                                      &detail::construct_text_encoder,
                                       {}};
 
 /** DOMRectReadOnly.prototype: the origin, the size and the edges read, and `toJSON`. */
@@ -303,13 +322,9 @@ inline const Class abort_controller_class{"AbortController",
                                  buffer}));
 }
 
-/**
- * `view.get<Lane>(byteOffset, littleEndian)`: the lane at a byte offset
- * (ToIndex), big-endian unless `littleEndian` is truthy; a RangeError past
- * the view's end.
- */
+namespace detail {
 template <DataViewLane Lane>
-[[nodiscard]] double data_view_get(const js::DataView& data, double offset, bool endian) {
+[[nodiscard]] std::size_t data_view_lane_index(const js::DataView& data, double offset) {
     constexpr std::size_t width = Lane == DataViewLane::uint8 || Lane == DataViewLane::int8     ? 1
                                   : Lane == DataViewLane::uint16 || Lane == DataViewLane::int16 ? 2
                                   : Lane == DataViewLane::float64                               ? 8
@@ -317,22 +332,34 @@ template <DataViewLane Lane>
     const auto index = js::to_index(offset);
     if (!index || *index > data.byte_length() || width > data.byte_length() - *index)
         throw js::NamedError("RangeError", "Offset is outside the bounds of the DataView");
+    return *index;
+}
+} // namespace detail
+
+/**
+ * `view.get<Lane>(byteOffset, littleEndian)`: the lane at a byte offset
+ * (ToIndex), big-endian unless `littleEndian` is truthy; a RangeError past
+ * the view's end.
+ */
+template <DataViewLane Lane>
+[[nodiscard]] double data_view_get(const js::DataView& data, double offset, bool endian) {
+    const std::size_t index = detail::data_view_lane_index<Lane>(data, offset);
     if constexpr (Lane == DataViewLane::uint8)
-        return data.get_uint8(*index);
+        return data.get_uint8(index);
     else if constexpr (Lane == DataViewLane::int8)
-        return data.get_int8(*index);
+        return data.get_int8(index);
     else if constexpr (Lane == DataViewLane::uint16)
-        return data.get_uint16(*index, endian);
+        return data.get_uint16(index, endian);
     else if constexpr (Lane == DataViewLane::int16)
-        return data.get_int16(*index, endian);
+        return data.get_int16(index, endian);
     else if constexpr (Lane == DataViewLane::uint32)
-        return data.get_uint32(*index, endian);
+        return data.get_uint32(index, endian);
     else if constexpr (Lane == DataViewLane::int32)
-        return data.get_int32(*index, endian);
+        return data.get_int32(index, endian);
     else if constexpr (Lane == DataViewLane::float32)
-        return data.get_float32(*index, endian);
+        return data.get_float32(index, endian);
     else
-        return data.get_float64(*index, endian);
+        return data.get_float64(index, endian);
 }
 
 /** The same of a DataView object. */
@@ -346,6 +373,59 @@ template <DataViewLane Lane>
 template <DataViewLane Lane>
 [[nodiscard]] double data_view_get(const Value& view, const Value& offset, const Value& little) {
     return data_view_get<Lane>(view, to_number(offset), truthy(little));
+}
+
+/** `DataView.prototype.set<Lane>(byteOffset, value, littleEndian)`: bounds-checked write. */
+template <DataViewLane Lane>
+void data_view_set(js::DataView data, double offset, double value, bool endian) {
+    const std::size_t index = detail::data_view_lane_index<Lane>(data, offset);
+    if constexpr (Lane == DataViewLane::uint8)
+        data.set_uint8(index, value);
+    else if constexpr (Lane == DataViewLane::int8)
+        data.set_int8(index, value);
+    else if constexpr (Lane == DataViewLane::uint16)
+        data.set_uint16(index, value, endian);
+    else if constexpr (Lane == DataViewLane::int16)
+        data.set_int16(index, value, endian);
+    else if constexpr (Lane == DataViewLane::uint32)
+        data.set_uint32(index, value, endian);
+    else if constexpr (Lane == DataViewLane::int32)
+        data.set_int32(index, value, endian);
+    else if constexpr (Lane == DataViewLane::float32)
+        data.set_float32(index, value, endian);
+    else
+        data.set_float64(index, value, endian);
+}
+
+/** The same of a DataView object. */
+template <DataViewLane Lane>
+void data_view_set(const Value& view, double offset, double value, bool endian) {
+    data_view_set<Lane>(detail::host_of<DataViewState>(view, "DataView.prototype.set").view, offset,
+                        value, endian);
+}
+
+/** The same with dynamic arguments. */
+template <DataViewLane Lane>
+void data_view_set(const Value& view, const Value& offset, const Value& value,
+                   const Value& little) {
+    data_view_set<Lane>(view, to_number(offset), to_number(value), truthy(little));
+}
+
+struct TextEncoderState {};
+
+/** `new TextEncoder()`: UTF-8 encoder. */
+[[nodiscard]] inline Value make_text_encoder() {
+    return detail::make_builtin(text_encoder_class, HostObject(TextEncoderState{}));
+}
+
+/** `encoder.encode(input)`: UTF-8 bytes of `input` as a fresh `Uint8Array`. */
+[[nodiscard]] inline js::U8Array text_encoder_encode(const Value& encoder,
+                                                     const std::string& input) {
+    static_cast<void>(detail::host_of<TextEncoderState>(encoder, "TextEncoder.prototype.encode"));
+    js::U8Array out(input.size());
+    for (std::size_t i = 0; i < input.size(); ++i)
+        out[i] = static_cast<std::uint8_t>(input[i]);
+    return out;
 }
 
 /**
@@ -401,6 +481,11 @@ inline Value construct_data_view(Array<Value> arguments) {
 template <DataViewLane Lane> Value data_view_get_method(const Value& self, Array<Value> arguments) {
     return Value(data_view_get<Lane>(self, argument(arguments, 0), argument(arguments, 1)));
 }
+template <DataViewLane Lane> Value data_view_set_method(const Value& self, Array<Value> arguments) {
+    data_view_set<Lane>(self, argument(arguments, 0), argument(arguments, 1),
+                        argument(arguments, 2));
+    return Value();
+}
 inline Value data_view_byte_length(const Value& self, Array<Value>) {
     return Value(static_cast<double>(
         host_of<DataViewState>(self, "DataView.prototype.byteLength").view.byte_length()));
@@ -417,6 +502,12 @@ inline Value construct_text_decoder(Array<Value> arguments) {
 }
 inline Value text_decoder_decode_method(const Value& self, Array<Value> arguments) {
     return Value(text_decoder_decode(self, argument(arguments, 0), argument(arguments, 1)));
+}
+inline Value construct_text_encoder(Array<Value>) { return make_text_encoder(); }
+inline Value text_encoder_encode_method(const Value& self, Array<Value> arguments) {
+    const auto arg = argument(arguments, 0);
+    return u8_value(
+        text_encoder_encode(self, arg.is<Undefined>() ? std::string{} : to_string(arg)));
 }
 template <double DomRectState::* Member> Value dom_rect_get(const Value& self, Array<Value>) {
     return Value(host_of<DomRectState>(self, "DOMRectReadOnly.prototype").*Member);
@@ -606,6 +697,19 @@ inline void with_abort_signal(const Value& options, Add&& add, Remove&& remove) 
     static_cast<void>(
         held.add_algorithm([rem = std::forward<Remove>(remove)](const js::Error&) { rem(); }));
 }
+
+namespace detail {
+inline bool install_abort_signal_handler(const Value& sig, std::function<void()> on_abort) {
+    const auto& held = host_of<js::AbortSignal>(sig, "addEventListener signal");
+    if (held.aborted())
+        return false;
+    static_cast<void>(held.add_algorithm([rem = std::move(on_abort)](const js::Error&) { rem(); }));
+    return true;
+}
+
+inline const bool abort_signal_hook_installed =
+    (abort_signal_hook = &install_abort_signal_handler, true);
+} // namespace detail
 
 /** `crypto.subtle.digest(algorithm, data)`: FIPS 180-4 SHA-256 returning a Promise<ArrayBuffer>. */
 inline Value subtle_digest(const Value& algorithm, const Value& data) {

@@ -16,6 +16,7 @@ interface EntryCliOptions extends SharedCliOptions {
     search?: string;
     initialSearch?: string;
     publicDir?: string;
+    mirrorPublicDir: boolean;
     publicUrl?: string;
     siteRoot?: string;
     /** An HTML page's site public directory, when not `publicDir`. */
@@ -52,6 +53,7 @@ const OPTION_FLAGS: ReadonlyArray<{ flag: string; value?: string }> = [
     { flag: "--search", value: "<query>" },
     { flag: "--initial-search", value: "<query>" },
     { flag: "--public-dir", value: "<directory>" },
+    { flag: "--mirror-public-dir" },
     { flag: "--public-url", value: "<url>" },
     { flag: "--site-url", value: "<url>" },
     { flag: "--env", value: "<NAME=value>" },
@@ -123,6 +125,7 @@ export function parseArguments(arguments_: readonly string[]): CliOptions {
     let search: string | undefined;
     let initialSearch: string | undefined;
     let publicDir: string | undefined;
+    let mirrorPublicDir = false;
     let publicUrl: string | undefined;
     let siteUrl: string | undefined;
     const environment = new Map<string, string>();
@@ -194,6 +197,9 @@ export function parseArguments(arguments_: readonly string[]): CliOptions {
                 conditions.push(value);
                 index += 1;
                 break;
+            case "--mirror-public-dir":
+                mirrorPublicDir = true;
+                break;
             case "--public-url":
                 if (!value) usage();
                 publicUrl = value;
@@ -239,6 +245,7 @@ export function parseArguments(arguments_: readonly string[]): CliOptions {
             ...(search !== undefined ? ["--search"] : []),
             ...(initialSearch !== undefined ? ["--initial-search"] : []),
             ...(publicDir !== undefined ? ["--public-dir"] : []),
+            ...(mirrorPublicDir ? ["--mirror-public-dir"] : []),
             ...(publicUrl !== undefined ? ["--public-url"] : []),
             ...(siteRoot !== undefined ? ["--site-root"] : []),
             ...(sitePublicDir !== undefined ? ["--site-public-dir"] : []),
@@ -269,6 +276,7 @@ export function parseArguments(arguments_: readonly string[]): CliOptions {
         ...(search ? { search } : {}),
         ...(initialSearch !== undefined ? { initialSearch } : {}),
         ...(publicDir ? { publicDir } : {}),
+        mirrorPublicDir,
         ...(publicUrl ? { publicUrl } : {}),
         ...(siteRoot ? { siteRoot } : {}),
         ...(sitePublicDir ? { sitePublicDir } : {}),

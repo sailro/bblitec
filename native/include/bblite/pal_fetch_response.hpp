@@ -1076,7 +1076,7 @@ make_pull_stream(js::Callback<js::Promise<js::PromiseVoid>(BodyStreamController)
 }
 
 /** Buffered reads (text, json, arrayBuffer) of a fetched response keep their native bound. */
-inline constexpr std::size_t maximum_buffered_body = 32u * 1024u * 1024u;
+inline constexpr std::size_t maximum_buffered_body = 256u * 1024u * 1024u;
 
 /** A Response. Transport data stays in the exchange; the realm holds the body state. */
 struct HttpResponseData {
@@ -1186,7 +1186,9 @@ inline js::Promise<std::vector<std::uint8_t>> consume_http_body(HttpResponse res
             break;
         if (part.value.size() > maximum - bytes.size()) {
             static_cast<void>(reader.cancel());
-            throw js::NamedError("TypeError", "HTTP response body exceeds 32 MiB.");
+            throw js::NamedError(
+                "TypeError", "HTTP response body exceeds " +
+                                 std::to_string(maximum_buffered_body / (1024u * 1024u)) + " MiB.");
         }
         bytes.insert(bytes.end(), part.value.begin(), part.value.end());
     }

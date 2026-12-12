@@ -1155,6 +1155,118 @@ function foldPluginFieldDeclarations(
     });
 }
 
+/**
+ * Validates one `PluginSamplerDecl` against the pinned contract and declares
+ * its WGSL texture/sampler identifiers in `declared`. Shared by static AST
+ * folding and generation-time executed plugin factories.
+ */
+function validateSamplerManifest(
+    folded: {
+        texture?: string;
+        sampler?: string;
+        textureType?: string;
+        samplerType?: string;
+        visibility?: "vertex" | "fragment" | "vertex-fragment";
+        depthTexture?: boolean;
+    },
+    node: ts.Node,
+    plugin: string,
+    family: MaterialPluginFamily,
+    declared: Map<string, string>,
+    pinned: ReturnType<typeof pinnedPluginContract>,
+    builtins: ReadonlySet<string>,
+): MaterialPluginSamplerManifest {
+    if (folded.texture === undefined || folded.sampler === undefined) {
+        refuse(
+            node,
+            "A PluginSamplerDecl names both its texture and its " +
+                "sampler; the pin declares one binding for each.",
+        );
+    }
+    if (
+        folded.textureType !== undefined &&
+        folded.textureType !== pinned.textureType
+    ) {
+        refuse(
+            node,
+            `PluginSamplerDecl.textureType '${folded.textureType}' is not the ` +
+                `pin's own '${pinned.textureType}'; a plugin ` +
+                "texture binds through the sampled-2D path both " +
+                "backends upload, and nothing measures another.",
+        );
+    }
+    if (
+        folded.samplerType !== undefined &&
+        folded.samplerType !== pinned.samplerType &&
+        folded.samplerType !== "sampler_non_filtering"
+    ) {
+        refuse(
+            node,
+            `PluginSamplerDecl.samplerType '${folded.samplerType}' is not the ` +
+                `pin's own '${pinned.samplerType}'; a ` +
+                "non-filtering sampler is a bind-group layout " +
+                "entry of its own and no measurement covers it.",
+        );
+    }
+    if (
+        family === "standard" &&
+        (folded.depthTexture ||
+            (folded.visibility && folded.visibility !== "fragment") ||
+            folded.samplerType === "sampler_non_filtering")
+    ) {
+        refuse(
+            node,
+            "Standard plugin stage/depth transport is not admitted; a non-filtering sampler is a bind-group layout entry of its own.",
+        );
+    }
+    for (const wgslName of [folded.texture, folded.sampler]) {
+        if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(wgslName)) {
+            refuse(
+                node,
+                `'${wgslName}' is not a WGSL identifier, and the pin ` +
+                    "declares the binding under exactly this spelling.",
+            );
+        }
+        if (builtins.has(wgslName)) {
+            refuse(
+                node,
+                `'${wgslName}' is a name the pin's own Standard ` +
+                    "bindings are declared under " +
+                    "(standard_binding_resources), so a plugin " +
+                    "declaring it composes a second binding for a " +
+                    "name the variant already resolves.",
+            );
+        }
+        const owner = declared.get(wgslName);
+        if (owner !== undefined) {
+            refuse(
+                node,
+                `'${wgslName}' is declared twice by this material's ` +
+                    `plugins (already by "${owner}"); the composed ` +
+                    "fragment would declare one WGSL name for two " +
+                    "bindings.",
+            );
+        }
+        declared.set(wgslName, plugin);
+    }
+    return {
+        texture: folded.texture,
+        sampler: folded.sampler,
+        ...(folded.textureType !== undefined
+            ? { textureType: folded.textureType }
+            : {}),
+        ...(folded.samplerType !== undefined
+            ? { samplerType: folded.samplerType }
+            : {}),
+        ...(folded.visibility !== undefined
+            ? { visibility: folded.visibility }
+            : {}),
+        ...(folded.depthTexture !== undefined
+            ? { depthTexture: folded.depthTexture }
+            : {}),
+    };
+}
+
 function foldSamplerDeclarations(
     fold: MaterialPluginFold,
     plugin: string,
@@ -1237,95 +1349,17 @@ function foldSamplerDeclarations(
                 folded.visibility = value;
                 continue;
             }
-            if (field === "textureType" && value !== pinned.textureType) {
-                refuse(
-                    property,
-                    `PluginSamplerDecl.textureType '${value}' is not the ` +
-                        `pin's own '${pinned.textureType}'; a plugin ` +
-                        "texture binds through the sampled-2D path both " +
-                        "backends upload, and nothing measures another.",
-                );
-            }
-            if (
-                field === "samplerType" &&
-                value !== pinned.samplerType &&
-                value !== "sampler_non_filtering"
-            ) {
-                refuse(
-                    property,
-                    `PluginSamplerDecl.samplerType '${value}' is not the ` +
-                        `pin's own '${pinned.samplerType}'; a ` +
-                        "non-filtering sampler is a bind-group layout " +
-                        "entry of its own and no measurement covers it.",
-                );
-            }
             folded[field] = value;
         }
-        if (folded.texture === undefined || folded.sampler === undefined) {
-            refuse(
-                element,
-                "A PluginSamplerDecl names both its texture and its " +
-                    "sampler; the pin declares one binding for each.",
-            );
-        }
-        if (
-            family === "standard" &&
-            (folded.depthTexture ||
-                (folded.visibility && folded.visibility !== "fragment") ||
-                folded.samplerType === "sampler_non_filtering")
-        ) {
-            refuse(
-                element,
-                "Standard plugin stage/depth transport is not admitted; a non-filtering sampler is a bind-group layout entry of its own.",
-            );
-        }
-        for (const wgslName of [folded.texture, folded.sampler]) {
-            if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(wgslName)) {
-                refuse(
-                    element,
-                    `'${wgslName}' is not a WGSL identifier, and the pin ` +
-                        "declares the binding under exactly this spelling.",
-                );
-            }
-            if (builtins.has(wgslName)) {
-                refuse(
-                    element,
-                    `'${wgslName}' is a name the pin's own Standard ` +
-                        "bindings are declared under " +
-                        "(standard_binding_resources), so a plugin " +
-                        "declaring it composes a second binding for a " +
-                        "name the variant already resolves.",
-                );
-            }
-            const owner = declared.get(wgslName);
-            if (owner !== undefined) {
-                refuse(
-                    element,
-                    `'${wgslName}' is declared twice by this material's ` +
-                        `plugins (already by "${owner}"); the composed ` +
-                        "fragment would declare one WGSL name for two " +
-                        "bindings.",
-                );
-            }
-            declared.set(wgslName, plugin);
-        }
-        const manifest: MaterialPluginSamplerManifest = {
-            texture: folded.texture,
-            sampler: folded.sampler,
-            ...(folded.textureType !== undefined
-                ? { textureType: folded.textureType }
-                : {}),
-            ...(folded.samplerType !== undefined
-                ? { samplerType: folded.samplerType }
-                : {}),
-            ...(folded.visibility !== undefined
-                ? { visibility: folded.visibility }
-                : {}),
-            ...(folded.depthTexture !== undefined
-                ? { depthTexture: folded.depthTexture }
-                : {}),
-        };
-        return manifest;
+        return validateSamplerManifest(
+            folded,
+            element,
+            plugin,
+            family,
+            declared,
+            pinned,
+            builtins,
+        );
     });
 }
 
@@ -1648,17 +1682,15 @@ function foldSingleReturn(
     return statement.expression;
 }
 
-function foldCustomCode(
-    fold: MaterialPluginFold,
-    declaration: ts.FunctionLikeDeclaration,
-    shaderType: "fragment" | "vertex",
+function validateCustomCodeResult(
+    value: unknown,
+    site: ts.Node,
     accepted: ReadonlySet<string>,
 ): Readonly<Record<string, string>> | undefined {
-    const value = fold.runCustomCode(declaration, shaderType);
-    if (value === null) return undefined;
+    if (value === null || value === undefined) return undefined;
     if (typeof value !== "object" || Array.isArray(value)) {
         return refuse(
-            declaration,
+            site,
             "getCustomCode returns null or a record keyed by the pin's " +
                 "injection points.",
         );
@@ -1667,7 +1699,7 @@ function foldCustomCode(
     for (const [point, text] of Object.entries(value)) {
         if (!accepted.has(point)) {
             refuse(
-                declaration,
+                site,
                 `${point} is not an injection point the pin maps onto a ` +
                     `template slot; it accepts ${[...accepted]
                         .sort()
@@ -1676,11 +1708,212 @@ function foldCustomCode(
         }
         if (typeof text !== "string") {
             refuse(
-                declaration,
+                site,
                 `getCustomCode maps ${point} to ${typeof text}, not WGSL text.`,
             );
         }
         code[point] = text;
     }
     return Object.keys(code).length > 0 ? code : undefined;
+}
+
+function foldCustomCode(
+    fold: MaterialPluginFold,
+    declaration: ts.FunctionLikeDeclaration,
+    shaderType: "fragment" | "vertex",
+    accepted: ReadonlySet<string>,
+): Readonly<Record<string, string>> | undefined {
+    const value = fold.runCustomCode(declaration, shaderType);
+    if (value === null) return undefined;
+    return validateCustomCodeResult(value, declaration, accepted);
+}
+
+/**
+ * Validates MaterialPlugin objects returned by an executed generation-time
+ * installer or factory run and lowers them into `FoldedMaterialPlugins` using
+ * the same pinned contract validators as static AST folding.
+ */
+export function foldExecutedMaterialPlugins(
+    plugins: readonly unknown[],
+    site: ts.Node,
+    family: MaterialPluginFamily,
+): FoldedMaterialPlugins {
+    if (plugins.length === 0) {
+        refuse(
+            site,
+            "material.plugins is empty, which composes nothing and still " +
+                "takes a signature index upstream; drop the assignment.",
+        );
+    }
+    const pinned = pinnedPluginContract();
+    const builtins = standardBuiltinBindingNames();
+    const declared = new Map<string, string>();
+    const manifests: MaterialPluginManifest[] = [];
+    const writesUniforms: boolean[] = [];
+    for (const raw of plugins) {
+        if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+            refuse(
+                site,
+                "An executed MaterialPlugin factory must return plain plugin objects.",
+            );
+        }
+        const record = raw as Record<string, unknown>;
+        for (const key of Object.keys(record)) {
+            const refusal = refusedMembers[key];
+            if (refusal !== undefined) {
+                refuse(
+                    site,
+                    `MaterialPlugin.${key} ${refusal}, and no corpus scene reaches it.`,
+                );
+            }
+        }
+        if (typeof record.name !== "string" || record.name.length === 0) {
+            refuse(site, "An executed MaterialPlugin requires a string name.");
+        }
+        const name = record.name;
+        let priority: number | undefined;
+        if (record.priority !== undefined) {
+            if (
+                typeof record.priority !== "number" ||
+                !Number.isFinite(record.priority)
+            ) {
+                refuse(
+                    site,
+                    "MaterialPlugin.priority must be a finite number.",
+                );
+            }
+            priority = record.priority;
+        }
+        if (typeof record.getCustomCode !== "function") {
+            refuse(
+                site,
+                `MaterialPlugin "${name}" requires getCustomCode to compose WGSL.`,
+            );
+        }
+        const fragment = validateCustomCodeResult(
+            (record.getCustomCode as (stage: string) => unknown)("fragment"),
+            site,
+            pinned.fragmentPoints,
+        );
+        const vertex = validateCustomCodeResult(
+            (record.getCustomCode as (stage: string) => unknown)("vertex"),
+            site,
+            pinned.vertexPoints,
+        );
+        if (!fragment && !vertex) {
+            refuse(
+                site,
+                `MaterialPlugin "${name}" returns no custom code for either shader type.`,
+            );
+        }
+        let samplers: readonly MaterialPluginSamplerManifest[] | undefined;
+        if (typeof record.getSamplers === "function") {
+            const rawSamplers = (record.getSamplers as () => unknown)();
+            if (!Array.isArray(rawSamplers)) {
+                refuse(
+                    site,
+                    `MaterialPlugin "${name}"'s getSamplers must return an array.`,
+                );
+            }
+            samplers = rawSamplers.map((item) => {
+                if (
+                    typeof item !== "object" ||
+                    item === null ||
+                    Array.isArray(item)
+                ) {
+                    refuse(
+                        site,
+                        "A PluginSamplerDecl is a plain object of WGSL names.",
+                    );
+                }
+                const s = item as Record<string, unknown>;
+                const visibility =
+                    s.visibility === "vertex" ||
+                    s.visibility === "fragment" ||
+                    s.visibility === "vertex-fragment"
+                        ? s.visibility
+                        : s.visibility === undefined
+                          ? undefined
+                          : refuse(
+                                site,
+                                "Unrepresented plugin sampler visibility.",
+                            );
+                return validateSamplerManifest(
+                    {
+                        ...(typeof s.texture === "string"
+                            ? { texture: s.texture }
+                            : {}),
+                        ...(typeof s.sampler === "string"
+                            ? { sampler: s.sampler }
+                            : {}),
+                        ...(typeof s.textureType === "string"
+                            ? { textureType: s.textureType }
+                            : {}),
+                        ...(typeof s.samplerType === "string"
+                            ? { samplerType: s.samplerType }
+                            : {}),
+                        ...(visibility !== undefined ? { visibility } : {}),
+                        ...(typeof s.depthTexture === "boolean"
+                            ? { depthTexture: s.depthTexture }
+                            : {}),
+                    },
+                    site,
+                    name,
+                    family,
+                    declared,
+                    pinned,
+                    builtins,
+                );
+            });
+            if (samplers.length > 0) {
+                if (typeof record.bindTextures !== "function") {
+                    refuse(
+                        site,
+                        `MaterialPlugin "${name}" declares samplers with no bindTextures.`,
+                    );
+                }
+                const boundOut: unknown[] = [];
+                (record.bindTextures as (out: unknown[]) => void)(boundOut);
+                if (boundOut.length !== samplers.length) {
+                    refuse(
+                        site,
+                        `MaterialPlugin "${name}" binds ${boundOut.length} textures for ${samplers.length} samplers.`,
+                    );
+                }
+            }
+        }
+        let defines:
+            Readonly<Record<string, string | number | boolean>> | undefined;
+        if (record.defines !== undefined) {
+            if (
+                typeof record.defines !== "object" ||
+                record.defines === null ||
+                Array.isArray(record.defines)
+            ) {
+                refuse(site, "Plugin defines require a plain record.");
+            }
+            const entries: [string, string | number | boolean][] = [];
+            for (const [k, v] of Object.entries(record.defines)) {
+                if (
+                    typeof v !== "boolean" &&
+                    typeof v !== "number" &&
+                    typeof v !== "string"
+                ) {
+                    refuse(site, `Plugin define ${k} must be constant.`);
+                }
+                entries.push([k, v]);
+            }
+            defines = Object.fromEntries(entries);
+        }
+        manifests.push({
+            name,
+            ...(priority !== undefined ? { priority } : {}),
+            ...(fragment ? { fragment } : {}),
+            ...(vertex ? { vertex } : {}),
+            ...(samplers && samplers.length > 0 ? { samplers } : {}),
+            ...(defines ? { defines } : {}),
+        });
+        writesUniforms.push(typeof record.writeUbo === "function");
+    }
+    return { manifests, writesUniforms };
 }

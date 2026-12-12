@@ -207,7 +207,12 @@ async function basisuImageColorSpaces(
     assetName: string,
     document: JsonRecord,
 ): Promise<{
-    colorSpaces: Map<number, boolean>;
+    colorSpaces: Map<number, { linear: boolean; srgb: boolean }>;
+    srgbSlots: {
+        material: number;
+        path: readonly string[];
+        image: number;
+    }[];
     uncomposedTransforms: { material: number; path: readonly string[] }[];
 }> {
     const textures = asRecords(document.textures);
@@ -217,13 +222,18 @@ async function basisuImageColorSpaces(
         asIndex(
             asObject(asObject(texture?.extensions)?.[BASISU_EXTENSION])?.source,
         );
-    const srgbByImage = new Map<number, boolean>();
+    const colorSpaces = new Map<number, { linear: boolean; srgb: boolean }>();
+    const srgbSlots: {
+        material: number;
+        path: readonly string[];
+        image: number;
+    }[] = [];
     const uncomposedTransforms: {
         material: number;
         path: readonly string[];
     }[] = [];
     if (!textures.some((texture) => basisuSource(texture) !== undefined)) {
-        return { colorSpaces: srgbByImage, uncomposedTransforms };
+        return { colorSpaces, srgbSlots, uncomposedTransforms };
     }
     const images = asRecords(document.images);
     const markers = new DataView(
@@ -266,7 +276,8 @@ async function basisuImageColorSpaces(
         }
         for (const { path, info } of stripped) {
             const slot = path.at(-1) ?? "";
-            reachedTextures.add(asIndex(info.index) ?? -1);
+            const texIndex = asIndex(info.index);
+            reachedTextures.add(texIndex ?? -1);
             if (asObject(info.extensions)?.[TEXTURE_TRANSFORM_EXTENSION])
                 uncomposedTransforms.push({ material: index, path });
             // A texCoord the pin forwards is one its fragment carries under
@@ -290,18 +301,32 @@ async function basisuImageColorSpaces(
                         "overrides rather than reading.",
                 );
             }
+            const img =
+                texIndex !== undefined
+                    ? basisuSource(textures[texIndex])
+                    : undefined;
+            const outToken =
+                asObject(out?.[slot]) ??
+                (slot === "metallicRoughnessTexture" ||
+                slot === "occlusionTexture"
+                    ? asObject(out?.ormTexture)
+                    : undefined);
+            if (
+                img !== undefined &&
+                outToken?.image === img &&
+                outToken.sRGB === true
+            ) {
+                srgbSlots.push({ material: index, path, image: img });
+            }
         }
         for (const { image, srgb } of observation.uploads) {
-            const existing = srgbByImage.get(image);
-            if (existing !== undefined && existing !== srgb) {
-                throw new Error(
-                    `glTF ${assetName} reaches ${BASISU_EXTENSION} image ` +
-                        `${image} at both colour spaces, which the pinned ` +
-                        "loader transcodes twice under its `index:sRGB` " +
-                        "cache key.",
-                );
-            }
-            srgbByImage.set(image, srgb);
+            const entry = colorSpaces.get(image) ?? {
+                linear: false,
+                srgb: false,
+            };
+            if (srgb) entry.srgb = true;
+            else entry.linear = true;
+            colorSpaces.set(image, entry);
         }
     }
     textures.forEach((texture, index) => {
@@ -316,7 +341,7 @@ async function basisuImageColorSpaces(
             );
         }
     });
-    return { colorSpaces: srgbByImage, uncomposedTransforms };
+    return { colorSpaces, srgbSlots, uncomposedTransforms };
 }
 
 /**
@@ -670,12 +695,19 @@ export async function packageGltf(
 
     // Resolve KHR_texture_basisu to the pinned transcode and mip list.
     // Select colour spaces before replacing the embedded images.
-    const { colorSpaces: basisuColorSpaces, uncomposedTransforms } =
-        await basisuImageColorSpaces(source, document);
+    const {
+        colorSpaces: basisuColorSpaces,
+        srgbSlots: basisuSrgbSlots,
+        uncomposedTransforms,
+    } = await basisuImageColorSpaces(source, document);
     const transcodedSamplers = new Map<number, number>();
+    const dualSrgbImages = new Map<number, number>();
     const embeddedLength = binaryLength;
     let embeddedBytes: Buffer | undefined;
-    for (const [imageIndex, image] of asRecords(document.images).entries()) {
+    const images = asRecords(document.images);
+    const initialImageCount = images.length;
+    for (let imageIndex = 0; imageIndex < initialImageCount; imageIndex++) {
+        const image = images[imageIndex]!;
         const uri = typeof image.uri === "string" ? image.uri : undefined;
         let bytes: Uint8Array;
         let mimeType: string;
@@ -718,41 +750,73 @@ export async function packageGltf(
             mimeType = KTX2_MIME;
         }
         if (mimeType === KTX2_MIME) {
-            const srgb = basisuColorSpaces.get(imageIndex);
-            if (srgb === undefined) {
-                throw new Error(
-                    `glTF ${source} carries KTX2 image ${imageIndex} that ` +
-                        `no ${BASISU_EXTENSION} texture names.`,
+            const cs = basisuColorSpaces.get(imageIndex);
+            if (cs === undefined) {
+                const referenced = asRecords(document.textures).some(
+                    (texture) => asIndex(texture.source) === imageIndex,
                 );
+                if (!referenced) {
+                    if (uri === undefined) continue;
+                } else {
+                    throw new Error(
+                        `glTF ${source} carries KTX2 image ${imageIndex} that ` +
+                            `no ${BASISU_EXTENSION} texture names.`,
+                    );
+                }
             }
-            const { transcodeKtx2Texture, writeKtx1 } =
-                await import("./basis-transcode.js");
-            const { compressedTextureLowerer } =
-                await import("./compiler/compressed-texture.js");
-            const lowerer = compressedTextureLowerer();
-            const transcoded = await transcodeKtx2Texture(
-                uri ?? `${source}#image-${imageIndex}`,
-                bytes,
-                await decoders.ktx2?.(),
-            );
-            bytes = await packageKtx1(
-                writeKtx1(
-                    transcoded,
-                    lowerer.magicBytes(),
-                    lowerer.glInternalFormat(
-                        srgb
-                            ? lowerer.srgbGpuFormat(transcoded.gpuFormat)
-                            : transcoded.gpuFormat,
-                    ),
-                    lowerer.headerLayout(),
-                    lowerer.blockSize(transcoded.gpuFormat),
-                ),
-            );
-            mimeType = KTX_MIME;
-            transcodedSamplers.set(
-                imageIndex,
-                await ktx2SamplerIndex(document, transcoded.mips.length),
-            );
+            if (cs !== undefined) {
+                const { transcodeKtx2Texture, writeKtx1 } =
+                    await import("./basis-transcode.js");
+                const { compressedTextureLowerer } =
+                    await import("./compiler/compressed-texture.js");
+                const lowerer = compressedTextureLowerer();
+                const transcoded = await transcodeKtx2Texture(
+                    uri ?? `${source}#image-${imageIndex}`,
+                    bytes,
+                    await decoders.ktx2?.(),
+                );
+                const packForColorSpace = (asSrgb: boolean) =>
+                    packageKtx1(
+                        writeKtx1(
+                            transcoded,
+                            lowerer.magicBytes(),
+                            lowerer.glInternalFormat(
+                                asSrgb
+                                    ? lowerer.srgbGpuFormat(
+                                          transcoded.gpuFormat,
+                                      )
+                                    : transcoded.gpuFormat,
+                            ),
+                            lowerer.headerLayout(),
+                            lowerer.blockSize(transcoded.gpuFormat),
+                        ),
+                    );
+                // When an image is reached at both colour spaces, store the
+                // linear view at `imageIndex` and append a companion sRGB view
+                // from the same transcode, matching the pinned loader's
+                // `index:sRGB` cache key.
+                bytes = await packForColorSpace(cs.srgb && !cs.linear);
+                mimeType = KTX_MIME;
+                transcodedSamplers.set(
+                    imageIndex,
+                    await ktx2SamplerIndex(document, transcoded.mips.length),
+                );
+                if (cs.linear && cs.srgb) {
+                    const srgbBytes = await packForColorSpace(true);
+                    const srgbOffset = append(srgbBytes);
+                    bufferViews.push({
+                        buffer: 0,
+                        byteOffset: srgbOffset,
+                        byteLength: srgbBytes.byteLength,
+                    });
+                    const srgbImageIndex = images.length;
+                    images.push({
+                        bufferView: bufferViews.length - 1,
+                        mimeType: KTX_MIME,
+                    });
+                    dualSrgbImages.set(imageIndex, srgbImageIndex);
+                }
+            }
         }
         const offset = append(bytes);
         bufferViews.push({
@@ -765,7 +829,8 @@ export async function packageGltf(
         delete image.uri;
     }
     if (basisuColorSpaces.size > 0) {
-        for (const texture of asRecords(document.textures)) {
+        const textures = asRecords(document.textures);
+        for (const texture of textures) {
             const extensions = asObject(texture.extensions);
             const basisu = asObject(extensions?.[BASISU_EXTENSION]);
             const image = asIndex(basisu?.source);
@@ -773,6 +838,27 @@ export async function packageGltf(
             texture.source = image;
             texture.sampler = transcodedSamplers.get(image);
             dropObjectExtension(texture, BASISU_EXTENSION);
+        }
+        if (dualSrgbImages.size > 0) {
+            const dualSrgbTextures = new Map<number, number>();
+            const materials = asRecords(document.materials);
+            for (const { material, path, image } of basisuSrgbSlots) {
+                const srgbImageIndex = dualSrgbImages.get(image);
+                if (srgbImageIndex === undefined) continue;
+                let srgbTexIndex = dualSrgbTextures.get(image);
+                if (srgbTexIndex === undefined) {
+                    srgbTexIndex = textures.length;
+                    textures.push({
+                        source: srgbImageIndex,
+                        sampler: transcodedSamplers.get(image),
+                    });
+                    dualSrgbTextures.set(image, srgbTexIndex);
+                }
+                const info = asObject(valueAt(materials[material], path));
+                if (info) info.index = srgbTexIndex;
+            }
+            document.images = images;
+            document.textures = textures;
         }
         // The same drop the geometry passes make, from the same home: a
         // document whose bytes no longer carry the extension must not go

@@ -66,6 +66,40 @@ int main() try {
                 assert(draw.width > 0 && draw.height > 0);
             }
         }
+        {
+            // CSS Filter Effects 1 §5.3.4: drop-shadow() takes a blur radius (sigma = radius / 2),
+            // whereas blur() takes sigma directly.
+            UiRenderComposite shadow_comp{};
+            shadow_comp.width = 100;
+            shadow_comp.height = 100;
+            UiFilter shadow_f{};
+            shadow_f.kind = UiFilterKind::DropShadow;
+            shadow_f.sigma = 6.0f;
+            shadow_comp.filters.push_back(shadow_f);
+
+            UiRenderComposite blur_comp{};
+            blur_comp.width = 100;
+            blur_comp.height = 100;
+            UiFilter blur_f{};
+            blur_f.kind = UiFilterKind::Blur;
+            blur_f.sigma = 3.0f;
+            blur_comp.filters.push_back(blur_f);
+
+            const auto shadow_plan = ui_filter_plan(shadow_comp);
+            const auto blur_plan = ui_filter_plan(blur_comp);
+            auto find_blur_pass = [](const UiFilterPlan& p) {
+                for (const auto& d : p.draws)
+                    if (d.uniforms.parameters[0] == 2)
+                        return d;
+                assert(false && "expected horizontal blur pass");
+                return UiFilterDraw{};
+            };
+            const auto sp = find_blur_pass(shadow_plan);
+            const auto bp = find_blur_pass(blur_plan);
+            assert(sp.width == bp.width && sp.height == bp.height);
+            assert(sp.uniforms.parameters[1] == bp.uniforms.parameters[1]);
+            assert(sp.uniforms.weights == bp.uniforms.weights);
+        }
         std::vector<std::uint32_t> order;
         for_each_ui_segment(
             frame,

@@ -438,6 +438,20 @@ public:
         : source(expression), width(viewport_width), height(viewport_height),
           root_font_size(root_font), percentages(layout_percentages) {}
     bool uses_root_font() const { return root_relative; }
+    double resolve_against(double reference) {
+        const auto value = atom();
+        const auto eval = [reference](const Linear& linear) {
+            return linear.percent / 100.0 * reference + linear.number;
+        };
+        double result = value.percentage ? eval(value.linear()) : value.number;
+        if (value.lower)
+            result = std::max(result, eval(*value.lower));
+        if (value.upper)
+            result = std::min(result, eval(*value.upper));
+        if (!std::isfinite(result))
+            refuse();
+        return result;
+    }
     std::pair<std::string, std::size_t> resolve() {
         const auto value = atom();
         const auto finite = [](const Linear& linear) {
@@ -503,7 +517,9 @@ inline std::string rml_css_length_math(std::string value, double width, double h
         // is one of the length its later projection lands in.
         const bool decorator = detail::css_decorator_property(property);
         const bool carried = detail::css_carried_property(property);
-        if (property == "clip-path" || function.find("var(") != std::string::npos ||
+        if (property == "clip-path" ||
+            (property == "transform-origin" && function.find('%') != std::string::npos) ||
+            function.find("var(") != std::string::npos ||
             (carried && !decorator && function.find('%') != std::string::npos))
             return end;
         // A decorator's own math sizes and places its layer box (RmlUi patch 0025); math inside its

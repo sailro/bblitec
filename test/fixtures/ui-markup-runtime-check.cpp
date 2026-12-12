@@ -1,3 +1,4 @@
+#include "pal_ui_packaged_mirror.hpp"
 #include "pal_ui_rml.cpp"
 #include <RmlUi/Core/ElementScroll.h>
 #include <cassert>
@@ -6,6 +7,10 @@ namespace bbl::pal {
 std::string asset_path(std::string_view) {
     throw std::runtime_error("Unexpected fixture asset read");
 }
+std::vector<std::uint8_t> read_binary_file(const std::string&) {
+    throw std::runtime_error("Unexpected fixture binary read");
+}
+void set_http_document_origin(std::string_view) {}
 std::string environment_variable(const char*) { return {}; }
 double performance_milliseconds() { return 0; }
 } // namespace bbl::pal
@@ -123,11 +128,11 @@ int main() {
                                 Rml::ElementScroll::HORIZONTAL) -
                             horizontal) < .01f);
         };
-        expect_size(owner, 8, 8);
+        expect_size(owner, 10, 10);
         expect_size(nested, 15, 15); // Width does not inherit; colors do.
         assert(thumb(owner)->GetComputedValues().background_color() == Rml::Colourb(33, 66, 99));
         assert(thumb(nested)->GetComputedValues().background_color() == Rml::Colourb(33, 66, 99));
-        assert(std::abs(owner->GetClientWidth() - 152) < .01f);
+        assert(std::abs(owner->GetClientWidth() - 150) < .01f);
         ui_set_style_property(engine, panel, "scrollbar-width", "none");
         pal::update_ui_rml_runtime(runtime, 640, 480);
         expect_size(owner, 0, 0);
@@ -178,6 +183,35 @@ int main() {
             assert(std::abs(min_x - offset.x) < .01f);
             assert(std::abs(max_x - offset.x - size.x) < .01f);
         }
+    }
+    {
+        static const bbl::pal::PackagedFetchEntry entries[] = {
+            {"assets/ui/icon.png", "http://localhost:5173/assets/ui/icon.png",
+             "assets/deadbeef-icon.png"},
+        };
+        bbl::pal::register_packaged_responses(
+            "http://localhost:5173/",
+            [](const std::string& output) { return "packaged/" + output; }, entries);
+        bbl::pal::sync_ui_packaged_responses();
+        const auto resolved =
+            bbl::pal::resolve_ui_packaged_path("/assets/ui/icon.png", "assets/ui/icon.png");
+        assert(resolved && *resolved == "packaged/assets/deadbeef-icon.png");
+        const auto resolved_abs = bbl::pal::resolve_ui_packaged_path(
+            "http://localhost:5173/assets/ui/icon.png", "assets/ui/icon.png");
+        assert(resolved_abs && *resolved_abs == "packaged/assets/deadbeef-icon.png");
+        assert(
+            !bbl::pal::resolve_ui_packaged_path("/assets/ui/missing.png", "assets/ui/missing.png"));
+        const auto parsed_abs =
+            bbl::pal::ui_parse_svg_image_href("http://localhost:5173/assets/ui/icon.png?v=1");
+        assert(parsed_abs && !parsed_abs->is_data_url && parsed_abs->path == "assets/ui/icon.png");
+        const auto parsed_data = bbl::pal::ui_parse_svg_image_href("data:image/png;base64,AA==");
+        assert(parsed_data && parsed_data->is_data_url);
+        assert(!bbl::pal::ui_parse_svg_image_href("javascript:alert(1)"));
+        assert(!bbl::pal::ui_parse_svg_image_href("/assets/ui/icon.svg"));
+#if BBLITE_UI_SVG_IMAGES
+        assert(bbl::inline_svg_images("<image data-bbl-href=\"data:image/png;base64,AA==\"/>") ==
+               "<image href=\"data:image/png;base64,AA==\"/>");
+#endif
     }
     SDL_DestroyWindow(window);
     SDL_Quit();

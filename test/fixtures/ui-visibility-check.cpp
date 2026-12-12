@@ -98,6 +98,30 @@ int main() try {
         fixture_time += 1;
         update();
         check(fade->IsVisible(), "zero-duration visibility restoration");
+
+        // HTML focus fixup rule: a focused descendant inside a container that transitions to
+        // visibility:hidden loses focus once the delayed visibility transition completes.
+        const auto modal_btn = ui_create_element(engine, "button");
+        ui_set_text(engine, modal_btn, "Close");
+        ui_append_child(engine, delayed, modal_btn);
+        update();
+        ui_focus(engine, modal_btn, false);
+        update();
+        check(ui_active_element(engine) == modal_btn, "visible button holds focus");
+        ui_set_attribute(engine, delayed, "class", "fade-closed");
+        update();
+        fixture_time += 100;
+        update();
+        check(ui_active_element(engine) == modal_btn,
+              "button keeps focus while visibility transition is still delayed");
+        fixture_time += 110;
+        update();
+        check(!fade->IsVisible(), "container transitions to hidden after delay");
+        check(ui_active_element(engine).value == invalid_handle,
+              "focused descendant clears focus when ancestor transitions to visibility:hidden");
+        check(runtime.context->GetFocusElement() !=
+                  runtime.projected_elements.at(modal_btn.value).element,
+              "RmlUi focus also clears when element becomes hidden");
     }
     SDL_DestroyWindow(window);
     SDL_Quit();

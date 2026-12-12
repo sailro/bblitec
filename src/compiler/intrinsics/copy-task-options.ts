@@ -7,7 +7,6 @@
 // (`TaskSpellings`).
 import ts from "typescript";
 import { stringLiteral } from "../../cpp-literals.js";
-import { knownCondition } from "../values/model.js";
 import {
     type TaskDescriptor,
     type TaskSpellings,
@@ -45,11 +44,15 @@ export function decideCopyTask(descriptor: TaskDescriptor): DecidedCopyTask {
                 "Reached copy tasks support name, sourceTexture, targetTexture, resolveTexture, viewport, and ownsTargetTexture.",
             );
     const named = descriptor.property("name");
-    const name = named ? descriptor.knownString("name") : "copy-task";
-    // A name computed from what each path folds differently (a loop's
-    // element) is spelled from its run-time value; the manifest records
-    // what generation folds on each path.
-    const computed = named !== undefined && !ts.isStringLiteralLike(named);
+    let name = "copy-task";
+    let computed = false;
+    if (named) {
+        const gen = descriptor.generationString
+            ? descriptor.generationString("name")
+            : descriptor.knownString("name");
+        name = gen ?? "copy-task";
+        computed = gen === undefined || !ts.isStringLiteralLike(named);
+    }
     if (!descriptor.property("sourceTexture"))
         descriptor.fail(
             descriptor.site,
@@ -69,24 +72,19 @@ export function decideCopyTask(descriptor: TaskDescriptor): DecidedCopyTask {
         computedName: computed,
         hasViewport,
         owning,
-        cpp: (spellings, engine) => {
+        cpp: (spellings) => {
             const viewport = hasViewport
                 ? `bbl::NormalizedViewport{${["x", "y", "width", "height"]
                       .map((field) => spellings.number("viewport", field))
                       .join(", ")}}`
                 : "bbl::NormalizedViewport{}";
-            const options =
+            return (
                 `bbl::CopyTaskOptions{${computed ? spellings.string("name", name) : stringLiteral(name)}, ` +
                 `${spellings.texture("sourceTexture", "copied")}, ` +
                 `${spellings.target("targetTexture")}, ` +
                 `${spellings.target("resolveTexture")}, ` +
-                `${hasViewport ? "true" : "false"}, ${viewport}}`;
-            const owns = owning
-                ? spellings.condition("ownsTargetTexture")
-                : undefined;
-            return owns !== undefined && knownCondition(owns) !== false
-                ? `bbl::copy_task_owning_target(${engine}, ${options}, ${owns})`
-                : options;
+                `${hasViewport ? "true" : "false"}, ${viewport}}`
+            );
         },
     };
 }

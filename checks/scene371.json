@@ -1,7 +1,6 @@
 {
   "scene": "scene371",
-  "notes": "Volumetric fog matrix: verifies golden parity at seekTime=0 and backend agreement across SDL_GPU and Dawn. gpuDebug is false because SDL_gpu.c:1275 rejects GRAPHICS_STORAGE_READ on MSAA depth textures in debug mode.",
-  "gpuDebug": false,
+  "notes": "Volumetric fog matrix: verifies golden parity at seekTime=0 and backend agreement across SDL_GPU and Dawn.",
   "capture": false,
   "phases": [
     { "id": "baseline", "frame": 48 }

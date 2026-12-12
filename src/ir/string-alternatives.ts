@@ -6,9 +6,11 @@
  */
 import {
     generationValue,
+    knownMethodCall,
     literalOf,
     localInitializer,
     passedArguments,
+    regExpOf,
     unchangedLocal,
     unview,
     unwrittenField,
@@ -17,7 +19,7 @@ import {
 } from "./engine.js";
 import type { IrExpression, IrFunction, IrLocal, IrProgram } from "./model.js";
 import { CompileError } from "../compiler/compile-error.js";
-import { walkFunction } from "./walk.js";
+import { walker, walkFunction } from "./walk.js";
 
 /** The array methods that read a list and leave it as it is. */
 const READING_ARRAY_METHODS: ReadonlySet<string> = new Set([
@@ -43,7 +45,14 @@ export function stringAlternatives(
         expression: IrExpression,
         values?: readonly GenerationValue[],
     ) => unknown,
+    limit: number = STRING_ALTERNATIVE_LIMIT,
 ): (expression: IrExpression) => readonly string[] | undefined {
+    const union = (sets: readonly (readonly string[] | undefined)[]) =>
+        boundedUnion(sets, limit);
+    const combinations = (lists: readonly (readonly GenerationValue[])[]) =>
+        boundedCombinations(lists, limit);
+    const product = (sets: readonly (readonly string[] | undefined)[]) =>
+        boundedProduct(sets, limit);
     /** A closed builder's result, where its run is possible; undefined otherwise. */
     const built = (
         expression: IrExpression,
@@ -320,6 +329,68 @@ export function stringAlternatives(
         }
         const known = generationValue(value);
         if (typeof known === "string") return [known];
+        // Correlated parameters of one function inside a template/concat:
+        // evaluate per call site rather than taking their Cartesian product
+        // (avoids unreachable cross-site pairs such as invalid asset URLs).
+        if (
+            value.kind === "template" ||
+            (value.kind === "binary" && value.operator === "+")
+        ) {
+            const paramLists = new Map<IrLocal, readonly IrExpression[]>();
+            let sharedFn: IrFunction | undefined;
+            let correlated = true;
+            walker((node) => {
+                if (!correlated || node.kind !== "local") return;
+                const local = node.local;
+                if (
+                    bound.has(local) ||
+                    reading.has(local) ||
+                    !parameters.has(local) ||
+                    paramLists.has(local)
+                )
+                    return;
+                const passed = passedArguments(local);
+                const written = writes.has(local) ? writes.get(local) : [];
+                if (!passed || !written || written.length > 0) return;
+                if (passed.length === 0) return;
+                if (sharedFn && local.function !== sharedFn) {
+                    correlated = false;
+                    return;
+                }
+                sharedFn = local.function;
+                paramLists.set(local, passed);
+            }).expression(value);
+            if (correlated && paramLists.size >= 2) {
+                const counts = [...paramLists.values()].map(
+                    (list) => list.length,
+                );
+                const siteCount = counts[0]!;
+                if (counts.every((n) => n === siteCount)) {
+                    const siteResults: (readonly string[] | undefined)[] = [];
+                    for (let site = 0; site < siteCount; site++) {
+                        const siteBound = new Map(bound);
+                        let siteOk = true;
+                        for (const [param, args] of paramLists) {
+                            reading.add(param);
+                            const alts = strings(args[site]!, new Map());
+                            reading.delete(param);
+                            if (!alts) {
+                                siteOk = false;
+                                break;
+                            }
+                            siteBound.set(param, alts);
+                        }
+                        if (!siteOk) {
+                            siteResults.push(undefined);
+                            break;
+                        }
+                        siteResults.push(strings(value, siteBound));
+                    }
+                    const combined = union(siteResults);
+                    if (combined) return combined;
+                }
+            }
+        }
         switch (value.kind) {
             case "binary":
                 return value.operator === "+"
@@ -338,7 +409,8 @@ export function stringAlternatives(
                     }),
                 );
             case "logical": {
-                if (value.operator !== "??") return undefined;
+                if (value.operator !== "??" && value.operator !== "||")
+                    return undefined;
                 const rawLeft = unview(value.left);
                 const left =
                     rawLeft.kind === "optional-chain"
@@ -372,10 +444,48 @@ export function stringAlternatives(
                                 ).value === null)
                           ? left.then
                           : left;
-                return union([
-                    strings(leftNonNull, bound),
-                    strings(value.right, bound),
-                ]);
+                const leftStrings = ((): readonly string[] | undefined => {
+                    const direct = strings(leftNonNull, bound);
+                    if (direct) return direct;
+                    const read = unview(leftNonNull);
+                    if (
+                        read.kind === "constant" &&
+                        (read.value === undefined || read.value === null)
+                    )
+                        return [];
+                    if (read.kind === "property") {
+                        const each = records(
+                            read.object,
+                            bound,
+                            unwrittenField(program, read.name),
+                        );
+                        if (each) {
+                            return union(
+                                each.map((record) => {
+                                    if (record.kind === "object") {
+                                        const index =
+                                            record.layout.fields.findIndex(
+                                                (f) => f.name === read.name,
+                                            );
+                                        if (index < 0) return [];
+                                        const field = record.fields[index]!;
+                                        const fVal = unview(field);
+                                        if (
+                                            fVal.kind === "constant" &&
+                                            (fVal.value === undefined ||
+                                                fVal.value === null)
+                                        )
+                                            return [];
+                                        return strings(field, bound);
+                                    }
+                                    return undefined;
+                                }),
+                            );
+                        }
+                    }
+                    return undefined;
+                })();
+                return union([leftStrings, strings(value.right, bound)]);
             }
             case "conditional":
                 return union([
@@ -485,6 +595,41 @@ export function stringAlternatives(
                 );
             }
             case "call": {
+                // Pure String.prototype methods (e.g. `.replace(/^\/+/, "")`,
+                // `.trim()`, `.toLowerCase()`) applied across receiver alternatives.
+                if (
+                    value.callee.kind === "intrinsic" &&
+                    value.callee.name.startsWith("String.prototype.") &&
+                    value.callee.receiver &&
+                    !value.arguments.some((argument) => argument.spread)
+                ) {
+                    const method = value.callee.name.slice(
+                        "String.prototype.".length,
+                    );
+                    const receivers = strings(value.callee.receiver, bound);
+                    if (receivers) {
+                        const argValues = value.arguments.map((arg) =>
+                            generationValue(arg.value),
+                        );
+                        const first =
+                            value.arguments[0] &&
+                            unview(value.arguments[0].value);
+                        const pattern =
+                            first?.kind === "regexp"
+                                ? regExpOf(first)
+                                : undefined;
+                        const mapped = receivers.map((text) =>
+                            knownMethodCall(text, method, argValues, pattern),
+                        );
+                        if (
+                            mapped.every(
+                                (item): item is string =>
+                                    typeof item === "string",
+                            )
+                        )
+                            return union([mapped]);
+                    }
+                }
                 // An array literal's join (`[...].join("")`): each element's
                 // strings in order, between the separator generation knows.
                 if (
@@ -620,6 +765,8 @@ export function stringAlternatives(
             )
                 return undefined;
             seen.add(read.local);
+            const init = localInitializer(read.local);
+            if (init) return literals(init);
             const each = passedArguments(read.local)?.map(literals);
             return each &&
                 each.length > 0 &&
@@ -809,29 +956,32 @@ type RecordLiteral = IrExpression &
     ({ kind: "object" } | { kind: "object-members" });
 
 /** Every string of the sets, each once; undefined where one is unknown or past the bound. */
-function union(
+function boundedUnion(
     sets: readonly (readonly string[] | undefined)[],
+    limit: number,
 ): readonly string[] | undefined {
     if (sets.some((set) => set === undefined)) return undefined;
     const all = [...new Set(sets.flatMap((set) => set ?? []))];
-    return all.length <= STRING_ALTERNATIVE_LIMIT ? all : undefined;
+    return all.length <= limit ? all : undefined;
 }
 
 /** Every choice of one value of each list, in order; undefined past the bound. */
-function combinations(
+function boundedCombinations(
     lists: readonly (readonly GenerationValue[])[],
+    limit: number,
 ): GenerationValue[][] | undefined {
     let all: GenerationValue[][] = [[]];
     for (const list of lists) {
         all = all.flatMap((head) => list.map((each) => [...head, each]));
-        if (all.length > STRING_ALTERNATIVE_LIMIT) return undefined;
+        if (all.length > limit) return undefined;
     }
     return all;
 }
 
 /** Every concatenation of one string of each set, in order, each once; undefined past the bound. */
-function product(
+function boundedProduct(
     sets: readonly (readonly string[] | undefined)[],
+    limit: number,
 ): readonly string[] | undefined {
     let all: readonly string[] = [""];
     for (const set of sets) {
@@ -839,7 +989,7 @@ function product(
         all = [
             ...new Set(all.flatMap((head) => set.map((tail) => head + tail))),
         ];
-        if (all.length > STRING_ALTERNATIVE_LIMIT) return undefined;
+        if (all.length > limit) return undefined;
     }
     return all;
 }

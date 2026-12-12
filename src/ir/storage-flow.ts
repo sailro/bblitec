@@ -1,7 +1,11 @@
 import ts from "typescript";
 import { isStaticMember } from "../compiler/class-members.js";
 import { site } from "./print.js";
-import { stringLiteralValues } from "../compiler/type-facts.js";
+import {
+    fixedTupleElements,
+    presentMembers,
+    stringLiteralValues,
+} from "../compiler/type-facts.js";
 import {
     classMethod,
     type IrArgument,
@@ -16,6 +20,7 @@ import {
     type IrProgram,
     type IrStatement,
     type IrStored,
+    isNullishConstant,
     unview,
 } from "./model.js";
 import { walker, walkFunction } from "./walk.js";
@@ -31,14 +36,21 @@ import {
     isArraySite,
     isDictionarySite,
     isFunction,
+    isJsonSite,
     isLayout,
     isMapSite,
+    isPromiseSite,
+    isSetSite,
     mapIteration,
+    matchesNarrowedType,
+    objectEntriesOf,
     representationOf,
     type Allocation,
     type ArraySite,
     type DictionarySite,
+    type JsonSite,
     type MapSite,
+    type PromiseSite,
     type SetSite,
     type TypedSite,
 } from "./storage-types.js";
@@ -106,13 +118,17 @@ function memo<K, V>(map: Map<K, V>, key: K, make: () => V): V {
  * native promise of what it returns, which each `await` of its call reads
  * (`IrStorage.settled`).
  */
-function awaitedOnlyFunctions(
+function nativeAsyncCandidates(
     program: IrProgram,
     checker: ts.TypeChecker,
-): ReadonlySet<IrFunction> {
+): {
+    readonly awaitedOnly: ReadonlySet<IrFunction>;
+    readonly nativeAsync: ReadonlySet<IrFunction>;
+} {
     const awaited = new Set<IrExpression>();
     const called: [IrExpression & { kind: "call" }, IrFunction][] = [];
-    const held = new Set<IrFunction>();
+    const closureHeld = new Set<IrFunction>();
+    const heldAsValue = new Set<IrFunction>();
     const returnsPromise = new Set<IrFunction>();
     const thenable = (type: ts.Type): boolean =>
         (type.isUnion() ? type.types : [type]).some(
@@ -178,24 +194,27 @@ function awaitedOnlyFunctions(
     for (const closure of closures) {
         const local = staticClosures.get(closure);
         if (!local || read.has(local) || classValues.has(statics.get(local)!))
-            held.add(closure.function);
+            closureHeld.add(closure.function);
     }
-    // A call no `await` takes holds its promise as a value.
-    for (const [call, fn] of called)
-        if (call.optional || !awaited.has(call)) held.add(fn);
-    return new Set(
-        program.functions.filter(
-            (fn) =>
-                fn.async &&
-                !fn.generator &&
-                !fn.owner &&
-                (ts.isFunctionDeclaration(fn.declaration) ||
-                    (ts.isMethodDeclaration(fn.declaration) &&
-                        isStaticMember(fn.declaration))) &&
-                !held.has(fn) &&
-                !returnsPromise.has(fn),
-        ),
+    // An optional call or a call no `await` takes directly.
+    for (const [call, fn] of called) {
+        if (call.optional) closureHeld.add(fn);
+        if (call.optional || !awaited.has(call)) heldAsValue.add(fn);
+    }
+    const eligible = (fn: IrFunction): boolean =>
+        fn.async &&
+        !fn.generator &&
+        !fn.owner &&
+        (ts.isFunctionDeclaration(fn.declaration) ||
+            (ts.isMethodDeclaration(fn.declaration) &&
+                isStaticMember(fn.declaration))) &&
+        !closureHeld.has(fn) &&
+        !returnsPromise.has(fn);
+    const nativeAsync = new Set(program.functions.filter(eligible));
+    const awaitedOnly = new Set(
+        [...nativeAsync].filter((fn) => !heldAsValue.has(fn)),
     );
+    return { awaitedOnly, nativeAsync };
 }
 
 /**
@@ -362,13 +381,7 @@ function lenientNumberReads(
             checker.getIndexInfoOfType(type, ts.IndexKind.String) === undefined
         );
     };
-    const absent = (value: IrExpression): boolean => {
-        const read = unview(value);
-        return (
-            read.kind === "constant" &&
-            (read.value === null || read.value === undefined)
-        );
-    };
+    const absent = isNullishConstant;
     const store = (local: IrLocal, value: IrExpression): void => {
         const known = stores.get(local);
         if (known) known.push(value);
@@ -484,6 +497,7 @@ function lenientNumberReads(
 /** The solved inclusion-based flow graph and whole-program pre-scans. */
 export interface StorageFlowResult {
     readonly awaitedOnly: ReadonlySet<IrFunction>;
+    readonly nativeAsync: ReadonlySet<IrFunction>;
     readonly entryLoops: ReadonlyMap<IrLocal, IrExpression>;
     readonly tested: ReadonlySet<object>;
     readonly numericOperands: ReadonlySet<IrExpression>;
@@ -496,6 +510,8 @@ export interface StorageFlowResult {
     readonly dictionarySites: ReadonlyMap<ts.Node, DictionarySite>;
     readonly setSites: ReadonlyMap<ts.Node, SetSite>;
     readonly mapSites: ReadonlyMap<ts.Node, MapSite>;
+    readonly jsonSites: ReadonlyMap<ts.Node, JsonSite>;
+    readonly promiseSites: ReadonlyMap<ts.Node, PromiseSite>;
     readonly slotStores: ReadonlyMap<
         FlowNode,
         readonly (IrExpression | undefined)[]
@@ -522,7 +538,10 @@ export function buildStorageFlow(
     program: IrProgram,
     checker: ts.TypeChecker,
 ): StorageFlowResult {
-    const awaitedOnly = awaitedOnlyFunctions(program, checker);
+    const { awaitedOnly, nativeAsync } = nativeAsyncCandidates(
+        program,
+        checker,
+    );
     const entryLoops = mapEntryLoops(program);
     /** What only a test reads (`testedValues`): it holds nothing together. */
     const tested = testedValues(program);
@@ -555,6 +574,23 @@ export function buildStorageFlow(
             node: at,
             element: new FlowNode(),
         }));
+    };
+    const taintedSlots = new Set<ArraySite>();
+    const tupleSlot = (site: ArraySite, index: number): FlowNode => {
+        if (!site.slots) site.slots = new Map();
+        let slot = site.slots.get(index);
+        if (!slot) {
+            slot = new FlowNode();
+            site.slots.set(index, slot);
+            if (taintedSlots.has(site)) flow(site.element, slot);
+        }
+        return slot;
+    };
+    const taintSlots = (site: ArraySite): void => {
+        if (taintedSlots.has(site)) return;
+        taintedSlots.add(site);
+        if (site.slots)
+            for (const slot of site.slots.values()) flow(site.element, slot);
     };
     /**
      * What each field slot is stored from: a value, or undefined for a
@@ -681,15 +717,34 @@ export function buildStorageFlow(
     };
     const setSites = new Map<ts.Node, SetSite>();
     const setSite = (at: ts.Node): SetSite => {
-        let found = setSites.get(at);
-        if (!found) setSites.set(at, (found = { kind: "set-site", node: at }));
-        return found;
+        return memo(setSites, at, () => ({
+            kind: "set-site",
+            node: at,
+            element: new FlowNode(),
+        }));
     };
     const mapSites = new Map<ts.Node, MapSite>();
-    const mapSite = (at: ts.Node): MapSite => {
+    const mapSite = (at: ts.Node, weak = false): MapSite => {
         return memo(mapSites, at, () => ({
             kind: "map-site",
             node: at,
+            element: new FlowNode(),
+            ...(weak ? { weak: true as const } : {}),
+        }));
+    };
+    const jsonSites = new Map<ts.Node, JsonSite>();
+    const jsonSite = (at: ts.Node): JsonSite => {
+        return memo(jsonSites, at, () => ({
+            kind: "json-site",
+            node: at,
+        }));
+    };
+    const promiseSites = new Map<ts.Node, PromiseSite>();
+    const promiseSite = (at: ts.Node, fn: IrFunction): PromiseSite => {
+        return memo(promiseSites, at, () => ({
+            kind: "promise-site",
+            node: at,
+            function: fn,
             element: new FlowNode(),
         }));
     };
@@ -717,17 +772,52 @@ export function buildStorageFlow(
         if (self) flow(self, receiver(fn));
     };
 
-    const argumentNodes = (args: readonly IrArgument[]): FlowNode[] =>
-        args.map((arg) => {
+    const argumentNodes = (args: readonly IrArgument[]): FlowNode[] => {
+        const result: FlowNode[] = [];
+        for (const arg of args) {
             const value = expression(arg.value);
-            if (!arg.spread) return value;
-            // A spread hands on its array's elements.
+            if (!arg.spread) {
+                result.push(value);
+                continue;
+            }
+            const fixed = fixedTupleElements(checker, arg.value.type);
+            if (fixed && fixed.length > 0) {
+                for (let index = 0; index < fixed.length; index++) {
+                    const lane = new FlowNode();
+                    rule(value, (allocation) => {
+                        if (isArraySite(allocation))
+                            flow(
+                                allocation.slots
+                                    ? tupleSlot(allocation, index)
+                                    : allocation.element,
+                                lane,
+                            );
+                    });
+                    result.push(lane);
+                }
+                continue;
+            }
+            // A spread hands on its array's, set's, or iterator's elements.
             const elements = new FlowNode();
+            const iter = mapIteration(arg.value);
+            if (iter && (iter.part === "values" || iter.part === "members"))
+                rule(node(iter.receiver), (allocation) => {
+                    if (
+                        (iter.part === "values" &&
+                            isMapSite(allocation) &&
+                            !allocation.weak) ||
+                        (iter.part === "members" && isSetSite(allocation))
+                    )
+                        flow(allocation.element, elements);
+                });
             rule(value, (allocation) => {
-                if (isArraySite(allocation)) flow(allocation.element, elements);
+                if (isArraySite(allocation) || isSetSite(allocation))
+                    flow(allocation.element, elements);
             });
-            return elements;
-        });
+            result.push(elements);
+        }
+        return result;
+    };
 
     /**
      * The node of a place's current value, and how to store into it;
@@ -785,11 +875,19 @@ export function buildStorageFlow(
                 const into = new FlowNode();
                 expression(target.index, fn);
                 const object = expression(target.object, fn);
+                const index = constantIndex(target.index);
                 rule(object, (allocation) => {
-                    if (
-                        isArraySite(allocation) ||
-                        isDictionarySite(allocation)
-                    ) {
+                    if (isArraySite(allocation)) {
+                        flow(into, allocation.element);
+                        if (index !== undefined && allocation.slots) {
+                            const slot = tupleSlot(allocation, index);
+                            flow(into, slot);
+                            flow(slot, into);
+                        } else {
+                            taintSlots(allocation);
+                            flow(allocation.element, into);
+                        }
+                    } else if (isDictionarySite(allocation)) {
                         flow(into, allocation.element);
                         flow(allocation.element, into);
                     }
@@ -840,7 +938,23 @@ export function buildStorageFlow(
             case "constant":
                 break;
             case "local":
-                flow(node(value.local), result);
+                if (
+                    value.type !== value.local.type &&
+                    presentMembers(value.local.type).length > 1 &&
+                    presentMembers(value.type).length > 0
+                )
+                    rule(node(value.local), (allocation) => {
+                        if (
+                            matchesNarrowedType(
+                                checker,
+                                allocation,
+                                value.type,
+                                fieldsOf,
+                            )
+                        )
+                            add(result, allocation);
+                    });
+                else flow(node(value.local), result);
                 break;
             case "this":
                 flow(receiver(fn), result);
@@ -852,6 +966,15 @@ export function buildStorageFlow(
                         flow(field(allocation, value.name), result);
                     else if (isDictionarySite(allocation))
                         flow(allocation.element, result);
+                    else if (
+                        isJsonSite(allocation) &&
+                        !(
+                            value.name === "length" &&
+                            representationOf(checker, value.type).kind ===
+                                "number"
+                        )
+                    )
+                        add(result, allocation);
                 });
                 break;
             }
@@ -866,9 +989,18 @@ export function buildStorageFlow(
                         : undefined;
                 const values = loop && entryValues.get(loop);
                 if (values) flow(values, result);
+                const index = constantIndex(value.index);
                 rule(object, (allocation) => {
-                    if (isArraySite(allocation) || isDictionarySite(allocation))
+                    if (isArraySite(allocation))
+                        flow(
+                            index !== undefined && allocation.slots
+                                ? tupleSlot(allocation, index)
+                                : allocation.element,
+                            result,
+                        );
+                    else if (isDictionarySite(allocation))
                         flow(allocation.element, result);
+                    else if (isJsonSite(allocation)) add(result, allocation);
                     // A computed key reads any of an object's fields.
                     else if (isLayout(allocation))
                         for (const name of fieldsOf(allocation))
@@ -907,10 +1039,40 @@ export function buildStorageFlow(
                     const site = arraySite(value.node);
                     add(result, site);
                     for (const arg of args) flow(arg, site.element);
-                } else if (value.name === "Set" && args.length <= 1)
-                    add(result, setSite(value.node));
-                else if (value.name === "Map" && args.length === 0)
+                } else if (value.name === "Set" && args.length <= 1) {
+                    const site = setSite(value.node);
+                    add(result, site);
+                    const source = value.arguments[0];
+                    if (source && !source.spread) {
+                        const iter = mapIteration(source.value);
+                        if (
+                            iter &&
+                            (iter.part === "values" || iter.part === "members")
+                        ) {
+                            rule(node(iter.receiver), (allocation) => {
+                                if (
+                                    (iter.part === "values" &&
+                                        isMapSite(allocation) &&
+                                        !allocation.weak) ||
+                                    (iter.part === "members" &&
+                                        isSetSite(allocation))
+                                )
+                                    flow(allocation.element, site.element);
+                            });
+                        } else if (args[0]) {
+                            rule(args[0], (allocation) => {
+                                if (
+                                    isArraySite(allocation) ||
+                                    isSetSite(allocation)
+                                )
+                                    flow(allocation.element, site.element);
+                            });
+                        }
+                    }
+                } else if (value.name === "Map" && args.length === 0)
                     add(result, mapSite(value.node));
+                else if (value.name === "WeakMap" && args.length === 0)
+                    add(result, mapSite(value.node, true));
                 else if (typedArrayClassElementCpp(value.name))
                     add(
                         result,
@@ -1052,8 +1214,18 @@ export function buildStorageFlow(
             case "array": {
                 const site = arraySite(value.node);
                 add(result, site);
-                for (const element of argumentNodes(value.elements))
-                    flow(element, site.element);
+                const hasSpread = value.elements.some((each) => each.spread);
+                const elements = argumentNodes(value.elements);
+                if (!hasSpread) {
+                    if (!site.slots) site.slots = new Map();
+                    elements.forEach((element, index) => {
+                        flow(element, tupleSlot(site, index));
+                        flow(element, site.element);
+                    });
+                } else {
+                    taintSlots(site);
+                    for (const element of elements) flow(element, site.element);
+                }
                 break;
             }
             case "closure":
@@ -1093,7 +1265,12 @@ export function buildStorageFlow(
                 for (const part of value.values) expression(part, fn);
                 break;
             case "await": {
-                flow(expression(value.value, fn), result);
+                const awaitedValue = expression(value.value, fn);
+                rule(awaitedValue, (allocation) => {
+                    if (isPromiseSite(allocation))
+                        flow(allocation.element, result);
+                    else add(result, allocation);
+                });
                 const awaited = unview(value.value);
                 if (
                     awaited.kind === "call" &&
@@ -1126,6 +1303,23 @@ export function buildStorageFlow(
     ): void {
         switch (target.kind) {
             case "function":
+                if (
+                    target.function.async &&
+                    nativeAsync.has(target.function) &&
+                    at.kind === "call" &&
+                    !at.optional
+                ) {
+                    const site = promiseSite(at.node, target.function);
+                    call(
+                        target.function,
+                        args,
+                        new FlowNode(),
+                        target.receiver && expression(target.receiver, fn),
+                    );
+                    flow(returned(target.function), site.element);
+                    add(result, site);
+                    return;
+                }
                 call(
                     target.function,
                     args,
@@ -1182,14 +1376,16 @@ export function buildStorageFlow(
                 const object = expression(target.receiver, fn);
                 rule(object, (allocation) => {
                     if (!isLayout(allocation)) return;
+                    const self = new FlowNode();
+                    add(self, allocation);
                     const found = classMethod(allocation.class, target.name);
                     if (found) {
-                        call(found, args, result, object);
+                        call(found, args, result, self);
                         return;
                     }
                     // A field holding a function, called as a method.
                     rule(field(allocation, target.name), (held) => {
-                        if (isFunction(held)) call(held, args, result, object);
+                        if (isFunction(held)) call(held, args, result, self);
                     });
                 });
                 return;
@@ -1256,6 +1452,21 @@ export function buildStorageFlow(
             add(result, typedSite(at.node, typed.element));
             return;
         }
+        if (
+            self &&
+            (name === "Array.prototype.push" ||
+                name === "Array.prototype.unshift" ||
+                name === "Array.prototype.fill" ||
+                name === "Array.prototype.splice" ||
+                name === "Array.prototype.reverse" ||
+                name === "Array.prototype.sort" ||
+                name === "Array.prototype.shift" ||
+                name === "Array.prototype.pop" ||
+                name === "Array.prototype.copyWithin")
+        )
+            rule(self, (allocation) => {
+                if (isArraySite(allocation)) taintSlots(allocation);
+            });
         switch (name) {
             case "Array.prototype.push":
             case "Array.prototype.unshift":
@@ -1263,9 +1474,25 @@ export function buildStorageFlow(
                     for (const arg of args) flow(arg, element);
                 });
                 return;
-            // `set.add(v)` returns the set.
+            // `set.add(v)` stores `v` and returns the set.
             case "Set.prototype.add":
+                if (self && args[0])
+                    rule(self, (allocation) => {
+                        if (isSetSite(allocation))
+                            flow(args[0]!, allocation.element);
+                    });
                 if (self) flow(self, result);
+                return;
+            case "Set.prototype.forEach":
+                if (self)
+                    rule(self, (allocation) => {
+                        if (isSetSite(allocation))
+                            callback(
+                                0,
+                                [allocation.element, allocation.element],
+                                new FlowNode(),
+                            );
+                    });
                 return;
             case "Array.prototype.fill":
                 elements((element) => {
@@ -1306,6 +1533,7 @@ export function buildStorageFlow(
                 return;
             }
             case "Map.prototype.set":
+            case "WeakMap.prototype.set":
                 values((element) => {
                     if (args[1]) flow(args[1], element);
                 });
@@ -1313,7 +1541,20 @@ export function buildStorageFlow(
                 if (self) flow(self, result);
                 return;
             case "Map.prototype.get":
+            case "WeakMap.prototype.get":
                 values((element) => flow(element, result));
+                return;
+            // An object's keys: an array of strings.
+            case "JSON.parse":
+                if (
+                    at.kind === "call" &&
+                    at.arguments.length === 1 &&
+                    !at.arguments[0]!.spread
+                )
+                    add(result, jsonSite(at.node));
+                return;
+            case "Object.keys":
+                add(result, arraySite(at.node));
                 return;
             // An object's values: an array of its fields' or entries'.
             case "Object.values": {
@@ -1434,17 +1675,41 @@ export function buildStorageFlow(
                     : undefined;
                 if (entries) entryValues.set(statement.iterable, entries);
                 rule(iterable, (allocation) => {
-                    if (isArraySite(allocation))
+                    if (isArraySite(allocation) || isSetSite(allocation))
                         flow(allocation.element, local);
-                    else if (entries && isMapSite(allocation))
+                    else if (isJsonSite(allocation)) add(local, allocation);
+                    else if (
+                        entries &&
+                        isMapSite(allocation) &&
+                        !allocation.weak
+                    )
                         flow(allocation.element, entries);
                 });
-                // A map's values (`mapIteration`); its keys are primitives.
+                // A map's values or a set's values/keys (`mapIteration`).
                 const iteration = mapIteration(statement.iterable);
-                if (iteration?.part === "values")
+                if (
+                    iteration?.part === "values" ||
+                    iteration?.part === "members"
+                )
                     rule(node(iteration.receiver), (allocation) => {
-                        if (isMapSite(allocation))
+                        if (
+                            (iteration.part === "values" &&
+                                isMapSite(allocation) &&
+                                !allocation.weak) ||
+                            (iteration.part === "members" &&
+                                isSetSite(allocation))
+                        )
                             flow(allocation.element, local);
+                    });
+                const entriesObject = entries
+                    ? objectEntriesOf(statement.iterable)
+                    : undefined;
+                if (entriesObject && entries)
+                    rule(node(entriesObject), (allocation) => {
+                        if (isDictionarySite(allocation))
+                            flow(allocation.element, entries);
+                        else if (isJsonSite(allocation))
+                            add(entries, allocation);
                     });
                 block(statement.body, fn);
                 return;
@@ -1529,6 +1794,7 @@ export function buildStorageFlow(
 
     return {
         awaitedOnly,
+        nativeAsync,
         entryLoops,
         tested,
         numericOperands,
@@ -1541,6 +1807,8 @@ export function buildStorageFlow(
         dictionarySites,
         setSites,
         mapSites,
+        jsonSites,
+        promiseSites,
         slotStores,
         reshaped,
         spreads,

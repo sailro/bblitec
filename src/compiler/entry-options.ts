@@ -19,6 +19,7 @@ export type EntryOptions = Pick<
     | "siteUrl"
     | "environment"
     | "publicDir"
+    | "mirrorPublicDir"
     | "publicUrl"
 >;
 
@@ -47,6 +48,7 @@ export function entryOptions(
         siteUrl: deploymentUrl(options).href,
         environment: deploymentEnvironment(options),
         ...(options.publicDir ? { publicDir: resolve(options.publicDir) } : {}),
+        ...(options.mirrorPublicDir ? { mirrorPublicDir: true } : {}),
         ...(options.publicUrl
             ? { publicUrl: deploymentPublicUrl(options.publicUrl) }
             : {}),

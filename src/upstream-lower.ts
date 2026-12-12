@@ -499,6 +499,8 @@ export interface UpstreamEmitOptions {
         /** The advanced pipeline's affine thin-instance arm. */
         thin?: string;
         detailed?: string;
+        /** The advanced pipeline's detailed thin-instance arm. */
+        detailedThin?: string;
         /** Per-mesh projection arms, each composed for basic and reached detailed picks. */
         deform?: readonly DeformPickingShader[];
         /** VAT projection arms: regular, then thin over a texture or storage. */
@@ -4128,6 +4130,20 @@ ${shadow.blurFragmentWgsl}`,
                     options.featureSites,
                 );
             }
+            const detailedThinPickingWgsl =
+                options.pickingShaders?.detailedThin;
+            if (
+                options.gpuInstancing &&
+                features.includes("picking:detailed") &&
+                detailedThinPickingWgsl === undefined
+            ) {
+                refuseGeneration(
+                    "picking:detailed",
+                    "A detailed picking scene with thin-instanced candidates " +
+                        "must arrive with the pin's composed detailed thin-instance module.",
+                    options.featureSites,
+                );
+            }
             const cloudPickingWgsl = options.pickingShaders?.cloud;
             const billboardPickingProvenance = context.provenance(
                 "src/picking/billboard-pick-pipeline.ts",
@@ -4172,6 +4188,19 @@ ${shadow.blurFragmentWgsl}`,
                         data:
                             `// ${detailedPickingProvenance}
 ` + detailedPickingWgsl,
+                        family: "picking",
+                    });
+                }
+                if (detailedThinPickingWgsl !== undefined) {
+                    composedShaders.push({
+                        output:
+                            `upstream/shaders/picking-thin-detailed.${stage}` +
+                            ".native.wgsl",
+                        data:
+                            `// ${context.provenance(
+                                "src/picking/picking-advanced-shader.ts",
+                                "pickingThinInstanceShaderSource",
+                            )}\n` + detailedThinPickingWgsl,
                         family: "picking",
                     });
                 }
@@ -4241,6 +4270,16 @@ ${shadow.blurFragmentWgsl}`,
                         )}\n${variant.module}`,
                         family: "picking",
                     });
+                    if (variant.detailedModule !== undefined) {
+                        composedShaders.push({
+                            output: `upstream/shaders/picking-vat-detailed-${index}.${stage}.native.wgsl`,
+                            data: `// ${context.provenance(
+                                "src/picking/vat-picking-pipeline.ts",
+                                "getVatPickingProjection",
+                            )}\n${variant.detailedModule}`,
+                            family: "picking",
+                        });
+                    }
                 }
             }
             // Each `discard` rule is a whole module per pipeline it
@@ -4257,7 +4296,9 @@ ${shadow.blurFragmentWgsl}`,
                     const wgsl = variant[pipeline];
                     if (wgsl === undefined) continue;
                     const [module, builder] =
-                        variant.advanced || pipeline === "thin"
+                        variant.advanced ||
+                        pipeline === "thin" ||
+                        pipeline === "thinDetailed"
                             ? [
                                   "src/picking/picking-advanced-shader.ts",
                                   "pickingShaderVariantSource",

@@ -492,6 +492,12 @@ void set_effect_texture(
         set_effect_texture(engine, effect, key, *solid);
         return;
     }
+#if BBLITE_SHADOWS_CSM
+    if (const auto* csm = stored_csm_receiver_texture(texture)) {
+        set_effect_csm_texture(engine, effect, key, *csm);
+        return;
+    }
+#endif
     const auto* pixels = std::get_if<PixelsTexture>(&texture);
     if (!pixels)
         throw std::runtime_error("Effect file-texture bindings are not represented.");

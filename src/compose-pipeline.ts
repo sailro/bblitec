@@ -63,6 +63,7 @@ import {
     pinnedSceneMeshFeatures,
     pinnedSceneMeshFeatureSets,
     pinnedReceiveShadowsBit,
+    pinnedStandardMeshFeatures,
     pinnedThinInstancesBit,
 } from "./pinned-mesh-features.js";
 import {
@@ -1391,6 +1392,16 @@ export async function composeScenePipeline({
                       receiveShadowsBit,
                   );
         const { babylonAssets } = assetJoin;
+        const standardSkeletonEnabled = result.manifest.features.includes(
+            "material:standard-skeleton",
+        );
+        const standardUnknownRenderableFeatures = result.manifest
+            .standardMaterialUnknownMesh
+            ? await pinnedStandardMeshFeatures(
+                  renderableMeshFeatures,
+                  standardSkeletonEnabled,
+              )
+            : undefined;
         const sceneStandardMaterials =
             result.manifest.sceneMaterialCount >
             result.manifest.scenePbrMaterials.length;
@@ -1404,9 +1415,7 @@ export async function composeScenePipeline({
             vertexColors: result.manifest.features.includes(
                 "material:standard-vertex-colors",
             ),
-            skeleton: result.manifest.features.includes(
-                "material:standard-skeleton",
-            ),
+            skeleton: standardSkeletonEnabled,
             vertexAlpha: result.manifest.features.includes("mesh:vertex-alpha"),
             noColorViews: result.manifest.features.includes(
                 "material:no-color-view",
@@ -1492,9 +1501,8 @@ export async function composeScenePipeline({
             sceneMeshFeatureValues: [
                 ...new Set(
                     expandRuntimeMeshFeatureSets(
-                        result.manifest.standardMaterialUnknownMesh
-                            ? renderableMeshFeatures
-                            : standardSceneMeshFeatures,
+                        standardUnknownRenderableFeatures ??
+                            standardSceneMeshFeatures,
                         dynamicReceiverBits,
                     ),
                 ),
@@ -1515,7 +1523,10 @@ export async function composeScenePipeline({
             // creation order, including a scene mesh created before a later
             // glTF load. Standard reads the same pinned mesh bits, so retain
             // that exact interleaving instead of rebuilding assets-first.
-            standardRenderableMeshFeatures = [...renderableMeshFeatures];
+            standardRenderableMeshFeatures = [
+                ...(standardUnknownRenderableFeatures ??
+                    renderableMeshFeatures),
+            ];
         } else {
             // `.babylon` records carry no composition-relevant bits. No
             // adopted `.babylon` scene interleaves a scene-code builder with

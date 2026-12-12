@@ -13,6 +13,7 @@ import { pinnedResourceKind, type ResourceKind } from "./handles.js";
 const pinnedHandleTypes: Record<string, HandleKind> = {
     AssetContainer: "asset",
     AudioEngine: "audio-engine",
+    AudioEngineMediaStream: "audio-engine-media-stream",
     AudioInputSource: "audio-source",
     StaticSound: "static-sound",
     AudioBus: "audio-bus",

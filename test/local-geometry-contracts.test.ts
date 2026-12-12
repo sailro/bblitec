@@ -44,7 +44,10 @@ test("geometry stays local: shader draws share one world record and a mesh uploa
         ${cppRecord(shared, "struct ShaderPacketSystemState")}
         }
         namespace bbl::upstream {
-        inline constexpr bool public_camera_matrix_caches = false;
+        #ifndef BBLITE_TEST_PUBLIC_CAMERA_CACHES
+        #define BBLITE_TEST_PUBLIC_CAMERA_CACHES 0
+        #endif
+        inline constexpr bool public_camera_matrix_caches = BBLITE_TEST_PUBLIC_CAMERA_CACHES != 0;
         ${cppRecord(plan.header, "enum class ShaderSystemMatrix")}
         ${cppRecord(plan.header, "struct ShaderSystemUniform")}
         ${cppRecord(plan.header, "struct ShaderVariantStageBlock")}
@@ -124,14 +127,21 @@ test("geometry stays local: shader draws share one world record and a mesh uploa
     // the shared one both backends instantiate; scene-topology-sync links
     // and runs it.
     const executable = join(output, "check.exe");
-    runNativeFixtureCompiler(tools, [
-        "/DBBLITE_HAS_PBR_RENDERER=1",
-        "/O2",
-        `/Fo:${output}/`,
-        `/Fe:${executable}`,
-        "/I",
-        output,
-        "test/fixtures/local-geometry-contracts-check.cpp",
-    ]);
-    assert.equal(execFileSync(executable, { encoding: "utf8" }), "");
+    for (const publicCaches of [0, 1]) {
+        const bin =
+            publicCaches === 0
+                ? executable
+                : join(output, "check-public-caches.exe");
+        runNativeFixtureCompiler(tools, [
+            "/DBBLITE_HAS_PBR_RENDERER=1",
+            `/DBBLITE_TEST_PUBLIC_CAMERA_CACHES=${publicCaches}`,
+            "/O2",
+            `/Fo:${output}/`,
+            `/Fe:${bin}`,
+            "/I",
+            output,
+            "test/fixtures/local-geometry-contracts-check.cpp",
+        ]);
+        assert.equal(execFileSync(bin, { encoding: "utf8" }), "");
+    }
 });

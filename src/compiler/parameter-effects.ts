@@ -11,7 +11,7 @@ import {
     type KeyPath,
     type Projection,
 } from "./projections.js";
-import { bindingIsOnlyCalledDirectly } from "./binding-rebinds.js";
+import { bindingIsOnlyCalledDirectly, isRebound } from "./binding-rebinds.js";
 import { forEachAnalysisNode, someAnalysisNode } from "./analysis-walk.js";
 import { engineBodies, isEngineDeclaration } from "./engine-bodies.js";
 import {
@@ -1366,12 +1366,34 @@ const writesNothingMemo = new PredicateMemo(true);
  * an engine or host function stays mutable), a construction, `Object.keys`
  * or a storing library method keeping them.
  */
+const PRIMITIVE_ONLY_FLAGS =
+    ts.TypeFlags.NumberLike |
+    ts.TypeFlags.StringLike |
+    ts.TypeFlags.BooleanLike |
+    ts.TypeFlags.BigIntLike |
+    ts.TypeFlags.Undefined |
+    ts.TypeFlags.Null |
+    ts.TypeFlags.Void;
+
+function isPrimitiveOnlyType(type: ts.Type): boolean {
+    if (type.isUnion())
+        return type.types.length > 0 && type.types.every(isPrimitiveOnlyType);
+    return (type.flags & PRIMITIVE_ONLY_FLAGS) !== 0;
+}
+
 export function parameterIsReadOnly(
     checker: ts.TypeChecker,
     fn: EffectFunction,
     binding: ts.Identifier,
 ): boolean {
     return writesNothingMemo.answer(checker, binding, () => {
+        // A strictly primitive parameter has no mutable object state; only
+        // rebinding changes its value, so skip the deep effect/engine-body walk.
+        if (isPrimitiveOnlyType(checker.getTypeAtLocation(binding))) {
+            const symbol = checker.getSymbolAtLocation(binding);
+            if (symbol)
+                return !isRebound(checker, [fn.getSourceFile()], symbol);
+        }
         const effects = parameterEffects(checker, fn, binding);
         return (
             effects.analyzable &&
@@ -1400,6 +1422,18 @@ export function parameterIsReadOnly(
  * and the argument names nothing the function declares and no invocation
  * context (`this`, `super`, `new.target`, `arguments`).
  */
+/** Pure function of the checked AST: memoized per `(checker, call, parameter, held)`. */
+const passedArgumentCache = new WeakMap<
+    ts.TypeChecker,
+    WeakMap<
+        ts.CallExpression,
+        Map<
+            ts.ParameterDeclaration,
+            [ts.Expression | null | undefined, ts.Expression | null | undefined]
+        >
+    >
+>();
+
 export function passedArgument(
     checker: ts.TypeChecker,
     call: ts.CallExpression,
@@ -1407,38 +1441,58 @@ export function passedArgument(
     parameter: ts.ParameterDeclaration,
     held: "value" | "object" = "value",
 ): ts.Expression | undefined {
+    let byCall = passedArgumentCache.get(checker);
+    if (!byCall) {
+        byCall = new WeakMap();
+        passedArgumentCache.set(checker, byCall);
+    }
+    let byParam = byCall.get(call);
+    if (!byParam) {
+        byParam = new Map();
+        byCall.set(call, byParam);
+    }
+    const slot = held === "object" ? 1 : 0;
+    let entry = byParam.get(parameter);
+    if (entry && entry[slot] !== undefined) return entry[slot] ?? undefined;
     const index = fn.parameters.indexOf(parameter);
     const argument = call.arguments[index];
+    let result: ts.Expression | null = null;
     if (
-        !argument ||
-        !ts.isIdentifier(parameter.name) ||
-        calledDeclaration(checker, call) !== fn ||
-        call.arguments.slice(0, index + 1).some(ts.isSpreadElement) ||
+        argument &&
+        ts.isIdentifier(parameter.name) &&
+        calledDeclaration(checker, call) === fn &&
+        !call.arguments.slice(0, index + 1).some(ts.isSpreadElement) &&
         (held === "object"
-            ? parameterIsRebound(checker, fn, parameter.name)
-            : !parameterIsReadOnly(checker, fn, parameter.name))
-    )
-        return undefined;
-    const foreign = someAnalysisNode(
-        argument,
-        (node) => {
-            if (
-                node.kind === ts.SyntaxKind.ThisKeyword ||
-                node.kind === ts.SyntaxKind.SuperKeyword ||
-                (ts.isMetaProperty(node) &&
-                    node.keywordToken === ts.SyntaxKind.NewKeyword)
-            )
-                return true;
-            if (!ts.isIdentifier(node)) return false;
-            const binding = resolvedSymbol(checker, node)?.valueDeclaration;
-            return binding
-                ? ts.findAncestor(binding, (owner) => owner === fn) !==
-                      undefined
-                : node.text === "arguments";
-        },
-        { types: "skip", names: "references" },
-    );
-    return foreign ? undefined : argument;
+            ? !parameterIsRebound(checker, fn, parameter.name)
+            : parameterIsReadOnly(checker, fn, parameter.name))
+    ) {
+        const foreign = someAnalysisNode(
+            argument,
+            (node) => {
+                if (
+                    node.kind === ts.SyntaxKind.ThisKeyword ||
+                    node.kind === ts.SyntaxKind.SuperKeyword ||
+                    (ts.isMetaProperty(node) &&
+                        node.keywordToken === ts.SyntaxKind.NewKeyword)
+                )
+                    return true;
+                if (!ts.isIdentifier(node)) return false;
+                const binding = resolvedSymbol(checker, node)?.valueDeclaration;
+                return binding
+                    ? ts.findAncestor(binding, (owner) => owner === fn) !==
+                          undefined
+                    : node.text === "arguments";
+            },
+            { types: "skip", names: "references" },
+        );
+        if (!foreign) result = argument;
+    }
+    if (!entry) {
+        entry = [undefined, undefined];
+        byParam.set(parameter, entry);
+    }
+    entry[slot] = result;
+    return result ?? undefined;
 }
 
 /** Whether a function rebinds a parameter: its name then no longer holds the argument. */

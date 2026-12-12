@@ -14,6 +14,8 @@ import {
 import { webgpuFlagNamespaces } from "../webgpu-flags.js";
 import { absentDrawRangeBinding } from "./mesh-draw-range.js";
 import { recordAt } from "../compiler/record-access.js";
+import { stringLiteral as cppStringLiteral } from "../cpp-literals.js";
+import { isPinnedErrorCall, pinnedErrorMessage } from "./pinned-error.js";
 import {
     sameSource,
     soleBindingName,
@@ -413,6 +415,20 @@ function thinScope(
             }
             if (ts.isExpressionStatement(node)) {
                 const expression = unwrapExpression(node.expression);
+                if (
+                    ts.isCallExpression(expression) &&
+                    isPinnedErrorCall(file, expression) &&
+                    expression.arguments.length === 1 &&
+                    ts.isNumericLiteral(expression.arguments[0]!)
+                ) {
+                    const message = pinnedErrorMessage(
+                        context,
+                        Number(expression.arguments[0].text),
+                    );
+                    return [
+                        `${indent}throw std::runtime_error(${cppStringLiteral(message)});`,
+                    ];
+                }
                 if (
                     ts.isBinaryExpression(expression) &&
                     expression.operatorToken.kind === ts.SyntaxKind.EqualsToken

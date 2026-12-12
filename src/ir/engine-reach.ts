@@ -7,11 +7,15 @@ import { compileAdaptations } from "../compiler/adaptations.js";
 import { gltfGroupFieldStore } from "../compiler/assignments.js";
 import { decodedAudioCodecs } from "../compiler/audio-surface.js";
 import { pinnedHandleKind } from "../compiler/data-types/pinned-handles.js";
+import { mirrorPublicDirUrls } from "../compiler/assets.js";
 import { packagedModuleUrl } from "../compiler/deployment.js";
+import { READ_PACKAGED_ARRAY_BUFFER } from "./synthetic-intrinsics.js";
 import {
     packagedFetchCandidate,
     packagedFetchCpp,
     packagedFetchedFile,
+    packagedResponseEntries,
+    packagedResponsesRegistrationCpp,
 } from "../compiler/static-fetch.js";
 import { unionMembers } from "../compiler/type-facts.js";
 import { stringLiteral } from "../cpp-literals.js";
@@ -58,9 +62,13 @@ import {
 import {
     directoryUrls,
     fetchedBytesFiles,
+    hasWindowNavigationInRealm,
+    patternUrls,
     reachUiPostPasses,
-    stringsOf,
+    urlStringsOf,
 } from "./engine-reach-ui.js";
+import { lowerShaderMaterialViews } from "./shader-material-views.js";
+import { RuntimeSearchParamsRequired } from "../compiler/search-params.js";
 import {
     body,
     createReachWalkers,
@@ -154,7 +162,7 @@ function reachOnce(
     mixed: IrFunction[],
     bakedTextures: BakedTextureCalls,
     bakedReadbacks: BakedReadbacks,
-): EngineReach {
+): EngineReach | undefined {
     const state = new ReachState(
         {
             program,
@@ -170,6 +178,8 @@ function reachOnce(
         },
         createReachWalkers,
     );
+    if (hasWindowNavigationInRealm(state))
+        throw new RuntimeSearchParamsRequired(true);
     for (const fn of state.program.functions)
         if (fn.owner) {
             const owner = fn.owner;
@@ -253,11 +263,16 @@ function reachOnce(
                             const [url] = expression.arguments;
                             const urls =
                                 url && !url.spread
-                                    ? (stringsOf(state, url.value) ??
+                                    ? (urlStringsOf(state, url.value) ??
                                       directoryUrls(
                                           state,
                                           url.value,
                                           expression.node,
+                                      ) ??
+                                      patternUrls(state, url.value) ??
+                                      mirrorPublicDirUrls(
+                                          state.options,
+                                          "fetch",
                                       ))
                                     : undefined;
                             if (!urls)
@@ -307,6 +322,43 @@ function reachOnce(
                                         selected,
                                         candidates,
                                     ),
+                            });
+                        },
+                        () => undefined,
+                    );
+                if (
+                    name === READ_PACKAGED_ARRAY_BUFFER &&
+                    expression.kind === "call"
+                )
+                    refusalUnit(
+                        expression.node,
+                        () => {
+                            const [urlArg] = expression.arguments;
+                            const url =
+                                urlArg && !urlArg.spread
+                                    ? generationValue(urlArg.value)
+                                    : undefined;
+                            if (typeof url !== "string")
+                                return refuse(
+                                    expression.node,
+                                    "A synchronous packaged ArrayBuffer read requires a known URL.",
+                                );
+                            const candidate = packagedFetchCandidate(
+                                {
+                                    assetRegistry: state.assetRegistry,
+                                    options: state.options,
+                                },
+                                packagedModuleUrl(url),
+                            );
+                            if (!candidate.output)
+                                return refuse(
+                                    expression.node,
+                                    `Packaged file for '${url}' was not found.`,
+                                );
+                            state.storeSpellings.set(expression, {
+                                kind: STORE_SPELLING_KIND.packagedFetch,
+                                cpp: () =>
+                                    `bbl::asset_path(${stringLiteral(candidate.output)})`,
                             });
                         },
                         () => undefined,
@@ -393,9 +445,14 @@ function reachOnce(
             if (kind !== undefined && others.length === 0 && !local.reassigned)
                 state.passedHandleParameters.set(local, kind);
             else
-                refuse(
+                refusalUnit(
                     local.declaration,
-                    "An engine object passed to a parameter whose type names no engine object, a property of which is read, is not spelled yet where its calls pass other values too: emission spells an engine object's properties by its type.",
+                    () =>
+                        refuse(
+                            local.declaration,
+                            "An engine object passed to a parameter whose type names no engine object, a property of which is read, is not spelled yet where its calls pass other values too: emission spells an engine object's properties by its type.",
+                        ),
+                    () => undefined,
                 );
         }
     // A scene node's `children` read is a copy of its list (the IR
@@ -453,27 +510,41 @@ function reachOnce(
         state.realmFrame = false;
     }
     body(state, state.program.entry);
-    // A worker module's message listeners on its global (`self`), each a
+    // A worker module's message listeners on its global (`self` or bare
+    // `addEventListener("message", ...)` / `self.onmessage = ...`), each a
     // function literal: the worker's run once its parent posts, followed
     // in order after the module's own code.
     for (const fn of state.program.functions)
         walkFunction(fn, (value) => {
+            let listenerExpr: IrExpression | undefined;
             if (
-                value.kind !== "call" ||
-                value.callee.kind !== "intrinsic" ||
-                value.callee.name !==
-                    "EventTarget.prototype.addEventListener" ||
-                !value.callee.receiver ||
-                !isWorkerGlobal(value.callee.receiver) ||
-                generationValue(value.arguments[0]?.value ?? value) !==
-                    "message"
-            )
-                return;
-            const listener =
-                value.arguments[1] && !value.arguments[1].spread
-                    ? unview(value.arguments[1].value)
-                    : undefined;
-            if (listener?.kind !== "closure") return;
+                value.kind === "call" &&
+                value.callee.kind === "intrinsic" &&
+                ((value.callee.name ===
+                    "EventTarget.prototype.addEventListener" &&
+                    value.callee.receiver !== undefined &&
+                    isWorkerGlobal(value.callee.receiver)) ||
+                    (value.callee.name === "addEventListener" &&
+                        !value.callee.receiver &&
+                        state.facts.realm)) &&
+                generationValue(value.arguments[0]?.value ?? value) ===
+                    "message" &&
+                value.arguments[1] &&
+                !value.arguments[1].spread
+            ) {
+                listenerExpr = value.arguments[1].value;
+            } else if (
+                value.kind === "assign" &&
+                value.operator === undefined &&
+                value.target.kind === "property" &&
+                value.target.name === "onmessage" &&
+                isWorkerGlobal(value.target.object)
+            ) {
+                listenerExpr = value.value;
+            }
+            if (!listenerExpr) return;
+            const listener = unview(listenerExpr);
+            if (listener.kind !== "closure") return;
             state.workerListener = listener.function;
             try {
                 state.walk.follow(listener.function, [], [], value.node);
@@ -492,6 +563,9 @@ function reachOnce(
             )
         )
             state.mixed.push(fn);
+    // `engineReach` is about to retry with these functions unordered, dropping
+    // this attempt's results: skip deferred functions, UI passes, and manifest build.
+    if (state.mixed.length > 0) return undefined;
     // The functions run order did not follow, each after the callers
     // whose call sites bind its parameters. A function no run reaches
     // (`runningFunctions`: a module's export the program does not use)
@@ -506,17 +580,45 @@ function reachOnce(
                 runs.has(fn),
         ),
     );
-    for (;;) {
-        const waiting = [...deferred];
-        const next =
-            waiting.find((fn) =>
-                (state.callers.get(fn) ?? []).every(
-                    (caller) => !deferred.has(caller),
-                ),
-            ) ?? waiting[0];
+    // Topological walk over `deferred` in O(V + E) via Kahn's algorithm,
+    // breaking cycles by picking the first remaining deferred function.
+    const inDegree = new Map<IrFunction, number>();
+    const dependents = new Map<IrFunction, IrFunction[]>();
+    for (const fn of deferred) {
+        const seenCallers = new Set<IrFunction>();
+        for (const caller of state.callers.get(fn) ?? []) {
+            if (!deferred.has(caller) || seenCallers.has(caller)) continue;
+            seenCallers.add(caller);
+            let list = dependents.get(caller);
+            if (!list) dependents.set(caller, (list = []));
+            list.push(fn);
+        }
+        inDegree.set(fn, seenCallers.size);
+    }
+    const ready: IrFunction[] = [];
+    let readyHead = 0;
+    for (const fn of deferred) {
+        if (inDegree.get(fn) === 0) ready.push(fn);
+    }
+    while (deferred.size > 0) {
+        let next: IrFunction | undefined;
+        while (readyHead < ready.length) {
+            const candidate = ready[readyHead++]!;
+            if (deferred.has(candidate)) {
+                next = candidate;
+                break;
+            }
+        }
+        next ??= deferred.values().next().value;
         if (!next) break;
         deferred.delete(next);
         state.walk.reachUnorderedFunction(next);
+        for (const dep of dependents.get(next) ?? []) {
+            if (!deferred.has(dep)) continue;
+            const remaining = (inDegree.get(dep) ?? 1) - 1;
+            inDegree.set(dep, remaining);
+            if (remaining === 0) ready.push(dep);
+        }
     }
     // A glTF group's field, wherever it is stored (the writer runs at run
     // time). A group run order bound to a property one is its manager's,
@@ -582,18 +684,31 @@ function reachOnce(
             if (expression.kind !== "array" || unreadHeld.has(expression))
                 return;
             expression.elements.forEach((element, index) => {
-                const light = element.spread
-                    ? undefined
-                    : state.walk.runtimeValue(element.value);
-                if (light?.kind === "light")
-                    state.sceneManifest.recordDataLightSlot(light.value, index);
+                if (element.spread) return;
+                refusalUnit(
+                    undefined,
+                    () => {
+                        const light = state.walk.runtimeValue(element.value);
+                        if (light?.kind === "light")
+                            state.sceneManifest.recordDataLightSlot(
+                                light.value,
+                                index,
+                            );
+                    },
+                    () => undefined,
+                );
             });
         });
     const hostPageMarkup = reachUiPostPasses(state);
     for (const call of state.unstoredAreaLightImages)
-        refuse(
+        refusalUnit(
             call.node,
-            "A processed area-light image other than stored to a light's emissionTexture is not spelled yet.",
+            () =>
+                refuse(
+                    call.node,
+                    "A processed area-light image other than stored to a light's emissionTexture is not spelled yet.",
+                ),
+            () => undefined,
         );
     const absorbed = absorbedFunctions(state.program, [
         ...state.prepared.keys(),
@@ -653,9 +768,14 @@ function reachOnce(
     // An ungated realm program run as a plain engine program (no operation of its own needs an application realm) would
     // capture the window's first frame, before its entry draws.
     if (state.facts.ungatedAwait && !state.operationRealm)
-        refuse(
+        refusalUnit(
             state.facts.ungatedAwait,
-            "An engine program kept asynchronous past an await the IR does not settle, without a canvas ready gate, is not reached yet: its window realm's capture would precede its first drawn frame.",
+            () =>
+                refuse(
+                    state.facts.ungatedAwait!,
+                    "An engine program kept asynchronous past an await the IR does not settle, without a canvas ready gate, is not reached yet: its window realm's capture would precede its first drawn frame.",
+                ),
+            () => undefined,
         );
     // The GPU task timer brackets the scene's frame graph tasks
     // (`gpuTaskTimerExecute`): a program timing them, wherever it reaches
@@ -692,10 +812,15 @@ function reachOnce(
                 value.name === ENGINE_MEMBER_DISPATCH.msaaSamples &&
                 !state.storeSpellings.has(value)
             )
-                recordEngineMsaaSamples(
-                    state,
-                    state.walk.runtimeValue(value.object),
-                    value,
+                refusalUnit(
+                    undefined,
+                    () =>
+                        recordEngineMsaaSamples(
+                            state,
+                            state.walk.runtimeValue(value.object),
+                            value,
+                        ),
+                    () => undefined,
                 );
         });
     for (const builder of state.volumetricFogs) {
@@ -857,6 +982,49 @@ function reachOnce(
             builder.programId = variants[0]?.programId ?? 0;
         }
     }
+    const hostUiLines = [...hostPageMarkup.lines];
+    if (
+        state.facts.realm &&
+        state.options.mirrorPublicDir &&
+        state.options.publicDir &&
+        (state.features.has("platform:http") ||
+            state.features.has("audio:static-sound") ||
+            state.features.has("audio:streaming-sound"))
+    ) {
+        const urls = mirrorPublicDirUrls(state.options, "fetch");
+        if (urls && urls.length > 0) {
+            const candidates = urls
+                .map((requested) => ({
+                    logicalSource: requested,
+                    output: packagedFetchCandidate(
+                        {
+                            assetRegistry: state.assetRegistry,
+                            options: state.options,
+                        },
+                        packagedModuleUrl(requested),
+                    ).output,
+                }))
+                .filter((candidate) => candidate.output !== "");
+            if (candidates.length > 0) {
+                state.features.add("platform:packaged-fetch");
+                const site =
+                    state.featureSites.get("audio:static-sound") ??
+                    state.featureSites.get("audio:streaming-sound") ??
+                    state.featureSites.get("platform:http");
+                if (site && !state.featureSites.has("platform:packaged-fetch"))
+                    state.featureSites.set("platform:packaged-fetch", site);
+                const context = {
+                    cppString: stringLiteral,
+                    options: state.options,
+                };
+                const entries = packagedResponseEntries(context, candidates);
+                hostUiLines.push(
+                    `        { static const std::array<bbl::pal::PackagedFetchEntry, ${entries.length}> packaged_responses_table{{${entries.join(", ")}}}; static_cast<void>(${packagedResponsesRegistrationCpp(context, "packaged_responses_table")}); }`,
+                );
+            }
+        }
+    }
+    lowerShaderMaterialViews(state);
     return {
         features: state.features,
         featureSites: state.featureSites,
@@ -873,7 +1041,7 @@ function reachOnce(
         taskTargets: state.taskTargets,
         engineMsaaSamples: state.engineMsaaSamples,
         engineCreation: state.engineCreation,
-        hostUi: hostPageMarkup.lines,
+        hostUi: hostUiLines,
         pageSurface: hostPageMarkup.surface,
         absorbed: absorbedFunctions(state.program, [
             ...state.prepared.keys(),
@@ -882,6 +1050,7 @@ function reachOnce(
         nodeParameterKinds: state.nodeParameterKinds,
         passedHandleParameters: state.passedHandleParameters,
         keyedStores: state.keyedStores,
+        shaderViewDerivations: state.shaderViewDerivations,
         jsRandomReached: state.jsRandomReached,
         adaptations: (ordered) =>
             compileAdaptations(

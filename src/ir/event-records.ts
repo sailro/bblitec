@@ -90,8 +90,24 @@ export function eventMethodCalled(
  */
 export function passedEventUse(family: RecordEventFamily): EventParameterUse {
     return {
-        members: ["target", ...RECORD_EVENTS[family].members.keys()],
-        methods: [],
+        members: [
+            "target",
+            "currentTarget",
+            "relatedTarget",
+            "type",
+            "defaultPrevented",
+            "isTrusted",
+            "timeStamp",
+            ...RECORD_EVENTS[family].members.keys(),
+            ...(family === "pointer"
+                ? ["deltaMode", "getCoalescedEvents"]
+                : []),
+            ...(family === "gamepad" ? ["gamepad"] : []),
+            ...(family === "storage"
+                ? ["key", "oldValue", "newValue", "storageArea"]
+                : []),
+        ],
+        methods: [...DOM_EVENT_METHODS.keys(), "composedPath"],
         methodCalls: new Set(),
         async: false,
         touchMembers: [],
@@ -112,23 +128,62 @@ export function passedEventUse(family: RecordEventFamily): EventParameterUse {
  * reassigns it, calls a method of it from a nested function, which may run
  * after the dispatch).
  */
+interface EventProgramIndex {
+    readonly touchMembers: readonly string[];
+    readonly readProperties: ReadonlySet<string>;
+    readonly capturersByLocal: ReadonlyMap<IrLocal, readonly IrFunction[]>;
+}
+
+const eventProgramIndexes = new WeakMap<
+    readonly IrFunction[],
+    EventProgramIndex
+>();
+
+function eventProgramIndex(program: EventProgram): EventProgramIndex {
+    const cached = eventProgramIndexes.get(program.functions);
+    if (cached) return cached;
+    const touchMembers = new Set<string>();
+    const readProperties = new Set<string>();
+    const capturersByLocal = new Map<IrLocal, IrFunction[]>();
+    for (const each of program.functions) {
+        for (const captured of each.captures) {
+            let list = capturersByLocal.get(captured);
+            if (!list) capturersByLocal.set(captured, (list = []));
+            list.push(each);
+        }
+        walkFunction(each, (expression) => {
+            if (expression.kind === "property") {
+                readProperties.add(expression.name);
+                if (libraryName(expression.object.type) === "Touch")
+                    touchMembers.add(expression.name);
+            } else if (expression.kind === "element") {
+                const index = unview(expression.index);
+                if (
+                    index.kind === "constant" &&
+                    typeof index.value === "string"
+                )
+                    readProperties.add(index.value);
+            }
+        });
+    }
+    const index: EventProgramIndex = {
+        touchMembers: [...touchMembers],
+        readProperties,
+        capturersByLocal,
+    };
+    eventProgramIndexes.set(program.functions, index);
+    return index;
+}
+
 export function eventParameterUse(
     fn: IrFunction,
     program: EventProgram,
 ): EventParameterUse | undefined {
     if (fn.parameters.length !== 1) return undefined;
-    const use = parameterUse(fn, 0, program, new Map());
+    const index = eventProgramIndex(program);
+    const use = parameterUse(fn, 0, program, index, new Map());
     if (!use) return undefined;
-    const touchMembers = new Set<string>();
-    for (const each of program.functions)
-        walkFunction(each, (expression) => {
-            if (
-                expression.kind === "property" &&
-                libraryName(expression.object.type) === "Touch"
-            )
-                touchMembers.add(expression.name);
-        });
-    return { ...use, async: fn.async, touchMembers: [...touchMembers] };
+    return { ...use, async: fn.async, touchMembers: index.touchMembers };
 }
 
 /**
@@ -140,6 +195,7 @@ function parameterUse(
     fn: IrFunction,
     index: number,
     program: EventProgram,
+    programIndex: EventProgramIndex,
     visiting: Map<IrFunction, Set<number>>,
 ): Pick<EventParameterUse, "members" | "methods" | "methodCalls"> | undefined {
     const parameter = fn.parameters[index];
@@ -161,12 +217,21 @@ function parameterUse(
     const methods = new Set<string>();
     const methodCalls = new Set<ts.Node>();
     const accounted = new Set<IrExpression>();
+    // Only `fn` and functions capturing an alias can name any local in `aliases`.
+    const relevantFunctions = new Set<IrFunction>([fn]);
+    const addRelevant = (local: IrLocal): void => {
+        relevantFunctions.add(local.function);
+        const capturers = programIndex.capturersByLocal.get(local);
+        if (capturers)
+            for (const each of capturers) relevantFunctions.add(each);
+    };
+    addRelevant(parameter.local);
     // Non-reassigned locals bound to the event (such as destructuring temps
     // `const { code, type } = event as KeyboardEvent`) alias it.
     let grew = true;
     while (grew) {
         grew = false;
-        for (const each of program.functions)
+        for (const each of [...relevantFunctions])
             walkFunction(
                 each,
                 () => {},
@@ -179,6 +244,7 @@ function parameterUse(
                         isParameter(statement.initializer)
                     ) {
                         aliases.add(statement.local);
+                        addRelevant(statement.local);
                         accounted.add(statement.initializer);
                         grew = true;
                     }
@@ -186,7 +252,7 @@ function parameterUse(
             );
     }
     let other = false;
-    for (const each of program.functions)
+    for (const each of relevantFunctions)
         walkFunction(each, (expression) => {
             if (expression.kind === "object") {
                 expression.fields.forEach((field, at) => {
@@ -194,7 +260,7 @@ function parameterUse(
                     if (
                         isParameter(field) &&
                         name !== undefined &&
-                        !readsProperty(program, name)
+                        !programIndex.readProperties.has(name)
                     )
                         accounted.add(field);
                 });
@@ -231,6 +297,7 @@ function parameterUse(
                             called,
                             at,
                             program,
+                            programIndex,
                             visiting,
                         );
                         if (
@@ -272,7 +339,7 @@ function parameterUse(
             }
             accounted.add(receiver);
         });
-    for (const each of program.functions)
+    for (const each of relevantFunctions)
         walkFunction(each, (expression) => {
             if (isParameter(expression) && expression.kind !== "view") {
                 // A read some member or method use holds, through its views.
@@ -310,24 +377,6 @@ function thisMethod(
     return callee.optional
         ? undefined
         : soleClassMethod(cls, callee.name, classes);
-}
-
-/** Whether a read of the program names property `name`: `o.name`, or `o["name"]`. */
-function readsProperty(program: EventProgram, name: string): boolean {
-    let read = false;
-    for (const fn of program.functions)
-        walkFunction(fn, (expression) => {
-            const index =
-                expression.kind === "element"
-                    ? unview(expression.index)
-                    : undefined;
-            if (
-                (expression.kind === "property" && expression.name === name) ||
-                (index?.kind === "constant" && index.value === name)
-            )
-                read = true;
-        });
-    return read;
 }
 
 /**
@@ -386,6 +435,18 @@ const RECORD_EVENTS = {
     gamepad: {
         cpp: "bbl::PlatformGamepadEvent",
         members: new Map<string, PlatformEventMember>(),
+    },
+    transition: {
+        cpp: "bbl::PlatformTransitionEvent",
+        members: new Map<string, PlatformEventMember>([
+            ["propertyName", { field: "property_name", kind: "string" }],
+        ]),
+    },
+    storage: {
+        cpp: "bbl::PlatformStorageEvent",
+        members: new Map<string, PlatformEventMember>([
+            ["url", { field: "url", kind: "string" }],
+        ]),
     },
 } as const;
 
@@ -462,10 +523,40 @@ export function eventRecordCpp(
             // interface's `instanceof` tests (`dom_instance_target`).
             if (name === "target")
                 return `bbl::ir::box_engine(${domEventTargetCpp("event", "target")})`;
+            if (name === "currentTarget")
+                return `bbl::ir::box_engine(${domEventTargetCpp("event", "currentTarget")})`;
+            if (name === "relatedTarget")
+                return `bbl::ir::box_engine(${domEventTargetCpp("event", "relatedTarget")})`;
             if (name === "type")
                 return "bbl::ir::Value(event.dom ? event.dom->type : std::string{})";
+            if (name === "defaultPrevented")
+                return "bbl::ir::Value(event.is_default_prevented())";
+            if (name === "isTrusted")
+                return "bbl::ir::Value(event.dom ? event.dom->trusted : true)";
+            if (name === "timeStamp")
+                return "bbl::ir::Value(event.dom ? event.dom->time_stamp : 0.0)";
+            if (name === "deltaMode") return "bbl::ir::Value(0.0)";
+            if (name === "data") return "bbl::ir::Value(bbl::js::Null{})";
+            if (name === "getCoalescedEvents")
+                return "bbl::ir::Value(bbl::ir::Function(bbl::js::make_closure(std::tuple<>{}, [](auto&, bbl::ir::Value, bbl::js::Array<bbl::ir::Value>) -> bbl::ir::Value { return bbl::ir::make_array({}); })))";
+            if (name === "composedPath")
+                return `bbl::ir::event_value_method(event, +[](${event}& dispatched) { return bbl::ir::event_composed_path_value(dispatched); })`;
             if (family === "gamepad" && name === "gamepad")
                 return "bbl::ir::gamepad_value(*engine, event.gamepad)";
+            if (
+                family === "storage" &&
+                (name === "key" || name === "oldValue" || name === "newValue")
+            ) {
+                const field =
+                    name === "key"
+                        ? "key"
+                        : name === "oldValue"
+                          ? "old_value"
+                          : "new_value";
+                return `(event.${field}.has_value() ? bbl::ir::Value(*event.${field}) : bbl::ir::Value(bbl::js::Null{}))`;
+            }
+            if (family === "storage" && name === "storageArea")
+                return "bbl::ir::Value(bbl::js::Null{})";
             const member: PlatformEventMember | undefined =
                 RECORD_EVENTS[family].members.get(name);
             return member
@@ -474,19 +565,28 @@ export function eventRecordCpp(
                       `${reader}'s read of its event's ${name} is not spelled yet.`,
                   );
         }),
-        ...use.methods.map((method) => {
-            const native = DOM_EVENT_METHODS.get(method);
-            return native
-                ? `bbl::ir::event_method(event, +[](${event}& dispatched) { dispatched.${native}(); })`
-                : refuse(
-                      `${reader}'s call of its event's ${method} is not spelled yet.`,
-                  );
-        }),
+        ...use.methods
+            .filter((method) => !use.members.includes(method))
+            .map((method) => {
+                if (method === "getCoalescedEvents")
+                    return "bbl::ir::Value(bbl::ir::Function(bbl::js::make_closure(std::tuple<>{}, [](auto&, bbl::ir::Value, bbl::js::Array<bbl::ir::Value>) -> bbl::ir::Value { return bbl::ir::make_array({}); })))";
+                if (method === "composedPath")
+                    return `bbl::ir::event_value_method(event, +[](${event}& dispatched) { return bbl::ir::event_composed_path_value(dispatched); })`;
+                const native = DOM_EVENT_METHODS.get(method);
+                return native
+                    ? `bbl::ir::event_method(event, +[](${event}& dispatched) { dispatched.${native}(); })`
+                    : refuse(
+                          `${reader}'s call of its event's ${method} is not spelled yet.`,
+                      );
+            }),
     ];
     if (use.native)
         fields.push(`bbl::ir::box_engine(bbl::js::BaseEventRef(event))`);
     const names = [
-        ...[...use.members, ...use.methods].map((name) => stringLiteral(name)),
+        ...[
+            ...use.members,
+            ...use.methods.filter((method) => !use.members.includes(method)),
+        ].map((name) => stringLiteral(name)),
         ...(use.native ? ["bbl::ir::native_event_key"] : []),
     ];
     // A gamepad record reads the platform's state through the engine.

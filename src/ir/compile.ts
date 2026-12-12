@@ -44,7 +44,7 @@ import {
     engineOptionsCpp,
     sceneRegistrationDefinition,
 } from "../engine-operations.js";
-import { emitProgram, type EngineProgram } from "./emit-cpp.js";
+import { emitProgramUnits, type EngineProgram } from "./emit-cpp.js";
 import { uiElementDelete, uiElementRead, uiElementWrite } from "./emit-dom.js";
 import {
     engineEmission,
@@ -77,6 +77,8 @@ import {
     type RecordedRefusal,
 } from "./refusal.js";
 import { analyzeStorage } from "./storage.js";
+import { registerSourceFiles } from "./shader-builders.js";
+import { hasWindowNavigationInIr } from "./engine-reach-ui.js";
 
 /** An entry through the IR pipeline before spelling: its program, storage, and result parts. */
 export interface IrCompilation {
@@ -135,14 +137,24 @@ function lowerIrProgram(
     options: CompileOptions,
     workers?: WorkerCompilation,
 ): IrCompilation {
-    return withRuntimeLocation((runtimeLocation) =>
-        lowerIr(
-            compiler,
-            frontendProgram(compiler, options),
-            options,
-            runtimeLocation,
-            workers,
-        ),
+    const firstIr = frontendProgram(compiler, options);
+    const initialRuntimeLocation = hasWindowNavigationInIr(
+        firstIr,
+        compiler.checker,
+        options.hostPage?.hostUi,
+    );
+    return withRuntimeLocation(
+        (runtimeLocation) =>
+            lowerIr(
+                compiler,
+                runtimeLocation === initialRuntimeLocation
+                    ? firstIr
+                    : frontendProgram(compiler, options),
+                options,
+                runtimeLocation,
+                workers,
+            ),
+        initialRuntimeLocation,
     );
 }
 
@@ -152,11 +164,15 @@ function lowerIrProgram(
  * the stage meeting a navigation throws): then lowered again from the
  * start.
  */
-function withRuntimeLocation<T>(lower: (runtimeLocation: boolean) => T): T {
+function withRuntimeLocation<T>(
+    lower: (runtimeLocation: boolean) => T,
+    initial = false,
+): T {
     try {
-        return lower(false);
+        return lower(initial);
     } catch (error) {
-        if (!(error instanceof RuntimeSearchParamsRequired)) throw error;
+        if (initial || !(error instanceof RuntimeSearchParamsRequired))
+            throw error;
         return lower(true);
     }
 }
@@ -196,6 +212,7 @@ function lowerIr(
     runtimeLocation: boolean,
     workers?: WorkerCompilation,
 ): IrCompilation {
+    registerSourceFiles(checker, program.getSourceFiles());
     const fileName = entryFileName(options);
     const resolved: IrEntryOptions = {
         ...entryOptions(options, fileName),
@@ -222,6 +239,7 @@ function lowerIr(
             (property) => deploymentLocation(resolved, property),
             irReactionOrderContext(program, checker, sourceFile, resolved),
             workers && { module: workers.namespace !== undefined },
+            resolved,
         ),
     );
     // What closed producers' Canvas2D readbacks read, baked at generation,
@@ -365,12 +383,19 @@ function compileIrProgram(
     const collected = withRuntimeLocation((runtimeLocation) =>
         collectRefusals(() => {
             reached.ir = frontendProgram(compiler, options);
+            const useRuntimeLocation =
+                runtimeLocation ||
+                hasWindowNavigationInIr(
+                    reached.ir,
+                    compiler.checker,
+                    options.hostPage?.hostUi,
+                );
             return compileLowered(
                 lowerIr(
                     compiler,
                     reached.ir,
                     options,
-                    runtimeLocation,
+                    useRuntimeLocation,
                     workers,
                 ),
             );
@@ -396,7 +421,7 @@ function compileLowered(lowered: IrCompilation): CompileResult {
     const result = projectCompileResult({
         ...lowered.parts,
         render: (features) => {
-            const cpp = emitProgram(
+            const emitted = emitProgramUnits(
                 lowered.ir,
                 lowered.storage,
                 // A realm program without an engine (a page) runs in the
@@ -404,13 +429,12 @@ function compileLowered(lowered: IrCompilation): CompileResult {
                 lowered.facts.engine || lowered.facts.realm
                     ? engineProgram(lowered, features)
                     : undefined,
+                lowered.parts.source,
             );
             return {
-                cpp,
-                files: new Map([["main.cpp", cpp]]),
-                sourceUnits: [
-                    { source: lowered.parts.source, path: "main.cpp" },
-                ],
+                cpp: emitted.cpp,
+                files: emitted.files,
+                sourceUnits: [...emitted.sourceUnits],
             };
         },
     });
@@ -504,7 +528,10 @@ function engineOriginated(
             engine(() => emission.valueMethod(object, method, args, node)),
         partsTexture: (part, node) =>
             engine(() => emission.partsTexture(part, node)),
+        renderTargetColorTexture: (target, node) =>
+            engine(() => emission.renderTargetColorTexture(target, node)),
         styleAttribute: (call) => emission.styleAttribute(call),
+        auditedStyle: (call) => emission.auditedStyle?.(call) === true,
         markupQuery: (call) => emission.markupQuery(call),
         authoredMarkup: (call) => emission.authoredMarkup(call),
         selectorAlternatives: (call) => emission.selectorAlternatives(call),
@@ -561,6 +588,7 @@ function engineProgram(
         nodeParameterKinds: lowered.reach.nodeParameterKinds,
         passedHandleParameters: lowered.reach.passedHandleParameters,
         keyedStores: lowered.reach.keyedStores,
+        shaderViewDerivations: lowered.reach.shaderViewDerivations,
         flatMarkup: (store) => {
             const spelling = lowered.reach.storeSpellings.get(store);
             return spelling?.kind === STORE_SPELLING_KIND.loweredFlat
@@ -634,7 +662,9 @@ function engineProgram(
                                   workers: {
                                       namespace: lowered.workers?.namespace,
                                       declarations: "",
-                                      hasEngine: lowered.facts.engine,
+                                      hasEngine:
+                                          lowered.facts.engineLocal !==
+                                          undefined,
                                   },
                               }
                             : {}),
@@ -649,16 +679,18 @@ function engineProgram(
                         : []),
                     meshProfileFallbackCpp(includes),
                     // The IR's engine helpers (`ir_engine.hpp`), in every
-                    // engine program.
-                    ...(lowered.facts.engine
+                    // engine or window-realm program (`realmBody` installs engine reads).
+                    ...(lowered.facts.engine || lowered.facts.realm
                         ? ["#include <bblite/ir_engine.hpp>"]
                         : []),
                     // Each called engine operation's own IR runtime header.
                     ...calledOperationHeaders(called),
                 ].join("\n");
             },
-            scene: [
-                ...(lowered.facts.engine
+            scene:
+                lowered.facts.engine &&
+                lowered.facts.engineLocal &&
+                !lowered.workers?.namespace
                     ? [
                           "namespace bblscene {",
                           "",
@@ -668,12 +700,14 @@ function engineProgram(
                           "",
                           "}  // namespace bblscene",
                           "",
-                      ]
-                    : []),
-                ...(lowered.materialFunctions
-                    ? [lowered.materialFunctions, ""]
-                    : []),
-            ].join("\n"),
+                      ].join("\n")
+                    : "",
+            ...(lowered.facts.engine && lowered.facts.engineLocal
+                ? { sceneRegistrationPrototype: registration.prototype }
+                : {}),
+            ...(lowered.materialFunctions
+                ? { materialFunctions: lowered.materialFunctions }
+                : {}),
             ...(lowered.workers?.namespace
                 ? { namespace: lowered.workers.namespace }
                 : {}),
@@ -734,6 +768,7 @@ ${entry}
  */
 function realmBody(document: readonly string[], entry: string): string {
     return [
+        "        static_cast<void>(bbl::ir::install_engine_object_reads(bbl::pal::window_document_engine()));",
         ...document.map((line) => `        ${line}`),
         ...(document.length > 0
             ? [`        ${UPDATE_WINDOW_DOCUMENT_CPP}`]

@@ -854,6 +854,41 @@ void audio_collect_finished() {
     }
 }
 
+std::vector<AudioOutputDeviceInfo> audio_enumerate_output_devices() {
+    std::vector<AudioOutputDeviceInfo> out;
+    if (audio_capture_requested() || !detail::SdlAudioSubsystem::instance().available())
+        return out;
+    int count = 0;
+    SDL_AudioDeviceID* ids = SDL_GetAudioPlaybackDevices(&count);
+    if (!ids || count <= 0) {
+        if (ids)
+            SDL_free(ids);
+        return out;
+    }
+    out.reserve(static_cast<std::size_t>(count));
+    for (int i = 0; i < count; ++i) {
+        const char* name = SDL_GetAudioDeviceName(ids[i]);
+        out.push_back(AudioOutputDeviceInfo{std::to_string(static_cast<std::uint64_t>(ids[i])),
+                                            name ? std::string(name) : std::string{}});
+    }
+    SDL_free(ids);
+    return out;
+}
+
+void audio_set_sink_id(AudioContextHandle context, std::string_view sink_id) {
+    if (audio_capture_requested())
+        return;
+    const auto found = contexts().find(context.value);
+    if (found == contexts().end())
+        return;
+    auto& record = found->second;
+    if (!record.device)
+        return;
+    if (!record.device->set_sink_id(sink_id)) {
+        throw std::runtime_error("Audio output device is unavailable.");
+    }
+}
+
 #if BBLITE_WORKERS
 bool audio_add_ended_listener(AudioNodeHandle node, std::size_t identity,
                               js::Callback<void()> callback, bool capture, bool once,

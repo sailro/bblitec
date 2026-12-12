@@ -142,6 +142,17 @@ export interface ExecutedFunctionContext {
             readonly message: string;
         }
     >;
+    /**
+     * Live stand-in arguments passed directly into the realm without a JSON
+     * round trip (e.g. a collector object or callback model), by parameter index.
+     */
+    readonly standInArguments?: ReadonlyMap<number, unknown>;
+    /**
+     * Stand-in value for a module-scope variable declaration (e.g. a WeakMap
+     * side table pre-populated for a material variant), or undefined to run
+     * the declaration's own initializer.
+     */
+    declarationStandIn?(declaration: ts.Declaration): unknown;
 }
 
 /**
@@ -239,6 +250,8 @@ interface FilePart {
     imports: Map<string, ImportSource>;
     /** The module-scope bindings a model run holds opaque instead of running. */
     opaque: Set<string>;
+    /** The module-scope bindings replaced by caller-provided stand-in values. */
+    standIns: Map<string, unknown>;
 }
 
 /**
@@ -336,7 +349,7 @@ function runApplicationFunction(
         realm,
     );
     const freeze: unknown = vm.runInContext(
-        "(function freeze(value) { if (typeof value === 'object' && value !== null) { Object.freeze(value); for (const key of Object.keys(value)) freeze(value[key]); } return value; })",
+        "(function freeze(value) { if (typeof value === 'object' && value !== null) { Object.freeze(value); for (const key of Object.keys(value)) { const desc = Object.getOwnPropertyDescriptor(value, key); if (!desc || !desc.get) freeze(value[key]); } } return value; })",
         realm,
     );
     if (
@@ -356,9 +369,9 @@ function runApplicationFunction(
         value: ExecutedArgument | undefined,
         index: number,
     ): unknown => {
-        const crossed: unknown = context.readOnlyArguments
-            ? Reflect.apply(freeze, undefined, [inRealm(value)])
-            : inRealm(value);
+        if (context.standInArguments?.has(index))
+            return context.standInArguments.get(index);
+        const crossed: unknown = inRealm(value);
         const numbers = context.unreadNumbers?.get(index);
         if (numbers)
             for (const lane of numbers.lanes)
@@ -367,7 +380,9 @@ function runApplicationFunction(
                     lane,
                     numbers.message,
                 ]);
-        return crossed;
+        return context.readOnlyArguments
+            ? Reflect.apply(freeze, undefined, [crossed])
+            : crossed;
     };
     let result: unknown;
     try {
@@ -425,6 +440,20 @@ function runApplicationFunction(
         isPlain: (value) => Reflect.apply(plain, undefined, [value]) === true,
         parse: (text): unknown => Reflect.apply(parse, undefined, [text]),
     };
+}
+
+/**
+ * Runs an application function in its closed generation realm and returns the
+ * raw settled result without requiring it to be plain JSON (for callers that
+ * inspect structured objects or side-effects on stand-in arguments).
+ */
+export function runApplicationModel(
+    context: ExecutedFunctionContext,
+    target: ExecutedTarget,
+    args: readonly (ExecutedArgument | undefined)[],
+    label: string,
+): ExecutedResult {
+    return runApplicationFunction(context, target, args, label);
 }
 
 /**
@@ -698,9 +727,12 @@ class ExecutedClosure {
         for (const [name, { value }] of this.enclosing) enclosing[name] = value;
         const opaque: Record<string, unknown> = {};
         for (const name of this.opaque.keys()) opaque[name] = opaqueValue(name);
-        for (const part of this.parts.values())
+        for (const part of this.parts.values()) {
             for (const name of part.opaque)
                 opaque[`${part.index}:${name}`] = opaqueValue(name);
+            for (const [name, value] of part.standIns)
+                opaque[`${part.index}:${name}`] = value;
+        }
         const files: string[] = [];
         for (const [file, part] of this.parts) {
             const prologue: string[] = [];
@@ -727,11 +759,16 @@ class ExecutedClosure {
                 prologue.push(
                     `const ${name} = __bblBindings.opaque[${JSON.stringify(`${part.index}:${name}`)}];`,
                 );
+            for (const name of part.standIns.keys())
+                prologue.push(
+                    `const ${name} = __bblBindings.opaque[${JSON.stringify(`${part.index}:${name}`)}];`,
+                );
             const statements = [...part.statements].sort(
                 (left, right) => left.pos - right.pos,
             );
             const names = [
                 ...part.opaque,
+                ...part.standIns.keys(),
                 ...statements.flatMap(declaredNames),
             ];
             const body = statements.map((statement) =>
@@ -827,6 +864,7 @@ return __bblScope(${this.parts.get(targetFile)!.index})[${root}];
                 statements: new Set(),
                 imports: new Map(),
                 opaque: new Set(),
+                standIns: new Map(),
             };
             this.parts.set(file, part);
         }
@@ -1086,6 +1124,13 @@ return __bblScope(${this.parts.get(targetFile)!.index})[${root}];
                     identifier,
                     `${this.label} reads '${identifier.text}' from another module without importing it.`,
                 );
+            }
+            if (soleBinding(statement, declaration)) {
+                const standIn = this.context.declarationStandIn?.(declaration);
+                if (standIn !== undefined) {
+                    this.part(file).standIns.set(identifier.text, standIn);
+                    return;
+                }
             }
             if (opaque && soleBinding(statement, declaration))
                 this.part(file).opaque.add(identifier.text);

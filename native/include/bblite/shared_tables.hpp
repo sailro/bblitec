@@ -105,4 +105,14 @@ inline constexpr std::array<RegExpFlagAccessor, 3> kRegExpFlagAccessors{{
     return '\0';
 }
 
+/** Arc-rotate camera limit property names in bitmask order (`CAMERA_LIMIT_PROPERTIES`). */
+inline constexpr std::array<std::string_view, 6> kCameraLimitProperties{{
+    "lowerAlphaLimit",
+    "upperAlphaLimit",
+    "lowerBetaLimit",
+    "upperBetaLimit",
+    "lowerRadiusLimit",
+    "upperRadiusLimit",
+}};
+
 } // namespace bbl::shared

@@ -568,10 +568,10 @@ index 0000000..19108f8
 +
 +} // namespace Rml
 diff --git a/Source/Core/ElementBackgroundBorder.cpp b/Source/Core/ElementBackgroundBorder.cpp
-index 409b1d8..67d986e 100644
+index 409b1d8..4a3ea9f 100644
 --- a/Source/Core/ElementBackgroundBorder.cpp
 +++ b/Source/Core/ElementBackgroundBorder.cpp
-@@ -9,18 +9,137 @@
+@@ -9,18 +9,139 @@
  #include "../../Include/RmlUi/Core/RenderManager.h"
  #include "BoxShadowCache.h"
  #include "GeometryBoxShadow.h"
@@ -639,7 +639,9 @@ index 409b1d8..67d986e 100644
 +    if (!Parse(text, source, slice_values, width_values)) return false;
 +    URL document_url;
 +    if (const auto* document = element->GetOwnerDocument()) document_url.SetURL(document->GetSourceURL());
-+    texture = element->GetRenderManager()->LoadTexture(source, document_url.GetPath());
++    const Property* image_rendering = element->GetProperty("image-rendering");
++    const bool nearest = image_rendering && image_rendering->Get<int>() >= 2;
++    texture = element->GetRenderManager()->LoadTexture(nearest ? String("bbl-nearest://") + source : source, document_url.GetPath());
 +    const Vector2f image_size(texture.GetDimensions());
 +    if (image_size.x <= 0 || image_size.y <= 0) return false;
 +    Array<float, 4> slices{};
@@ -710,7 +712,7 @@ index 409b1d8..67d986e 100644
  				background.second.geometry.Release();
  		}
  
-@@ -40,6 +159,8 @@ void ElementBackgroundBorder::Render(Element* element)
+@@ -40,6 +161,8 @@ void ElementBackgroundBorder::Render(Element* element)
  		const Vector2f offset = element->GetAbsoluteOffset(BoxArea::Border);
  		background->geometry.Render(offset);
  	}
@@ -719,7 +721,7 @@ index 409b1d8..67d986e 100644
  }
  
  void ElementBackgroundBorder::DirtyBackground()
-@@ -107,6 +228,22 @@ void ElementBackgroundBorder::GenerateGeometry(Element* element)
+@@ -107,6 +230,22 @@ void ElementBackgroundBorder::GenerateGeometry(Element* element)
  
  	const ComputedValues& computed = element->GetComputedValues();
  	const bool has_box_shadow = computed.has_box_shadow();
@@ -742,7 +744,7 @@ index 409b1d8..67d986e 100644
  
  	if (has_box_shadow)
  	{
-@@ -128,11 +265,27 @@ void ElementBackgroundBorder::GenerateGeometry(Element* element)
+@@ -128,11 +267,27 @@ void ElementBackgroundBorder::GenerateGeometry(Element* element)
  		computed.border_left_color().ToPremultiplied(opacity),
  	};
  
@@ -793,7 +795,7 @@ index d0ffcaf..5c10c18 100644
  	StableMap<BackgroundType, Background> backgrounds;
  };
 diff --git a/Source/Core/ElementEffects.cpp b/Source/Core/ElementEffects.cpp
-index bac382b..5dd1663 100644
+index bac382b..75f85fc 100644
 --- a/Source/Core/ElementEffects.cpp
 +++ b/Source/Core/ElementEffects.cpp
 @@ -1,13 +1,19 @@
@@ -824,7 +826,7 @@ index bac382b..5dd1663 100644
  					if (entry.paint_area == BoxArea::Auto)
  						entry.paint_area = (id == PropertyId::Decorator ? BoxArea::Padding : BoxArea::Border);
  
-@@ -136,14 +143,89 @@ void ElementEffects::ReloadEffectsData()
+@@ -136,14 +143,90 @@ void ElementEffects::ReloadEffectsData()
  			for (DecoratorEntry& decorator : *list)
  			{
  				const DecoratorDataHandle old_data = decorator.decorator_data;
@@ -896,10 +898,11 @@ index bac382b..5dd1663 100644
 +                        paints = false;
 +                        return DecoratorDataHandle(0);
 +                    }
++                    bool overflows_paint_box = false;
 +                    for (int axis = 0; axis < 2; ++axis)
 +                        if (placed[axis] < -0.01f || placed[axis] + size[axis] > paint_bounds[axis] + 0.01f)
-+                            throw std::runtime_error("Sized UI background layers must fit inside their paint box.");
-+                    decorator.rounded_clip = false;
++                            overflows_paint_box = true;
++                    decorator.rounded_clip = overflows_paint_box;
 +                    for (const auto radius : paint_box.GetBorderRadius())
 +                        decorator.rounded_clip = decorator.rounded_clip || radius.x > 0 || radius.y > 0;
 +                    const Vector2f offset = paint_box.GetFillOffset() + placed;
@@ -918,7 +921,7 @@ index bac382b..5dd1663 100644
  			}
  		}
  
-@@ -174,6 +256,8 @@ void ElementEffects::ReleaseEffects()
+@@ -174,6 +257,8 @@ void ElementEffects::ReleaseEffects()
  		{
  			if (decorator.decorator_data)
  				decorator.decorator->ReleaseElementData(decorator.decorator_data);
@@ -927,7 +930,7 @@ index bac382b..5dd1663 100644
  		}
  		list->clear();
  	}
-@@ -182,6 +266,19 @@ void ElementEffects::ReleaseEffects()
+@@ -182,27 +267,69 @@ void ElementEffects::ReleaseEffects()
  	backdrop_filters.clear();
  }
  
@@ -947,40 +950,51 @@ index bac382b..5dd1663 100644
  void ElementEffects::RenderEffects(RenderStage render_stage)
  {
  	InstanceEffects();
-@@ -196,13 +293,41 @@ void ElementEffects::RenderEffects(RenderStage render_stage)
+ 	ReloadEffectsData();
+ 
++	const auto render_decorator_entry = [this](RenderManager* manager, const DecoratorEntry& entry) {
++		if (!entry.decorator_data && entry.tiles.empty())
++			return;
++		const auto render = [&]() {
++			if (entry.decorator_data)
++				entry.decorator->RenderElement(element, entry.decorator_data);
++			for (const DecoratorDataHandle tile : entry.tiles)
++				entry.decorator->RenderElement(element, tile);
++		};
++		if (!entry.rounded_clip || !manager)
++		{
++			render();
++			return;
++		}
++		// CSS background-clip / paint-box clip: keep the layer inside its (optionally rounded) paint box.
++		const RenderState saved = manager->GetState();
++		ClipMaskGeometryList clip = saved.clip_mask_list;
++		Geometry* geometry = element->GetElementBackgroundBorder()->GetClipGeometry(element, entry.paint_area);
++		if (geometry && *geometry)
++		{
++			const TransformState* transform_state = element->GetTransformState();
++			clip.push_back(ClipMaskGeometry{clip.empty() ? ClipMaskOperation::Set : ClipMaskOperation::Intersect, geometry,
++				element->GetAbsoluteOffset(BoxArea::Border).Round(), transform_state ? transform_state->GetTransform() : nullptr});
++			manager->SetClipMask(std::move(clip));
++		}
++		render();
++		manager->SetState(saved);
++	};
++
+ 	if (!decorators.empty())
+ 	{
+ 		if (render_stage == RenderStage::Decoration)
+ 		{
++			RenderManager* decorator_manager = element->GetRenderManager();
+ 			// Render the decorators attached to this element in its current state.
+ 			// Render from back to front for correct render order.
  			for (int i = (int)decorators.size() - 1; i >= 0; i--)
- 			{
- 				DecoratorEntry& decorator = decorators[i];
+-			{
+-				DecoratorEntry& decorator = decorators[i];
 -				if (decorator.decorator_data)
 -					decorator.decorator->RenderElement(element, decorator.decorator_data);
-+				if (!decorator.decorator_data && decorator.tiles.empty())
-+					continue;
-+				const auto render = [&]() {
-+					if (decorator.decorator_data)
-+						decorator.decorator->RenderElement(element, decorator.decorator_data);
-+					for (const DecoratorDataHandle tile : decorator.tiles)
-+						decorator.decorator->RenderElement(element, tile);
-+				};
-+				if (!decorator.rounded_clip)
-+				{
-+					render();
-+					continue;
-+				}
-+				// CSS background-clip with border-radius: the layer stays inside its rounded paint box.
-+				RenderManager* render_manager = element->GetRenderManager();
-+				const RenderState saved = render_manager->GetState();
-+				ClipMaskGeometryList clip = saved.clip_mask_list;
-+				Geometry* geometry = element->GetElementBackgroundBorder()->GetClipGeometry(element, decorator.paint_area);
-+				if (geometry && *geometry)
-+				{
-+					const TransformState* transform_state = element->GetTransformState();
-+					clip.push_back(ClipMaskGeometry{clip.empty() ? ClipMaskOperation::Set : ClipMaskOperation::Intersect, geometry,
-+						element->GetAbsoluteOffset(BoxArea::Border).Round(), transform_state ? transform_state->GetTransform() : nullptr});
-+					render_manager->SetClipMask(std::move(clip));
-+				}
-+				render();
-+				render_manager->SetState(saved);
- 			}
+-			}
++				render_decorator_entry(decorator_manager, decorators[i]);
  		}
  	}
  
@@ -992,7 +1006,43 @@ index bac382b..5dd1663 100644
  		return;
  
  	RenderManager* render_manager = element->GetRenderManager();
-@@ -248,9 +373,10 @@ void ElementEffects::RenderEffects(RenderStage render_stage)
+@@ -221,9 +348,34 @@ void ElementEffects::RenderEffects(RenderStage render_stage)
+ 		Rectanglef filter_region = Rectanglef::MakeInvalid();
+ 		ElementUtilities::GetBoundingBox(filter_region, element, force_clip_to_self_border_box ? BoxArea::Border : BoxArea::Auto);
+ 
+-		// The filter property may draw outside our normal clipping region due to ink overflow.
++		// A filter applies to the element and its visible overflowing descendants painted into
++		// the filter layer, plus any ink overflow added by the filters themselves.
+ 		if (filter_id == PropertyId::Filter)
+ 		{
++			const auto& own_cv = element->GetComputedValues();
++			if (own_cv.overflow_x() == Style::Overflow::Visible || own_cv.overflow_y() == Style::Overflow::Visible)
++			{
++				const auto extend_descendants = [&](const auto& self, Element* node) -> void {
++					const auto& cv = node->GetComputedValues();
++					if (cv.display() == Style::Display::None || cv.group_opacity() <= 0.f)
++						return;
++					if (node->IsVisible())
++					{
++						Rectanglef bounds = Rectanglef::MakeInvalid();
++						if (ElementUtilities::GetBoundingBox(bounds, node, BoxArea::Auto) && bounds.Valid())
++						{
++							for (const auto& child_filter : node->meta->effects.filters)
++								child_filter.filter->ExtendInkOverflow(node, bounds);
++							filter_region = filter_region.Valid() ? filter_region.Join(bounds) : bounds;
++						}
++					}
++					for (int i = 0; i < node->GetNumChildren(true); ++i)
++						self(self, node->GetChild(i));
++				};
++				for (int i = 0; i < element->GetNumChildren(true); ++i)
++					extend_descendants(extend_descendants, element->GetChild(i));
++			}
++
+ 			for (const auto& filter : filters)
+ 				filter.filter->ExtendInkOverflow(element, filter_region);
+ 		}
+@@ -248,9 +400,10 @@ void ElementEffects::RenderEffects(RenderStage render_stage)
  	{
  		const LayerHandle backdrop_source_layer = render_manager->GetTopLayer();
  
@@ -1004,7 +1054,7 @@ index bac382b..5dd1663 100644
  		}
  
  		if (!backdrop_filters.empty())
-@@ -278,10 +404,25 @@ void ElementEffects::RenderEffects(RenderStage render_stage)
+@@ -278,10 +431,25 @@ void ElementEffects::RenderEffects(RenderStage render_stage)
  			render_manager->CompositeLayers(backdrop_temp_layer, backdrop_destination_layer, BlendMode::Blend, {});
  			render_manager->PopLayer();
  			render_manager->SetScissorRegion(initial_scissor_region);
@@ -1030,7 +1080,17 @@ index bac382b..5dd1663 100644
  		if (!filters.empty() || !mask_images.empty())
  		{
  			ApplyClippingRegion(PropertyId::Filter);
-@@ -307,12 +448,81 @@ void ElementEffects::RenderEffects(RenderStage render_stage)
+@@ -298,23 +466,88 @@ void ElementEffects::RenderEffects(RenderStage render_stage)
+ 				render_manager->PushLayer();
+ 
+ 				for (int i = (int)mask_images.size() - 1; i >= 0; i--)
+-				{
+-					DecoratorEntry& mask_image = mask_images[i];
+-					if (mask_image.decorator_data)
+-						mask_image.decorator->RenderElement(element, mask_image.decorator_data);
+-				}
++					render_decorator_entry(render_manager, mask_images[i]);
+ 				mask_image_filter = render_manager->SaveLayerAsMaskImage();
  				mask_image_filter.AddHandleTo(filter_handles);
  				render_manager->PopLayer();
  			}
@@ -1054,9 +1114,9 @@ index bac382b..5dd1663 100644
 +			render_manager->PopLayer();
 +			render_manager->SetScissorRegion(initial_scissor_region);
 +		}
-+	}
-+}
-+
+ 	}
+ }
+ 
 +Geometry* ElementEffects::GetClipPath(Element* element, bool& empty)
 +{
 +	empty = false;
@@ -1083,7 +1143,7 @@ index bac382b..5dd1663 100644
 +		clip_path->empty = !mesh;
 +		RenderManager* render_manager = element->GetRenderManager();
 +		clip_path->geometry = render_manager && mesh ? render_manager->MakeGeometry(std::move(mesh)) : Geometry();
- 	}
++	}
 +	if (clip_path->shape.kind == ClipPathShape::Kind::None)
 +		return nullptr;
 +	empty = clip_path->empty;
@@ -1109,9 +1169,11 @@ index bac382b..5dd1663 100644
 +bool ElementEffects::PaintsIntoOpenLayer(Element* element)
 +{
 +	return element->meta->effects.layer_open;
- }
- 
++}
++
  void ElementEffects::DirtyEffects()
+ {
+ 	effects_dirty = true;
 diff --git a/Source/Core/ElementEffects.h b/Source/Core/ElementEffects.h
 index d46a377..c721529 100644
 --- a/Source/Core/ElementEffects.h

@@ -103,6 +103,32 @@ struct FrameOptions {
         return !copy_task_filter.empty() && copy.name == copy_task_filter;
     }
 
+    /** Synthesize a depth-resolve task record from an MSAA-resolve task that carries a depth target. */
+    [[nodiscard]] static FrameTaskRecord
+    depth_resolve_task_of(const MsaaResolveTaskOptions& resolve) {
+        FrameTaskRecord depth_task{};
+        depth_task.kind = FrameTaskKind::depth_resolve;
+        depth_task.depth_resolve.name = resolve.name + "-depth";
+        depth_task.depth_resolve.named = true;
+        depth_task.depth_resolve.source = resolve.source_texture;
+        depth_task.depth_resolve.target = resolve.depth_target;
+        return depth_task;
+    }
+
+    /** Source render target feeding a scene's `linear_image_processing` pass, if any. */
+    [[nodiscard]] static RenderTargetHandle linear_image_processing_source(const Engine& engine,
+                                                                           const Scene& scene) {
+        if (scene.state->linear_scene_tasks &&
+            scene.state->linear_scene_tasks->source.value != invalid_handle) {
+            return scene.state->linear_scene_tasks->source;
+        }
+        if (scene.state->default_render_task_handle.value != invalid_handle) {
+            return handle_at(engine.frame_tasks, scene.state->default_render_task_handle)
+                .render.target;
+        }
+        return RenderTargetHandle{};
+    }
+
     /** Frames to run: a benchmark adds its warmup to the request. */
     [[nodiscard]] long frame_budget() const {
         return benchmark_frames > 0 ? benchmark_frames + benchmark_warmup() : max_frames;

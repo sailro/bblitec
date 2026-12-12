@@ -28,7 +28,7 @@ import {
 import {
     uiBackgroundLayer,
     uiBackgroundLonghands,
-    uiGradientBackground,
+    uiGradientBackgroundParts,
     uiGradientImageList,
 } from "../ui-gradient-background.js";
 import { uiCssMathRefusal } from "../ui-css-math.js";
@@ -60,6 +60,7 @@ import {
     stripUiCssComments,
     uiCssBlockEnd,
     uiCssSyntaxIndices,
+    uiCssValueTokens,
 } from "../ui-css-syntax.js";
 import {
     parseUiGeneratedContent,
@@ -128,6 +129,63 @@ export type LoweredUiStyleRule = UiStyleSelectorShape &
         ownerId?: number;
         content?: UiGeneratedContent;
     };
+
+function expandCssFontShorthands(css: string): string {
+    return css.replace(
+        /(?<![a-z0-9_-])font\s*:\s*([^;]+)\s*;?/gi,
+        (full, rawValue: string) => {
+            const { value: body, important } = splitUiImportant(rawValue);
+            const imp = important ? " !important" : "";
+            const tokens = uiCssValueTokens(body.trim(), "/");
+            if (!tokens || tokens.length < 2) return full;
+            let idx = 0;
+            let style: string | undefined;
+            let weight: string | undefined;
+            while (idx < tokens.length - 1) {
+                const lower = tokens[idx]!.toLowerCase();
+                if (lower === "italic" || lower === "oblique") {
+                    style = lower;
+                    idx += 1;
+                } else if (
+                    lower === "bold" ||
+                    lower === "bolder" ||
+                    lower === "lighter" ||
+                    /^(?:[1-9]\d{0,2}|1000)$/.test(lower)
+                ) {
+                    weight = lower;
+                    idx += 1;
+                } else if (lower === "normal" || lower === "small-caps") {
+                    idx += 1;
+                } else {
+                    break;
+                }
+            }
+            if (idx >= tokens.length - 1) return full;
+            const size = tokens[idx]!.trim();
+            if (
+                !/^(?:[0-9]+(?:\.[0-9]*)?(?:px|rem|em|%|vw|vh|vmin|vmax|pt)|(?:var|calc|clamp|min|max)\(.+\)|xx-small|x-small|small|medium|large|x-large|xx-large|smaller|larger)$/i.test(
+                    size,
+                )
+            )
+                return full;
+            idx += 1;
+            let lineHeight: string | undefined;
+            if (idx < tokens.length && tokens[idx] === "/") {
+                lineHeight = tokens[idx + 1];
+                idx += 2;
+            }
+            const family = tokens.slice(idx).join(" ").trim();
+            if (!family) return full;
+            return (
+                `${style ? `font-style:${style}${imp};` : ""}` +
+                `${weight ? `font-weight:${weight}${imp};` : ""}` +
+                `font-size:${size}${imp};` +
+                `${lineHeight ? `line-height:${lineHeight}${imp};` : ""}` +
+                `font-family:${family}${imp};`
+            );
+        },
+    );
+}
 
 /**
  * The retained UI's style lowering: a style declaration list as RmlUi takes it (`lowerUiAttributeLiteral`),
@@ -662,17 +720,40 @@ export class UiStyleLowering {
                     "only nonnegative literal border widths are represented",
                 );
             }
-            if (
-                property === "transform-origin" &&
-                !/^(?:(?:left|center|right|top|bottom)|(?:0|[+-]?\d+(?:\.\d+)?(?:px|em|rem|%))|(?:left|center|right|0|[+-]?\d+(?:\.\d+)?(?:px|em|rem|%))\s+(?:top|center|bottom|0|[+-]?\d+(?:\.\d+)?(?:px|em|rem|%))(?:\s+(?:0|[+-]?\d+(?:\.\d+)?(?:px|em|rem)))?)$/.test(
+            if (property === "transform-origin") {
+                const originTokens = uiCssValueTokens(
                     canonicalUiTransformOrigin(literalValue),
-                )
-            ) {
-                this.uiStyleRefusal(
-                    site,
-                    property,
-                    "only literal horizontal/vertical origins with an optional depth are represented",
                 );
+                const mathToken = /^(?:calc|min|max|clamp)\(.*\)$/i;
+                const lengthOrPercent =
+                    /^(?:0|[+-]?\d+(?:\.\d+)?(?:px|em|rem|%))$/;
+                const depthToken = /^(?:0|[+-]?\d+(?:\.\d+)?(?:px|em|rem))$/;
+                const validOrigin =
+                    originTokens !== undefined &&
+                    originTokens.length >= 1 &&
+                    originTokens.length <= 3 &&
+                    (originTokens.length === 1
+                        ? /^(?:left|center|right|top|bottom)$/.test(
+                              originTokens[0]!,
+                          ) ||
+                          lengthOrPercent.test(originTokens[0]!) ||
+                          mathToken.test(originTokens[0]!)
+                        : (/^(?:left|center|right)$/.test(originTokens[0]!) ||
+                              lengthOrPercent.test(originTokens[0]!) ||
+                              mathToken.test(originTokens[0]!)) &&
+                          (/^(?:top|center|bottom)$/.test(originTokens[1]!) ||
+                              lengthOrPercent.test(originTokens[1]!) ||
+                              mathToken.test(originTokens[1]!)) &&
+                          (originTokens.length < 3 ||
+                              depthToken.test(originTokens[2]!) ||
+                              mathToken.test(originTokens[2]!)));
+                if (!validOrigin) {
+                    this.uiStyleRefusal(
+                        site,
+                        property,
+                        "only literal horizontal/vertical origins with an optional depth are represented",
+                    );
+                }
             }
             if (
                 property === "object-fit" &&
@@ -833,13 +914,6 @@ export class UiStyleLowering {
                     "only vertical or none form-control resizing is represented",
                 );
             if (property === "mix-blend-mode") {
-                if (literalValue !== "difference") {
-                    this.uiStyleRefusal(
-                        site,
-                        property,
-                        "only the reached difference-mode crosshair is accepted as a recorded degradation",
-                    );
-                }
                 this.uiDegradedStyleProperties.add(property);
                 return;
             }
@@ -1356,32 +1430,12 @@ export class UiStyleLowering {
         const sourceValue = gradientTextColor
             ? value.replace(/\bbackground\s*:\s*linear-gradient\([^;]*;?/gi, "")
             : value;
-        // RmlUi 6.4 does not accept calc() for positioned offsets. For the
-        // static inline CSS surface supported here, preserve the browser
-        // equation as a percentage offset plus a same-side pixel margin.
-        let lowered = sourceValue
-            .replace(/\bposition\s*:\s*fixed\b/gi, "position:absolute")
-            .replace(
-                /\bfont\s*:\s*(?:(\d+|normal|bold)\s+)?clamp\(\s*[0-9.]+px\s*,\s*[0-9.]+vw\s*,\s*([0-9.]+)px\s*\)\s+([^;]+)\s*;?/gi,
-                (_match, weight, maximum, family) =>
-                    `${weight ? `font-weight:${weight};` : ""}` +
-                    `font-size:${maximum}px;font-family:${String(family)};`,
-            )
-            .replace(
-                /\bfont\s*:\s*(?:(\d+|normal|bold)\s+)?([0-9]+(?:\.[0-9]*)?)(px|rem)(?:\s*\/\s*([0-9]+(?:\.[0-9]*)?(?:px|rem)?))?\s+([^;]+)\s*;?/gi,
-                (_match, weight, size, unit, lineHeight, family) =>
-                    `${weight ? `font-weight:${weight};` : ""}` +
-                    `font-size:${size}${unit};` +
-                    `${lineHeight ? `line-height:${lineHeight};` : ""}` +
-                    `font-family:${String(family)};`,
-            )
-            .replace(
-                /\bfont\s*:\s*(?:(\d+|normal|bold)\s+)?clamp\(\s*[^,]+,\s*[^,]+,\s*([0-9]+(?:\.[0-9]*)?)(px|rem)\s*\)\s+([^;]+)\s*;?/gi,
-                (_match, weight, maximum, unit, family) =>
-                    `${weight ? `font-weight:${weight};` : ""}` +
-                    `font-size:${maximum}${unit};` +
-                    `font-family:${String(family)};`,
-            )
+        let lowered = expandCssFontShorthands(
+            sourceValue.replace(
+                /\bposition\s*:\s*fixed\b/gi,
+                "position:absolute",
+            ),
+        )
             .replace(
                 /\binset\s*:\s*([^;]+)\s*;?/gi,
                 (_match, offsets: string) => {
@@ -1396,8 +1450,8 @@ export class UiStyleLowering {
                 (declaration: string, background: string) => {
                     if (!/(?:linear|radial|conic)-gradient\(/i.test(background))
                         return declaration;
-                    const decorators = uiGradientBackground(background);
-                    if (decorators === undefined)
+                    const parts = uiGradientBackgroundParts(background);
+                    if (parts === undefined)
                         return this.uiStyleRefusal(
                             site,
                             "background",
@@ -1405,7 +1459,7 @@ export class UiStyleLowering {
                         );
                     // The layers are the background image the PAL's
                     // background cascade paints, as a longhand's are.
-                    return `${UiStyleLowering.uiShorthandResetStyle("background")}background-color:transparent;background-image:${decorators};`;
+                    return `${UiStyleLowering.uiShorthandResetStyle("background")}background-color:${parts.color ?? "transparent"};background-image:${parts.decorators};`;
                 },
             )
             // A browser background can combine a fallback colour with a
@@ -1477,13 +1531,6 @@ export class UiStyleLowering {
                     gradientTextColor
                         ? `${separator}color:${gradientTextColor}`
                         : declaration,
-            )
-            .replace(
-                /\b(left|top|right|bottom)\s*:\s*calc\(\s*([+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+))%\s*([+-])\s*([0-9]+(?:\.[0-9]*)?|\.[0-9]+)px\s*\)\s*;?/gi,
-                (_match, property, percent, sign, pixels) =>
-                    `${String(property).toLowerCase()}:${percent}%;` +
-                    `margin-${String(property).toLowerCase()}:` +
-                    `${sign === "-" ? "-" : ""}${pixels}px;`,
             );
 
         if (gradientTextColors.length > 1) {
@@ -1577,6 +1624,12 @@ export class UiStyleLowering {
                 literal = "1";
             } else if (property === "transition") {
                 literal = literal.replace(/\btransform\b/g, "bbl-transform");
+            } else if (
+                property === "transform-origin" &&
+                /(?:calc|min|max|clamp)\(/i.test(literal) &&
+                literal.includes("%")
+            ) {
+                nativeProperty = "--bbl-transform-origin";
             } else if (property === "--bbl-outline") {
                 literal = UI_ZERO_LENGTH.test(literal.trim())
                     ? "none"
@@ -1948,6 +2001,50 @@ export class UiStyleLowering {
                             width,
                         ),
                     });
+                    continue;
+                }
+                if (/^@property\b/i.test(header)) {
+                    const propMatch = /^@property\s+(--[A-Za-z0-9_-]+)$/i.exec(
+                        header,
+                    );
+                    if (
+                        !propMatch ||
+                        UiStyleLowering.uiStyleContainsBlock(body)
+                    )
+                        refuseSelector(header);
+                    let initialValue: string | undefined;
+                    UiStyleLowering.forEachUiStyleDeclaration(
+                        body,
+                        (declaration) => {
+                            const trimmed = declaration.trim();
+                            if (!trimmed) return;
+                            const colon = trimmed.indexOf(":");
+                            if (colon < 0) refuseSelector(header);
+                            const desc = trimmed
+                                .slice(0, colon)
+                                .trim()
+                                .toLowerCase();
+                            const val = trimmed.slice(colon + 1).trim();
+                            if (desc === "initial-value") initialValue = val;
+                            else if (desc !== "syntax" && desc !== "inherits")
+                                refuseSelector(header);
+                        },
+                    );
+                    if (initialValue) {
+                        const rootSeq =
+                            parseUiSelectorSequence(":where(:root)");
+                        if (rootSeq)
+                            rules.push({
+                                kind: "sequence",
+                                primary: ":where(:root)",
+                                sequence: rootSeq,
+                                hover: false,
+                                style: `${propMatch![1]!}: ${initialValue};`,
+                                selector: ":where(:root)",
+                                ...inherited,
+                                ...(site ? { site } : {}),
+                            });
+                    }
                     continue;
                 }
                 if (header.startsWith("@")) refuseSelector(header);

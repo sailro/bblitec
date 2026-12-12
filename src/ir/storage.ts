@@ -21,8 +21,10 @@ import {
     isArraySite,
     isDictionarySite,
     isFunction,
+    isJsonSite,
     isLayout,
     isMapSite,
+    isPromiseSite,
     isSetSite,
     isTypedSite,
     representationOf,
@@ -30,6 +32,7 @@ import {
     type Allocation,
     type ArraySite,
     type DictionarySite,
+    type JsonSite,
     type MapSite,
     type NativeElement,
     type SetSite,
@@ -43,8 +46,10 @@ export {
     engineHandleKind,
     helperReadHandle,
     localClosure,
+    nativeWeakMapMethod,
     mapIteration,
     nativeMapMethod,
+    objectEntriesOf,
     presentEngineHandleKind,
     representationOf,
 } from "./storage-types.js";
@@ -102,20 +107,33 @@ export function analyzeStorage(
         bakedVideos,
     );
 
+    // Pre-index group members once to avoid O(N^2) scans over layouts and groups.
+    const arraySitesByGroup = new Map<Allocation, ArraySite[]>();
+    for (const [member, group] of natives.groups) {
+        if (!isArraySite(member)) continue;
+        let list = arraySitesByGroup.get(group);
+        if (!list) arraySitesByGroup.set(group, (list = []));
+        list.push(member);
+    }
+    const layoutsByGroup = new Map<Allocation, IrLayout[]>();
+    for (const layout of program.layouts) {
+        const group = natives.groups.get(layout);
+        if (!group) continue;
+        let list = layoutsByGroup.get(group);
+        if (!list) layoutsByGroup.set(group, (list = []));
+        list.push(layout);
+    }
+
     // A tuple struct's length, its literals' own where they share one.
     const tupleLengths = new Map<number, number>();
     for (const [root, layout] of natives.tuples) {
         const sizes = new Set(
-            [...natives.groups]
-                .filter(
-                    ([member, group]) => group === root && isArraySite(member),
-                )
-                .map(([member]) => {
-                    const node = (member as ArraySite).node;
-                    return ts.isArrayLiteralExpression(node)
-                        ? node.elements.length
-                        : layout.fields.length;
-                }),
+            (arraySitesByGroup.get(root) ?? []).map((member) => {
+                const node = member.node;
+                return ts.isArrayLiteralExpression(node)
+                    ? node.elements.length
+                    : layout.fields.length;
+            }),
         );
         tupleLengths.set(
             layout.id,
@@ -123,17 +141,17 @@ export function analyzeStorage(
         );
     }
     const arrayIds = new Map<
-        ArraySite | MapSite | SetSite | DictionarySite | TypedSite,
+        ArraySite | MapSite | SetSite | DictionarySite | TypedSite | JsonSite,
         number
     >();
     for (const root of new Set(natives.groups.values()))
-        if (!isLayout(root) && !isFunction(root))
+        if (!isLayout(root) && !isFunction(root) && !isPromiseSite(root))
             arrayIds.set(root, arrayIds.size);
-    /** The absent value a struct group's field admits, across its layouts. */
+    /** The absent value a struct or tuple group's field admits, across its layouts. */
     const slotAbsent = (root: IrLayout, name: string): Absent => {
+        const groupLayouts = layoutsByGroup.get(root) ?? [root];
         const kinds = new Set(
-            program.layouts
-                .filter((layout) => natives.groups.get(layout) === root)
+            groupLayouts
                 .flatMap((layout) =>
                     layout.fields
                         .filter((each) => each.name === name)
@@ -163,44 +181,63 @@ export function analyzeStorage(
                       id: root.id,
                       absent: natives.absents.get(root) ?? "none",
                   }
-                : isTypedSite(root) && root.type === DATA_VIEW
-                  ? { kind: "data-view" }
-                  : isTypedSite(root)
+                : isJsonSite(root)
+                  ? { kind: "json" }
+                  : isPromiseSite(root)
                     ? {
-                          kind: "typed-numbers",
-                          id: arrayIds.get(root)!,
-                          type: root.type,
+                          kind: "promise",
+                          value: elementRepresentation(
+                              natives.promises.get(root)!,
+                          ),
                       }
-                    : isDictionarySite(root)
-                      ? {
-                            kind: "typed-dictionary",
-                            id: arrayIds.get(root)!,
-                            value: elementRepresentation(
-                                natives.elements.get(root)!,
-                            ),
-                        }
-                      : isSetSite(root)
+                    : isTypedSite(root) && root.type === DATA_VIEW
+                      ? { kind: "data-view" }
+                      : isTypedSite(root)
                         ? {
-                              kind: "typed-set",
+                              kind: "typed-numbers",
                               id: arrayIds.get(root)!,
-                              key: { kind: natives.keys.get(root)! },
+                              type: root.type,
                           }
-                        : isMapSite(root)
+                        : isDictionarySite(root)
                           ? {
-                                kind: "typed-map",
+                                kind: "typed-dictionary",
                                 id: arrayIds.get(root)!,
-                                key: { kind: natives.keys.get(root)! },
                                 value: elementRepresentation(
                                     natives.elements.get(root)!,
                                 ),
                             }
-                          : {
-                                kind: "typed-array",
-                                id: arrayIds.get(root)!,
-                                element: elementRepresentation(
-                                    natives.elements.get(root)!,
-                                ),
-                            };
+                          : isSetSite(root)
+                            ? {
+                                  kind: "typed-set",
+                                  id: arrayIds.get(root)!,
+                                  key: elementRepresentation(
+                                      natives.elements.get(root)!,
+                                  ),
+                              }
+                            : isMapSite(root)
+                              ? {
+                                    kind: "typed-map",
+                                    id: arrayIds.get(root)!,
+                                    key: root.weak
+                                        ? { kind: "dynamic" }
+                                        : {
+                                              kind: natives.keys.get(root) as
+                                                  "string" | "number",
+                                          },
+                                    value: elementRepresentation(
+                                        natives.elements.get(root)!,
+                                    ),
+                                    ...(root.weak
+                                        ? { weak: true as const }
+                                        : {}),
+                                }
+                              : {
+                                    kind: "typed-array",
+                                    id: arrayIds.get(root)!,
+                                    element: elementRepresentation(
+                                        natives.elements.get(root)!,
+                                    ),
+                                };
     bindNatives(natives, groupRepresentation);
     // The native allocations decided, a native struct's field read is no
     // unchecked one.
@@ -221,27 +258,32 @@ export function analyzeStorage(
                 ...(tupleLengths.has(root.id)
                     ? { length: tupleLengths.get(root.id)! }
                     : {}),
-                fields: slots.map((slot) => ({
-                    name: slot.name,
-                    ...(program.layouts.some(
+                fields: slots.map((slot) => {
+                    const unset = (layoutsByGroup.get(root) ?? []).some(
                         (layout) =>
-                            natives.groups.get(layout) === root &&
                             !layout.fields.some(
                                 (each) => each.name === slot.name,
                             ),
-                    )
-                        ? { unset: true as const }
-                        : {}),
-                    representation:
-                        slot.kind === "group"
-                            ? placeRepresentation(
-                                  groupRepresentation(slot.group),
-                                  slotAbsent(root, slot.name),
-                              )
-                            : slot.kind === "value"
-                              ? ({ kind: "dynamic" } as const)
-                              : fieldRepresentation(slot.representation),
-                })),
+                    );
+                    return {
+                        name: slot.name,
+                        ...(unset ? { unset: true as const } : {}),
+                        ...(unset &&
+                        slot.kind === "value" &&
+                        slot.stores.length === 0
+                            ? { neverSet: true as const }
+                            : {}),
+                        representation:
+                            slot.kind === "group"
+                                ? placeRepresentation(
+                                      groupRepresentation(slot.group),
+                                      slotAbsent(root, slot.name),
+                                  )
+                                : slot.kind === "value"
+                                  ? ({ kind: "dynamic" } as const)
+                                  : fieldRepresentation(slot.representation),
+                    };
+                }),
             })),
         field: (value) => {
             const [layout, ...others] = [
@@ -280,6 +322,9 @@ export function analyzeStorage(
                 ? { kind: "dynamic" }
                 : held;
         },
+        closedMethodTargets: (call) => natives.closedMethodCalls.get(call),
+        closedMethodOnly: (fn) => natives.closedMethodOnly.has(fn),
+        closedMethodClosure: (fn) => natives.closedMethodClosures.has(fn),
         layouts: (value) =>
             [...(storedNode(value)?.values ?? [])]
                 .filter(isLayout)
@@ -351,15 +396,23 @@ export function analyzeStorage(
                             .find((each) => each.name === slot.name)?.type ??
                         layouts
                             .map((layout) => fieldType(layout, slot.name))
-                            .find((each) => each !== undefined)!;
+                            .find((each) => each !== undefined);
                     const values = new Set(
                         layouts.flatMap((layout) => [
                             ...(fields.get(`${layout.id}.${slot.name}`)
                                 ?.values ?? []),
                         ]),
                     );
+                    const detail = type
+                        ? (placeReason(
+                              representationOf(checker, type, bakedVideos),
+                              type,
+                              values,
+                          ) ??
+                          `its stores give ${slot.stores.join(", ") || "nothing"}`)
+                        : `undeclared field (stores give ${slot.stores.join(", ") || "nothing"})`;
                     lines.push(
-                        `field\t${slot.name} of ${describeAllocation(root)}\t${placeReason(representationOf(checker, type, bakedVideos), type, values) ?? `its stores give ${slot.stores.join(", ") || "nothing"}`}`,
+                        `field\t${slot.name} of ${describeAllocation(root)}\t${detail}`,
                     );
                 }
             return lines;

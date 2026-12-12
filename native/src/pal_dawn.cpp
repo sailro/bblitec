@@ -4102,6 +4102,95 @@ public:
                             continue;
                         }
 #endif
+                        if (task.kind == FrameTaskKind::msaa_resolve) {
+                            const MsaaResolveTaskOptions& resolve = task.msaa_resolve;
+                            const RenderTargetRecord& src_rec = pal::resolve_render_target(
+                                engine, resolve.source_texture, target_user);
+                            DawnRenderTarget& src_gpu = pal::resolve_gpu_target(
+                                engine, state.render_targets, resolve.source_texture, target_user);
+                            DawnRenderTarget& dst_gpu = pal::resolve_gpu_target(
+                                engine, state.render_targets, resolve.output_target, target_user);
+                            const auto resolve_timing = timing_sequence.pass();
+                            if (target_sample_count(state, src_rec) <= 1) {
+                                if (resolve_timing && resolve_timing->begin)
+                                    encode_dawn_gpu_timestamp(encoder, *resolve_timing->begin);
+                                WGPUTexelCopyTextureInfo copy_src{};
+                                copy_src.texture = src_gpu.color;
+                                WGPUTexelCopyTextureInfo copy_dst{};
+                                copy_dst.texture = dst_gpu.color;
+                                const WGPUExtent3D extent{src_gpu.width, src_gpu.height, 1};
+                                wgpuCommandEncoderCopyTextureToTexture(encoder, &copy_src,
+                                                                       &copy_dst, &extent);
+                                if (resolve_timing)
+                                    encode_dawn_gpu_timestamp(encoder, resolve_timing->end);
+                            } else {
+                                WGPURenderPassColorAttachment attach =
+                                    WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
+                                attach.view = src_gpu.color_view;
+                                attach.resolveTarget = dst_gpu.color_view;
+                                attach.loadOp = WGPULoadOp_Load;
+                                attach.storeOp = WGPUStoreOp_Store;
+                                WGPURenderPassDescriptor desc = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
+                                desc.colorAttachmentCount = 1;
+                                desc.colorAttachments = &attach;
+                                const DawnPassTimestamps resolve_timestamps{resolve_timing};
+                                desc.timestampWrites = resolve_timestamps.get();
+                                DawnRenderPass pass{
+                                    wgpuCommandEncoderBeginRenderPass(encoder, &desc)};
+                                wgpuRenderPassEncoderEnd(pass);
+                                pass.reset();
+                            }
+                            if (resolve.resolve_depth &&
+                                resolve.depth_target.value != invalid_handle) {
+                                if (target_sample_count(state, src_rec) <= 1) {
+                                    DawnRenderTarget& depth_dst =
+                                        pal::resolve_gpu_target(engine, state.render_targets,
+                                                                resolve.depth_target, target_user);
+                                    WGPUTexelCopyTextureInfo copy_src{};
+                                    copy_src.texture = src_gpu.depth;
+                                    WGPUTexelCopyTextureInfo copy_dst{};
+                                    copy_dst.texture = depth_dst.depth;
+                                    const WGPUExtent3D extent{src_gpu.width, src_gpu.height, 1};
+                                    wgpuCommandEncoderCopyTextureToTexture(encoder, &copy_src,
+                                                                           &copy_dst, &extent);
+                                }
+#if BBLITE_DEPTH_RESOLVE_TASK
+                                else {
+                                    const FrameTaskRecord depth_task =
+                                        pal::FrameOptions::depth_resolve_task_of(resolve);
+                                    encode_depth_resolve(state, engine, encoder, depth_task,
+                                                         nullptr);
+                                }
+#endif
+                            }
+                            continue;
+                        }
+                        if (task.kind == FrameTaskKind::linear_image_processing) {
+#if BBLITE_RENDERER_TRANSMISSION || BBLITE_RENDERER_VOLUMETRIC_FOG
+                            const RenderTargetHandle linear_handle =
+                                pal::FrameOptions::linear_image_processing_source(engine,
+                                                                                  graph_scene);
+                            if (linear_handle.value != invalid_handle) {
+                                const DawnRenderTarget& linear_source = pal::resolve_gpu_target(
+                                    engine, state.render_targets, linear_handle, target_user);
+                                const DawnPassTimestamps present_timestamps{timing_sequence.pass()};
+                                encode_image_processing(state, encoder, surface_view, graph_scene,
+                                                        linear_source.color_view,
+                                                        present_timestamps.get());
+                                capture_source = surface_texture.texture;
+                                frame_graph_presented = true;
+                                continue;
+                            }
+#endif
+                            timing_sequence.passless();
+                            continue;
+                        }
+                        if (task.kind == FrameTaskKind::linear_after_opaque ||
+                            task.kind == FrameTaskKind::linear_transparent ||
+                            task.kind == FrameTaskKind::volumetric_fog_dust) {
+                            timing_sequence.passless();
+                            continue;
+                        }
                         const CopyTaskOptions& copy = task.copy;
                         if (frame_options.skip_copy_task(copy)) {
                             timing_sequence.passless();

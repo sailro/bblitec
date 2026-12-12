@@ -30,9 +30,12 @@
 #include "pal_runtime_trace.hpp"
 
 #include <algorithm>
+#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
+#include <limits>
+#include <string_view>
 #include <cstdio>
 #include <memory>
 #include <mutex>
@@ -159,6 +162,46 @@ public:
 
     /** Whether the SDL device came up at all; the PAL turns this into a throw. */
     bool opened() const { return stream_.value != nullptr; }
+
+    bool set_sink_id(std::string_view sink_id) {
+        SDL_AudioDeviceID target_id = SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK;
+        if (!sink_id.empty() && sink_id != "default") {
+            std::uint64_t parsed = 0;
+            const char* begin = sink_id.data();
+            const char* end = begin + sink_id.size();
+            const auto [ptr, ec] = std::from_chars(begin, end, parsed);
+            if (ec != std::errc{} || ptr != end || parsed == 0 ||
+                parsed > std::numeric_limits<SDL_AudioDeviceID>::max()) {
+                return false;
+            }
+            target_id = static_cast<SDL_AudioDeviceID>(parsed);
+        }
+        if (target_id == current_device_id_ && stream_.value)
+            return true;
+
+        SDL_AudioSpec spec{};
+        spec.format = SDL_AUDIO_F32;
+        spec.channels =
+            static_cast<int>(_outConfig.desired_channels ? _outConfig.desired_channels : 2);
+        spec.freq = static_cast<int>(sample_rate_ > 0.0f ? sample_rate_ : 48000.0f);
+
+        // Open paused first so an invalid or unplugged device leaves the live route intact.
+        SDL_AudioStream* next_stream =
+            SDL_OpenAudioDeviceStream(target_id, &spec, &AudioDeviceSdl3::feed, this);
+        if (!next_stream)
+            return false;
+
+        const bool was_running = running_;
+        if (stream_.value) {
+            SDL_PauseAudioStreamDevice(stream_.value);
+            SDL_DestroyAudioStream(stream_.value);
+        }
+        stream_.value = next_stream;
+        current_device_id_ = target_id;
+        if (was_running)
+            SDL_ResumeAudioStreamDevice(stream_.value);
+        return true;
+    }
 
     void start() override {
         if (!stream_.value)
@@ -295,6 +338,7 @@ private:
     int remainder_ = 0;
     bool running_ = false;
     float sample_rate_ = 0.0f;
+    SDL_AudioDeviceID current_device_id_ = SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK;
     // Destroy first, including when construction throws: closing the stream
     // joins its callback before the scratch and buses die. The subsystem it
     // opened under stays up for the run (`SdlAudioSubsystem`).

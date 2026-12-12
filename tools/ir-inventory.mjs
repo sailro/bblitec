@@ -36,6 +36,11 @@ import {
     pinnedBuildConditions,
 } from "../dist/src/compiler-node-flags.js";
 import { holdDistLock } from "../dist/src/dist-lock.js";
+import {
+    hostPageCompileOptions,
+    isHostPagePath,
+    readHostPage,
+} from "../dist/src/host-page.js";
 import { compileIrSource, IrRefusals } from "../dist/src/ir/compile.js";
 import {
     registrySceneCompileOptions,
@@ -54,7 +59,17 @@ import { writeReport } from "../dist/src/tooling/reports.js";
 /** @type {import("../src/tooling/flags.js").FlagSpec} */
 const FLAGS = {
     // `--part` / `--part-out`: a child's share of the registry under another condition set.
-    value: ["--out", "--root", "--previous", "--part", "--part-out"],
+    value: [
+        "--out",
+        "--root",
+        "--previous",
+        "--part",
+        "--part-out",
+        "--public-dir",
+        "--public-url",
+        "--site-root",
+        "--site-public-dir",
+    ],
     boolean: ["--registry"],
     positionals: Number.MAX_SAFE_INTEGER,
 };
@@ -77,6 +92,10 @@ const rootDir = parsed.values.get("--root") ?? ".";
 const previousPath = parsed.values.get("--previous");
 const partValue = parsed.values.get("--part");
 const partOutPath = parsed.values.get("--part-out");
+const publicDir = parsed.values.get("--public-dir");
+const publicUrl = parsed.values.get("--public-url");
+const siteRoot = parsed.values.get("--site-root");
+const sitePublicDir = parsed.values.get("--site-public-dir");
 const out = resolve(outDir);
 /** @typedef {{ construct: string, group: string, occurrences: number, weight: number }} PreviousClass */
 /** @type {{ lines: { skipped: number }, classes: PreviousClass[] } | undefined} */
@@ -113,11 +132,23 @@ const targets = registry
           }))
     : positionals.map((path) => {
           const file = resolve(path);
+          const pagePublicDir = sitePublicDir ?? publicDir;
+          const page = isHostPagePath(file)
+              ? readHostPage({
+                    path: file,
+                    ...(siteRoot !== undefined ? { root: siteRoot } : {}),
+                    ...(pagePublicDir !== undefined
+                        ? { publicDir: pagePublicDir }
+                        : {}),
+                })
+              : undefined;
           return {
               entry: relative(resolve(rootDir), file).replace(/\\/g, "/"),
-              file,
+              file: page ? page.entry : file,
               options: () => ({
-                  fileName: file,
+                  ...(page ? hostPageCompileOptions(page) : { fileName: file }),
+                  ...(publicDir !== undefined ? { publicDir } : {}),
+                  ...(publicUrl !== undefined ? { publicUrl } : {}),
                   readAssetBytes: readAssetBytesSync,
               }),
               conditions: pinnedBuildConditions(),

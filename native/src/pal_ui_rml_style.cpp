@@ -1,4 +1,5 @@
 #include "pal_ui_rml_internal.hpp"
+#include <numeric>
 
 namespace bbl {
 
@@ -197,11 +198,26 @@ UiComputedStyle ui_serialized_computed_style(Rml::Element& element,
         style.padding[side] = box.GetEdge(Rml::BoxArea::Padding, edge);
         style.border_width[side] = box.GetEdge(Rml::BoxArea::Border, edge);
     }
-    // An undefined custom property computes to nothing: an empty read.
+    // Requested custom properties and additional standard computed CSS properties.
     for (const std::string& name : custom_properties) {
-        const Rml::Property* value = element.GetProperty(specified_custom_property(name));
-        style.custom_properties.emplace_back(
-            name, value ? std::string(trim_css_token(value->Get<Rml::String>())) : std::string{});
+        if (name.starts_with("--")) {
+            const Rml::Property* value = element.GetProperty(specified_custom_property(name));
+            style.custom_properties.emplace_back(
+                name,
+                value ? std::string(trim_css_token(value->Get<Rml::String>())) : std::string{});
+        } else if (name == "font-family") {
+            style.custom_properties.emplace_back(name, std::string(computed.font_family()));
+        } else if (name == "font-size") {
+            style.custom_properties.emplace_back(
+                name, pal::detail::css_serialized_number(computed.font_size()) + "px");
+        } else if (name == "font-weight") {
+            style.custom_properties.emplace_back(
+                name, std::to_string(static_cast<int>(computed.font_weight())));
+        } else {
+            const Rml::Property* value = element.GetProperty(name);
+            style.custom_properties.emplace_back(name, value ? std::string(value->ToString())
+                                                             : std::string{});
+        }
     }
     return style;
 }
@@ -353,6 +369,143 @@ std::string rml_css_time_longhand_resets(std::string_view source) {
         },
         true);
     result.append(source.substr(copied));
+    return result;
+}
+
+/**
+ * Drops CSS custom-property (`--*`) items from a `transition` shorthand value,
+ * returning `"none"` if all items targeted custom properties. RmlUi's
+ * transition parser only accepts built-in properties; custom properties snap.
+ */
+std::string rml_css_transition_value(std::string_view value) {
+    if (value.find("--") == std::string_view::npos)
+        return std::string(value);
+    std::vector<std::string_view> kept;
+    bool stripped = false;
+    int depth = 0;
+    std::size_t start = 0;
+    auto push_item = [&](std::size_t end) {
+        const std::string_view item = trim_css_token(value.substr(start, end - start));
+        if (item.empty())
+            return;
+        const std::size_t sep = item.find_first_of(" \t\r\n");
+        const std::string_view head = sep == std::string_view::npos ? item : item.substr(0, sep);
+        if (head.starts_with("--")) {
+            stripped = true;
+            return;
+        }
+        kept.push_back(item);
+    };
+    for (std::size_t i = 0; i < value.size(); ++i) {
+        if (value[i] == '(')
+            ++depth;
+        else if (value[i] == ')' && depth > 0)
+            --depth;
+        else if (value[i] == ',' && depth == 0) {
+            push_item(i);
+            start = i + 1;
+        }
+    }
+    push_item(value.size());
+    if (!stripped)
+        return std::string(value);
+    if (kept.empty())
+        return "none";
+    std::string out;
+    for (std::size_t i = 0; i < kept.size(); ++i) {
+        if (i > 0)
+            out += ", ";
+        out.append(kept[i]);
+    }
+    return out;
+}
+
+std::string rml_css_transitions(std::string_view source) {
+    if (source.find("--") == std::string_view::npos)
+        return std::string(source);
+    std::string result;
+    std::size_t copied = 0;
+    for_each_css_declaration(
+        source,
+        [&](std::string_view declaration, std::size_t end) {
+            const std::size_t colon = declaration.find(':');
+            if (colon == std::string_view::npos)
+                return;
+            const auto name = trim_css_token(declaration.substr(0, colon));
+            if (!ascii_iequals(name, "transition"))
+                return;
+            const auto [declared, important] = split_css_important(declaration.substr(colon + 1));
+            const std::string rewritten = rml_css_transition_value(trim_css_token(declared));
+            if (rewritten == trim_css_token(declared))
+                return;
+            const std::size_t start = static_cast<std::size_t>(declaration.data() - source.data());
+            result.append(source.substr(copied, start - copied));
+            result += "transition:";
+            result += rewritten;
+            if (important)
+                result += " !important";
+            copied = end;
+        },
+        true);
+    result.append(source.substr(copied));
+    return result;
+}
+
+std::string rml_css_grid_baseline_fallback(std::string_view declarations) {
+    // RmlUi's grid formatter refuses `baseline` alignment on grid containers;
+    // degrade only grid rules' `baseline` alignment to `flex-start` while
+    // leaving flex `align-items: baseline` intact.
+    bool is_grid = false;
+    bool has_baseline = false;
+    for_each_css_declaration(
+        declarations,
+        [&](std::string_view declaration, std::size_t) {
+            const auto colon = declaration.find(':');
+            if (colon == std::string_view::npos)
+                return;
+            const auto name = trim_css_token(declaration.substr(0, colon));
+            const auto [declared, _] = split_css_important(declaration.substr(colon + 1));
+            const auto value = trim_css_token(declared);
+            if (ascii_iequals(name, "display") &&
+                (ascii_iequals(value, "grid") || ascii_iequals(value, "inline-grid"))) {
+                is_grid = true;
+            } else if ((ascii_iequals(name, "align-items") ||
+                        ascii_iequals(name, "justify-items") || ascii_iequals(name, "align-self") ||
+                        ascii_iequals(name, "justify-self")) &&
+                       ascii_iequals(value, "baseline")) {
+                has_baseline = true;
+            }
+        },
+        false);
+    if (!is_grid || !has_baseline)
+        return std::string(declarations);
+    std::string result;
+    result.reserve(declarations.size());
+    std::size_t copied = 0;
+    for_each_css_declaration(
+        declarations,
+        [&](std::string_view declaration, std::size_t end) {
+            const auto colon = declaration.find(':');
+            if (colon == std::string_view::npos)
+                return;
+            const auto name = trim_css_token(declaration.substr(0, colon));
+            if (!ascii_iequals(name, "align-items") && !ascii_iequals(name, "justify-items") &&
+                !ascii_iequals(name, "align-self") && !ascii_iequals(name, "justify-self"))
+                return;
+            const auto [declared, important] = split_css_important(declaration.substr(colon + 1));
+            if (!ascii_iequals(trim_css_token(declared), "baseline"))
+                return;
+            const std::size_t start =
+                static_cast<std::size_t>(declaration.data() - declarations.data());
+            result.append(declarations.substr(copied, start - copied));
+            result += name;
+            result += ":flex-start";
+            if (important)
+                result += " !important";
+            copied = end;
+        },
+        false);
+    result.append(declarations.substr(copied));
     return result;
 }
 
@@ -857,8 +1010,17 @@ std::uint32_t ui_style_rule_specificity(const UiStyleRule& rule) {
 ProjectedUiStyleSource project_ui_style_source(std::string_view style) {
     ProjectedUiStyleSource result;
     result.private_declarations = filter_private_ui_declarations(style, true);
-    std::string public_probe = filter_private_ui_declarations(style, false);
+    result.public_declarations = filter_private_ui_declarations(style, false);
+    std::string public_probe = result.public_declarations;
     result.declares_pointer_events = !take_css_declaration(public_probe, "pointer-events").empty();
+    const std::string declared_width =
+        js::string_lower(take_css_declaration(public_probe, "width"));
+    if ((declared_width == "max-content" || declared_width == "fit-content") &&
+        result.private_declarations.find("--bbl-intrinsic-min-width") == std::string::npos) {
+        if (!result.private_declarations.empty() && result.private_declarations.back() != ';')
+            result.private_declarations += ';';
+        result.private_declarations += "--bbl-intrinsic-min-width:max-content;";
+    }
     return result;
 }
 
@@ -898,25 +1060,120 @@ std::string UiRmlRuntime::project_css_math(std::string value, std::string_view p
 }
 
 std::string UiRmlRuntime::project_css(std::string value, std::string_view property) const {
-    // resize and the SVG presentation properties but opacity, which serialize into the SVG
-    // plugin's markup, are not RmlUi's.
-    static_cast<void>(take_css_declarations(value, [](std::string_view name) {
-        return css_property_name_equals(name, "resize") ||
-               std::any_of(ui_svg_presentation_properties.begin(),
-                           ui_svg_presentation_properties.end(), [name](std::string_view svg) {
-                               return svg != "opacity" && css_property_name_equals(name, svg);
-                           });
-    }));
-    if (property == "filter" || property.starts_with(specified_custom_prefix))
-        return value;
-    if (property.empty())
+    if (property.empty()) {
+        // resize and the SVG presentation properties but opacity, which serialize into the SVG
+        // plugin's markup, are not RmlUi's.
+        static_cast<void>(take_css_declarations(value, [](std::string_view name) {
+            return css_property_name_equals(name, "resize") ||
+                   std::any_of(ui_svg_presentation_properties.begin(),
+                               ui_svg_presentation_properties.end(), [name](std::string_view svg) {
+                                   return svg != "opacity" && css_property_name_equals(name, svg);
+                               });
+        }));
         return project_css_outside_filters(
-            rml_css_time_longhand_resets(
-                with_specified_custom_properties(rml_css_background_positions(value))),
+            rml_css_time_longhand_resets(rml_css_transitions(
+                with_specified_custom_properties(rml_css_background_positions(value)))),
             [this](std::string part) { return project_css_fragment(std::move(part), {}); });
+    }
+    if (property == "filter" || property.starts_with(specified_custom_prefix) ||
+        (property == "bbl-background-image" && !pal::ui_background_gradient(value)))
+        return value;
+    if (property == "transition")
+        value = rml_css_transition_value(value);
     if (property == "bbl-background-position")
         value = ui_background_offsets(value);
     return project_css_fragment(std::move(value), property);
+}
+
+/**
+ * CSS Transforms Level 2 allows `<percentage>` arguments inside `scale*()`
+ * functions and in the standalone `scale` property (e.g. `scaleX(70%)` ==
+ * `scaleX(0.7)`). RmlUi's transform parser accepts unitless numbers only, so
+ * normalize percentage scale factors to unitless numbers.
+ */
+std::string rml_css_scale_percentages(std::string value, std::string_view property) {
+    if (value.find('%') == std::string::npos)
+        return value;
+    const auto convert_numbers = [](std::string_view segment) {
+        std::string out;
+        out.reserve(segment.size());
+        std::size_t i = 0;
+        while (i < segment.size()) {
+            const char ch = segment[i];
+            const bool starts_num =
+                std::isdigit(static_cast<unsigned char>(ch)) ||
+                ((ch == '+' || ch == '-' || ch == '.') && i + 1 < segment.size() &&
+                 (std::isdigit(static_cast<unsigned char>(segment[i + 1])) ||
+                  segment[i + 1] == '.'));
+            if (starts_num &&
+                (i == 0 || (!std::isalnum(static_cast<unsigned char>(segment[i - 1])) &&
+                            segment[i - 1] != '_' && segment[i - 1] != '-'))) {
+                char* end = nullptr;
+                const std::string tail(segment.substr(i));
+                const double parsed = std::strtod(tail.c_str(), &end);
+                const std::size_t consumed = static_cast<std::size_t>(end - tail.c_str());
+                if (consumed > 0 && i + consumed < segment.size() && segment[i + consumed] == '%') {
+                    out += detail::css_serialized_number(parsed / 100.0);
+                    i += consumed + 1;
+                    continue;
+                }
+            }
+            out.push_back(ch);
+            ++i;
+        }
+        return out;
+    };
+    if (css_property_name_equals(property, "scale"))
+        return convert_numbers(value);
+    std::string out;
+    out.reserve(value.size());
+    std::size_t cursor = 0;
+    while (cursor < value.size()) {
+        std::size_t match_pos = std::string::npos;
+        std::size_t open_paren = std::string::npos;
+        for (std::size_t pos = cursor; pos < value.size(); ++pos) {
+            if (value[pos] != '(')
+                continue;
+            std::size_t name_start = pos;
+            while (name_start > cursor &&
+                   (std::isalnum(static_cast<unsigned char>(value[name_start - 1])) ||
+                    value[name_start - 1] == '-' || value[name_start - 1] == '_')) {
+                --name_start;
+            }
+            const std::string_view fn(value.data() + name_start, pos - name_start);
+            if (ascii_iequals(fn, "scale") || ascii_iequals(fn, "scalex") ||
+                ascii_iequals(fn, "scaley") || ascii_iequals(fn, "scalez") ||
+                ascii_iequals(fn, "scale3d")) {
+                match_pos = name_start;
+                open_paren = pos;
+                break;
+            }
+        }
+        if (match_pos == std::string::npos) {
+            out.append(value, cursor, std::string::npos);
+            break;
+        }
+        int depth = 1;
+        std::size_t close_paren = open_paren + 1;
+        while (close_paren < value.size() && depth > 0) {
+            if (value[close_paren] == '(')
+                ++depth;
+            else if (value[close_paren] == ')')
+                --depth;
+            if (depth > 0)
+                ++close_paren;
+        }
+        if (depth != 0) {
+            out.append(value, cursor, std::string::npos);
+            break;
+        }
+        out.append(value, cursor, open_paren + 1 - cursor);
+        out += convert_numbers(
+            std::string_view(value.data() + open_paren + 1, close_paren - (open_paren + 1)));
+        out.push_back(')');
+        cursor = close_paren + 1;
+    }
+    return out;
 }
 
 std::string UiRmlRuntime::project_css_fragment(std::string value, std::string_view property) const {
@@ -928,17 +1185,26 @@ std::string UiRmlRuntime::project_css_fragment(std::string value, std::string_vi
     value = rml_css_font_families(std::move(value), property);
     value = rml_css_filter_arguments(std::move(value));
     value = project_css_math(std::move(value), property);
+    value = rml_css_scale_percentages(std::move(value), property);
     value = rml_css_density_units(std::move(value));
     return rml_css_colors(std::move(value));
 }
 
-/** Completes the math and colours the projection left over var() once it is substituted. */
+/** Completes the math, font lists, and colours the projection left over var() once substituted. */
 std::string UiRmlRuntime::project_substituted_css(std::string value,
                                                   std::string_view property) const {
     // Filter arguments resolve their own arithmetic (UiResolvedFilter).
     if (property == "filter" || property == "backdrop-filter")
         return value;
+    if (property == "font-family") {
+        replace_all(value, "system-ui", css_font_family);
+        replace_all(value, "sans-serif", css_sans_family);
+        replace_all(value, "ui-monospace", css_monospace_family);
+        replace_all(value, "monospace", css_monospace_family);
+        return value;
+    }
     value = project_css_math(std::move(value), property);
+    value = rml_css_scale_percentages(std::move(value), property);
     return rml_css_resolve_variable_colors(rml_css_density_units(std::move(value)));
 }
 
@@ -980,10 +1246,30 @@ void UiRmlRuntime::set_projected_property(Rml::Element& element, const std::stri
         element.SetInlineProperty(name, {});
         if (name == "display")
             element.RemoveProperty("--bbl-authored-display");
+        if (name == "transform-origin")
+            element.RemoveProperty("--bbl-transform-origin");
         return;
     }
+    if (name == "bbl-text-gradient" || name == "--bbl-text-gradient")
+        inline_has_text_gradient = true;
     if (name == "display")
         element.SetProperty("--bbl-authored-display", "1");
+    if (name == "transform-origin") {
+        const bool percentage_math =
+            value.find('%') != std::string::npos &&
+            (value.find("calc(") != std::string::npos || value.find("min(") != std::string::npos ||
+             value.find("max(") != std::string::npos || value.find("clamp(") != std::string::npos);
+        if (percentage_math) {
+            const std::string projected_origin = project_css(value, "--bbl-transform-origin");
+            has_custom_transform_origin = true;
+            if (important)
+                set_important_inline_property(element, "--bbl-transform-origin", projected_origin);
+            else
+                element.SetInlineProperty("--bbl-transform-origin", projected_origin);
+            return;
+        }
+        element.RemoveProperty("--bbl-transform-origin");
+    }
     const bool checked = name == "float" || name == "clear" || name == "object-fit" ||
                          name == "filter" || name == "overflow-wrap" || name == "word-break" ||
                          name == "flex" || name.starts_with("flex-") || name == "align-self" ||
@@ -1030,13 +1316,18 @@ bool UiRmlRuntime::sync_root_font_math() {
     throw std::runtime_error("Root font size and CSS length math did not converge.");
 }
 
-bool UiRmlRuntime::style_rule_media_matches(const UiStyleRule& rule) const {
+bool UiRmlRuntime::style_media_matches(UiOrientation orientation, const UiViewportBounds& viewport,
+                                       const UiMediaCondition& media) const {
     const double density = std::max(1.0f, density_ratio);
     const double width = static_cast<double>(viewport_width) / density;
     const double height = static_cast<double>(viewport_height) / density;
-    return (rule.orientation == UiOrientation::Any ||
-            (viewport_width <= viewport_height) == (rule.orientation == UiOrientation::Portrait)) &&
-           rule.viewport.matches(width, height) && rule.media.matches(media_device);
+    return (orientation == UiOrientation::Any ||
+            (viewport_width <= viewport_height) == (orientation == UiOrientation::Portrait)) &&
+           viewport.matches(width, height) && media.matches(media_device);
+}
+
+bool UiRmlRuntime::style_rule_media_matches(const UiStyleRule& rule) const {
+    return style_media_matches(rule.orientation, rule.viewport, rule.media);
 }
 
 /** Whether a media theme of the sheet names the reduced-motion preference. */
@@ -1074,10 +1365,47 @@ bool UiRmlRuntime::sync_media_themes() {
     return true;
 }
 
+namespace {
+void read_keyframe_element_vars(const UiElementRecord& record, const std::vector<std::string>& vars,
+                                std::unordered_map<std::string, std::string>& values) {
+    values.clear();
+    if (const auto it = record.attributes.find("style"); it != record.attributes.end()) {
+        for_each_css_declaration(it->second, [&](std::string_view decl) {
+            const std::size_t colon = decl.find(':');
+            if (colon == std::string_view::npos)
+                return;
+            const std::string prop(trim_css_token(decl.substr(0, colon)));
+            if (std::find(vars.begin(), vars.end(), prop) != vars.end())
+                values[prop] = std::string(trim_css_token(decl.substr(colon + 1)));
+        });
+    }
+    for (const std::string& var_name : vars) {
+        if (const auto it = record.style_properties.find(var_name);
+            it != record.style_properties.end()) {
+            values[var_name] = std::string(trim_css_token(it->second));
+        }
+    }
+}
+
+std::string keyframe_variant_key(const std::vector<std::string>& vars,
+                                 const std::unordered_map<std::string, std::string>& values) {
+    std::string key;
+    for (const std::string& var_name : vars) {
+        key += var_name;
+        key.push_back('=');
+        if (const auto it = values.find(var_name); it != values.end())
+            key += it->second;
+        key.push_back(';');
+    }
+    return key;
+}
+} // namespace
+
 void UiRmlRuntime::sync_style_sheet(bool viewport_changed) {
     if (!viewport_changed && projected_style_revision == engine.ui_style_revision &&
         document->GetStyleSheetContainer())
         return;
+    parameterized_keyframes_dirty = false;
     // Browser user-agent defaults belong below author rules, in the
     // user-agent origin revert rolls back to. Keeping them in this cascade
     // rather than on each element also lets :hover and media rules
@@ -1090,11 +1418,62 @@ void UiRmlRuntime::sync_style_sheet(bool viewport_changed) {
     std::string source;
     std::vector<Rml::String> selectors;
     std::vector<MediaTheme> themes;
+    std::vector<CachedPrivateStyleRule> private_rules_cache;
+    std::vector<const UiStyleRule*> private_rule_sources;
+    std::vector<CachedGeneratedRule> generated_rules_cache;
+    std::vector<const UiStyleRule*> generated_rule_sources;
+    std::vector<ActiveStyleRuleRef> element_rules_cache;
+    std::vector<const UiStyleRule*> element_rule_sources;
+    bool any_private_state_rule = false;
+    bool any_generated_state_rule = false;
+    const auto rule_uses_interaction_state = [](const UiStyleRule& rule) {
+        if (rule.hover || rule.active || rule.focus_visible)
+            return true;
+        for (const auto kind :
+             {UiSelectorTestKind::Hover, UiSelectorTestKind::Active, UiSelectorTestKind::Focus,
+              UiSelectorTestKind::FocusVisible, UiSelectorTestKind::FocusWithin,
+              UiSelectorTestKind::Disabled, UiSelectorTestKind::Checked}) {
+            if (ui_selector_uses_test(rule.sequence, kind))
+                return true;
+        }
+        return false;
+    };
+    std::unordered_set<std::string> selector_attrs;
+    const auto collect_selector_attrs =
+        [&selector_attrs](const auto& self, const std::vector<UiSelectorStep>& steps) -> void {
+        for (const UiSelectorStep& step : steps) {
+            for (const UiSelectorTest& test : step.tests) {
+                if ((test.kind == UiSelectorTestKind::Attribute ||
+                     test.kind == UiSelectorTestKind::Equals) &&
+                    !test.name.empty()) {
+                    selector_attrs.insert(js::string_lower(test.name));
+                }
+                for (const auto& alt : test.alternatives)
+                    self(self, alt);
+            }
+        }
+    };
+    std::vector<std::string> animation_declarations;
     observes_focus_within = false;
     observes_generated_content = false;
     focus_within_revision = std::numeric_limits<std::uint64_t>::max();
-    const auto append_rule = [&source, &selectors, &themes, this](const UiStyleRule& rule) {
+    std::size_t rule_order = 0;
+    const auto append_rule = [&source, &selectors, &themes, &private_rules_cache,
+                              &private_rule_sources, &generated_rules_cache,
+                              &generated_rule_sources, &element_rules_cache, &element_rule_sources,
+                              &any_private_state_rule, &any_generated_state_rule,
+                              &rule_uses_interaction_state, &animation_declarations,
+                              &collect_selector_attrs, &rule_order,
+                              this](std::uint32_t style_elem_index, std::size_t rule_index,
+                                    const UiStyleRule& rule) {
+        const std::size_t order = rule_order++;
         selectors.push_back(ui_style_rule_selector(rule, true));
+        collect_selector_attrs(collect_selector_attrs, rule.sequence);
+        if (rule.generated == UiGeneratedPart::None && rule.range == UiRangePart::None &&
+            rule.scrollbar == UiScrollbarPart::None) {
+            element_rules_cache.push_back({style_elem_index, rule_index, order});
+            element_rule_sources.push_back(&rule);
+        }
         auto theme = std::find_if(themes.begin(), themes.end(), [&](const auto& candidate) {
             return candidate.condition == rule.media;
         });
@@ -1105,8 +1484,51 @@ void UiRmlRuntime::sync_style_sheet(bool viewport_changed) {
             observes_focus_within ||
             ui_selector_uses_test(rule.sequence, UiSelectorTestKind::FocusWithin);
         observes_generated_content = observes_generated_content || rule.content.has_value();
-        const std::string public_style = filter_private_ui_declarations(rule.style, false);
+        std::string public_declarations;
+        if (rule.generated != UiGeneratedPart::None) {
+            std::string declarations = filter_private_ui_declarations(rule.style, true);
+            const bool abs_inline =
+                !take_css_declaration(declarations, "--bbl-absolute-inline").empty();
+            if (rule.content || abs_inline) {
+                const bool uses_state = rule_uses_interaction_state(rule);
+                any_generated_state_rule = any_generated_state_rule || uses_state;
+                generated_rules_cache.push_back(
+                    {order, ui_style_rule_specificity(rule), rule.generated, rule.content,
+                     abs_inline, uses_state, rule.orientation, rule.viewport, rule.media});
+                generated_rule_sources.push_back(&rule);
+            }
+            public_declarations = filter_private_ui_declarations(rule.style, false);
+        } else if (rule.range == UiRangePart::None && rule.scrollbar == UiScrollbarPart::None) {
+            ProjectedUiStyleSource projected_source = project_ui_style_source(rule.style);
+            public_declarations = std::move(projected_source.public_declarations);
+            if (!projected_source.private_declarations.empty() ||
+                projected_source.declares_pointer_events) {
+                const bool uses_state = rule_uses_interaction_state(rule);
+                any_private_state_rule = any_private_state_rule || uses_state;
+                private_rules_cache.push_back({order, ui_style_rule_specificity(rule),
+                                               std::move(projected_source.private_declarations),
+                                               projected_source.declares_pointer_events, uses_state,
+                                               rule.orientation, rule.viewport, rule.media});
+                private_rule_sources.push_back(&rule);
+            }
+        } else {
+            public_declarations = filter_private_ui_declarations(rule.style, false);
+        }
+        const std::string public_style =
+            rml_css_grid_baseline_fallback(std::move(public_declarations));
         require_parsed_motion(public_style);
+        if (public_style.find("animation:") != std::string::npos ||
+            public_style.find("animation :") != std::string::npos) {
+            for_each_css_declaration(public_style, [&](std::string_view decl) {
+                const std::size_t colon = decl.find(':');
+                if (colon == std::string_view::npos)
+                    return;
+                const std::string_view prop = trim_css_token(decl.substr(0, colon));
+                if (ascii_iequals(prop, "animation")) {
+                    animation_declarations.emplace_back(trim_css_token(decl.substr(colon + 1)));
+                }
+            });
+        }
         // Empty conditional nodes still register thresholds used by native
         // presentation adaptations and content-only generated parts.
         if (public_style.empty() && rule.container_max_width < 0.0)
@@ -1136,19 +1558,228 @@ void UiRmlRuntime::sync_style_sheet(bool viewport_changed) {
         source += "\n";
     };
     for_each_active_style_rule(append_rule);
+    std::vector<std::size_t> private_order(private_rules_cache.size());
+    std::iota(private_order.begin(), private_order.end(), std::size_t{0});
+    std::stable_sort(private_order.begin(), private_order.end(), [&](std::size_t a, std::size_t b) {
+        const auto& left = private_rules_cache[a];
+        const auto& right = private_rules_cache[b];
+        if (left.specificity != right.specificity)
+            return left.specificity < right.specificity;
+        return left.rule_order < right.rule_order;
+    });
+    cached_private_style_rules.clear();
+    cached_private_style_rules.reserve(private_order.size());
+    private_rule_index.clear();
+    bool any_private_has = false;
+    bool any_private_sibling = false;
+    for (std::size_t sorted_idx = 0; sorted_idx < private_order.size(); ++sorted_idx) {
+        const std::size_t orig = private_order[sorted_idx];
+        const std::size_t order_idx = private_rules_cache[orig].rule_order;
+        const std::string_view sel = order_idx < selectors.size()
+                                         ? std::string_view(selectors[order_idx])
+                                         : std::string_view{};
+        if (!any_private_has && sel.find(":has(") != std::string_view::npos)
+            any_private_has = true;
+        if (!any_private_sibling &&
+            (sel.find('+') != std::string_view::npos || sel.find('~') != std::string_view::npos))
+            any_private_sibling = true;
+        cached_private_style_rules.push_back(std::move(private_rules_cache[orig]));
+        private_rule_index.add(*private_rule_sources[orig], sorted_idx);
+    }
+    any_private_rule_uses_interaction_state = any_private_state_rule;
+    any_private_rule_uses_has = any_private_has;
+    any_private_rule_uses_sibling = any_private_sibling;
+    private_style_rules_dirty = true;
+    cached_generated_rules = std::move(generated_rules_cache);
+    generated_rule_index.clear();
+    for (std::size_t idx = 0; idx < cached_generated_rules.size(); ++idx)
+        generated_rule_index.add(*generated_rule_sources[idx], idx);
+    any_generated_rule_uses_interaction_state = any_generated_state_rule;
+    cached_element_rules = std::move(element_rules_cache);
+    element_rule_index.clear();
+    for (std::size_t idx = 0; idx < cached_element_rules.size(); ++idx)
+        element_rule_index.add(*element_rule_sources[idx], idx);
+    active_style_rule_count = rule_order;
+    selector_attribute_names = std::move(selector_attrs);
     style_selectors.set(selectors);
     if (themes != media_themes) {
         media_themes = std::move(themes);
         media_themes_changed = true;
     }
-    for_each_active_style_element(
-        [&source](const UiElementRecord& record) { source += record.style_keyframes; });
+    std::string keyframes_raw;
+    for_each_active_style_element([&keyframes_raw](std::uint32_t, const UiElementRecord& record) {
+        keyframes_raw += record.style_keyframes;
+    });
+    source += keyframes_raw;
+
+    // RmlUi parses `@keyframes` at stylesheet load time and cannot resolve element-local
+    // `var(--...)` inside keyframe rules. Specialize any `@keyframes` block referencing
+    // custom properties per distinct custom-property tuple present on elements.
+    std::vector<ParameterizedKeyframeSpec> next_param_kf;
+    if (keyframes_raw.find("var(--") != std::string::npos) {
+        const auto substitute_vars =
+            [](const std::string& body,
+               const std::unordered_map<std::string, std::string>& values) {
+                std::string out;
+                out.reserve(body.size());
+                std::size_t pos = 0;
+                while (pos < body.size()) {
+                    const std::size_t at = body.find("var(--", pos);
+                    if (at == std::string::npos) {
+                        out.append(body, pos, std::string::npos);
+                        break;
+                    }
+                    out.append(body, pos, at - pos);
+                    int depth = 1;
+                    std::size_t scan = at + 4;
+                    std::size_t comma = std::string::npos;
+                    while (scan < body.size() && depth > 0) {
+                        if (body[scan] == '(')
+                            ++depth;
+                        else if (body[scan] == ')')
+                            --depth;
+                        else if (body[scan] == ',' && depth == 1 && comma == std::string::npos)
+                            comma = scan;
+                        if (depth > 0)
+                            ++scan;
+                    }
+                    if (depth != 0) {
+                        out.append(body, at, std::string::npos);
+                        break;
+                    }
+                    const std::string var_name(trim_css_token(
+                        std::string_view(body.data() + at + 4,
+                                         (comma == std::string::npos ? scan : comma) - (at + 4))));
+                    const std::string fallback =
+                        comma == std::string::npos
+                            ? std::string{}
+                            : std::string(trim_css_token(
+                                  std::string_view(body.data() + comma + 1, scan - (comma + 1))));
+                    if (const auto found = values.find(var_name);
+                        found != values.end() && !found->second.empty()) {
+                        out += found->second;
+                    } else if (!fallback.empty()) {
+                        out += fallback;
+                    } else {
+                        out += "0";
+                    }
+                    pos = scan + 1;
+                }
+                return out;
+            };
+
+        std::size_t cursor = 0;
+        while (cursor < keyframes_raw.size()) {
+            const std::size_t kf_pos = keyframes_raw.find("@keyframes", cursor);
+            if (kf_pos == std::string::npos)
+                break;
+            std::size_t name_start = kf_pos + 10;
+            while (name_start < keyframes_raw.size() &&
+                   std::isspace(static_cast<unsigned char>(keyframes_raw[name_start]))) {
+                ++name_start;
+            }
+            const std::size_t open_brace = keyframes_raw.find('{', name_start);
+            if (open_brace == std::string::npos)
+                break;
+            const std::string kf_name(trim_css_token(
+                std::string_view(keyframes_raw.data() + name_start, open_brace - name_start)));
+            int depth = 1;
+            std::size_t scan = open_brace + 1;
+            while (scan < keyframes_raw.size() && depth > 0) {
+                if (keyframes_raw[scan] == '{')
+                    ++depth;
+                else if (keyframes_raw[scan] == '}')
+                    --depth;
+                if (depth > 0)
+                    ++scan;
+            }
+            if (depth != 0)
+                break;
+            const std::string body = keyframes_raw.substr(open_brace + 1, scan - (open_brace + 1));
+            cursor = scan + 1;
+            if (kf_name.empty() || body.find("var(--") == std::string::npos)
+                continue;
+            std::vector<std::string> vars;
+            for (std::size_t vpos = body.find("var(--"); vpos != std::string::npos;
+                 vpos = body.find("var(--", vpos + 6)) {
+                std::size_t vend = vpos + 4;
+                while (vend < body.size() && body[vend] != ',' && body[vend] != ')' &&
+                       !std::isspace(static_cast<unsigned char>(body[vend]))) {
+                    ++vend;
+                }
+                std::string vname = body.substr(vpos + 4, vend - (vpos + 4));
+                if (vname.starts_with("--") &&
+                    std::find(vars.begin(), vars.end(), vname) == vars.end()) {
+                    vars.push_back(std::move(vname));
+                }
+            }
+            if (vars.empty())
+                continue;
+            std::string matching_anim;
+            for (const std::string& decl : animation_declarations) {
+                if (decl.find(kf_name) != std::string::npos) {
+                    matching_anim = decl;
+                    break;
+                }
+            }
+            if (matching_anim.empty())
+                continue;
+            ParameterizedKeyframeSpec spec;
+            spec.name = kf_name;
+            spec.vars = std::move(vars);
+            std::unordered_map<std::string, std::string> elem_values;
+            for (const UiElementRecord& elem : engine.ui_elements) {
+                if (elem.retired)
+                    continue;
+                read_keyframe_element_vars(elem, spec.vars, elem_values);
+                if (elem_values.empty())
+                    continue;
+                std::string key = keyframe_variant_key(spec.vars, elem_values);
+                if (spec.variants.contains(key))
+                    continue;
+                const std::size_t variant_id = spec.variants.size();
+                spec.variants.emplace(std::move(key), variant_id);
+                const std::string specialized_name =
+                    kf_name + "__bbl_" + std::to_string(variant_id);
+                const std::string substituted_body = substitute_vars(body, elem_values);
+                source += "@keyframes " + specialized_name + "{" + substituted_body + "}\n";
+                std::string rewritten_anim = matching_anim;
+                replace_all(rewritten_anim, kf_name, specialized_name);
+                source += "[data-bbl-kf-" + kf_name + "=\"" + std::to_string(variant_id) +
+                          "\"]{animation:" + rewritten_anim + ";}\n";
+            }
+            if (!spec.variants.empty())
+                next_param_kf.push_back(std::move(spec));
+        }
+    }
+    parameterized_keyframes = std::move(next_param_kf);
     source = project_css(std::move(source));
     if (user_agent + source == projected_style_sheet_source && document->GetStyleSheetContainer()) {
         projected_style_revision = engine.ui_style_revision;
         return;
     }
     projected_style_sheet_source = user_agent + source;
+    sheet_has_text_gradient = source.find("bbl-text-gradient") != std::string::npos;
+    sheet_has_interaction_text_gradient = false;
+    if (sheet_has_text_gradient) {
+        std::size_t pos = 0;
+        while ((pos = source.find("bbl-text-gradient", pos)) != std::string::npos) {
+            const std::size_t open = source.rfind('{', pos);
+            if (open != std::string::npos) {
+                const std::size_t prev = source.rfind('}', open);
+                const std::size_t start = prev == std::string::npos ? 0 : prev + 1;
+                const std::string_view selector(source.data() + start, open - start);
+                if (selector.find(":hover") != std::string_view::npos ||
+                    selector.find(":active") != std::string_view::npos ||
+                    selector.find(":focus") != std::string_view::npos ||
+                    selector.find(":checked") != std::string_view::npos) {
+                    sheet_has_interaction_text_gradient = true;
+                    break;
+                }
+            }
+            pos += 17;
+        }
+    }
     invalidate_gradient_text();
     auto style_sheet = Rml::Factory::InstanceStyleSheetString(user_agent);
     auto author = source.empty() ? nullptr : Rml::Factory::InstanceStyleSheetString(source);
@@ -1162,6 +1793,148 @@ void UiRmlRuntime::sync_style_sheet(bool viewport_changed) {
     projected_style_revision = engine.ui_style_revision;
 }
 
+void UiRmlRuntime::sync_parameterized_keyframe_attrs(Rml::Element& raw,
+                                                     const UiElementRecord& record) {
+    if (parameterized_keyframes.empty())
+        return;
+    std::unordered_map<std::string, std::string> elem_values;
+    for (const ParameterizedKeyframeSpec& spec : parameterized_keyframes) {
+        read_keyframe_element_vars(record, spec.vars, elem_values);
+        const std::string attr_name = "data-bbl-kf-" + spec.name;
+        if (elem_values.empty()) {
+            if (raw.HasAttribute(attr_name))
+                raw.RemoveAttribute(attr_name);
+            continue;
+        }
+        const std::string key = keyframe_variant_key(spec.vars, elem_values);
+        if (const auto found = spec.variants.find(key); found != spec.variants.end()) {
+            const std::string val = std::to_string(found->second);
+            if (raw.GetAttribute<Rml::String>(attr_name, "") != val)
+                raw.SetAttribute(attr_name, val);
+        } else {
+            parameterized_keyframes_dirty = true;
+        }
+    }
+}
+
+void UiRmlRuntime::StyleRuleBucketIndex::add(const UiStyleRule& rule, std::size_t index) {
+    switch (rule.selector) {
+    case UiStyleSelectorKind::Id:
+        by_id[rule.primary].push_back(index);
+        return;
+    case UiStyleSelectorKind::Class:
+    case UiStyleSelectorKind::CompoundClass:
+    case UiStyleSelectorKind::TagClass:
+    case UiStyleSelectorKind::TagChildClass:
+        by_class[rule.primary].push_back(index);
+        return;
+    case UiStyleSelectorKind::IdDescendantClass:
+        by_class[rule.secondary].push_back(index);
+        return;
+    case UiStyleSelectorKind::ClassDescendantTag:
+        by_tag[js::string_lower(rule.tag)].push_back(index);
+        return;
+    case UiStyleSelectorKind::Sequence:
+        break;
+    }
+    if (!rule.sequence.empty()) {
+        const auto& tests = rule.sequence.back().tests;
+        for (const auto& test : tests) {
+            if (test.kind == UiSelectorTestKind::Id && !test.name.empty()) {
+                by_id[test.name].push_back(index);
+                return;
+            }
+        }
+        for (const auto& test : tests) {
+            if (test.kind == UiSelectorTestKind::Class && !test.name.empty()) {
+                by_class[test.name].push_back(index);
+                return;
+            }
+        }
+        for (const auto& test : tests) {
+            if (test.kind == UiSelectorTestKind::Tag && !test.name.empty()) {
+                by_tag[js::string_lower(test.name)].push_back(index);
+                return;
+            }
+        }
+    }
+    universal.push_back(index);
+}
+
+void UiRmlRuntime::StyleRuleBucketIndex::collect_fields(std::string_view id, std::string_view tag,
+                                                        std::string_view classes,
+                                                        std::vector<std::size_t>& out) const {
+    out.clear();
+    if (!universal.empty())
+        out.insert(out.end(), universal.begin(), universal.end());
+    if (!by_id.empty() && !id.empty()) {
+        if (const auto it = by_id.find(id); it != by_id.end())
+            out.insert(out.end(), it->second.begin(), it->second.end());
+    }
+    if (!by_tag.empty() && !tag.empty()) {
+        char stack_tag[32];
+        std::string heap_tag;
+        std::string_view lower_view;
+        if (tag.size() <= sizeof(stack_tag)) {
+            for (std::size_t i = 0; i < tag.size(); ++i) {
+                const char c = tag[i];
+                stack_tag[i] = (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
+            }
+            lower_view = std::string_view(stack_tag, tag.size());
+        } else {
+            heap_tag = js::string_lower(std::string(tag));
+            lower_view = heap_tag;
+        }
+        if (const auto it = by_tag.find(lower_view); it != by_tag.end())
+            out.insert(out.end(), it->second.begin(), it->second.end());
+    }
+    if (!by_class.empty() && !classes.empty()) {
+        std::size_t pos = 0;
+        while (pos < classes.size()) {
+            while (pos < classes.size() && std::isspace(static_cast<unsigned char>(classes[pos]))) {
+                ++pos;
+            }
+            const std::size_t begin = pos;
+            while (pos < classes.size() &&
+                   !std::isspace(static_cast<unsigned char>(classes[pos]))) {
+                ++pos;
+            }
+            if (begin < pos) {
+                const std::string_view cls(classes.data() + begin, pos - begin);
+                if (const auto it = by_class.find(cls); it != by_class.end())
+                    out.insert(out.end(), it->second.begin(), it->second.end());
+            }
+        }
+    }
+    if (out.size() > 1) {
+        std::sort(out.begin(), out.end());
+        out.erase(std::unique(out.begin(), out.end()), out.end());
+    }
+}
+
+void UiRmlRuntime::StyleRuleBucketIndex::collect(const Rml::Element& element,
+                                                 std::vector<std::size_t>& out) const {
+    const Rml::String& id = element.GetId();
+    const Rml::String& tag = element.GetTagName();
+    const Rml::String classes = by_class.empty() ? Rml::String{} : element.GetClassNames();
+    collect_fields(id, tag, classes, out);
+}
+
+void UiRmlRuntime::StyleRuleBucketIndex::collect(const UiElementRecord& record,
+                                                 std::vector<std::size_t>& out) const {
+    std::string_view id;
+    if (!by_id.empty()) {
+        if (const auto it = record.attributes.find("id"); it != record.attributes.end())
+            id = it->second;
+    }
+    std::string_view classes;
+    if (!by_class.empty()) {
+        if (const auto it = record.attributes.find("class"); it != record.attributes.end())
+            classes = it->second;
+    }
+    collect_fields(id, record.tag, classes, out);
+}
+
 std::string UiRmlRuntime::resolved_style_attribute(UiElementHandle handle,
                                                    const UiElementRecord& record) const {
     std::string style;
@@ -1173,33 +1946,22 @@ std::string UiRmlRuntime::resolved_style_attribute(UiElementHandle handle,
         style += declaration;
     };
 
-    struct PrivateRule {
-        std::uint32_t specificity = 0;
-        std::size_t source_order = 0;
-        std::string declarations;
-    };
-    std::vector<PrivateRule> private_rules;
     bool source_declares_pointer_events = false;
-    static_cast<void>(
-        for_each_matching_style_rule(handle, [&](const UiStyleRule& rule, std::size_t rule_order) {
-            const std::uint32_t specificity = ui_style_rule_specificity(rule);
-            ProjectedUiStyleSource source = project_ui_style_source(rule.style);
-            if (!source.private_declarations.empty()) {
-                private_rules.push_back(
-                    {specificity, rule_order, std::move(source.private_declarations)});
-            }
+    Rml::Element* origin = handle.value < projected_elements.size()
+                               ? projected_elements[handle.value].element
+                               : nullptr;
+    if (origin && !cached_private_style_rules.empty()) {
+        private_rule_index.collect(*origin, rule_candidates_scratch);
+        for (const std::size_t idx : rule_candidates_scratch) {
+            const CachedPrivateStyleRule& rule = cached_private_style_rules[idx];
+            if (!style_media_matches(rule.orientation, rule.viewport, rule.media) ||
+                !style_selectors.matches(origin, rule.rule_order))
+                continue;
+            if (!rule.private_declarations.empty())
+                append(rule.private_declarations);
             source_declares_pointer_events =
-                source_declares_pointer_events || source.declares_pointer_events;
-        }));
-    std::stable_sort(private_rules.begin(), private_rules.end(),
-                     [](const PrivateRule& left, const PrivateRule& right) {
-                         if (left.specificity != right.specificity) {
-                             return left.specificity < right.specificity;
-                         }
-                         return left.source_order < right.source_order;
-                     });
-    for (const PrivateRule& rule : private_rules) {
-        append(rule.declarations);
+                source_declares_pointer_events || rule.declares_pointer_events;
+        }
     }
     if (const auto inline_style = record.attributes.find("style");
         inline_style != record.attributes.end())
@@ -1259,7 +2021,8 @@ bool UiRmlRuntime::restore_stopped_animation_declarations() {
     return restored;
 }
 
-void UiRmlRuntime::sync_outlines(bool styles_changed) {
+bool UiRmlRuntime::sync_outlines(bool styles_changed) {
+    bool changed = false;
     for (std::uint32_t index = 0; index < projected_elements.size(); ++index) {
         auto& projected = projected_elements[index];
         auto* parent = projected.element;
@@ -1278,11 +2041,16 @@ void UiRmlRuntime::sync_outlines(bool styles_changed) {
         const auto& offset_text = projected.outline_offset;
         auto* ring = parent->QuerySelector("bbl-outline");
         if (outline.empty() || outline == "none") {
-            if (ring)
+            if (ring) {
                 parent->RemoveChild(ring);
+                projected.last_outline_style.clear();
+                projected.has_last_outline_radii = false;
+                changed = true;
+            }
             if (projected.outline_positioned_parent) {
                 parent->RemoveProperty("position");
                 projected.outline_positioned_parent = false;
+                changed = true;
             }
             continue;
         }
@@ -1297,15 +2065,19 @@ void UiRmlRuntime::sync_outlines(bool styles_changed) {
         }
         if (width <= 0.0 || styled == std::string::npos)
             continue;
+        bool ring_created = false;
         if (!ring) {
             auto node = document->CreateElement("bbl-outline");
             ring = node.get();
             parent->AppendChild(std::move(node));
+            ring_created = true;
+            changed = true;
         }
         const auto& computed = parent->GetComputedValues();
         if (computed.position() == Rml::Style::Position::Static) {
             parent->SetProperty("position", "relative");
             projected.outline_positioned_parent = true;
+            changed = true;
         }
         const double extent = width + offset;
         // The ring's CSS pixels carry its parent's zoom.
@@ -1313,31 +2085,100 @@ void UiRmlRuntime::sync_outlines(bool styles_changed) {
         const auto inset = [&](const char* side, double border) {
             return std::string(side) + ":" + std::to_string(-extent - border / ring_ratio) + "dp;";
         };
-        ring->SetAttribute("style", "position:absolute;pointer-events:none;box-sizing:border-box;" +
-                                        inset("top", computed.border_top_width()) +
-                                        inset("right", computed.border_right_width()) +
-                                        inset("bottom", computed.border_bottom_width()) +
-                                        inset("left", computed.border_left_width()) + "border:" +
-                                        std::to_string(width) + "dp " + std::string(line_style) +
-                                        " " + outline.substr(styled + line_style.size() + 2) + ";");
+        const std::string ring_style =
+            "position:absolute;pointer-events:none;box-sizing:border-box;" +
+            inset("top", computed.border_top_width()) +
+            inset("right", computed.border_right_width()) +
+            inset("bottom", computed.border_bottom_width()) +
+            inset("left", computed.border_left_width()) + "border:" + std::to_string(width) +
+            "dp " + std::string(line_style) + " " + outline.substr(styled + line_style.size() + 2) +
+            ";";
+        if (ring_created || projected.last_outline_style != ring_style) {
+            ring->SetAttribute("style", ring_style);
+            projected.last_outline_style = ring_style;
+            changed = true;
+        }
         const auto radii = parent->GetRenderBox(Rml::BoxArea::Border).GetBorderRadius();
         constexpr std::array corner_properties{
             Rml::PropertyId::BorderTopLeftRadius, Rml::PropertyId::BorderTopRightRadius,
             Rml::PropertyId::BorderBottomRightRadius, Rml::PropertyId::BorderBottomLeftRadius};
-        // The outline's outer edge follows the border radius by its extent; an inset one
-        // (negative offset) cannot round below square.
-        for (std::size_t corner = 0; corner < radii.size(); ++corner)
-            ring->SetProperty(
-                corner_properties[corner],
-                Rml::Property(
-                    Rml::Math::Max(radii[corner] +
-                                       Rml::Vector2f(static_cast<float>(extent) * ring_ratio),
-                                   Rml::Vector2f(0)),
-                    Rml::Unit::PX));
+        std::array<Rml::Vector2f, 4> next_radii{};
+        for (std::size_t corner = 0; corner < radii.size(); ++corner) {
+            next_radii[corner] = Rml::Math::Max(
+                radii[corner] + Rml::Vector2f(static_cast<float>(extent) * ring_ratio),
+                Rml::Vector2f(0));
+        }
+        if (ring_created || !projected.has_last_outline_radii ||
+            projected.last_outline_radii != next_radii) {
+            // The outline's outer edge follows the border radius by its extent; an inset one
+            // (negative offset) cannot round below square.
+            for (std::size_t corner = 0; corner < radii.size(); ++corner)
+                ring->SetProperty(corner_properties[corner],
+                                  Rml::Property(next_radii[corner], Rml::Unit::PX));
+            projected.last_outline_radii = next_radii;
+            projected.has_last_outline_radii = true;
+            changed = true;
+        }
     }
+    return changed;
 }
 
-void UiRmlRuntime::update_intrinsic_widths() {
+bool UiRmlRuntime::sync_transform_origins() {
+    if (!has_custom_transform_origin)
+        return false;
+    bool changed = false;
+    bool any_remaining = false;
+    for (std::uint32_t index = 0; index < projected_elements.size(); ++index) {
+        auto& projected = projected_elements[index];
+        auto* element = projected.element;
+        if (!element)
+            continue;
+        const Rml::Property* prop = element->GetLocalProperty("--bbl-transform-origin");
+        if (!prop) {
+            if (!projected.resolved_transform_origin.empty()) {
+                projected.resolved_transform_origin.clear();
+                element->RemoveProperty("transform-origin");
+                changed = true;
+            }
+            continue;
+        }
+        any_remaining = true;
+        const std::string raw = prop->ToString();
+        if (raw.empty())
+            continue;
+        const Rml::Vector2f border = element->GetBox().GetSize(Rml::BoxArea::Border);
+        const float ratio = Rml::ElementUtilities::GetDensityIndependentPixelRatio(element);
+        const double box_w = ratio > 0.0f ? static_cast<double>(border.x / ratio) : 0.0;
+        const double box_h = ratio > 0.0f ? static_cast<double>(border.y / ratio) : 0.0;
+        Rml::StringList tokens;
+        Rml::StringUtilities::ExpandString(tokens, raw, ' ', '(', ')', true);
+        std::string resolved;
+        for (std::size_t i = 0; i < tokens.size(); ++i) {
+            if (i > 0)
+                resolved += ' ';
+            const std::string& token = tokens[i];
+            const std::string lower = js::string_lower(token);
+            if (lower.starts_with("calc(") || lower.starts_with("min(") ||
+                lower.starts_with("max(") || lower.starts_with("clamp(")) {
+                const double ref = i == 0 ? box_w : i == 1 ? box_h : 0.0;
+                UiLengthMath math(lower, viewport_width / density_ratio,
+                                  viewport_height / density_ratio, root_font_size, true);
+                resolved += detail::css_serialized_number(math.resolve_against(ref)) + "dp";
+            } else {
+                resolved += rml_css_density_units(token);
+            }
+        }
+        if (resolved != projected.resolved_transform_origin) {
+            projected.resolved_transform_origin = resolved;
+            element->SetProperty("transform-origin", resolved);
+            changed = true;
+        }
+    }
+    has_custom_transform_origin = any_remaining;
+    return changed;
+}
+
+void UiRmlRuntime::update_intrinsic_widths(bool force_remeasure) {
     struct IntrinsicChild {
         Rml::Element* element = nullptr;
         std::string width;
@@ -1349,6 +2190,14 @@ void UiRmlRuntime::update_intrinsic_widths() {
         std::vector<IntrinsicChild> children;
     };
 
+    const auto is_display_none_in_tree = [](Rml::Element* element) {
+        for (Rml::Element* cursor = element; cursor; cursor = cursor->GetParentNode()) {
+            if (cursor->GetComputedValues().display() == Rml::Style::Display::None)
+                return true;
+        }
+        return false;
+    };
+
     bool cleared_width = false;
     for (std::uint32_t index = 0;
          index < projected_elements.size() && index < engine.ui_elements.size(); ++index) {
@@ -1356,19 +2205,98 @@ void UiRmlRuntime::update_intrinsic_widths() {
         if (!projected.element || !projected.intrinsic_width.applied) {
             continue;
         }
+        if (is_display_none_in_tree(projected.element)) {
+            continue;
+        }
+        // Row-flex `max-content` containers keep their children's measured sizes
+        // across unrelated DOM updates; clearing and re-applying the same width
+        // would trigger two full-document RmlUi layout passes unnecessarily.
+        if (projected.intrinsic_min_width == "max-content" && !force_remeasure &&
+            !projected.intrinsic_dirty) {
+            continue;
+        }
+        projected.intrinsic_dirty = false;
         projected.intrinsic_width.set(*projected.element, Rml::PropertyId::Width, std::nullopt);
+        projected.intrinsic_width_value.clear();
         cleared_width = true;
     }
+    any_intrinsic_dirty = false;
     if (cleared_width)
         context->Update();
 
+    bool max_content_applied = false;
     std::vector<IntrinsicParent> parents;
     for (std::uint32_t index = 0; index < projected_elements.size(); ++index) {
         ProjectedUiElement& projected = projected_elements[index];
         if (!projected.element || projected.intrinsic_min_width.empty()) {
             continue;
         }
+        if (is_display_none_in_tree(projected.element)) {
+            continue;
+        }
         if (has_active_authored_width(*projected.element)) {
+            continue;
+        }
+        if (projected.intrinsic_min_width == "max-content") {
+            const Rml::Style::ComputedValues& parent_computed =
+                projected.element->GetComputedValues();
+            const Rml::Style::Display display = parent_computed.display();
+            const Rml::Style::FlexDirection direction = parent_computed.flex_direction();
+            if ((display == Rml::Style::Display::Flex ||
+                 display == Rml::Style::Display::InlineFlex) &&
+                (direction == Rml::Style::FlexDirection::Row ||
+                 direction == Rml::Style::FlexDirection::RowReverse)) {
+                float children_width = 0.0f;
+                std::size_t in_flow_count = 0;
+                for (const UiElementHandle child_handle : engine.ui_elements[index].children) {
+                    if (child_handle.value >= projected_elements.size() ||
+                        !handle_at(projected_elements, child_handle).element) {
+                        continue;
+                    }
+                    Rml::Element* child = handle_at(projected_elements, child_handle).element;
+                    const Rml::Style::ComputedValues& computed = child->GetComputedValues();
+                    if (computed.display() == Rml::Style::Display::None ||
+                        computed.position() == Rml::Style::Position::Absolute ||
+                        computed.position() == Rml::Style::Position::Fixed) {
+                        continue;
+                    }
+                    const Rml::Box& child_box = child->GetBox();
+                    children_width += child_box.GetSize(Rml::BoxArea::Border).x +
+                                      child_box.GetEdge(Rml::BoxArea::Margin, Rml::BoxEdge::Left) +
+                                      child_box.GetEdge(Rml::BoxArea::Margin, Rml::BoxEdge::Right);
+                    ++in_flow_count;
+                }
+                if (in_flow_count > 0) {
+                    const auto col_gap = parent_computed.column_gap();
+                    const float gap_px =
+                        col_gap.type == Rml::Style::LengthPercentage::Length ? col_gap.value : 0.0f;
+                    float total =
+                        children_width +
+                        static_cast<float>(in_flow_count > 1 ? in_flow_count - 1 : 0) * gap_px;
+                    if (parent_computed.box_sizing() == Rml::Style::BoxSizing::BorderBox) {
+                        const Rml::Box& parent_box = projected.element->GetBox();
+                        total += parent_box.GetEdge(Rml::BoxArea::Padding, Rml::BoxEdge::Left) +
+                                 parent_box.GetEdge(Rml::BoxArea::Padding, Rml::BoxEdge::Right) +
+                                 parent_box.GetEdge(Rml::BoxArea::Border, Rml::BoxEdge::Left) +
+                                 parent_box.GetEdge(Rml::BoxArea::Border, Rml::BoxEdge::Right);
+                    }
+                    const float ratio =
+                        Rml::ElementUtilities::GetDensityIndependentPixelRatio(projected.element);
+                    const double dp_width =
+                        std::ceil(static_cast<double>(ratio > 0.0f ? total / ratio : total));
+                    if (dp_width > 0.0) {
+                        const std::string width_text =
+                            detail::css_serialized_number(dp_width) + "dp";
+                        if (projected.intrinsic_width_value != width_text ||
+                            !projected.intrinsic_width.applied) {
+                            projected.intrinsic_width.set_string(*projected.element, "width",
+                                                                 width_text);
+                            projected.intrinsic_width_value = width_text;
+                            max_content_applied = true;
+                        }
+                    }
+                }
+            }
             continue;
         }
 
@@ -1402,8 +2330,11 @@ void UiRmlRuntime::update_intrinsic_widths() {
             parents.push_back(std::move(parent));
         }
     }
-    if (parents.empty())
+    if (parents.empty()) {
+        if (max_content_applied)
+            context->Update();
         return;
+    }
 
     // CSS max-content sizing treats percentage widths as auto when the
     // containing block is itself shrink-to-fit. RmlUi exposes no intrinsic
@@ -1466,6 +2397,9 @@ bool UiRmlRuntime::refresh_gradient_text() {
     if (!gradient_text_dirty)
         return false;
     gradient_text_dirty = false;
+    if (!sheet_has_text_gradient && !inline_has_text_gradient && gradient_text.empty())
+        return false;
+    bool mutated = false;
     gradient_text.clear();
     Rml::ElementList elements;
     document->QuerySelectorAll(elements, "*");
@@ -1493,6 +2427,7 @@ bool UiRmlRuntime::refresh_gradient_text() {
                     }
                     child = run.get();
                     element->ReplaceChild(std::move(run), element->GetChild(index));
+                    mutated = true;
                 }
             }
             if (child->GetTagName() != "bbl-gradient-run")
@@ -1501,8 +2436,10 @@ bool UiRmlRuntime::refresh_gradient_text() {
                 Rml::Element* glyph = child->GetChild(glyph_index);
                 if (enabled)
                     projected.gradient_text_elements.push_back(glyph);
-                else
+                else {
                     glyph->RemoveProperty("color");
+                    mutated = true;
+                }
             }
         }
         if (!projected.gradient_text_elements.empty()) {
@@ -1518,7 +2455,7 @@ bool UiRmlRuntime::refresh_gradient_text() {
             gradient_text.push_back(std::move(projected));
         }
     }
-    return true;
+    return mutated;
 }
 
 bool UiRmlRuntime::update_gradient_text() {

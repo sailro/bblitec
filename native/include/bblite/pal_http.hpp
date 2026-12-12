@@ -12,6 +12,12 @@ struct HttpRequest {
 };
 
 /**
+ * Record the document's deployment URL so Fetch §4.3 requests append the
+ * browser-controlled `Origin` header on non-GET/HEAD and cross-origin fetches.
+ */
+void set_http_document_origin(std::string_view url);
+
+/**
  * Run one HTTP(S) transfer on the calling (transport) thread, delivering its head, body chunks
  * and end or failure to `exchange` until it ends or `exchange` is canceled. Connections are
  * pooled per process: WinHTTP shares one asynchronous session (6 connections per server, HTTP/2

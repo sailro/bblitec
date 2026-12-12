@@ -21,6 +21,7 @@ import {
     composePickDiscardShaders,
     composeVatPickingShaders,
     composeDetailedMeshPickingShader,
+    composeDetailedThinInstancePickingShader,
     composeMeshPickingShader,
     composeThinInstancePickingShader,
 } from "./pinned-picking-shaders.js";
@@ -58,6 +59,7 @@ import {
 import { featureMacroHeaders } from "./feature-macros.js";
 import { packageBabylon } from "./babylon-packager.js";
 import { packageGltf } from "./gltf-packager.js";
+import { glbEmbeddedImage, isGlbImageMember } from "./gltf-document.js";
 import { packageGltfLoadPlan } from "./gltf-load-plan.js";
 import { reachedImageCodecs } from "./image-codecs.js";
 // The dds/hdr/splat/basis packagers and the node-particle bake are imported
@@ -362,11 +364,15 @@ async function materializeAsset(
             await import("./basis-transcode.js");
         const lowerer = compressedTextureLowerer();
         const file = await assetBytes(source, inputPath);
-        // An image generation derived from a packaged archive is one of its
-        // members.
+        // An image generation derived from a packaged archive or GLB is one of
+        // its members.
         const member = asset.archiveMember;
         const bytes =
-            member === undefined ? file : zipMember(file, source, member);
+            member === undefined
+                ? file
+                : isGlbImageMember(member)
+                  ? glbEmbeddedImage(file, member, source)
+                  : zipMember(file, source, member);
         const transcoded =
             asset.kind === "ktx2"
                 ? await transcodeKtx2Texture(
@@ -772,6 +778,7 @@ function resolveCompileTarget(
                 ? { initialSearch: options.initialSearch }
                 : {}),
             ...(options.publicDir ? { publicDir: options.publicDir } : {}),
+            ...(options.mirrorPublicDir ? { mirrorPublicDir: true } : {}),
             ...(options.publicUrl ? { publicUrl: options.publicUrl } : {}),
             ...(options.siteUrl ? { siteUrl: options.siteUrl } : {}),
         },
@@ -843,9 +850,16 @@ async function main(): Promise<void> {
         }
         return decoders;
     };
-    const materializedFacts = await Promise.all(
-        result.manifest.assets.map((asset) =>
-            materializeAsset(
+    const materializedFacts = new Array<
+        Awaited<ReturnType<typeof materializeAsset>>
+    >(result.manifest.assets.length);
+    const assetConcurrency = 4;
+    let nextAssetIndex = 0;
+    const assetWorker = async (): Promise<void> => {
+        while (nextAssetIndex < result.manifest.assets.length) {
+            const index = nextAssetIndex++;
+            const asset = result.manifest.assets[index]!;
+            materializedFacts[index] = await materializeAsset(
                 asset,
                 inputPath,
                 outputPath,
@@ -859,7 +873,18 @@ async function main(): Promise<void> {
                 result.manifest.features.includes("loader:gltf-bone-control"),
                 result.manifest.features.includes("mesh:geometry-access"),
                 result.manifest.features.includes("loader:gltf-cpu-tangents"),
-            ),
+            );
+        }
+    };
+    await Promise.all(
+        Array.from(
+            {
+                length: Math.min(
+                    assetConcurrency,
+                    result.manifest.assets.length,
+                ),
+            },
+            () => assetWorker(),
         ),
     );
     // Which pipeline a Gaussian cloud attaches is the PARSE's answer, not
@@ -1031,7 +1056,8 @@ async function main(): Promise<void> {
                 "backends answer with BC7 on D3D12. sRGB is not a transcode " +
                 "input: direct texture loads share linear blocks and select " +
                 "the pinned GPU format per load. A glTF image reached at " +
-                "both colour spaces still refuses.",
+                "both colour spaces shares one transcode and packages both " +
+                "colour-space KTX1 views.",
             risk: "medium",
             validation: [
                 "scene 112 parity against the browser golden, which " +
@@ -1313,6 +1339,12 @@ async function main(): Promise<void> {
               ...(result.manifest.features.includes("picking:detailed")
                   ? {
                         detailed: await composeDetailedMeshPickingShader(),
+                        ...(gpuInstancing
+                            ? {
+                                  detailedThin:
+                                      await composeDetailedThinInstancePickingShader(),
+                              }
+                            : {}),
                     }
                   : {}),
               deform: await composeDeformPickingShaders({
@@ -1334,6 +1366,8 @@ async function main(): Promise<void> {
                       result.manifest.features.includes(
                           "mesh:vat-instance-storage",
                       ),
+                  detailed:
+                      result.manifest.features.includes("picking:detailed"),
               }),
               // Each `discard` rule a pick reaches, for every pipeline
               // a candidate of this scene can draw through.
