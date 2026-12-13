@@ -1528,3 +1528,38 @@ fn mainFragment(input: FragIn) -> @location(0) vec4<f32> {
         assert.deepEqual(semantics(fragmentMembers), semantics(vertexMembers));
     },
 );
+
+test(
+    "Metal qualifies texture sampling options when shadowed by a WGSL parameter",
+    { skip: !tools.bbliteTint },
+    async (t) => {
+        const root = fixtureRoot(t);
+        const directory = shaderDirectory(
+            root,
+            "metal-sample-level-shadow",
+            `
+@group(2) @binding(0) var viewDepth: texture_2d<f32>;
+@group(2) @binding(1) var depthSampler: sampler;
+fn sampleViewDepth(uv: vec2f, level: f32) -> f32 {
+    return textureSampleLevel(viewDepth, depthSampler, uv, level).r;
+}
+@fragment fn main(@builtin(position) position: vec4f) -> @location(0) vec4f {
+    let d = sampleViewDepth(position.xy * 0.001, 2.0);
+    return vec4f(d, d, d, 1.0);
+}`,
+        );
+        await compileOfflineShaders({
+            repositoryRoot: root,
+            directories: [directory],
+            tools,
+            target: "metal",
+            cold: true,
+        });
+        const msl = readFileSync(join(directory, "simple.frag.msl"), "utf8");
+        assert.match(
+            msl,
+            /\.sample\([^;\n]+,\s*metal::level\(level\)\)/,
+            "MSL qualifies metal::level() so a parameter named level cannot shadow it",
+        );
+    },
+);
