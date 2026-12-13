@@ -185,8 +185,8 @@ void dispatch_sdl_fog_compute(SDL_GPUDevice* device, SDL_GPUCommandBuffer* comma
                                                       {nullptr, pipeline.fallback_sampler});
     std::vector<SDL_GPUTexture*> ro_textures(pipeline.counts[1], nullptr);
     std::vector<SDL_GPUBuffer*> ro_buffers(pipeline.counts[2], nullptr);
-    std::vector<SDL_GPUStorageTextureReadWriteBinding> rw_textures(pipeline.counts[3], {});
-    std::vector<SDL_GPUStorageBufferReadWriteBinding> rw_buffers(pipeline.counts[4], {});
+    std::vector<SDL_GPUStorageTextureReadWriteBinding> rw_textures(pipeline.counts[3]);
+    std::vector<SDL_GPUStorageBufferReadWriteBinding> rw_buffers(pipeline.counts[4]);
     std::vector<OwnedSdlBuffer> temp_storage;
 
     for (const auto& slot : pipeline.slots) {

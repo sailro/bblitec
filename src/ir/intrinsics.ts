@@ -5062,6 +5062,7 @@ export const INTRINSIC_FEATURES: ReadonlyMap<string, readonly Feature[]> =
         ]),
         ["localStorage", ["storage:local"]],
         ["sessionStorage", ["storage:session"]],
+        ["JSON.parse", ["data:json"]],
         // A canvas's focus is the native surface's; an element's is the
         // UI's, which holding the element reached.
         ["HTMLInputElement.prototype.setCustomValidity", []],
@@ -6854,6 +6855,7 @@ function webStreamRows(): NativeIntrinsicRow[] {
         streamRow(
             "Body.prototype.json",
             method("Response.json", "response_json", 0),
+            ["data:json"],
         ),
         streamRow("fetch", (call, spelling) => {
             inRealm("fetch", spelling);
