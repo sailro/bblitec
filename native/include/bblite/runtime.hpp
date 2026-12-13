@@ -1523,6 +1523,16 @@ struct RenderTaskOptions {
      * into the map over the copied cache (`depth_clear` false).
      */
     bool shadow_cache_static = false;
+    /**
+     * `enableVolumetricFog` installed its post-opaque phase directly on this
+     * custom `"scene"` task (retargeted to a linear HDR color target).
+     */
+    bool volumetric_fog_after_opaque = false;
+    /**
+     * `splitLinearSceneTasks` split this task into opaque, after-opaque, and
+     * transparent frame-graph tasks so intermediate tasks run between them.
+     */
+    bool split_linear_opaque = false;
 };
 
 /** The effective depth RT (`config.depth ?? config.rt`) for a pass not borrowing geometry depth. */
@@ -2130,13 +2140,13 @@ struct MsaaResolveTaskOptions {
 struct VolumetricFogDustTaskOptions {
     std::string name = "volumetric-fog-dust";
     VolumetricFogHandle fog{};
-    double count = 4096.0;
-    double radius = 12.0;
-    double size = 0.008;
-    double intensity = 4.0;
-    Vec3d drift{0.0, 0.0, 0.0};
-    double turbulence = 0.2;
-    double twinkle = 0.3;
+    double count = 16384.0;
+    double radius = 8.0;
+    double size = 0.003;
+    double intensity = 8.0;
+    Vec3d drift{0.008, 0.004, 0.004};
+    double turbulence = 0.05;
+    double twinkle = 0.6;
     double time_scale = 1.0;
     double time = 0.0;
 };
@@ -8746,6 +8756,7 @@ struct SceneState {
     bool linear_standard_materials_enabled = false;
     std::optional<VolumetricFogHandle> volumetric_fog{};
     std::shared_ptr<LinearSceneTasks> linear_scene_tasks{};
+    RenderTargetHandle linear_present_source{};
     std::vector<LightCookieHandle> light_cookies{};
     js::Callback<bool(PbrTransmissionTransaction)> pbr_transmission_transaction;
     float fog_mode = 0.0f;
@@ -10487,6 +10498,7 @@ CameraHandle enable_orthographic_camera(Engine& engine, CameraHandle camera, dou
                                         std::optional<double> top = {});
 
 RenderTargetHandle create_render_target(Engine& engine, RenderTargetOptions options);
+void dispose_render_target(Engine& engine, RenderTargetHandle handle);
 
 inline TaskHandle create_ssr_task(Engine& engine, Scene&, SsrTaskOptions options) {
     (void)handle_at(engine.depth_pyramids, options.depth_pyramid);
@@ -10572,6 +10584,82 @@ inline VolumetricFogHandle enable_volumetric_fog(Engine& engine, Scene& scene,
     const VolumetricFogHandle handle{static_cast<std::uint32_t>(engine.volumetric_fogs.size())};
     engine.volumetric_fogs.push_back(std::move(record));
     scene.volumetric_fog = handle;
+
+    // Mirror upstream `enableVolumetricFog` (`volumetric-fog.ts`): when the scene
+    // already holds a custom single `"scene"` render task (for example with
+    // `defaultRenderTask: false`), retarget it to a linear HDR rgba16float target,
+    // install the post-opaque fog phase on it, and append the linear present pass.
+    TaskHandle custom_scene_task{};
+    std::size_t render_task_count = 0;
+    for (const TaskHandle task_handle : scene.tasks) {
+        if (task_handle.value >= engine.frame_tasks.size())
+            continue;
+        const FrameTaskRecord& candidate = engine.frame_tasks[task_handle.value];
+        if (candidate.kind == FrameTaskKind::render) {
+            ++render_task_count;
+            if (candidate.render.name == "scene") {
+                custom_scene_task = task_handle;
+            }
+        }
+    }
+    if (render_task_count == 1 && custom_scene_task.value != invalid_handle) {
+        FrameTaskRecord& task = handle_at(engine.frame_tasks, custom_scene_task);
+        const RenderTargetRecord old_rt = handle_at(engine.render_targets, task.render.target);
+        const bool has_separate_depth =
+            task.render.depth.target.value != invalid_handle ||
+            task.render.depth.source == RenderTextureSource::geometry_depth;
+        if (task.render.depth.source == RenderTextureSource::render_target &&
+            task.render.depth.target.value < engine.render_targets.size()) {
+            engine.render_targets[task.render.depth.target.value].depth_binding = true;
+        }
+        if (old_rt.swapchain || !old_rt.has_format ||
+            old_rt.format != TextureFormatClass::rgba16_float) {
+            RenderTargetOptions linear_desc{};
+            linear_desc.samples = old_rt.samples;
+            linear_desc.has_color = true;
+            linear_desc.has_depth = !has_separate_depth;
+            linear_desc.format = TextureFormatClass::rgba16_float;
+            linear_desc.has_format = true;
+            if (old_rt.swapchain) {
+                linear_desc.scale_source = engine.swapchain_target;
+                linear_desc.width_ratio = 1.0;
+                linear_desc.height_ratio = 1.0;
+            } else {
+                linear_desc.width = old_rt.width;
+                linear_desc.height = old_rt.height;
+                linear_desc.scale_source = old_rt.scale_source;
+                linear_desc.width_ratio = old_rt.width_ratio;
+                linear_desc.height_ratio = old_rt.height_ratio;
+            }
+            const RenderTargetHandle linear_rt = create_render_target(engine, linear_desc);
+            auto& linear_record = handle_at(engine.render_targets, linear_rt);
+            linear_record.surface_canvas = scene.surface_canvas;
+            linear_record.depth_binding = !has_separate_depth;
+            if (linear_desc.samples > 1u) {
+                linear_record.color_binding = true;
+            }
+            scene.disposables.emplace_back(
+                [owner = &engine, linear_rt] { dispose_render_target(*owner, linear_rt); });
+            task.render.target = linear_rt;
+        }
+        task.render.volumetric_fog_after_opaque = true;
+        scene.state->linear_present_source = task.render.target;
+        bool has_linear_present = false;
+        for (const TaskHandle task_handle : scene.tasks) {
+            if (task_handle.value < engine.frame_tasks.size() &&
+                engine.frame_tasks[task_handle.value].kind ==
+                    FrameTaskKind::linear_image_processing) {
+                has_linear_present = true;
+                break;
+            }
+        }
+        if (!has_linear_present) {
+            FrameTaskRecord present_rec{};
+            present_rec.kind = FrameTaskKind::linear_image_processing;
+            const TaskHandle present_task = append_frame_task(engine, std::move(present_rec));
+            scene.tasks.push_back(present_task);
+        }
+    }
     return handle;
 }
 
@@ -10694,16 +10782,6 @@ inline TaskHandle create_volumetric_fog_dust_task(Engine& engine,
 TaskHandle create_render_task(Engine& engine, Scene& scene, RenderTaskOptions options);
 
 inline std::shared_ptr<LinearSceneTasks> split_linear_scene_tasks(Scene& scene, Engine& engine) {
-    RenderTargetOptions scene_desc;
-    scene_desc.samples = scene.state->default_render_task_samples;
-    scene_desc.has_color = true;
-    scene_desc.has_depth = true;
-    scene_desc.format = TextureFormatClass::rgba16_float;
-    scene_desc.has_format = true;
-    scene_desc.scale_source = engine.swapchain_target;
-    scene_desc.width_ratio = 1.0;
-    scene_desc.height_ratio = 1.0;
-    RenderTargetHandle scene_rt = create_render_target(engine, scene_desc);
     TaskHandle opaque_task{};
     for (const TaskHandle t : scene.tasks) {
         const FrameTaskRecord& rec = handle_at(engine.frame_tasks, t);
@@ -10712,15 +10790,50 @@ inline std::shared_ptr<LinearSceneTasks> split_linear_scene_tasks(Scene& scene, 
             break;
         }
     }
+    RenderTargetHandle scene_rt{};
     if (opaque_task.value == invalid_handle) {
+        RenderTargetOptions scene_desc;
+        scene_desc.samples = scene.state->default_render_task_samples;
+        scene_desc.has_color = true;
+        scene_desc.has_depth = true;
+        scene_desc.format = TextureFormatClass::rgba16_float;
+        scene_desc.has_format = true;
+        scene_desc.scale_source = engine.swapchain_target;
+        scene_desc.width_ratio = 1.0;
+        scene_desc.height_ratio = 1.0;
+        scene_rt = create_render_target(engine, scene_desc);
+        auto& rt_rec = handle_at(engine.render_targets, scene_rt);
+        rt_rec.surface_canvas = scene.surface_canvas;
+        rt_rec.depth_binding = true;
+        if (scene_desc.samples > 1u) {
+            rt_rec.color_binding = true;
+        }
+        scene.disposables.emplace_back(
+            [owner = &engine, scene_rt] { dispose_render_target(*owner, scene_rt); });
         RenderTaskOptions ro{};
         ro.name = "scene";
         ro.target = scene_rt;
         ro.auto_mirror = true;
         ro.clear = true;
+        ro.scene_stages = true;
+        ro.split_linear_opaque = true;
         opaque_task = create_render_task(engine, scene, std::move(ro));
         scene.tasks.push_back(opaque_task);
+    } else {
+        FrameTaskRecord& rec = handle_at(engine.frame_tasks, opaque_task);
+        rec.render.split_linear_opaque = true;
+        scene_rt = rec.render.target;
+        scene.tasks.erase(std::remove_if(scene.tasks.begin(), scene.tasks.end(),
+                                         [&](const TaskHandle t) {
+                                             return t.value < engine.frame_tasks.size() &&
+                                                    engine.frame_tasks[t.value].kind ==
+                                                        FrameTaskKind::linear_image_processing;
+                                         }),
+                          scene.tasks.end());
     }
+    // The split scene tasks replace the default render/resolve/present graph.
+    scene.state->default_render_task = false;
+    scene.state->default_render_task_handle = opaque_task;
     FrameTaskRecord after_rec;
     after_rec.kind = FrameTaskKind::linear_after_opaque;
     const TaskHandle after_task = append_frame_task(engine, std::move(after_rec));

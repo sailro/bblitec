@@ -177,6 +177,21 @@ int main() try {
             throw std::runtime_error("A closed select's list keeps the pointer");
         }
         assert(ui_computed_style(engine, controls, "z-index") == "9000");
+        // Regression: updating <select>.value or its <option> children on an already-projected
+        // select must re-sync RmlUi's selection even when the select element itself takes the
+        // fast projection path.
+        ui_set_form_value(engine, select, "c");
+        render();
+        assert(raw->GetValue() == "c");
+        assert(raw->GetSelection() == 2);
+        const auto extra_option = ui_create_element(engine, "option");
+        ui_set_attribute(engine, extra_option, "value", "g");
+        ui_set_text(engine, extra_option, "Gamma");
+        ui_append_child(engine, select, extra_option);
+        ui_set_form_value(engine, select, "g");
+        render();
+        assert(raw->GetValue() == "g");
+        assert(raw->GetSelection() == 6);
     }
     SDL_DestroyWindow(window);
     SDL_Quit();

@@ -122,6 +122,34 @@ int main() try {
         check(runtime.context->GetFocusElement() !=
                   runtime.projected_elements.at(modal_btn.value).element,
               "RmlUi focus also clears when element becomes hidden");
+
+        // Regression: revealing a display:none descendant inside a position:absolute container
+        // whose layout was already cached must dirty ancestor layout and produce a non-zero box.
+        const auto abs_host = ui_create_element(engine, "div");
+        ui_set_style_property(engine, abs_host, "position", "absolute");
+        ui_set_style_property(engine, abs_host, "left", "0px");
+        ui_set_style_property(engine, abs_host, "top", "0px");
+        ui_set_style_property(engine, abs_host, "width", "300px");
+        ui_set_style_property(engine, abs_host, "height", "200px");
+        const auto hidden_btn = ui_create_element(engine, "button");
+        ui_set_style_property(engine, hidden_btn, "position", "absolute");
+        ui_set_style_property(engine, hidden_btn, "right", "10px");
+        ui_set_style_property(engine, hidden_btn, "bottom", "10px");
+        ui_set_style_property(engine, hidden_btn, "width", "96px");
+        ui_set_style_property(engine, hidden_btn, "height", "96px");
+        ui_set_style_property(engine, hidden_btn, "display", "none");
+        ui_set_text(engine, hidden_btn, "Kick");
+        ui_append_child(engine, abs_host, hidden_btn);
+        ui_append_to_root(engine, abs_host);
+        update();
+        auto* raw_btn = runtime.projected_elements.at(hidden_btn.value).element;
+        check(raw_btn->GetBox().GetSize(Rml::BoxArea::Border).x == 0.0f,
+              "initially display:none button has zero box");
+        ui_set_style_property(engine, hidden_btn, "display", "flex");
+        update();
+        const auto revealed = raw_btn->GetBox().GetSize(Rml::BoxArea::Border);
+        check(revealed.x >= 90.0f && revealed.y >= 90.0f,
+              "revealed display:none button inside absolute container gets laid out");
     }
     SDL_DestroyWindow(window);
     SDL_Quit();

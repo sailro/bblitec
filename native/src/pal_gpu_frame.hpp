@@ -122,6 +122,9 @@ struct FrameOptions {
             scene.state->linear_scene_tasks->source.value != invalid_handle) {
             return scene.state->linear_scene_tasks->source;
         }
+        if (scene.state->linear_present_source.value != invalid_handle) {
+            return scene.state->linear_present_source;
+        }
         if (scene.state->default_render_task_handle.value != invalid_handle) {
             return handle_at(engine.frame_tasks, scene.state->default_render_task_handle)
                 .render.target;

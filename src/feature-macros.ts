@@ -150,6 +150,10 @@ export const featureMacros: readonly FeatureMacro[] = [
         macro: "BBLITE_RENDERER_VOLUMETRIC_FOG",
         anyOf: ["renderer:volumetric-fog"],
     },
+    {
+        macro: "BBLITE_LIGHT_COOKIES",
+        anyOf: ["light:cookie"],
+    },
     // A canvas resize rebuilds each registered scene's task targets.
     {
         macro: "BBLITE_COLOR_TEXTURE_IDENTITY",

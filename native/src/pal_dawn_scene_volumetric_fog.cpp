@@ -4,6 +4,7 @@
 // math and uniform packing live in pal_gpu_volumetric_fog.hpp.
 #include <bblite/features/has_clustered_lights.hpp>
 #include <bblite/features/has_pbr_renderer.hpp>
+#include <bblite/features/light_cookies.hpp>
 #include <bblite/features/renderer_volumetric_fog.hpp>
 
 #if BBLITE_HAS_DAWN && BBLITE_HAS_PBR_RENDERER && BBLITE_RENDERER_VOLUMETRIC_FOG
@@ -19,6 +20,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace bbl::pal {
@@ -64,12 +66,19 @@ DawnFogVolume3D create_3d_rgba16f(DawnState& state, std::uint32_t width, std::ui
 }
 
 DawnOwnedComputePipeline create_fog_compute_pipeline(DawnState& state, const std::string& stem,
-                                                     const char* label) {
+                                                     const char* label,
+                                                     const char* entry_point = "main",
+                                                     bool* out_has_light_cookies = nullptr) {
+    if (out_has_light_cookies) {
+        const auto bytes = read_binary_file(gpu_shader_path(stem + ".native.wgsl"));
+        const std::string_view text(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+        *out_has_light_cookies = text.find("lightCookies") != std::string_view::npos;
+    }
     DawnShaderModule mod{load_wgsl_module(state, stem)};
     WGPUComputePipelineDescriptor desc = WGPU_COMPUTE_PIPELINE_DESCRIPTOR_INIT;
     desc.label = string_view(label);
     desc.compute.module = mod;
-    desc.compute.entryPoint = string_view("main");
+    desc.compute.entryPoint = string_view(entry_point);
     DawnOwnedComputePipeline pipe{wgpuDeviceCreateComputePipeline(state.device, &desc)};
     if (!pipe) {
         dawn_error(std::string("wgpuDeviceCreateComputePipeline ") + label);
@@ -117,6 +126,8 @@ DawnRenderPipeline create_fog_composite_pipeline(DawnState& state, const std::st
 struct DawnVolumetricFogInstance {
     std::uint32_t program_id = invalid_handle;
     std::uint32_t composite_samples = 0;
+    bool inject_has_light_cookies = false;
+    bool integrate_has_light_cookies = false;
     DawnOwnedComputePipeline inject_pipeline{};
     DawnOwnedComputePipeline temporal_pipeline{};
     DawnOwnedComputePipeline integrate_pipeline{};
@@ -152,6 +163,20 @@ struct DawnVolumetricFogInstance {
     std::vector<DawnFogVolume3D> volume_masks{};
 
     VolumetricFogCpuState cpu{};
+};
+
+struct DawnFogDustInstance {
+    std::uint32_t program_id = invalid_handle;
+    std::uint32_t sample_count = 0;
+    WGPUTextureFormat depth_format = WGPUTextureFormat_Undefined;
+    DawnOwnedComputePipeline cull_pipeline{};
+    DawnOwnedComputePipeline clamp_pipeline{};
+    DawnRenderPipeline draw_pipeline{};
+    DawnBuffer uniform_buffer{};
+    DawnBuffer draw_args{};
+    DawnBuffer visible{};
+    std::uint32_t capacity = 0;
+    VolumetricFogDustCpuState cpu{};
 };
 
 DawnFogVolume3D create_3d_r8unorm(DawnState& state, const PixelsTexture& tex, const char* label) {
@@ -204,6 +229,7 @@ struct DawnVolumetricFogState {
     WGPUBuffer active_params_buffer = nullptr;
     WGPUBuffer active_transfer_control = nullptr;
     std::vector<DawnVolumetricFogInstance> instances{};
+    std::unordered_map<std::uint32_t, DawnFogDustInstance> dust_instances{};
 };
 
 void release_dawn_volumetric_fog_state(DawnVolumetricFogState* ptr) noexcept { delete ptr; }
@@ -254,20 +280,22 @@ DawnVolumetricFogState& ensure_volumetric_fog_state(DawnState& state) {
 }
 
 DawnVolumetricFogInstance& ensure_fog_instance(DawnState& state, VolumetricFogHandle handle,
-                                               const VolumetricFogRecord& fog) {
+                                               const VolumetricFogRecord& fog,
+                                               std::optional<std::uint32_t> sample_count) {
     DawnVolumetricFogState& vfs = ensure_volumetric_fog_state(state);
     if (vfs.instances.size() <= handle.value) {
         vfs.instances.resize(handle.value + 1u);
     }
     DawnVolumetricFogInstance& inst = vfs.instances[handle.value];
-    if (inst.program_id != fog.program_id || inst.composite_samples != state.sample_count) {
+    if (inst.program_id != fog.program_id) {
         const std::string prefix = "volumetric-fog-" + std::to_string(fog.program_id);
-        inst.inject_pipeline =
-            create_fog_compute_pipeline(state, prefix + "-inject.comp", "fog-inject");
+        inst.inject_pipeline = create_fog_compute_pipeline(
+            state, prefix + "-inject.comp", "fog-inject", "main", &inst.inject_has_light_cookies);
         inst.integrate_pipeline =
-            create_fog_compute_pipeline(state, prefix + "-integrate.comp", "fog-integrate");
-        inst.composite_pipeline =
-            create_fog_composite_pipeline(state, prefix + "-composite.frag", state.sample_count);
+            create_fog_compute_pipeline(state, prefix + "-integrate.comp", "fog-integrate", "main",
+                                        &inst.integrate_has_light_cookies);
+        inst.composite_pipeline.reset();
+        inst.composite_samples = 0;
         if (fog.temporal_reprojection) {
             inst.temporal_pipeline =
                 create_fog_compute_pipeline(state, prefix + "-temporal.comp", "fog-temporal");
@@ -342,8 +370,16 @@ DawnVolumetricFogInstance& ensure_fog_instance(DawnState& state, VolumetricFogHa
             }
         }
         inst.program_id = fog.program_id;
-        inst.composite_samples = state.sample_count;
         inst.cpu.temporal_reset = true;
+    }
+    if (sample_count.has_value()) {
+        const std::uint32_t samples = (std::max)(1u, *sample_count);
+        if (!inst.composite_pipeline || inst.composite_samples != samples) {
+            const std::string prefix = "volumetric-fog-" + std::to_string(fog.program_id);
+            inst.composite_pipeline =
+                create_fog_composite_pipeline(state, prefix + "-composite.frag", samples);
+            inst.composite_samples = samples;
+        }
     }
     return inst;
 }
@@ -364,7 +400,7 @@ void prepare_volumetric_fog_surfaces_before_opaque(DawnState& state, const Engin
     if (handle.value >= engine.volumetric_fogs.size())
         return;
     const VolumetricFogRecord& fog = engine.volumetric_fogs[handle.value];
-    DawnVolumetricFogInstance& inst = ensure_fog_instance(state, handle, fog);
+    DawnVolumetricFogInstance& inst = ensure_fog_instance(state, handle, fog, std::nullopt);
     if (fog.transparency_enabled) {
         if (!inst.integrated.texture) {
             const CameraRecord* cam = scene.camera.value < engine.cameras.size()
@@ -446,7 +482,8 @@ WGPUBuffer volumetric_fog_active_transfer_control(DawnState& state) {
 void record_volumetric_fog_phase(DawnState& state, const Engine& engine, const Scene& scene,
                                  const CameraRecord& camera, WGPUCommandEncoder encoder,
                                  WGPUTextureView color_view, WGPUTextureView depth_view,
-                                 std::uint32_t width, std::uint32_t height) {
+                                 std::uint32_t width, std::uint32_t height,
+                                 std::uint32_t sample_count) {
     if (!scene.volumetric_fog)
         return;
     const VolumetricFogHandle handle = *scene.volumetric_fog;
@@ -457,7 +494,7 @@ void record_volumetric_fog_phase(DawnState& state, const Engine& engine, const S
         return;
 
     DawnVolumetricFogState& vfs = ensure_volumetric_fog_state(state);
-    DawnVolumetricFogInstance& inst = ensure_fog_instance(state, handle, fog);
+    DawnVolumetricFogInstance& inst = ensure_fog_instance(state, handle, fog, sample_count);
     const VolumetricFogGrid grid = make_volumetric_fog_grid(fog, camera, width, height);
 
     if (inst.injected.width != grid.width || inst.injected.height != grid.height ||
@@ -700,6 +737,15 @@ void record_volumetric_fog_phase(DawnState& state, const Engine& engine, const S
                 entries.push_back(dawn_sampler_entry(73, vfs.linear_sampler));
                 entries.push_back(dawn_buffer_entry(74, inst.self_shadow_space_buffer, 16 * 4));
             }
+#if BBLITE_LIGHT_COOKIES
+            if (inst.inject_has_light_cookies) {
+                const auto [cookie_view, cookie_samp] = light_cookie_active_texture(state);
+                entries.push_back(dawn_buffer_entry(80, light_cookie_active_uniform_buffer(state),
+                                                    kLightCookieUboBytes));
+                entries.push_back(dawn_texture_view_entry(81, cookie_view));
+                entries.push_back(dawn_sampler_entry(82, cookie_samp));
+            }
+#endif
             WGPUBindGroupDescriptor bg_desc = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
             bg_desc.layout = inj_layout;
             bg_desc.entryCount = entries.size();
@@ -793,6 +839,15 @@ void record_volumetric_fog_phase(DawnState& state, const Engine& engine, const S
                     entries1.push_back(
                         dawn_buffer_entry(74, inst.self_shadow_space_buffer, 16 * 4));
                 }
+#if BBLITE_LIGHT_COOKIES
+                if (fog.phase_free() && inst.integrate_has_light_cookies) {
+                    const auto [cookie_view, cookie_samp] = light_cookie_active_texture(state);
+                    entries1.push_back(dawn_buffer_entry(
+                        80, light_cookie_active_uniform_buffer(state), kLightCookieUboBytes));
+                    entries1.push_back(dawn_texture_view_entry(81, cookie_view));
+                    entries1.push_back(dawn_sampler_entry(82, cookie_samp));
+                }
+#endif
                 WGPUBindGroupDescriptor bg1_desc = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
                 bg1_desc.layout = int_layout1;
                 bg1_desc.entryCount = entries1.size();
@@ -907,6 +962,189 @@ void record_volumetric_fog_phase(DawnState& state, const Engine& engine, const S
                                                     sizeof(enabled));
             inst.uploaded_transfer_enabled = 1.0f;
         }
+    }
+}
+
+void record_volumetric_fog_dust_task(DawnState& state, Engine& engine, const Scene& scene,
+                                     TaskHandle task_handle, const CameraRecord& camera,
+                                     WGPUBuffer scene_ubo, double delta_ms,
+                                     WGPUCommandEncoder encoder, WGPUTextureView color_view,
+                                     WGPUTextureView depth_view, WGPUTextureFormat depth_format,
+                                     std::uint32_t width, std::uint32_t height,
+                                     std::uint32_t sample_count) {
+    static_cast<void>(scene);
+    static_cast<void>(camera);
+    if (task_handle.value >= engine.frame_tasks.size())
+        return;
+    auto& dust = engine.frame_tasks[task_handle.value].volumetric_fog_dust;
+    if (dust.fog.value >= engine.volumetric_fogs.size())
+        return;
+    const VolumetricFogRecord& fog = engine.volumetric_fogs[dust.fog.value];
+    if (!fog.enabled || fog.disposed || !scene_ubo || !color_view || !depth_view)
+        return;
+
+    DawnVolumetricFogState& vfs = ensure_volumetric_fog_state(state);
+    if (dust.fog.value >= vfs.instances.size())
+        return;
+    const DawnVolumetricFogInstance& fog_inst = vfs.instances[dust.fog.value];
+    if (!fog_inst.integrated.view || !fog_inst.params_buffer)
+        return;
+
+    DawnFogDustInstance& dinst = vfs.dust_instances[task_handle.value];
+    const VolumetricFogDustPrep prep =
+        prepare_volumetric_fog_dust(dinst.cpu, dust, delta_ms, width, height);
+    if (!prep.active)
+        return;
+
+    const std::uint32_t samples = (std::max)(1u, sample_count);
+    if (dinst.program_id != fog.program_id || dinst.sample_count != samples ||
+        dinst.depth_format != depth_format) {
+        const std::string prefix = "volumetric-fog-" + std::to_string(fog.program_id);
+        dinst.cull_pipeline =
+            create_fog_compute_pipeline(state, prefix + "-dust-cull.comp", "fog-dust-cull", "cull");
+        dinst.clamp_pipeline = create_fog_compute_pipeline(state, prefix + "-dust-clamp.comp",
+                                                           "fog-dust-clamp", "clampCount");
+
+        DawnShaderModule draw_mod{load_wgsl_module(state, prefix + "-dust-draw.frag")};
+        WGPUBlendState blend{};
+        blend.color.srcFactor = WGPUBlendFactor_One;
+        blend.color.dstFactor = WGPUBlendFactor_One;
+        blend.color.operation = WGPUBlendOperation_Add;
+        blend.alpha.srcFactor = WGPUBlendFactor_Zero;
+        blend.alpha.dstFactor = WGPUBlendFactor_One;
+        blend.alpha.operation = WGPUBlendOperation_Add;
+
+        WGPUColorTargetState target = WGPU_COLOR_TARGET_STATE_INIT;
+        target.format = WGPUTextureFormat_RGBA16Float;
+        target.blend = &blend;
+        target.writeMask = WGPUColorWriteMask_All;
+
+        WGPUFragmentState frag = WGPU_FRAGMENT_STATE_INIT;
+        frag.module = draw_mod;
+        frag.entryPoint = string_view("fs");
+        frag.targetCount = 1;
+        frag.targets = &target;
+
+        WGPUDepthStencilState ds = WGPU_DEPTH_STENCIL_STATE_INIT;
+        ds.format = depth_format;
+        ds.depthWriteEnabled = WGPUOptionalBool_False;
+        ds.depthCompare = WGPUCompareFunction_GreaterEqual;
+
+        WGPURenderPipelineDescriptor rp = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
+        rp.label = string_view("volumetric-fog-dust");
+        rp.vertex.module = draw_mod;
+        rp.vertex.entryPoint = string_view("vs");
+        rp.primitive.topology = WGPUPrimitiveTopology_TriangleStrip;
+        rp.multisample.count = samples;
+        rp.multisample.mask = 0xFFFFFFFFu;
+        rp.depthStencil = &ds;
+        rp.fragment = &frag;
+        dinst.draw_pipeline = DawnRenderPipeline{wgpuDeviceCreateRenderPipeline(state.device, &rp)};
+        if (!dinst.draw_pipeline)
+            dawn_error("wgpuDeviceCreateRenderPipeline volumetric-fog-dust");
+
+        if (!dinst.uniform_buffer) {
+            dinst.uniform_buffer = DawnBuffer{create_buffer(
+                state, WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst, nullptr, 64u)};
+        }
+        if (!dinst.draw_args) {
+            const std::array<std::uint32_t, 4> init_args{4u, 0u, 0u, 0u};
+            dinst.draw_args = DawnBuffer{create_buffer(
+                state, WGPUBufferUsage_Indirect | WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst,
+                init_args.data(), sizeof(init_args))};
+        }
+        dinst.program_id = fog.program_id;
+        dinst.sample_count = samples;
+        dinst.depth_format = depth_format;
+    }
+
+    constexpr std::uint32_t kMaxDawnVisible = 4u * 1024u * 1024u;
+    const std::uint32_t wanted =
+        (std::min)(((prep.count + kFogDustCapacityStep - 1u) / kFogDustCapacityStep) *
+                       kFogDustCapacityStep,
+                   kMaxDawnVisible);
+    if (!dinst.visible || dinst.capacity != wanted) {
+        WGPUBufferDescriptor vb = WGPU_BUFFER_DESCRIPTOR_INIT;
+        vb.label = string_view("fog-dust-visible");
+        vb.size = static_cast<std::uint64_t>(wanted) * 16u;
+        vb.usage = WGPUBufferUsage_Storage;
+        dinst.visible = DawnBuffer{wgpuDeviceCreateBuffer(state.device, &vb)};
+        if (!dinst.visible)
+            dawn_error("wgpuDeviceCreateBuffer fog-dust-visible");
+        dinst.capacity = wanted;
+    }
+
+    DawnGpuDevice{state.queue}.write_buffer(dinst.uniform_buffer, 0, dinst.cpu.uniforms.data(),
+                                            sizeof(dinst.cpu.uniforms));
+    wgpuCommandEncoderClearBuffer(encoder, dinst.draw_args, 4, 4);
+
+    {
+        DawnBindGroupLayout cull_bgl{wgpuComputePipelineGetBindGroupLayout(dinst.cull_pipeline, 0)};
+        const std::array<WGPUBindGroupEntry, 7> entries{
+            dawn_buffer_entry(0, scene_ubo, sizeof(upstream::SceneUniforms)),
+            dawn_buffer_entry(1, dinst.uniform_buffer, sizeof(dinst.cpu.uniforms)),
+            dawn_buffer_entry(2, fog_inst.params_buffer, 68u * 4u),
+            dawn_texture_view_entry(3, fog_inst.integrated.view),
+            dawn_sampler_entry(4, vfs.linear_sampler),
+            dawn_buffer_entry(5, dinst.draw_args, 16u),
+            dawn_buffer_entry(6, dinst.visible, static_cast<std::uint64_t>(dinst.capacity) * 16u),
+        };
+        WGPUBindGroupDescriptor bg_desc = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
+        bg_desc.layout = cull_bgl;
+        bg_desc.entryCount = entries.size();
+        bg_desc.entries = entries.data();
+        DawnBindGroup bg{wgpuDeviceCreateBindGroup(state.device, &bg_desc)};
+
+        WGPUComputePassDescriptor cdesc = WGPU_COMPUTE_PASS_DESCRIPTOR_INIT;
+        cdesc.label = string_view("volumetric-fog-dust-cull");
+        DawnComputePass cpass{wgpuCommandEncoderBeginComputePass(encoder, &cdesc)};
+        wgpuComputePassEncoderSetPipeline(cpass, dinst.cull_pipeline);
+        wgpuComputePassEncoderSetBindGroup(cpass, 0, bg, 0, nullptr);
+        wgpuComputePassEncoderDispatchWorkgroups(cpass, prep.groups_x, prep.groups_y, 1u);
+        if (dinst.capacity < prep.count) {
+            wgpuComputePassEncoderSetPipeline(cpass, dinst.clamp_pipeline);
+            wgpuComputePassEncoderDispatchWorkgroups(cpass, 1u, 1u, 1u);
+        }
+        wgpuComputePassEncoderEnd(cpass);
+        cpass.reset();
+    }
+
+    {
+        DawnBindGroupLayout draw_bgl{wgpuRenderPipelineGetBindGroupLayout(dinst.draw_pipeline, 0)};
+        const std::array<WGPUBindGroupEntry, 2> entries{
+            dawn_buffer_entry(0, dinst.visible, static_cast<std::uint64_t>(dinst.capacity) * 16u),
+            dawn_buffer_entry(1, dinst.uniform_buffer, sizeof(dinst.cpu.uniforms)),
+        };
+        WGPUBindGroupDescriptor bg_desc = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
+        bg_desc.layout = draw_bgl;
+        bg_desc.entryCount = entries.size();
+        bg_desc.entries = entries.data();
+        DawnBindGroup bg{wgpuDeviceCreateBindGroup(state.device, &bg_desc)};
+
+        WGPURenderPassColorAttachment color_att = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
+        color_att.view = color_view;
+        color_att.loadOp = WGPULoadOp_Load;
+        color_att.storeOp = WGPUStoreOp_Store;
+
+        WGPURenderPassDepthStencilAttachment depth_att =
+            WGPU_RENDER_PASS_DEPTH_STENCIL_ATTACHMENT_INIT;
+        depth_att.view = depth_view;
+        depth_att.depthReadOnly = true;
+        depth_att.stencilReadOnly = (depth_format == WGPUTextureFormat_Depth24PlusStencil8 ||
+                                     depth_format == WGPUTextureFormat_Depth32FloatStencil8);
+
+        WGPURenderPassDescriptor rp = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
+        rp.label = string_view("volumetric-fog-dust");
+        rp.colorAttachmentCount = 1;
+        rp.colorAttachments = &color_att;
+        rp.depthStencilAttachment = &depth_att;
+
+        DawnRenderPass rpass{wgpuCommandEncoderBeginRenderPass(encoder, &rp)};
+        wgpuRenderPassEncoderSetPipeline(rpass, dinst.draw_pipeline);
+        wgpuRenderPassEncoderSetBindGroup(rpass, 0, bg, 0, nullptr);
+        wgpuRenderPassEncoderDrawIndirect(rpass, dinst.draw_args, 0);
+        wgpuRenderPassEncoderEnd(rpass);
+        rpass.reset();
     }
 }
 

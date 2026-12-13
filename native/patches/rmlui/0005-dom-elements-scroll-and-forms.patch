@@ -694,16 +694,29 @@ index f4b656a..99e5328 100644
  	const bool top_right_bottom_left_changed = (           //
  		changed_properties.Contains(PropertyId::Top) ||    //
  		changed_properties.Contains(PropertyId::Right) ||  //
-@@ -1816,8 +1936,10 @@ void Element::OnPropertyChange(const PropertyIdSet& changed_properties)
+@@ -1816,8 +1936,23 @@ void Element::OnPropertyChange(const PropertyIdSet& changed_properties)
  		changed_properties.Contains(PropertyId::Left)      //
  	);
  
 -	// See if the document layout needs to be updated.
 -	if (!IsLayoutDirty())
-+	// See if the document layout needs to be updated. Even when the document is already dirty,
-+	// this element's own subtree flag must still be marked so cached out-of-flow subtrees do not
-+	// reuse a stale box.
-+	if (!subtree_layout_dirty || !IsLayoutDirty())
++	// See if the document layout needs to be updated. Even when the document is already dirty
++	// and this element itself was never laid out (for example an initially display:none child
++	// inside a cached out-of-flow container), any clean ancestor must still be invalidated so
++	// cached out-of-flow subtrees do not reuse a stale box.
++	bool ancestor_layout_clean = !subtree_layout_dirty;
++	if (!ancestor_layout_clean)
++	{
++		for (Element* cursor = parent; cursor; cursor = cursor->parent)
++		{
++			if (!cursor->subtree_layout_dirty)
++			{
++				ancestor_layout_clean = true;
++				break;
++			}
++		}
++	}
++	if (ancestor_layout_clean || !IsLayoutDirty())
  	{
  		// Force a relayout if any of the changed properties require it.
  		const PropertyIdSet changed_properties_forcing_layout =

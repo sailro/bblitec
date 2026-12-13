@@ -178,6 +178,8 @@ export class SceneManifestRecorder {
     private readonly volumetricFogPrograms: VolumetricFogProgramManifest[] = [];
     private volumetricFogSelfShadowSurfaces = false;
     private volumetricFogTransparency = false;
+    private lightCookies = false;
+    private volumetricFogDust = false;
     private readonly sceneSpriteCustomShaders: Readonly<SpriteCustomShaderManifest>[] =
         [];
     private readonly scenePickDiscardRules: PickDiscardRuleManifest[] = [];
@@ -375,6 +377,8 @@ export class SceneManifestRecorder {
             ...(this.volumetricFogTransparency
                 ? { volumetricFogTransparency: true }
                 : {}),
+            ...(this.lightCookies ? { lightCookies: true } : {}),
+            ...(this.volumetricFogDust ? { volumetricFogDust: true } : {}),
             ...(this.clusteredContainer
                 ? {
                       clusteredLights: {
@@ -1551,6 +1555,14 @@ export class SceneManifestRecorder {
 
     public recordVolumetricFogTransparency(): void {
         this.volumetricFogTransparency = true;
+    }
+
+    public recordLightCookies(): void {
+        this.lightCookies = true;
+    }
+
+    public recordVolumetricFogDust(): void {
+        this.volumetricFogDust = true;
     }
 
     /**

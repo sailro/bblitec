@@ -464,34 +464,41 @@ void encode_transmission_grab(DawnState& state, WGPUCommandEncoder encoder) {
 void encode_image_processing(DawnState& state, WGPUCommandEncoder encoder,
                              WGPUTextureView surface_view, const Scene& scene,
                              WGPUTextureView source_color_view,
-                             const WGPUPassTimestampWrites* timestamp_writes) {
-    if (!state.image_processing_pipeline) {
-        state.image_processing_module = load_wgsl_module(
-            state, state.multisampled() ? "image-processing.frag" : "image-processing-single.frag");
+                             const WGPUPassTimestampWrites* timestamp_writes,
+                             std::optional<bool> source_multisampled) {
+    const bool msaa = source_multisampled.value_or(state.multisampled());
+    WGPUShaderModule& module =
+        msaa ? state.image_processing_module : state.image_processing_single_module;
+    WGPURenderPipeline& pipeline =
+        msaa ? state.image_processing_pipeline : state.image_processing_single_pipeline;
+    if (!pipeline) {
+        module = load_wgsl_module(state,
+                                  msaa ? "image-processing.frag" : "image-processing-single.frag");
         WGPURenderPipelineDescriptor descriptor = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
-        descriptor.vertex.module = state.image_processing_module;
+        descriptor.vertex.module = module;
         descriptor.primitive.topology = WGPUPrimitiveTopology_TriangleList;
         WGPUColorTargetState color_target = WGPU_COLOR_TARGET_STATE_INIT;
         color_target.format = state.surface_format;
         WGPUFragmentState fragment = WGPU_FRAGMENT_STATE_INIT;
-        fragment.module = state.image_processing_module;
+        fragment.module = module;
         fragment.targetCount = 1;
         fragment.targets = &color_target;
         descriptor.fragment = &fragment;
-        state.image_processing_pipeline = wgpuDeviceCreateRenderPipeline(state.device, &descriptor);
-        if (!state.image_processing_pipeline) {
+        pipeline = wgpuDeviceCreateRenderPipeline(state.device, &descriptor);
+        if (!pipeline) {
             dawn_error("image processing pipeline creation failed.");
         }
+    }
+    if (!state.image_processing_params) {
         state.image_processing_params = create_buffer(state, WGPUBufferUsage_Uniform, nullptr, 16);
     }
     const WGPUTextureView input_view =
         source_color_view ? source_color_view : state.msaa_color_view;
     DawnBindGroup transient_group{};
     WGPUBindGroup active_group = nullptr;
-    if (input_view == state.msaa_color_view) {
+    if (input_view == state.msaa_color_view && msaa == state.multisampled()) {
         if (!state.image_processing_group) {
-            DawnBindGroupLayout layout{
-                wgpuRenderPipelineGetBindGroupLayout(state.image_processing_pipeline, 0)};
+            DawnBindGroupLayout layout{wgpuRenderPipelineGetBindGroupLayout(pipeline, 0)};
             std::array<WGPUBindGroupEntry, 2> entries{};
             entries[0] = WGPU_BIND_GROUP_ENTRY_INIT;
             entries[0].binding = 0;
@@ -510,8 +517,7 @@ void encode_image_processing(DawnState& state, WGPUCommandEncoder encoder,
         }
         active_group = state.image_processing_group;
     } else {
-        DawnBindGroupLayout layout{
-            wgpuRenderPipelineGetBindGroupLayout(state.image_processing_pipeline, 0)};
+        DawnBindGroupLayout layout{wgpuRenderPipelineGetBindGroupLayout(pipeline, 0)};
         std::array<WGPUBindGroupEntry, 2> entries{};
         entries[0] = WGPU_BIND_GROUP_ENTRY_INIT;
         entries[0].binding = 0;
@@ -551,7 +557,7 @@ void encode_image_processing(DawnState& state, WGPUCommandEncoder encoder,
     pass_descriptor.colorAttachments = &color_attachment;
     pass_descriptor.timestampWrites = timestamp_writes;
     DawnRenderPass pass{wgpuCommandEncoderBeginRenderPass(encoder, &pass_descriptor)};
-    wgpuRenderPassEncoderSetPipeline(pass, state.image_processing_pipeline);
+    wgpuRenderPassEncoderSetPipeline(pass, pipeline);
     wgpuRenderPassEncoderSetBindGroup(pass, 0, active_group, 0, nullptr);
     count_gpu_draw(wgpuRenderPassEncoderDraw, pass, 3, 1, 0, 0);
     wgpuRenderPassEncoderEnd(pass);

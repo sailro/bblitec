@@ -6,6 +6,7 @@
 #include <bblite/runtime.hpp>
 #include <bblite/upstream/pinned_world_transform.hpp>
 #include <bblite/upstream/renderer_plan.hpp>
+#include "pal_gpu_light_cookie.hpp"
 
 #include <algorithm>
 #include <array>
@@ -127,12 +128,30 @@ struct VolumetricFogGrid {
         }
     }
 
+    const auto cookie_gain = [&](LightHandle light) -> std::array<double, 3> {
+        std::array<double, 3> gain{1.0, 1.0, 1.0};
+        if (scene.state) {
+            for (const LightCookieHandle ch : scene.state->light_cookies) {
+                if (ch.value >= engine.light_cookies.size())
+                    continue;
+                const LightCookieRecord& c = engine.light_cookies[ch.value];
+                if (!c.active || c.light != light)
+                    continue;
+                gain[0] *= (std::max)(1.0, static_cast<double>(c.color.r));
+                gain[1] *= (std::max)(1.0, static_cast<double>(c.color.g));
+                gain[2] *= (std::max)(1.0, static_cast<double>(c.color.b));
+            }
+        }
+        return gain;
+    };
+
     std::array<double, 3> direct_bound{0.0, 0.0, 0.0};
     if (fog.selected_lights_enabled) {
         for (const auto& entry : fog.selected_lights) {
             if (entry.light.value >= engine.lights.size())
                 continue;
             const LightRecord& light = engine.lights[entry.light.value];
+            const auto gain = cookie_gain(entry.light);
             const double intensity = light.intensity * entry.radiance_scale;
             const double atten_bound =
                 (entry.falloff_physical && light.kind != LightKind::directional) ? 1.0e7 : 1.0;
@@ -148,16 +167,17 @@ struct VolumetricFogGrid {
                     ambient_bound[ch] += m;
                     integrated_ambient[ch] += m;
                 } else {
-                    direct_bound[ch] += c * intensity * atten_bound;
+                    direct_bound[ch] += c * intensity * atten_bound * gain[ch];
                 }
             }
         }
     } else if (fog.sun && fog.sun->value < engine.lights.size()) {
         const LightRecord& sun = engine.lights[fog.sun->value];
+        const auto gain = cookie_gain(*fog.sun);
         const double intensity = sun.intensity * fog.sun_radiance_scale;
-        direct_bound[0] = sun.diffuse_color.r * intensity;
-        direct_bound[1] = sun.diffuse_color.g * intensity;
-        direct_bound[2] = sun.diffuse_color.b * intensity;
+        direct_bound[0] = sun.diffuse_color.r * intensity * gain[0];
+        direct_bound[1] = sun.diffuse_color.g * intensity * gain[1];
+        direct_bound[2] = sun.diffuse_color.b * intensity * gain[2];
     }
 
     if (fog.clustered_lights_enabled &&
@@ -409,7 +429,8 @@ inline void pack_fog_params(std::array<float, 68>& data, const VolumetricFogReco
 }
 
 inline void pack_fog_selected_lights(std::vector<float>& data, const VolumetricFogRecord& fog,
-                                     const Engine& engine, double radiance_scale) {
+                                     const Engine& engine, const Scene& scene,
+                                     double radiance_scale) {
     if (fog.selected_lights_enabled) {
         const std::size_t count = fog.selected_lights.size();
         const std::size_t slots = (std::max)(std::size_t{1}, count);
@@ -421,6 +442,8 @@ inline void pack_fog_selected_lights(std::vector<float>& data, const VolumetricF
                 continue;
             const LightRecord& light = engine.lights[entry.light.value];
             const std::size_t o = 4u + idx * 16u;
+            const int cookie_idx = light_cookie_ubo_index(engine, scene, entry.light);
+            data[o + 3] = static_cast<float>(cookie_idx >= 0 ? cookie_idx : 64);
             const double intensity = light.intensity * entry.radiance_scale;
             const std::array<float, 16> world = upstream::light_world_matrix(light);
             if (light.kind == LightKind::point || light.kind == LightKind::spot) {
@@ -466,6 +489,8 @@ inline void pack_fog_selected_lights(std::vector<float>& data, const VolumetricF
     data[0] = fog.shadows_enabled ? 1.0f : 0.0f;
     if (fog.sun && fog.sun->value < engine.lights.size()) {
         const LightRecord& sun = engine.lights[fog.sun->value];
+        const int cookie_idx = light_cookie_ubo_index(engine, scene, *fog.sun);
+        data[4 + 3] = static_cast<float>(cookie_idx >= 0 ? cookie_idx : 64);
         const double scale = sun.intensity * fog.sun_radiance_scale * radiance_scale;
         data[4 + 4] = static_cast<float>(sun.diffuse_color.r * scale);
         data[4 + 5] = static_cast<float>(sun.diffuse_color.g * scale);
@@ -475,7 +500,8 @@ inline void pack_fog_selected_lights(std::vector<float>& data, const VolumetricF
 }
 
 inline void pack_fog_shadow_controls(std::array<float, 8>& data, const VolumetricFogRecord& fog,
-                                     const Engine& engine, double radiance_scale) {
+                                     const Engine& engine, const Scene& scene,
+                                     double radiance_scale) {
     data.fill(0.0f);
     const LightRecord* sun = (fog.sun && fog.sun->value < engine.lights.size())
                                  ? &engine.lights[fog.sun->value]
@@ -492,7 +518,8 @@ inline void pack_fog_shadow_controls(std::array<float, 8>& data, const Volumetri
     data[4] = sun ? static_cast<float>(sun->diffuse_color.r * sun_scale) : 0.0f;
     data[5] = sun ? static_cast<float>(sun->diffuse_color.g * sun_scale) : 0.0f;
     data[6] = sun ? static_cast<float>(sun->diffuse_color.b * sun_scale) : 0.0f;
-    data[7] = 0.0f;
+    const int cookie_idx = fog.sun ? light_cookie_ubo_index(engine, scene, *fog.sun) : -1;
+    data[7] = static_cast<float>(cookie_idx >= 0 ? cookie_idx : 64);
 }
 
 inline void pack_fog_cluster_control(std::array<float, 20>& data, const VolumetricFogRecord& fog,
@@ -1026,7 +1053,7 @@ prepare_volumetric_fog_frame(VolumetricFogCpuState& cpu, const VolumetricFogReco
     };
 
     if (fog.uses_selected_lights()) {
-        pack_fog_selected_lights(cpu.selected_lights_data, fog, engine, radiance_scale);
+        pack_fog_selected_lights(cpu.selected_lights_data, fog, engine, scene, radiance_scale);
         prep.lighting_changed = commit_block(cpu.selected_lights_data, cpu.uploaded_selected_lights,
                                              cpu.selected_lights_initialized);
     }
@@ -1052,7 +1079,7 @@ prepare_volumetric_fog_frame(VolumetricFogCpuState& cpu, const VolumetricFogReco
             commit_block(cpu.env_sh_data, cpu.uploaded_env_sh, cpu.env_sh_initialized);
     }
     if (fog.shadow_controls_enabled) {
-        pack_fog_shadow_controls(cpu.shadow_controls_data, fog, engine, radiance_scale);
+        pack_fog_shadow_controls(cpu.shadow_controls_data, fog, engine, scene, radiance_scale);
         bool dirty = !cpu.shadow_controls_initialized;
         bool history_changed = false;
         const bool phase_free = fog.phase_free();
@@ -1155,6 +1182,69 @@ prepare_volumetric_fog_self_shadow(VolumetricFogCpuState& cpu, const VolumetricF
         cpu.uploaded_self_shadow_space = cpu.self_shadow_space;
         cpu.self_shadow_initialized = true;
     }
+    return prep;
+}
+
+inline constexpr std::uint32_t kFogDustMaxMotes = 16777216u;
+inline constexpr std::uint32_t kFogDustRow = 65536u;
+inline constexpr std::uint32_t kFogDustCapacityStep = 65536u;
+
+struct VolumetricFogDustCpuState {
+    std::array<double, 3> drift_offset{0.0, 0.0, 0.0};
+    std::array<float, 16> uniforms{};
+};
+
+struct VolumetricFogDustPrep {
+    bool active = false;
+    std::uint32_t count = 0;
+    std::uint32_t groups_x = 0;
+    std::uint32_t groups_y = 0;
+};
+
+[[nodiscard]] inline VolumetricFogDustPrep
+prepare_volumetric_fog_dust(VolumetricFogDustCpuState& cpu, VolumetricFogDustTaskOptions& dust,
+                            double delta_ms, std::uint32_t target_width,
+                            std::uint32_t target_height) {
+    VolumetricFogDustPrep prep{};
+    const double dt = (std::min)((std::max)(delta_ms, 0.0), 100.0) * 0.001 * dust.time_scale;
+    const double box = 2.0 * dust.radius;
+    dust.time += dt;
+    if (box > 0.0) {
+        const std::array<double, 3> drift{dust.drift.x, dust.drift.y, dust.drift.z};
+        for (std::size_t axis = 0; axis < 3; ++axis) {
+            double offset = std::fmod(cpu.drift_offset[axis] + drift[axis] * dt, box);
+            if (offset < 0.0)
+                offset += box;
+            cpu.drift_offset[axis] = offset;
+        }
+    }
+    const std::uint32_t count =
+        dust.count > 0.0
+            ? (std::min)(kFogDustMaxMotes, static_cast<std::uint32_t>(std::floor(dust.count)))
+            : 0u;
+    if (count == 0u || dust.intensity <= 0.0 || target_width == 0u || target_height == 0u) {
+        return prep;
+    }
+    cpu.uniforms.fill(0.0f);
+    cpu.uniforms[0] = static_cast<float>(cpu.drift_offset[0]);
+    cpu.uniforms[1] = static_cast<float>(cpu.drift_offset[1]);
+    cpu.uniforms[2] = static_cast<float>(cpu.drift_offset[2]);
+    cpu.uniforms[3] = static_cast<float>(dust.time);
+    cpu.uniforms[4] = static_cast<float>(dust.radius);
+    cpu.uniforms[5] = static_cast<float>(dust.size);
+    cpu.uniforms[6] = static_cast<float>(dust.intensity);
+    cpu.uniforms[7] = static_cast<float>(dust.twinkle);
+    cpu.uniforms[8] = static_cast<float>(dust.turbulence);
+    std::memcpy(&cpu.uniforms[12], &count, sizeof(std::uint32_t));
+    cpu.uniforms[14] = 1.0f / static_cast<float>(target_width);
+    cpu.uniforms[15] = 1.0f / static_cast<float>(target_height);
+
+    const std::uint32_t groups = (count + 63u) / 64u;
+    const std::uint32_t row_groups = kFogDustRow / 64u;
+    prep.active = true;
+    prep.count = count;
+    prep.groups_x = (std::min)(groups, row_groups);
+    prep.groups_y = (groups + row_groups - 1u) / row_groups;
     return prep;
 }
 

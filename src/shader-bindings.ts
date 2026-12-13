@@ -121,6 +121,8 @@ export function demotableUniformBlocks(wgsl: string): string[] {
             "meshOpacity",
             // The Standard parallax extension's block, likewise.
             "parallaxParams",
+            // Light cookies block, which pushes PBR/fog fragments past SDL_GPU's 4-uniform-buffer cap.
+            "lightCookies",
             // Volumetric fog surface extensions & compute blocks that can push
             // a fragment or compute stage past SDL_GPU's 4-uniform-buffer cap.
             "fogSelfShadowSpace",

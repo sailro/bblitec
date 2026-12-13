@@ -618,6 +618,7 @@ export interface UpstreamEmitOptions {
     prefilterCubeShader?: PinnedPrefilterCubeShaders;
     ssrShaders?: PinnedSsrShaders;
     volumetricFogPrograms?: readonly ComposedVolumetricFogProgram[];
+    lightCookieBlitWgsl?: string;
     /**
      * Whether a layer or system draws with the stock program. A scene whose
      * every one opts into a custom shader never loads it, so it is not
@@ -1808,7 +1809,45 @@ ${lowerThinInstanceSync(context)}
                         family: "compute",
                     });
                 }
+                if (program.dustCullWgsl && program.dustDrawWgsl) {
+                    const dustProv = context.provenance(
+                        "src/volumetric-fog/volumetric-fog-dust.ts",
+                        "createVolumetricFogDustTask",
+                    );
+                    composedShaders.push(
+                        {
+                            output: `upstream/shaders/${prefix}-dust-cull.comp.native.wgsl`,
+                            data: `// ${dustProv}\n${program.dustCullWgsl}`,
+                            entryPoint: "cull",
+                            family: "compute",
+                        },
+                        {
+                            output: `upstream/shaders/${prefix}-dust-clamp.comp.native.wgsl`,
+                            data: `// ${dustProv}\n${program.dustCullWgsl}`,
+                            entryPoint: "clampCount",
+                            family: "compute",
+                        },
+                        wholeModuleShader(
+                            `${prefix}-dust-draw`,
+                            program.dustDrawWgsl,
+                            dustProv,
+                        ),
+                    );
+                }
             }
+        }
+        if (options.lightCookieBlitWgsl) {
+            const cookieProv = context.provenance(
+                "src/light/light-cookie.ts",
+                "enableLightCookie",
+            );
+            composedShaders.push(
+                wholeModuleShader(
+                    "light-cookie-blit",
+                    options.lightCookieBlitWgsl,
+                    cookieProv,
+                ),
+            );
         }
         if (features.includes("ui:rml")) {
             composedShaders.push(
@@ -4459,6 +4498,7 @@ ${wgsl}`,
                     context,
                     "src/pinned-pbr-variant-cpp.ts pinnedSharedVariantDecls",
                     reachedRectAreaLightings(features),
+                    features.includes("light:cookie"),
                 ),
             );
         }

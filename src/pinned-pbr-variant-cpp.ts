@@ -1432,8 +1432,12 @@ export function pinnedSharedVariantDecls(
     /** The area lightings a scene can draw under: their scene key, and the
      *  layered float texture kind the textured one binds. */
     rectAreaLightings?: readonly RectAreaLightingMode[],
+    /** Whether light cookies (`texture_2d_array<f32>`) are reached. */
+    lightCookies?: boolean,
 ): string {
-    const textureArrays = rectAreaLightings?.includes("textured") === true;
+    const textureArrays =
+        rectAreaLightings?.includes("textured") === true ||
+        lightCookies === true;
     const receiveShadowsBit = context.pinnedNumber(
         "src/material/mesh-features.ts",
         "MSH_RECEIVE_SHADOWS",
@@ -2860,6 +2864,8 @@ const VOLUMETRIC_FOG_SURFACE_TEXTURES: ReadonlySet<string> = new Set([
     "fogSelfShadowSampler",
     "integrated",
     "integratedSampler",
+    "lightCookieTexture",
+    "lightCookieSampler",
 ]);
 
 export function materialTextureSlotsHeader(

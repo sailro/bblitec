@@ -20,6 +20,7 @@
 #include <bblite/features/has_ssao.hpp>
 #include <bblite/features/has_ssr.hpp>
 #include <bblite/features/renderer_volumetric_fog.hpp>
+#include <bblite/features/light_cookies.hpp>
 #include <bblite/features/external_renderables.hpp>
 #include <bblite/features/has_splats.hpp>
 #include <bblite/features/has_sprite_renderer.hpp>
@@ -411,6 +412,10 @@ struct GpuSsrState;
 #if BBLITE_RENDERER_VOLUMETRIC_FOG
 struct GpuVolumetricFogState;
 void release_sdl_volumetric_fog_state(GpuVolumetricFogState* ptr) noexcept;
+#endif
+#if BBLITE_LIGHT_COOKIES
+struct GpuLightCookieState;
+void release_sdl_light_cookie_state(GpuLightCookieState* ptr) noexcept;
 #endif
 void release_gpu_mesh_resources(GpuState*, GpuMeshResources&) noexcept;
 using GpuMesh =
@@ -909,9 +914,11 @@ struct GpuState : SdlGpuDevice {
 #if BBLITE_RENDERER_TRANSMISSION || BBLITE_RENDERER_VOLUMETRIC_FOG
     // The pin's image-processing resolve, shared by transmission and volumetric fog.
     SDL_GPUGraphicsPipeline* image_processing_pipeline = nullptr;
+    SDL_GPUGraphicsPipeline* image_processing_single_pipeline = nullptr;
     bool per_sample_image_processing = false;
     // Where the compaction left the pin's parameter block `p`.
     int image_processing_params_slot = -1;
+    int image_processing_single_params_slot = -1;
 #endif
 #if BBLITE_RENDERER_TRANSMISSION
     // The grab's pinned pipeline (transmission.ts getBlitPipeline); its
@@ -1310,6 +1317,10 @@ struct GpuState : SdlGpuDevice {
 #if BBLITE_RENDERER_VOLUMETRIC_FOG
     std::unique_ptr<GpuVolumetricFogState, void (*)(GpuVolumetricFogState*)> volumetric_fog{
         nullptr, &release_sdl_volumetric_fog_state};
+#endif
+#if BBLITE_LIGHT_COOKIES
+    std::unique_ptr<GpuLightCookieState, void (*)(GpuLightCookieState*)> light_cookies{
+        nullptr, &release_sdl_light_cookie_state};
 #endif
 #if BBLITE_PINNED_BACKGROUNDS
     // The arms this run draws (`select_pinned_backgrounds`), one each.
@@ -2590,7 +2601,22 @@ std::span<const std::byte> volumetric_fog_active_transfer_control_bytes(GpuState
 void record_volumetric_fog_phase(GpuState& state, const Engine& engine, const Scene& scene,
                                  const CameraRecord& camera, SDL_GPUCommandBuffer* command,
                                  SDL_GPUTexture* color_texture, SDL_GPUTexture* depth_texture,
-                                 std::uint32_t width, std::uint32_t height);
+                                 std::uint32_t width, std::uint32_t height,
+                                 SDL_GPUSampleCount sample_count);
+void record_volumetric_fog_dust_task(GpuState& state, Engine& engine, const Scene& scene,
+                                     TaskHandle task_handle, const CameraRecord& camera,
+                                     const upstream::SceneUniforms& scene_block, double delta_ms,
+                                     SDL_GPUCommandBuffer* command, SDL_GPUTexture* color_texture,
+                                     SDL_GPUTexture* depth_texture,
+                                     SDL_GPUTextureFormat depth_format, std::uint32_t width,
+                                     std::uint32_t height, SDL_GPUSampleCount sample_count);
+#endif
+#if BBLITE_LIGHT_COOKIES
+void prepare_light_cookies(GpuState& state, const Engine& engine, const Scene& scene,
+                           SDL_GPUCommandBuffer* command);
+std::pair<SDL_GPUTexture*, SDL_GPUSampler*> light_cookie_active_texture(GpuState& state);
+SDL_GPUBuffer* light_cookie_active_uniform_buffer(GpuState& state);
+std::span<const std::byte> light_cookie_active_uniform_bytes(GpuState& state);
 #endif
 
 } // namespace sdl_scene

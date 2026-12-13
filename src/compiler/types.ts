@@ -307,6 +307,10 @@ export interface CompileManifest {
     volumetricFogSelfShadowSurfaces?: boolean;
     /** True when `enableVolumetricFogTransparency` is reached. */
     volumetricFogTransparency?: boolean;
+    /** True when `enableLightCookie` is reached. */
+    lightCookies?: boolean;
+    /** True when `createVolumetricFogDustTask` is reached. */
+    volumetricFogDust?: boolean;
     /** Every shadow generator a scene built, in reach order. */
     shadowGenerators: ShadowGeneratorManifest[];
     /** The `sceneMeshes` entries `mesh.receiveShadows = true` marked. */
@@ -434,6 +438,8 @@ export interface VolumetricFogProgramManifest {
     readonly selfShadow: boolean;
     readonly farField: boolean;
     readonly shadowControls?: boolean;
+    readonly lightCookies?: boolean;
+    readonly dust?: boolean;
     readonly mediumTerms: readonly VolumetricFogMediumTermManifest[];
     readonly selectedLights:
         readonly VolumetricFogSelectedLightManifest[] | null;
@@ -2697,6 +2703,7 @@ export type Feature =
     | "renderer:volumetric-fog-lights"
     | "renderer:volumetric-fog-clustered"
     | "renderer:volumetric-fog-transparency"
+    | "light:cookie"
     | "shadow:pcf-receiver-plane-bias"
     | "material:standard-linear"
     /**

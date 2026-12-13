@@ -1905,6 +1905,82 @@ export function foldExecutedMaterialPlugins(
             }
             defines = Object.fromEntries(entries);
         }
+        let uniforms: readonly MaterialPluginUniformManifest[] | undefined;
+        let varyings: readonly MaterialPluginVaryingManifest[] | undefined;
+        const parseExecutedFields = (
+            rawList: unknown,
+            uniform: boolean,
+        ): readonly MaterialPluginUniformManifest[] => {
+            if (!Array.isArray(rawList)) {
+                refuse(site, "Plugin shader fields require an array.");
+            }
+            return rawList.map((item) => {
+                if (
+                    typeof item !== "object" ||
+                    item === null ||
+                    Array.isArray(item)
+                ) {
+                    refuse(site, "Plugin shader fields require named records.");
+                }
+                const f = item as Record<string, unknown>;
+                if (typeof f.name !== "string" || typeof f.type !== "string") {
+                    refuse(
+                        site,
+                        "Plugin shader fields require string name and type.",
+                    );
+                }
+                const visibility =
+                    uniform &&
+                    (f.visibility === "vertex" ||
+                        f.visibility === "fragment" ||
+                        f.visibility === "vertex-fragment")
+                        ? f.visibility
+                        : f.visibility === undefined
+                          ? undefined
+                          : refuse(site, "Unrepresented plugin shader field.");
+                return {
+                    name: f.name,
+                    type: f.type,
+                    ...(visibility !== undefined ? { visibility } : {}),
+                };
+            });
+        };
+        if (typeof record.getUniforms === "function") {
+            if (family !== "pbr") {
+                refuse(
+                    site,
+                    "Standard plugin UBO and varying transport is not admitted.",
+                );
+            }
+            const rawUniforms = (record.getUniforms as () => unknown)();
+            if (
+                typeof rawUniforms !== "object" ||
+                rawUniforms === null ||
+                Array.isArray(rawUniforms) ||
+                !("ubo" in rawUniforms)
+            ) {
+                refuse(
+                    site,
+                    "Plugin uniforms require a ubo declaration array.",
+                );
+            }
+            uniforms = parseExecutedFields(
+                (rawUniforms as Record<string, unknown>).ubo,
+                true,
+            );
+        }
+        if (typeof record.getVaryings === "function") {
+            if (family !== "pbr") {
+                refuse(
+                    site,
+                    "Standard plugin UBO and varying transport is not admitted.",
+                );
+            }
+            varyings = parseExecutedFields(
+                (record.getVaryings as () => unknown)(),
+                false,
+            );
+        }
         manifests.push({
             name,
             ...(priority !== undefined ? { priority } : {}),
@@ -1912,6 +1988,8 @@ export function foldExecutedMaterialPlugins(
             ...(vertex ? { vertex } : {}),
             ...(samplers && samplers.length > 0 ? { samplers } : {}),
             ...(defines ? { defines } : {}),
+            ...(uniforms && uniforms.length > 0 ? { uniforms } : {}),
+            ...(varyings && varyings.length > 0 ? { varyings } : {}),
         });
         writesUniforms.push(typeof record.writeUbo === "function");
     }

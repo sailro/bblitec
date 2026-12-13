@@ -24,6 +24,7 @@
 #include <bblite/features/has_ssao.hpp>
 #include <bblite/features/has_ssr.hpp>
 #include <bblite/features/renderer_volumetric_fog.hpp>
+#include <bblite/features/light_cookies.hpp>
 #include <bblite/features/external_renderables.hpp>
 #include <bblite/features/has_splats.hpp>
 #include <bblite/features/has_sprite_renderer.hpp>
@@ -254,6 +255,10 @@ struct DawnSsrState;
 #if BBLITE_RENDERER_VOLUMETRIC_FOG
 struct DawnVolumetricFogState;
 void release_dawn_volumetric_fog_state(DawnVolumetricFogState* ptr) noexcept;
+#endif
+#if BBLITE_LIGHT_COOKIES
+struct DawnLightCookieState;
+void release_dawn_light_cookie_state(DawnLightCookieState* ptr) noexcept;
 #endif
 struct DawnAreaLightEmission;
 
@@ -1152,6 +1157,8 @@ struct DawnState : DawnDevice {
 #endif
     WGPUShaderModule image_processing_module = nullptr;
     WGPURenderPipeline image_processing_pipeline = nullptr;
+    WGPUShaderModule image_processing_single_module = nullptr;
+    WGPURenderPipeline image_processing_single_pipeline = nullptr;
     WGPUBuffer image_processing_params = nullptr;
     WGPUBindGroup image_processing_group = nullptr;
     WGPUTexture depth = nullptr;
@@ -1267,6 +1274,10 @@ struct DawnState : DawnDevice {
 #if BBLITE_RENDERER_VOLUMETRIC_FOG
     std::unique_ptr<DawnVolumetricFogState, void (*)(DawnVolumetricFogState*)> volumetric_fog{
         nullptr, &release_dawn_volumetric_fog_state};
+#endif
+#if BBLITE_LIGHT_COOKIES
+    std::unique_ptr<DawnLightCookieState, void (*)(DawnLightCookieState*)> light_cookies{
+        nullptr, &release_dawn_light_cookie_state};
 #endif
 #if BBLITE_HAS_POST_PROCESS
     // The pin's own `getBilinearSampler`: linear magnification and
@@ -2003,6 +2014,12 @@ struct DawnState : DawnDevice {
         }
         if (image_processing_module) {
             wgpuShaderModuleRelease(image_processing_module);
+        }
+        if (image_processing_single_pipeline) {
+            wgpuRenderPipelineRelease(image_processing_single_pipeline);
+        }
+        if (image_processing_single_module) {
+            wgpuShaderModuleRelease(image_processing_single_module);
         }
         if (transmission_grab_pipeline) {
             wgpuRenderPipelineRelease(transmission_grab_pipeline);
@@ -3514,7 +3531,8 @@ void encode_depth_resolve(DawnState& state, const Engine& engine, WGPUCommandEnc
 void encode_image_processing(DawnState& state, WGPUCommandEncoder encoder,
                              WGPUTextureView surface_view, const Scene& scene,
                              WGPUTextureView source_color_view = nullptr,
-                             const WGPUPassTimestampWrites* timestamp_writes = nullptr);
+                             const WGPUPassTimestampWrites* timestamp_writes = nullptr,
+                             std::optional<bool> source_multisampled = std::nullopt);
 
 // Copies a sampled depth attachment into an r32float color texture so
 // material texture slots can read it exactly like the SDL backend's
@@ -3879,7 +3897,22 @@ WGPUBuffer volumetric_fog_active_transfer_control(DawnState& state);
 void record_volumetric_fog_phase(DawnState& state, const Engine& engine, const Scene& scene,
                                  const CameraRecord& camera, WGPUCommandEncoder encoder,
                                  WGPUTextureView color_view, WGPUTextureView depth_view,
-                                 std::uint32_t width, std::uint32_t height);
+                                 std::uint32_t width, std::uint32_t height,
+                                 std::uint32_t sample_count);
+void record_volumetric_fog_dust_task(DawnState& state, Engine& engine, const Scene& scene,
+                                     TaskHandle task_handle, const CameraRecord& camera,
+                                     WGPUBuffer scene_ubo, double delta_ms,
+                                     WGPUCommandEncoder encoder, WGPUTextureView color_view,
+                                     WGPUTextureView depth_view, WGPUTextureFormat depth_format,
+                                     std::uint32_t width, std::uint32_t height,
+                                     std::uint32_t sample_count);
+#endif
+#if BBLITE_LIGHT_COOKIES
+void prepare_light_cookies(DawnState& state, const Engine& engine, const Scene& scene,
+                           WGPUCommandEncoder encoder);
+std::pair<WGPUTextureView, WGPUSampler> light_cookie_active_texture(DawnState& state);
+WGPUBuffer light_cookie_active_uniform_buffer(DawnState& state);
+std::uint64_t light_cookie_active_generation(DawnState& state);
 #endif
 
 } // namespace dawn_scene
