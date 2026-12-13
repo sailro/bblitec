@@ -245,7 +245,9 @@ export type AccessorReads = boolean | ReadonlySet<string>;
 export function hasEffects(
     expression: IrExpression,
     reads: AccessorReads,
-    isPlainRead?: (property: IrExpression & { kind: "property" }) => boolean,
+    isPlainRead?: (
+        read: IrExpression & { kind: "property" | "element" },
+    ) => boolean,
 ): boolean {
     let effects = false;
     walker((value) => {
@@ -262,8 +264,8 @@ export function hasEffects(
         if (reads === true) {
             if (
                 value.kind === "super-property" ||
-                value.kind === "element" ||
-                (value.kind === "property" && !isPlainRead?.(value))
+                ((value.kind === "element" || value.kind === "property") &&
+                    !isPlainRead?.(value))
             )
                 effects = true;
             return;
@@ -280,7 +282,8 @@ export function hasEffects(
                     (typeof value.index.value === "number" ||
                         typeof value.index.value === "string") &&
                     !reads.has(String(value.index.value))
-                ))
+                ) &&
+                !isPlainRead?.(value))
         )
             effects = true;
     }).expression(expression);

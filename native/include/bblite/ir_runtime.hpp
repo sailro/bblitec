@@ -1564,6 +1564,13 @@ template <typename T> [[nodiscard]] std::optional<T> unbox_optional(const Value&
     return unbox<T>(value);
 }
 
+/** Lifts an optional-undefined argument for a defaulted parameter whose own type is also optional-undefined. */
+template <typename T>
+[[nodiscard]] std::optional<std::optional<T>>
+present_optional_argument(const std::optional<T>& value) {
+    return value.has_value() ? std::optional<std::optional<T>>(value) : std::nullopt;
+}
+
 /**
  * A value narrowing proved present: its value, which a native container's
  * operation may change in place; a TypeError where it is absent.
@@ -1808,6 +1815,23 @@ template <typename T> [[nodiscard]] T unbox_engine_or_none(const Value& value, c
     return value.is<Undefined>() ? T{} : unbox_engine<T>(value, kind);
 }
 
+/** An optional engine handle boxed as its handle, or the absent value it stands for. */
+template <typename T, typename U>
+[[nodiscard]] Value box_optional_engine(const std::optional<U>& value, bool null) {
+    if (value)
+        return box_engine<T>(T(*value));
+    return null ? Value(js::Null{}) : Value();
+}
+
+/** A value as an optional engine handle: none for the absent value it stands for. */
+template <typename T>
+[[nodiscard]] std::optional<T> unbox_optional_engine(const Value& value, bool null,
+                                                     const char* kind) {
+    if (null ? value.is<js::Null>() : value.is<Undefined>())
+        return std::nullopt;
+    return unbox_engine<T>(value, kind);
+}
+
 /**
  * The engine object a dynamic place holds, as a `T`: one held as a `T`, or one held as a `From`
  * that `widen` makes a `T` of (a render target as its own texture); a TypeError for another value.
@@ -1978,12 +2002,13 @@ template <typename T> inline constexpr bool is_js_array_v<js::Array<T>> = true;
 template <typename T> inline constexpr bool is_std_tuple_v = false;
 template <typename... Ts> inline constexpr bool is_std_tuple_v<std::tuple<Ts...>> = true;
 
-template <typename T> [[nodiscard]] bool variant_member_equals(const T& left, const T& right) {
-    if constexpr (std::is_same_v<T, Undefined> || std::is_same_v<T, Null>)
+template <typename Left, typename Right>
+[[nodiscard]] bool variant_member_equals(const Left& left, const Right& right) {
+    if constexpr (std::is_same_v<Left, Undefined> || std::is_same_v<Left, Null>)
         return true;
-    else if constexpr (is_js_array_v<T>)
+    else if constexpr (is_js_array_v<Left>)
         return left.retained_storage() == right.retained_storage();
-    else if constexpr (std::is_same_v<T, js::JsonValue>)
+    else if constexpr (std::is_same_v<Left, js::JsonValue>)
         return left.strict_equals(right);
     else if constexpr (requires { left == right; })
         return left == right;
@@ -2231,8 +2256,8 @@ template <typename... Ts>
 }
 
 /** Strict equality (`===`) between a native tagged variant and one of its member types. */
-template <typename Member, typename... Ts>
-[[nodiscard]] bool variant_equals_member(const std::variant<Ts...>& value, const Member& member) {
+template <typename Member, typename Other, typename... Ts>
+[[nodiscard]] bool variant_equals_member(const std::variant<Ts...>& value, const Other& member) {
     if constexpr ((std::is_same_v<Ts, Member> || ...)) {
         if (const auto* found = std::get_if<Member>(&value))
             return detail::variant_member_equals(*found, member);
@@ -3179,28 +3204,29 @@ inline std::map<std::size_t, Value>& function_properties() {
 /**
  * `object.key` where the analysis proves one layout reaches the site
  * (`IrStorage.field`): an object of that layout's `shape` holds the field
- * in `slot`; another (a flow the analysis missed) is read through `cache`.
+ * in `slot`; another (a flow the analysis missed) is read by key, with no
+ * per-site `PropertyCache`.
  */
 [[nodiscard]] inline const Value& field_in(const Value& object, const Shape& shape,
                                            std::uint32_t slot, std::string_view key,
-                                           PropertyCache& cache, Value&& holder = Value()) {
+                                           Value&& holder = Value()) {
     if (const auto* reference = object.get_if<ObjectRef>())
         if ((*reference)->shape == &shape)
             return (*reference)->slots[slot];
-    return get_in(object, key, cache, std::move(holder));
+    PropertyCache miss_cache{};
+    return get_in(object, key, miss_cache, std::move(holder));
 }
 
 [[nodiscard]] inline Value field(const Value& object, const Shape& shape, std::uint32_t slot,
-                                 std::string_view key, PropertyCache& cache) {
-    return field_in(object, shape, slot, key, cache);
+                                 std::string_view key) {
+    return field_in(object, shape, slot, key);
 }
 
 /** `field_in` read as a number, its undefined NaN (`number_or_nan`). */
 [[nodiscard]] inline double field_number(const Value& object, const Shape& shape,
-                                         std::uint32_t slot, std::string_view key,
-                                         PropertyCache& cache) {
+                                         std::uint32_t slot, std::string_view key) {
     Value holder;
-    const Value& value = field_in(object, shape, slot, key, cache, std::move(holder));
+    const Value& value = field_in(object, shape, slot, key, std::move(holder));
     if (const auto* number = value.get_if<double>())
         return *number;
     return value.is<Undefined>() ? std::numeric_limits<double>::quiet_NaN() : unbox<double>(value);
@@ -3208,10 +3234,9 @@ inline std::map<std::size_t, Value>& function_properties() {
 
 /** `field_in` read as a number, checked as `unbox<double>` checks it. */
 [[nodiscard]] inline double field_number_checked(const Value& object, const Shape& shape,
-                                                 std::uint32_t slot, std::string_view key,
-                                                 PropertyCache& cache) {
+                                                 std::uint32_t slot, std::string_view key) {
     Value holder;
-    const Value& value = field_in(object, shape, slot, key, cache, std::move(holder));
+    const Value& value = field_in(object, shape, slot, key, std::move(holder));
     if (const auto* number = value.get_if<double>())
         return *number;
     return unbox<double>(value);
@@ -3330,17 +3355,19 @@ inline void set(const Value& object, std::string_view key, const Value& value, P
 /**
  * `object.key = value` where the analysis proves one layout reaches the
  * site (`IrStorage.field`): an object of that layout's `shape` stores the
- * field in `slot`; another is written through `cache`.
+ * field in `slot`; another is written by key, with no per-site
+ * `PropertyCache`.
  */
 inline void set_field(const Value& object, const Shape& shape, std::uint32_t slot,
-                      std::string_view key, const Value& value, PropertyCache& cache,
+                      std::string_view key, const Value& value,
                       Strictness strictness = Strictness::strict) {
     if (const auto* reference = object.get_if<ObjectRef>())
         if ((*reference)->shape == &shape) {
             (*reference)->slots[slot] = value;
             return;
         }
-    set(object, key, value, cache, strictness);
+    PropertyCache miss_cache{};
+    set(object, key, value, miss_cache, strictness);
 }
 
 /** A property key: its string. */
@@ -3462,26 +3489,42 @@ double native_push(Values&& values, Items&&... items) {
     return static_cast<double>(values.size());
 }
 
-/** `values.join(separator)` of a native array of primitives. */
+namespace detail {
+template <typename T> [[nodiscard]] std::string native_join_element(const T& element) {
+    if constexpr (std::is_same_v<T, Undefined> || std::is_same_v<T, Null>)
+        return {};
+    else if constexpr (std::is_same_v<T, double>)
+        return js::number_to_string(element);
+    else if constexpr (std::is_same_v<T, bool>)
+        return element ? "true" : "false";
+    else if constexpr (std::is_same_v<T, BigInt>)
+        return element.to_string();
+    else if constexpr (std::is_same_v<T, js::JsonValue>)
+        return (element.is_null() || element.is_undefined()) ? std::string() : element.to_string();
+    else
+        return element;
+}
+template <typename... Ts>
+[[nodiscard]] std::string native_join_element(const std::variant<Ts...>& element) {
+    return std::visit([](const auto& item) { return native_join_element(item); }, element);
+}
+} // namespace detail
+
+/** `values.join(separator)` of a native array of primitives or primitive variants. */
 template <typename T>
 [[nodiscard]] std::string native_join(const js::Array<T>& values, const std::string& separator) {
     return js::array_join(values, separator, [](const T& element) -> std::string {
-        if constexpr (std::is_same_v<T, double>)
-            return js::number_to_string(element);
-        else if constexpr (std::is_same_v<T, bool>)
-            return element ? "true" : "false";
-        else if constexpr (std::is_same_v<T, js::JsonValue>)
-            return (element.is_null() || element.is_undefined()) ? std::string()
-                                                                 : element.to_string();
-        else
-            return element;
+        return detail::native_join_element(element);
     });
 }
 
-/** `values.pop()` of a native array held as a primitive that may be absent: none when empty (`js::array_pop_or_absent`). */
+/** `values.pop()` of a native array held as an optional: none when empty. */
 template <typename T> std::optional<T> native_pop_optional(js::Array<T>& values) {
-    const auto last = js::array_pop_or_absent(values);
-    return last.has_value() ? std::optional<T>(*last) : std::nullopt;
+    if (values.empty())
+        return std::nullopt;
+    T last = std::move(values.back());
+    values.pop_back();
+    return last;
 }
 
 /** `values.pop()` of a native array: none (undefined, NaN as a number) when empty. */
@@ -3495,6 +3538,45 @@ template <typename T> T native_pop(js::Array<T>& values) {
     T last = std::move(values.back());
     values.pop_back();
     return last;
+}
+
+/** `values.shift()` of a native array held as an optional: none when empty. */
+template <typename T> std::optional<T> native_shift_optional(js::Array<T>& values) {
+    if (values.empty())
+        return std::nullopt;
+    T first = std::move(values.front());
+    values.erase(values.begin());
+    return first;
+}
+
+/** `values.shift()` of a native array: none (undefined, NaN as a number) when empty. */
+template <typename T> T native_shift(js::Array<T>& values) {
+    if (values.empty()) {
+        if constexpr (std::is_same_v<T, double>)
+            return std::numeric_limits<double>::quiet_NaN();
+        else
+            return T();
+    }
+    T first = std::move(values.front());
+    values.erase(values.begin());
+    return first;
+}
+
+/** `values.unshift(items...)` of a native array: inserts at front in argument order, returns new length. */
+template <typename T, typename... Items>
+double native_unshift(js::Array<T>& values, Items&&... items) {
+    if constexpr (sizeof...(Items) > 0) {
+        std::array<T, sizeof...(Items)> inserted{T(std::forward<Items>(items))...};
+        values.insert(values.begin(), std::make_move_iterator(inserted.begin()),
+                      std::make_move_iterator(inserted.end()));
+    }
+    return static_cast<double>(values.size());
+}
+
+/** `values.reverse()` of a native array: reverses in place and returns the array. */
+template <typename T> js::Array<T> native_reverse(js::Array<T> values) {
+    js::array_reverse(values);
+    return values;
 }
 
 /**
@@ -3664,6 +3746,81 @@ template <typename F> auto native_from_length(double length, F&& callback) {
     for (std::size_t index = 0; index < size; ++index)
         made.push_back(callback(none, static_cast<double>(index)));
     return made;
+}
+
+/** `Array.from(range)` over a native array or set. */
+template <typename T, typename Range>
+[[nodiscard]] js::Array<T> native_from_range(const Range& range) {
+    js::Array<T> out;
+    if constexpr (requires { range.size(); })
+        out.reserve(range.size());
+    for (const auto& item : range)
+        out.push_back(static_cast<T>(item));
+    return out;
+}
+
+/** `Array.from(array, project)` over a native array: indexed loop avoids iterator invalidation. */
+template <typename T, typename S, typename Project>
+[[nodiscard]] js::Array<T> native_from_projected(const js::Array<S>& range, Project&& project) {
+    js::Array<T> out;
+    out.reserve(range.size());
+    for (std::size_t index = 0; index < range.size(); ++index) {
+        const S item = read_now(range[index]);
+        out.push_back(project(item, static_cast<double>(index)));
+    }
+    return out;
+}
+
+/** `Array.from(range, project)` over a native set or map entry range: snapshots before projecting. */
+template <typename T, typename Range, typename Project>
+[[nodiscard]] js::Array<T> native_from_projected(const Range& range, Project&& project) {
+    using Item = std::remove_cvref_t<decltype(*std::begin(range))>;
+    std::vector<Item> snapshot;
+    if constexpr (requires { range.size(); })
+        snapshot.reserve(range.size());
+    for (const auto& item : range)
+        snapshot.push_back(item);
+    js::Array<T> out;
+    out.reserve(snapshot.size());
+    for (std::size_t index = 0; index < snapshot.size(); ++index)
+        out.push_back(project(snapshot[index], static_cast<double>(index)));
+    return out;
+}
+
+/** `values.flatMap(callback)` over a native array where `callback` returns a native array. */
+template <typename T, typename F> auto native_flat_map(js::Array<T> values, F&& callback) {
+    using Out = std::remove_cvref_t<std::invoke_result_t<F&, const T&, double>>;
+    Out out;
+    const auto size = values.size();
+    for (std::size_t index = 0; index < size && index < values.size(); ++index) {
+        const T element = read_now(values[index]);
+        auto chunk = callback(element, static_cast<double>(index));
+        js::array_append(out, chunk);
+    }
+    return out;
+}
+
+/** `values.reduce(callback, initial)` over a native array. */
+template <typename T, typename Acc, typename F>
+Acc native_reduce(js::Array<T> values, F&& callback, Acc acc) {
+    const auto size = values.size();
+    for (std::size_t index = 0; index < size && index < values.size(); ++index) {
+        const T element = read_now(values[index]);
+        acc = callback(acc, element, static_cast<double>(index));
+    }
+    return acc;
+}
+
+/** `values.reduceRight(callback, initial)` over a native array. */
+template <typename T, typename Acc, typename F>
+Acc native_reduce_right(js::Array<T> values, F&& callback, Acc acc) {
+    for (std::size_t index = values.size(); index-- > 0;) {
+        if (index >= values.size())
+            continue;
+        const T element = read_now(values[index]);
+        acc = callback(acc, element, static_cast<double>(index));
+    }
+    return acc;
 }
 
 /** A native primitive or engine-handle array's `values[index]` as a value: undefined out of range. */
@@ -4257,6 +4414,59 @@ template <typename Environment>
     return call(get(object, key, property), object, std::move(arguments));
 }
 
+/** A read-first method resolution: either a direct class thunk (no Function allocation) or a callable Value. */
+struct ResolvedMethod {
+    MethodThunk thunk = nullptr;
+    Value callable;
+};
+
+/**
+ * Read-first method lookup through the site's `MethodCache`: avoids `std::string` allocation on
+ * cache hits and avoids `Function` allocation when resolving class methods. Missing properties
+ * return an empty callable (never throwing before argument evaluation).
+ */
+[[nodiscard]] inline ResolvedMethod resolve_method(const Value& object, std::string_view key,
+                                                   MethodCache& cache) {
+    if (is_nullish(object))
+        detail::nullish_property(object, key, "read");
+    if (const auto* reference = object.get_if<ObjectRef>()) {
+        const Object& target = **reference;
+        if (target.shape != cache.shape) {
+            const auto slot = target.shape->find(key);
+            const bool data = slot && !target.shape->properties()[*slot].accessor;
+            if (find_accessor(target.shape->owner(), key) || (slot && !data)) {
+                PropertyCache property;
+                return {nullptr, get(object, key, property)};
+            }
+            if (data) {
+                if (target.shape->is_dictionary())
+                    return {nullptr, target.slots[*slot]};
+                cache = {target.shape, nullptr, *slot};
+            } else if (const auto* method = find_method(target.shape->owner(), key)) {
+                if (target.shape->is_dictionary())
+                    return {method->thunk, Value()};
+                cache = {target.shape, method->thunk, 0};
+            } else {
+                PropertyCache property;
+                return {nullptr, get(object, key, property)};
+            }
+        }
+        if (cache.thunk)
+            return {cache.thunk, Value()};
+        return {nullptr, target.slots[cache.slot]};
+    }
+    PropertyCache property;
+    return {nullptr, get(object, key, property)};
+}
+
+/** Invokes a method previously resolved by `resolve_method`. */
+[[nodiscard]] inline Value call_resolved_method(const ResolvedMethod& method, const Value& object,
+                                                Array<Value> arguments) {
+    if (method.thunk)
+        return method.thunk(object, std::move(arguments));
+    return call(method.callable, object, std::move(arguments));
+}
+
 namespace detail {
 [[nodiscard]] inline Value object_prototype_member(std::string_view key) {
     struct ObjectPrototypeMemberTable {
@@ -4724,11 +4934,11 @@ template <typename T>
     return std::get<0>(typed_array_of<T>(value, what));
 }
 
-/** An optional typed-array argument the run may leave undefined (a mesh's stream): none for undefined. */
+/** An optional typed-array argument the run may leave absent: none for undefined (or null when `null`). */
 template <typename T>
-[[nodiscard]] std::optional<js::TypedArray<T>> optional_typed_array(const Value& value,
-                                                                    const char* what) {
-    if (value.is<Undefined>())
+[[nodiscard]] std::optional<js::TypedArray<T>>
+optional_typed_array(const Value& value, const char* what, bool null = false) {
+    if (null ? value.is<js::Null>() : value.is<Undefined>())
         return std::nullopt;
     return typed_array<T>(value, what);
 }
@@ -8754,11 +8964,12 @@ inline void resolve_with(const js::Promise<Value>& promise, const Value& value) 
     promise.resolve(value);
 }
 
-/** A handler's call: its result resolves `next`, what it throws rejects it. */
-inline void run_reaction(const js::Promise<Value>& next, const Value& handler,
-                         const Value& argument) {
+/** A native handler's call: its result resolves `next`, what it throws rejects it. */
+template <typename Handler>
+inline void run_native_reaction(const js::Promise<Value>& next, Handler&& handler,
+                                const Value& argument) {
     try {
-        resolve_with(next, call(handler, Value(), Array<Value>{argument}));
+        resolve_with(next, handler(argument));
     } catch (const std::logic_error&) {
         throw;
     } catch (const js::AbruptCompletion&) {
@@ -8766,6 +8977,14 @@ inline void run_reaction(const js::Promise<Value>& next, const Value& handler,
     } catch (...) {
         next.reject(std::current_exception());
     }
+}
+
+/** A handler's call: its result resolves `next`, what it throws rejects it. */
+inline void run_reaction(const js::Promise<Value>& next, const Value& handler,
+                         const Value& argument) {
+    run_native_reaction(
+        next, [&](const Value& value) { return call(handler, Value(), Array<Value>{value}); },
+        argument);
 }
 
 /** The promise a value is or settles as (`Promise.resolve`'s). */
@@ -8899,34 +9118,90 @@ private:
     std::optional<Iteration> sync_iter_;
 };
 
+/** `promise.then(fulfilled, rejected)` accepting native closures or Value/nullptr handlers. */
+template <typename OnFulfilled, typename OnRejected = std::nullptr_t>
+[[nodiscard]] inline Value native_promise_then(const Value& self, OnFulfilled&& fulfilled,
+                                               OnRejected&& rejected = nullptr) {
+    const auto& promise = detail::receiver_of<js::Promise<Value>>(self, "Promise.prototype.then");
+    js::Promise<Value> next;
+    promise.observe(
+        js::make_closure(std::tuple{next, std::forward<OnFulfilled>(fulfilled)},
+                         [](auto& environment, const Value& value) {
+                             auto& [result, handler] = environment;
+                             using H = std::decay_t<decltype(handler)>;
+                             if constexpr (std::is_same_v<H, std::nullptr_t>) {
+                                 result.resolve(value);
+                             } else if constexpr (std::is_same_v<H, Value>) {
+                                 if (handler.template is<Function>())
+                                     detail::run_reaction(result, handler, value);
+                                 else
+                                     result.resolve(value);
+                             } else {
+                                 detail::run_native_reaction(result, handler, value);
+                             }
+                         }),
+        js::make_closure(std::tuple{next, std::forward<OnRejected>(rejected)},
+                         [](auto& environment, std::exception_ptr error) {
+                             auto& [result, handler] = environment;
+                             using H = std::decay_t<decltype(handler)>;
+                             if constexpr (std::is_same_v<H, std::nullptr_t>) {
+                                 result.reject(error);
+                             } else if constexpr (std::is_same_v<H, Value>) {
+                                 if (handler.template is<Function>())
+                                     detail::run_reaction(result, handler, caught(error));
+                                 else
+                                     result.reject(error);
+                             } else {
+                                 detail::run_native_reaction(result, handler, caught(error));
+                             }
+                         }));
+    return promise_object(std::move(next));
+}
+
 /** `promise.then(fulfilled, rejected)`: a handler that is no function passes the settlement on. */
 [[nodiscard]] inline Value promise_then(const Value& self, const Value& fulfilled = Value(),
                                         const Value& rejected = Value()) {
-    const auto& promise = detail::receiver_of<js::Promise<Value>>(self, "Promise.prototype.then");
-    js::Promise<Value> next;
-    promise.observe(js::make_closure(std::tuple{next, fulfilled},
-                                     [](auto& environment, const Value& value) {
-                                         auto& [result, handler] = environment;
-                                         if (handler.template is<Function>())
-                                             detail::run_reaction(result, handler, value);
-                                         else
-                                             result.resolve(value);
-                                     }),
-                    js::make_closure(std::tuple{next, rejected},
-                                     [](auto& environment, std::exception_ptr error) {
-                                         auto& [result, handler] = environment;
-                                         if (handler.template is<Function>())
-                                             detail::run_reaction(result, handler, caught(error));
-                                         else
-                                             result.reject(error);
-                                     }));
-    return promise_object(next);
+    return native_promise_then(self, fulfilled, rejected);
 }
 
 /** `promise.catch(rejected)`. */
 [[nodiscard]] inline Value promise_catch(const Value& self, const Value& rejected = Value()) {
     return promise_then(self, Value(), rejected);
 }
+
+namespace detail {
+/** A `finally` callback's `result`, awaited, then the fulfilment `value` it passes on. */
+[[nodiscard]] inline Value fulfilled_after(const Value& result, const Value& value) {
+    return promise_then(promise_resolve(result),
+                        native_function(std::tuple{value}, [](auto& saved, const Array<Value>&) {
+                            return std::get<0>(saved);
+                        }));
+}
+
+/** A `finally` callback's `result`, awaited, then the rejection `reason` it passes on. */
+[[nodiscard]] inline Value rejected_after(const Value& result, const Value& reason) {
+    return promise_then(
+        promise_resolve(result),
+        native_function(std::tuple{reason}, [](auto& saved, const Array<Value>&) -> Value {
+            throw_value(std::get<0>(saved));
+        }));
+}
+
+/** The resolving functions of `promise`: `resolve` and `reject`, in that order. */
+[[nodiscard]] inline std::pair<Value, Value>
+resolving_functions(const js::Promise<Value>& promise) {
+    return {
+        native_function(std::tuple{promise},
+                        [](auto& environment, const Array<Value>& arguments) {
+                            resolve_with(std::get<0>(environment), argument(arguments, 0));
+                            return Value();
+                        }),
+        native_function(std::tuple{promise}, [](auto& environment, const Array<Value>& arguments) {
+            std::get<0>(environment).reject(rejection(argument(arguments, 0)));
+            return Value();
+        })};
+}
+} // namespace detail
 
 /**
  * `promise.finally(callback)`: the callback runs on either settlement, and
@@ -8938,27 +9213,55 @@ private:
         return promise_then(self, callback, callback);
     struct Fulfilled {
         Value operator()(std::tuple<Value>& environment, const Array<Value>& arguments) const {
-            const Value result = call(std::get<0>(environment), Value(), {});
-            return promise_then(promise_resolve(result),
-                                detail::native_function(std::tuple{argument(arguments, 0)},
-                                                        [](auto& saved, const Array<Value>&) {
-                                                            return std::get<0>(saved);
-                                                        }));
+            return detail::fulfilled_after(call(std::get<0>(environment), Value(), {}),
+                                           argument(arguments, 0));
         }
     };
     struct Rejected {
         Value operator()(std::tuple<Value>& environment, const Array<Value>& arguments) const {
-            const Value result = call(std::get<0>(environment), Value(), {});
-            return promise_then(
-                promise_resolve(result),
-                detail::native_function(std::tuple{argument(arguments, 0)},
-                                        [](auto& saved, const Array<Value>&) -> Value {
-                                            throw_value(std::get<0>(saved));
-                                        }));
+            return detail::rejected_after(call(std::get<0>(environment), Value(), {}),
+                                          argument(arguments, 0));
         }
     };
     return promise_then(self, detail::native_function(std::tuple{callback}, Fulfilled{}),
                         detail::native_function(std::tuple{callback}, Rejected{}));
+}
+
+/** `new Promise(executor)` with a native closure executor (no Function/Array boxing). */
+template <typename Exec> [[nodiscard]] inline Value native_construct_promise(Exec&& executor) {
+    js::Promise<Value> promise;
+    const auto [resolve, reject] = detail::resolving_functions(promise);
+    try {
+        executor(resolve, reject);
+    } catch (const std::logic_error&) {
+        throw;
+    } catch (const js::AbruptCompletion&) {
+        throw;
+    } catch (...) {
+        promise.reject(std::current_exception());
+    }
+    return promise_object(std::move(promise));
+}
+
+/** `promise.catch(rejected)` accepting a native closure handler. */
+template <typename OnRejected>
+[[nodiscard]] inline Value native_promise_catch(const Value& self, OnRejected&& rejected) {
+    return native_promise_then(self, nullptr, std::forward<OnRejected>(rejected));
+}
+
+/** `promise.finally(callback)` accepting a native closure callback. */
+template <typename OnFinally>
+[[nodiscard]] inline Value native_promise_finally(const Value& self, OnFinally&& callback) {
+    auto cb = std::forward<OnFinally>(callback);
+    auto on_fulfilled =
+        js::make_closure(std::tuple{cb}, [](auto& env, const Value& value) -> Value {
+            return detail::fulfilled_after(std::get<0>(env)(), value);
+        });
+    auto on_rejected =
+        js::make_closure(std::tuple{std::move(cb)}, [](auto& env, const Value& reason) -> Value {
+            return detail::rejected_after(std::get<0>(env)(), reason);
+        });
+    return native_promise_then(self, std::move(on_fulfilled), std::move(on_rejected));
 }
 
 /**
@@ -8970,27 +9273,9 @@ private:
     if (!executor.is<Function>())
         throw js::NamedError("TypeError",
                              "Promise resolver " + inspect(executor) + " is not a function");
-    js::Promise<Value> promise;
-    const Value resolve = detail::native_function(
-        std::tuple{promise}, [](auto& environment, const Array<Value>& arguments) {
-            detail::resolve_with(std::get<0>(environment), argument(arguments, 0));
-            return Value();
-        });
-    const Value reject = detail::native_function(
-        std::tuple{promise}, [](auto& environment, const Array<Value>& arguments) {
-            std::get<0>(environment).reject(detail::rejection(argument(arguments, 0)));
-            return Value();
-        });
-    try {
+    return native_construct_promise([&](const Value& resolve, const Value& reject) {
         static_cast<void>(call(executor, Value(), Array<Value>{resolve, reject}));
-    } catch (const std::logic_error&) {
-        throw;
-    } catch (const js::AbruptCompletion&) {
-        throw;
-    } catch (...) {
-        promise.reject(std::current_exception());
-    }
-    return promise_object(promise);
+    });
 }
 
 namespace detail {

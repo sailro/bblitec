@@ -274,6 +274,101 @@ template <typename R, typename... Args>
     return callback.snapshot();
 }
 
+/** Type-erased GC-traced environment box for `FunctionRef<R(Args...)>`. */
+struct FunctionEnvBase {
+    gc::Node* allocation = nullptr;
+    void gc_bind_node(gc::Node* node) noexcept { allocation = node; }
+    [[nodiscard]] gc::Node* gc_bound_node() const noexcept { return allocation; }
+    virtual ~FunctionEnvBase() = default;
+    virtual void gc_trace(const TraceVisitor&) const = 0;
+    [[nodiscard]] virtual void* raw() noexcept = 0;
+};
+
+template <typename Env> struct FunctionEnv final : FunctionEnvBase {
+    explicit FunctionEnv(Env value) : env(std::move(value)) {}
+    Env env;
+    void gc_trace(const TraceVisitor& visitor) const override { visitor(env); }
+    [[nodiscard]] void* raw() noexcept override { return &env; }
+};
+
+template <typename Sig> class FunctionRef;
+
+/**
+ * Typed callable for places holding several closures sharing one C++ signature:
+ * direct function-pointer invocation (no virtual call, no Value/Array boxing),
+ * GC-traced environment when capturing, zero heap allocation when stateless,
+ * and JS-accurate reference identity.
+ */
+template <typename R, typename... Args> class FunctionRef<R(Args...)> {
+public:
+    using Trampoline = R (*)(void*, Args...);
+
+    FunctionRef() = default;
+    FunctionRef(std::nullptr_t) noexcept {}
+    FunctionRef(const FunctionRef&) = default;
+    FunctionRef& operator=(const FunctionRef&) = default;
+    FunctionRef(FunctionRef&& other) noexcept
+        : env_(std::move(other.env_)), raw_env_(std::exchange(other.raw_env_, nullptr)),
+          trampoline_(std::exchange(other.trampoline_, nullptr)),
+          identity_(std::exchange(other.identity_, 0)) {}
+    FunctionRef& operator=(FunctionRef&& other) noexcept {
+        if (this != &other) {
+            env_ = std::move(other.env_);
+            raw_env_ = std::exchange(other.raw_env_, nullptr);
+            trampoline_ = std::exchange(other.trampoline_, nullptr);
+            identity_ = std::exchange(other.identity_, 0);
+        }
+        return *this;
+    }
+
+    [[nodiscard]] static FunctionRef stateless(Trampoline call) noexcept {
+        FunctionRef out;
+        out.trampoline_ = call;
+        out.identity_ = next_callback_identity();
+        return out;
+    }
+
+    template <typename Env> [[nodiscard]] static FunctionRef make(Env env, Trampoline call) {
+        FunctionRef out;
+        out.env_ =
+            make_gc_shared_if<gc_traceable<std::decay_t<Env>>, FunctionEnv<std::decay_t<Env>>>(
+                std::move(env));
+        out.raw_env_ = out.env_->raw();
+        out.trampoline_ = call;
+        out.identity_ = next_callback_identity();
+        return out;
+    }
+
+    R operator()(Args... args) const {
+        if (!trampoline_)
+            throw_not_a_function();
+        // Retain the environment across the call so self-reassigning holders cannot free it mid-call.
+        const std::shared_ptr<FunctionEnvBase> keep = env_;
+        const Trampoline call = trampoline_;
+        void* const env = raw_env_;
+        return call(env, std::forward<Args>(args)...);
+    }
+
+    explicit operator bool() const noexcept { return trampoline_ != nullptr; }
+    [[nodiscard]] std::size_t identity() const noexcept { return identity_; }
+    void gc_trace(const TraceVisitor& visitor) const { visitor(env_); }
+    [[nodiscard]] friend bool operator==(const FunctionRef& left,
+                                         const FunctionRef& right) noexcept {
+        return left.identity_ == right.identity_;
+    }
+
+private:
+    std::shared_ptr<FunctionEnvBase> env_;
+    void* raw_env_ = nullptr;
+    Trampoline trampoline_ = nullptr;
+    std::size_t identity_ = 0;
+};
+
+namespace gc {
+template <typename R, typename... Args>
+struct Traceable<FunctionRef<R(Args...)>> : std::true_type {};
+} // namespace gc
+
 /** Native stored functions already own their lexical receiver. A bound function has fresh
  * identity; the caller evaluates thisArg at the bind site, and the target never reads it, so
  * it is not kept (no collection is observable: WeakRef targets are retained strongly). */

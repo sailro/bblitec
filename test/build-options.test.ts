@@ -348,9 +348,12 @@ test("compiles only the host's offline shader format by default", () => {
 test("minimal mode has dedicated MSVC and clang-cl size flags", () => {
     const cmake = readFileSync("native/CMakeLists.txt", "utf8");
     const block = cmake.slice(cmake.indexOf("if(BBLITE_MINSIZE)"));
+    assert.match(cmake, /option\(\s*BBLITE_MINSIZE_LTO\b[\s\S]*?\bON\s*\)/);
     assert.match(block, /CMAKE_CXX_COMPILER_ID MATCHES "Clang"/);
-    assert.match(block, /\/clang:-Oz \/clang:-flto/);
-    assert.match(block, /\/O1 \/Ob1 \/GL \/Gw/);
+    assert.match(block, /set\(BBLITE_LTO_COMPILE \/clang:-flto\)/);
+    assert.match(block, /\/clang:-Oz \$\{BBLITE_LTO_COMPILE\} \/Gy \/Gw/);
+    assert.match(block, /set\(BBLITE_LTO_COMPILE \/GL\)/);
+    assert.match(block, /\/O1 \/Ob1 \$\{BBLITE_LTO_COMPILE\} \/Gw/);
     assert.match(block, /\/STACK:8388608/);
     // Generated units are warning-clean under MSVC too: the lowering emits
     // no unreachable fallthrough for LTCG to report as C4702.

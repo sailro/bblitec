@@ -41,10 +41,12 @@ import {
     isMapSite,
     isPromiseSite,
     isSetSite,
+    mapEntryPairs,
     mapIteration,
     matchesNarrowedType,
     objectEntriesOf,
     representationOf,
+    spreadBranches,
     type Allocation,
     type ArraySite,
     type DictionarySite,
@@ -61,7 +63,6 @@ const PROPERTY_DEFINING_INTRINSICS: ReadonlySet<string> = new Set([
     "Object.defineProperty",
     "Object.defineProperties",
     "Object.setPrototypeOf",
-    "Object.freeze",
     "Object.seal",
     "Object.preventExtensions",
     "Reflect.set",
@@ -517,7 +518,11 @@ export interface StorageFlowResult {
         readonly (IrExpression | undefined)[]
     >;
     readonly reshaped: ReadonlyMap<IrLayout, string>;
-    readonly spreads: readonly [IrLayout, IrExpression][];
+    readonly spreads: readonly [
+        IrLayout,
+        readonly IrExpression[],
+        IrExpression,
+    ][];
     readonly field: (layout: IrLayout, name: string) => FlowNode;
     readonly lacking: (layout: IrLayout) => readonly string[];
     readonly fieldsOf: (layout: IrLayout) => readonly string[];
@@ -678,8 +683,8 @@ export function buildStorageFlow(
             ? [...names]
             : undefined;
     };
-    /** Each literal's spreads: the layout, and the object it copies. */
-    const spreads: [IrLayout, IrExpression][] = [];
+    /** Each literal's spreads: the layout, its active branches, and the whole spread expression. */
+    const spreads: [IrLayout, readonly IrExpression[], IrExpression][] = [];
     const reshapes = (on: FlowNode, why: string): void =>
         rule(on, (allocation) => {
             if (isLayout(allocation)) reshape(allocation, why);
@@ -1071,7 +1076,19 @@ export function buildStorageFlow(
                     }
                 } else if (value.name === "Map" && args.length === 0)
                     add(result, mapSite(value.node));
-                else if (value.name === "WeakMap" && args.length === 0)
+                else if (
+                    value.name === "Map" &&
+                    value.arguments.length === 1 &&
+                    !value.arguments[0]!.spread
+                ) {
+                    const pairs = mapEntryPairs(value.arguments[0]!.value);
+                    if (pairs) {
+                        const site = mapSite(value.node);
+                        add(result, site);
+                        for (const [, val] of pairs)
+                            flow(node(val), site.element);
+                    }
+                } else if (value.name === "WeakMap" && args.length === 0)
                     add(result, mapSite(value.node, true));
                 else if (typedArrayClassElementCpp(value.name))
                     add(
@@ -1113,12 +1130,11 @@ export function buildStorageFlow(
                     reshape(value.layout, "a computed or accessor member");
                 for (const member of value.members) {
                     if (member.kind === "spread") {
-                        copyFields(
-                            expression(member.value, fn),
-                            value.layout,
-                            [],
-                        );
-                        spreads.push([value.layout, member.value]);
+                        expression(member.value, fn);
+                        const branches = spreadBranches(member.value);
+                        for (const branch of branches)
+                            copyFields(node(branch), value.layout, []);
+                        spreads.push([value.layout, branches, member.value]);
                         continue;
                     }
                     // A run-time key may set any of the layout's fields.
@@ -1516,22 +1532,54 @@ export function buildStorageFlow(
                 add(result, site);
                 if (name === "Array.of")
                     for (const arg of args) flow(arg, site.element);
-                else if (args[1]) {
-                    // The mapping function's result for each element.
-                    const element = new FlowNode();
-                    if (args[0])
-                        rule(args[0], (allocation) => {
-                            if (isArraySite(allocation))
-                                flow(allocation.element, element);
-                        });
-                    callback(1, [element, new FlowNode()], site.element);
-                } else if (args[0])
-                    rule(args[0], (allocation) => {
-                        if (isArraySite(allocation))
-                            flow(allocation.element, site.element);
-                    });
+                else {
+                    const sourceExpr =
+                        at.kind === "call" && !at.arguments[0]?.spread
+                            ? at.arguments[0]?.value
+                            : undefined;
+                    const iter = sourceExpr
+                        ? mapIteration(sourceExpr)
+                        : undefined;
+                    const flowSourceInto = (target: FlowNode): void => {
+                        if (iter) {
+                            if (
+                                iter.part === "values" ||
+                                iter.part === "members"
+                            )
+                                rule(node(iter.receiver), (allocation) => {
+                                    if (
+                                        (iter.part === "values" &&
+                                            isMapSite(allocation) &&
+                                            !allocation.weak) ||
+                                        (iter.part === "members" &&
+                                            isSetSite(allocation))
+                                    )
+                                        flow(allocation.element, target);
+                                });
+                        } else if (args[0]) {
+                            rule(args[0], (allocation) => {
+                                if (
+                                    isArraySite(allocation) ||
+                                    isSetSite(allocation)
+                                )
+                                    flow(allocation.element, target);
+                            });
+                        }
+                    };
+                    if (args[1]) {
+                        // The mapping function's result for each element.
+                        const element = new FlowNode();
+                        flowSourceInto(element);
+                        callback(1, [element, new FlowNode()], site.element);
+                    } else {
+                        flowSourceInto(site.element);
+                    }
+                }
                 return;
             }
+            case "Object.freeze":
+                if (args[0]) flow(args[0], result);
+                return;
             case "Map.prototype.set":
             case "WeakMap.prototype.set":
                 values((element) => {
@@ -1590,17 +1638,19 @@ export function buildStorageFlow(
             case "Array.prototype.findIndex":
                 elements((element) => callback(0, [element], new FlowNode()));
                 return;
-            // `array.sort(compare)` sorts in place and returns the array.
+            // `array.sort(compare)` and `array.reverse()` mutate in place and return the array.
             case "Array.prototype.sort":
                 elements((element) =>
                     callback(0, [element, element], new FlowNode()),
                 );
                 if (self) flow(self, result);
                 return;
+            case "Array.prototype.reverse":
+                if (self) flow(self, result);
+                return;
             case "Array.prototype.filter":
             case "Array.prototype.slice":
-            case "Array.prototype.concat":
-            case "Array.prototype.reverse": {
+            case "Array.prototype.concat": {
                 const site = arraySite(at.node);
                 add(result, site);
                 elements((element) => {
@@ -1609,11 +1659,25 @@ export function buildStorageFlow(
                         callback(0, [element, element], new FlowNode());
                 });
                 if (name === "Array.prototype.concat")
-                    for (const arg of args)
-                        rule(arg, (allocation) => {
-                            if (isArraySite(allocation))
-                                flow(allocation.element, site.element);
-                        });
+                    args.forEach((arg, index) => {
+                        const exprArg =
+                            at.kind === "call"
+                                ? at.arguments[index]?.value
+                                : undefined;
+                        const argNonNull = exprArg
+                            ? checker.getNonNullableType(exprArg.type)
+                            : undefined;
+                        const isArrType =
+                            argNonNull !== undefined &&
+                            (checker.isArrayType(argNonNull) ||
+                                checker.isTupleType(argNonNull));
+                        if (isArrType)
+                            rule(arg, (allocation) => {
+                                if (isArraySite(allocation))
+                                    flow(allocation.element, site.element);
+                            });
+                        else flow(arg, site.element);
+                    });
                 return;
             }
             case "Array.prototype.map": {
@@ -1622,11 +1686,23 @@ export function buildStorageFlow(
                 elements((element) => callback(0, [element], site.element));
                 return;
             }
-            case "Array.prototype.reduce": {
+            case "Array.prototype.flatMap": {
+                const site = arraySite(at.node);
+                add(result, site);
+                const chunk = new FlowNode();
+                elements((element) => callback(0, [element], chunk));
+                rule(chunk, (allocation) => {
+                    if (isArraySite(allocation))
+                        flow(allocation.element, site.element);
+                });
+                return;
+            }
+            case "Array.prototype.reduce":
+            case "Array.prototype.reduceRight": {
                 const accumulator = new FlowNode();
                 if (args[1]) flow(args[1], accumulator);
                 elements((element) => {
-                    flow(element, accumulator);
+                    if (!args[1]) flow(element, accumulator);
                     callback(0, [accumulator, element], accumulator);
                 });
                 flow(accumulator, result);

@@ -199,7 +199,7 @@ main().catch(console.error);
     assert.match(cpp, /run_window_application/);
     assert.match(
         cpp,
-        /bbl::ir::promise_then\(bbl::ir::promise_resolve\(bbl::ir::box_engine<bbl::AssetHandle>\(bbl::load_gltf\(/,
+        /bbl::ir::(?:native_)?promise_then\(bbl::ir::promise_resolve\(bbl::ir::box_engine<bbl::AssetHandle>\(bbl::load_gltf\(/,
     );
 });
 
@@ -419,8 +419,8 @@ test("compiles scene 2 into its frame through the emitter's engine hook", () => 
             "[[maybe_unused]] bbl::LightHandle l4_light = bbl::create_directional_light(l2_engine, bbl::Vec3{0.0f, -1.0f, 0.0f}, 1.0f);",
             "bbl::handle_at(l2_engine.cameras, l3_scene.camera).near_plane = 1.0;",
             "bbl::handle_at(l2_engine.lights, l4_light).diffuse_color = bbl::Color3{1.0f, 0.0f, 0.0f};",
-            "static_cast<void>(bblscene::bbl_register_scene(l3_scene));",
-            "static_cast<void>(bbl::start_engine(l2_engine));",
+            "bblscene::bbl_register_scene(l3_scene);",
+            "bbl::start_engine(l2_engine);",
         ],
         { trim: true },
     );
@@ -466,7 +466,7 @@ main().catch(console.error);
             'auto l2_engine = bbl::create_engine(bbl::EngineOptions{"Babylon Lite Native", 1280, 720}); stored_engine = bbl::StoredEngine(l2_engine); const auto l2_engine_reads = bbl::ir::install_engine_object_reads(*stored_engine, &stored_engine);',
             "bbl::handle_at((*stored_engine).lights, l0_light).diffuse_color = bbl::Color3{1.0f, 0.0f, 0.0f};",
             "return bbl::create_sphere((*stored_engine), bbl::SphereOptions{32u, 1.0, 1.0, 1.0});",
-            "static_cast<void>(bbl::start_engine(l2_engine));",
+            "bbl::start_engine(l2_engine);",
         ],
         { trim: true },
     );
@@ -512,9 +512,9 @@ main().catch(console.error);
     assert.ok(cpp.includes("(*stored_engine).canvas_client_height"), cpp);
     assert.match(
         cpp,
-        /bbl::ir::Value f\d+_frame\(\[\[maybe_unused\]\] bbl::Scene l\d+_scene\) \{/,
+        /void f\d+_frame\(\[\[maybe_unused\]\] bbl::Scene l\d+_scene\) \{/,
     );
-    assert.match(cpp, /static_cast<void>\(f\d+_frame\(l\d+_scene\)\);/);
+    assert.match(cpp, /f\d+_frame\(l\d+_scene\);/);
     assert.match(
         cpp,
         /bbl::attach_control\(\(\*stored_engine\), l\d+_camera, l\d+_scene,/,
@@ -649,7 +649,7 @@ test("spells a frame callback over on_before_render, keeping the locals only it 
     assert.ok(
         lines.some((line) =>
             line.startsWith(
-                "static_cast<void>(bbl::on_before_render(l2_scene, bbl::js::make_closure(",
+                "bbl::on_before_render(l2_scene, bbl::js::make_closure(",
             ),
         ),
         `missing the callback's registration in:\n${cpp}`,
@@ -714,7 +714,7 @@ main().catch(console.error);
     for (const expected of [
         "bbl::set_interval(l1_engine, bbl::js::make_closure(",
         "static_cast<void>(bbl::set_timeout(l1_engine, bbl::js::make_closure(",
-        "static_cast<void>(bbl::defer_callback(l1_engine, bbl::js::make_closure(",
+        "bbl::defer_callback(l1_engine, bbl::js::make_closure(",
         "bbl::clear_interval((*stored_engine), ",
     ])
         assert.ok(
@@ -1150,7 +1150,7 @@ main().catch(console.error);
     assert.equal(held.match(/\.emissive_factor = /g)?.length, 2);
     assert.match(
         held,
-        /\.emissive_factor = [^;]*;\s*static_cast<void>\(bbl::mark_material_ubo_dirty\(/,
+        /\.emissive_factor = [^;]*;\s*bbl::mark_material_ubo_dirty\(/,
     );
     // An array the mark cannot read again refuses, never stale.
     assert.throws(
@@ -3095,7 +3095,7 @@ main().catch(console.error);
     );
     assert.match(
         cpp,
-        /auto registration = bbl::enable_device_lost_scene_recovery\(.+registration->on_lost = bbl::js::make_closure\(.+bbl::ir::make_object\(bbl::ir::Shape::literal\(\{"reason", "message"\}\), \{bbl::ir::Value\(std::string\("destroyed"\)\), bbl::ir::Value\(std::string\(""\)\)\}\)\)\); \}\); registration->on_recovered = bbl::js::make_closure\(.+\); registration->on_failed = bbl::js::make_closure\(.+bbl::ir::make_error\("Error", argument0\)\)\); \}\); return registration; \}\(\)/,
+        /auto registration = bbl::enable_device_lost_scene_recovery\(.+registration->on_lost = bbl::js::make_closure\(.+bbl::ir::make_object\(bbl::ir::Shape::literal\(\{"reason", "message"\}\), \{bbl::ir::Value\(std::string\("destroyed"\)\), bbl::ir::Value\(std::string\(""\)\)\}\)\); \}\); registration->on_recovered = bbl::js::make_closure\(.+\); registration->on_failed = bbl::js::make_closure\(.+bbl::ir::make_error\("Error", argument0\)\); \}\); return registration; \}\(\)/,
     );
     assert.match(cpp, /bbl::force_device_loss\(/);
     assert(manifest.features.includes("engine:device-recovery"));
@@ -3231,7 +3231,7 @@ main().catch(console.error);
             // The engine anywhere but its creating local is a `bbl::StoredEngine`,
             // which an operation dereferences.
             "bbl::StoredEngine f1_same([[maybe_unused]] bbl::StoredEngine l0_engine) {",
-            "static_cast<void>(bbl::start_engine((*f1_same(stored_engine))));",
+            "bbl::start_engine((*f1_same(stored_engine)));",
         ],
         { trim: true },
     );
@@ -5719,7 +5719,7 @@ main().catch(console.error);
     assert.doesNotMatch(cpp, /start_realm_engine|request_animation_frame/);
     assert.match(
         cpp,
-        /bbl::defer_start_continuation\(\w+, \[&\]\(\) \{\n\s+bbl::defer_start_continuation\(\w+, \[&\]\(\) \{\n\s+static_cast<void>\(bbl::invalidate_render_bundles/,
+        /bbl::defer_start_continuation\(\w+, \[&\]\(\) \{\n\s+bbl::defer_start_continuation\(\w+, \[&\]\(\) \{\n\s+bbl::invalidate_render_bundles/,
     );
     // A local a continuation declares ends before the next one runs.
     assert.throws(
@@ -6120,7 +6120,7 @@ test("bakes one CSG2 solid per row of a loop, selected at run time by the row's 
     // One bake per row, chosen by the row's operation; no solid reaches the run.
     assert.match(
         cpp,
-        /\w+->f\d+_op == std::string\("subtract"\)\) return bbl::ir::engine_array\(/,
+        /\w+->f\d+_op == std::string_view\("subtract"\)\) return bbl::ir::engine_array\(/,
     );
     assert.match(cpp, /"csg-subtract/);
     assert.match(cpp, /"csg-union/);
@@ -6931,7 +6931,7 @@ void main();
     // The colour read again off the array, then the mark.
     assert.match(
         cpp,
-        /\.emissive_factor = bbl::Color3\{[^;]*self->f\d+_emissive[^;]*;\s*static_cast<void>\(bbl::mark_material_ubo_dirty\(/,
+        /\.emissive_factor = bbl::Color3\{[^;]*self->f\d+_emissive[^;]*;\s*bbl::mark_material_ubo_dirty\(/,
     );
     buildIrNative(
         t,
@@ -8103,7 +8103,7 @@ main().catch(console.error);
             cpp,
             new RegExp(`\\(\\w+_sized\\(${kind}\\.0\\) \\+ ${index}\\.0\\)`),
         );
-    assert.equal(cpp.match(/static_cast<void>\(\w+_show\(/g)?.length, 2);
+    assert.equal(cpp.match(/^\s+\w+_show\(/gm)?.length, 2);
     assert.match(cpp, /bbl::upstream::show_physics_body\(\w+, \w+, \d+u\)/);
     // A list the program may change is walked out of run order, where the
     // shown body refuses.
@@ -12400,7 +12400,7 @@ void main();
     // Past the try block, the engine is the stored one: none until made.
     assert.match(
         cpp,
-        /if \(bbl::ir::truthy\(bbl::ir::box_engine<bbl::StoredEngine>\(bbl::StoredEngine\(stored_engine\)\)\)\) \{\s*static_cast<void>\(bbl::dispose_engine\(\(\*stored_engine\)\)\);/,
+        /if \(bbl::ir::truthy\(bbl::ir::box_engine<bbl::StoredEngine>\(bbl::StoredEngine\(stored_engine\)\)\)\) \{\s*bbl::dispose_engine\(\(\*stored_engine\)\);/,
     );
     buildIrNative(
         t,
@@ -15386,7 +15386,7 @@ await startEngine(engine);
     // One creation per row, selected by the row's name at run time.
     assert.ok(
         selected.includes(
-            '(l3_row->f0_name == std::string("plain") ? bbl::create_pbr_material(',
+            '(l3_row->f0_name == std::string_view("plain") ? bbl::create_pbr_material(',
         ),
         selected,
     );
@@ -15462,7 +15462,7 @@ main().catch(console.error);
     assert.ok(processed, cpp);
     assert.match(
         processed,
-        /_asset == std::string\("a\.png"\) \? bbl::process_area_light_texture\(/,
+        /_asset == std::string_view\("a\.png"\) \? bbl::process_area_light_texture\(/,
     );
     assert.equal(
         processed.split("bbl::process_area_light_texture(").length - 1,
@@ -15814,7 +15814,10 @@ console.log(injected);
     // A property nothing on the page sets is absent natively.
     assert.doesNotMatch(cpp, /__INJECTED_KB/);
     assert.match(cpp, /g2_hooks\.init\(global_window\(\)\);/);
-    assert.match(cpp, /bbl::ir::set\(t2, "readCount", t3, cache_1\)/);
+    assert.match(
+        cpp,
+        /bbl::ir::set\(t\d+, "readCount", g3_readCount\.ref\("readCount"\), cache_1\)/,
+    );
     // An alias reading a member the library declares is not the program's.
     assert.throws(
         () =>
@@ -17395,7 +17398,7 @@ main().catch(console.error);
         cpp,
         /bbl::ui_set_attribute\([^;]*"type", std::string\("button"\)\)/,
     );
-    assert.match(cpp, /static_cast<void>\(static_cast<void>\(0\)\);/);
+    assert.match(cpp, /static_cast<void>\(0\);/);
     assert.doesNotMatch(cpp, /tab_index|tabIndex/);
 });
 

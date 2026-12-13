@@ -773,6 +773,13 @@ export type IrRepresentation =
           readonly kind: "closure";
           readonly function: number;
       }
+    /** A place holding several native closures sharing one unified C++ signature (`bbl::js::FunctionRef<R(Args...)>`). */
+    | {
+          readonly kind: "function-ref";
+          readonly id: number;
+          readonly parameters: readonly IrRepresentation[];
+          readonly result: IrRepresentation;
+      }
     /**
      * A number, string, boolean or BigInt that may be absent (`T | undefined`
      * or `T | null`): `value` held unboxed, or none (`std::optional`).
@@ -877,6 +884,8 @@ export interface IrStorage {
     closedMethodTargets(
         call: IrExpression,
     ): readonly IrClosedMethodTarget[] | undefined;
+    /** Whether a single-target closed method call is sealed (no runtime cache/guard needed). */
+    sealedMethod(call: IrExpression): boolean;
     /** Whether `fn` is only invoked via closed-set method dispatch (parameters/return need not box). */
     closedMethodOnly(fn: IrFunction): boolean;
     /** Whether `fn` is a literal-field closure target of a closed-set method call (emits tagged closure). */
