@@ -1,13 +1,15 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
+#include <cstdio>
 #include <numbers>
-#include <utility>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "pal_ui_length_math.hpp"
@@ -370,10 +372,13 @@ ui_svg_text_path_layout(const UiSvgPolylines& path, const std::vector<std::strin
 inline std::string ui_svg_positioned_text(const std::vector<UiSvgGlyphPlacement>& placed,
                                           std::string_view attributes) {
     const auto number = [](double value) {
-        char buffer[32];
-        const auto [end, error] =
-            std::to_chars(buffer, buffer + sizeof buffer, value, std::chars_format::fixed, 3);
-        return error == std::errc{} ? std::string(buffer, end) : std::string("0");
+        if (!std::isfinite(value))
+            return std::string("0");
+        std::array<char, 32> buffer{};
+        const int length = std::snprintf(buffer.data(), buffer.size(), "%.3f", value);
+        return length > 0 && static_cast<std::size_t>(length) < buffer.size()
+                   ? std::string(buffer.data(), static_cast<std::size_t>(length))
+                   : std::string("0");
     };
     std::string xs, ys, rotations, characters;
     for (const auto& glyph : placed) {
