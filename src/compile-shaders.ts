@@ -93,6 +93,24 @@ const tintProductOptions: ReadonlyMap<string, string> = new Map([
     [".slots", "--slots"],
 ]);
 
+/**
+ * Tint's MSL writer emits unqualified `level(...)`, `bias(...)`,
+ * `gradient2d(...)`, `gradient3d(...)`, `gradientcube(...)` and
+ * `min_lod_clamp(...)` texture sampling options under `using namespace metal;`.
+ * When a WGSL function declares a parameter or local with the same name (such
+ * as `fn sampleViewDepth(uv: vec2f, level: f32)` in GTAO), the local shadows
+ * `metal::level` and Metal rejects `level(level)`. Qualify those sampling
+ * option constructors explicitly inside `.sample` / `.sample_compare` calls.
+ */
+export function qualifyMetalSampleOptions(msl: string): string {
+    return msl.replace(/\.(?:sample|sample_compare)\([^;\n]+/g, (call) =>
+        call.replace(
+            /(,\s*)(level|bias|gradient2d|gradient3d|gradientcube|min_lod_clamp)(?=\()/g,
+            "$1metal::$2",
+        ),
+    );
+}
+
 export interface OfflineShaderFormats {
     /** bblite-tint's products (`.demote.spv` for fragment stages only). */
     tint: string[];
@@ -628,6 +646,18 @@ export async function compileOfflineShaders(
                             // binds the compacted slots; lines end as the tree's do.
                             for (const { extension } of written) {
                                 const output = `${stage.stem}${extension}`;
+                                if (extension === ".msl") {
+                                    tree.write(
+                                        output,
+                                        qualifyMetalSampleOptions(
+                                            readFileSync(
+                                                pending(extension),
+                                                "utf8",
+                                            ),
+                                        ),
+                                    );
+                                    continue;
+                                }
                                 if (extension !== ".slots") {
                                     tree.write(
                                         output,
