@@ -760,7 +760,8 @@ bool UiRmlRuntime::update_element(UiElementHandle handle, bool force_style_reche
         for (const UiElementHandle child : record.markup_children) {
             if (!handle_at(projected_elements, child).element)
                 bind_markup_descendant(handle, raw, child);
-            update_element(child, false);
+            if (update_element(child, false))
+                sibling_dirty = true;
         }
         if (order_changed) {
             tree_structure_or_selector_changed = true;
@@ -774,6 +775,8 @@ bool UiRmlRuntime::update_element(UiElementHandle handle, bool force_style_reche
                 sync_child_order(children_parent, record.children);
             projected.child_order = record.children;
         }
+        if (sibling_dirty && record.tag == "select")
+            project_select_selection(raw, handle);
         return false;
     }
 

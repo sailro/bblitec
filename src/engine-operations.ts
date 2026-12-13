@@ -11270,7 +11270,7 @@ export const ENGINE_OPERATIONS = operations({
     },
     enableLightCookie: {
         ordered: true,
-        features: [],
+        features: ["light:cookie"],
         parameters: [handle("scene"), handle("light"), { kind: "prepared" }],
         required: 3,
         spellNoEngine: () => "",

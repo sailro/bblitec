@@ -839,6 +839,12 @@ function reachOnce(
                     );
             }
         }
+        const lightCookies =
+            builder.sceneValue !== undefined
+                ? state.lightCookieScenes.has(builder.sceneValue)
+                : state.lightCookieScenes.size > 0 ||
+                  state.hasUnknownLightCookieScene;
+        const dust = builder.dust === true;
         const recordVariant = (
             rayDistanceSampling: boolean,
             temporalReprojection: boolean,
@@ -859,6 +865,8 @@ function reachOnce(
                 selfShadow: builder.selfShadow,
                 farField: builder.farField,
                 shadowControls: builder.shadowControls,
+                lightCookies,
+                dust,
                 mediumTerms: builder.mediumTerms,
                 volumes,
                 selectedLights: builder.selectedLights,
@@ -889,6 +897,8 @@ function reachOnce(
                 selfShadow: builder.selfShadow,
                 farField: builder.farField,
                 ...(builder.shadowControls ? { shadowControls: true } : {}),
+                ...(lightCookies ? { lightCookies: true } : {}),
+                ...(dust ? { dust: true } : {}),
                 mediumTerms: builder.mediumTerms,
                 volumes,
                 selectedLights: builder.selectedLights,

@@ -5470,6 +5470,9 @@ export function reachRenderOperation(
                 selfShadow: false,
                 farField: false,
                 shadowControls: false,
+                ...(args[0]?.kind === "scene"
+                    ? { sceneValue: args[0].value }
+                    : {}),
                 mediumTerms: [],
                 volumes: null,
                 selectedLights: null,
@@ -6617,6 +6620,11 @@ export function reachRenderOperation(
         case "createVolumetricFogDustTask": {
             reachFeature(state, "renderer:volumetric-fog", call.node);
             reachFeature(state, "frame-graph:resources", call.node);
+            state.sceneManifest.recordVolumetricFogDust();
+            const fogArg = args[0];
+            if (fogArg?.kind === "volumetric-fog") {
+                fogArg.builder.dust = true;
+            }
             state.preparedCalls.set(
                 call,
                 preparedCall(
@@ -6636,17 +6644,26 @@ export function reachRenderOperation(
                             const f = bag?.field?.(field);
                             return f ? spelledNumber(f, field) : fallback;
                         };
+                        const driftF = bag?.field?.("drift");
+                        const driftCpp = driftF
+                            ? `const bbl::ir::Value dv = ${driftF.boxed?.() ?? driftF.cpp}; ` +
+                              `if (!bbl::ir::is_nullish(dv)) { ` +
+                              `o.drift = {bbl::ir::to_number(bbl::ir::get(dv, "0")), ` +
+                              `bbl::ir::to_number(bbl::ir::get(dv, "1")), ` +
+                              `bbl::ir::to_number(bbl::ir::get(dv, "2"))}; } `
+                            : "";
                         return (
                             `bbl::create_volumetric_fog_dust_task(${engine}, [&]() { ` +
                             `bbl::VolumetricFogDustTaskOptions o; ` +
                             `o.name = ${nameCpp}; ` +
                             `o.fog = ${fogCpp}; ` +
-                            `o.count = ${optNum("count", "4096.0")}; ` +
-                            `o.radius = ${optNum("radius", "12.0")}; ` +
-                            `o.size = ${optNum("size", "0.008")}; ` +
-                            `o.intensity = ${optNum("intensity", "4.0")}; ` +
-                            `o.turbulence = ${optNum("turbulence", "0.2")}; ` +
-                            `o.twinkle = ${optNum("twinkle", "0.3")}; ` +
+                            `o.count = ${optNum("count", "16384.0")}; ` +
+                            `o.radius = ${optNum("radius", "8.0")}; ` +
+                            `o.size = ${optNum("size", "0.003")}; ` +
+                            `o.intensity = ${optNum("intensity", "8.0")}; ` +
+                            driftCpp +
+                            `o.turbulence = ${optNum("turbulence", "0.05")}; ` +
+                            `o.twinkle = ${optNum("twinkle", "0.6")}; ` +
                             `o.time_scale = ${optNum("timeScale", "1.0")}; ` +
                             `o.time = ${optNum("time", "0.0")}; ` +
                             `return o; }())`
@@ -6663,6 +6680,13 @@ export function reachRenderOperation(
             return { kind: "volumetric-fog-dust-task" };
         }
         case "enableLightCookie": {
+            reachFeature(state, "light:cookie", call.node);
+            state.sceneManifest.recordLightCookies();
+            if (args[0]?.kind === "scene") {
+                state.lightCookieScenes.add(args[0].value);
+            } else {
+                state.hasUnknownLightCookieScene = true;
+            }
             state.preparedCalls.set(
                 call,
                 preparedCall(

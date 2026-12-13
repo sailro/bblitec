@@ -519,10 +519,14 @@ export async function composeScenePipeline({
     const primaryFog = fogPrograms[0];
     const pbrTaskExtensions =
         result.manifest.volumetricFogSelfShadowSurfaces ||
-        result.manifest.volumetricFogTransparency
+        result.manifest.volumetricFogTransparency ||
+        result.manifest.lightCookies
             ? await pinnedVolumetricFogPbrTaskExtensions({
                   selfShadowSurfaces:
                       result.manifest.volumetricFogSelfShadowSurfaces === true,
+                  ...(result.manifest.lightCookies
+                      ? { lightCookies: true }
+                      : {}),
                   ...(result.manifest.volumetricFogTransparency && primaryFog
                       ? {
                             transparency: {

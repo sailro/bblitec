@@ -404,6 +404,7 @@ export const featureSources: Record<Feature, string[]> = {
     "renderer:volumetric-fog-lights": [],
     "renderer:volumetric-fog-clustered": [],
     "renderer:volumetric-fog-transparency": [],
+    "light:cookie": [],
     "shadow:pcf-receiver-plane-bias": [],
     "material:standard-linear": [],
     "renderer:geometry-velocity": [],

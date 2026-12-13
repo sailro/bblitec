@@ -1781,6 +1781,10 @@ const runtimeFeatureTable: Record<Feature, RuntimeFeatureEntry> = {
             "src/volumetric-fog/volumetric-fog-transparent.ts enableVolumetricFogTransparency",
         consumers: INVENTORY,
     },
+    "light:cookie": {
+        provenance: "src/light/light-cookie.ts enableLightCookie",
+        consumers: ["features.cmake", "variant table"],
+    },
     "shadow:pcf-receiver-plane-bias": {
         provenance:
             "src/shadow/pcf-receiver-plane-bias.ts enablePcfReceiverPlaneBias",

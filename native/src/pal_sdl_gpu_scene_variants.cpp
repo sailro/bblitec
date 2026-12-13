@@ -11,6 +11,7 @@
 #include <bblite/features/has_clustered_lights.hpp>
 #include <bblite/features/has_material_plugin_textures.hpp>
 #include <bblite/features/renderer_volumetric_fog.hpp>
+#include <bblite/features/light_cookies.hpp>
 #include <bblite/features/has_pbr_renderer.hpp>
 #include <bblite/features/has_standard_uv_transform.hpp>
 #include <bblite/features/mesh_opacity.hpp>
@@ -338,6 +339,12 @@ pinned_resource_for(GpuState& state, const GpuMesh& mesh, const std::string& nam
     }
     if (name == "integrated" || name == "integratedSampler") {
         const auto [tex, samp] = volumetric_fog_active_integrated_texture(state);
+        return {tex, samp};
+    }
+#endif
+#if BBLITE_LIGHT_COOKIES
+    if (name == "lightCookieTexture" || name == "lightCookieSampler") {
+        const auto [tex, samp] = light_cookie_active_texture(state);
         return {tex, samp};
     }
 #endif
@@ -1036,6 +1043,12 @@ void draw_pinned_variant(
             return {bytes.data(), bytes.size()};
         }
 #endif
+#if BBLITE_LIGHT_COOKIES
+        if (block == "lightCookies") {
+            const auto bytes = light_cookie_active_uniform_bytes(state);
+            return {bytes.data(), bytes.size()};
+        }
+#endif
 #if BBLITE_HAS_CLUSTERED_LIGHTS
         // The clustered field's params block. It belongs to the container
         // the scene was given rather than to this material, which is why it
@@ -1117,6 +1130,10 @@ void draw_pinned_variant(
             return volumetric_fog_active_params_buffer(state);
         if (name == "fogControl")
             return volumetric_fog_active_transfer_control_buffer(state);
+#endif
+#if BBLITE_LIGHT_COOKIES
+        if (name == "lightCookies")
+            return light_cookie_active_uniform_buffer(state);
 #endif
 #if BBLITE_HAS_CLUSTERED_LIGHTS
         if (name == "clusteredLightParams")

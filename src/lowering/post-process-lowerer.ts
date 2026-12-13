@@ -819,6 +819,11 @@ ${accessor.setter}
                         )};`,
                     `    ${intermediate(slot)}_options.has_format = true;`,
                 );
+            } else {
+                lines.push(
+                    `    { const RenderTargetRecord& src = handle_at(engine.render_targets, inputs.source); ` +
+                        `if (src.has_format) { ${options}.format = src.format; ${options}.has_format = true; } }`,
+                );
             }
             lines.push(
                 `    const RenderTargetHandle ${intermediate(slot)} =`,

@@ -46,7 +46,10 @@ import {
     composePrefilterCubeShader,
     composeSsrShaders,
 } from "./pinned-ssr.js";
-import { composeVolumetricFogProgram } from "./pinned-volumetric-fog.js";
+import {
+    composeLightCookieBlitShader,
+    composeVolumetricFogProgram,
+} from "./pinned-volumetric-fog.js";
 import {
     hostPageCompileOptions,
     isHostPagePath,
@@ -1616,6 +1619,9 @@ async function main(): Promise<void> {
                       ),
                   ),
               }
+            : {}),
+        ...(result.manifest.lightCookies
+            ? { lightCookieBlitWgsl: await composeLightCookieBlitShader() }
             : {}),
         ...(splatShaderModule !== undefined ? { splatShaderModule } : {}),
         ...(splatSh !== undefined ? { splatSh } : {}),

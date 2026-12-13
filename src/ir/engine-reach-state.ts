@@ -953,6 +953,9 @@ export interface VolumetricFogReachBuilder {
     selfShadow: boolean;
     farField: boolean;
     shadowControls: boolean;
+    lightCookies?: boolean;
+    dust?: boolean;
+    sceneValue?: Value;
     mediumTerms: VolumetricFogMediumTermManifest[];
     volumes: {
         count: number;
@@ -1713,6 +1716,10 @@ export class ReachState {
     readonly scenes: (Reached & { kind: "scene" })[];
     /** Volumetric fog builders collected during reach, finalized into manifest programs. */
     readonly volumetricFogs: VolumetricFogReachBuilder[];
+    /** Scene values that reached `enableLightCookie`. */
+    readonly lightCookieScenes: Set<Value>;
+    /** True when `enableLightCookie` reached an untracked scene value. */
+    hasUnknownLightCookieScene: boolean;
     /** Caller argument expressions for a volumetric-fog helper walked per call site. */
     callSiteArgExprs: Map<IrLocal, IrExpression>;
     /** What `executedModuleReference` reads: the program's symbols and its file. */
@@ -2183,6 +2190,8 @@ export class ReachState {
         this.accessorReads = definesAccessors(this.program);
         this.scenes = [];
         this.volumetricFogs = [];
+        this.lightCookieScenes = new Set();
+        this.hasUnknownLightCookieScene = false;
         this.callSiteArgExprs = new Map<IrLocal, IrExpression>();
         this.moduleReferences = {
             symbols: new CompilerSymbols(this.checker),

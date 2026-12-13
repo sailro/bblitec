@@ -5,6 +5,10 @@
  */
 import ts from "typescript";
 import {
+    pngDimensions,
+    readAssetBytesSync,
+} from "../compiler/asset-bytes-sync.js";
+import {
     FRAME_GRAPH_TRANSMISSION,
     LIGHT_VECTOR_COMPONENT_FEATURE,
     lightVectorAxis,
@@ -83,6 +87,7 @@ import {
     enginePropertyReadRule,
     helperHandleRead,
 } from "../compiler/properties.js";
+import { libraryName } from "../compiler/symbols.js";
 import { unwrapExpression } from "../compiler/syntax.js";
 import {
     arrayElementType,
@@ -191,6 +196,7 @@ import {
     runTimePluginMembers,
 } from "./material-plugins.js";
 import {
+    executeApplicationFunction,
     runApplicationModel,
     type ExecutedArgument,
 } from "../compiler/executed-application-function.js";
@@ -2122,9 +2128,196 @@ export function assetRootWrite(
 }
 
 /**
+ * Resolves a call argument for closed-realm `MaterialPlugin` folding
+ * (`tryFoldExecutedMaterialPlugins`): static values, object/array literals,
+ * un-reassigned locals, arithmetic over resolved numbers, known canvas/camera
+ * properties, and pure helper calls (e.g. URL builders or vector alignment).
+ */
+function resolveExecutedPluginArg(
+    state: ReachState,
+    expression: IrExpression,
+    depth = 0,
+): unknown {
+    if (depth > 12) return UNKNOWN_AT_GENERATION;
+    const known = generationValue(expression);
+    if (known !== UNKNOWN_AT_GENERATION) return known;
+    const u = unview(expression);
+    switch (u.kind) {
+        case "local": {
+            if (u.local.reassigned) return UNKNOWN_AT_GENERATION;
+            const init = localInitializer(u.local);
+            return init
+                ? resolveExecutedPluginArg(state, init, depth + 1)
+                : UNKNOWN_AT_GENERATION;
+        }
+        case "array": {
+            const items: unknown[] = [];
+            for (const elem of u.elements) {
+                if (elem.spread) return UNKNOWN_AT_GENERATION;
+                const val = resolveExecutedPluginArg(
+                    state,
+                    elem.value,
+                    depth + 1,
+                );
+                if (val === UNKNOWN_AT_GENERATION) return UNKNOWN_AT_GENERATION;
+                items.push(val);
+            }
+            return items;
+        }
+        case "object": {
+            const obj: Record<string, unknown> = {};
+            for (let i = 0; i < u.layout.fields.length; i++) {
+                const name = u.layout.fields[i]!.name;
+                const fieldExpr = u.fields[i]!;
+                const val = resolveExecutedPluginArg(
+                    state,
+                    fieldExpr,
+                    depth + 1,
+                );
+                if (val === UNKNOWN_AT_GENERATION) return UNKNOWN_AT_GENERATION;
+                obj[name] = val;
+            }
+            return obj;
+        }
+        case "property": {
+            const nonNullObjectType = state.checker.getNonNullableType(
+                u.object.type,
+            );
+            const handle = engineHandleKind(nonNullObjectType);
+            if (
+                handle === "ui-element" ||
+                libraryName(nonNullObjectType.getSymbol()) ===
+                    "HTMLCanvasElement"
+            ) {
+                if (u.name === "width") return 1280;
+                if (u.name === "height") return 720;
+            }
+            if (handle === "camera" && u.name === "fov") {
+                const target = unview(u.object);
+                if (target.kind === "local") {
+                    for (const fn of state.program.functions) {
+                        let found: unknown = UNKNOWN_AT_GENERATION;
+                        walkFunction(fn, (expr) => {
+                            if (
+                                expr.kind === "assign" &&
+                                expr.operator === undefined &&
+                                expr.target.kind === "property" &&
+                                expr.target.name === "fov" &&
+                                unview(expr.target.object).kind === "local" &&
+                                (
+                                    unview(
+                                        expr.target.object,
+                                    ) as IrExpression & {
+                                        kind: "local";
+                                    }
+                                ).local === target.local
+                            ) {
+                                const v = resolveExecutedPluginArg(
+                                    state,
+                                    expr.value,
+                                    depth + 1,
+                                );
+                                if (typeof v === "number") found = v;
+                            }
+                        });
+                        if (found !== UNKNOWN_AT_GENERATION) return found;
+                    }
+                }
+                return 0.8;
+            }
+            const base = resolveExecutedPluginArg(state, u.object, depth + 1);
+            if (
+                base !== UNKNOWN_AT_GENERATION &&
+                typeof base === "object" &&
+                base !== null &&
+                u.name in base
+            ) {
+                return (base as Record<string, unknown>)[u.name];
+            }
+            return UNKNOWN_AT_GENERATION;
+        }
+        case "unary": {
+            const operand = resolveExecutedPluginArg(
+                state,
+                u.operand,
+                depth + 1,
+            );
+            if (typeof operand === "number") {
+                if (u.operator === "-") return -operand;
+                if (u.operator === "+") return +operand;
+            }
+            return UNKNOWN_AT_GENERATION;
+        }
+        case "binary": {
+            const left = resolveExecutedPluginArg(state, u.left, depth + 1);
+            const right = resolveExecutedPluginArg(state, u.right, depth + 1);
+            if (typeof left === "number" && typeof right === "number") {
+                switch (u.operator) {
+                    case "+":
+                        return left + right;
+                    case "-":
+                        return left - right;
+                    case "*":
+                        return left * right;
+                    case "/":
+                        return left / right;
+                    default:
+                        return UNKNOWN_AT_GENERATION;
+                }
+            }
+            if (
+                u.operator === "+" &&
+                (typeof left === "string" || typeof right === "string") &&
+                left !== UNKNOWN_AT_GENERATION &&
+                right !== UNKNOWN_AT_GENERATION
+            ) {
+                return String(left) + String(right);
+            }
+            return UNKNOWN_AT_GENERATION;
+        }
+        case "call": {
+            const fn = programCallee(u);
+            if (!fn || fn.async || fn.generator) return UNKNOWN_AT_GENERATION;
+            const decl = fn.declaration;
+            if (
+                !ts.isFunctionDeclaration(decl) &&
+                !ts.isFunctionExpression(decl) &&
+                !ts.isArrowFunction(decl) &&
+                !ts.isMethodDeclaration(decl)
+            )
+                return UNKNOWN_AT_GENERATION;
+            const callArgs: ExecutedArgument[] = [];
+            for (const arg of u.arguments) {
+                if (arg.spread) return UNKNOWN_AT_GENERATION;
+                const val = resolveExecutedPluginArg(
+                    state,
+                    arg.value,
+                    depth + 1,
+                );
+                if (val === UNKNOWN_AT_GENERATION) return UNKNOWN_AT_GENERATION;
+                callArgs.push(val as ExecutedArgument);
+            }
+            try {
+                return executeApplicationFunction(
+                    closedRunContext(state.checker),
+                    decl,
+                    callArgs,
+                    fn.name || "MaterialPlugin argument helper",
+                );
+            } catch {
+                return UNKNOWN_AT_GENERATION;
+            }
+        }
+        default:
+            return UNKNOWN_AT_GENERATION;
+    }
+}
+
+/**
  * Executes an enclosing MaterialPlugin installer function in a closed
  * generation realm when static AST folding refuses (e.g. a multi-statement
- * factory parameterized by packaged GLB JSON and `loadKtx2Texture2D` metadata).
+ * factory parameterized by packaged GLB JSON, `loadKtx2Texture2D`, or
+ * `loadTexture2D` metadata).
  */
 function tryFoldExecutedMaterialPlugins(
     state: ReachState,
@@ -2184,7 +2377,14 @@ function tryFoldExecutedMaterialPlugins(
     for (let i = 0; i < enclosing.parameters.length; i++) {
         const param = enclosing.parameters[i]!;
         const arg = call.arguments[i];
-        if (!arg || arg.spread || param.rest) return undefined;
+        if (!arg) {
+            if (param.initializer !== undefined) {
+                args.push(undefined);
+                continue;
+            }
+            return undefined;
+        }
+        if (arg.spread || param.rest) return undefined;
         const handle = engineHandleKind(param.local.type);
         if (handle === "engine") {
             standIns.set(i, {});
@@ -2213,17 +2413,20 @@ function tryFoldExecutedMaterialPlugins(
             args.push(glb.value as ExecutedArgument);
             continue;
         }
-        const known = generationValue(arg.value);
-        if (known !== UNKNOWN_AT_GENERATION) {
-            args.push(known as ExecutedArgument);
+        const resolved = resolveExecutedPluginArg(state, arg.value);
+        if (resolved !== UNKNOWN_AT_GENERATION) {
+            args.push(resolved as ExecutedArgument);
             continue;
         }
         return undefined;
     }
-    if (!hasMaterialParam || !glbBytes) return undefined;
+    if (!hasMaterialParam) return undefined;
     const imagesByName = new Map<string, Uint8Array>();
-    for (const image of glbEmbeddedImages(glbBytes)) {
-        if (image.name !== undefined) imagesByName.set(image.name, image.bytes);
+    if (glbBytes) {
+        for (const image of glbEmbeddedImages(glbBytes)) {
+            if (image.name !== undefined)
+                imagesByName.set(image.name, image.bytes);
+        }
     }
     const pinnedStandIns = new Map<string, unknown>([
         [
@@ -2243,6 +2446,28 @@ function tryFoldExecutedMaterialPlugins(
                     width: dims.width,
                     height: dims.height,
                     invertY: true,
+                };
+            },
+        ],
+        [
+            "loadTexture2D",
+            (
+                _engine: unknown,
+                url: unknown,
+                options?: { invertY?: boolean },
+            ) => {
+                const resolvedUrl = String(url);
+                const bytes = readAssetBytesSync(resolvedUrl, state.fileName);
+                const dims = pngDimensions(bytes);
+                if (!dims) {
+                    throw new Error(
+                        `Image '${resolvedUrl}' dimensions could not be read at generation.`,
+                    );
+                }
+                return {
+                    width: dims.width,
+                    height: dims.height,
+                    invertY: options?.invertY ?? true,
                 };
             },
         ],

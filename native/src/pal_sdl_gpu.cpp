@@ -7,6 +7,7 @@
 #include <bblite/features/has_prefilter_cube.hpp>
 #include <bblite/features/has_ssr.hpp>
 #include <bblite/features/renderer_volumetric_fog.hpp>
+#include <bblite/features/light_cookies.hpp>
 // The SDL_GPU scene renderer's driver: the pass helpers, the state's
 // release and the frame run. The feature families it draws through are
 // their own files (pal_sdl_gpu_scene_<family>.cpp), compiled as separate
@@ -377,6 +378,9 @@ void release(GpuState& state) {
 #if BBLITE_RENDERER_TRANSMISSION || BBLITE_RENDERER_VOLUMETRIC_FOG
     if (state.image_processing_pipeline) {
         SDL_ReleaseGPUGraphicsPipeline(state.device, state.image_processing_pipeline);
+    }
+    if (state.image_processing_single_pipeline) {
+        SDL_ReleaseGPUGraphicsPipeline(state.device, state.image_processing_single_pipeline);
     }
 #endif
 #if BBLITE_RENDERER_TRANSMISSION
@@ -1066,11 +1070,16 @@ public:
                                                         SDL_GPU_SHADERSTAGE_FRAGMENT)}
                           : std::pair<PinnedStage, PinnedStage>{};
         };
-        auto [image_processing_vertex, image_processing_fragment] = load_stage_pair(
-            per_sample_image_processing ? "image-processing" : "image-processing-single",
-            linear_scene_enabled);
+        auto [image_processing_vertex, image_processing_fragment] =
+            load_stage_pair("image-processing", per_sample_image_processing);
         state.image_processing_params_slot =
-            stage_uniform_slot(image_processing_fragment.slots, "p");
+            per_sample_image_processing ? stage_uniform_slot(image_processing_fragment.slots, "p")
+                                        : -1;
+        auto [image_processing_single_vertex, image_processing_single_fragment] =
+            load_stage_pair("image-processing-single", linear_scene_enabled);
+        state.image_processing_single_params_slot =
+            linear_scene_enabled ? stage_uniform_slot(image_processing_single_fragment.slots, "p")
+                                 : -1;
 #endif
 #if BBLITE_RENDERER_TRANSMISSION
         auto [grab_vertex, grab_fragment] = load_stage_pair(
@@ -1239,11 +1248,16 @@ public:
         pipeline_info.target_info.depth_stencil_format = state.depth_format;
         pipeline_info.target_info.has_depth_stencil_target = true;
 #if BBLITE_RENDERER_TRANSMISSION || BBLITE_RENDERER_VOLUMETRIC_FOG
+        state.per_sample_image_processing = per_sample_image_processing;
         if (image_processing_vertex.shader && image_processing_fragment.shader) {
-            state.per_sample_image_processing = per_sample_image_processing;
             state.image_processing_pipeline = create_fullscreen_pipeline(
                 state.device, image_processing_vertex, image_processing_fragment, swapchain_format,
                 "SDL_CreateGPUGraphicsPipeline image processing");
+        }
+        if (image_processing_single_vertex.shader && image_processing_single_fragment.shader) {
+            state.image_processing_single_pipeline = create_fullscreen_pipeline(
+                state.device, image_processing_single_vertex, image_processing_single_fragment,
+                swapchain_format, "SDL_CreateGPUGraphicsPipeline image processing single");
         }
 #endif
 #if BBLITE_RENDERER_TRANSMISSION
@@ -2093,25 +2107,30 @@ public:
     }
 
 #if BBLITE_RENDERER_TRANSMISSION || BBLITE_RENDERER_VOLUMETRIC_FOG
-    static void encode_sdl_image_processing(GpuState& state, SDL_GPUCommandBuffer* command,
-                                            const Scene& target_scene,
-                                            SDL_GPUTexture* source_texture) {
+    static void
+    encode_sdl_image_processing(GpuState& state, SDL_GPUCommandBuffer* command,
+                                const Scene& target_scene, SDL_GPUTexture* source_texture,
+                                std::optional<bool> source_multisampled = std::nullopt) {
+        const bool msaa = source_multisampled.value_or(state.per_sample_image_processing);
+        SDL_GPUGraphicsPipeline* const pipeline =
+            msaa ? state.image_processing_pipeline : state.image_processing_single_pipeline;
+        const int params_slot =
+            msaa ? state.image_processing_params_slot : state.image_processing_single_params_slot;
         SDL_GPUColorTargetInfo image_processing_target{};
         image_processing_target.texture = state.processed_color;
         image_processing_target.load_op = SDL_GPU_LOADOP_DONT_CARE;
         image_processing_target.store_op = SDL_GPU_STOREOP_STORE;
         SdlRenderPass image_processing_pass{
             SDL_BeginGPURenderPass(command, &image_processing_target, 1, nullptr)};
-        SDL_BindGPUGraphicsPipeline(image_processing_pass, state.image_processing_pipeline);
+        SDL_BindGPUGraphicsPipeline(image_processing_pass, pipeline);
         const ImageProcessingUniforms image_processing{{
             target_scene.environment.exposure,
             target_scene.environment.contrast,
             target_scene.environment.tone_mapping_enabled ? 1.0f : 0.0f,
             0.0f,
         }};
-        push_stage_uniform(command, state.image_processing_params_slot, &image_processing,
-                           sizeof(image_processing));
-        if (state.per_sample_image_processing) {
+        push_stage_uniform(command, params_slot, &image_processing, sizeof(image_processing));
+        if (msaa) {
             // A Texture2DMS is Load()-ed and carries no sampler, so it binds as
             // a storage texture rather than as a sampler pair.
             SDL_BindGPUFragmentStorageTextures(image_processing_pass, 0, &source_texture, 1);
@@ -2945,6 +2964,9 @@ public:
                     }
 #endif
                     GpuTaskTimingSequence timing_sequence(engine, &graph_scene);
+#if BBLITE_LIGHT_COOKIES
+                    prepare_light_cookies(state, engine, graph_scene, command);
+#endif
                     for (const TaskHandle handle : graph_scene.frame_passes()) {
                         [[maybe_unused]] FrameTaskRecord& task =
                             handle_at(engine.frame_tasks, handle);
@@ -3256,7 +3278,8 @@ public:
                             target_info.texture =
                                 target_record.swapchain ? swapchain : target.color;
                             const Color4 task_clear_color = task_pass_clear_color(task);
-                            if (task.render.scene_stages &&
+                            if ((task.render.scene_stages ||
+                                 task.render.volumetric_fog_after_opaque) &&
                                 graph_scene.linear_scene_color_enabled()) {
                                 target_info.clear_color = SDL_FColor{
                                     static_cast<float>(upstream::inverse_image_processed_channel(
@@ -3399,7 +3422,9 @@ public:
                         const ExternalRenderablePass* const task_externals = nullptr;
 #endif
 #if BBLITE_RENDERER_VOLUMETRIC_FOG
-                            if (task.render.scene_stages && graph_scene.volumetric_fog) {
+                            if ((task.render.scene_stages ||
+                                 task.render.volumetric_fog_after_opaque) &&
+                                graph_scene.volumetric_fog) {
                                 prepare_volumetric_fog_surfaces_before_opaque(state, engine,
                                                                               graph_scene, command);
                             }
@@ -3453,13 +3478,16 @@ public:
                             }
                             const auto after_opaque_fog = [&]() -> SDL_GPURenderPass* {
 #if BBLITE_RENDERER_VOLUMETRIC_FOG
-                                if (task.render.scene_stages && graph_scene.volumetric_fog &&
-                                    task_camera && target.color && pass_depth.depth) {
+                                if ((task.render.scene_stages ||
+                                     task.render.volumetric_fog_after_opaque) &&
+                                    !task.render.split_linear_opaque &&
+                                    graph_scene.volumetric_fog && task_camera && target.color &&
+                                    pass_depth.depth) {
                                     task_pass.end();
-                                    record_volumetric_fog_phase(state, engine, graph_scene,
-                                                                *task_camera, command, target.color,
-                                                                pass_depth.depth, target.width,
-                                                                target.height);
+                                    record_volumetric_fog_phase(
+                                        state, engine, graph_scene, *task_camera, command,
+                                        target.color, pass_depth.depth, target.width, target.height,
+                                        target_sample_count(state, target_record));
                                     target_info.load_op = SDL_GPU_LOADOP_LOAD;
                                     if (task_depth_pointer) {
                                         task_depth.load_op = SDL_GPU_LOADOP_LOAD;
@@ -3473,11 +3501,19 @@ public:
 #endif
                                 return task_pass;
                             };
+                            upstream::RenderDrawLists split_opaque_only{};
+                            const upstream::RenderDrawLists& pass_draw_lists =
+                                [&]() -> const upstream::RenderDrawLists& {
+                                if (!task.render.split_linear_opaque)
+                                    return handle_at(task_draw_lists, handle);
+                                split_opaque_only.opaque =
+                                    handle_at(task_draw_lists, handle).opaque;
+                                return split_opaque_only;
+                            }();
                             draw_scene(graph_scene, graph_meshes, task_pass, state.shader_pipelines,
                                        state.shader_a2c_pipelines, task_matrix, task_camera,
-                                       task_pass_matrices, handle,
-                                       handle_at(task_draw_lists, handle), nullptr, nullptr,
-                                       nullptr, nullptr, nullptr, task.render.scene_stages
+                                       task_pass_matrices, handle, pass_draw_lists, nullptr,
+                                       nullptr, nullptr, nullptr, nullptr, task.render.scene_stages
 #if BBLITE_HAS_TAA
                                        ,
                                        nullptr, {}
@@ -3485,7 +3521,7 @@ public:
                                        ,
                                        task_shader_target, &pass_breaks, resume_pass,
                                        task_externals, after_opaque_fog);
-                            if (task.render.scene_stages) {
+                            if (task.render.scene_stages && !task.render.split_linear_opaque) {
 #if BBLITE_HAS_TEXT
                                 // The scene's text, bound for this pass's
                                 // attachments (`validate_text_scene`).
@@ -3948,10 +3984,12 @@ public:
                             continue;
                         }
 #if BBLITE_RENDERER_TRANSMISSION || BBLITE_RENDERER_VOLUMETRIC_FOG
-                        const auto present_processed_color = [&](SDL_GPUTexture* linear_color) {
+                        const auto present_processed_color = [&](SDL_GPUTexture* linear_color,
+                                                                 bool source_multisampled) {
                             create_processed_color(state, swapchain_format, width, height);
                             auto present_timing = sdl_timed_pass(command, timing_sequence.pass());
-                            encode_sdl_image_processing(state, command, graph_scene, linear_color);
+                            encode_sdl_image_processing(state, command, graph_scene, linear_color,
+                                                        source_multisampled);
                             present_timing.run();
                             capture_texture = state.processed_color;
                             SDL_GPUBlitInfo present_blit{};
@@ -3971,18 +4009,162 @@ public:
                                 pal::FrameOptions::linear_image_processing_source(engine,
                                                                                   graph_scene);
                             if (linear_handle.value != invalid_handle) {
+                                const RenderTargetRecord& linear_rt_rec =
+                                    pal::resolve_render_target(engine, linear_handle, target_user);
                                 const GpuRenderTarget& linear_source = pal::resolve_gpu_target(
                                     engine, state.render_targets, linear_handle, target_user);
-                                present_processed_color(linear_source.color);
+                                present_processed_color(linear_source.color,
+                                                        target_sample_count(state, linear_rt_rec) !=
+                                                            SDL_GPU_SAMPLECOUNT_1);
                                 continue;
                             }
 #endif
                             timing_sequence.passless();
                             continue;
                         }
-                        if (task.kind == FrameTaskKind::linear_after_opaque ||
-                            task.kind == FrameTaskKind::linear_transparent ||
-                            task.kind == FrameTaskKind::volumetric_fog_dust) {
+                        if (task.kind == FrameTaskKind::linear_after_opaque) {
+#if BBLITE_RENDERER_VOLUMETRIC_FOG
+                            if (graph_scene.state->linear_scene_tasks &&
+                                graph_scene.volumetric_fog) {
+                                const auto& stages = *graph_scene.state->linear_scene_tasks;
+                                const FrameTaskRecord& opaque_rec =
+                                    handle_at(engine.frame_tasks, stages.opaque_task);
+                                const RenderTargetRecord& scene_rt_rec = pal::resolve_render_target(
+                                    engine, stages.scene_texture, target_user);
+                                const GpuRenderTarget& scene_rt =
+                                    pal::resolve_gpu_target(engine, state.render_targets,
+                                                            stages.scene_texture, target_user);
+                                const GpuRenderTarget& depth_rt =
+                                    handle_at(state.render_targets,
+                                              render_task_depth_target(opaque_rec.render));
+                                CameraRecord* const fog_cam = task_pass_camera(engine, opaque_rec);
+                                if (fog_cam && scene_rt.color && depth_rt.depth) {
+                                    record_volumetric_fog_phase(
+                                        state, engine, graph_scene, *fog_cam, command,
+                                        scene_rt.color, depth_rt.depth, scene_rt.width,
+                                        scene_rt.height, target_sample_count(state, scene_rt_rec));
+                                }
+                            }
+#endif
+                            timing_sequence.passless();
+                            continue;
+                        }
+                        if (task.kind == FrameTaskKind::volumetric_fog_dust) {
+#if BBLITE_RENDERER_VOLUMETRIC_FOG
+                            const TaskHandle owner_handle =
+                                graph_scene.state->linear_scene_tasks
+                                    ? graph_scene.state->linear_scene_tasks->opaque_task
+                                    : graph_scene.state->default_render_task_handle;
+                            if (owner_handle.value < engine.frame_tasks.size()) {
+                                const FrameTaskRecord& owner_rec =
+                                    handle_at(engine.frame_tasks, owner_handle);
+                                const RenderTargetHandle color_handle =
+                                    graph_scene.state->linear_scene_tasks
+                                        ? graph_scene.state->linear_scene_tasks->scene_texture
+                                        : owner_rec.render.target;
+                                const RenderTargetRecord& rt_rec =
+                                    pal::resolve_render_target(engine, color_handle, target_user);
+                                const GpuRenderTarget& color_rt = pal::resolve_gpu_target(
+                                    engine, state.render_targets, color_handle, target_user);
+                                const GpuRenderTarget& depth_rt =
+                                    handle_at(state.render_targets,
+                                              render_task_depth_target(owner_rec.render));
+                                CameraRecord* const dust_cam = task_pass_camera(engine, owner_rec);
+                                if (dust_cam && color_rt.color && depth_rt.depth) {
+                                    CameraPassMatrices dust_pass = camera_pass_matrices(
+                                        graph_scene, engine, dust_cam,
+                                        static_cast<double>(color_rt.width),
+                                        static_cast<double>(color_rt.height), true);
+                                    keep_view_projection(
+                                        dust_pass, dust_cam, pass_blocks.task(owner_handle),
+                                        graph_scene, engine, static_cast<double>(color_rt.width),
+                                        static_cast<double>(color_rt.height));
+                                    const upstream::SceneUniforms& dust_scene_block =
+                                        write_pass_scene_block(pass_blocks.task(owner_handle),
+                                                               graph_scene, engine, dust_cam,
+                                                               dust_pass.view_projection);
+                                    record_volumetric_fog_dust_task(
+                                        state, engine, graph_scene, handle, *dust_cam,
+                                        dust_scene_block, current_frame().delta_ms, command,
+                                        color_rt.color, depth_rt.depth, depth_rt.depth_format,
+                                        color_rt.width, color_rt.height,
+                                        target_sample_count(state, rt_rec));
+                                }
+                            }
+#endif
+                            timing_sequence.passless();
+                            continue;
+                        }
+                        if (task.kind == FrameTaskKind::linear_transparent) {
+                            if (graph_scene.state->linear_scene_tasks) {
+                                const auto& stages = *graph_scene.state->linear_scene_tasks;
+                                const TaskHandle opaque_handle = stages.opaque_task;
+                                const FrameTaskRecord& opaque_rec =
+                                    handle_at(engine.frame_tasks, opaque_handle);
+                                const auto& opaque_lists =
+                                    handle_at(task_draw_lists, opaque_handle);
+                                if (!opaque_lists.transparent.commands.empty()) {
+                                    const RenderTargetRecord& rt_rec = pal::resolve_render_target(
+                                        engine, stages.scene_texture, target_user);
+                                    const GpuRenderTarget& target =
+                                        pal::resolve_gpu_target(engine, state.render_targets,
+                                                                stages.scene_texture, target_user);
+                                    const GpuRenderTarget& depth_rt =
+                                        handle_at(state.render_targets,
+                                                  render_task_depth_target(opaque_rec.render));
+                                    CameraRecord* const trans_cam =
+                                        task_pass_camera(engine, opaque_rec);
+                                    if (target.color && depth_rt.depth && trans_cam) {
+                                        SDL_GPUColorTargetInfo color_info{};
+                                        color_info.texture = target.color;
+                                        color_info.load_op = SDL_GPU_LOADOP_LOAD;
+                                        color_info.store_op = SDL_GPU_STOREOP_STORE;
+                                        SDL_GPUDepthStencilTargetInfo depth_info{};
+                                        depth_info.texture = depth_rt.depth;
+                                        depth_info.load_op = SDL_GPU_LOADOP_LOAD;
+                                        depth_info.store_op = SDL_GPU_STOREOP_STORE;
+                                        depth_info.stencil_load_op = SDL_GPU_LOADOP_LOAD;
+                                        depth_info.stencil_store_op = SDL_GPU_STOREOP_STORE;
+                                        CameraPassMatrices trans_pass_cam = camera_pass_matrices(
+                                            graph_scene, engine, trans_cam,
+                                            static_cast<double>(target.width),
+                                            static_cast<double>(target.height), true);
+                                        keep_view_projection(trans_pass_cam, trans_cam,
+                                                             pass_blocks.task(opaque_handle),
+                                                             graph_scene, engine,
+                                                             static_cast<double>(target.width),
+                                                             static_cast<double>(target.height));
+                                        ShaderPassMatrices trans_matrices = trans_pass_cam.pass();
+                                        trans_matrices.task = opaque_handle;
+                                        SdlGpuWriteDevice{}.write_vertex_uniform(
+                                            command, 0, trans_pass_cam.view_projection.data(),
+                                            sizeof(trans_pass_cam.view_projection));
+                                        const ShaderTaskTarget trans_target{
+                                            target.color_format, depth_rt.depth_format,
+                                            target_sample_count(state, rt_rec),
+                                            rt_rec.depth_compare};
+                                        upstream::RenderDrawLists trans_only{};
+                                        trans_only.transparent = opaque_lists.transparent;
+                                        SdlRenderPass trans_pass{SDL_BeginGPURenderPass(
+                                            command, &color_info, 1, &depth_info)};
+                                        set_task_camera_viewport(trans_pass, trans_cam,
+                                                                 target.width, target.height);
+                                        draw_scene(
+                                            graph_scene, graph_meshes, trans_pass,
+                                            state.shader_pipelines, state.shader_a2c_pipelines,
+                                            trans_pass_cam.view_projection, trans_cam,
+                                            trans_matrices, opaque_handle, trans_only, nullptr,
+                                            nullptr, nullptr, nullptr, nullptr, false
+#if BBLITE_HAS_TAA
+                                            ,
+                                            nullptr, {}
+#endif
+                                            ,
+                                            trans_target);
+                                        trans_pass.end();
+                                    }
+                                }
+                            }
                             timing_sequence.passless();
                             continue;
                         }
@@ -4002,10 +4184,14 @@ public:
                             graph_scene.state->default_render_task_handle.value != invalid_handle) {
                             const FrameTaskRecord& default_task = handle_at(
                                 engine.frame_tasks, graph_scene.state->default_render_task_handle);
+                            const RenderTargetRecord& default_rt_rec = pal::resolve_render_target(
+                                engine, default_task.render.target, target_user);
                             const GpuRenderTarget& linear_source =
                                 pal::resolve_gpu_target(engine, state.render_targets,
                                                         default_task.render.target, target_user);
-                            present_processed_color(linear_source.color);
+                            present_processed_color(linear_source.color,
+                                                    target_sample_count(state, default_rt_rec) !=
+                                                        SDL_GPU_SAMPLECOUNT_1);
                             continue;
                         }
 #endif
@@ -4210,6 +4396,9 @@ public:
                                                    : swapchain_format,
                               width, height);
             create_depth(state, width, height);
+#if BBLITE_LIGHT_COOKIES
+            prepare_light_cookies(state, engine, scene, command);
+#endif
 #if BBLITE_RENDERER_VOLUMETRIC_FOG
             if (volumetric_fog_enabled) {
                 prepare_volumetric_fog_surfaces_before_opaque(state, engine, scene, command);
@@ -4675,7 +4864,7 @@ public:
                         restart_scene_pass([&] {
                             record_volumetric_fog_phase(state, engine, scene, *camera, command,
                                                         color_info.texture, state.depth, width,
-                                                        height);
+                                                        height, state.sample_count);
                         });
                     }
 #endif

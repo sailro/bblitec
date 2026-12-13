@@ -11,6 +11,7 @@
 #include <bblite/features/has_material_plugin_textures.hpp>
 #include <bblite/features/has_pbr_renderer.hpp>
 #include <bblite/features/renderer_volumetric_fog.hpp>
+#include <bblite/features/light_cookies.hpp>
 #include <bblite/features/has_standard_uv_transform.hpp>
 #include <bblite/features/mesh_opacity.hpp>
 
@@ -109,9 +110,9 @@ WGPUBindGroupLayoutEntry variant_layout_entry(const upstream::PinnedVariantBindi
                 ? WGPUTextureViewDimension_CubeArray
             : binding.kind == upstream::PinnedBindingKind::texture3d ? WGPUTextureViewDimension_3D
                                                                      : WGPUTextureViewDimension_2D;
-#if BBLITE_RECT_AREA_EMISSION
-        // The rect-area emission array: filterable float, one layer per
-        // processed image.
+#if BBLITE_RECT_AREA_EMISSION || BBLITE_LIGHT_COOKIES
+        // The rect-area emission and light-cookie arrays: filterable float, one
+        // layer per processed image.
         if (binding.kind == upstream::PinnedBindingKind::texture2dArray)
             layout_entry.texture.viewDimension = WGPUTextureViewDimension_2DArray;
 #endif
@@ -442,6 +443,12 @@ PinnedResource pinned_resource_for(DawnState& state, const DawnMesh& mesh, std::
         return PinnedResource{view, sampler};
     }
 #endif
+#if BBLITE_LIGHT_COOKIES
+    if (name == "lightCookieTexture" || name == "lightCookieSampler") {
+        const auto [view, sampler] = light_cookie_active_texture(state);
+        return PinnedResource{view, sampler};
+    }
+#endif
     const upstream::MaterialTextureSlot* slot = material_slot_for_binding(name);
     if (slot != nullptr) {
 #if BBLITE_LOCAL_CUBEMAP
@@ -706,6 +713,14 @@ build_pinned_draw_group(DawnState& state, DawnMesh& mesh, std::size_t variant,
                 continue;
             }
 #endif
+#if BBLITE_LIGHT_COOKIES
+            if (binding.name == "lightCookies") {
+                group_entry.buffer = light_cookie_active_uniform_buffer(state);
+                group_entry.size = 5376u;
+                entries.push_back(group_entry);
+                continue;
+            }
+#endif
 #if BBLITE_SHADOWS_ESM
             // The ESM caster's own block, from the generator its view was
             // built for -- the Standard family's arm, for the family that
@@ -825,6 +840,9 @@ DawnDrawState& ensure_pinned_draw_bindings(DawnState& state, DawnMesh& mesh, std
                                            [[maybe_unused]] const ShaderPassMatrices* pass) {
     DawnDrawState& draw_state = mesh.pinned_states.try_emplace(material, state).first->second;
     std::vector<std::uint32_t> allocations;
+#if BBLITE_LIGHT_COOKIES
+    allocations.push_back(static_cast<std::uint32_t>(light_cookie_active_generation(state)));
+#endif
 #if BBLITE_HAS_MATERIAL_PLUGIN_TEXTURES
     const auto rows = pbr_variant_rows(variant);
     if (record)
@@ -1163,6 +1181,14 @@ WGPUBindGroup build_standard_draw_group(
         if (binding.kind == upstream::PinnedBindingKind::uniformBuffer) {
 #if BBLITE_RENDERER_VOLUMETRIC_FOG
             if (try_bind_volumetric_fog_uniform(state, binding.name, group_entry)) {
+                entries.push_back(group_entry);
+                continue;
+            }
+#endif
+#if BBLITE_LIGHT_COOKIES
+            if (binding.name == "lightCookies") {
+                group_entry.buffer = light_cookie_active_uniform_buffer(state);
+                group_entry.size = 5376u;
                 entries.push_back(group_entry);
                 continue;
             }
