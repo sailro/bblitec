@@ -23,6 +23,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -147,6 +148,29 @@ void copy_2d_mip_pair_to_scratch(SDL_GPUCommandBuffer* command, SDL_GPUTexture* 
     copy.end();
 }
 
+#if defined(__ANDROID__)
+// PowerVR Vulkan's DCEMakeControlStreamResident crashes inside vkEndCommandBuffer
+// when a render pass targets a 1x1 attachment; rendering with a 1x1 viewport into
+// a 2x2 texture and copying texel (0,0) into the 1x1 mip avoids the driver crash
+// while producing bit-identical output (remove if PowerVR fixes 1x1 render passes).
+constexpr bool avoid_1x1_mip(std::uint32_t width, std::uint32_t height, std::uint32_t mip) {
+    return (width >> mip) <= 1u && (height >> mip) <= 1u;
+}
+#else
+constexpr bool avoid_1x1_mip(std::uint32_t, std::uint32_t, std::uint32_t) { return false; }
+#endif
+
+void copy_1x1_scratch_to_mip(SDL_GPUCommandBuffer* command, SDL_GPUTexture* scratch,
+                             SDL_GPUTexture* dst, std::uint32_t mip) {
+    SdlCopyPass copy{SDL_BeginGPUCopyPass(command)};
+    if (!copy)
+        gpu_error("SDL_BeginGPUCopyPass 1x1 mip copy");
+    const SDL_GPUTextureLocation src_loc{scratch, 0, 0, 0, 0, 0};
+    const SDL_GPUTextureLocation dst_loc{dst, mip, 0, 0, 0, 0};
+    SDL_CopyGPUTextureToTexture(copy, &src_loc, &dst_loc, 1, 1, 1, false);
+    copy.end();
+}
+
 } // namespace
 
 struct GpuSsrState {
@@ -184,6 +208,17 @@ struct GpuSsrState {
     std::uint32_t gen_mip_height = 0;
     SDL_GPUTextureFormat gen_mip_format = SDL_GPU_TEXTUREFORMAT_INVALID;
 #endif
+    std::unordered_map<int, std::array<OwnedSdlTexture, 2>> scratch_2x2{};
+
+    SDL_GPUTexture* ensure_2x2_scratch(SDL_GPUTextureFormat format, std::size_t slot) {
+        auto& pair = scratch_2x2[static_cast<int>(format)];
+        if (!pair[slot]) {
+            pair[slot] = make_2d_texture(
+                device, format, SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER,
+                2u, 2u, 1u, "SDL_CreateGPUTexture 2x2 mip scratch");
+        }
+        return pair[slot].get();
+    }
 
     explicit GpuSsrState(SDL_GPUDevice* dev) : device(dev) {
         nearest_sampler =
@@ -438,21 +473,29 @@ void record_depth_pyramid_task(GpuState& state, Engine& engine, TaskHandle handl
         const std::uint32_t prev_h = (std::max)(1u, level_h >> (mip - 1u));
         copy_2d_mip_to_scratch(command, entry.texture.get(), mip - 1u,
                                entry.scratch_mips[mip - 1u].get(), prev_w, prev_h);
+        const bool via_2x2 = avoid_1x1_mip(level_w, level_h, mip);
+        SDL_GPUTexture* scratch_out = via_2x2 ? ssr.ensure_2x2_scratch(fmt, 0) : nullptr;
         SDL_GPUColorTargetInfo color{};
-        color.texture = entry.texture.get();
-        color.mip_level = mip;
+        color.texture = via_2x2 ? scratch_out : entry.texture.get();
+        color.mip_level = via_2x2 ? 0u : mip;
         color.load_op = SDL_GPU_LOADOP_CLEAR;
         color.clear_color = SDL_FColor{0.0f, 0.0f, 0.0f, 0.0f};
         color.store_op = SDL_GPU_STOREOP_STORE;
         SdlRenderPass pass{SDL_BeginGPURenderPass(command, &color, 1, nullptr)};
         if (!pass)
             gpu_error("SDL_BeginGPURenderPass depth pyramid reduce");
+        if (via_2x2) {
+            const SDL_GPUViewport viewport{0.0f, 0.0f, 1.0f, 1.0f, 0.0f, 1.0f};
+            SDL_SetGPUViewport(pass, &viewport);
+        }
         SDL_BindGPUGraphicsPipeline(pass, reduce_program.pipeline.get());
         const SDL_GPUTextureSamplerBinding binding{entry.scratch_mips[mip - 1u].get(),
                                                    ssr.nearest_sampler.get()};
         SDL_BindGPUFragmentSamplers(pass, 0, &binding, 1);
         count_gpu_draw(SDL_DrawGPUPrimitives, pass, 3, 1, 0, 0);
         pass.end();
+        if (via_2x2)
+            copy_1x1_scratch_to_mip(command, scratch_out, entry.texture.get(), mip);
     }
 }
 #endif
@@ -637,6 +680,7 @@ void record_ssr_task(GpuState& state, Engine& engine, TaskHandle handle,
                 build_ssr_program(ssr.device, "tent-mipmap.vert", "tent-mipmap-pair.frag", fmts,
                                   "SDL_CreateGPUGraphicsPipeline tent mipmap pair");
         }
+        const SdlSsrProgram& tent_pair_program = *ssr.tent_pair;
         if (!ssr.ssr_filter) {
             ssr.ssr_filter = build_ssr_program(ssr.device, "ssr-filter.vert", "ssr-filter.frag",
                                                std::span(&rgba16f, 1),
@@ -681,23 +725,30 @@ void record_ssr_task(GpuState& state, Engine& engine, TaskHandle handle,
                 command, entry.resolve->raw.get(), entry.resolve->raw_scratch[mip - 1u].get(),
                 entry.resolve->spread.get(), entry.resolve->spread_scratch[mip - 1u].get(),
                 mip - 1u, prev_w, prev_h);
+            const bool via_2x2 = avoid_1x1_mip(traced_w, traced_h, mip);
+            SDL_GPUTexture* scratch_raw = via_2x2 ? ssr.ensure_2x2_scratch(rgba16f, 0) : nullptr;
+            SDL_GPUTexture* scratch_spread = via_2x2 ? ssr.ensure_2x2_scratch(rgba16f, 1) : nullptr;
             std::array<SDL_GPUColorTargetInfo, 2> colors{};
-            colors[0].texture = entry.resolve->raw.get();
-            colors[0].mip_level = mip;
+            colors[0].texture = via_2x2 ? scratch_raw : entry.resolve->raw.get();
+            colors[0].mip_level = via_2x2 ? 0u : mip;
             colors[0].load_op = SDL_GPU_LOADOP_CLEAR;
             colors[0].clear_color = SDL_FColor{0.0f, 0.0f, 0.0f, 0.0f};
             colors[0].store_op = SDL_GPU_STOREOP_STORE;
-            colors[1].texture = entry.resolve->spread.get();
-            colors[1].mip_level = mip;
+            colors[1].texture = via_2x2 ? scratch_spread : entry.resolve->spread.get();
+            colors[1].mip_level = via_2x2 ? 0u : mip;
             colors[1].load_op = SDL_GPU_LOADOP_CLEAR;
             colors[1].clear_color = SDL_FColor{0.0f, 0.0f, 0.0f, 0.0f};
             colors[1].store_op = SDL_GPU_STOREOP_STORE;
             SdlRenderPass pass{SDL_BeginGPURenderPass(command, colors.data(), 2, nullptr)};
             if (!pass)
                 gpu_error("SDL_BeginGPURenderPass SSR tent pair");
-            SDL_BindGPUGraphicsPipeline(pass, ssr.tent_pair->pipeline.get());
+            if (via_2x2) {
+                const SDL_GPUViewport viewport{0.0f, 0.0f, 1.0f, 1.0f, 0.0f, 1.0f};
+                SDL_SetGPUViewport(pass, &viewport);
+            }
+            SDL_BindGPUGraphicsPipeline(pass, tent_pair_program.pipeline.get());
             bind_named_fragment_samplers(
-                pass, ssr.tent_pair->fragment_slots,
+                pass, tent_pair_program.fragment_slots,
                 [&](std::string_view name) -> SDL_GPUTextureSamplerBinding {
                     if (name == "t")
                         return {entry.resolve->raw_scratch[mip - 1u].get(),
@@ -709,6 +760,10 @@ void record_ssr_task(GpuState& state, Engine& engine, TaskHandle handle,
                 });
             count_gpu_draw(SDL_DrawGPUPrimitives, pass, 3, 1, 0, 0);
             pass.end();
+            if (via_2x2) {
+                copy_1x1_scratch_to_mip(command, scratch_raw, entry.resolve->raw.get(), mip);
+                copy_1x1_scratch_to_mip(command, scratch_spread, entry.resolve->spread.get(), mip);
+            }
         }
 
         // Pass 3: roughness filter into trace_target.
@@ -861,6 +916,7 @@ void record_generate_mipmaps_task(GpuState& state, Engine& engine, TaskHandle ha
             build_ssr_program(ssr.device, "tent-mipmap.vert", "tent-mipmap.frag",
                               std::span(&fmt, 1), "SDL_CreateGPUGraphicsPipeline tent mipmap");
     }
+    SDL_GPUGraphicsPipeline* const tent_single_pipeline = ssr.tent_single->pipeline.get();
     if (ssr.gen_mip_width != target.width || ssr.gen_mip_height != target.height ||
         ssr.gen_mip_format != fmt) {
         ssr.gen_mip_scratch.clear();
@@ -880,20 +936,28 @@ void record_generate_mipmaps_task(GpuState& state, Engine& engine, TaskHandle ha
         const std::uint32_t prev_h = (std::max)(1u, target.height >> (mip - 1u));
         SDL_GPUTexture* scratch = ssr.gen_mip_scratch[mip - 1u].get();
         copy_2d_mip_to_scratch(command, target.color, mip - 1u, scratch, prev_w, prev_h);
+        const bool via_2x2 = avoid_1x1_mip(target.width, target.height, mip);
+        SDL_GPUTexture* scratch_out = via_2x2 ? ssr.ensure_2x2_scratch(fmt, 0) : nullptr;
         SDL_GPUColorTargetInfo color{};
-        color.texture = target.color;
-        color.mip_level = mip;
+        color.texture = via_2x2 ? scratch_out : target.color;
+        color.mip_level = via_2x2 ? 0u : mip;
         color.load_op = SDL_GPU_LOADOP_CLEAR;
         color.clear_color = SDL_FColor{0.0f, 0.0f, 0.0f, 0.0f};
         color.store_op = SDL_GPU_STOREOP_STORE;
         SdlRenderPass pass{SDL_BeginGPURenderPass(command, &color, 1, nullptr)};
         if (!pass)
             gpu_error("SDL_BeginGPURenderPass generate mipmaps");
-        SDL_BindGPUGraphicsPipeline(pass, ssr.tent_single->pipeline.get());
+        if (via_2x2) {
+            const SDL_GPUViewport viewport{0.0f, 0.0f, 1.0f, 1.0f, 0.0f, 1.0f};
+            SDL_SetGPUViewport(pass, &viewport);
+        }
+        SDL_BindGPUGraphicsPipeline(pass, tent_single_pipeline);
         const SDL_GPUTextureSamplerBinding binding{scratch, ssr.bilinear_sampler.get()};
         SDL_BindGPUFragmentSamplers(pass, 0, &binding, 1);
         count_gpu_draw(SDL_DrawGPUPrimitives, pass, 3, 1, 0, 0);
         pass.end();
+        if (via_2x2)
+            copy_1x1_scratch_to_mip(command, scratch_out, target.color, mip);
     }
 }
 #endif
