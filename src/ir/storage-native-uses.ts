@@ -1,6 +1,7 @@
 import ts from "typescript";
 import { keyIndex } from "../compiler/syntax.js";
 import { site } from "./print.js";
+import { mutatingArrayMethods } from "../compiler/receiver-methods.js";
 import {
     arrayElementType,
     fixedTupleElements,
@@ -49,10 +50,13 @@ import {
     isFunction,
     isJsonSite,
     isLayout,
+    isLengthOnlyObject,
     isMapSite,
     isPromiseSite,
     isSetSite,
     isTypedSite,
+    isNoOpSpreadSource,
+    mapEntryPairs,
     mapIteration,
     mapMethodCall,
     matchesNarrowedType,
@@ -69,6 +73,16 @@ import {
 /** Whether native code spells an intrinsic over a native array receiver. */
 function nativeArrayMethod(name: string): boolean {
     return NATIVE_ARRAY_INTRINSICS.has(name);
+}
+
+const ARRAY_PROTOTYPE = "Array.prototype.";
+
+/** Whether an intrinsic changes its array receiver in place (`mutatingArrayMethods`). */
+function mutatesArray(name: string): boolean {
+    return (
+        name.startsWith(ARRAY_PROTOTYPE) &&
+        mutatingArrayMethods.has(name.slice(ARRAY_PROTOTYPE.length))
+    );
 }
 
 /** The syntax a use is in (`IrStorage.report`): its parent's kind, a call's callee. */
@@ -121,13 +135,20 @@ export interface NativeUsesResult {
     readonly setQueries: readonly [IrExpression, IrExpression][];
     readonly boxedValueSources: readonly IrExpression[];
     readonly tupleSpreadCalls: readonly [
-        IrExpression & { kind: "call" },
+        IrExpression & { kind: "call" | "new" },
         IrExpression,
         IrFunction | undefined,
     ][];
+    readonly closureValueCalls: readonly [
+        IrExpression & { kind: "call" },
+        readonly IrFunction[],
+    ][];
+    readonly promiseReturningCallbacks: ReadonlySet<IrFunction>;
     readonly indexedRecords: ReadonlySet<IrLayout>;
     readonly notTuples: Set<ArraySite>;
     readonly lengthReads: ReadonlySet<ArraySite>;
+    readonly frozenTargets: readonly IrExpression[];
+    readonly mutatedAllocations: ReadonlySet<Allocation>;
 }
 
 /**
@@ -175,15 +196,26 @@ export function checkNativeUses(context: NativeUsesContext): NativeUsesResult {
     // Direct program / closure / method / constructor calls spreading a fixed
     // tuple (`f(...v)`): stays native only while `v` stays a native tuple struct.
     const tupleSpreadCalls: [
-        IrExpression & { kind: "call" },
+        IrExpression & { kind: "call" | "new" },
         IrExpression,
         IrFunction | undefined,
     ][] = [];
+    // Calls of a value holding native closure(s): if any closure later
+    // escapes, the call falls back to dynamicCallArguments and its arguments escape too.
+    const closureValueCalls: [
+        IrExpression & { kind: "call" },
+        readonly IrFunction[],
+    ][] = [];
+    // Native closures passed to Promise.prototype.then/catch/finally whose
+    // return values cross the dynamic Promise boundary while captures stay native.
+    const promiseReturningCallbacks = new Set<IrFunction>();
     // Native dictionaries whose `Object.entries(d)` result or sets whose
     // `set.values()`/`set.keys()` iterator is consumed dynamically rather than
     // by a native loop/spread/set construction: their elements must be boxable.
     const boxedValueSources: IrExpression[] = [];
-    // Calls consumed directly by a native `for...of`, `new Set(...)`, or array spread.
+    const frozenTargets: IrExpression[] = [];
+    const mutatedAllocations = new Set<Allocation>();
+    // Calls consumed directly by a native `for...of`, `new Set(...)`, `Array.from(...)`, or array spread.
     const nativeConsumedCalls = new Set<IrExpression>();
     for (const fn of program.functions)
         walkFunction(
@@ -193,6 +225,16 @@ export function checkNativeUses(context: NativeUsesContext): NativeUsesResult {
                     value.kind === "new-intrinsic" &&
                     value.name === "Set" &&
                     value.arguments.length === 1 &&
+                    !value.arguments[0]!.spread &&
+                    mapIteration(value.arguments[0]!.value)
+                )
+                    nativeConsumedCalls.add(unview(value.arguments[0]!.value));
+                else if (
+                    value.kind === "call" &&
+                    value.callee.kind === "intrinsic" &&
+                    value.callee.name === "Array.from" &&
+                    value.arguments.length >= 1 &&
+                    value.arguments.length <= 2 &&
                     !value.arguments[0]!.spread &&
                     mapIteration(value.arguments[0]!.value)
                 )
@@ -635,16 +677,32 @@ export function checkNativeUses(context: NativeUsesContext): NativeUsesResult {
     const plain = (fn: IrFunction): boolean =>
         fn.parameters.every((parameter) => !parameter.rest);
     // A method of a native class, called on its instance; or a field
-    // of it holding functions that read no `this`, called as values.
+    // of a native class or literal holding functions that read no `this`, called as values.
+    const nativeFieldFunctions = (
+        layout: IrLayout,
+        name: string,
+    ): readonly IrFunction[] | undefined => {
+        if (!layout.fields.some((each) => each.name === name)) return undefined;
+        const held = [...(fields.get(`${layout.id}.${name}`)?.values ?? [])];
+        if (
+            held.length === 0 ||
+            !held.every(
+                (each): each is IrFunction =>
+                    isFunction(each) &&
+                    isCandidate(each) &&
+                    !readsThis(each) &&
+                    plain(each),
+            )
+        )
+            return undefined;
+        return held;
+    };
     const nativeMethod = (name: string) => (native: Allocation) =>
         isLayout(native) &&
-        native.kind === "class" &&
-        native.class !== undefined &&
-        (native.class.methods.has(name) ||
-            (native.fields.some((each) => each.name === name) &&
-                [...(fields.get(`${native.id}.${name}`)?.values ?? [])].every(
-                    (held) => isFunction(held) && !readsThis(held),
-                )));
+        ((native.kind === "class" &&
+            native.class !== undefined &&
+            native.class.methods.has(name)) ||
+            nativeFieldFunctions(native, name) !== undefined);
     const direct = (value: IrExpression & { kind: "call" }) => {
         if (value.optional) return false;
         const callee = value.callee;
@@ -655,6 +713,17 @@ export function checkNativeUses(context: NativeUsesContext): NativeUsesResult {
                   ? (calledFunction(callee.value) ?? undefined)
                   : undefined;
         return fn !== undefined && !dynamicFunctions.has(fn) && plain(fn);
+    };
+
+    const singleActiveRoot = (expr: IrExpression): boolean => {
+        const h = holds(expr).filter(isCandidate);
+        const narrowed =
+            expr.kind === "local" && expr.type !== expr.local.type
+                ? h.filter((each) =>
+                      matchesNarrowedType(checker, each, expr.type, fieldsOf),
+                  )
+                : h;
+        return new Set(narrowed.map((each) => find(each))).size <= 1;
     };
 
     for (const fn of program.functions)
@@ -723,27 +792,6 @@ export function checkNativeUses(context: NativeUsesContext): NativeUsesResult {
                         const canWriteJson =
                             value.operator === undefined &&
                             jsonAssignable(value.value);
-                        const singleActiveRoot = (
-                            expr: IrExpression,
-                        ): boolean => {
-                            const h = holds(expr).filter(isCandidate);
-                            const narrowed =
-                                expr.kind === "local" &&
-                                expr.type !== expr.local.type
-                                    ? h.filter((each) =>
-                                          matchesNarrowedType(
-                                              checker,
-                                              each,
-                                              expr.type,
-                                              fieldsOf,
-                                          ),
-                                      )
-                                    : h;
-                            return (
-                                new Set(narrowed.map((each) => find(each)))
-                                    .size <= 1
-                            );
-                        };
                         // A field stored; a native array's length set.
                         if (target.kind === "property")
                             use(
@@ -783,6 +831,7 @@ export function checkNativeUses(context: NativeUsesContext): NativeUsesResult {
                             target.kind === "element"
                                 ? holds(target.object)
                                 : [];
+                        for (const each of into) mutatedAllocations.add(each);
                         if (
                             storesValue(value) &&
                             (target.kind === "local" ||
@@ -818,14 +867,18 @@ export function checkNativeUses(context: NativeUsesContext): NativeUsesResult {
                     }
                     case "update": {
                         const target = value.target;
-                        if (target.kind === "property")
+                        if (target.kind === "property") {
+                            for (const each of holds(target.object))
+                                mutatedAllocations.add(each);
                             use(
                                 target.object,
                                 (native) =>
                                     isLayout(native) &&
                                     hasField(target.name)(native),
                             );
-                        else if (target.kind === "element") {
+                        } else if (target.kind === "element") {
+                            for (const each of holds(target.object))
+                                mutatedAllocations.add(each);
                             use(target.object, indexed);
                             if (constantIndex(target.index) === undefined)
                                 breakTuple(target.object);
@@ -877,22 +930,32 @@ export function checkNativeUses(context: NativeUsesContext): NativeUsesResult {
                                     )?.length ?? 0) > 0,
                             )
                         ) {
-                            // A native closure is called directly with
-                            // what it takes (including native tuple spreads).
-                            use(value.callee.value, isFunction);
+                            // A native closure or FunctionRef is called directly with
+                            // what it takes (including native tuple spreads for single closures).
                             const closureHolders = holds(value.callee.value);
-                            if (
-                                closureHolders.length > 0 &&
-                                closureHolders.every(
-                                    (each) => isFunction(each) && plain(each),
-                                )
-                            )
-                                useCallArgs(
-                                    closureHolders.length === 1 &&
-                                        isFunction(closureHolders[0]!)
-                                        ? closureHolders[0]
-                                        : undefined,
-                                );
+                            const validMulti =
+                                closureHolders.length <= 1 ||
+                                !value.arguments.some((a) => a.spread);
+                            if (validMulti) {
+                                use(value.callee.value, isFunction);
+                                if (
+                                    closureHolders.length >= 1 &&
+                                    closureHolders.every(
+                                        (each): each is IrFunction =>
+                                            isFunction(each) && plain(each),
+                                    )
+                                ) {
+                                    useCallArgs(
+                                        closureHolders.length === 1
+                                            ? closureHolders[0]
+                                            : undefined,
+                                    );
+                                    closureValueCalls.push([
+                                        value,
+                                        closureHolders,
+                                    ]);
+                                }
+                            }
                         } else if (
                             value.callee.kind === "intrinsic" &&
                             nativeArrayMethod(value.callee.name) &&
@@ -902,19 +965,50 @@ export function checkNativeUses(context: NativeUsesContext): NativeUsesResult {
                         ) {
                             use(value.callee.receiver, array);
                             breakTuple(value.callee.receiver);
+                            if (
+                                value.callee.receiver &&
+                                mutatesArray(value.callee.name)
+                            )
+                                for (const each of holds(value.callee.receiver))
+                                    mutatedAllocations.add(each);
                             // What a dynamic array takes is dynamic.
                             if (
                                 value.callee.receiver &&
                                 holds(value.callee.receiver).length > 0
                             )
                                 value.arguments.forEach((argument, index) => {
-                                    if (!argument.spread) use(argument.value);
-                                    // `push(...values)` and `splice(at,
-                                    // count, ...values)` of a native array.
+                                    if (!argument.spread) {
+                                        const searchesEquality =
+                                            index === 0 &&
+                                            value.callee.kind === "intrinsic" &&
+                                            (value.callee.name ===
+                                                "Array.prototype.indexOf" ||
+                                                value.callee.name ===
+                                                    "Array.prototype.lastIndexOf" ||
+                                                value.callee.name ===
+                                                    "Array.prototype.includes");
+                                        use(
+                                            argument.value,
+                                            searchesEquality
+                                                ? (native) =>
+                                                      !isFunction(native)
+                                                : () => true,
+                                        );
+                                        if (
+                                            value.callee.kind === "intrinsic" &&
+                                            value.callee.name ===
+                                                "Array.prototype.concat"
+                                        )
+                                            breakTuple(argument.value);
+                                    }
+                                    // `push(...values)`, `unshift(...values)`,
+                                    // and `splice(at, count, ...values)` of a native array.
                                     else if (
                                         value.callee.kind === "intrinsic" &&
                                         (value.callee.name ===
                                             "Array.prototype.push" ||
+                                            value.callee.name ===
+                                                "Array.prototype.unshift" ||
                                             (value.callee.name ===
                                                 "Array.prototype.splice" &&
                                                 index >= 2 &&
@@ -925,6 +1019,54 @@ export function checkNativeUses(context: NativeUsesContext): NativeUsesResult {
                                         breakTuple(argument.value);
                                     }
                                 });
+                        } else if (
+                            value.callee.kind === "intrinsic" &&
+                            value.callee.name === "Array.from" &&
+                            value.arguments.length >= 1 &&
+                            value.arguments.length <= 2 &&
+                            !value.arguments[0]!.spread &&
+                            (value.arguments.length === 1 ||
+                                directCallback(value))
+                        ) {
+                            const source = value.arguments[0]!.value;
+                            if (!isLengthOnlyObject(source)) {
+                                const iter = mapIteration(source);
+                                if (iter)
+                                    use(
+                                        iter.receiver,
+                                        iter.part === "members"
+                                            ? isSetSite
+                                            : (native) =>
+                                                  isMapSite(native) &&
+                                                  !native.weak,
+                                    );
+                                else {
+                                    use(
+                                        source,
+                                        (native) =>
+                                            isArraySite(native) ||
+                                            isSetSite(native),
+                                    );
+                                    breakTuple(source);
+                                }
+                            }
+                            if (
+                                value.arguments[1] &&
+                                !value.arguments[1].spread
+                            )
+                                use(value.arguments[1].value);
+                        } else if (
+                            value.callee.kind === "intrinsic" &&
+                            value.callee.name === "Object.freeze" &&
+                            value.arguments.length === 1 &&
+                            !value.arguments[0]!.spread
+                        ) {
+                            use(
+                                value.arguments[0]!.value,
+                                (native) =>
+                                    isLayout(native) || isArraySite(native),
+                            );
+                            frozenTargets.push(value.arguments[0]!.value);
                         } else if (
                             value.callee.kind === "intrinsic" &&
                             value.callee.receiver &&
@@ -1294,6 +1436,46 @@ export function checkNativeUses(context: NativeUsesContext): NativeUsesResult {
                                 );
                         } else if (
                             value.callee.kind === "intrinsic" &&
+                            (value.callee.name === "Promise.prototype.then" ||
+                                value.callee.name ===
+                                    "Promise.prototype.catch" ||
+                                value.callee.name ===
+                                    "Promise.prototype.finally") &&
+                            value.arguments.every((arg) => !arg.spread)
+                        ) {
+                            const maxParams =
+                                value.callee.name ===
+                                "Promise.prototype.finally"
+                                    ? 0
+                                    : 1;
+                            const maxArgs =
+                                value.callee.name === "Promise.prototype.then"
+                                    ? 2
+                                    : 1;
+                            if (value.arguments.length <= maxArgs) {
+                                for (const arg of value.arguments) {
+                                    const fnHolders = holds(arg.value).filter(
+                                        isFunction,
+                                    );
+                                    if (fnHolders.length === 0) continue;
+                                    use(
+                                        arg.value,
+                                        (native) =>
+                                            isFunction(native) &&
+                                            native.parameters.length <=
+                                                maxParams &&
+                                            native.parameters.every(
+                                                (p) =>
+                                                    !p.rest &&
+                                                    holds(p.local).length === 0,
+                                            ),
+                                    );
+                                    for (const cb of fnHolders)
+                                        promiseReturningCallbacks.add(cb);
+                                }
+                            }
+                        } else if (
+                            value.callee.kind === "intrinsic" &&
                             (value.callee.name ===
                                 "EventTarget.prototype.addEventListener" ||
                                 value.callee.name === "addEventListener" ||
@@ -1347,16 +1529,21 @@ export function checkNativeUses(context: NativeUsesContext): NativeUsesResult {
                             const supportedEvent =
                                 eventName !== undefined &&
                                 (value.callee.name === "addEventListener"
-                                    ? windowListenerFamily(eventName) !==
-                                          undefined ||
-                                      eventName === "error" ||
-                                      eventName === "unhandledrejection"
+                                    ? (windowListenerFamily(eventName) !==
+                                          undefined &&
+                                          windowListenerFamily(eventName) !==
+                                              "custom") ||
+                                      ((eventName === "error" ||
+                                          eventName === "unhandledrejection") &&
+                                          value.arguments.length === 2)
                                     : value.callee.name ===
                                         "document.addEventListener"
                                       ? eventName === "visibilitychange" ||
                                         eventName === "pointerlockchange" ||
-                                        windowListenerFamily(eventName) !==
-                                            undefined
+                                        (windowListenerFamily(eventName) !==
+                                            undefined &&
+                                            windowListenerFamily(eventName) !==
+                                                "custom")
                                       : hasDomTarget &&
                                         domListenerFamily(eventName) !==
                                             undefined &&
@@ -1464,20 +1651,25 @@ export function checkNativeUses(context: NativeUsesContext): NativeUsesResult {
                                             use(argument.value, isArraySite);
                                     }
                             }
+                            const singleReceiver = singleActiveRoot(
+                                value.callee.receiver,
+                            );
                             use(
                                 value.callee.receiver,
                                 (native) =>
-                                    nativeMethod(name)(native) ||
-                                    (isMapSite(native) &&
-                                        (native.weak
-                                            ? nativeWeakMapMethod(name)
-                                            : nativeMapMethod(name))),
+                                    singleReceiver &&
+                                    (nativeMethod(name)(native) ||
+                                        (isMapSite(native) &&
+                                            (native.weak
+                                                ? nativeWeakMapMethod(name)
+                                                : nativeMapMethod(name)))),
                             );
                             // What a native class's method, a native map, or
                             // a closed-set interface method takes stays native
                             // while they do.
                             const receivers = holds(value.callee.receiver);
                             const nativeClassReceivers =
+                                singleReceiver &&
                                 receivers.length > 0 &&
                                 receivers.every(
                                     (each) =>
@@ -1486,29 +1678,74 @@ export function checkNativeUses(context: NativeUsesContext): NativeUsesResult {
                                             undefined &&
                                         plain(each.class.methods.get(name)!),
                                 );
+                            const fieldFunctions = singleReceiver
+                                ? receivers.map((each) =>
+                                      isLayout(each)
+                                          ? nativeFieldFunctions(each, name)
+                                          : undefined,
+                                  )
+                                : [];
+                            const nativeFieldCallFns =
+                                fieldFunctions.length > 0 &&
+                                fieldFunctions.every(
+                                    (each): each is readonly IrFunction[] =>
+                                        each !== undefined,
+                                )
+                                    ? fieldFunctions.flat()
+                                    : undefined;
+                            const hasSpread = value.arguments.some(
+                                (a) => a.spread,
+                            );
+                            const nativeFieldTupleSpread =
+                                nativeFieldCallFns !== undefined &&
+                                nativeFieldCallFns.length === 1 &&
+                                hasSpread &&
+                                value.arguments.every(
+                                    (a) =>
+                                        !a.spread ||
+                                        (fixedTupleElements(
+                                            checker,
+                                            a.value.type,
+                                        )?.length ?? 0) > 0,
+                                );
+                            if (nativeFieldCallFns) {
+                                closureValueCalls.push([
+                                    value,
+                                    nativeFieldCallFns,
+                                ]);
+                                if (hasSpread && !nativeFieldTupleSpread)
+                                    for (const calleeFn of nativeFieldCallFns)
+                                        escape(
+                                            calleeFn,
+                                            `called with a spread argument at ${site(value.node)}`,
+                                        );
+                            }
                             if (
                                 closedMethodCalls.has(value) ||
                                 (receivers.length > 0 &&
                                     (receivers.every(isMapSite) ||
-                                        nativeClassReceivers))
+                                        nativeClassReceivers ||
+                                        nativeFieldCallFns !== undefined))
                             )
                                 value.arguments.forEach((argument) => {
                                     if (!argument.spread) use(argument.value);
                                     else if (
-                                        nativeClassReceivers &&
+                                        (nativeClassReceivers ||
+                                            nativeFieldTupleSpread) &&
                                         (fixedTupleElements(
                                             checker,
                                             argument.value.type,
                                         )?.length ?? 0) > 0
                                     ) {
                                         use(argument.value, isArraySite);
-                                        const sole =
-                                            receivers.length === 1 &&
-                                            isLayout(receivers[0]!)
-                                                ? receivers[0].class?.methods.get(
-                                                      name,
-                                                  )
-                                                : undefined;
+                                        const sole = nativeFieldTupleSpread
+                                            ? nativeFieldCallFns[0]
+                                            : receivers.length === 1 &&
+                                                isLayout(receivers[0]!)
+                                              ? receivers[0].class?.methods.get(
+                                                    name,
+                                                )
+                                              : undefined;
                                         tupleSpreadCalls.push([
                                             value,
                                             argument.value,
@@ -1550,6 +1787,38 @@ export function checkNativeUses(context: NativeUsesContext): NativeUsesResult {
                                 breakTuple(source);
                             }
                         } else if (
+                            value.name === "Map" &&
+                            value.arguments.length === 1 &&
+                            !value.arguments[0]!.spread
+                        ) {
+                            const outer = unview(value.arguments[0]!.value);
+                            const pairs = mapEntryPairs(outer);
+                            if (pairs && outer.kind === "array") {
+                                use(value.arguments[0]!.value, isArraySite);
+                                for (const entry of outer.elements)
+                                    use(entry.value, isArraySite);
+                                for (const [k, v] of pairs) {
+                                    use(k);
+                                    use(v);
+                                }
+                            }
+                        } else if (
+                            value.name === "Promise" &&
+                            value.arguments.length === 1 &&
+                            !value.arguments[0]!.spread
+                        ) {
+                            use(
+                                value.arguments[0]!.value,
+                                (native) =>
+                                    isFunction(native) &&
+                                    native.parameters.length <= 2 &&
+                                    native.parameters.every(
+                                        (p) =>
+                                            !p.rest &&
+                                            holds(p.local).length === 0,
+                                    ),
+                            );
+                        } else if (
                             typedArrayClassElementCpp(value.name) &&
                             value.arguments.length === 1 &&
                             !value.arguments[0]!.spread
@@ -1578,9 +1847,7 @@ export function checkNativeUses(context: NativeUsesContext): NativeUsesResult {
                                 ) {
                                     use(argument.value, isArraySite);
                                     tupleSpreadCalls.push([
-                                        value as unknown as IrExpression & {
-                                            kind: "call";
-                                        },
+                                        value,
                                         argument.value,
                                         value.class.construct,
                                     ]);
@@ -1610,18 +1877,43 @@ export function checkNativeUses(context: NativeUsesContext): NativeUsesResult {
                         value.fields.forEach((each) => use(each));
                         return;
                     // A spread copies a native literal's fields where
-                    // each of its literals has every one from the start.
-                    case "object-members":
-                        for (const member of value.members)
-                            if (member.kind === "field") use(member.value);
-                            else if (member.kind === "spread")
+                    // each of its literals has every one from the start,
+                    // looking through conditional/logical spread wrappers.
+                    case "object-members": {
+                        const useSpread = (expr: IrExpression): void => {
+                            const raw = unview(expr);
+                            const wrapper =
+                                raw.kind === "conditional" ||
+                                (raw.kind === "logical" &&
+                                    (raw.operator === "&&" ||
+                                        raw.operator === "??"));
+                            if (!wrapper && !isNoOpSpreadSource(raw)) {
                                 use(
-                                    member.value,
+                                    expr,
                                     (native) =>
                                         fixedFields(native) ||
                                         unsetSkipped(native, value),
                                 );
+                                return;
+                            }
+                            use(expr);
+                            if (raw !== expr) use(raw);
+                            if (raw.kind === "conditional") {
+                                use(raw.test);
+                                useSpread(raw.then);
+                                useSpread(raw.otherwise);
+                            } else if (raw.kind === "logical") {
+                                if (raw.operator === "&&") use(raw.left);
+                                else useSpread(raw.left);
+                                useSpread(raw.right);
+                            }
+                        };
+                        for (const member of value.members)
+                            if (member.kind === "field") use(member.value);
+                            else if (member.kind === "spread")
+                                useSpread(member.value);
                         return;
+                    }
                     case "binary":
                         if (
                             ["===", "!==", "==", "!="].includes(value.operator)
@@ -1797,8 +2089,12 @@ export function checkNativeUses(context: NativeUsesContext): NativeUsesResult {
         setQueries,
         boxedValueSources,
         tupleSpreadCalls,
+        closureValueCalls,
+        promiseReturningCallbacks,
         indexedRecords,
         notTuples,
         lengthReads,
+        frozenTargets,
+        mutatedAllocations,
     };
 }

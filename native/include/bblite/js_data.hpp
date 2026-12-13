@@ -6871,6 +6871,12 @@ struct MathOperand {
     double number;
 };
 
+/** Over two operands, with no argument list to build. */
+template <bool Maximum>
+[[nodiscard]] inline double math_extreme(MathOperand left, MathOperand right) {
+    return math_extreme_step<Maximum>(left.number, right.number);
+}
+
 /**
  * Over a call's own argument list, at JavaScript's width. The braced list
  * evaluates its operands left to right, as JavaScript's argument list does.

@@ -99,8 +99,12 @@ export function placeRepresentation(
     // admitting both is an optional of an optional: none undefined, an
     // inner none null.
     if (native.kind === "struct")
-        return absent === "both"
-            ? { kind: "optional", value: native, absent: "undefined" }
+        return absent === "both" || native.absent !== absent
+            ? {
+                  kind: "optional",
+                  value: native,
+                  absent: absent === "both" ? "undefined" : absent,
+              }
             : native;
     return absent === "both"
         ? {
@@ -450,6 +454,37 @@ export function createRepresentationResolver(
         return result;
     };
 
+    const voidReturnOnlyCache = new WeakMap<IrFunction, boolean>();
+    const functionReturnsVoidOnly = (fn: IrFunction): boolean => {
+        const cached = voidReturnOnlyCache.get(fn);
+        if (cached !== undefined) return cached;
+        let voidOnly =
+            !fn.async &&
+            !fn.generator &&
+            !tested.has(fn) &&
+            (fn.returnType.flags &
+                (ts.TypeFlags.Void | ts.TypeFlags.Undefined)) !==
+                0;
+        if (voidOnly) {
+            walkFunction(
+                fn,
+                () => {},
+                (statement) => {
+                    if (
+                        statement.kind === "return" &&
+                        statement.value !== undefined
+                    ) {
+                        const r = unview(statement.value);
+                        if (!(r.kind === "constant" && r.value === undefined))
+                            voidOnly = false;
+                    }
+                },
+            );
+        }
+        voidReturnOnlyCache.set(fn, voidOnly);
+        return voidOnly;
+    };
+
     const computeRepresentation = (value: IrStored): IrRepresentation => {
         if ("body" in value) {
             const result = representationOf(
@@ -469,18 +504,23 @@ export function createRepresentationResolver(
                 // A result that may be an unchecked undefined is never
                 // unboxed; an allocation it returns may be native. A
                 // predicate callback's (`testedValues`) is a truth value.
+                // A synchronous non-generator function with only empty /
+                // undefined returns and void/undefined return type emits `void`.
                 result: tested.has(value)
                     ? { kind: "boolean" }
-                    : (!value.async &&
-                          !value.generator &&
-                          nativeRepresentation(
-                              storedNode(value),
-                              value.returnType,
-                          )) ||
-                      ((unboxed(result) && returnsUnchecked(value)) ||
-                      (result.kind === "handle" && returnsDynamicHandle(value))
-                          ? { kind: "dynamic" }
-                          : result),
+                    : functionReturnsVoidOnly(value)
+                      ? { kind: "void" }
+                      : (!value.async &&
+                            !value.generator &&
+                            nativeRepresentation(
+                                storedNode(value),
+                                value.returnType,
+                            )) ||
+                        ((unboxed(result) && returnsUnchecked(value)) ||
+                        (result.kind === "handle" &&
+                            returnsDynamicHandle(value))
+                            ? { kind: "dynamic" }
+                            : result),
                 absent: "none",
             };
         }
@@ -615,36 +655,90 @@ export function createRepresentationResolver(
                 ? producedLocals.get(value.local)
                 : produces(value),
         );
-        // A handle local given other engine objects, or a field given a
-        // value held dynamic, is read as it is held. A number read whose
-        // consumer takes undefined as NaN is held as a number, its
-        // undefined NaN (`IrStorage.lenient`).
-        const owner =
-            value.kind === "property" ? unview(value.object) : undefined;
-        const ownerIsEngine =
-            value.kind === "property" &&
-            (["handle", "resource"].includes(
-                representation(value.object).kind,
-            ) ||
-                (!(owner?.kind === "local" && unchecked.has(owner.local)) &&
+        // A handle local given other engine objects, a field given a value held
+        // dynamic, or a handle expression whose runtime path may yield null or
+        // undefined (`arr[i]`, `arr[i] ?? null`, `arr[i]?.prop`, `cond ? el : null`)
+        // is held dynamically so unboxing never throws on the absent branch. A
+        // number read whose consumer takes undefined as NaN is held as a number,
+        // its undefined NaN (`IrStorage.lenient`).
+        return (unboxed(checked) &&
+            mayBeUnchecked(value) &&
+            !(checked.kind === "number" && lenient(value))) ||
+            (checked.kind === "handle" &&
+                checked.absent === "none" &&
+                handleMayBeAbsent(value))
+            ? { kind: "dynamic" }
+            : checked;
+    };
+
+    /**
+     * Whether an expression produces an explicit null/undefined branch
+     * (`null`/`undefined` constant, optional chain, optional/dynamic-handle
+     * call, or logical/conditional selecting one) even when TypeScript without
+     * `noUncheckedIndexedAccess` types the expression as a non-nullable handle.
+     */
+    const isNullishHandleFallback = (value: IrExpression): boolean => {
+        switch (value.kind) {
+            case "constant":
+                return value.value === null || value.value === undefined;
+            case "optional-chain":
+                return true;
+            case "call":
+                return (
+                    value.optional ||
+                    (value.callee.kind === "function" &&
+                        returnsDynamicHandle(value.callee.function))
+                );
+            case "logical":
+                return value.operator === "&&"
+                    ? isNullishHandleFallback(value.left) ||
+                          isNullishHandleFallback(value.right)
+                    : isNullishHandleFallback(value.right);
+            case "conditional":
+                return (
+                    isNullishHandleFallback(value.then) ||
+                    isNullishHandleFallback(value.otherwise)
+                );
+            case "assign":
+                return (
+                    value.operator === undefined &&
+                    isNullishHandleFallback(value.value)
+                );
+            case "sequence": {
+                const last = value.expressions.at(-1);
+                return last !== undefined && isNullishHandleFallback(last);
+            }
+            default:
+                return false;
+        }
+    };
+
+    /**
+     * Whether an expression whose checked type names a non-nullable engine
+     * handle may nonetheless evaluate to null, undefined, or a dynamic value at
+     * runtime (unchecked element read, unchecked local/field, optional chain,
+     * or `arr[i] ?? null`).
+     */
+    const handleMayBeAbsent = (value: IrExpression): boolean => {
+        if (value.kind === "local") return unchecked.has(value.local);
+        if (value.kind === "element") return mayBeUnchecked(value);
+        if (value.kind === "property") {
+            const owner = unview(value.object);
+            const ownerIsEngine =
+                ["handle", "resource"].includes(
+                    representation(value.object).kind,
+                ) ||
+                (!(owner.kind === "local" && unchecked.has(owner.local)) &&
                     ["handle", "resource"].includes(
                         representationOf(
                             checker,
                             value.object.type,
                             bakedVideos,
                         ).kind,
-                    )));
-        return (unboxed(checked) &&
-            mayBeUnchecked(value) &&
-            !(checked.kind === "number" && lenient(value))) ||
-            (checked.kind === "handle" &&
-                ((value.kind === "local" && unchecked.has(value.local)) ||
-                    (value.kind === "element" && mayBeUnchecked(value)) ||
-                    (value.kind === "property" &&
-                        uncheckedFields.has(value.name) &&
-                        !ownerIsEngine)))
-            ? { kind: "dynamic" }
-            : checked;
+                    ));
+            return uncheckedFields.has(value.name) && !ownerIsEngine;
+        }
+        return isNullishHandleFallback(value);
     };
 
     /**
@@ -1073,7 +1167,9 @@ export function createRepresentationResolver(
                                 unview(value).kind,
                             ) ||
                             (unview(value).kind === "element" &&
-                                mayBeUnchecked(value))
+                                mayBeUnchecked(value)) ||
+                            (held.absent === "none" &&
+                                isNullishHandleFallback(value))
                           : // A primitive that may be undefined holds an
                             // unchecked undefined as none.
                             !(

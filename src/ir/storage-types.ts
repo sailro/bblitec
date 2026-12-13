@@ -64,10 +64,21 @@ export type Allocation =
     | JsonSite
     | PromiseSite;
 
-/** What a native array or map holds: one primitive kind, or one native group's values. */
+/** What a native array or map holds: one primitive kind, one native group's values, or a variant. */
 export type NativeElement =
     | { readonly kind: "held"; readonly representation: IrRepresentation }
-    | { readonly kind: "group"; readonly group: Allocation };
+    | { readonly kind: "group"; readonly group: Allocation }
+    | {
+          readonly kind: "variant";
+          readonly members: readonly (
+              | {
+                    readonly kind: "held";
+                    readonly representation: IrRepresentation;
+                }
+              | { readonly kind: "group"; readonly group: Allocation }
+          )[];
+          readonly absent: "none" | "null" | "undefined" | "both";
+      };
 
 /**
  * A native struct's field: a native group's value, a value held as its
@@ -115,6 +126,8 @@ export interface NativeGroups {
         IrExpression,
         readonly import("./model.js").IrClosedMethodTarget[]
     >;
+    /** Single-target closed method calls proven sealed (direct dispatch without MethodCache). */
+    readonly sealedMethodCalls: ReadonlySet<IrExpression>;
     /** Functions only invoked through closed-set method dispatch. */
     readonly closedMethodOnly: ReadonlySet<IrFunction>;
     /** Literal-field closure targets of closed-set method calls (need tagged closures). */
@@ -125,6 +138,15 @@ export interface NativeGroups {
     readonly promises: ReadonlyMap<PromiseSite, NativeElement>;
     /** Places holding a native tagged variant of multiple native kinds or native + primitives. */
     readonly variantPlaces: ReadonlySet<FlowNode>;
+    /** Multi-closure groups unified into typed `bbl::js::FunctionRef<R(Args...)>` signatures. */
+    readonly functionRefs: ReadonlyMap<
+        IrFunction,
+        {
+            readonly id: number;
+            readonly parameters: readonly NativeElement[];
+            readonly result: NativeElement;
+        }
+    >;
 }
 
 /** The `type` of a binary view site that is a DataView, not a typed array. */
@@ -303,6 +325,49 @@ export function calledFunction(value: IrExpression): IrFunction | undefined {
     return undefined;
 }
 
+/**
+ * Whether `expr` spreads no own properties in JavaScript (`{}`, `null`,
+ * `undefined`, booleans, numbers).
+ */
+export function isNoOpSpreadSource(expr: IrExpression): boolean {
+    const value = unview(expr);
+    if (value.kind === "object" && value.fields.length === 0) return true;
+    if (
+        value.kind === "constant" &&
+        (value.value === null ||
+            value.value === undefined ||
+            typeof value.value === "boolean" ||
+            typeof value.value === "number")
+    )
+        return true;
+    return false;
+}
+
+/**
+ * Unwraps conditional/logical object-spread expressions (`...(c ? a : b)`,
+ * `...(c && a)`, `...(a ?? b)`) into the concrete source expressions whose
+ * fields may actually be copied, omitting no-op branches (`{}`, `false`,
+ * `null`, `undefined`, numbers).
+ */
+export function spreadBranches(expr: IrExpression): readonly IrExpression[] {
+    const value = unview(expr);
+    if (isNoOpSpreadSource(value)) return [];
+    if (value.kind === "conditional") {
+        return [
+            ...spreadBranches(value.then),
+            ...spreadBranches(value.otherwise),
+        ];
+    }
+    if (value.kind === "logical" && value.operator === "&&") {
+        // Every falsy JS value spreads zero own properties.
+        return spreadBranches(value.right);
+    }
+    if (value.kind === "logical" && value.operator === "??") {
+        return [...spreadBranches(value.left), ...spreadBranches(value.right)];
+    }
+    return [expr];
+}
+
 /** A call's `Map.prototype` or `WeakMap.prototype` method name and receiver, where it may be one. */
 export function mapMethodCall(call: IrExpression & { kind: "call" }):
     | {
@@ -387,28 +452,64 @@ export function nativeWeakMapMethod(name: string): boolean {
     return NATIVE_MAP_INTRINSICS.has(`WeakMap.prototype.${name}`);
 }
 
+/** Whether `value` is a literal `{ length: n }` object used as `Array.from`'s first argument. */
+export function isLengthOnlyObject(
+    value: IrExpression | undefined,
+): value is IrExpression & { readonly kind: "object" } {
+    const read = value && unview(value);
+    return (
+        read?.kind === "object" &&
+        read.layout.fields.length === 1 &&
+        read.layout.fields[0]!.name === "length"
+    );
+}
+
+/**
+ * Extracts `[key, value]` pairs from a literal `[[k1, v1], [k2, v2], ...]`
+ * passed to `new Map(...)`, or undefined for any other expression.
+ */
+export function mapEntryPairs(
+    value: IrExpression | undefined,
+): readonly (readonly [IrExpression, IrExpression])[] | undefined {
+    const read = value && unview(value);
+    if (!read || read.kind !== "array") return undefined;
+    const pairs: (readonly [IrExpression, IrExpression])[] = [];
+    for (const entry of read.elements) {
+        if (entry.spread) return undefined;
+        const pair = unview(entry.value);
+        if (
+            pair.kind !== "array" ||
+            pair.elements.length !== 2 ||
+            pair.elements[0]!.spread ||
+            pair.elements[1]!.spread
+        )
+            return undefined;
+        pairs.push([pair.elements[0]!.value, pair.elements[1]!.value]);
+    }
+    return pairs;
+}
+
 /**
  * The function a native array operation calls directly with each element
- * (its index second): a closure the call creates, of at most two plain
- * parameters, passed to an array method, or to `Array.from({ length }, f)`.
+ * (its index second, or `(acc, element, index)` for `reduce`/`reduceRight`):
+ * a closure the call creates (or a plain module function), passed to an array
+ * method, `Set.prototype.forEach`, or `Array.from(source, f)`.
  */
 export function directCallback(
     call: IrExpression & { kind: "call" },
 ): IrFunction | undefined {
     const callee = call.callee;
     if (callee.kind !== "intrinsic") return undefined;
-    const lengthOnly = (value: IrExpression | undefined): boolean => {
-        const read = value && unview(value);
-        return (
-            read?.kind === "object" &&
-            read.layout.fields.length === 1 &&
-            read.layout.fields[0]!.name === "length"
-        );
-    };
+    const isReduce =
+        callee.receiver !== undefined &&
+        (callee.name === "Array.prototype.reduce" ||
+            callee.name === "Array.prototype.reduceRight");
+    if (isReduce && (call.arguments.length !== 2 || call.arguments[1]!.spread))
+        return undefined;
     const index =
         callee.name === "Array.from" &&
         call.arguments.length === 2 &&
-        lengthOnly(call.arguments[0]?.value)
+        !call.arguments[0]?.spread
             ? 1
             : callee.receiver &&
                 callee.name === "Set.prototype.forEach" &&
@@ -437,9 +538,10 @@ export function directCallback(
             ))
     )
         return undefined;
+    const maxParams = isReduce ? 3 : 2;
     return !fn.async &&
         !fn.generator &&
-        fn.parameters.length <= 2 &&
+        fn.parameters.length <= maxParams &&
         fn.parameters.every(
             (parameter) => !parameter.rest && !parameter.initializer,
         )

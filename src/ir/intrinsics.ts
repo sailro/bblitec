@@ -207,6 +207,13 @@ export type Held =
       }
     /** A native closure: the cells of the function `fn` numbers. */
     | { readonly kind: "closure"; readonly fn: number }
+    /** A typed function reference holding several closures of one unified signature (`bbl::js::FunctionRef<R(Args...)>`). */
+    | {
+          readonly kind: "function-ref";
+          readonly id: number;
+          readonly parameters: readonly Held[];
+          readonly result: Held;
+      }
     /** A native typed array of the C++ elements `elementType` names. */
     | { readonly kind: "typed"; readonly elementType: string }
     /** A native promise settling to `value` (`bbl::js::Promise<T>`). */
@@ -225,7 +232,7 @@ export interface NativeCallbackSpec {
         readonly name: string;
     }[];
     readonly args: readonly { readonly cpp: string; readonly held: Held }[];
-    readonly result?: "void" | "boolean";
+    readonly result?: "void" | "boolean" | "value";
 }
 
 export function heldHandle(handle: EngineObjectKind): Held {
@@ -264,6 +271,14 @@ export function heldOptional(absent: "null" | "undefined", value: Held): Held {
 
 export function heldClosure(fn: number): Held {
     return { kind: "closure", fn };
+}
+
+export function heldFunctionRef(
+    id: number,
+    parameters: readonly Held[],
+    result: Held,
+): Held {
+    return { kind: "function-ref", id, parameters, result };
 }
 
 export function heldTyped(elementType: string): Held {
@@ -331,6 +346,15 @@ export function heldEquals(left: Held, right: Held): boolean {
             );
         case "closure":
             return right.kind === "closure" && left.fn === right.fn;
+        case "function-ref":
+            return (
+                right.kind === "function-ref" &&
+                left.parameters.length === right.parameters.length &&
+                heldEquals(left.result, right.result) &&
+                left.parameters.every((param, index) =>
+                    heldEquals(param, right.parameters[index]!),
+                )
+            );
         case "typed":
             return (
                 right.kind === "typed" && left.elementType === right.elementType
@@ -373,6 +397,8 @@ export function formatHeld(kind: Held): string {
             return `optional:${kind.absent}:${formatHeld(kind.value)}`;
         case "closure":
             return `closure:${kind.fn}`;
+        case "function-ref":
+            return `function-ref:${kind.id}(${kind.parameters.map(formatHeld).join(", ")})->${formatHeld(kind.result)}`;
         case "typed":
             return `typed:${kind.elementType}`;
         case "promise":
@@ -461,6 +487,19 @@ export function typedOf(kind: Held): string | undefined {
 export function closureOf(kind: Held): number | undefined {
     return typeof kind === "object" && kind.kind === "closure"
         ? kind.fn
+        : undefined;
+}
+
+/** The typed function reference descriptor, if `kind` is one. */
+export function functionRefOf(kind: Held):
+    | {
+          readonly id: number;
+          readonly parameters: readonly Held[];
+          readonly result: Held;
+      }
+    | undefined {
+    return typeof kind === "object" && kind.kind === "function-ref"
+        ? kind
         : undefined;
 }
 
@@ -558,6 +597,8 @@ export interface IntrinsicSpelling {
     array(operands: readonly IntrinsicOperand[]): string;
     /** The operand held as `held`: boxed or unboxed; refuses another conversion. */
     convert(operand: IntrinsicOperand, held: Held): string;
+    /** The C++ type spelling for `held`. */
+    cppType(held: Held): string;
     /** The operand's ToString. */
     string(operand: IntrinsicOperand): string;
     /** The operand's ToNumber, as a library operation reads a number argument. */
@@ -766,11 +807,17 @@ const NATIVE_ARRAY_CALLBACKS = [
     ["find", undefined],
     ["filter", undefined],
     ["map", undefined],
+    ["flatMap", undefined],
     ["sort", undefined],
 ] as const;
 
-/** The index of the callback a native array method calls with each element (`NATIVE_ARRAY_CALLBACKS`), where it takes one. */
+/** The index of the callback a native array method calls with each element (`NATIVE_ARRAY_CALLBACKS` or `reduce`/`reduceRight`), where it takes one. */
 export function nativeArrayCallbackIndex(name: string): number | undefined {
+    if (
+        name === "Array.prototype.reduce" ||
+        name === "Array.prototype.reduceRight"
+    )
+        return 0;
     return NATIVE_ARRAY_CALLBACKS.some(
         ([method]) => `Array.prototype.${method}` === name,
     )
@@ -820,7 +867,8 @@ export const NATIVE_ARRAY_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
                 element !== "number" &&
                 element !== "string" &&
                 element !== "boolean" &&
-                element !== "json"
+                element !== "json" &&
+                !isPrimitiveVariant(element)
             )
                 spelling.refuse(
                     "join over a native array of objects is not spelled yet.",
@@ -851,6 +899,100 @@ export const NATIVE_ARRAY_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
             };
         },
     ],
+    [
+        "Array.prototype.shift",
+        (call, spelling) => {
+            plainArguments(call, spelling, 0, 0);
+            const element = nativeElements(call, spelling);
+            const result = call.result;
+            const optional = result ? optionalOf(result) : undefined;
+            if (optional && heldEquals(optional.value, element))
+                return {
+                    cpp: `bbl::ir::native_shift_optional(${call.receiver!.cpp})`,
+                    held: result!,
+                };
+            return {
+                cpp: `bbl::ir::native_shift(${call.receiver!.cpp})`,
+                held: element,
+            };
+        },
+    ],
+    [
+        "Array.prototype.unshift",
+        (call, spelling) => {
+            const element = nativeElements(call, spelling);
+            if (call.arguments.some((item) => item.spread)) {
+                return {
+                    cpp: `[&]() { auto&& values = ${call.receiver!.cpp}; std::remove_cvref_t<decltype(values)> prefix; ${call.arguments
+                        .map((item) =>
+                            item.spread
+                                ? `bbl::js::array_append(prefix, ${spelling.convert(item, call.receiver!.held)});`
+                                : `prefix.push_back(${spelling.convert(item, element)});`,
+                        )
+                        .join(
+                            " ",
+                        )} values.insert(values.begin(), prefix.begin(), prefix.end()); return static_cast<double>(values.size()); }()`,
+                    held: "number",
+                };
+            }
+            const items = plainArguments(call, spelling, 0, Infinity);
+            return {
+                cpp: `bbl::ir::native_unshift(${[call.receiver!.cpp, ...items.map((item) => spelling.convert(item, element))].join(", ")})`,
+                held: "number",
+            };
+        },
+    ],
+    [
+        "Array.prototype.reverse",
+        (call, spelling) => {
+            plainArguments(call, spelling, 0, 0);
+            return {
+                cpp: `bbl::ir::native_reverse(${call.receiver!.cpp})`,
+                held: call.receiver!.held,
+            };
+        },
+    ],
+    [
+        "Array.prototype.concat",
+        (call, spelling) => {
+            const items = plainArguments(call, spelling, 0, Infinity);
+            const recvElem = nativeElements(call, spelling);
+            const outHeld = call.result ?? call.receiver!.held;
+            const outElem = elementsOf(outHeld) ?? recvElem;
+            const initOut = heldEquals(outHeld, call.receiver!.held)
+                ? `auto out = bbl::ir::native_slice(${call.receiver!.cpp});`
+                : `${spelling.cppType(outHeld)} out; { const auto& src = ${call.receiver!.cpp}; out.reserve(src.size()); for (const auto& item : src) out.push_back(${spelling.convert({ cpp: "item", held: recvElem, spread: false, constant: undefined }, outElem)}); }`;
+            return {
+                cpp: `[&]() { ${initOut} ${items
+                    .map((item) => {
+                        const argElem = elementsOf(item.held);
+                        if (argElem !== undefined)
+                            return heldEquals(argElem, outElem)
+                                ? `bbl::js::array_append(out, ${item.cpp});`
+                                : `{ const auto& src = ${item.cpp}; for (const auto& elem : src) out.push_back(${spelling.convert({ cpp: "elem", held: argElem, spread: false, constant: undefined }, outElem)}); }`;
+                        return `out.push_back(${spelling.convert(item, outElem)});`;
+                    })
+                    .join(" ")} return out; }()`,
+                held: outHeld,
+            };
+        },
+    ],
+    ...(["reduce", "reduceRight"] as const).map((method): [string, Speller] => [
+        `Array.prototype.${method}`,
+        (call, spelling) => {
+            const [callback, initial] = plainArguments(call, spelling, 2, 2);
+            const accHeld =
+                call.result && call.result !== "void"
+                    ? call.result
+                    : initial!.held;
+            const helper =
+                method === "reduce" ? "native_reduce" : "native_reduce_right";
+            return {
+                cpp: `bbl::ir::${helper}(${call.receiver!.cpp}, ${callback!.cpp}, ${spelling.convert(initial!, accHeld)})`,
+                held: accHeld,
+            };
+        },
+    ]),
     [
         "Array.prototype.splice",
         (call, spelling) => {
@@ -952,10 +1094,10 @@ export const NATIVE_ARRAY_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
                 cpp,
                 held:
                     result ??
-                    (method === "map"
+                    (method === "map" || method === "flatMap"
                         ? (call.result ??
                           spelling.refuse(
-                              "A native map's result is not native.",
+                              `A native ${method}'s result is not native.`,
                           ))
                         : method === "find"
                           ? nativeElements(call, spelling)
@@ -1428,6 +1570,12 @@ function mathRows(): [string, Speller][] {
                 spelling.refuse(
                     `Math.${member} takes ${describeMathArity(row)}.`,
                 );
+            if ((member === "max" || member === "min") && values.length === 2) {
+                return {
+                    cpp: `bbl::js::math_extreme<${member === "max"}>(${spelling.number(values[0]!)}, ${spelling.number(values[1]!)})`,
+                    held: "number",
+                };
+            }
             const statics = values.map((argument) =>
                 typeof argument.constant?.value === "number"
                     ? argument.constant.value
@@ -5173,8 +5321,59 @@ function promiseRows(): [string, Speller][] {
                 held: "number",
             };
         };
+    // A native callback's shape as each promise operation calls it; a
+    // handler held dynamically goes through the dynamic helper.
+    const VALUE_PARAMETER = "const bbl::ir::Value&";
+    const EXECUTOR_SPEC: NativeCallbackSpec = {
+        params: [
+            { type: VALUE_PARAMETER, name: "resolve" },
+            { type: VALUE_PARAMETER, name: "reject" },
+        ],
+        args: [
+            { cpp: "resolve", held: "value" },
+            { cpp: "reject", held: "value" },
+        ],
+        result: "void",
+    };
+    const REACTION_SPEC: NativeCallbackSpec = {
+        params: [{ type: VALUE_PARAMETER, name: "arg0" }],
+        args: [{ cpp: "arg0", held: "value" }],
+        result: "value",
+    };
+    const dynamicConstruct = dynamicFunction(
+        "construct_promise",
+        1,
+        1,
+        "value",
+    );
+    const dynamicThen = dynamicFunction("promise_then", 0, 2, "value", "value");
+    const dynamicCatch = dynamicFunction(
+        "promise_catch",
+        0,
+        1,
+        "value",
+        "value",
+    );
+    const dynamicFinally = dynamicFunction(
+        "promise_finally",
+        0,
+        1,
+        "value",
+        "value",
+    );
     return [
-        ["Promise", dynamicFunction("construct_promise", 1, 1, "value")],
+        [
+            "Promise",
+            (call, spelling) => {
+                const [executor] = plainArguments(call, spelling, 1, 1);
+                return executor?.nativeCallback
+                    ? {
+                          cpp: `bbl::ir::native_construct_promise(${executor.nativeCallback(EXECUTOR_SPEC)})`,
+                          held: "value",
+                      }
+                    : dynamicConstruct(call, spelling);
+            },
+        ],
         ["Promise.resolve", dynamicFunction("promise_resolve", 0, 1, "value")],
         ["Promise.reject", dynamicFunction("promise_reject", 0, 1, "value")],
         ["Promise.all", dynamicFunction("promise_all", 1, 1, "value")],
@@ -5185,15 +5384,45 @@ function promiseRows(): [string, Speller][] {
         ["Promise.race", dynamicFunction("promise_race", 1, 1, "value")],
         [
             "Promise.prototype.then",
-            dynamicFunction("promise_then", 0, 2, "value", "value"),
+            (call, spelling) => {
+                const handlers = plainArguments(call, spelling, 0, 2);
+                if (!handlers.some((handler) => handler.nativeCallback))
+                    return dynamicThen(call, spelling);
+                const [onFulfilled = "nullptr", onRejected = "nullptr"] =
+                    handlers.map(
+                        (handler) =>
+                            handler.nativeCallback?.(REACTION_SPEC) ??
+                            spelling.convert(handler, "value"),
+                    );
+                return {
+                    cpp: `bbl::ir::native_promise_then(${receiver(call, spelling, "value")}, ${onFulfilled}, ${onRejected})`,
+                    held: "value",
+                };
+            },
         ],
         [
             "Promise.prototype.catch",
-            dynamicFunction("promise_catch", 0, 1, "value", "value"),
+            (call, spelling) => {
+                const [rejected] = plainArguments(call, spelling, 0, 1);
+                return rejected?.nativeCallback
+                    ? {
+                          cpp: `bbl::ir::native_promise_catch(${receiver(call, spelling, "value")}, ${rejected.nativeCallback(REACTION_SPEC)})`,
+                          held: "value",
+                      }
+                    : dynamicCatch(call, spelling);
+            },
         ],
         [
             "Promise.prototype.finally",
-            dynamicFunction("promise_finally", 0, 1, "value", "value"),
+            (call, spelling) => {
+                const [callback] = plainArguments(call, spelling, 0, 1);
+                return callback?.nativeCallback
+                    ? {
+                          cpp: `bbl::ir::native_promise_finally(${receiver(call, spelling, "value")}, ${callback.nativeCallback({ params: [], args: [], result: "value" })})`,
+                          held: "value",
+                      }
+                    : dynamicFinally(call, spelling);
+            },
         ],
         // The schedulers and their cancels, by the names schedulers.ts owns.
         ...[...SCHEDULERS].flatMap(([name, kind]): [string, Speller][] =>

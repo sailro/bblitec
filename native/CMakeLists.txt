@@ -919,42 +919,71 @@ else()
     target_compile_options(bblite_core INTERFACE -Wall -Wextra -Wpedantic -Werror -Wundef)
 endif()
 
+option(
+    BBLITE_MINSIZE_LTO
+    "Enable link-time optimization in BBLITE_MINSIZE builds"
+    ON
+)
 if(BBLITE_MINSIZE)
+    # The link-time optimization switches of each toolchain, empty when
+    # BBLITE_MINSIZE_LTO is off.
+    set(BBLITE_LTO_COMPILE "")
+    set(BBLITE_LTO_LINK "")
     if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
         if(MSVC)
             # clang-cl needs LLVM LTO rather than MSVC's /GL. Keep the
             # Microsoft ABI and COFF section switches so the same static
             # dependencies remain link-compatible.
-            target_compile_options(bblite_core INTERFACE /clang:-Oz /clang:-flto /Gy /Gw /Zc:inline
+            if(BBLITE_MINSIZE_LTO)
+                set(BBLITE_LTO_COMPILE /clang:-flto)
+                set(BBLITE_LTO_LINK /LTCG)
+            endif()
+            target_compile_options(
+                bblite_core INTERFACE /clang:-Oz ${BBLITE_LTO_COMPILE} /Gy /Gw /Zc:inline
             )
             target_link_options(
                 bblite_native
-                PRIVATE /LTCG /OPT:REF /OPT:ICF /INCREMENTAL:NO /MAP
+                PRIVATE ${BBLITE_LTO_LINK} /OPT:REF /OPT:ICF /INCREMENTAL:NO /MAP
             )
-        elseif(APPLE)
-            target_compile_options(bblite_core INTERFACE -Oz -flto)
-            target_link_options(bblite_native PRIVATE -flto -Wl,-dead_strip)
         else()
-            find_program(BBLITE_LLD NAMES ld.lld REQUIRED)
-            target_compile_options(bblite_core INTERFACE -Oz -flto -ffunction-sections
-                -fdata-sections
-            )
-            target_link_options(
-                bblite_native PRIVATE -flto "-fuse-ld=${BBLITE_LLD}" -Wl,--gc-sections
-            )
+            if(BBLITE_MINSIZE_LTO)
+                set(BBLITE_LTO_COMPILE -flto)
+                set(BBLITE_LTO_LINK -flto)
+            endif()
+            if(APPLE)
+                target_compile_options(bblite_core INTERFACE -Oz ${BBLITE_LTO_COMPILE})
+                target_link_options(bblite_native PRIVATE ${BBLITE_LTO_LINK} -Wl,-dead_strip)
+            else()
+                find_program(BBLITE_LLD NAMES ld.lld REQUIRED)
+                target_compile_options(
+                    bblite_core INTERFACE -Oz ${BBLITE_LTO_COMPILE} -ffunction-sections
+                    -fdata-sections
+                )
+                target_link_options(
+                    bblite_native
+                    PRIVATE ${BBLITE_LTO_LINK} "-fuse-ld=${BBLITE_LLD}" -Wl,--gc-sections
+                )
+            endif()
         endif()
     elseif(MSVC)
         # The scene command uses Release for this opt-in shape. Remove its
         # superseded speed options so MSVC does not warn on every source.
         string(REPLACE "/O2" "" CMAKE_CXX_FLAGS_RELEASE "${CMAKE_CXX_FLAGS_RELEASE}")
         string(REPLACE "/Ob2" "" CMAKE_CXX_FLAGS_RELEASE "${CMAKE_CXX_FLAGS_RELEASE}")
-        target_compile_options(bblite_core INTERFACE /O1 /Ob1 /GL /Gw /Zc:inline
+        # Without /GL, /Gy keeps functions in their own sections for /OPT:REF.
+        set(BBLITE_LTO_COMPILE /Gy)
+        if(BBLITE_MINSIZE_LTO)
+            set(BBLITE_LTO_COMPILE /GL)
+            set(BBLITE_LTO_LINK /LTCG)
+        endif()
+        target_compile_options(
+            bblite_core INTERFACE /O1 /Ob1 ${BBLITE_LTO_COMPILE} /Gw /Zc:inline
         )
         # /MAP emits the linker map beside the executable for
         # tools/map-size-report.mjs attribution.
         target_link_options(
             bblite_native
-            PRIVATE /LTCG /OPT:REF /OPT:ICF /INCREMENTAL:NO /MAP
+            PRIVATE ${BBLITE_LTO_LINK} /OPT:REF /OPT:ICF /INCREMENTAL:NO /MAP
         )
     else()
         target_compile_options(bblite_core INTERFACE -Os -ffunction-sections -fdata-sections

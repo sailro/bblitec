@@ -41,7 +41,8 @@ inline std::size_t morph_weight_count(const MeshRecord& record) {
     return record.morph_storage_weights.empty() ? record.morph_weights.size()
                                                 : record.morph_storage_weights.size();
 }
-inline double morph_weight(const MeshRecord& record, double t) {
+template <typename Index>
+inline double morph_weight(const MeshRecord& record, Index t) {
     const auto slot = static_cast<std::size_t>(t);
     return static_cast<double>(record.morph_storage_weights.empty() ? record.morph_weights[slot]
                                                                      : record.morph_storage_weights[slot]);

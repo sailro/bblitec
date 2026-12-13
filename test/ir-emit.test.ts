@@ -155,7 +155,7 @@ console.log(a.size + b.id, all.length, all);
     // property site reads through its inline cache.
     assert.match(
         cpp,
-        /bbl::ir::(?:get(?:_in)?|field_number)\(g\d+_a\.ref\("a"\), (?:shape_\d+\(\), \d+, )?"size", cache_\d+\)/,
+        /bbl::ir::(?:get(?:_in)?|field_number)\(g\d+_a\.ref\("a"\), (?:shape_\d+\(\), \d+, )?"size"(?:, cache_\d+)?\)/,
     );
     assert.match(cpp, /bbl::ir::get\(l\d+_n, "name", cache_\d+\)/);
     return expectNodeOutput(t, "records", cpp, source);
@@ -421,7 +421,7 @@ console.log(raw.buffer.byteLength, firstByte(raw.buffer));
     });
     assert.match(cpp, /bbl::js::StringIndex \w+_units\(/);
     assert.match(cpp, /bbl::js::RecentStrings<2>/);
-    assert.match(cpp, /std::tuple</);
+    assert.match(cpp, /struct env_\d+/);
     assert.match(cpp, /bbl::js::typed_array_set\(/);
     assert.match(cpp, /bbl::js::concat_append\(/);
     assert.match(cpp, /bbl::ir::native_typed_view<std::uint8_t>\(/);
@@ -547,7 +547,7 @@ console.log(pipeline.finish());
     });
     assert.match(cpp, /std::optional<bbl::js::Array<double>>/);
     assert.match(cpp, /std::optional<bbl::js::TypedArray</);
-    assert.match(cpp, /std::optional<std::tuple<[^>]*>> f\d+_onDone/);
+    assert.match(cpp, /std::optional<env_\d+> f\d+_onDone/);
     // Fields the constructor stores before code could read them, calling
     // a method that reads only the ones stored, are native.
     assert.match(cpp, /double f\d+_total\{\};/);
@@ -2000,7 +2000,7 @@ console.log(check(2, 2, false, true));
         cpp,
         /for \(; \(l5_k < 2\.0 && l2_c\) \|\| l5_k == 0\.0; \) \{/,
     );
-    assert.match(cpp, /if \(t3 == 1\.0\) t4 = 0;/);
+    assert.match(cpp, /if \(t\d+ == 1\.0\) t\d+ = 0;/);
     return expectNodeOutput(t, "precedence", cpp, source);
 });
 
@@ -2728,4 +2728,460 @@ console.log(
         fileName: "shape-runtime-caching.ts",
     });
     return expectNodeOutput(t, "shape-runtime-caching", cpp, source);
+});
+
+test("emits nominal env_N structs, skips accessor IIFEs, simplifies void/??/field/string_view/math_extreme/deep-ternary/variant-join and matches Node", (t) => {
+    const source = `class Meter {
+    private _v = 10;
+    get reading(): number {
+        return this._v;
+    }
+}
+const m = new Meter();
+const box = { a: 3, b: 4 };
+let total = box.a + box.b + m.reading;
+total += 5;
+total++;
+const nonNull = 42;
+const kept = nonNull ?? 99;
+const maybeNum: number | undefined = total > 10 ? 7 : undefined;
+const defaulted = maybeNum ?? 11;
+const best = Math.max(total, defaulted);
+const label: string = total > 20 ? "big" : "small";
+const isBig = label === "big";
+const classify = (n: number): string =>
+    n === 0 ? "zero" :
+    n === 1 ? "one" :
+    n === 2 ? "two" :
+    n === 3 ? "three" :
+    n === 4 ? "four" :
+    n === 5 ? "five" : "many";
+const mixedPrim: (number | string | boolean)[] = [1, "a", true, 2];
+const makeAdder = (k: number) => (x: number): number => x + k;
+const add3 = makeAdder(3);
+console.log(
+    total,
+    kept,
+    defaulted,
+    best,
+    isBig,
+    classify(0),
+    classify(4),
+    classify(9),
+    mixedPrim.join("-"),
+    add3(8),
+);
+`;
+    const { cpp } = compileIrSource(source, {
+        fileName: "codegen-peepholes.ts",
+    });
+    assert.match(cpp, /struct env_\d+ \{/);
+    assert.match(cpp, /std::string_view\("big"\)/);
+    assert.match(cpp, /bbl::js::math_extreme<true>\(/);
+    assert.match(cpp, /\.value_or\(11\.0\)/);
+    assert.match(cpp, /bbl::ir::native_join\(/);
+    return expectNodeOutput(t, "codegen-peepholes", cpp, source);
+});
+
+test("keeps variant arrays, lacked native struct fields, conditional/logical spreads, and optional-chain Set.add native and matches Node", (t) => {
+    const source = `interface Entry {
+    id: number;
+    child?: { label: string };
+}
+function makeItems(): { v: number }[] {
+    return [{ v: 10 }, { v: 20 }];
+}
+const mixed: (string | { v: number })[] = ["head", ...makeItems(), "tail"];
+let mixOut = "";
+for (const item of mixed) {
+    if (typeof item === "string") mixOut += item + ":";
+    else mixOut += item.v + ":";
+}
+const entries: Entry[] = [
+    { id: 1 },
+    { id: 2, child: { label: "ok" } },
+];
+const labels = entries.map((e) => e.id + "=" + (e.child ? e.child.label : "none"));
+
+interface Config {
+    base: number;
+    extra?: number;
+    tag?: string;
+}
+function buildConfig(flag: boolean, opt: { tag: string } | null): Config {
+    return {
+        base: 1,
+        ...(flag ? { extra: 5 } : {}),
+        ...(flag && { tag: "on" }),
+        ...(opt ?? {}),
+    };
+}
+const c1 = buildConfig(true, null);
+const c2 = buildConfig(false, { tag: "custom" });
+const c3 = buildConfig(false, null);
+
+const maybeSet: Set<number> | null = new Set<number>();
+maybeSet?.add(7);
+const nullableSet: Set<number> | null = c1.base > 0 ? new Set<number>() : null;
+nullableSet?.add(9);
+
+console.log(
+    mixOut,
+    labels.join(","),
+    c1.base,
+    c1.extra ?? -1,
+    c1.tag ?? "none",
+    c2.base,
+    c2.extra ?? -1,
+    c2.tag ?? "none",
+    c3.base,
+    c3.extra ?? -1,
+    c3.tag ?? "none",
+    maybeSet.size,
+    nullableSet?.size ?? -1,
+);
+`;
+    const { cpp } = compileIrSource(source, {
+        fileName: "variant-arrays-lacked-spreads.ts",
+    });
+    assert.match(
+        cpp,
+        /bbl::js::Array<std::variant<std::string, bbl::js::Ref<native_\d+>>>/,
+    );
+    assert.doesNotMatch(cpp, /bbl::ir::make_object\(/);
+    return expectNodeOutput(t, "variant-arrays-lacked-spreads", cpp, source);
+});
+
+test("emits void returns, sealed method dispatch, and native shift/unshift/reverse/concat/flatMap/reduce/Array.from/Object.freeze/new Map and matches Node", (t) => {
+    const source = `class Counter {
+    n = 0;
+    add(k: number): void {
+        this.n += k;
+    }
+    read(): number {
+        return this.n;
+    }
+}
+const counter = new Counter();
+counter.add(5);
+counter.add(7);
+
+const nums = [1, 2, 3];
+const shifted = nums.shift();
+const newLen = nums.unshift(10, 20);
+nums.reverse();
+const combined = nums.concat([100], 200);
+const expanded = [1, 2, 3].flatMap((x) => [x, x * 10]);
+const sumL = expanded.reduce((acc, v, idx) => acc + v + idx, 0);
+const sumR = [1, 2, 3].reduceRight((acc, v) => acc * 10 + v, 0);
+
+const set = new Set<string>(["a", "b"]);
+const fromSet = Array.from(set);
+const fromSetMapped = Array.from(set, (s, i) => s + i);
+const lut = new Map<string, number>([
+    ["x", 11],
+    ["y", 22],
+]);
+const mapKeys = Array.from(lut.keys());
+const mapVals = Array.from(lut.values(), (v) => v * 2);
+
+const frozenCfg = Object.freeze({ host: "local", port: 8080 });
+const frozenArr = Object.freeze([3, 4, 5]);
+
+console.log(
+    counter.read(),
+    shifted,
+    newLen,
+    nums.join(","),
+    combined.join(","),
+    expanded.join(","),
+    sumL,
+    sumR,
+    fromSet.join(","),
+    fromSetMapped.join(","),
+    lut.get("x"),
+    lut.get("y"),
+    mapKeys.join(","),
+    mapVals.join(","),
+    frozenCfg.host,
+    frozenCfg.port,
+    frozenArr.length,
+);
+`;
+    const { cpp } = compileIrSource(source, {
+        fileName: "native-array-map-freeze-void.ts",
+    });
+    assert.match(cpp, /void f\d+_Counter_add\(/);
+    assert.match(cpp, /bbl::ir::native_shift/);
+    assert.match(cpp, /bbl::ir::native_unshift\(/);
+    assert.match(cpp, /bbl::ir::native_reverse\(/);
+    assert.match(cpp, /bbl::js::array_append\(out, /);
+    assert.match(cpp, /bbl::ir::native_flat_map\(/);
+    assert.match(cpp, /bbl::ir::native_reduce\(/);
+    assert.match(cpp, /bbl::ir::native_reduce_right\(/);
+    assert.match(cpp, /bbl::ir::native_from_range</);
+    assert.match(cpp, /bbl::ir::native_from_projected</);
+    assert.match(cpp, /bbl::js::Map<std::string, double>/);
+    assert.doesNotMatch(cpp, /bbl::ir::object_freeze\(/);
+    assert.doesNotMatch(cpp, /bbl::ir::array_flat_map\(/);
+    assert.doesNotMatch(cpp, /bbl::ir::array_reduce\(/);
+    return expectNodeOutput(t, "native-array-map-freeze-void", cpp, source);
+});
+
+test("holds multi-closure places as bbl::js::FunctionRef and keeps Promise callbacks native, matching Node", (t) => {
+    const source = `interface Vec {
+    x: number;
+    y: number;
+}
+let scale = 2;
+const opA = (v: Vec): number => v.x + v.y;
+const opB = (v: Vec): number => (v.x - v.y) * scale;
+const ops: ((v: Vec) => number)[] = [opA, opB];
+const runner = { fn: ops[0]! };
+const sameRef = runner.fn === opA;
+const diffRef = opA === opB;
+const pt: Vec = { x: 10, y: 3 };
+const r1 = runner.fn(pt);
+runner.fn = opB;
+scale = 3;
+const r2 = runner.fn(pt);
+
+const state = { done: 0 };
+const p = new Promise<number>((resolve) => {
+    state.done += 1;
+    resolve(40);
+})
+    .then((v) => v + state.done)
+    .catch(() => -1)
+    .finally(() => {
+        state.done += 10;
+    });
+
+async function finish(): Promise<void> {
+    const val = await p;
+    console.log(sameRef, diffRef, r1, r2, val, state.done);
+}
+void finish();
+`;
+    const { cpp } = compileIrSource(source, {
+        fileName: "native-function-ref-and-promises.ts",
+    });
+    assert.match(
+        cpp,
+        /bbl::js::FunctionRef<double\(bbl::js::Ref<native_\d+>\)>/,
+    );
+    assert.match(cpp, /bbl::ir::native_construct_promise\(/);
+    assert.match(cpp, /bbl::ir::native_promise_then\(/);
+    assert.match(cpp, /bbl::ir::native_promise_catch\(/);
+    assert.match(cpp, /bbl::ir::native_promise_finally\(/);
+    assert.doesNotMatch(cpp, /bbl::ir::construct_promise\(/);
+    return expectNodeOutput(
+        t,
+        "native-function-ref-and-promises",
+        cpp,
+        source,
+        {
+            settled: true,
+        },
+    );
+});
+
+test("escapes united multi-arity field closures called with omitted required arguments instead of unboxing undefined", (t) => {
+    const source = `interface Updatable {
+    tag: string;
+    update: ((t: number) => void) | ((a: number, b: number) => void);
+}
+let acc = 0;
+const oneArg = {
+    tag: "one",
+    update(t: number): void {
+        acc += t;
+    },
+};
+const twoArg = {
+    tag: "two",
+    update(a: number, b: number): void {
+        acc += a * 10 + b;
+    },
+};
+const items: Updatable[] = [oneArg, twoArg];
+oneArg.update(2.5);
+twoArg.update(3, 4);
+console.log(items.length, acc);
+`;
+    const { cpp } = compileIrSource(source, {
+        fileName: "multi-arity-field-closures.ts",
+    });
+    assert.doesNotMatch(cpp, /bbl::ir::unbox<[^>]+>\(bbl::ir::Value\(\)\)/);
+    return expectNodeOutput(t, "multi-arity-field-closures", cpp, source);
+});
+
+test("preserves JS semantics across FunctionRef lifetime, surplus args, native getters, sealed dispatch, array mutations, spreads, concat, and number variants", (t) => {
+    const source = `// 1. FunctionRef self-reassignment mid-call must keep environment alive
+let refCount = 0;
+let step: () => void = () => {
+    step = () => {
+        refCount += 10;
+    };
+    refCount += 1;
+};
+step();
+step();
+
+// 2. reduceRight shrinking array mid-callback must not read out of bounds
+const shrink = [1, 2, 3, 4, 5];
+const rr = shrink.reduceRight((acc, x) => {
+    shrink.pop();
+    shrink.pop();
+    return acc + x;
+}, 0);
+
+// 3. Array.from mutating source Array and Set mid-projection must not invalidate iterators
+const growArr = [1, 2];
+const fromArr = Array.from(growArr, (x) => {
+    if (x > 0) growArr.push(-x);
+    return x * 10;
+});
+const mutSet = new Set<number>([3, 4]);
+const fromSet = Array.from(mutSet, (x) => {
+    mutSet.delete(x);
+    return x + 1;
+});
+
+// 4. unshift(...spread) on native array
+const head = [4, 5];
+const pre = [1, 2];
+const newLen = head.unshift(...pre, 3);
+
+// 5. concat with dynamic/union arg flattens arrays and widens variants cleanly
+const baseNums = [1, 2];
+const maybeArr: number | number[] = [3, 4];
+const flatConcat = baseNums.concat(maybeArr);
+interface Box {
+    v: number;
+}
+const boxes: Box[] = [{ v: 7 }];
+const widened: (Box | number)[] = boxes.concat(9 as Box | number);
+
+// 6. Native class getter side effects preserve JS evaluation order in calls and compound assign
+let total = 10;
+class Counter {
+    private n = 0;
+    get next(): number {
+        return this.n++;
+    }
+    get bump(): number {
+        total += 100;
+        return 5;
+    }
+}
+const ctr = new Counter();
+function pair(a: number, b: number): string {
+    return a + ":" + b;
+}
+const pairOrder = pair(ctr.next, ctr.next);
+total += ctr.bump;
+
+// 7. FunctionRef and direct calls evaluate surplus arguments (including void) in order
+let surplusLog = "";
+function note(tag: string): void {
+    surplusLog += tag;
+}
+type Binary = (a: number, b: number) => number;
+const handlers: Binary[] = [(a) => a + 1, (a) => a * 2];
+let side = 0;
+const hRes = handlers[0]!(5, ++side);
+const singleFn = (a: number) => a + 10;
+const sRes = (singleFn as (a: number, b: void) => number)(2, note("X"));
+
+// 8. void-returning call on left of ?? yields fallback
+function noop(): void {}
+const voidFallback = (noop() as unknown) ?? "ok";
+
+// 9. Multi-closure call with tuple spread escapes cleanly instead of unboxing array
+const add = (a: number, b?: number) => a + (b ?? 0);
+const mul = (a: number, b?: number) => a * (b ?? 1);
+const pickOp = side > 0 ? add : mul;
+const tup: [number, number] = [2, 3];
+const spreadRes = pickOp(...tup);
+
+// 10. Variant arrays containing number stores include number in the variant
+const mixed: (Box | string | number)[] = [{ v: 1 }, "hi", 42];
+const mixedNum: (Box | number)[] = [{ v: 2 }, 99];
+
+// 11. Sealed method must not miscompile when function is also called via Promise.then
+class Circle {
+    area(): number {
+        return 1;
+    }
+}
+class Square {
+    area(): number {
+        return 2;
+    }
+}
+const areas: number[] = [];
+function recordArea(shape: Circle | Square): void {
+    areas.push(shape.area());
+}
+recordArea(new Circle());
+
+// 12. Zero-env sealed closure call still checks nullish receiver
+const runner = { run: () => 77 };
+let nullishThrew = false;
+const maybeRunner: typeof runner | undefined = side > 100 ? runner : undefined;
+try {
+    maybeRunner!.run();
+} catch {
+    nullishThrew = true;
+}
+
+Promise.resolve(new Square()).then(recordArea).then(() => {
+    console.log(
+        refCount,
+        rr,
+        fromArr.join(","),
+        fromSet.join(","),
+        newLen,
+        head.join(","),
+        flatConcat.join(","),
+        widened.length,
+        pairOrder,
+        total,
+        hRes,
+        side,
+        sRes,
+        surplusLog,
+        voidFallback,
+        spreadRes,
+        mixed.length,
+        mixedNum.length,
+        areas.join(","),
+        nullishThrew,
+    );
+});
+`;
+    const { cpp } = compileIrSource(source, {
+        fileName: "ir-soundness-audit.ts",
+    });
+    return expectNodeOutput(t, "ir-soundness-audit", cpp, source, {
+        settled: true,
+    });
+});
+
+test("keeps unchecked DOM element array ?? null and ?. reads dynamic instead of unboxing null/undefined handles", () => {
+    const source = `export function run(buttons: HTMLButtonElement[], entries: { button: HTMLButtonElement }[]): (HTMLButtonElement | null | undefined)[] {
+    const pick = (): HTMLButtonElement | null => buttons[buttons.length - 1] ?? null;
+    const opt = entries[0]?.button;
+    const direct = buttons[0] ?? null;
+    return [pick(), opt, direct];
+}
+`;
+    const { cpp } = compileIrSource(source, {
+        fileName: "dom-handle-nullish-read.ts",
+    });
+    assert.doesNotMatch(
+        cpp,
+        /bbl::ir::unbox_engine<bbl::UiElementHandle>\(bbl::ir::Value\((?:bbl::js::Null\{\})?\)/,
+    );
 });

@@ -44,8 +44,12 @@ export {
     constantIndex,
     directCallback,
     engineHandleKind,
+    functionIndex,
     helperReadHandle,
+    isLengthOnlyObject,
+    isNoOpSpreadSource,
     localClosure,
+    mapEntryPairs,
     nativeWeakMapMethod,
     mapIteration,
     nativeMapMethod,
@@ -159,13 +163,29 @@ export function analyzeStorage(
                 )
                 .filter((absent) => absent !== "none"),
         );
+        if (
+            groupLayouts.some(
+                (layout) => !layout.fields.some((each) => each.name === name),
+            )
+        )
+            kinds.add("undefined");
         const [kind] = kinds;
         return kinds.size > 1 ? "both" : (kind ?? "none");
     };
     const elementRepresentation = (element: NativeElement): IrRepresentation =>
         element.kind === "group"
             ? groupRepresentation(element.group)
-            : element.representation;
+            : element.kind === "variant"
+              ? {
+                    kind: "variant",
+                    members: element.members.map((member) =>
+                        member.kind === "group"
+                            ? groupRepresentation(member.group)
+                            : member.representation,
+                    ),
+                    absent: element.absent,
+                }
+              : element.representation;
     const groupRepresentation = (root: Allocation): IrRepresentation =>
         isArraySite(root) && natives.tuples.has(root)
             ? {
@@ -174,7 +194,18 @@ export function analyzeStorage(
                   absent: "none",
               }
             : isFunction(root)
-              ? { kind: "closure", function: functionIndex(program, root) }
+              ? natives.functionRefs.has(root)
+                  ? {
+                        kind: "function-ref",
+                        id: natives.functionRefs.get(root)!.id,
+                        parameters: natives.functionRefs
+                            .get(root)!
+                            .parameters.map(elementRepresentation),
+                        result: elementRepresentation(
+                            natives.functionRefs.get(root)!.result,
+                        ),
+                    }
+                  : { kind: "closure", function: functionIndex(program, root) }
               : isLayout(root)
                 ? {
                       kind: "struct",
@@ -323,6 +354,7 @@ export function analyzeStorage(
                 : held;
         },
         closedMethodTargets: (call) => natives.closedMethodCalls.get(call),
+        sealedMethod: (call) => natives.sealedMethodCalls.has(call),
         closedMethodOnly: (fn) => natives.closedMethodOnly.has(fn),
         closedMethodClosure: (fn) => natives.closedMethodClosures.has(fn),
         layouts: (value) =>
