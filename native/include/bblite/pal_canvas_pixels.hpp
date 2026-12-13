@@ -329,13 +329,16 @@ inline CanvasRgba canvas_rgba(std::string_view source) {
         const auto number = [&rest](double& channel) {
             while (!rest.empty() && std::isspace(static_cast<unsigned char>(rest.front())))
                 rest.remove_prefix(1);
-            if (!rest.empty() && rest.front() == '+')
-                rest.remove_prefix(1);
-            const auto parsed =
-                js::number_chars::from_chars(rest.data(), rest.data() + rest.size(), channel);
-            if (parsed.ec != std::errc{})
+            const std::size_t end = js::decimal_literal_end(rest, 0);
+            if (end == 0)
                 return false;
-            rest.remove_prefix(static_cast<std::size_t>(parsed.ptr - rest.data()));
+            // Avoid floating-point std::from_chars (missing in Android NDK libc++) and
+            // boost::charconv::from_chars (not included in js_data.hpp on Apple).
+            const std::string token(rest.substr(0, end));
+            channel = std::strtod(token.c_str(), nullptr);
+            if (!std::isfinite(channel))
+                return false;
+            rest.remove_prefix(end);
             return true;
         };
         const auto comma = [&rest] {
