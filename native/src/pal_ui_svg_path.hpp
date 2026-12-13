@@ -1,16 +1,16 @@
 #pragma once
 
 #include <algorithm>
-#include <charconv>
 #include <cmath>
 #include <cstddef>
 #include <numbers>
-#include <system_error>
 #include <utility>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
+
+#include "pal_ui_length_math.hpp"
 
 namespace bbl::pal {
 
@@ -58,16 +58,18 @@ public:
     std::optional<double> number() {
         if (!number_next())
             return std::nullopt;
-        // from_chars reads no leading plus sign.
-        if (text_[at_] == '+')
-            ++at_;
-        double value = 0;
-        const auto [end, error] =
-            std::from_chars(text_.data() + at_, text_.data() + text_.size(), value);
-        if (error != std::errc{})
+        std::size_t cursor = at_;
+        double sign = 1.0;
+        if (text_[cursor] == '+' || text_[cursor] == '-') {
+            if (text_[cursor] == '-')
+                sign = -1.0;
+            ++cursor;
+        }
+        const auto parsed = detail::css_decimal(text_, cursor);
+        if (!parsed)
             return std::nullopt;
-        at_ = static_cast<std::size_t>(end - text_.data());
-        return value;
+        at_ = cursor;
+        return sign * *parsed;
     }
     /** What follows the last item read. */
     [[nodiscard]] std::string_view rest() const { return text_.substr(at_); }
