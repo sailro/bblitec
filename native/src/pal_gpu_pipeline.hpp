@@ -22,13 +22,8 @@
 namespace bbl::pal {
 
 /**
- * The three blend-factor tuples the corpus reaches, stated once. A
- * transparent draw blends colour src-alpha over one-minus-src-alpha and
- * accumulates alpha at one; the pinned background ground rides one over
- * one-minus-src-alpha on both lanes. The operation is always add. Every
- * blending pipeline in either backend translates one of these instances
- * to its API's enums; `BlendFactors` itself lives in the runtime records,
- * because generated code names it too.
+ * Scene blend tuples shared by both backends. Transparent draws use
+ * straight source colour and accumulate coverage with source-over.
  */
 inline constexpr BlendFactors transparent_blend{
     BlendFactor::src_alpha,
@@ -44,13 +39,6 @@ inline constexpr BlendFactors shader_additive_blend{
     BlendFactor::one,
     BlendFactor::one,
     BlendFactor::one,
-};
-
-inline constexpr BlendFactors ground_blend{
-    BlendFactor::one,
-    BlendFactor::one_minus_src_alpha,
-    BlendFactor::one,
-    BlendFactor::one_minus_src_alpha,
 };
 
 /**

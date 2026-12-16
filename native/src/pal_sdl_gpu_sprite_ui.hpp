@@ -14,7 +14,6 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
-#include <cstring>
 #include <optional>
 #include <type_traits>
 #include <unordered_map>
@@ -66,6 +65,7 @@ struct SpriteUiSdlResources {
     // A layered consumer's single-sample texture pipeline in the target's
     // format; a direct consumer's `texture_pipeline` already is that one.
     SDL_GPUGraphicsPipeline* composite_pipeline = nullptr;
+    UiMultiplyPipelines<SDL_GPUGraphicsPipeline*> multiply_pipelines{};
     SDL_GPUSampler* sampler = nullptr;
     SDL_GPUSampler* nearest_sampler = nullptr;
     SDL_GPUBuffer* vertices = nullptr;
@@ -85,7 +85,7 @@ inline SDL_GPUGraphicsPipeline* sprite_ui_sdl_gpu_target_pipeline(const SpriteUi
 
 struct SpriteUiSdlCpuSample {
     double resources_ms = 0, geometry_upload_ms = 0, texture_upload_ms = 0;
-    double upload_cleanup_ms = 0, record_ms = 0;
+    double upload_batch_ms = 0, record_ms = 0;
     std::size_t geometry_buffers_created = 0, pipelines_created = 0;
     std::size_t textures_created = 0, textures_released = 0, texture_bytes = 0;
     std::size_t vertex_bytes = 0, index_bytes = 0, draws = 0, segments = 0;
@@ -178,18 +178,11 @@ inline OwnedSdlShader create_sprite_ui_sdl_gpu_shader(SDL_GPUDevice* device,
 inline SDL_GPUGraphicsPipeline*
 create_sprite_ui_sdl_gpu_pipeline(SDL_GPUDevice* device, const OwnedSdlShader& vertex,
                                   SDL_GPUShader* fragment, SDL_GPUTextureFormat format,
-                                  SDL_GPUSampleCount samples, bool additive = false) {
+                                  SDL_GPUSampleCount samples,
+                                  const BlendFactors& factors = ui_source_over) {
     SDL_GPUColorTargetDescription target{};
     target.format = format;
-    target.blend_state.enable_blend = true;
-    target.blend_state.alpha_blend_op = SDL_GPU_BLENDOP_ADD;
-    target.blend_state.color_blend_op = SDL_GPU_BLENDOP_ADD;
-    target.blend_state.src_color_blendfactor = SDL_GPU_BLENDFACTOR_ONE;
-    target.blend_state.src_alpha_blendfactor = SDL_GPU_BLENDFACTOR_ONE;
-    target.blend_state.dst_color_blendfactor =
-        additive ? SDL_GPU_BLENDFACTOR_ONE : SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA;
-    target.blend_state.dst_alpha_blendfactor =
-        additive ? SDL_GPU_BLENDFACTOR_ONE : SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA;
+    target.blend_state = blend_state_from(factors);
 
     const std::array<SDL_GPUVertexAttribute, 3> attributes{
         SDL_GPUVertexAttribute{0, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT2,
@@ -284,7 +277,7 @@ inline void ensure_sprite_ui_sdl_gpu_backdrop_pipeline(SDL_GPUDevice* device,
         create_sprite_ui_sdl_gpu_shader(device, SpriteUiSdlShader::texture_fragment);
     ui.backdrop.pipeline = create_sprite_ui_sdl_gpu_pipeline(
         device, vertex, texture.get(), SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT,
-        SDL_GPU_SAMPLECOUNT_1, true);
+        SDL_GPU_SAMPLECOUNT_1, BlendFactors{});
 }
 
 /**
@@ -341,27 +334,6 @@ inline void ensure_sprite_ui_sdl_gpu_buffer(SDL_GPUDevice* device, SDL_GPUBuffer
         gpu_error("SDL_CreateGPUBuffer UI");
 }
 
-inline OwnedSdlTransfer upload_sprite_ui_sdl_gpu_buffer(SDL_GPUDevice* device,
-                                                        SDL_GPUCopyPass* copy,
-                                                        SDL_GPUBuffer* destination,
-                                                        const void* data, std::uint32_t size) {
-    SDL_GPUTransferBufferCreateInfo transfer_info{};
-    transfer_info.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
-    transfer_info.size = size;
-    OwnedSdlTransfer transfer{SDL_CreateGPUTransferBuffer(device, &transfer_info), {device}};
-    if (!transfer.get())
-        gpu_error("SDL_CreateGPUTransferBuffer UI");
-    void* mapped = SDL_MapGPUTransferBuffer(device, transfer.get(), false);
-    if (!mapped)
-        gpu_error("SDL_MapGPUTransferBuffer UI");
-    std::memcpy(mapped, data, size);
-    SDL_UnmapGPUTransferBuffer(device, transfer.get());
-    const SDL_GPUTransferBufferLocation source{transfer.get(), 0};
-    const SDL_GPUBufferRegion target{destination, 0, size};
-    SDL_UploadToGPUBuffer(copy, &source, &target, true);
-    return transfer;
-}
-
 /**
  * Records one UI frame over `target`.
  *
@@ -406,7 +378,7 @@ inline void render_sprite_ui_sdl_gpu_frame(
 
     // The recorder appended the full-frame composite quad after the RmlUi
     // draws (`frame.composite_first_index` names it), so the aggregate
-    // geometry uploads verbatim -- no per-frame copy on this side.
+    // geometry and newly visible images can share one transfer and copy pass.
     const std::uint32_t vertex_bytes =
         static_cast<std::uint32_t>(frame.vertices.size() * sizeof(UiRenderVertex));
     const std::uint32_t index_bytes =
@@ -423,14 +395,9 @@ inline void render_sprite_ui_sdl_gpu_frame(
                                     SDL_GPU_BUFFERUSAGE_INDEX);
 
     const double resources_finished = cpu_sample ? monotonic_milliseconds() : 0;
-    SdlCopyPass copy{SDL_BeginGPUCopyPass(command)};
-    if (!copy)
-        gpu_error("SDL_BeginGPUCopyPass UI");
-    std::vector<OwnedSdlTransfer> transfers;
-    transfers.push_back(upload_sprite_ui_sdl_gpu_buffer(device, copy, ui.vertices,
-                                                        frame.vertices.data(), vertex_bytes));
-    transfers.push_back(upload_sprite_ui_sdl_gpu_buffer(device, copy, ui.indices,
-                                                        frame.indices.data(), index_bytes));
+    GpuBufferUploadBatch uploads{device};
+    uploads.update(ui.vertices, frame.vertices.data(), vertex_bytes);
+    uploads.update(ui.indices, frame.indices.data(), index_bytes);
     const double geometry_uploaded = cpu_sample ? monotonic_milliseconds() : 0;
     for (const UiRenderTexture& source_texture : frame.textures) {
         if (ui.textures.contains(source_texture.id) || !source_texture.rgba) {
@@ -449,10 +416,8 @@ inline void render_sprite_ui_sdl_gpu_frame(
         auto* texture = texture_owner.get();
         if (!texture)
             gpu_error("SDL_CreateGPUTexture UI source");
-        const SDL_GPUTextureRegion region{texture, 0, 0, 0, 0, 0, 0, 0, 1};
-        SdlCopyTextureDestination destination{device, copy, region, transfers};
-        SdlGpuWriteDevice{device}.write_texture(destination, *source_texture.rgba, {},
-                                                {source_texture.width, source_texture.height, 1});
+        uploads.upload_texture_region(texture, 0, 0, source_texture.width, source_texture.height,
+                                      *source_texture.rgba);
         ui.textures.emplace(source_texture.id,
                             UiCachedTexture<SDL_GPUTexture*>{texture, source_texture.rgba});
         static_cast<void>(texture_owner.release());
@@ -462,8 +427,7 @@ inline void render_sprite_ui_sdl_gpu_frame(
         }
     }
     const double textures_uploaded = cpu_sample ? monotonic_milliseconds() : 0;
-    copy.end();
-    transfers.clear();
+    uploads.record(command);
     const double upload_finished = cpu_sample ? monotonic_milliseconds() : 0;
 
     SDL_GPUGraphicsPipeline* const target_pipeline = sprite_ui_sdl_gpu_target_pipeline(ui);
@@ -598,9 +562,24 @@ inline void render_sprite_ui_sdl_gpu_frame(
                                            ui.indices, ui.sampler, target_pipeline, ui.backdrop,
                                            frame, operation.index);
             } else {
-                render_ui_composite_sdl_gpu(device, command, target, target_format, ui.vertices,
-                                            ui.indices, ui.sampler, target_pipeline, ui.filters,
-                                            frame, operation.index);
+                const auto& composite = frame.composites[operation.index];
+                if (composite.multiply && !ui.multiply_pipelines.back()) {
+                    const auto vertex =
+                        create_sprite_ui_sdl_gpu_shader(device, SpriteUiSdlShader::vertex);
+                    const auto texture = create_sprite_ui_sdl_gpu_shader(
+                        device, SpriteUiSdlShader::texture_fragment);
+                    for (std::size_t i = 0; i < ui.multiply_pipelines.size(); ++i) {
+                        ui.multiply_pipelines[i] = create_sprite_ui_sdl_gpu_pipeline(
+                            device, vertex, texture.get(), target_format, SDL_GPU_SAMPLECOUNT_1,
+                            ui_multiply_blends[i]);
+                        if (cpu_sample)
+                            ++cpu_sample->pipelines_created;
+                    }
+                }
+                render_ui_composite_sdl_gpu(
+                    device, command, target, target_format, ui.vertices, ui.indices, ui.sampler,
+                    ui_composite_passes(composite, target_pipeline, ui.multiply_pipelines),
+                    ui.filters, frame, operation.index);
             }
         });
     ui.filters.finish_frame(device, frame.composites.size());
@@ -613,7 +592,7 @@ inline void render_sprite_ui_sdl_gpu_frame(
         cpu_sample->resources_ms = resources_finished - started;
         cpu_sample->geometry_upload_ms = geometry_uploaded - resources_finished;
         cpu_sample->texture_upload_ms = textures_uploaded - geometry_uploaded;
-        cpu_sample->upload_cleanup_ms = upload_finished - textures_uploaded;
+        cpu_sample->upload_batch_ms = upload_finished - textures_uploaded;
         cpu_sample->record_ms = monotonic_milliseconds() - upload_finished;
     }
 }
@@ -640,6 +619,9 @@ inline void release_sprite_ui_sdl_gpu_resources(SDL_GPUDevice* device, SpriteUiS
         SDL_ReleaseGPUGraphicsPipeline(device, ui.color_pipeline);
     if (ui.texture_pipeline)
         SDL_ReleaseGPUGraphicsPipeline(device, ui.texture_pipeline);
+    for (auto pipeline : ui.multiply_pipelines)
+        if (pipeline)
+            SDL_ReleaseGPUGraphicsPipeline(device, pipeline);
     if (ui.composite_pipeline)
         SDL_ReleaseGPUGraphicsPipeline(device, ui.composite_pipeline);
     ui = {};

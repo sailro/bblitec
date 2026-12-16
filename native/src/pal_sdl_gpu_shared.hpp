@@ -440,9 +440,7 @@ inline void bind_stage_storage(SDL_GPURenderPass* pass, const PinnedStageSlots& 
     SDL_BindGPUVertexStorageBuffers(pass, 0, scratch.data(), static_cast<Uint32>(scratch.size()));
 }
 
-// A shared blend tuple in this API's state; the operation is always add
-// (`transparent_blend` / `ground_blend`, pal_gpu_shared.hpp). Shared so the
-// family headers can call it too.
+// Translate shared scene and UI blend tuples; the operation is always add.
 inline SDL_GPUColorTargetBlendState blend_state_from(const BlendFactors& factors) {
     SDL_GPUColorTargetBlendState blend{};
     blend.enable_blend = true;
@@ -812,6 +810,18 @@ public:
     void submit() {
         if (uploads_.empty() && texture_uploads_.empty())
             return;
+        SdlGpuCommand command{SDL_AcquireGPUCommandBuffer(device)};
+        if (!command)
+            gpu_error("SDL_AcquireGPUCommandBuffer buffer batch");
+        record(command);
+        if (!command.submit())
+            gpu_error("SDL_SubmitGPUCommandBuffer buffer batch");
+    }
+
+    /** Record into the caller's command, leaving submission to the frame owner. */
+    void record(SDL_GPUCommandBuffer* command) {
+        if (uploads_.empty() && texture_uploads_.empty())
+            return;
         if (transfer_capacity_ < bytes_size_) {
             if (transfer_) {
                 SDL_ReleaseGPUTransferBuffer(device, transfer_);
@@ -835,10 +845,6 @@ public:
         std::memcpy(mapped, bytes_.get(), bytes_size_);
         SDL_UnmapGPUTransferBuffer(device, transfer_);
 
-        SdlGpuCommand command{SDL_AcquireGPUCommandBuffer(device)};
-        if (!command) {
-            gpu_error("SDL_AcquireGPUCommandBuffer buffer batch");
-        }
         SdlCopyPass copy{SDL_BeginGPUCopyPass(command)};
         if (!copy)
             gpu_error("SDL_BeginGPUCopyPass buffer batch");
@@ -866,9 +872,6 @@ public:
         uploads_.clear();
         texture_uploads_.clear();
         bytes_size_ = 0;
-        if (!command.submit()) {
-            gpu_error("SDL_SubmitGPUCommandBuffer buffer batch");
-        }
     }
 
     /** Drops the staged writes to a buffer being released: nothing can read them. */
@@ -921,7 +924,7 @@ private:
     /** Room for `size` staged bytes at an `alignment` offset, which it returns. */
     std::size_t reserve(std::size_t size, std::size_t alignment) {
         const std::size_t offset = (bytes_size_ + alignment - 1) & ~(alignment - 1);
-        const std::size_t required = offset + size;
+        const std::size_t required = gpu_u32(offset + size);
         if (required > bytes_capacity_) {
             // Grow like a vector, but without the value-initialization
             // `resize` performs: a streaming frame stages several megabytes

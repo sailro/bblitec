@@ -81,6 +81,8 @@ inline SDL_GPUBlendFactor gpu_blend_factor(BlendFactor factor) {
         return SDL_GPU_BLENDFACTOR_DST_COLOR;
     case BlendFactor::dst_alpha:
         return SDL_GPU_BLENDFACTOR_DST_ALPHA;
+    case BlendFactor::one_minus_dst_alpha:
+        return SDL_GPU_BLENDFACTOR_ONE_MINUS_DST_ALPHA;
     }
     return SDL_GPU_BLENDFACTOR_ONE;
 }

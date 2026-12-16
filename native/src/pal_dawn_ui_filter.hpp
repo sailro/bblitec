@@ -174,7 +174,7 @@ inline void render_ui_composite_dawn(WGPUDevice device, WGPUQueue queue, WGPUCom
                                      WGPUBuffer vertices, WGPUBuffer indices, WGPUSampler sampler,
                                      WGPUBindGroup screen_group, WGPUBindGroupLayout screen_layout,
                                      WGPUBindGroupLayout ui_texture_layout,
-                                     WGPURenderPipeline composite_pipeline,
+                                     std::span<const WGPURenderPipeline> composite_pipelines,
                                      UiFilterDawnResources& resources, const UiRenderFrame& frame,
                                      std::size_t index) {
     execute_ui_filter_composite(
@@ -283,7 +283,6 @@ inline void render_ui_composite_dawn(WGPUDevice device, WGPUQueue queue, WGPUCom
             descriptor.colorAttachmentCount = 1;
             descriptor.colorAttachments = &attachment;
             DawnRenderPass pass{wgpuCommandEncoderBeginRenderPass(encoder, &descriptor)};
-            wgpuRenderPassEncoderSetPipeline(pass, composite_pipeline);
             wgpuRenderPassEncoderSetBindGroup(pass, 0,
                                               resources.screen_for(device, queue, screen_layout,
                                                                    screen_group, frame,
@@ -294,8 +293,11 @@ inline void render_ui_composite_dawn(WGPUDevice device, WGPUQueue queue, WGPUCom
             wgpuRenderPassEncoderSetVertexBuffer(pass, 0, vertices, 0, WGPU_WHOLE_SIZE);
             wgpuRenderPassEncoderSetIndexBuffer(pass, indices, WGPUIndexFormat_Uint32, 0,
                                                 WGPU_WHOLE_SIZE);
-            wgpuRenderPassEncoderDrawIndexed(pass, composite.index_count, 1, composite.first_index,
-                                             0, 0);
+            for (auto pipeline : composite_pipelines) {
+                wgpuRenderPassEncoderSetPipeline(pass, pipeline);
+                wgpuRenderPassEncoderDrawIndexed(pass, composite.index_count, 1,
+                                                 composite.first_index, 0, 0);
+            }
             wgpuRenderPassEncoderEnd(pass);
             pass.reset();
         },

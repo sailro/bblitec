@@ -1599,6 +1599,7 @@ enum class BlendFactor {
     one_minus_src_alpha,
     dst,
     dst_alpha,
+    one_minus_dst_alpha,
 };
 
 struct BlendFactors {

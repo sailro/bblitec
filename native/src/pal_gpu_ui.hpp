@@ -10,6 +10,8 @@
 #endif
 
 #include <algorithm>
+#include <array>
+#include <span>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -20,6 +22,34 @@
 namespace bbl::pal {
 
 #if BBLITE_HAS_UI
+inline constexpr BlendFactors ui_source_over{
+    BlendFactor::one,
+    BlendFactor::one_minus_src_alpha,
+    BlendFactor::one,
+    BlendFactor::one_minus_src_alpha,
+};
+
+// Premultiplied multiply: S*D + D*(1-As) + S*(1-Ad). Keep Ad intact in
+// the first pass, then add the uncovered source and update alpha exactly once.
+inline constexpr std::array ui_multiply_blends{
+    BlendFactors{BlendFactor::dst, BlendFactor::one_minus_src_alpha, BlendFactor::zero,
+                 BlendFactor::one},
+    BlendFactors{BlendFactor::one_minus_dst_alpha, BlendFactor::one, BlendFactor::one,
+                 BlendFactor::one_minus_src_alpha},
+};
+
+template <class Pipeline>
+using UiMultiplyPipelines = std::array<Pipeline, ui_multiply_blends.size()>;
+
+template <class Pipeline>
+inline std::span<const Pipeline>
+ui_composite_passes(const UiLayerComposite& composite, const Pipeline& normal,
+                    const UiMultiplyPipelines<Pipeline>& multiply) {
+    if (composite.multiply)
+        return multiply;
+    return {&normal, 1};
+}
+
 /** A recorded UI draw's scissor, clamped to the frame it was recorded in. */
 struct UiScissorRect {
     int left = 0;

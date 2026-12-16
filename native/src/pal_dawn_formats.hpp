@@ -103,6 +103,8 @@ inline WGPUBlendFactor dawn_blend_factor(BlendFactor factor) {
         return WGPUBlendFactor_Dst;
     case BlendFactor::dst_alpha:
         return WGPUBlendFactor_DstAlpha;
+    case BlendFactor::one_minus_dst_alpha:
+        return WGPUBlendFactor_OneMinusDstAlpha;
     }
     return WGPUBlendFactor_One;
 }

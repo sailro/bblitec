@@ -107,13 +107,11 @@ struct UiFilterSdlResources {
     }
 };
 
-inline void render_ui_composite_sdl_gpu(SDL_GPUDevice* device, SDL_GPUCommandBuffer* command,
-                                        SDL_GPUTexture* root, SDL_GPUTextureFormat format,
-                                        SDL_GPUBuffer* vertices, SDL_GPUBuffer* indices,
-                                        SDL_GPUSampler* sampler,
-                                        SDL_GPUGraphicsPipeline* composite_pipeline,
-                                        UiFilterSdlResources& resources, const UiRenderFrame& frame,
-                                        std::size_t index) {
+inline void render_ui_composite_sdl_gpu(
+    SDL_GPUDevice* device, SDL_GPUCommandBuffer* command, SDL_GPUTexture* root,
+    SDL_GPUTextureFormat format, SDL_GPUBuffer* vertices, SDL_GPUBuffer* indices,
+    SDL_GPUSampler* sampler, std::span<SDL_GPUGraphicsPipeline* const> composite_pipelines,
+    UiFilterSdlResources& resources, const UiRenderFrame& frame, std::size_t index) {
     execute_ui_filter_composite(
         resources.workspaces, frame, index,
         [&](std::uint32_t layer_id) {
@@ -165,12 +163,8 @@ inline void render_ui_composite_sdl_gpu(SDL_GPUDevice* device, SDL_GPUCommandBuf
             SdlRenderPass pass{SDL_BeginGPURenderPass(command, &attachment, 1, nullptr)};
             if (!pass)
                 gpu_error("SDL_BeginGPURenderPass UI filter composite");
-            SDL_BindGPUGraphicsPipeline(pass, composite_pipeline);
             const SDL_GPUBufferBinding vertex_binding{vertices, 0}, index_binding{indices, 0};
-            SDL_BindGPUVertexBuffers(pass, 0, &vertex_binding, 1);
-            SDL_BindGPUIndexBuffer(pass, &index_binding, SDL_GPU_INDEXELEMENTSIZE_32BIT);
             const SDL_GPUTextureSamplerBinding texture{textures.get(plan.result).value, sampler};
-            SDL_BindGPUFragmentSamplers(pass, 0, &texture, 1);
             const auto destination_rect = ui_layer_target(frame, composite.destination).rect;
             const std::array<float, 16> projection{2.0f / destination_rect.width,
                                                    0,
@@ -193,8 +187,14 @@ inline void render_ui_composite_sdl_gpu(SDL_GPUDevice* device, SDL_GPUCommandBuf
                                                      sizeof(projection));
             SdlGpuWriteDevice{}.write_vertex_uniform(command, 1, translation.data(),
                                                      sizeof(translation));
-            SDL_DrawGPUIndexedPrimitives(pass, composite.index_count, 1, composite.first_index, 0,
-                                         0);
+            for (auto pipeline : composite_pipelines) {
+                SDL_BindGPUGraphicsPipeline(pass, pipeline);
+                SDL_BindGPUVertexBuffers(pass, 0, &vertex_binding, 1);
+                SDL_BindGPUIndexBuffer(pass, &index_binding, SDL_GPU_INDEXELEMENTSIZE_32BIT);
+                SDL_BindGPUFragmentSamplers(pass, 0, &texture, 1);
+                SDL_DrawGPUIndexedPrimitives(pass, composite.index_count, 1, composite.first_index,
+                                             0, 0);
+            }
             pass.end();
         },
         [&](auto& target) { target.release(device); });

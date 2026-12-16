@@ -464,6 +464,7 @@ struct UiLayerComposite {
     std::int32_t left = 0, top = 0;
     std::uint32_t width = 0, height = 0;
     std::vector<UiFilter> filters;
+    bool multiply = false;
 };
 
 struct UiRenderOperation {
