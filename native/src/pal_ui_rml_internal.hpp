@@ -1784,6 +1784,8 @@ struct UiRmlRuntime {
     std::vector<std::unique_ptr<UiEventListener>> listeners;
     std::unique_ptr<UiColorPopup> color_popup;
     std::vector<ProjectedUiElement> projected_elements;
+    // Document reach in slot order, including markup and SVG children without their own Rml box.
+    std::vector<std::uint32_t> connected_indices;
     std::unordered_map<Rml::Element*, DomEventTarget> event_targets;
     std::vector<ProjectedGradientText> gradient_text;
     bool gradient_text_dirty = true;

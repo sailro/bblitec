@@ -276,10 +276,8 @@ bool UiRmlRuntime::sync_hover_states(std::vector<std::uint32_t>* changed_indices
     if (changed_indices)
         changed_indices->clear();
     bool changed = false;
-    const auto count = std::max(engine.ui_elements.size(), projected_elements.size());
-    for (std::size_t index = 0; index < count; ++index) {
-        auto* element =
-            index < projected_elements.size() ? projected_elements[index].element : nullptr;
+    for (const auto index : connected_indices) {
+        auto* element = projected_elements[index].element;
         std::uint8_t states = 0;
         if (element && element->HasAnyPseudoClass()) {
             std::uint8_t bit = 1;
@@ -290,14 +288,13 @@ bool UiRmlRuntime::sync_hover_states(std::vector<std::uint32_t>* changed_indices
             }
         }
         // Selectors read the pointer states, the first two bits, this update styles with.
-        if (index < engine.ui_elements.size())
-            engine.ui_elements[index].pointer_states =
-                static_cast<std::uint8_t>(states & (ui_pointer_hover | ui_pointer_active));
+        engine.ui_elements[index].pointer_states =
+            static_cast<std::uint8_t>(states & (ui_pointer_hover | ui_pointer_active));
         if (!element || projected_elements[index].interaction_states == states)
             continue;
         projected_elements[index].interaction_states = states;
         if (changed_indices)
-            changed_indices->push_back(static_cast<std::uint32_t>(index));
+            changed_indices->push_back(index);
         changed = true;
     }
     return changed;

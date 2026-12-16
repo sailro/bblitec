@@ -398,6 +398,28 @@ int main() {
         update_ui_rml_runtime(runtime, 320, 240);
         check_hit(35, child);
 
+        // A detached subtree loses its boxes and pointer state but keeps its identity.
+        runtime.context->ProcessMouseMove(35, 35, 0);
+        static_cast<void>(ui_get_client_rect(engine, child));
+        static_cast<void>(ui_computed_style(engine, child, "display"));
+        ui_set_style_property(engine, child, "width", "38px");
+        update_ui_rml_runtime(runtime, 320, 240);
+        assert(ui_element(engine, child).client_rect.offset_width == 38);
+        assert(ui_element(engine, child).pointer_states & ui_pointer_hover);
+        assert(!ui_computed_style(engine, child, "display").empty());
+        ui_remove(engine, panel);
+        update_ui_rml_runtime(runtime, 320, 240);
+        assert(ui_element(engine, child).client_rect.offset_width == 0);
+        assert(ui_element(engine, child).pointer_states == 0);
+        assert(ui_computed_style(engine, child, "display").empty());
+        ui_set_style_property(engine, child, "width", "31px");
+        update_ui_rml_runtime(runtime, 320, 240);
+        assert(ui_element(engine, child).client_rect.offset_width == 0);
+        ui_append_to_root(engine, panel);
+        update_ui_rml_runtime(runtime, 320, 240);
+        assert(ui_element(engine, child).client_rect.offset_width == 31);
+        check_hit(35, child);
+
         // A callback can move the pressed node before the default mouse-up runs.
         // Its retained Rml element must not carry :active into the new parent.
         runtime.context->ProcessMouseMove(35, 35, 0);
@@ -409,6 +431,23 @@ int main() {
         runtime.context->ProcessMouseButtonUp(0, 0);
         assert(runtime.projected_elements.at(child.value).element == pressed);
         assert(!pressed->IsPseudoClassSet("active"));
+    }
+    {
+        // Recreate the projection after an element was removed between displays.
+        Engine engine;
+        const auto box = ui_create_element(engine, "div");
+        ui_set_style_property(engine, box, "width", "38px");
+        ui_append_to_root(engine, box);
+        static_cast<void>(ui_computed_style(engine, box, "display"));
+        {
+            UiRmlRuntime runtime(engine, canvas_window, 320, 240);
+            assert(ui_element(engine, box).client_rect.offset_width == 38);
+            assert(!ui_computed_style(engine, box, "display").empty());
+        }
+        ui_remove(engine, box);
+        UiRmlRuntime runtime(engine, canvas_window, 320, 240);
+        assert(ui_element(engine, box).client_rect.offset_width == 0);
+        assert(ui_computed_style(engine, box, "display").empty());
     }
     SDL_DestroyWindow(canvas_window);
     SDL_Quit();

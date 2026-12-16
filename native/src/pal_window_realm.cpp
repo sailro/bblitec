@@ -50,6 +50,7 @@
 #endif
 
 namespace bbl::pal {
+const std::vector<std::uint32_t>& ui_rml_connected_indices(const UiRmlRuntime& runtime);
 bool ui_rml_last_metrics_changed(const UiRmlRuntime& runtime);
 bool ui_rml_last_mutated(const UiRmlRuntime& runtime);
 double ui_rml_next_update_delay(const UiRmlRuntime& runtime);
@@ -228,20 +229,21 @@ struct LayoutElements {
     [[nodiscard]] const LayoutElement& operator[](std::size_t index) const {
         return values[slots[index]];
     }
-    void capture(const std::vector<UiElementRecord>& records) {
-        slots.clear();
-        slots.reserve(records.size());
+    void capture(const std::vector<UiElementRecord>& records,
+                 const std::vector<std::uint32_t>* connected = nullptr) {
+        slots.assign(records.size(), 0);
         values.clear();
         values.emplace_back();
-        for (const auto& record : records) {
+        const auto count = connected ? connected->size() : records.size();
+        for (std::size_t i = 0; i < count; ++i) {
+            const auto index = connected ? (*connected)[i] : i;
+            const auto& record = records[index];
             const auto& empty = values.front();
             if (record.client_rect == empty.rectangle && record.content_box == empty.content_box &&
-                record.computed_style == empty.style) {
-                slots.push_back(0);
-            } else {
-                slots.push_back(static_cast<std::uint32_t>(values.size()));
-                values.push_back({record.client_rect, record.content_box, record.computed_style});
-            }
+                record.computed_style == empty.style)
+                continue;
+            slots[index] = static_cast<std::uint32_t>(values.size());
+            values.push_back({record.client_rect, record.content_box, record.computed_style});
         }
     }
     [[nodiscard]] bool operator==(const LayoutElements&) const = default;
@@ -2239,15 +2241,15 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                     layout->pixel_ratio != next_layout.pixel_ratio ||
                     layout->input != next_layout.input ||
                     layout->elements.size() != display.ui_elements.size();
+                const auto& connected = ui_rml_connected_indices(*ui);
                 if (layout_inputs_changed) {
-                    next_layout.elements.capture(display.ui_elements);
+                    next_layout.elements.capture(display.ui_elements, &connected);
                     if (!layout || !layout->equals(next_layout))
                         layout = std::make_shared<LayoutSnapshot>(next_layout);
                 }
-                next_pointer_states.clear();
-                next_pointer_states.reserve(display.ui_elements.size());
-                for (const auto& record : display.ui_elements)
-                    next_pointer_states.push_back(record.pointer_states);
+                next_pointer_states.assign(display.ui_elements.size(), 0);
+                for (const auto index : connected)
+                    next_pointer_states[index] = display.ui_elements[index].pointer_states;
                 if (!pointer_states || *pointer_states != next_pointer_states)
                     pointer_states =
                         std::make_shared<const std::vector<std::uint8_t>>(next_pointer_states);

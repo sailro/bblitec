@@ -1982,7 +1982,7 @@ bool UiRmlRuntime::restore_stopped_animation_declarations() {
 
 bool UiRmlRuntime::sync_outlines(bool styles_changed) {
     bool changed = false;
-    for (std::uint32_t index = 0; index < projected_elements.size(); ++index) {
+    for (const auto index : connected_indices) {
         auto& projected = projected_elements[index];
         auto* parent = projected.element;
         if (!parent)
@@ -2076,7 +2076,7 @@ bool UiRmlRuntime::sync_transform_origins() {
         return false;
     bool changed = false;
     bool any_remaining = false;
-    for (std::uint32_t index = 0; index < projected_elements.size(); ++index) {
+    for (const auto index : connected_indices) {
         auto& projected = projected_elements[index];
         auto* element = projected.element;
         if (!element)
@@ -2147,8 +2147,7 @@ void UiRmlRuntime::update_intrinsic_widths(bool force_remeasure) {
     };
 
     bool cleared_width = false;
-    for (std::uint32_t index = 0;
-         index < projected_elements.size() && index < engine.ui_elements.size(); ++index) {
+    for (const auto index : connected_indices) {
         ProjectedUiElement& projected = projected_elements[index];
         if (!projected.element || !projected.intrinsic_width.applied) {
             continue;
@@ -2174,7 +2173,7 @@ void UiRmlRuntime::update_intrinsic_widths(bool force_remeasure) {
 
     bool max_content_applied = false;
     std::vector<IntrinsicParent> parents;
-    for (std::uint32_t index = 0; index < projected_elements.size(); ++index) {
+    for (const auto index : connected_indices) {
         ProjectedUiElement& projected = projected_elements[index];
         if (!projected.element || projected.intrinsic_min_width.empty()) {
             continue;

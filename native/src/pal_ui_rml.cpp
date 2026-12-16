@@ -1,6 +1,7 @@
 #include <bblite/features/has_dom_input.hpp>
 #include <bblite/features/ui_inline_svg.hpp>
 #include "pal_ui_rml_internal.hpp"
+#include <numeric>
 
 namespace bbl {
 namespace pal {
@@ -364,6 +365,10 @@ UiRmlRuntime::UiRmlRuntime(Engine& engine, SDL_Window* window, std::uint32_t wid
         sync_style_sheet();
         sync_media_themes();
         document->Show(Rml::ModalFlag::None, Rml::FocusFlag::None, Rml::ScrollFlag::None);
+        // Any slot can carry measurements from a previous display. Let the first
+        // tree sync clear those detached before this projection was created.
+        connected_indices.resize(engine.ui_elements.size());
+        std::iota(connected_indices.begin(), connected_indices.end(), std::uint32_t{0});
         sync_tree();
         context->Update();
         sync_root_font_math();
@@ -908,6 +913,10 @@ void update_ui_rml_runtime(UiRmlRuntime& runtime, std::uint32_t width, std::uint
                                   canvas_layout_changed || gradient_changed ||
                                   runtime.last_metrics_changed;
     cpu.split(cpu.sample.outlines, checkpoint);
+}
+
+const std::vector<std::uint32_t>& ui_rml_connected_indices(const UiRmlRuntime& runtime) {
+    return runtime.connected_indices;
 }
 
 bool ui_rml_last_metrics_changed(const UiRmlRuntime& runtime) {

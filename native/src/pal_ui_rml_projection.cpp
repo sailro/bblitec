@@ -1428,10 +1428,12 @@ void UiRmlRuntime::sync_tree() {
     // Detach moved nodes before pruning their former ancestors. The
     // retained handles keep the same Rml elements, listeners and state.
     std::unordered_map<Rml::Element*, std::uint32_t> authored;
+    authored.reserve(connected_indices.size());
+    // The document roots may have been materialized over existing children this update.
     for (std::uint32_t index = 0; index < projected_elements.size(); ++index)
         if (auto* element = projected_elements[index].element)
             authored.emplace(element, index);
-    for (std::uint32_t index = 0; index < projected_elements.size(); ++index) {
+    for (const auto index : connected_indices) {
         auto* element = projected_elements[index].element;
         // Markup nodes remain under their parsed parent; their retained
         // owner names the whole fragment, not their immediate Rml parent.
@@ -1455,11 +1457,19 @@ void UiRmlRuntime::sync_tree() {
     sync_resolved_count = 0;
     tree_structure_or_selector_changed = false;
     dirty_selector_handles.clear();
-    for (std::uint32_t index = 0; index < projected_elements.size(); ++index) {
-        if (!projected_elements[index].element || reachable[index]) {
+    for (const auto index : connected_indices) {
+        if (reachable[index])
             continue;
-        }
-        const UiElementHandle parent = engine.ui_elements[index].parent;
+        // A detached node can remain script-visible. Clear its last measurements
+        // once, including SVG children that have no Rml element of their own.
+        auto& record = engine.ui_elements[index];
+        record.client_rect = {};
+        record.content_box = {};
+        record.computed_style = {};
+        record.pointer_states = 0;
+        if (!projected_elements[index].element)
+            continue;
+        const UiElementHandle parent = record.parent;
         if (parent.value != invalid_handle && parent.value < reachable.size() &&
             !handle_at(reachable, parent)) {
             continue;
@@ -1472,8 +1482,7 @@ void UiRmlRuntime::sync_tree() {
         tree_structure_or_selector_changed = true;
         if (parent.value != invalid_handle && parent.value < engine.ui_elements.size())
             dirty_selector_handles.push_back(parent);
-        clear_projected_subtree(UiElementHandle{
-            index, index < engine.ui_elements.size() ? engine.ui_elements[index].generation : 0u});
+        clear_projected_subtree(UiElementHandle{index, record.generation});
     }
 
     for (const UiElementHandle handle : engine.ui_root_children) {
@@ -1584,12 +1593,17 @@ void UiRmlRuntime::sync_tree() {
     // Detaching a subtree from the DOM need not destroy its RmlUi elements.
     // Reclaim listeners only after the dispatcher has released them.
     std::erase_if(listeners, [](const auto& listener) { return listener->unused(); });
+    connected_indices.clear();
     event_targets.clear();
-    // Neither a text node nor its anonymous flex/grid box is a hit-test element.
-    for (std::uint32_t index = 0; index < engine.ui_elements.size(); ++index)
+    for (std::uint32_t index = 0; index < reachable.size(); ++index) {
+        if (!reachable[index])
+            continue;
+        connected_indices.push_back(index);
+        // Neither a text node nor its anonymous flex/grid box is a hit-test element.
         if (auto* element = projected_elements[index].element;
             element && engine.ui_elements[index].tag != "#text")
             event_targets.emplace(element, DomEventTarget::node(index));
+    }
     projected_root_children = engine.ui_root_children;
     projected_revision = engine.ui_revision;
     projected_text_revision = engine.ui_text_revision;
@@ -1800,7 +1814,7 @@ void UiRmlRuntime::sync_client_rects(bool all_elements,
     };
     if (all_elements) {
         tracked_metric_indices.clear();
-        for (std::uint32_t index = 0; index < limit; ++index) {
+        for (const auto index : connected_indices) {
             const UiElementRecord& record = engine.ui_elements[index];
             if (!record.retired &&
                 (record.client_rect_requested || record.computed_style_requested))
