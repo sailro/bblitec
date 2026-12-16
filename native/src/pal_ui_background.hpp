@@ -117,8 +117,8 @@ inline bool ui_background_gradient(std::string_view image) {
     return start != std::string_view::npos && ui_background_gradient_at(image, start).has_value();
 }
 
-/** A comma-separated list of plain gradient images, each one layer without box tokens. */
-inline bool ui_background_gradient_layers(std::string_view value) {
+/** Recognize plain gradient layers. For a border-box repeat, emit each tile in padding-box coordinates. */
+inline bool ui_background_gradient_layers(std::string_view value, std::string* tiled = nullptr) {
     std::size_t index = 0;
     for (;;) {
         index = value.find_first_not_of(" \t\r\n", index);
@@ -127,6 +127,12 @@ inline bool ui_background_gradient_layers(std::string_view value) {
         const auto end = ui_background_gradient_at(value, index);
         if (!end)
             return false;
+        if (tiled) {
+            if (!tiled->empty())
+                *tiled += ',';
+            *tiled += value.substr(index, *end - index);
+            *tiled += " border-box repeat / 100% 100% / 0% 0% / padding-box";
+        }
         index = value.find_first_not_of(" \t\r\n", *end);
         if (index == std::string_view::npos)
             return true;
@@ -559,16 +565,22 @@ private:
                                     : Rml::String{"repeat"};
             if (size == "0px 0px" || size == "0dp 0dp" || size == "0 0")
                 decorator = "none";
-            // Gradient layers fill their box, as they do for the auto, contain and cover
-            // sizes the surface admits: sized layers carry their own boxes, plain ones
-            // paint in the decorator's padding box, exact for a padding-box clip (a
-            // border-box clip's repetition under the border is not represented).
             else if (ui_background_gradient(image)) {
-                if (ui_background_gradient_layers(image) &&
-                    element.GetProperty(Rml::PropertyId::BackgroundClip)->Get<int>() == 2)
+                // A plain gradient is sized to the padding box. Its default repeat covers
+                // the border as well; explicitly sized layers already carry their own boxes.
+                const int clip = element.GetProperty(Rml::PropertyId::BackgroundClip)->Get<int>();
+                const auto& style = element.GetComputedValues();
+                const bool under_border =
+                    clip == 0 && repeat == "repeat" &&
+                    (style.border_top_width() > 0 || style.border_right_width() > 0 ||
+                     style.border_bottom_width() > 0 || style.border_left_width() > 0);
+                Rml::String tiled;
+                const bool plain =
+                    ui_background_gradient_layers(image, under_border ? &tiled : nullptr);
+                if (plain && clip == 2)
                     throw std::runtime_error("A content-box clip of padding-box gradient "
                                              "layers is not represented.");
-                decorator = image;
+                decorator = plain && under_border ? std::move(tiled) : image;
             } else {
                 if (repeat == "repeat" && size != "auto")
                     throw std::runtime_error("Repeating sized UI backgrounds are not represented.");

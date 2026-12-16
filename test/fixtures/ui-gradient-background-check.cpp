@@ -1,4 +1,5 @@
 #include "pal_ui_rml.cpp"
+#include <set>
 
 namespace bbl::pal {
 std::string asset_path(std::string_view) { throw std::runtime_error("Unexpected asset read"); }
@@ -241,6 +242,53 @@ int main() try {
         const auto restored = images();
         check(restored.size() == 1 && restored.front() != pair.front(),
               "Idle oversized texture retained");
+        // The default image repeats from the padding edge out under a translucent border.
+        ui_set_attribute(engine, owner, "style",
+                         "position:absolute;left:20px;top:30px;width:80px;height:60px;"
+                         "border:4px solid rgba(0,0,0,0.5);"
+                         "bbl-background-image:linear-gradient(red,blue);");
+        update();
+        const auto check_border = [&](bool repeats, std::size_t layers = 1) {
+            const auto& painted = pal::record_ui_rml_frame(runtime, 640, 480);
+            bool reaches_border = false, border_above = false;
+            std::set<std::uint64_t> textures;
+            std::size_t intact = 0;
+            for (const auto& draw : painted.draws) {
+                if (draw.texture_id) {
+                    check(!border_above, "Gradient painted over the border");
+                    textures.insert(draw.texture_id);
+                }
+                bool interior = draw.texture_id != 0;
+                for (std::size_t i = draw.first_index; i < draw.first_index + draw.index_count;
+                     ++i) {
+                    const auto& v = painted.vertices.at(painted.indices.at(i));
+                    if (draw.texture_id) {
+                        reaches_border |= v.y < 33.99f;
+                        interior &= v.x >= 24 && v.x <= 104 && v.y >= 34 && v.y <= 94;
+                    } else if (v.y < 33.99f && v.alpha) {
+                        check(!textures.empty(), "Border painted below the gradient");
+                        border_above = true;
+                    }
+                }
+                if (interior && draw.index_count == 6)
+                    ++intact;
+            }
+            check(reaches_border == repeats && border_above, "Gradient border coverage");
+            check(intact == layers, "Interior gradient tile was split by a redundant clip");
+            check(textures.size() == layers, "Each gradient layer shares its tiles");
+        };
+        check_border(true);
+        ui_set_style_property(engine, owner, "background-clip", "padding-box");
+        update();
+        check_border(false);
+        ui_set_style_property(engine, owner, "background-clip", "border-box");
+        ui_set_style_property(engine, owner, "bbl-background-repeat", "no-repeat");
+        update();
+        check_border(false);
+        ui_set_style_property(engine, owner, "bbl-background-repeat", "repeat");
+        ui_set_background(engine, owner, "linear-gradient(red,blue),linear-gradient(blue,red)");
+        update();
+        check_border(true, 2);
         // A padding-box clip is the plain layer's own paint box; a content-box clip refuses.
         ui_set_attribute(
             engine, owner, "style",

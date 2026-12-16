@@ -1,5 +1,5 @@
 Backgrounds, borders, shadows, decorators and compositing effects:
-column rules, border-box background painting, solid background clipping, elliptical
+column rules, border-box background painting and border overlays, solid background clipping, elliptical
 percentage border radii, border-style (none, hidden, solid, dashed, double),
 raster border-image slices/longhands, sized/origin-clipped/axis-repeating
 decorators, outer box-shadow blur and viewport-band texture scaling,
@@ -607,7 +607,7 @@ index 0000000..19108f8
 +
 +} // namespace Rml
 diff --git a/Source/Core/ElementBackgroundBorder.cpp b/Source/Core/ElementBackgroundBorder.cpp
-index 409b1d8a7..c3eb60398 100644
+index 409b1d8a7..8ec4c4abe 100644
 --- a/Source/Core/ElementBackgroundBorder.cpp
 +++ b/Source/Core/ElementBackgroundBorder.cpp
 @@ -9,18 +9,139 @@
@@ -751,7 +751,7 @@ index 409b1d8a7..c3eb60398 100644
  				background.second.geometry.Release();
  		}
  
-@@ -30,16 +151,31 @@ void ElementBackgroundBorder::Render(Element* element)
+@@ -30,16 +151,33 @@ void ElementBackgroundBorder::Render(Element* element)
  		border_dirty = false;
  	}
  
@@ -773,6 +773,8 @@ index 409b1d8a7..c3eb60398 100644
 -	}
 +	if (Background* image = GetBackground(BackgroundType::BorderImage))
 +		image->geometry.Render(element->GetAbsoluteOffset(BoxArea::Border), image->texture);
++	if (Background* border = GetBackground(BackgroundType::Border))
++		border->geometry.Render(element->GetAbsoluteOffset(BoxArea::Border));
 +	if (Background* rules = GetBackground(BackgroundType::ColumnRules))
 +		rules->geometry.Render(element->GetAbsoluteOffset(BoxArea::Content));
 +}
@@ -788,7 +790,7 @@ index 409b1d8a7..c3eb60398 100644
  }
  
  void ElementBackgroundBorder::DirtyBackground()
-@@ -106,18 +242,54 @@ void ElementBackgroundBorder::GenerateGeometry(Element* element)
+@@ -106,18 +244,55 @@ void ElementBackgroundBorder::GenerateGeometry(Element* element)
  		return;
  
  	const ComputedValues& computed = element->GetComputedValues();
@@ -827,6 +829,7 @@ index 409b1d8a7..c3eb60398 100644
 +		image.texture = image_texture;
 +	} else EraseBackground(BackgroundType::BorderImage);
  
++	EraseBackground(BackgroundType::Border);
  	if (has_box_shadow)
  	{
 -		// The box shadow geometry also includes the element's background and border, thus we can skip the normal background generation.
@@ -848,7 +851,7 @@ index 409b1d8a7..c3eb60398 100644
  
  	const float opacity = computed.opacity();
  	ColourbPremultiplied background_color = computed.background_color().ToPremultiplied(opacity);
-@@ -128,11 +300,27 @@ void ElementBackgroundBorder::GenerateGeometry(Element* element)
+@@ -128,13 +303,33 @@ void ElementBackgroundBorder::GenerateGeometry(Element* element)
  		computed.border_left_color().ToPremultiplied(opacity),
  	};
  
@@ -860,6 +863,8 @@ index 409b1d8a7..c3eb60398 100644
 +		computed.border_left_style(),
 +	};
 +
++	// A background image paints above the colour, but below the border. Keep a single mesh when there is no decorator.
++	Mesh border;
  	Geometry& geometry = GetOrCreateBackground(BackgroundType::BackgroundBorder).geometry;
  	Mesh mesh = geometry.Release(Geometry::ReleaseMode::ClearMesh);
  
@@ -871,14 +876,18 @@ index 409b1d8a7..c3eb60398 100644
 +		const int clip = element->GetProperty(PropertyId::BackgroundClip)->Get<int>();
 +		const BoxArea background_area = clip == 1 ? BoxArea::Padding : clip == 2 ? BoxArea::Content : BoxArea::Border;
 +		MeshUtilities::GenerateBackground(mesh, element->GetRenderBox(background_area, i), background_color);
-+		MeshUtilities::GenerateBackgroundBorder(mesh, element->GetRenderBox(BoxArea::Padding, i), ColourbPremultiplied(0, 0, 0, 0), border_colors.data(),
++		MeshUtilities::GenerateBackgroundBorder(computed.has_decorator() ? border : mesh, element->GetRenderBox(BoxArea::Padding, i), ColourbPremultiplied(0, 0, 0, 0), border_colors.data(),
 +			border_styles.data());
 +	}
  
  	geometry = render_manager->MakeGeometry(std::move(mesh));
++	if (!border.indices.empty())
++		GetOrCreateBackground(BackgroundType::Border).geometry = render_manager->MakeGeometry(std::move(border));
  }
+ 
+ } // namespace Rml
 diff --git a/Source/Core/ElementBackgroundBorder.h b/Source/Core/ElementBackgroundBorder.h
-index d0ffcaf6a..cf5dbd979 100644
+index d0ffcaf6a..675d9c5af 100644
 --- a/Source/Core/ElementBackgroundBorder.h
 +++ b/Source/Core/ElementBackgroundBorder.h
 @@ -12,6 +12,8 @@ class ElementBackgroundBorder {
@@ -895,7 +904,7 @@ index d0ffcaf6a..cf5dbd979 100644
  
  private:
 -	enum class BackgroundType { BackgroundBorder, BoxShadowAndBackgroundBorder, ClipBorder, ClipPadding, ClipContent, Count };
-+	enum class BackgroundType { BackgroundBorder, BorderImage, ColumnRules, BoxShadowAndBackgroundBorder, ClipBorder, ClipPadding, ClipContent, Count };
++	enum class BackgroundType { BackgroundBorder, BorderImage, Border, ColumnRules, BoxShadowAndBackgroundBorder, ClipBorder, ClipPadding, ClipContent, Count };
  	struct Background {
  		Geometry geometry;
  		Texture texture;
@@ -912,7 +921,7 @@ index d0ffcaf6a..cf5dbd979 100644
  	StableMap<BackgroundType, Background> backgrounds;
  };
 diff --git a/Source/Core/ElementEffects.cpp b/Source/Core/ElementEffects.cpp
-index bac382b..447f8ee 100644
+index bac382b..a2e910b 100644
 --- a/Source/Core/ElementEffects.cpp
 +++ b/Source/Core/ElementEffects.cpp
 @@ -1,13 +1,19 @@
@@ -943,7 +952,7 @@ index bac382b..447f8ee 100644
  					if (entry.paint_area == BoxArea::Auto)
  						entry.paint_area = (id == PropertyId::Decorator ? BoxArea::Padding : BoxArea::Border);
  
-@@ -136,14 +143,90 @@ void ElementEffects::ReloadEffectsData()
+@@ -136,14 +143,95 @@ void ElementEffects::ReloadEffectsData()
  			for (DecoratorEntry& decorator : *list)
  			{
  				const DecoratorDataHandle old_data = decorator.decorator_data;
@@ -951,7 +960,7 @@ index bac382b..447f8ee 100644
 -				decorator.decorator_data = decorator.decorator->GenerateElementData(element, decorator.paint_area);
 -				if (!decorator.decorator_data)
 -					decorator_data_failed = true;
-+				const Vector<DecoratorDataHandle> old_tiles = std::move(decorator.tiles);
++				const auto old_tiles = std::move(decorator.tiles);
 +				decorator.tiles.clear();
 +
 +                bool paints = true;
@@ -985,6 +994,13 @@ index bac382b..447f8ee 100644
 +                        const RenderBox*& slot;
 +                        ~RestoreBox() { slot = nullptr; }
 +                    } restore{element->decorator_render_box};
++                    bool rounded = false;
++                    for (const auto radius : paint_box.GetBorderRadius())
++                        rounded = rounded || radius.x > 0 || radius.y > 0;
++                    const auto needs_clip = [&](Vector2f position, float tolerance) {
++                        return rounded || position.x < -tolerance || position.y < -tolerance ||
++                            position.x + size.x > paint_bounds.x + tolerance || position.y + size.y > paint_bounds.y + tolerance;
++                    };
 +                    if (decorator.box.repeat[0] || decorator.box.repeat[1]) {
 +                        // Tiles start at the placed layer and repeat both ways over the paint box along a repeating
 +                        // axis, one tile at the placed layer along the other; the paint box's clip mask cuts the edge
@@ -1001,27 +1017,25 @@ index bac382b..447f8ee 100644
 +                        const int rows = counts[1];
 +                        if (columns * rows > 4096)
 +                            throw std::runtime_error("A repeating UI background layer exceeds 4096 tiles.");
-+                        decorator.rounded_clip = true;
++                        decorator.rounded_clip = false;
 +                        for (int row = 0; row < rows; ++row)
 +                            for (int column = 0; column < columns; ++column) {
-+                                const Vector2f offset = paint_box.GetFillOffset() + start + Vector2f(float(column) * size.x, float(row) * size.y);
++                                const Vector2f position = start + Vector2f(float(column) * size.x, float(row) * size.y);
++                                const Vector2f offset = paint_box.GetFillOffset() + position;
 +                                const RenderBox tile(size, paint_box.GetBorderOffset(), {offset.y, 0, 0, offset.x}, {});
 +                                element->decorator_render_box = &tile;
-+                                if (const DecoratorDataHandle data = decorator.decorator->GenerateElementData(element, decorator.paint_area))
-+                                    decorator.tiles.push_back(data);
++                                if (const DecoratorDataHandle data = decorator.decorator->GenerateElementData(element, decorator.paint_area)) {
++                                    const bool clip = needs_clip(position, 0.f);
++                                    decorator.tiles.push_back({data, clip});
++                                    decorator.rounded_clip = decorator.rounded_clip || clip;
++                                }
 +                                else
 +                                    decorator_data_failed = true;
 +                            }
 +                        paints = false;
 +                        return DecoratorDataHandle(0);
 +                    }
-+                    bool overflows_paint_box = false;
-+                    for (int axis = 0; axis < 2; ++axis)
-+                        if (placed[axis] < -0.01f || placed[axis] + size[axis] > paint_bounds[axis] + 0.01f)
-+                            overflows_paint_box = true;
-+                    decorator.rounded_clip = overflows_paint_box;
-+                    for (const auto radius : paint_box.GetBorderRadius())
-+                        decorator.rounded_clip = decorator.rounded_clip || radius.x > 0 || radius.y > 0;
++                    decorator.rounded_clip = needs_clip(placed, 0.01f);
 +                    const Vector2f offset = paint_box.GetFillOffset() + placed;
 +                    paint_box = RenderBox(size, paint_box.GetBorderOffset(), {offset.y, 0, 0, offset.x}, {});
 +                    element->decorator_render_box = &paint_box;
@@ -1033,21 +1047,21 @@ index bac382b..447f8ee 100644
  				// Release old element data after generating new data, so that the decorator can reuse any cache.
  				if (old_data)
  					decorator.decorator->ReleaseElementData(old_data);
-+				for (const DecoratorDataHandle tile : old_tiles)
-+					decorator.decorator->ReleaseElementData(tile);
++				for (const auto& tile : old_tiles)
++					decorator.decorator->ReleaseElementData(tile.data);
  			}
  		}
  
-@@ -174,6 +257,8 @@ void ElementEffects::ReleaseEffects()
+@@ -174,6 +262,8 @@ void ElementEffects::ReleaseEffects()
  		{
  			if (decorator.decorator_data)
  				decorator.decorator->ReleaseElementData(decorator.decorator_data);
-+			for (const DecoratorDataHandle tile : decorator.tiles)
-+				decorator.decorator->ReleaseElementData(tile);
++			for (const auto& tile : decorator.tiles)
++				decorator.decorator->ReleaseElementData(tile.data);
  		}
  		list->clear();
  	}
-@@ -182,27 +267,74 @@ void ElementEffects::ReleaseEffects()
+@@ -182,27 +272,78 @@ void ElementEffects::ReleaseEffects()
  	backdrop_filters.clear();
  }
  
@@ -1072,15 +1086,15 @@ index bac382b..447f8ee 100644
 +	const auto render_decorator_entry = [this](RenderManager* manager, const DecoratorEntry& entry) {
 +		if (!entry.decorator_data && entry.tiles.empty())
 +			return;
-+		const auto render = [&]() {
-+			if (entry.decorator_data)
-+				entry.decorator->RenderElement(element, entry.decorator_data);
-+			for (const DecoratorDataHandle tile : entry.tiles)
-+				entry.decorator->RenderElement(element, tile);
-+		};
++		// The existing clip still applies. Cutting interior tiles against an extra pair of
++		// triangles introduces needless seams when the mask already has a clip path.
++		for (const auto& tile : entry.tiles)
++			if (!tile.clip || !manager)
++				entry.decorator->RenderElement(element, tile.data);
 +		if (!entry.rounded_clip || !manager)
 +		{
-+			render();
++			if (entry.decorator_data)
++				entry.decorator->RenderElement(element, entry.decorator_data);
 +			return;
 +		}
 +		// CSS background-clip / paint-box clip: keep the layer inside its (optionally rounded) paint box.
@@ -1094,7 +1108,11 @@ index bac382b..447f8ee 100644
 +				element->GetAbsoluteOffset(BoxArea::Border).Round(), transform_state ? transform_state->GetTransform() : nullptr});
 +			manager->SetClipMask(std::move(clip));
 +		}
-+		render();
++		if (entry.decorator_data)
++			entry.decorator->RenderElement(element, entry.decorator_data);
++		for (const auto& tile : entry.tiles)
++			if (tile.clip)
++				entry.decorator->RenderElement(element, tile.data);
 +		manager->SetState(saved);
 +	};
 +
@@ -1128,7 +1146,7 @@ index bac382b..447f8ee 100644
  		return;
  
  	RenderManager* render_manager = element->GetRenderManager();
-@@ -221,9 +353,34 @@ void ElementEffects::RenderEffects(RenderStage render_stage)
+@@ -221,9 +362,34 @@ void ElementEffects::RenderEffects(RenderStage render_stage)
  		Rectanglef filter_region = Rectanglef::MakeInvalid();
  		ElementUtilities::GetBoundingBox(filter_region, element, force_clip_to_self_border_box ? BoxArea::Border : BoxArea::Auto);
  
@@ -1164,7 +1182,7 @@ index bac382b..447f8ee 100644
  			for (const auto& filter : filters)
  				filter.filter->ExtendInkOverflow(element, filter_region);
  		}
-@@ -248,9 +405,10 @@ void ElementEffects::RenderEffects(RenderStage render_stage)
+@@ -248,9 +414,10 @@ void ElementEffects::RenderEffects(RenderStage render_stage)
  	{
  		const LayerHandle backdrop_source_layer = render_manager->GetTopLayer();
  
@@ -1176,7 +1194,7 @@ index bac382b..447f8ee 100644
  		}
  
  		if (!backdrop_filters.empty())
-@@ -278,10 +436,25 @@ void ElementEffects::RenderEffects(RenderStage render_stage)
+@@ -278,10 +445,25 @@ void ElementEffects::RenderEffects(RenderStage render_stage)
  			render_manager->CompositeLayers(backdrop_temp_layer, backdrop_destination_layer, BlendMode::Blend, {});
  			render_manager->PopLayer();
  			render_manager->SetScissorRegion(initial_scissor_region);
@@ -1202,7 +1220,7 @@ index bac382b..447f8ee 100644
  		if (!filters.empty() || !mask_images.empty())
  		{
  			ApplyClippingRegion(PropertyId::Filter);
-@@ -298,23 +471,88 @@ void ElementEffects::RenderEffects(RenderStage render_stage)
+@@ -298,23 +480,88 @@ void ElementEffects::RenderEffects(RenderStage render_stage)
  				render_manager->PushLayer();
  
  				for (int i = (int)mask_images.size() - 1; i >= 0; i--)
@@ -1298,7 +1316,7 @@ index bac382b..447f8ee 100644
  {
  	effects_dirty = true;
 diff --git a/Source/Core/ElementEffects.h b/Source/Core/ElementEffects.h
-index d46a377..c721529 100644
+index d46a377..12c07a6 100644
 --- a/Source/Core/ElementEffects.h
 +++ b/Source/Core/ElementEffects.h
 @@ -1,7 +1,10 @@
@@ -1336,19 +1354,23 @@ index d46a377..c721529 100644
  	// Releases existing element data of effects, and regenerates it.
  	void ReloadEffectsData();
  	// Releases all existing effects and their element data.
-@@ -39,6 +58,11 @@ private:
+@@ -39,6 +58,15 @@ private:
  		SharedPtr<const Decorator> decorator;
  		DecoratorDataHandle decorator_data;
  		BoxArea paint_area;
 +		DecoratorBox box;
 +		// A sized layer in a rounded paint box renders under that box's clip mask.
 +		bool rounded_clip = false;
-+		// A repeating layer's tiles, rendered under its paint box's clip mask.
-+		Vector<DecoratorDataHandle> tiles;
++		// Only edge tiles and tiles in rounded boxes need the additional paint-box mask.
++		struct Tile {
++			DecoratorDataHandle data;
++			bool clip;
++		};
++		Vector<Tile> tiles;
  	};
  	using DecoratorEntryList = Vector<DecoratorEntry>;
  
-@@ -60,6 +84,14 @@ private:
+@@ -60,6 +88,14 @@ private:
  	bool effects_dirty = false;
  	// If set, element data of all decorators need to be regenerated.
  	bool effects_data_dirty = false;

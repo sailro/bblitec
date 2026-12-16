@@ -81,7 +81,7 @@
     {
       "library": "rmlui",
       "file": "native/patches/rmlui/0006-backgrounds-borders-and-effects.patch",
-      "purpose": "Backgrounds, column rules, borders (dashed/double/image/percentage radii), sized/repeating decorators, box-shadow blur, clip-path, backdrop roots, group opacity, isolated multiply blending and premultiplied colour rounding",
+      "purpose": "Backgrounds, gradient tiles under borders, column rules, borders (dashed/double/image/percentage radii), sized/repeating decorators, box-shadow blur, clip-path, backdrop roots, group opacity, isolated multiply blending and premultiplied colour rounding",
       "upstream": { "state": "unsubmitted", "related": "https://github.com/mikke89/RmlUi/pull/962" },
       "variants": ["all"]
     },
