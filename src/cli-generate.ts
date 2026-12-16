@@ -1270,6 +1270,7 @@ export async function generate(
     const gpuPicking = result.manifest.features.includes("picking:gpu");
     const detailedPicking =
         result.manifest.features.includes("picking:detailed");
+    // Defaults and live rules share the same reached VAT projection table.
     const vat = gpuPicking
         ? await composeVatPickingShaders({
               regular: result.manifest.features.includes("mesh:vat"),
@@ -1317,6 +1318,7 @@ export async function generate(
                   {
                       thin: gpuInstancing,
                       detailed: detailedPicking,
+                      vat,
                   },
               ),
               ...(result.manifest.features.includes("loader:splat")

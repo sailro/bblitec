@@ -96,7 +96,7 @@ function tupleMembers(name: string, cpp: string): [string, PinnedBinding][] {
  */
 const DETAILED_CONTINUATION = `    if (info.detail && info.picked_kind == PickedNodeKind::mesh) {
         const PickDetailReadback& detail = *info.detail;
-        const MeshHandle mesh{info.picked_index, info.state->picked_generation};
+        const MeshHandle mesh = picked_mesh(info);
         populate_detailed_mesh_info(
             info,
             mesh_cpu_indices(engine, mesh),
@@ -679,7 +679,7 @@ std::string picked_node_name(
     const PickingInfo& info) {
     switch (info.picked_kind) {
         case PickedNodeKind::mesh:
-            return ${recordAt("engine.meshes", "MeshHandle{info.picked_index, info.state->picked_generation}")}.name;
+            return ${recordAt("engine.meshes", "picked_mesh(info)")}.name;
         case PickedNodeKind::splat_mesh:
             return engine.splat_meshes[info.picked_index].name;
         // A billboard sprite is not a node: the pin leaves
@@ -690,12 +690,6 @@ std::string picked_node_name(
             break;
     }
     return {};
-}
-
-MeshHandle picked_mesh(const PickingInfo& info) {
-    return info.picked_kind == PickedNodeKind::mesh
-        ? MeshHandle{info.picked_index, info.state->picked_generation}
-        : MeshHandle{};
 }
 
 std::string picked_node_name(const PickingInfo& info) {
@@ -1182,7 +1176,7 @@ js::Nullable<js::Tuple<3>> picked_normal(
     const PickingInfo& info,
     bool use_world_coordinates) {
     const bool resolved = info.picked_kind == PickedNodeKind::mesh;
-    const MeshHandle mesh{info.picked_index, info.state->picked_generation};
+    const MeshHandle mesh = picked_mesh(info);
     return picked_normal_impl(
         resolved ? mesh_cpu_normals(engine, mesh) : std::vector<float>{},
         resolved ? mesh_cpu_indices(engine, mesh)

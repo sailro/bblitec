@@ -12058,7 +12058,11 @@ GpuPickerHandle create_gpu_picker(Scene& scene);
 [[nodiscard]] std::string picked_node_name(const Engine& engine, const PickingInfo& info);
 [[nodiscard]] std::string picked_node_name(const PickingInfo& info);
 /** A picked scene node asserted to the pinned `Mesh` type. */
-[[nodiscard]] MeshHandle picked_mesh(const PickingInfo& info);
+[[nodiscard]] inline MeshHandle picked_mesh(const PickingInfo& info) {
+    return info.picked_kind == PickedNodeKind::mesh
+               ? MeshHandle{info.picked_index, info.state->picked_generation}
+               : MeshHandle{};
+}
 /** The same mesh as a handle of `engine`, which must be the pick's own engine. */
 [[nodiscard]] inline MeshHandle picked_mesh(const PickingInfo& info, const Engine& engine) {
     if (&picking_engine(info) != &engine)
@@ -12085,8 +12089,6 @@ PickingInfo gpu_pick(Engine& engine, GpuPickerHandle picker, double x, double y,
 /** The same pick under `pickAsync`'s options; see `Engine::PickOptions`. */
 PickingInfo gpu_pick(Engine& engine, GpuPickerHandle picker, double x, double y,
                      const Engine::PickOptions& options);
-/** Whether a `pickAsync` discard rule key was composed at generation (`BBLITE_PICK_DISCARD`). */
-[[nodiscard]] bool has_pick_discard_rule(std::string_view key);
 /**
  * `KHR_interactivity` (the generated flow-graph unit). The loader chains
  * `attach_flow_graphs` onto an interactive asset's scene setup, and

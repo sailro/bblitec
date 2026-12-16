@@ -212,17 +212,18 @@ void ensure_pick_pipelines(GpuState& state) {
 #endif
 
 #endif
-#if BBLITE_DEFORM_PICKING
-    // The pin's projection changes the vertex stage and its input layout;
-    // each mode retains its own affine fragment and attachment contract.
-    std::array<SDL_GPUVertexAttribute, 3> deform_attributes{};
-    deform_attributes[0] = {0, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3, 0};
-#if BBLITE_PBR_VARIANTS > 0 || BBLITE_STANDARD_SKELETON
-    deform_attributes[1] = {1, 0, SDL_GPU_VERTEXELEMENTFORMAT_UINT4,
-                            static_cast<Uint32>(offsetof(GpuVertex, joint_indices))};
-    deform_attributes[2] = {2, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4,
-                            static_cast<Uint32>(offsetof(GpuVertex, weights))};
+#if BBLITE_DEFORM_PICKING || BBLITE_VAT_PICKING
+    // VAT and skeleton projections read the same interleaved skin quads.
+    std::array<SDL_GPUVertexAttribute, 4> projected_attributes{};
+    projected_attributes[0] = position;
+#if BBLITE_GPU_DEFORMATION
+    projected_attributes[1] = {1, 0, SDL_GPU_VERTEXELEMENTFORMAT_UINT4,
+                               static_cast<Uint32>(offsetof(GpuVertex, joint_indices))};
+    projected_attributes[2] = {2, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4,
+                               static_cast<Uint32>(offsetof(GpuVertex, weights))};
 #endif
+#endif
+#if BBLITE_DEFORM_PICKING
     for (std::size_t index = 0; index < upstream::pick_deform_variants.size(); ++index) {
         const auto& variant = upstream::pick_deform_variants[index];
         for (std::size_t mode = 0; mode < 2; ++mode) {
@@ -248,7 +249,7 @@ void ensure_pick_pipelines(GpuState& state) {
                           info;
             deform_info.vertex_shader = deform_vertex.get();
             deform_info.fragment_shader = deform_fragment.get();
-            deform_info.vertex_input_state.vertex_attributes = deform_attributes.data();
+            deform_info.vertex_input_state.vertex_attributes = projected_attributes.data();
             deform_info.vertex_input_state.num_vertex_attributes = variant.skeleton ? 3u : 1u;
             program.pipeline =
                 create_sdl_gpu_graphics_pipeline(state.device, deform_vertex, &deform_info);
@@ -258,43 +259,38 @@ void ensure_pick_pipelines(GpuState& state) {
     }
 #endif
 #if BBLITE_VAT_PICKING
-    // The pin's VAT projection reads the skin quads at locations 1 and 2,
-    // which the interleaved vertex already carries.
-    std::array<SDL_GPUVertexAttribute, 3> vat_attributes{};
-    vat_attributes[0] = {0, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3, 0};
-    vat_attributes[1] = {1, 0, SDL_GPU_VERTEXELEMENTFORMAT_UINT4,
-                         static_cast<Uint32>(offsetof(GpuVertex, joint_indices))};
-    vat_attributes[2] = {2, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4,
-                         static_cast<Uint32>(offsetof(GpuVertex, weights))};
     for (std::size_t index = 0; index < upstream::pick_vat_variants.size(); ++index) {
         const auto& variant = upstream::pick_vat_variants[index];
         load_pick_program(state, state.pick_vat_programs[index][0], variant.vertex,
-                          variant.fragment, info, vat_attributes.data(), 3u,
+                          variant.fragment, info, projected_attributes.data(), 3u,
                           "SDL_CreateGPUGraphicsPipeline VAT pick");
 #if BBLITE_HAS_DETAILED_PICKING
         if (variant.detailed_vertex && variant.detailed_fragment) {
             load_pick_program(state, state.pick_vat_programs[index][1], variant.detailed_vertex,
-                              variant.detailed_fragment, detailed_info, vat_attributes.data(), 3u,
-                              "SDL_CreateGPUGraphicsPipeline VAT detailed pick");
+                              variant.detailed_fragment, detailed_info, projected_attributes.data(),
+                              3u, "SDL_CreateGPUGraphicsPipeline VAT detailed pick");
         }
 #endif
     }
 #endif
 #if BBLITE_PICK_DISCARD
-    // Each composed `discard` rule's module per pipeline its candidates
-    // draw through: the regular and thin arms over the affine pipeline's
-    // stream and targets, the detailed arm over the detailed pipeline's.
+    // A live rule may read both the projected skin and its own vertex lane.
     for (std::size_t index = 0; index < upstream::pick_discard_variants.size(); ++index) {
         const auto& variant = upstream::pick_discard_variants[index];
         for (std::size_t pipeline = 0; pipeline < pick_discard_pipelines; ++pipeline) {
-            const char* stem = pick_discard_stem(variant, pipeline);
-            if (!stem)
+            const auto& arm = variant.pipelines[pipeline];
+            if (!arm.stem)
                 continue;
-            // The rule's `vertexData` lane of the same interleaved stream.
-            std::array<SDL_GPUVertexAttribute, 2> discard_attributes{};
+            std::array<SDL_GPUVertexAttribute, 4> discard_attributes{};
             discard_attributes[0] = position;
             Uint32 attribute_count = 1;
-            if (const auto data = pick_discard_vertex_data(variant, pipeline)) {
+#if BBLITE_VAT_PICKING
+            if (arm.vat >= 0) {
+                discard_attributes = projected_attributes;
+                attribute_count = 3;
+            }
+#endif
+            if (const auto data = pick_discard_vertex_data(variant, arm)) {
                 discard_attributes[attribute_count++] = {
                     data->location, 0,
                     data->components == 2   ? SDL_GPU_VERTEXELEMENTFORMAT_FLOAT2
@@ -302,14 +298,28 @@ void ensure_pick_pipelines(GpuState& state) {
                                             : SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4,
                     data->offset};
             }
-            load_pick_program(state, state.pick_discard_programs[index][pipeline],
-                              std::string(stem) + ".vert", std::string(stem) + ".frag",
+            auto& program = state.pick_discard_programs[index][pipeline];
+            load_pick_program(state, program, std::string(arm.stem) + ".vert",
+                              std::string(arm.stem) + ".frag",
 #if BBLITE_HAS_DETAILED_PICKING
-                              pick_discard_is_detailed(pipeline) ? detailed_info :
+                              arm.detailed ? detailed_info :
 #endif
-                                                                 info,
+                                           info,
                               discard_attributes.data(), attribute_count,
                               "SDL_CreateGPUGraphicsPipeline discard pick");
+            // Tint's slot lists describe actual stage reads, not just declarations.
+            const auto& fragment = program.fragment_slots;
+            if (!fragment.textures.empty() || !fragment.storage_textures.empty() ||
+                std::find(fragment.uniforms.begin(), fragment.uniforms.end(), "vat") !=
+                    fragment.uniforms.end())
+                gpu_error("pick fragment stage reads a vertex-only projection");
+            const auto& buffers = program.vertex_slots.storage;
+            for (std::size_t entry = 0; entry < variant.storage_count; ++entry) {
+                if (variant.stages[entry] != 'v' &&
+                    std::find(buffers.begin(), buffers.end(), variant.storage_names[entry]) !=
+                        buffers.end())
+                    gpu_error("pick vertex stage reads fragment-only discard storage");
+            }
         }
     }
 #endif
@@ -427,102 +437,81 @@ void draw_pick_candidate(SDL_GPURenderPass* pass, const GpuMesh& gpu,
                    pick_candidate_instances(candidate), 0, 0, 0);
 }
 } // namespace
-#if BBLITE_VAT_PICKING
+#if BBLITE_VAT_PICKING || BBLITE_PICK_DISCARD
 namespace {
-// `bindVatPickingProjection` over this backend's reflected slots: the bake
-// and its settings block, a thin candidate's instance rows and clip params,
-// and the skin quads the interleaved vertex already carries.
-void record_vat_pick_draw(GpuState& state, SDL_GPUCommandBuffer* command, SDL_GPURenderPass* pass,
-                          const Engine& engine, const PickMeshCandidate& candidate,
-                          const GpuMesh& gpu, const MeshRecord& record,
-                          const PickSceneUniforms& scene_uniforms, bool detailed) {
-    const auto index = static_cast<std::size_t>(candidate.vat);
-    const auto& variant = upstream::pick_vat_variants[index];
-    const auto& program = state.pick_vat_programs[index][detailed ? 1u : 0u];
-    const char* what = "VAT pick";
-    const std::string mesh_block = variant.thin ? "tiMesh" : "mesh";
+// Resolve the selected module's slots together: the instance rows, rule
+// storage and VAT clip storage can all occupy the same vertex stage.
+void record_pick_program(GpuState& state, SDL_GPUCommandBuffer* command, SDL_GPURenderPass* pass,
+                         [[maybe_unused]] const Engine& engine, const PickMeshCandidate& candidate,
+                         const GpuMesh& gpu, [[maybe_unused]] const MeshRecord& record,
+                         const PickSceneUniforms& scene_uniforms,
+                         const GpuState::PickStageProgram& program, [[maybe_unused]] int rule,
+                         [[maybe_unused]] std::span<SDL_GPUBuffer* const> storage) {
+    const char* what = "mesh pick";
+    const char* mesh_block = pick_candidate_thin(candidate) ? "tiMesh" : "mesh";
     const auto blocks = [&](const std::string& name, std::size_t) -> PinnedStageBlock {
         if (name == "scene")
             return {&scene_uniforms, sizeof(scene_uniforms)};
         if (name == mesh_block)
             return {&candidate.uniforms, sizeof(candidate.uniforms)};
-        if (name == "vat")
+#if BBLITE_VAT_PICKING
+        if (candidate.vat >= 0 && name == "vat")
             return {record.vat.settings.data(), record.vat.settings.size() * sizeof(float)};
+#endif
         return {};
     };
     SDL_BindGPUGraphicsPipeline(pass, program.pipeline);
     push_stage_uniforms(command, program.vertex_slots, false, what, blocks);
     push_stage_uniforms(command, program.fragment_slots, true, what, blocks);
-    bind_stage_textures(pass, program.vertex_slots, false, what,
-                        [&](const std::string& name, std::size_t) -> SDL_GPUTextureSamplerBinding {
-                            if (name == "vatSampler" && gpu.pinned_vat_texture)
-                                return {gpu.pinned_vat_texture, state.pinned_bone_sampler};
+#if BBLITE_VAT_PICKING
+    if (candidate.vat >= 0)
+        bind_stage_textures(
+            pass, program.vertex_slots, false, what,
+            [&](const std::string& name, std::size_t) -> SDL_GPUTextureSamplerBinding {
+                if (name == "vatSampler" && gpu.pinned_vat_texture)
+                    return {gpu.pinned_vat_texture, state.pinned_bone_sampler};
 #if BBLITE_VAT_INSTANCES
-                            if (name == "vatInstanceTex" && gpu.pinned_vat_instance_texture)
-                                return {gpu.pinned_vat_instance_texture, state.pinned_bone_sampler};
+                if (name == "vatInstanceTex" && gpu.pinned_vat_instance_texture)
+                    return {gpu.pinned_vat_instance_texture, state.pinned_bone_sampler};
 #endif
-                            gpu_error(("unbound VAT pick texture: " + name).c_str());
-                        });
-    bind_stage_storage(pass, program.vertex_slots, false, what, state.storage_binding_scratch,
-                       [&](const std::string& name, std::size_t) -> SDL_GPUBuffer* {
-#if BBLITE_GPU_INSTANCING
-                           if (name == "instances")
-                               return gpu.instances;
+                gpu_error(("unbound VAT pick texture: " + name).c_str());
+            });
 #endif
-                           if (name != "vatInstanceStorage" || !record.vat.instance_storage)
-                               return nullptr;
-                           const StorageBufferHandle handle = *record.vat.instance_storage;
-                           if (handle.value >= state.storage_buffers.size())
-                               return nullptr;
-                           if (handle_at(state.storage_buffers, handle).lost &&
-                               engine.assert_storage_buffer_handle)
-                               engine.assert_storage_buffer_handle(engine, handle.value);
-                           return handle_at(state.storage_buffers, handle).buffer;
-                       });
-    draw_pick_candidate(pass, gpu, candidate);
-}
-} // namespace
-#endif
+    const auto rule_buffer = [&]([[maybe_unused]] const std::string& name,
+                                 std::size_t) -> SDL_GPUBuffer* {
 #if BBLITE_PICK_DISCARD
-namespace {
-// A composed `discard` rule's module over this backend's reflected slots:
-// the scene and mesh blocks, a thin candidate's instance rows, and the
-// rule's storage entries by their WGSL names.
-void record_discard_pick_draw(GpuState& state, SDL_GPUCommandBuffer* command,
-                              SDL_GPURenderPass* pass, const PickMeshCandidate& candidate,
-                              const GpuMesh& gpu, const PickSceneUniforms& scene_uniforms,
-                              const PickDiscardDraw& draw,
-                              const std::vector<SDL_GPUBuffer*>& storage) {
-    const auto variant_index = static_cast<std::size_t>(draw.variant);
-    const auto& variant = upstream::pick_discard_variants[variant_index];
-    const auto& program = state.pick_discard_programs[variant_index][draw.pipeline];
-    const char* what = "discard pick";
-    const std::string mesh_block = pick_discard_is_thin(draw.pipeline) ? "tiMesh" : "mesh";
-    const auto blocks = [&](const std::string& name, std::size_t) -> PinnedStageBlock {
-        if (name == "scene")
-            return {&scene_uniforms, sizeof(scene_uniforms)};
-        if (name == mesh_block)
-            return {&candidate.uniforms, sizeof(candidate.uniforms)};
-        return {};
-    };
-    const auto buffers = [&](const std::string& name, std::size_t) -> SDL_GPUBuffer* {
-#if BBLITE_GPU_INSTANCING
-        if (name == "instances")
-            return gpu.instances;
-#endif
-        for (std::size_t entry = 0; entry < variant.storage_count; ++entry) {
-            if (name == variant.storage_names[entry])
-                return storage[entry];
+        if (rule >= 0) {
+            const auto& variant = upstream::pick_discard_variants[static_cast<std::size_t>(rule)];
+            for (std::size_t entry = 0; entry < variant.storage_count; ++entry) {
+                if (name == variant.storage_names[entry])
+                    return storage[entry];
+            }
         }
+#endif
         return nullptr;
     };
-    SDL_BindGPUGraphicsPipeline(pass, program.pipeline);
-    push_stage_uniforms(command, program.vertex_slots, false, what, blocks);
-    push_stage_uniforms(command, program.fragment_slots, true, what, blocks);
+    const auto vertex_buffer = [&](const std::string& name, std::size_t slot) -> SDL_GPUBuffer* {
+#if BBLITE_GPU_INSTANCING
+        if (pick_candidate_thin(candidate) && name == "instances")
+            return gpu.instances;
+#endif
+#if BBLITE_VAT_PICKING
+        if (candidate.vat >= 0 && name == "vatInstanceStorage" && record.vat.instance_storage) {
+            const StorageBufferHandle handle = *record.vat.instance_storage;
+            if (handle.value >= state.storage_buffers.size())
+                return nullptr;
+            if (handle_at(state.storage_buffers, handle).lost &&
+                engine.assert_storage_buffer_handle)
+                engine.assert_storage_buffer_handle(engine, handle.value);
+            return handle_at(state.storage_buffers, handle).buffer;
+        }
+#endif
+        return rule_buffer(name, slot);
+    };
     bind_stage_storage(pass, program.vertex_slots, false, what, state.storage_binding_scratch,
-                       buffers);
+                       vertex_buffer);
     bind_stage_storage(pass, program.fragment_slots, true, what, state.storage_binding_scratch,
-                       buffers);
+                       rule_buffer);
     draw_pick_candidate(pass, gpu, candidate);
 }
 } // namespace
@@ -630,21 +619,13 @@ PickingInfo pick_sdl_gpu_scene(GpuState& state, Engine& engine,
     [[maybe_unused]] const std::vector<PickDiscardDraw> discard_draws =
         prepare_pick_discard(engine, render_plan, candidates, ranges, options, detailed);
 #if BBLITE_PICK_DISCARD
-    std::vector<OwnedSdlBuffer> discard_storage;
-    std::vector<std::vector<SDL_GPUBuffer*>> discard_buffers(discard_draws.size());
-    if (!discard_draws.empty()) {
-        GpuBufferUploadBatch uploads(state.device);
-        for (std::size_t slot = 0; slot < discard_draws.size(); ++slot) {
-            for (const std::vector<std::uint8_t>& bytes : discard_draws[slot].storage) {
-                discard_storage.push_back(
-                    OwnedSdlBuffer{uploads.upload(SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ,
-                                                  bytes.data(), bytes.size()),
-                                   {state.device}});
-                discard_buffers[slot].push_back(discard_storage.back().get());
-            }
-        }
-        uploads.submit();
-    }
+    GpuBufferUploadBatch uploads(state.device);
+    const PickDiscardBuffers<OwnedSdlBuffer> discard_buffers(discard_draws, [&](const auto& bytes) {
+        return OwnedSdlBuffer{
+            uploads.upload(SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ, bytes.data(), bytes.size()),
+            {state.device}};
+    });
+    uploads.submit();
 #endif
 
     SdlGpuCommand command{SDL_AcquireGPUCommandBuffer(state.device)};
@@ -729,25 +710,33 @@ PickingInfo pick_sdl_gpu_scene(GpuState& state, Engine& engine,
     for (std::size_t slot = 0; slot < candidates.size(); ++slot) {
         const PickMeshCandidate& candidate = candidates[slot];
         const GpuMesh& gpu = pick_meshes[candidate.item_index];
+#if BBLITE_VAT_PICKING || BBLITE_PICK_DISCARD
+        const GpuState::PickStageProgram* program = nullptr;
+        int rule = -1;
+        std::span<SDL_GPUBuffer* const> storage;
 #if BBLITE_VAT_PICKING
-        if (candidate.vat >= 0) {
-            record_vat_pick_draw(
-                state, command, pass, engine, candidate, gpu,
-                handle_at(engine.meshes, render_plan.items[candidate.item_index].mesh),
-                scene_uniforms, detailed);
-            program_bound = true;
-            continue;
-        }
+        if (candidate.vat >= 0)
+            program = &state.pick_vat_programs[static_cast<std::size_t>(candidate.vat)]
+                                              [detailed ? 1u : 0u];
 #endif
 #if BBLITE_PICK_DISCARD
         if (!discard_draws.empty() && discard_draws[slot].variant >= 0) {
-            record_discard_pick_draw(state, command, pass, candidate, gpu, scene_uniforms,
-                                     discard_draws[slot], discard_buffers[slot]);
+            const PickDiscardDraw& draw = discard_draws[slot];
+            rule = draw.variant;
+            storage = discard_buffers.bindings[slot];
+            program = &state.pick_discard_programs[static_cast<std::size_t>(rule)][draw.pipeline];
+        }
+#endif
+        if (program) {
+            if (!program->pipeline)
+                gpu_error("mesh pick program was not composed");
+            record_pick_program(
+                state, command, pass, engine, candidate, gpu,
+                handle_at(engine.meshes, render_plan.items[candidate.item_index].mesh),
+                scene_uniforms, *program, rule, storage);
             program_bound = true;
             continue;
         }
-#endif
-#if BBLITE_VAT_PICKING || BBLITE_PICK_DISCARD
         if (program_bound) {
             // Back to the affine program and the scene block it reads.
             SDL_BindGPUGraphicsPipeline(pass,

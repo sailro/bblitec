@@ -1149,6 +1149,15 @@ struct IteratorState {
     void finish();
 };
 
+#if BBLITE_WEB_OBJECTS
+/** A DataView: the native view, and the ArrayBuffer object it views, which `buffer` reads. */
+struct DataViewState {
+    js::DataView view;
+    Value buffer;
+    void gc_trace(const js::TraceVisitor& visitor) const { visitor(buffer); }
+};
+#endif
+
 /** A typed array: its elements, and its buffer's object once it is read or given. */
 struct TypedArrayState {
     TypedNumbers numbers;

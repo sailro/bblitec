@@ -26,13 +26,6 @@
 
 namespace bbl::ir {
 
-/** A DataView: the native view, and the ArrayBuffer object it views, which `buffer` reads. */
-struct DataViewState {
-    js::DataView view;
-    Value buffer;
-    void gc_trace(const js::TraceVisitor& visitor) const { visitor(buffer); }
-};
-
 /** A DOMRect: its origin and its size, which its edges derive. */
 struct DomRectState {
     double x = 0.0;

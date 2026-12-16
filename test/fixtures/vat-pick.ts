@@ -8,6 +8,7 @@ import {
     createHemisphericLight,
     createSceneContext,
     createStorageBuffer,
+    enableDetailedPicking,
     goToFrame,
     loadGltf,
     pauseAnimation,
@@ -124,5 +125,94 @@ const second = await pose(20);
 let moved = 0;
 for (let i = 0; i < first.length; i++) if (first[i] !== second[i]) moved++;
 if (moved === 0) throw new Error("VAT picks must follow the baked pose");
+
+// The advanced mesh, texture-instance and storage-instance pipelines must
+// combine the baked pose with both live shader stages, not select one or the other.
+const detailed = createGpuPicker(scene);
+enableDetailedPicking(detailed);
+const offsets = new Float32Array([1, 0, 0, 0, 0]);
+const shift = offsets.subarray(1);
+const mask = new Uint32Array([1, 0]);
+const view = new DataView(mask.buffer, 4, 4);
+let calls = 0;
+let apply = true;
+const rule = {
+    key: "stage-mask",
+    vertexData: "uv" as const,
+    wgsl: "fn shouldDiscardPick(input: PickDiscardInput) -> bool { return mask[0] != 0u; }",
+    worldAdjustWgsl: "fn adjustPickWorld(input: PickWorldInput) -> vec3f { return input.worldPos + select(offset[0].xyz, -offset[0].xyz, input.thinInstanceIndex == 1u); }",
+    storage: [
+        { name: "offset", type: "array<vec4f>", vertex: true, data: () => { calls++; return apply ? shift : null; } },
+        { name: "mask", type: "array<u32>", data: () => { calls++; return view; } },
+    ],
+};
+
+async function checkRule(target: Mesh, thin: boolean): Promise<[number, number]> {
+    for (const mesh of scene.meshes) mesh.pickable = mesh === target;
+    for (let i = 0; i < 9; i++) {
+        const x = canvas.clientWidth * (0.5 + ((i % 3) - 1) * 0.07);
+        const y = canvas.clientHeight * (0.5 + (Math.floor(i / 3) - 1) * 0.07);
+        const first = await pickAsync(picker, x, y);
+        if (!first.hit) continue;
+        if (first.pickedMesh !== target || (thin && first.thinInstanceIndex !== 0)) throw new Error("baseline identity");
+        const start = calls;
+        apply = true;
+        const shown = await pickAsync(picker, x, y, { discard: rule });
+        if (!shown.hit || shown.pickedMesh !== target || (thin && shown.thinInstanceIndex !== 0)) throw new Error("ruled identity");
+        const full = await pickAsync(detailed, x, y, { discard: rule });
+        if (!full.hit || full.pickedMesh !== target || full.faceId < 0) throw new Error("ruled detail");
+        mask[1] = 1;
+        if ((await pickAsync(picker, x, y, { discard: rule })).hit) throw new Error("fragment mask");
+        mask[1] = 0;
+        shift[1] = 100;
+        if ((await pickAsync(detailed, x, y, { discard: rule })).hit) throw new Error("displacement");
+        apply = false;
+        if (!(await pickAsync(picker, x, y, { discard: rule })).hit) throw new Error("default fallback");
+        if (calls - start !== 9) throw new Error("null must skip the remaining storage entries");
+        shift[1] = 0;
+        return [x, y];
+    }
+    throw new Error("no baseline hit");
+}
+
+await checkRule(vatMesh, false);
+await checkRule(storageMesh, true);
+const [px, py] = await checkRule(textureMesh, true);
+// Equal read-only bindings on two meshes still call both providers for each mesh.
+// A later pick must see the mutation through the same view.
+vatMesh.pickable = true;
+apply = true;
+const sharedStart = calls;
+if (!(await pickAsync(picker, px, py, { discard: rule })).hit || calls - sharedStart !== 4) throw new Error("shared storage");
+mask[1] = 1;
+if ((await pickAsync(detailed, px, py, { discard: rule })).hit || calls - sharedStart !== 8) throw new Error("stale shared mask");
+mask[1] = 0;
+vatMesh.pickable = false;
+
+// The adjustment swaps which row covers the same pixel. A named range
+// hides only the rows it names; an empty range must not hide the mesh.
+const pair = new Float32Array(32);
+pair.set(identity);
+pair.set(identity, 16);
+pair[29] = 100;
+setThinInstances(textureMesh, pair, 2);
+textureHandle.setInstances(new Float32Array([clip.fromRow, last, 20, 0, clip.fromRow, last, 20, 0]));
+await waitFrames(3);
+apply = true;
+shift[1] = 100;
+const visible = await pickAsync(detailed, px, py, {
+    discard: rule, ignore: [{ mesh: textureMesh, thinInstanceRange: { start: 0, count: 1 } }],
+});
+if (!visible.hit || visible.thinInstanceIndex !== 1) throw new Error("expected the adjusted second instance");
+const empty = await pickAsync(picker, px, py, {
+    discard: rule, ignore: { mesh: textureMesh, thinInstanceRange: { start: 1, count: 0 } },
+});
+if (!empty.hit || empty.thinInstanceIndex !== 1) throw new Error("empty range");
+const hidden = await pickAsync(picker, px, py, {
+    discard: rule, ignore: { mesh: textureMesh, thinInstanceRange: { start: 1, count: 1 } },
+});
+if (hidden.hit) throw new Error("excluded second instance still hit");
+
 // A green clear marks a run that passed every check.
 scene.clearColor = { r: 0, g: 1, b: 0, a: 1 };
+canvas.dataset.ready = "true";

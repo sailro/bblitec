@@ -2,7 +2,9 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
     composeDetailedThinInstancePickingShader,
+    composePickDiscardShaders,
     composeVatPickingShaders,
+    pickDiscardHeader,
     vatPickingHeader,
 } from "../src/pinned-picking-shaders.js";
 import { importPinnedModule } from "../src/pinned-shader-composer.js";
@@ -132,5 +134,77 @@ test("VAT picking composes each reached pin projection arm through the advanced 
             thinStorage: false,
         }),
         [],
+    );
+});
+
+test("live rules compose with the exact VAT pose, attribute and detail mode", async () => {
+    const vat = await composeVatPickingShaders({
+        regular: true,
+        thinTexture: true,
+        thinStorage: true,
+        detailed: true,
+    });
+    const simple = {
+        key: "coverage",
+        wgsl: "fn shouldDiscardPick(input: PickDiscardInput) -> bool { return mask[0] == input.pickId; }",
+        storage: [{ name: "mask", type: "array<u32>", vertex: false }],
+    };
+    const adjusted = {
+        key: "offset",
+        wgsl: "fn shouldDiscardPick(input: PickDiscardInput) -> bool { return mask[0] == input.pickId && input.vertexData.x > 0.0; }",
+        vertexData: "uv",
+        worldAdjustWgsl:
+            "fn adjustPickWorld(input: PickWorldInput) -> vec3f { return input.worldPos + offsets[0].xyz; }",
+        storage: [
+            ...simple.storage,
+            { name: "offsets", type: "array<vec4f>", vertex: true },
+        ],
+    };
+    const options = { thin: true, detailed: true, vat };
+    assert.deepEqual(await composePickDiscardShaders([], options), []);
+    const rules = await composePickDiscardShaders([simple, adjusted], options);
+    const advanced = await importPinnedModule<{
+        pickingShaderVariantSource(thin: boolean, options: object): string;
+    }>("picking/picking-advanced-shader.js");
+    const header = pickDiscardHeader(rules);
+    const stems = new Set<string>();
+    for (const { rule, pipelines } of rules) {
+        const payload = rule.vertexData !== undefined;
+        for (const arm of pipelines) {
+            assert.ok(!stems.has(arm.stem));
+            stems.add(arm.stem);
+            assert.ok(header.includes(JSON.stringify(arm.stem)));
+            assert.equal(arm.advanced, payload || arm.thin || arm.vat >= 0);
+            assert.equal(arm.wgsl.includes("vatSampler"), arm.vat >= 0);
+        }
+        for (const [index, projection] of vat.entries()) {
+            const arms = pipelines.filter((arm) => arm.vat === index);
+            assert.equal(arms.length, payload && !projection.thin ? 4 : 2);
+            for (const arm of arms) {
+                assert.equal(arm.thin, projection.thin);
+                if (arm.thin) assert.equal(arm.vertexData, false);
+                assert.equal(
+                    arm.wgsl,
+                    advanced.pickingShaderVariantSource(projection.thin, {
+                        discardWgsl: rule.wgsl,
+                        worldAdjustWgsl: rule.worldAdjustWgsl,
+                        storage: rule.storage,
+                        vertexDataComponents: arm.vertexData ? 2 : 0,
+                        exposeVertexData: payload,
+                        detailed: arm.detailed,
+                        _vertexProjection: projection.projection,
+                    }),
+                );
+            }
+        }
+    }
+    assert.match(header, /"fv", 2/);
+    const affine = await composePickDiscardShaders([simple], {
+        thin: false,
+        detailed: false,
+    });
+    assert.deepEqual(
+        affine.flatMap(({ pipelines }) => pipelines.map(({ stem }) => stem)),
+        ["picking-discard-0"],
     );
 });

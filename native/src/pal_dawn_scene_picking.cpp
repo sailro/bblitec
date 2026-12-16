@@ -39,7 +39,7 @@ WGPURenderPipeline create_dawn_pick_mesh_pipeline(
     attributes[0].shaderLocation = 0;
     attributes[0].offset = 0;
     attributes[0].format = WGPUVertexFormat_Float32x3;
-#if BBLITE_GPU_DEFORMATION && (BBLITE_PBR_VARIANTS > 0 || BBLITE_STANDARD_SKELETON)
+#if BBLITE_GPU_DEFORMATION
     attributes[1].shaderLocation = 1;
     attributes[1].offset = offsetof(GpuVertex, joint_indices);
     attributes[1].format = WGPUVertexFormat_Uint32x4;
@@ -228,6 +228,12 @@ PickingInfo pick_dawn_scene(DawnState& state, Engine& engine, const upstream::Re
     [[maybe_unused]] const CameraRecord& camera = *request->camera;
     [[maybe_unused]] const upstream::PickPointer& pointer = request->pointer;
     ensure_dawn_pick_targets(state.device, state.pick_targets);
+#if BBLITE_VAT_PICKING
+    // The pin exposes the projection's group 3 only to the vertex stage.
+    const auto vat_stages = [](const upstream::PickVatVariant& variant) {
+        return std::array<DawnLayoutStage, 1>{{{variant.vertex, WGPUShaderStage_Vertex}}};
+    };
+#endif
     if (!state.pick_mesh_pipeline) {
         state.pick_scene_layout = create_dawn_pick_scene_layout(state.device);
         state.pick_mesh_layout = create_dawn_pick_mesh_layout(state.device);
@@ -284,10 +290,7 @@ PickingInfo pick_dawn_scene(DawnState& state, Engine& engine, const upstream::Re
         for (std::size_t index = 0; index < upstream::pick_vat_variants.size(); ++index) {
             const auto& variant = upstream::pick_vat_variants[index];
             auto& program = state.pick_vat_programs[index];
-            const std::array<DawnLayoutStage, 2> stages{{
-                {variant.vertex, WGPUShaderStage_Vertex},
-                {variant.fragment, WGPUShaderStage_Fragment},
-            }};
+            const auto stages = vat_stages(variant);
             program.empty_layout = create_dawn_reflected_layout(state.device, stages, 2);
             WGPUBindGroupDescriptor empty_group = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
             empty_group.layout = program.empty_layout;
@@ -322,23 +325,40 @@ PickingInfo pick_dawn_scene(DawnState& state, Engine& engine, const upstream::Re
         for (std::size_t index = 0; index < upstream::pick_discard_variants.size(); ++index) {
             const auto& variant = upstream::pick_discard_variants[index];
             for (std::size_t pipeline = 0; pipeline < pick_discard_pipelines; ++pipeline) {
-                const char* stem = pick_discard_stem(variant, pipeline);
-                if (!stem)
+                const auto& arm = variant.pipelines[pipeline];
+                if (!arm.stem)
                     continue;
                 auto& program = state.pick_discard_programs[index][pipeline];
-                program.vertex = std::string(stem) + ".vert";
-                program.fragment = std::string(stem) + ".frag";
-                program.layout = create_dawn_reflected_layout(state.device, program.stages(), 2);
+                program.vertex = std::string(arm.stem) + ".vert";
+                program.fragment = std::string(arm.stem) + ".frag";
+                // Both modules declare all storage. Only entries marked vertex
+                // by createDiscardBGL are visible outside the fragment stage.
+                auto entries = dawn_reflected_layout_entries(program.stages(), 2);
+                if (entries.size() != variant.storage_count)
+                    dawn_error("pick discard storage layout mismatch");
+                for (auto& entry : entries) {
+                    if (entry.binding >= variant.storage_count)
+                        dawn_error("unexpected pick discard binding");
+                    if (variant.stages[entry.binding] != 'v')
+                        entry.visibility = WGPUShaderStage_Fragment;
+                }
+                program.layout = create_dawn_reflected_layout(state.device, entries, 2);
+                WGPUBindGroupLayout projection = nullptr;
+#if BBLITE_VAT_PICKING
+                if (arm.vat >= 0)
+                    projection =
+                        state.pick_vat_programs.at(static_cast<std::size_t>(arm.vat)).layout;
+#endif
                 WGPUBindGroupLayout mesh_layout = state.pick_mesh_layout;
 #if BBLITE_GPU_INSTANCING
-                if (pick_discard_is_thin(pipeline))
+                if (arm.thin)
                     mesh_layout = state.pick_thin_layout;
 #endif
                 program.pipeline = create_dawn_pick_mesh_pipeline(
                     state.device, state.pick_scene_layout, mesh_layout, program.vertex.c_str(),
-                    program.fragment.c_str(),
-                    pick_discard_is_detailed(pipeline) ? pick_color_targets : 2u, program.layout,
-                    nullptr, false, pick_discard_vertex_data(variant, pipeline));
+                    program.fragment.c_str(), arm.detailed ? pick_color_targets : 2u,
+                    program.layout, projection, arm.vat >= 0,
+                    pick_discard_vertex_data(variant, arm));
             }
         }
 #endif
@@ -492,7 +512,10 @@ PickingInfo pick_dawn_scene(DawnState& state, Engine& engine, const upstream::Re
     [[maybe_unused]] const std::vector<PickDiscardDraw> discard_draws =
         prepare_pick_discard(engine, render_plan, candidates, ranges, options, detailed);
 #if BBLITE_PICK_DISCARD
-    std::vector<DawnBuffer> discard_storage;
+    const PickDiscardBuffers<DawnBuffer> discard_buffers(discard_draws, [&](const auto& bytes) {
+        return DawnBuffer{
+            create_buffer(state, WGPUBufferUsage_Storage, bytes.data(), bytes.size())};
+    });
     std::vector<DawnBindGroup> discard_groups(discard_draws.size());
     for (std::size_t slot = 0; slot < discard_draws.size(); ++slot) {
         const PickDiscardDraw& draw = discard_draws[slot];
@@ -501,18 +524,13 @@ PickingInfo pick_dawn_scene(DawnState& state, Engine& engine, const upstream::Re
         const auto variant_index = static_cast<std::size_t>(draw.variant);
         const auto& variant = upstream::pick_discard_variants[variant_index];
         const auto& program = state.pick_discard_programs[variant_index][draw.pipeline];
-        const std::size_t first = discard_storage.size();
-        for (const std::vector<std::uint8_t>& bytes : draw.storage) {
-            discard_storage.emplace_back(
-                create_buffer(state, WGPUBufferUsage_Storage, bytes.data(), bytes.size()));
-        }
         discard_groups[slot] = DawnBindGroup{create_dawn_reflected_group(
             state.device, program.layout, program.stages(), 2,
             [&](std::string_view name, WGPUBindGroupEntry& entry) {
                 for (std::size_t storage = 0; storage < variant.storage_count; ++storage) {
                     if (name != variant.storage_names[storage])
                         continue;
-                    entry.buffer = discard_storage[first + storage].get();
+                    entry.buffer = discard_buffers.bindings[slot][storage];
                     entry.size = WGPU_WHOLE_SIZE;
                     return true;
                 }
@@ -659,26 +677,9 @@ PickingInfo pick_dawn_scene(DawnState& state, Engine& engine, const upstream::Re
         const DawnMesh& mesh = pick_meshes[candidates[index].item_index];
         const std::uint32_t offset =
             static_cast<std::uint32_t>(index * sizeof(DawnPickMeshUniforms));
-#if BBLITE_PICK_DISCARD
-        if (!discard_draws.empty() && discard_draws[index].variant >= 0) {
-            const PickDiscardDraw& draw = discard_draws[index];
-            wgpuRenderPassEncoderSetPipeline(
-                pass,
-                state.pick_discard_programs[static_cast<std::size_t>(draw.variant)][draw.pipeline]
-                    .pipeline);
-            wgpuRenderPassEncoderSetBindGroup(pass, 0, state.pick_scene_group, 0, nullptr);
-#if BBLITE_GPU_INSTANCING
-            if (pick_discard_is_thin(draw.pipeline))
-                wgpuRenderPassEncoderSetBindGroup(pass, 1, mesh.thin_pick_group, 1, &offset);
-            else
-#endif
-                wgpuRenderPassEncoderSetBindGroup(pass, 1, state.pick_mesh_group, 1, &offset);
-            wgpuRenderPassEncoderSetBindGroup(pass, 2, discard_groups[index].get(), 0, nullptr);
-            draw_pick_candidate(pass, mesh, candidates[index]);
-            program_bound = true;
-            continue;
-        }
-#endif
+#if BBLITE_VAT_PICKING || BBLITE_PICK_DISCARD
+        WGPURenderPipeline pipeline = nullptr;
+        WGPUBindGroup group2 = nullptr;
 #if BBLITE_VAT_PICKING
         if (candidates[index].vat >= 0) {
             const auto vat_index = static_cast<std::size_t>(candidates[index].vat);
@@ -686,10 +687,7 @@ PickingInfo pick_dawn_scene(DawnState& state, Engine& engine, const upstream::Re
             const auto& program = state.pick_vat_programs[vat_index];
             const MeshRecord& record =
                 handle_at(engine.meshes, render_plan.items[candidates[index].item_index].mesh);
-            const std::array<DawnLayoutStage, 2> stages{{
-                {variant.vertex, WGPUShaderStage_Vertex},
-                {variant.fragment, WGPUShaderStage_Fragment},
-            }};
+            const auto stages = vat_stages(variant);
             vat_groups[index] = create_dawn_reflected_group(
                 state.device, program.layout, stages, 3,
                 [&](std::string_view name, WGPUBindGroupEntry& entry) {
@@ -721,22 +719,39 @@ PickingInfo pick_dawn_scene(DawnState& state, Engine& engine, const upstream::Re
                     }
                     return false;
                 });
-            wgpuRenderPassEncoderSetPipeline(pass, program.pipelines[detailed ? 1u : 0u]);
+            pipeline = program.pipelines[detailed ? 1u : 0u];
+            group2 = program.empty_group;
+        }
+#endif
+#if BBLITE_PICK_DISCARD
+        if (!discard_draws.empty() && discard_draws[index].variant >= 0) {
+            const PickDiscardDraw& draw = discard_draws[index];
+            pipeline =
+                state.pick_discard_programs[static_cast<std::size_t>(draw.variant)][draw.pipeline]
+                    .pipeline;
+            group2 = discard_groups[index].get();
+        }
+#endif
+        if (group2) {
+            if (!pipeline)
+                dawn_error("mesh pick program was not composed");
+            wgpuRenderPassEncoderSetPipeline(pass, pipeline);
             wgpuRenderPassEncoderSetBindGroup(pass, 0, state.pick_scene_group, 0, nullptr);
 #if BBLITE_GPU_INSTANCING
-            if (variant.thin)
+            if (candidates[index].thin)
                 wgpuRenderPassEncoderSetBindGroup(pass, 1, mesh.thin_pick_group, 1, &offset);
             else
 #endif
                 wgpuRenderPassEncoderSetBindGroup(pass, 1, state.pick_mesh_group, 1, &offset);
-            wgpuRenderPassEncoderSetBindGroup(pass, 2, program.empty_group, 0, nullptr);
-            wgpuRenderPassEncoderSetBindGroup(pass, 3, vat_groups[index], 0, nullptr);
+            wgpuRenderPassEncoderSetBindGroup(pass, 2, group2, 0, nullptr);
+#if BBLITE_VAT_PICKING
+            if (vat_groups[index])
+                wgpuRenderPassEncoderSetBindGroup(pass, 3, vat_groups[index], 0, nullptr);
+#endif
             draw_pick_candidate(pass, mesh, candidates[index]);
             program_bound = true;
             continue;
         }
-#endif
-#if BBLITE_VAT_PICKING || BBLITE_PICK_DISCARD
         if (program_bound) {
             // Back to the affine program and the scene group it reads.
             wgpuRenderPassEncoderSetPipeline(pass,
