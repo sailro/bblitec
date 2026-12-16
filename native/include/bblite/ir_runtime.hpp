@@ -9739,8 +9739,34 @@ inline void call_event_method(const Value& event, std::string_view name) {
 }
 
 inline std::string& document_title() {
-    static std::string title;
-    return title;
+    struct Slot {
+        std::string title;
+    };
+    return js::realm_scratch<Slot>().title;
+}
+
+/** All names of the top-level Window, including the event target, share its own properties. */
+[[nodiscard]] inline const Value& window_object() {
+    struct Slot {
+        Value window = make_literal();
+    };
+    return js::realm_scratch<Slot>().window;
+}
+
+[[nodiscard]] inline const Value& standalone_document() {
+    struct Slot {
+        Value document = make_literal();
+        Slot() {
+            PropertyCache hidden, visibility, fullscreen;
+            define(document, "hidden", Value(false), hidden);
+            define(document, "visibilityState", Value(std::string("visible")), visibility);
+            define(document, "fullscreenElement", Value(Null{}), fullscreen);
+            define_accessor(document, "title",
+                            native_function([](Array<Value>) { return Value(document_title()); }),
+                            {});
+        }
+    };
+    return js::realm_scratch<Slot>().document;
 }
 
 /** `setEffectTexture`'s binding key (`bbl::EffectBindingKey`): a string name or numeric binding index. */

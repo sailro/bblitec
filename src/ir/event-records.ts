@@ -488,7 +488,7 @@ function pointerSamplesCpp(): string {
     return `[&]() -> bbl::ir::Value {
         if (event.payload_kind != bbl::DomInputEventKind::Pointer) return {};
         if (!event.dom || !event.dom->trusted || event.dom->type != "pointermove") return ${emptySamplesCpp};
-        auto saved = std::make_tuple(event, bbl::ir::box_engine(${domEventTargetCpp("event", "target")}), bbl::ir::Value{});
+        auto saved = std::make_tuple(event, bbl::ir::event_target_value(${domEventTargetCpp("event", "target")}), bbl::ir::Value{});
         return bbl::ir::Value(bbl::ir::Function(bbl::js::make_closure(std::move(saved),
             [](auto& env, bbl::ir::Value, bbl::js::Array<bbl::ir::Value>) {
                 auto& sample = std::get<2>(env);
@@ -593,7 +593,7 @@ export function eventRecordCpp(
         const read =
             name === "defaultPrevented"
                 ? "bbl::ir::Value(flags.is_default_prevented())"
-                : `bbl::ir::nullable_engine(${domEventTargetCpp("flags", "currentTarget")})`;
+                : `bbl::ir::event_target_value(${domEventTargetCpp("flags", "currentTarget")})`;
         getters.push(
             `bbl::ir::define_accessor(record, "${name}", bbl::ir::Value(bbl::ir::Function(bbl::js::make_closure(std::tuple<bbl::PlatformEventFlags>{event}, [](auto& env, bbl::ir::Value, bbl::js::Array<bbl::ir::Value>) { const auto& flags = std::get<0>(env); return ${read}; }))), {});`,
         );
@@ -610,9 +610,9 @@ export function eventRecordCpp(
             // Its target, the native DOM target boxed: what an element
             // interface's `instanceof` tests (`dom_instance_target`).
             if (name === "target")
-                return `bbl::ir::box_engine(${domEventTargetCpp("event", "target")})`;
+                return `bbl::ir::event_target_value(${domEventTargetCpp("event", "target")})`;
             if (name === "relatedTarget")
-                return `bbl::ir::box_engine(${domEventTargetCpp("event", "relatedTarget")})`;
+                return `bbl::ir::event_target_value(${domEventTargetCpp("event", "relatedTarget")})`;
             if (name === "type")
                 return "bbl::ir::Value(event.dom ? event.dom->type : std::string{})";
             if (name === "isTrusted")

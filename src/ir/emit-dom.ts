@@ -495,7 +495,7 @@ export function uiElementRead(
         };
     if (name === "ownerDocument")
         return {
-            cpp: `[&]() -> bbl::ir::Value { static const bbl::ir::Shape& shape = bbl::ir::Shape::literal({"documentElement", "body", "head", "activeElement", "title", "fullscreenElement"}); return bbl::ir::make_object(shape, {bbl::ir::box_engine(bbl::ui_document_root(${engine}, bbl::UiDocumentPart::Html)), bbl::ir::box_engine(bbl::ui_document_root(${engine}, bbl::UiDocumentPart::Body)), bbl::ir::box_engine(bbl::ui_document_root(${engine}, bbl::UiDocumentPart::Head)), bbl::ir::box_engine(bbl::ui_active_element(${engine})), bbl::ir::Value(bbl::ir::document_title()), bbl::ir::Value(bbl::js::Null{})}); }()`,
+            cpp: `(static_cast<void>(${object.cpp}), bbl::ir::document_object(${engine}))`,
         };
     if (name === "childElementCount")
         return {

@@ -394,10 +394,28 @@ export function engineStage(
     // what each call site passes.
     if (!engine) {
         if (!pageRealm) dropEntryReporter(program, checker);
+        let dispatches = false;
+        if (!workerModule) {
+            for (const fn of program.functions)
+                rewriteFunction(fn, (expression) => {
+                    if (expression.kind !== "call") return undefined;
+                    const dispatch = matchCallFoldRule(
+                        expression,
+                        CUSTOM_EVENT_DISPATCH,
+                        checker,
+                    );
+                    if (dispatch) dispatches = true;
+                    return dispatch;
+                });
+        }
         hoistNestedAwaits(program, checker);
         recordLocalInitializers(program);
         recordParameterArguments(program, checker);
-        const realm = pageRealm || messaging || needsApplicationRealm(program);
+        const realm =
+            pageRealm ||
+            messaging ||
+            dispatches ||
+            needsApplicationRealm(program);
         return {
             engine,
             entryWrapper: undefined,
@@ -6754,6 +6772,35 @@ type PinnedHandleMemberRule =
 const isPhysicsWorld = (owner: IrExpression): boolean =>
     engineHandleKind(unview(owner).type) === "physics-world";
 
+// A Window-only entry reaches the same custom dispatch as a scene, without running
+// the pinned engine member rewrites.
+const CUSTOM_EVENT_DISPATCH: PinnedCallFoldRule = {
+    kind: "call-fold",
+    arity: 1,
+    match: (call) => {
+        const target =
+            call.callee.kind === "intrinsic"
+                ? DISPATCH_CUSTOM_EVENTS.get(call.callee.name)
+                : undefined;
+        const constructed = target
+            ? unview(call.arguments[0]!.value)
+            : undefined;
+        return target &&
+            constructed?.kind === "new-intrinsic" &&
+            constructed.name === "CustomEvent"
+            ? {
+                  ...call,
+                  callee: {
+                      kind: "intrinsic",
+                      name: target.name,
+                      optional: false,
+                  },
+                  arguments: constructed.arguments,
+              }
+            : undefined;
+    },
+};
+
 const PINNED_HANDLE_MEMBER_RULES: readonly PinnedHandleMemberRule[] = [
     // ---- pre-engine: thin-instance upload helper ----------------------------
     {
@@ -6978,33 +7025,7 @@ const PINNED_HANDLE_MEMBER_RULES: readonly PinnedHandleMemberRule[] = [
                   )
                 : undefined,
     },
-    // `dispatchEvent(new CustomEvent(type, init))` -> `<dispatch>(type, init)`
-    {
-        kind: "call-fold",
-        arity: 1,
-        match: (call) => {
-            const target =
-                call.callee.kind === "intrinsic"
-                    ? DISPATCH_CUSTOM_EVENTS.get(call.callee.name)
-                    : undefined;
-            const constructed = target
-                ? unview(call.arguments[0]!.value)
-                : undefined;
-            return target &&
-                constructed?.kind === "new-intrinsic" &&
-                constructed.name === "CustomEvent"
-                ? {
-                      ...call,
-                      callee: {
-                          kind: "intrinsic",
-                          name: target.name,
-                          optional: false,
-                      },
-                      arguments: constructed.arguments,
-                  }
-                : undefined;
-        },
-    },
+    CUSTOM_EVENT_DISPATCH,
 ];
 
 function matchMemberReadRule(

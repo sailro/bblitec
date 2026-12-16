@@ -307,6 +307,90 @@ panel.querySelector(".old");`,
     );
 });
 
+test("a standalone document keeps identity and exposes later title changes without DOM input", (t) => {
+    const { cpp, manifest } = compileIrSource(
+        `const page = document;
+document.title = "Updated";
+console.log(page === document, page.title);`,
+        { fileName: "document-value.ts" },
+    );
+    assert.ok(!manifest.features.includes("ui:rml"));
+    assert.ok(!manifest.features.includes("input:dom"));
+    return t.test("runs natively", { skip: !native }, () => {
+        runGeneratedProgram(native!, "ir-browser/document-value", cpp, {
+            expectedOutput: "true Updated\n",
+            flags: OBSERVE_CONSOLE_FLAGS,
+        });
+    });
+});
+
+test("custom dispatch alone reaches a Window and declines unknown event names", () => {
+    const { cpp, manifest } = compileIrSource(
+        'document.dispatchEvent(new CustomEvent("ping"));',
+        { fileName: "custom-only.ts" },
+    );
+    assert.match(cpp, /bbl::pal::run_window_application\(/);
+    assert.ok(manifest.features.includes("input:dom"));
+    assert.ok(manifest.features.includes("platform:web-objects"));
+    const dynamic =
+        "document.dispatchEvent(new CustomEvent(String(performance.now())));";
+    for (const source of [dynamic, engineProgram(dynamic)])
+        assert.throws(
+            () => compileIrSource(source, { fileName: "custom-type.ts" }),
+            /A dispatched CustomEvent's type is a custom event name generation knows/,
+        );
+});
+
+test("nested custom events keep their targets, path, detail and cancellation", (t) => {
+    const { cpp } = compileIrSource(
+        `let calls = 0;
+function receiver() { calls++; return document.body; }
+const owner = receiver().ownerDocument;
+if (calls !== 1 || owner !== document || owner.body !== document.body) throw new Error("owner");
+let n = 0;
+interface Detail { value: number; self?: Detail; }
+const data: Detail = { value: 1 };
+data.self = data;
+let entered = false;
+window.addEventListener("inner", e => {
+    if (e.composedPath().length !== 1) throw new Error("window path");
+    if (e.target !== window || e.currentTarget !== window || e.composedPath()[0] !== window) throw new Error("window target");
+    entered = true;
+});
+let reads = "";
+document.addEventListener("ping", e => {
+    n++;
+    const custom = e as CustomEvent<typeof data>;
+    if (custom.detail !== data || custom.detail.self !== data || custom.detail.value !== 1)
+        throw new Error("identity");
+    custom.detail.value++;
+    if (e.composedPath().length !== 2) throw new Error("path");
+    if (e.target !== document || e.currentTarget !== document) throw new Error("document target");
+    const path = e.composedPath();
+    if (path[0] !== document || path[1] !== window) throw new Error("path identities");
+    window.dispatchEvent(new CustomEvent("inner"));
+    if (!entered || e.composedPath().length !== 2) throw new Error("nested dispatch");
+    e.preventDefault();
+    if (!e.defaultPrevented) throw new Error("preventDefault");
+});
+const init = {
+    get detail() { reads += "d"; return data; },
+    get cancelable() { reads += "c"; return true; },
+    get composed() { reads += "o"; return true; },
+    get bubbles() { reads += "b"; return true; },
+    get unrelated() { throw new Error("unrelated getter"); }
+};
+const sent = document.dispatchEvent(new CustomEvent("ping", init));
+if (sent || n !== 1 || data.value !== 2 || reads !== "bcod") throw new Error("dispatch: " + reads);
+globalThis.close();`,
+        { fileName: "custom-dispatch.ts" },
+    );
+    runWindowUi(t, "ui-custom-dispatch", cpp, {
+        BBLITE_HAS_DOM_INPUT: 1,
+        BBLITE_WEB_OBJECTS: 1,
+    });
+});
+
 test("element dispatch delivers the constructed event synchronously, including nested dispatch", (t) => {
     const { cpp, manifest } = compileIrSource(
         `const parent = document.createElement("section");

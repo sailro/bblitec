@@ -2008,7 +2008,7 @@ main().catch(console.error);
     assert.doesNotMatch(cpp, /__hook|createElementNS/);
     assert.match(cpp, /bbl::enable_flow_graph_pointer_picking\(/);
     assert.ok(manifest.features.includes("flow-graph:interactivity"));
-    // A hook the program reads back stays on global_window.
+    // A hook the program reads back stays on the Window.
     const kept = compileIrSource(
         source(
             "console.log(typeof (window as unknown as { __hook?: unknown }).__hook);",
@@ -15093,7 +15093,7 @@ test("builds markup of form controls as retained elements, and reads the locatio
     assert.match(cpp, /bbl::ui_set_attribute\([^;]*"href", /);
     assert.match(
         cpp,
-        /bbl::dispatch_custom_event\([^;]*bbl::DomEventTarget::window\(\), bbl::custom_event_from_options\("panel-ready", /,
+        /bbl::ir::dispatch_custom_event\([^;]*bbl::DomEventTarget::window\(\), "panel-ready", /,
     );
     assert.doesNotMatch(cpp, /replaceState/);
     // The controls are retained elements, which a run-time query walks.
@@ -16027,10 +16027,7 @@ console.log(source !== window.parent);
     );
     // Natively the window is top level: the framed branch is gone.
     assert.doesNotMatch(cpp, /postMessage|framed/);
-    assert.match(
-        cpp,
-        /inline const bbl::ir::Value& global_window\(\) \{ struct Slot \{ bbl::ir::Value value\{bbl::ir::make_literal\(\)\}; \}; return bbl::js::realm_scratch<Slot>\(\)\.value; \}/,
-    );
+    assert.match(cpp, /bbl::ir::window_object\(\)/);
     assert.throws(
         () =>
             compileIrSource(
@@ -16059,13 +16056,10 @@ console.log(injected);
 `,
         { fileName: "window-own-properties.ts" },
     );
-    assert.match(
-        cpp,
-        /inline const bbl::ir::Value& global_window\(\) \{ struct Slot \{ bbl::ir::Value value\{bbl::ir::make_literal\(\)\}; \}; return bbl::js::realm_scratch<Slot>\(\)\.value; \}/,
-    );
+    assert.match(cpp, /bbl::ir::window_object\(\)/);
     // A property nothing on the page sets is absent natively.
     assert.doesNotMatch(cpp, /__INJECTED_KB/);
-    assert.match(cpp, /g2_hooks\.init\(global_window\(\)\);/);
+    assert.match(cpp, /g2_hooks\.init\(bbl::ir::window_object\(\)\);/);
     assert.match(
         cpp,
         /bbl::ir::set\(t\d+, "readCount", g3_readCount\.ref\("readCount"\), cache_1\)/,
@@ -17825,7 +17819,7 @@ window.addEventListener("keydown", (event: KeyboardEvent) => {
     );
     assert.match(
         cpp,
-        /bbl::ir::box_engine\(bbl::dom_target_value\(bbl::dom_event_owner\(event\), bbl::dom_event_state\(event\)\.exposed_target\(\)\)\)/,
+        /bbl::ir::event_target_value\(bbl::dom_target_value\(bbl::dom_event_owner\(event\), bbl::dom_event_state\(event\)\.exposed_target\(\)\)\)/,
     );
     assert.match(
         cpp,

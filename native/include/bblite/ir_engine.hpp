@@ -656,13 +656,31 @@ install_engine_object_reads(Engine& engine, StoredEngine* reset_slot = nullptr) 
     return EngineObjectReadsScope(engine, reset_slot);
 }
 
+/** The document's boxed identity is also exposed by event targets and paths. */
+[[nodiscard]] inline Value document_object(Engine& engine) {
+    return box_engine(dom_target_value(engine, DomEventTarget::document()));
+}
+
+[[nodiscard]] inline Value event_target_value(const DomEventTargetValue& target) {
+    if (target.target.kind == DomEventTargetKind::Window) {
+        if (target.owner_lifetime.expired())
+            throw Unsupported("The event's Window has expired.");
+        return window_object();
+    }
+    return box_engine(target);
+}
+[[nodiscard]] inline Value event_target_value(const js::Nullable<DomEventTargetValue>& target) {
+    return target ? event_target_value(*target) : Value(Null{});
+}
+
 /** `event.composedPath()` as a JS Array of retained UI element handles and Document/Window targets. */
 template <typename Event> [[nodiscard]] Value event_composed_path_value(const Event& event) {
     Array<Value> out;
 #if BBLITE_HAS_DOM_INPUT
     for (const auto& target : dom_event_composed_path(event)) {
         const UiElementHandle element = dom_target_retained_element(target);
-        out.push_back(element.value != invalid_handle ? box_engine(element) : box_engine(target));
+        out.push_back(element.value != invalid_handle ? box_engine(element)
+                                                      : event_target_value(target));
     }
 #else
     static_cast<void>(event);

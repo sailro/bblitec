@@ -168,7 +168,6 @@ import {
 import type ts from "typescript";
 import { mayReachToJson, presentMembers } from "../compiler/type-facts.js";
 import { libraryName } from "../compiler/symbols.js";
-import { jsonAbsenceCpp } from "../compiler/values/model.js";
 
 /**
  * How emission holds a value: unboxed, as a `bbl::ir::Value`, or (an
@@ -3312,16 +3311,13 @@ export const IR_GLOBAL_VALUES: ReadonlyMap<
     [
         "document",
         (spelling) => {
-            const engine = spelling.programEngine();
-            const hidden = engine ? `${engine}.document_hidden` : "false";
-            const vis = engine
-                ? documentVisibilityCpp(
-                      `${engine}.document_hidden`,
-                      "visibilityState",
-                  )
-                : 'std::string("visible")';
+            if (spelling.workerModule())
+                return spelling.refuse("A worker does not have a document.");
+            const engine = spelling.engine();
             return {
-                cpp: `[&]() -> bbl::ir::Value { static const bbl::ir::Shape& shape = bbl::ir::Shape::literal({"hidden", "visibilityState", "title", "fullscreenElement"}); return bbl::ir::make_object(shape, {bbl::ir::Value(${hidden}), bbl::ir::Value(${vis}), bbl::ir::Value(bbl::ir::document_title()), bbl::ir::Value(bbl::js::Null{})}); }()`,
+                cpp: engine
+                    ? `bbl::ir::document_object(${engine})`
+                    : "bbl::ir::standalone_document()",
                 held: "value",
             };
         },
@@ -4407,8 +4403,7 @@ function domTargetChange(
  * engine, as an element's is; in an application realm, the window's error
  * and rejection reports (`window_on_application_error`) and its custom
  * events (`on_dom_custom`), each listener a function the call creates,
- * called with its event as a record (`application_error_value`,
- * `custom_event_value`).
+ * called with its error record or the original constructed event.
  */
 function windowListenerRows(): [string, Speller][] {
     const domChange = (
@@ -4529,8 +4524,7 @@ function windowListenerRows(): [string, Speller][] {
 
 /**
  * A custom event listener of the window or the document held as
- * `listener` (`on_dom_custom`), called with its event as a record
- * (`custom_event_value`), or its removal by the listener's identity.
+ * `listener` (`on_dom_custom`), or its removal by the listener's identity.
  */
 function customListenerChangeCpp(
     engine: string,
@@ -5352,6 +5346,20 @@ function syntheticEventRows(): NativeIntrinsicRow[] {
                 };
             }),
         ),
+        ...[...DISPATCH_CUSTOM_EVENTS.values()].map(({ name, target }) =>
+            row(name, (call, spelling) => {
+                const [type, init] = plainArguments(call, spelling, 1, 2);
+                const event = type!.constant?.value;
+                if (typeof event !== "string" || !isCustomDomEventName(event))
+                    return spelling.refuse(
+                        "A dispatched CustomEvent's type is a custom event name generation knows.",
+                    );
+                return {
+                    cpp: `bbl::ir::dispatch_custom_event(${domEngine(spelling)}, bbl::DomEventTarget::${target}(), ${cppStringLiteral(event)}, ${optionalValue(spelling, init)})`,
+                    held: "boolean",
+                };
+            }),
+        ),
         row("EventTarget.prototype.dispatchEvent", (call, spelling) => {
             const [event] = plainArguments(call, spelling, 1, 1);
             const surface = spelling.surfaceCanvasEngine();
@@ -5458,12 +5466,6 @@ export const INTRINSIC_FEATURES: ReadonlyMap<string, readonly Feature[]> =
                 ? ["input:gamepad"]
                 : ["platform:window", "ui:rml"],
         ]),
-        ...[...DISPATCH_CUSTOM_EVENTS.values()].map(
-            ({ name }): [string, readonly Feature[]] => [
-                name,
-                ["input:dom", "data:json"],
-            ],
-        ),
         ...WEB_STORAGE_ROWS.map(([name]): [string, readonly Feature[]] => [
             name,
             [WEB_STORAGE_AREAS[webStorageArea(name)].feature],
@@ -8309,31 +8311,6 @@ export const IR_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
             };
         },
     ],
-    // The window's or the document's dispatch of a CustomEvent it
-    // constructs (`dispatchCustomEventsWhole`): its detail crosses as JSON,
-    // as the target's custom event listeners read it (`custom_event_value`).
-    ...[...DISPATCH_CUSTOM_EVENTS.values()].map(
-        ({ name: dispatch, target }): [string, Speller] => [
-            dispatch,
-            (call, spelling) => {
-                const [type, init] = plainArguments(call, spelling, 1, 2);
-                const name = type!.constant?.value;
-                if (typeof name !== "string" || !isCustomDomEventName(name))
-                    spelling.refuse(
-                        "A dispatched CustomEvent's type is a custom event name generation knows.",
-                    );
-                // A nullish init is none, as an absent one.
-                const absent = jsonAbsenceCpp("undefined");
-                const options = init
-                    ? `[](const bbl::ir::Value& init) { return bbl::ir::is_nullish(init) ? ${absent} : bbl::js::json_parse(bbl::ir::json_stringify(init)); }(${spelling.convert(init, "value")})`
-                    : absent;
-                return {
-                    cpp: `bbl::dispatch_custom_event(${domEngine(spelling)}, bbl::DomEventTarget::${target}(), bbl::custom_event_from_options(${cppStringLiteral(name as string)}, ${options}))`,
-                    held: "boolean",
-                };
-            },
-        ],
-    ),
     [
         "JSON.stringify",
         (call, spelling) => {

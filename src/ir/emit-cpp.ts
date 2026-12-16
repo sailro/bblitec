@@ -9134,13 +9134,7 @@ class ProgramEmitter {
                 }
                 if (library.kind === "global") {
                     if (isTopLevelWindow(library.name)) {
-                        const windowObj =
-                            this.globalValues.get("window") ??
-                            this.firstUseGlobal(
-                                "window",
-                                "global_window",
-                                "bbl::ir::make_literal()",
-                            );
+                        const windowObj = "bbl::ir::window_object()";
                         const cache = this.cache("PropertyCache");
                         return {
                             prelude: [],
@@ -10897,13 +10891,7 @@ class ProgramEmitter {
                     node,
                     `The Window (${name}) read as a value other than an identity comparison's operand is not spelled yet.`,
                 );
-            const window =
-                this.globalValues.get("window") ??
-                this.firstUseGlobal(
-                    "window",
-                    "global_window",
-                    "bbl::ir::make_literal()",
-                );
+            const window = "bbl::ir::window_object()";
             return { cpp: window, held: "value" };
         }
         const arity = IR_GLOBAL_FUNCTIONS.get(name);
