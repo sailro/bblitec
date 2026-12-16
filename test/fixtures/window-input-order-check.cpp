@@ -397,6 +397,18 @@ int main() {
         ui_set_style_property(engine, child, "pointer-events", "auto");
         update_ui_rml_runtime(runtime, 320, 240);
         check_hit(35, child);
+
+        // A callback can move the pressed node before the default mouse-up runs.
+        // Its retained Rml element must not carry :active into the new parent.
+        runtime.context->ProcessMouseMove(35, 35, 0);
+        runtime.context->ProcessMouseButtonDown(0, 0);
+        auto* pressed = runtime.projected_elements.at(child.value).element;
+        assert(pressed->IsPseudoClassSet("active"));
+        ui_append_to_root(engine, child);
+        update_ui_rml_runtime(runtime, 320, 240);
+        runtime.context->ProcessMouseButtonUp(0, 0);
+        assert(runtime.projected_elements.at(child.value).element == pressed);
+        assert(!pressed->IsPseudoClassSet("active"));
     }
     SDL_DestroyWindow(canvas_window);
     SDL_Quit();

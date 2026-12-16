@@ -74,7 +74,7 @@
     {
       "library": "rmlui",
       "file": "native/patches/rmlui/0005-dom-elements-scroll-and-forms.patch",
-      "purpose": "DOM elements, transform-layer detection, fractional inset positioning, half-open box edges and rounded border hit testing, focused button activation, canceled press cleanup, scoped :has() and column layout invalidation, scrolling (overscroll axes, scrollbar-gutter), container queries, images (object-fit), single-line text metrics and form/search controls",
+      "purpose": "DOM elements, transform-layer detection, fractional inset positioning, half-open box edges and rounded border hit testing, focused button activation, canceled and detached press cleanup, scoped :has() and column layout invalidation, scrolling (overscroll axes, scrollbar-gutter), container queries, images (object-fit), single-line text metrics and form/search controls",
       "upstream": { "state": "unsubmitted" },
       "variants": ["all"]
     },

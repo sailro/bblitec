@@ -1,4 +1,4 @@
-DOM elements, focused button activation, canceled press cleanup, scrolling and form controls: fragment roots,
+DOM elements, focused button activation, canceled and detached press cleanup, scrolling and form controls: fragment roots,
 generated-box ownership, column layout and relative-selector invalidation, container queries, independent overscroll axes,
 stable scrollbar-gutter, stacking-context isolation, transform-layer detection, containment clipping, fractional inset positioning,
 clip-path, half-open box edges and rounded border hit testing, inline style-attribute updates and transitions,
@@ -276,7 +276,7 @@ index 29eb922..7f3d7e6 100644
  	/// Attributes such as 'data-' are used to create the views and controllers.
  	/// @return True if a data view or controller was constructed.
 diff --git a/Source/Core/Context.cpp b/Source/Core/Context.cpp
-index 31e798a..f515e0e 100644
+index 31e798a..2899504 100644
 --- a/Source/Core/Context.cpp
 +++ b/Source/Core/Context.cpp
 @@ -12,6 +12,7 @@
@@ -444,7 +444,16 @@ index 31e798a..f515e0e 100644
  		}
  	}
  
-@@ -1440,10 +1483,11 @@ Element* Context::GetElementAtPoint(Vector2f point, const Element* ignore_elemen
+@@ -1131,6 +1174,8 @@ void Context::OnElementDetach(Element* element)
+ 	auto it_active = std::find(active_chain.begin(), active_chain.end(), element);
+ 	if (it_active != active_chain.end())
+ 	{
++		// A retained element can rejoin the document after it leaves the release chain.
++		element->SetPseudoClass("active", false);
+ 		active_chain.erase(it_active);
+ 
+ 		if (active == element)
+@@ -1440,10 +1485,11 @@ Element* Context::GetElementAtPoint(Vector2f point, const Element* ignore_elemen
  	}
  
  	// Ignore elements whose pointer events are disabled.
@@ -457,7 +466,7 @@ index 31e798a..f515e0e 100644
  	bool projection_result = element->Project(point);
  
  	// Check if the point is actually within this element.
-@@ -1454,6 +1498,8 @@ Element* Context::GetElementAtPoint(Vector2f point, const Element* ignore_elemen
+@@ -1454,6 +1500,8 @@ Element* Context::GetElementAtPoint(Vector2f point, const Element* ignore_elemen
  		Rectanglei clip_region;
  		if (ElementUtilities::GetClippingRegion(element, clip_region))
  			within_element = clip_region.Contains(Vector2i(point));
