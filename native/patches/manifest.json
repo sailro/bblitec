@@ -60,7 +60,7 @@
     {
       "library": "rmlui",
       "file": "native/patches/rmlui/0003-layout-block-inline-flex-and-grid.patch",
-      "purpose": "Block, balanced columns, inline, replaced, flex and grid formatting: intrinsic widths, shrink-to-fit, auto margins, adjoining block margins, fractional inset sizing, fractional text widths, inline kerning and line boxes, collapsible white space, containment, aspect-ratio, positioned flex children, flex alignment with fractional centering and overflow, intrinsic sizing and CSS grid layout with subgrid gutter contributions and spanning growth limits",
+      "purpose": "Block, balanced columns, inline, replaced, flex and grid formatting: intrinsic widths, shrink-to-fit, auto margins, fixed containing blocks and will-change hints, adjoining block margins, fractional inset sizing, fractional text widths, inline kerning and line boxes, collapsible white space, containment, aspect-ratio, positioned flex children, flex alignment with fractional centering and overflow, intrinsic sizing and CSS grid layout with subgrid gutter contributions and spanning growth limits",
       "upstream": { "state": "unsubmitted" },
       "variants": ["all"]
     },
@@ -74,7 +74,7 @@
     {
       "library": "rmlui",
       "file": "native/patches/rmlui/0005-dom-elements-scroll-and-forms.patch",
-      "purpose": "DOM elements, transform-layer detection, local paint origins, fractional inset positioning, inset invalidation and static-position restoration, half-open box edges and rounded border hit testing, focused button activation, canceled and detached press cleanup, scoped :has() and column layout invalidation, scrolling (overscroll axes, scrollbar-gutter), container queries, images (object-fit), single-line text metrics and form/search controls",
+      "purpose": "DOM elements, transform-layer detection, local paint origins, fractional inset positioning, containing block and inset invalidation, static-position restoration, half-open box edges and rounded border hit testing, focused button activation, canceled and detached press cleanup, scoped :has() and column layout invalidation, scrolling (overscroll axes, scrollbar-gutter), container queries, images (object-fit), single-line text metrics and form/search controls",
       "upstream": { "state": "unsubmitted" },
       "variants": ["all"]
     },

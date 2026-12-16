@@ -193,6 +193,63 @@ int main() try {
         expect_near(static_cast<float>(rotated.bounding_width), 204.f);
         expect_near(static_cast<float>(rotated.bounding_height), 14.f);
     }
+    {
+        Engine engine;
+        const auto wrapper = ui_create_element(engine, "div");
+        ui_set_attribute(engine, wrapper, "style",
+                         "position:absolute;left:40px;top:15px;width:200px;height:120px;");
+        ui_append_to_root(engine, wrapper);
+        const auto pin = ui_create_element(engine, "div");
+        ui_set_attribute(engine, pin, "style",
+                         "position:fixed;right:11px;bottom:14px;width:17px;height:16px;");
+        ui_append_child(engine, wrapper, pin);
+        pal::UiRmlRuntime runtime(engine, window, 640, 480);
+        const auto check = [&](int width, int height, float left, float top) {
+            pal::update_ui_rml_runtime(runtime, width, height);
+            const auto rect = ui_get_client_rect(engine, pin);
+            expect_near(static_cast<float>(rect.left), left);
+            expect_near(static_cast<float>(rect.top), top);
+        };
+        // A positioned wrapper alone is not the fixed child's containing block.
+        check(640, 480, 612, 450);
+        check(800, 600, 772, 570);
+        ui_set_style_property(engine, wrapper, "transform", "translateX(0px)");
+        check(800, 600, 212, 105);
+        static_cast<void>(ui_remove_style_property(engine, wrapper, "transform"));
+        check(800, 600, 772, 570);
+
+        ui_set_style_property(engine, wrapper, "overflow", "auto");
+        const auto filler = ui_create_element(engine, "div");
+        ui_set_attribute(engine, filler, "style", "height:600px;");
+        ui_append_child(engine, wrapper, filler);
+        ui_set_attribute(
+            engine, pin, "style",
+            "position:fixed;left:11px;top:14px;width:17px;height:16px;pointer-events:auto;background:red;");
+        const auto scroll = [&](float offset, float x, float y, bool hit) {
+            pal::update_ui_rml_runtime(runtime, 800, 600);
+            auto* parent = runtime.projected_elements.at(wrapper.value).element;
+            auto* child = runtime.projected_elements.at(pin.value).element;
+            parent->SetScrollTop(offset);
+            expect_near(parent->GetScrollTop(), offset);
+            const auto position = child->GetAbsoluteOffset(Rml::BoxArea::Border);
+            expect_near(position.x, x);
+            expect_near(position.y, y);
+            assert((runtime.context->GetElementAtPoint(position + Rml::Vector2f{4, 4}) == child) ==
+                   hit);
+        };
+        scroll(20, 11, 14, true);
+        ui_set_style_property(engine, wrapper, "transform", "translateX(0px)");
+        scroll(0, 51, 29, true);
+        scroll(20, 51, 9, false);
+        static_cast<void>(ui_remove_style_property(engine, wrapper, "transform"));
+        scroll(20, 11, 14, true);
+        ui_set_style_property(engine, wrapper, "will-change", "opacity, transform");
+        scroll(0, 51, 29, true);
+        ui_set_style_property(engine, wrapper, "will-change", "position");
+        scroll(0, 11, 14, true);
+        ui_set_style_property(engine, wrapper, "will-change", "filter");
+        scroll(0, 51, 29, true);
+    }
     SDL_DestroyWindow(window);
     SDL_Quit();
 } catch (const std::exception& error) {

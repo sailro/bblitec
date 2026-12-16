@@ -21,7 +21,7 @@ inline bool ui_transform_layer(Rml::Element& element) {
 }
 
 inline void register_ui_style_properties() {
-    Rml::StyleSheetSpecification::RegisterProperty("will-change", "auto", false)
+    Rml::StyleSheetSpecification::RegisterProperty("will-change", "auto", false, true)
         .AddParser("string");
     Rml::StyleSheetSpecification::RegisterProperty("appearance", "auto", false)
         .AddParser("keyword", "auto, none");
