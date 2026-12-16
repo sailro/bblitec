@@ -134,6 +134,48 @@ function assertPinnedFogInfosOrder(): void {
     }
 }
 
+// Keep allocating initializers out of one giant optimizer/exception-cleanup
+// graph. Construct the source pool in its final storage before any variant
+// takes string_views into it. Only first use pays for the calls.
+function shaderTablesCpp(sources: string[], variants: string[]): string {
+    const batchSize = 16;
+    const sourceField = `std::array<std::string, ${sources.length}> shader_sources`;
+    const variantField = `std::array<ShaderVariantInfo, ${variants.length}> shader_variants`;
+    if (Math.max(sources.length, variants.length) <= batchSize) {
+        const pool = sources.length
+            ? `    static const ${sourceField}{{\n${sources.map((row) => `        ${row},`).join("\n")}\n    }};\n`
+            : "";
+        return `${pool}    static const ${variantField}{{\n${variants.map((row) => `    ${row},`).join("\n")}\n}};`;
+    }
+    const methods: string[] = [];
+    const calls: string[] = [];
+    function initialize(name: string, rows: string[]): void {
+        for (let start = 0; start < rows.length; start += batchSize) {
+            const method = `init_${name}_${start}()`;
+            const assignments = rows
+                .slice(start, start + batchSize)
+                .map(
+                    (row, i) => `            ${name}[${start + i}u] = ${row};`,
+                );
+            methods.push(`        BBLITE_NOINLINE void ${method} {
+${assignments.join("\n")}
+        }`);
+            calls.push(`            ${method};`);
+        }
+    }
+    initialize("shader_sources", sources);
+    initialize("shader_variants", variants);
+    return `    struct ShaderTables {
+${sources.length ? `        ${sourceField};\n` : ""}        ${variantField};
+${methods.join("\n")}
+        ShaderTables() {
+${calls.join("\n")}
+        }
+    };
+    static const ShaderTables tables;
+    const auto& shader_variants = tables.shader_variants;`;
+}
+
 const renderTaskModule = "src/frame-graph/render-task-base.ts";
 
 // Markers a fidelity record names, spelled once.
@@ -700,11 +742,7 @@ export class RendererLowerer {
         this.assertRenderPlanPins();
         const reachedShaderPrograms = options.shaderPrograms ?? [];
         const shaderDefaults = extractShaderMaterialDefaults(this.context);
-        const {
-            shaderVariantTable,
-            shaderVariantEntries,
-            shaderSourceEntries,
-        } = this.loweredShaderVariants(
+        const { shaderVariantCount, shaderTables } = this.loweredShaderVariants(
             reachedShaderPrograms,
             options.shaderDeclarationLists === true,
             shaderDefaults,
@@ -797,7 +835,7 @@ export class RendererLowerer {
                 options,
                 systemMatrixEnumerators,
                 linearToneMapping,
-                shaderVariantTable.length,
+                shaderVariantCount,
                 drawListRules.cullModes,
                 shaderDefaults,
             ),
@@ -805,9 +843,8 @@ export class RendererLowerer {
                 viewMatrixBody,
                 renderOrderStamps,
                 drawListRules,
-                shaderVariantTable,
-                shaderVariantEntries,
-                shaderSourceEntries,
+                shaderVariantCount,
+                shaderTables,
                 secondAnalyticLightFill,
                 perspectiveWriter,
                 orthoWriter,
@@ -1235,10 +1272,9 @@ export class RendererLowerer {
                 .map((part) => ` + ${part}`)
                 .join("")})`;
         };
-        const shaderVariantEntries = shaderVariantTable
-            .map(
-                (info) =>
-                    `    ShaderVariantInfo{
+        const shaderVariantEntries = shaderVariantTable.map(
+            (info) =>
+                `ShaderVariantInfo{
         "${info.name}",
         ${info.drawReachable},
         ShaderTopology::${info.topology === "line-list" ? "line_list" : "triangle_list"},
@@ -1288,17 +1324,14 @@ ${
         ? ""
         : `        ${info.depthBias ?? shaderDefaults.depthBias}, ${floatLiteral(info.depthBiasSlopeScale ?? shaderDefaults.depthBiasSlopeScale)}, ${info.depthOnlyFragment ?? shaderDefaults.depthOnlyFragment},\n`
 }\
-    },`,
-            )
-            .join("\n");
-        const shaderSourceEntries =
-            shaderDeclarationLists && sourcePool.size > 0
-                ? `    static const std::array<std::string, ${sourcePool.size}> shader_sources{{\n${[...sourcePool.keys()].map((text) => `        ${longStringExpr(text)},`).join("\n")}\n    }};\n`
-                : "";
+    }`,
+        );
         return {
-            shaderVariantTable,
-            shaderVariantEntries,
-            shaderSourceEntries,
+            shaderVariantCount: shaderVariantEntries.length,
+            shaderTables: shaderTablesCpp(
+                [...sourcePool.keys()].map(longStringExpr),
+                shaderVariantEntries,
+            ),
         };
     }
 
@@ -1960,9 +1993,8 @@ PbrUniforms build_pbr_uniforms(
                 standardTransparent: string;
             };
             drawListRules: PinnedDrawListRules;
-            shaderVariantTable: { readonly length: number };
-            shaderVariantEntries: string;
-            shaderSourceEntries: string;
+            shaderVariantCount: number;
+            shaderTables: string;
             secondAnalyticLightFill: string;
             perspectiveWriter: string;
             orthoWriter: string;
@@ -1973,9 +2005,8 @@ PbrUniforms build_pbr_uniforms(
             viewMatrixBody,
             renderOrderStamps,
             drawListRules,
-            shaderVariantTable,
-            shaderVariantEntries,
-            shaderSourceEntries,
+            shaderVariantCount,
+            shaderTables,
             secondAnalyticLightFill,
             perspectiveWriter,
             orthoWriter,
@@ -2248,9 +2279,7 @@ RenderFeatures build_render_features(
 
 const ShaderVariantInfo& shader_variant_info(std::uint32_t variant) {
     // Built on first use: its names and layouts allocate.
-${shaderSourceEntries}    static const std::array<ShaderVariantInfo, ${shaderVariantTable.length}> shader_variants{{
-${shaderVariantEntries}
-}};
+${shaderTables}
     if (variant >= shader_variants.size()) {
         throw std::runtime_error("Unknown shader variant id.");
     }
@@ -2277,7 +2306,7 @@ RenderDrawLists build_render_draw_lists(
     return result;
 }
 
-${shaderVariantTable.length || options.gpuInstancing ? renderTaskShaderPacketOwnersCpp(this.context, options.gpuInstancing) : ""}
+${shaderVariantCount || options.gpuInstancing ? renderTaskShaderPacketOwnersCpp(this.context, options.gpuInstancing) : ""}
 RenderDrawLists build_render_task_draw_lists(
     const RenderPlan& plan,
     const Engine& engine,
@@ -2326,7 +2355,7 @@ ${
     RenderDrawLists result;
     result.opaque.commands.reserve(task.render_meshes.size());
     result.transparent.commands.reserve(task.render_meshes.size());
-${shaderVariantTable.length || options.gpuInstancing ? `    const auto packet_owners = prepare_render_task_shader_packets(task${options.gpuInstancing ? ", engine" : ""});` : ""}
+${shaderVariantCount || options.gpuInstancing ? `    const auto packet_owners = prepare_render_task_shader_packets(task${options.gpuInstancing ? ", engine" : ""});` : ""}
 ${
     options.meshOpacity
         ? `    // An entry the task has not resolved yet resolves at this first build.
@@ -2363,7 +2392,7 @@ ${
         : "        auto overridden = bind_render_item(*found, engine, material);"
 }
         overridden.material_override = true;
-${shaderVariantTable.length || options.gpuInstancing ? `        overridden.shader_packet = packet_owners[entry_index]${options.gpuInstancing ? ".shader_packet" : ""};` : ""}
+${shaderVariantCount || options.gpuInstancing ? `        overridden.shader_packet = packet_owners[entry_index]${options.gpuInstancing ? ".shader_packet" : ""};` : ""}
 ${options.gpuInstancing ? "        overridden.thin_binding = packet_owners[entry_index].thin_binding;" : ""}
         append_draw(
             result,
@@ -2372,7 +2401,7 @@ ${options.gpuInstancing ? "        overridden.thin_binding = packet_owners[entry
             engine);
     }
     order_draw_lists(result);
-${shaderVariantTable.length || options.gpuInstancing ? "    publish_render_task_shader_packets(task, packet_owners);" : ""}
+${shaderVariantCount || options.gpuInstancing ? "    publish_render_task_shader_packets(task, packet_owners);" : ""}
     return result;
 }
 

@@ -377,8 +377,13 @@ function reachShaderProgram(
     const identity = ({ name: _name, ...candidate }: CompiledShaderProgram) =>
         JSON.stringify(candidate);
     const programIdentity = identity(program);
+    // Reject unrelated stages before serializing their WGSL. Draw and
+    // instance flags can still change while the scene is being reached.
     const existing = context.sceneManifest.reachedShaderPrograms.findIndex(
-        (candidate) => identity(candidate) === programIdentity,
+        (candidate) =>
+            candidate.vertexSource === program.vertexSource &&
+            candidate.fragmentSource === program.fragmentSource &&
+            identity(candidate) === programIdentity,
     );
     if (existing >= 0) {
         return {
