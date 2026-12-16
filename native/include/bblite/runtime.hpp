@@ -415,6 +415,10 @@ struct UiScrollIntoView {
     Alignment block = Alignment::Start;
     Alignment inline_axis = Alignment::Nearest;
     bool smooth = false;
+    bool nearest_container = false;
+    static Alignment alignment(std::string_view value);
+    void set_behavior(std::string_view value);
+    void set_container(std::string_view value);
 };
 
 /** A scrollLeft/scrollTop write in CSS pixels; the projection clamps it to the scroll range. */

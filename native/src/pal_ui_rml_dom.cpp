@@ -2283,9 +2283,7 @@ js::Nullable<UiElementHandle> ui_insert_adjacent_element(Engine& engine, UiEleme
                                  "SyntaxError");
 }
 
-namespace {
-UiScrollIntoView::Alignment scroll_alignment(std::string_view value) {
-    using Alignment = UiScrollIntoView::Alignment;
+UiScrollIntoView::Alignment UiScrollIntoView::alignment(std::string_view value) {
     if (value == "start")
         return Alignment::Start;
     if (value == "center")
@@ -2298,28 +2296,39 @@ UiScrollIntoView::Alignment scroll_alignment(std::string_view value) {
                                           "' is not a valid enum value of type "
                                           "ScrollLogicalPosition.");
 }
-} // namespace
 
-void ui_scroll_into_view(Engine& engine, UiElementHandle element, std::string_view block,
-                         std::string_view inline_axis, std::string_view behavior) {
-    // WebIDL converts dictionary members in lexicographic order.
+void UiScrollIntoView::set_behavior(std::string_view behavior) {
     if (behavior != "auto" && behavior != "instant" && behavior != "smooth")
         throw js::NamedError("TypeError", "The provided value '" + std::string(behavior) +
                                               "' is not a valid enum value of type "
                                               "ScrollBehavior.");
-    UiScrollIntoView request;
-    request.block = scroll_alignment(block);
-    request.inline_axis = scroll_alignment(inline_axis);
-    // `auto` follows the scrolling box's scroll-behavior, which the projection never sets.
-    request.smooth = behavior == "smooth";
+    smooth = behavior == "smooth";
+}
+
+void UiScrollIntoView::set_container(std::string_view value) {
+    if (value != "all" && value != "nearest")
+        throw js::NamedError("TypeError", "Invalid scrollIntoView container.");
+    nearest_container = value == "nearest";
+}
+
+void ui_scroll_into_view(Engine& engine, UiElementHandle element, UiScrollIntoView request) {
     request_ui_scroll(engine, element, request);
+}
+
+void ui_scroll_into_view(Engine& engine, UiElementHandle element, std::string_view block,
+                         std::string_view inline_axis, std::string_view behavior) {
+    UiScrollIntoView request;
+    request.set_behavior(behavior);
+    request.block = UiScrollIntoView::alignment(block);
+    request.inline_axis = UiScrollIntoView::alignment(inline_axis);
+    ui_scroll_into_view(engine, element, request);
 }
 
 void ui_scroll_into_view(Engine& engine, UiElementHandle element, bool align_to_top) {
     UiScrollIntoView request;
     request.block =
         align_to_top ? UiScrollIntoView::Alignment::Start : UiScrollIntoView::Alignment::End;
-    request_ui_scroll(engine, element, request);
+    ui_scroll_into_view(engine, element, request);
 }
 
 double ui_tab_index(Engine& engine, UiElementHandle element) {

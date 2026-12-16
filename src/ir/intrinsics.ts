@@ -1883,6 +1883,38 @@ function uiRows(): [string, Speller][] {
                 held: "void",
             };
         };
+    const insertSiblings =
+        (method: "before" | "after" | "replaceWith"): Speller =>
+        (call, spelling) => {
+            const nodes = plainArguments(
+                call,
+                spelling,
+                0,
+                Number.POSITIVE_INFINITY,
+            );
+            const eng = domEngine(spelling);
+            const target = element(
+                call.receiver,
+                spelling,
+                `ChildNode.${method} target`,
+            );
+            const items = nodes.map((arg) =>
+                arg.held === heldHandle("ui-element")
+                    ? arg.cpp
+                    : arg.held === "string"
+                      ? `bbl::ui_create_text_node(${eng}, ${arg.cpp})`
+                      : `[&](const bbl::ir::Value& v) -> bbl::UiElementHandle { return v.is<std::string>() ? bbl::ui_create_text_node(${eng}, bbl::ir::to_string(v)) : bbl::ir::unbox_engine<bbl::UiElementHandle>(v, "a DOM node"); }(${spelling.convert(arg, "value")})`,
+            );
+            const args = `${eng}, node, {${items.join(", ")}}`;
+            const insert =
+                method === "replaceWith"
+                    ? `bbl::ui_replace_with(${args})`
+                    : `bbl::ui_insert_siblings(${args}, ${method === "after" ? "true" : "false"})`;
+            return {
+                cpp: `[&](bbl::UiElementHandle node) { ${insert}; }(${target})`,
+                held: "void",
+            };
+        };
     const classList =
         (method: "add" | "remove" | "toggle"): Speller =>
         (call, spelling) => {
@@ -2251,33 +2283,24 @@ function uiRows(): [string, Speller][] {
             },
         ],
         [
-            "ChildNode.prototype.replaceWith",
+            "Element.prototype.scrollIntoView",
             (call, spelling) => {
-                const nodes = plainArguments(
-                    call,
-                    spelling,
-                    0,
-                    Number.POSITIVE_INFINITY,
-                );
-                const eng = domEngine(spelling);
+                const [arg] = plainArguments(call, spelling, 0, 1);
                 const target = element(
                     call.receiver,
                     spelling,
-                    "replaceWith's node",
+                    "scrollIntoView's element",
                 );
-                const items = nodes.map((arg) =>
-                    arg.held === heldHandle("ui-element")
-                        ? arg.cpp
-                        : arg.held === "string"
-                          ? `bbl::ui_create_text_node(${eng}, ${arg.cpp})`
-                          : `[&](const bbl::ir::Value& v) -> bbl::UiElementHandle { return v.is<std::string>() ? bbl::ui_create_text_node(${eng}, bbl::ir::to_string(v)) : bbl::ir::unbox_engine<bbl::UiElementHandle>(v, "a DOM node"); }(${spelling.convert(arg, "value")})`,
-                );
+                const engine = domEngine(spelling);
                 return {
-                    cpp: `bbl::ui_replace_with(${eng}, ${target}, {${items.join(", ")}})`,
+                    cpp: `[&](bbl::UiElementHandle node) { bbl::ir::scroll_into_view(${engine}, node, ${optionalValue(spelling, arg)}); }(${target})`,
                     held: "void",
                 };
             },
         ],
+        ["ChildNode.prototype.before", insertSiblings("before")],
+        ["ChildNode.prototype.after", insertSiblings("after")],
+        ["ChildNode.prototype.replaceWith", insertSiblings("replaceWith")],
         [
             "Node.prototype.appendChild",
             (call, spelling) => {
@@ -2341,23 +2364,6 @@ function uiRows(): [string, Speller][] {
         ],
         ["ParentNode.prototype.append", appendNodes(false)],
         ["ParentNode.prototype.replaceChildren", appendNodes(true)],
-        [
-            "ChildNode.prototype.after",
-            (call, spelling) => {
-                const target = element(
-                    call.receiver,
-                    spelling,
-                    "ChildNode.after target",
-                );
-                const nodes = plainArguments(call, spelling, 0, 16).map((arg) =>
-                    element(arg, spelling, "ChildNode.after node"),
-                );
-                return {
-                    cpp: `bbl::ui_insert_siblings(${domEngine(spelling)}, ${target}, {${nodes.join(", ")}}, true)`,
-                    held: "void",
-                };
-            },
-        ],
         [
             "Element.prototype.insertAdjacentHTML",
             (call, spelling) => {
@@ -5446,7 +5452,6 @@ export const INTRINSIC_FEATURES: ReadonlyMap<string, readonly Feature[]> =
             "HTMLTableElement.prototype.createTBody",
             "HTMLTableElement.prototype.createTHead",
             "HTMLTableSectionElement.prototype.insertRow",
-            "Element.prototype.scrollIntoView",
             "Element.prototype.requestFullscreen",
         ].map((name): [string, readonly Feature[]] => [name, ["ui:rml"]]),
 
@@ -8697,19 +8702,6 @@ export const IR_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
             cpp: `(static_cast<void>(${receiver(call, spelling, "value")}), bbl::ir::make_object(bbl::ir::Shape::literal({"locale", "timeZone"}), {bbl::ir::Value(std::string("en-US")), bbl::ir::Value(std::string("UTC"))}))`,
             held: "value",
         }),
-    ],
-    [
-        "Element.prototype.scrollIntoView",
-        (call, spelling) => {
-            const [arg] = plainArguments(call, spelling, 0, 1);
-            const discard = arg
-                ? `static_cast<void>(${spelling.convert(arg, "value")}), `
-                : "";
-            return {
-                cpp: `(static_cast<void>(${element(call.receiver, spelling, "scrollIntoView's element")}), ${discard}static_cast<void>(0))`,
-                held: "void",
-            };
-        },
     ],
     [
         "Element.prototype.requestFullscreen",

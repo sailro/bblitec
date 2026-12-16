@@ -82,6 +82,30 @@ remember_mesh_parent_provider(const Value& parent);
 [[nodiscard]] BBLITE_IR_ENGINE_INLINE Value mesh_parent_value(const Engine& engine,
                                                               MeshHandle mesh);
 
+#if BBLITE_HAS_UI
+/** Web IDL selects the boolean or dictionary overload, then converts each member in order. */
+inline void scroll_into_view(Engine& engine, UiElementHandle node, const Value& options) {
+    if (is_nullish(options)) {
+        ui_scroll_into_view(engine, node, true);
+        return;
+    }
+    if (options.is<bool>() || options.is<double>() || options.is<std::string>()) {
+        ui_scroll_into_view(engine, node, truthy(options));
+        return;
+    }
+    UiScrollIntoView request;
+    if (auto behavior = get(options, "behavior"); !behavior.is<Undefined>())
+        request.set_behavior(to_string(behavior));
+    if (auto block = get(options, "block"); !block.is<Undefined>())
+        request.block = UiScrollIntoView::alignment(to_string(block));
+    if (auto container = get(options, "container"); !container.is<Undefined>())
+        request.set_container(to_string(container));
+    if (auto axis = get(options, "inline"); !axis.is<Undefined>())
+        request.inline_axis = UiScrollIntoView::alignment(to_string(axis));
+    ui_scroll_into_view(engine, node, request);
+}
+#endif
+
 /** Convert the option bag without evaluating per-mesh callbacks until the pick. */
 [[nodiscard]] inline Engine::PickOptions pick_options(const Value& options) {
     Engine::PickOptions result;

@@ -293,6 +293,8 @@ void ui_insert_siblings(Engine& engine, UiElementHandle node,
 js::Nullable<UiElementHandle> ui_insert_adjacent_element(Engine& engine, UiElementHandle target,
                                                          std::string_view where,
                                                          UiElementHandle element);
+/** Queue the converted scroll dictionary for projection in call order. */
+void ui_scroll_into_view(Engine& engine, UiElementHandle element, UiScrollIntoView request);
 /** Element.scrollIntoView(options); invalid enum values throw TypeError. */
 void ui_scroll_into_view(Engine& engine, UiElementHandle element, std::string_view block,
                          std::string_view inline_axis, std::string_view behavior);

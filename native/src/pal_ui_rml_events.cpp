@@ -534,7 +534,9 @@ bool UiRmlRuntime::sync_scroll_requests() {
             const auto& into_view = std::get<UiScrollIntoView>(request);
             element->ScrollIntoView(Rml::ScrollIntoViewOptions(
                 alignment(into_view.block), alignment(into_view.inline_axis),
-                into_view.smooth ? Rml::ScrollBehavior::Smooth : Rml::ScrollBehavior::Instant));
+                into_view.smooth ? Rml::ScrollBehavior::Smooth : Rml::ScrollBehavior::Instant,
+                into_view.nearest_container ? Rml::ScrollParentage::Closest
+                                            : Rml::ScrollParentage::All));
         }
         scrolled = true;
     }

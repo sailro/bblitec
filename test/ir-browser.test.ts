@@ -1051,6 +1051,138 @@ test("writes an element's text and the string attributes it reflects through the
         assert.match(cpp, pattern);
 });
 
+test("optional element scrolling reaches the document without enabling input", () => {
+    const body = `function scroll(node: HTMLElement | null) { node?.scrollIntoView?.({ block: "end" }); }
+scroll(null);`;
+    for (const source of [body, engineProgram(body)]) {
+        const { cpp, manifest } = compileIrSource(source, {
+            fileName: "optional-scroll.ts",
+        });
+        assert.ok(manifest.features.includes("ui:rml"));
+        assert.ok(!manifest.features.includes("input:dom"));
+        assert.match(cpp, /bbl::ir::scroll_into_view\(/);
+    }
+});
+
+test("sibling changes, scroll options, event paths and Tab order run in a live Window", (t) => {
+    const { cpp } = compileIrSource(
+        `const log = document.createElement("div");
+log.id = "log";
+document.body.appendChild(log);
+let steps = "";
+function record(value: string): void { steps += value; log.textContent = steps; }
+function item(id: string): HTMLElement {
+    const node = document.createElement("span");
+    node.id = id;
+    return node;
+}
+const list = document.createElement("div");
+list.id = "list";
+document.body.appendChild(list);
+const a = item("a"), b = item("b"), c = item("c"), x = item("x");
+list.append(a, b, c);
+b.replaceWith(x);
+x.replaceWith(c, x);
+const kept = item("kept");
+list.append(kept);
+const detached = item("detached");
+detached.replaceWith(kept);
+record(kept.parentElement === list ? "R" : "r");
+a.insertAdjacentElement("beforebegin", item("d"));
+const e = item("e");
+record(a.insertAdjacentElement("afterend", e) === e ? "A" : "a");
+list.insertAdjacentElement("afterBegin", item("f"));
+list.insertAdjacentElement("beforeend", item("g"));
+a.before(item("p"), item("q"));
+kept.after(item("y"), x);
+const loose = item("loose");
+loose.after(item("z"));
+const orphan = item("orphan");
+record(orphan.insertAdjacentElement("afterend", item("h")) === null ? "N" : "n");
+try { a.insertAdjacentElement("middle", item("i")); } catch { record("S"); }
+try { list.insertAdjacentElement("afterbegin", list); } catch { record("H"); }
+const text = item("text");
+const marker = item("marker");
+text.appendChild(marker);
+marker.before("A", "B");
+marker.after("C");
+if (text.textContent !== "ABC") throw new Error("sibling text");
+const first = document.createElement("button");
+first.id = "first";
+first.textContent = "1";
+const panel = document.createElement("div");
+panel.id = "panel";
+panel.textContent = "2";
+const skipped = document.createElement("button");
+skipped.id = "skipped";
+skipped.textContent = "3";
+const last = document.createElement("div");
+last.id = "last";
+last.textContent = "4";
+document.body.append(first, panel, skipped, last);
+record(first.tabIndex === 0 && panel.tabIndex === -1 ? "D" : "d");
+panel.tabIndex = 0;
+skipped.tabIndex = 4294967295;
+record(skipped.tabIndex === -1 && skipped.getAttribute("tabindex") === "-1" ? "W" : "w");
+let order = "";
+function selected(): HTMLElement { order += "r"; return last; }
+function index(): number { order += "v"; return 0; }
+selected().tabIndex = index();
+// Positive tab order is explicitly unsupported by the native focus model.
+try { last.tabIndex = steps.length; } catch { record("Q"); }
+record(order === "rv" && last.getAttribute("tabindex") === "0" ? "O" : "o");
+window.addEventListener("keydown", (event) => {
+    if (event.key === "Tab") record(event.composedPath().includes(panel) ? "P" : "p");
+}, { capture: true });
+first.focus();
+const scroller = document.createElement("div");
+scroller.id = "scroller";
+scroller.style.cssText = "position:absolute;left:300px;top:0;width:100px;height:40px;overflow-y:scroll;";
+const rows: HTMLElement[] = [];
+for (const id of ["row0", "row1", "row2", "row3", "row4"]) {
+    const row = document.createElement("div");
+    row.id = id;
+    row.style.cssText = "height:30px;";
+    scroller.append(row);
+    rows.push(row);
+}
+document.body.append(scroller);
+let reads = "";
+function target(): HTMLElement { reads += "r"; return rows[1]!; }
+function options() {
+    reads += "a";
+    return {
+        get inline(): ScrollLogicalPosition { reads += "i"; return "end"; },
+        get container(): string { reads += "c"; return "nearest"; },
+        get block(): ScrollLogicalPosition { reads += "b"; return "center"; },
+        get behavior(): ScrollBehavior { reads += "h"; return "instant"; },
+    };
+}
+target().scrollIntoView(options());
+if (reads !== "rahbci") throw new Error("scroll options: " + reads);
+rows[0]!.scrollIntoView();
+rows[1]!.scrollIntoView(false);
+function absent(node: HTMLElement | null): void { node?.scrollIntoView?.(options()); }
+absent(null);
+if (reads !== "rahbci") throw new Error("evaluated skipped argument");
+function motion(): boolean { return steps.length < 0; }
+rows[2]!.scrollIntoView?.({ block: "center", behavior: motion() ? "smooth" : "auto" });
+rows[3]!.scrollIntoView({ block: "end" });
+log.scrollIntoView(false);
+function bad(): ScrollLogicalPosition { return (steps.length > 0 ? "middle" : "start") as ScrollLogicalPosition; }
+try { rows[0]!.scrollIntoView({ inline: bad() }); } catch { record("T"); }
+document.addEventListener("ping", (event) => record(event.composedPath().length === 2 ? "C" : "c"));
+if (!document.dispatchEvent(new CustomEvent("ping"))) throw new Error("uncanceled event");
+first.addEventListener("click", (event) => record(event.composedPath().includes(first) ? "M" : "m"));
+first.dispatchEvent(new MouseEvent("click", { bubbles: true }));`,
+        { fileName: "dom-element-order.ts" },
+    );
+    runWindowUi(t, "dom-element-order", cpp, {
+        BBLITE_HAS_DOM_INPUT: 1,
+        BBLITE_WEB_OBJECTS: 1,
+    });
+});
+
 test("Window controls reflect IDL keywords, form state and scroll offsets", (t) => {
     const { cpp, manifest } = compileIrSource(
         `const log = document.createElement("div");

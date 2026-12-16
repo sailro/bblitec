@@ -345,7 +345,8 @@ function needsApplicationRealm(program: IrProgram): boolean {
                     "OffscreenCanvas.prototype.convertToBlob")
         )
             return true;
-        const symbol = expression.type.getSymbol();
+        // An optional receiver still needs the document when the call executes.
+        const symbol = expression.type.getNonNullableType().getSymbol();
         return symbol !== undefined && isUiElementHandleType(symbol);
     });
 }
