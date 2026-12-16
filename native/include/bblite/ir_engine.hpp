@@ -685,18 +685,6 @@ install_engine_object_reads(Engine& engine, StoredEngine* reset_slot = nullptr) 
     return box_engine(dom_target_value(engine, DomEventTarget::document()));
 }
 
-[[nodiscard]] inline Value event_target_value(const DomEventTargetValue& target) {
-    if (target.target.kind == DomEventTargetKind::Window) {
-        if (target.owner_lifetime.expired())
-            throw Unsupported("The event's Window has expired.");
-        return window_object();
-    }
-    return box_engine(target);
-}
-[[nodiscard]] inline Value event_target_value(const js::Nullable<DomEventTargetValue>& target) {
-    return target ? event_target_value(*target) : Value(Null{});
-}
-
 /** `event.composedPath()` as a JS Array of retained UI element handles and Document/Window targets. */
 template <typename Event> [[nodiscard]] Value event_composed_path_value(const Event& event) {
     Array<Value> out;

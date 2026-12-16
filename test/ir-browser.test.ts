@@ -347,6 +347,7 @@ test("nested custom events keep their targets, path, detail and cancellation", (
 function receiver() { calls++; return document.body; }
 const owner = receiver().ownerDocument;
 if (calls !== 1 || owner !== document || owner.body !== document.body) throw new Error("owner");
+if (document.getElementById("missing") !== null) throw new Error("missing target");
 let n = 0;
 interface Detail { value: number; self?: Detail; }
 const data: Detail = { value: 1 };
@@ -1845,20 +1846,17 @@ test("looks an element up by id as the element or null, held boxed", () => {
         /bbl::ui_set_attribute\(\w+, bbl::ir::unbox_engine<bbl::UiElementHandle>\(/,
     );
     assert.ok(manifest.features.includes("ui:rml"));
-    assert.throws(
-        () =>
-            compileIrSource(
-                'console.log(document.getElementById("status"));\n',
-                {
-                    fileName: "dom-lookup-without-engine.ts",
-                },
-            ),
-        (error: unknown) =>
-            error instanceof IrRefusal &&
-            error.message.endsWith(
-                "A DOM operation in a program without its engine is not spelled yet.",
-            ),
+    const page = compileIrSource(
+        'console.log(document.getElementById("status"));\n',
+        { fileName: "dom-lookup-without-engine.ts" },
     );
+    assert.match(page.cpp, /bbl::pal::run_window_application\(/);
+    assert.match(
+        page.cpp,
+        /bbl::ir::nullable_engine\(bbl::ui_find_element_by_id\(bbl::pal::window_document_engine\(\),/,
+    );
+    assert.ok(page.manifest.features.includes("ui:rml"));
+    assert.ok(!page.manifest.features.includes("input:dom"));
 });
 
 test("queries the document and elements by literal selectors as retained queries parse them", () => {

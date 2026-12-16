@@ -10,6 +10,7 @@
 // Arrays, function objects, thrown errors, strings and cycle collection are
 // bbl::js's own.
 
+#include <bblite/dom_event_state.hpp>
 #include <bblite/features/has_physics_queries.hpp>
 #include <bblite/features/json_to_json.hpp>
 #include <bblite/features/web_objects.hpp>
@@ -9751,6 +9752,18 @@ inline std::string& document_title() {
         Value window = make_literal();
     };
     return js::realm_scratch<Slot>().window;
+}
+
+[[nodiscard]] inline Value event_target_value(const DomEventTargetValue& target) {
+    if (target.target.kind == DomEventTargetKind::Window) {
+        if (target.owner_lifetime.expired())
+            throw Unsupported("The event's Window has expired.");
+        return window_object();
+    }
+    return box_engine(target);
+}
+[[nodiscard]] inline Value event_target_value(const js::Nullable<DomEventTargetValue>& target) {
+    return target ? event_target_value(*target) : Value(Null{});
 }
 
 [[nodiscard]] inline const Value& standalone_document() {
