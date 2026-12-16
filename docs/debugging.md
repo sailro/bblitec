@@ -90,6 +90,7 @@ npm run scene -- check <check-id> [--backend sdl_gpu|dawn] [--phase <id>] [--kee
 - Prefer numeric checks where small missing objects could pass image gates.
 - Input tape: one entry per frame (a Window realm's engine frame while a canvas renders), queued as SDL events the
   next frame's drain delivers (`PlatformInputReplay`); `-` or `UiIdle@0:0` idles; `<entry>*<n>` repeats.
+  `UiMove@x:y` always sends motion. Coordinate button entries send motion only when the position changes.
   `UiWheelUp` and `UiWheelDown` target the canvas center; append `@x:y` for a window point. A Window
   realm's document answers `Dataset@key=value` (primary canvas data attribute), `GlobalCall@name` (a function the
   program hung on the Window) and `DeviceLoss` (recovery builds).

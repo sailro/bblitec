@@ -294,6 +294,27 @@ int main() {
                events[1].wheel.mouse_x == 0.f && events[1].wheel.mouse_y == 39.f);
     }
 
+    // Stationary button transitions must not append a zero-delta drag sample.
+    // An explicit move at the same point is still an input in its own right.
+    replay_source = "UiMove@12:20,+UiMouseLeft@12:20,UiMove@14:23,"
+                    "-UiMouseLeft@14:23,UiMove@14:23";
+    PlatformInputReplay drag;
+    Engine drag_engine;
+    for (long frame = 0; frame < 5; ++frame)
+        drag.dispatch(frame, window, drag_engine);
+    {
+        const auto events = drain_events();
+        assert(events.size() == 5);
+        assert(events[0].type == SDL_EVENT_MOUSE_MOTION && events[0].motion.state == 0);
+        assert(events[1].type == SDL_EVENT_MOUSE_BUTTON_DOWN);
+        assert(events[2].type == SDL_EVENT_MOUSE_MOTION &&
+               events[2].motion.state == SDL_BUTTON_LMASK &&
+               events[2].motion.xrel == 2 && events[2].motion.yrel == 3);
+        assert(events[3].type == SDL_EVENT_MOUSE_BUTTON_UP);
+        assert(events[4].type == SDL_EVENT_MOUSE_MOTION && events[4].motion.state == 0 &&
+               events[4].motion.xrel == 0 && events[4].motion.yrel == 0);
+    }
+
     // WindowResize@320:240 and WindowClose.
     all_replay.dispatch(5, window, engine);
     int resized_w = 0, resized_h = 0;

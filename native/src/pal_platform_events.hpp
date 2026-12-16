@@ -360,8 +360,8 @@ inline SDL_Scancode keyboard_scancode(std::string_view code);
  * packets; `Ctrl+Code` adds Control to just that entry.
  * `UiKey@Name` names the key as SDL does (`UiKey@Ctrl+A`, `+UiKey@W`).
  * `UiText@hex` is a text input of UTF-8 bytes.
- * `UiMove@x:y` moves the pointer to a window point, `UiClick@x:y` also presses
- * and releases the left button there, and `+UiMouseLeft@x:y`/`-UiMouseLeft@x:y`
+ * `UiMove@x:y` always queues a move. Button entries move only to a new point:
+ * `UiClick@x:y` presses and releases there, and `+UiMouseLeft@x:y`/`-UiMouseLeft@x:y`
  * (also MouseRight) press or release it there, for hover and held drags.
  * `MouseLeft`, `MouseMiddle` and `MouseRight` take the keys' `+`/`-` prefixes
  * and press at the canvas center without a motion packet; `MouseMoveRight` is
@@ -608,9 +608,10 @@ private:
 
     void dispatch_entry(const UiPointer& entry, SDL_Window* window, Engine& engine) const {
         const auto x = static_cast<float>(entry.x), y = static_cast<float>(entry.y);
-        queue_motion(window, engine, x, y,
-                     static_cast<float>(entry.x - engine.input_replay_pointer_x),
-                     static_cast<float>(entry.y - engine.input_replay_pointer_y));
+        const double dx = entry.x - engine.input_replay_pointer_x;
+        const double dy = entry.y - engine.input_replay_pointer_y;
+        if ((!entry.press && !entry.release) || dx != 0 || dy != 0)
+            queue_motion(window, engine, x, y, static_cast<float>(dx), static_cast<float>(dy));
         engine.input_replay_pointer_x = entry.x;
         engine.input_replay_pointer_y = entry.y;
         if (entry.press)
