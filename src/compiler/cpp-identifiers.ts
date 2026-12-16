@@ -23,7 +23,13 @@ const punctuators = [
 ];
 
 /** The tokens of emitted C++; quoted payloads are one literal token each. */
-export function* cppTokens(source: string): Generator<CppToken> {
+export function cppTokens(source: string): Generator<CppToken>;
+/** Unit sizing and declaration selection need only the identifier spellings. */
+export function cppTokens(source: string, mode: "names"): Generator<string>;
+export function* cppTokens(
+    source: string,
+    mode?: "names",
+): Generator<CppToken | string> {
     const start = (code: number): boolean =>
         code === 95 ||
         (code >= 65 && code <= 90) ||
@@ -47,13 +53,14 @@ export function* cppTokens(source: string): Generator<CppToken> {
                 if (character === "\\") index++;
                 else if (character === quote) break;
             }
-            yield {
-                kind: "literal",
-                text: source.slice(begin, index),
-                start: begin,
-                end: index,
-                qualified: false,
-            };
+            if (!mode)
+                yield {
+                    kind: "literal",
+                    text: source.slice(begin, index),
+                    start: begin,
+                    end: index,
+                    qualified: false,
+                };
         } else if (start(source.charCodeAt(index))) {
             const begin = index++;
             while (
@@ -72,15 +79,20 @@ export function* cppTokens(source: string): Generator<CppToken> {
                     const end = source.indexOf(closing, opening + 1);
                     index = end < 0 ? source.length : end + closing.length;
                     qualified = false;
-                    yield {
-                        kind: "literal",
-                        text: source.slice(begin, index),
-                        start: begin,
-                        end: index,
-                        qualified: false,
-                    };
+                    if (!mode)
+                        yield {
+                            kind: "literal",
+                            text: source.slice(begin, index),
+                            start: begin,
+                            end: index,
+                            qualified: false,
+                        };
                     continue;
                 }
+            }
+            if (mode) {
+                yield token;
+                continue;
             }
             yield {
                 kind: "identifier",
@@ -102,14 +114,15 @@ export function* cppTokens(source: string): Generator<CppToken> {
                 source[index] === "'"
             )
                 index++;
-            yield {
-                kind: "literal",
-                text: source.slice(begin, index),
-                start: begin,
-                end: index,
-                qualified: false,
-            };
-        } else if (/\s/.test(source[index]!)) {
+            if (!mode)
+                yield {
+                    kind: "literal",
+                    text: source.slice(begin, index),
+                    start: begin,
+                    end: index,
+                    qualified: false,
+                };
+        } else if (mode || /\s/.test(source[index]!)) {
             index++;
         } else {
             const text =

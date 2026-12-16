@@ -4,11 +4,36 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import test from "node:test";
 import { renderLoweredSourceUnits } from "../src/compiler/lowered-source-units.js";
+import { cppTokens } from "../src/compiler/cpp-identifiers.js";
+import { scanCode } from "../src/compiler/source-units.js";
 import { outlineLoweredBody } from "../src/compiler/lowered-body.js";
 import {
     buildNativeFixture,
     optionalNativeFixtureTools,
 } from "./native-fixture.js";
+
+test("unit weights count repeated names, not quoted data, comments or numeric suffixes", () => {
+    const source = String.raw`a::b->c(a, 1'000ULL, "foo\"bar", '\''); // other
+        /* ignored */ d = u8R"tag(a "quoted" b)tag"; e.template f<T>();`;
+    const names = [...cppTokens(source)]
+        .filter((token) => token.kind === "identifier")
+        .map((token) => token.text);
+    assert.deepEqual(names, [
+        "a",
+        "b",
+        "c",
+        "a",
+        "d",
+        "e",
+        "template",
+        "f",
+        "T",
+    ]);
+    assert.deepEqual([...cppTokens(source, "names")], names);
+    const { identifiers, weight } = scanCode(source);
+    assert.deepEqual([...identifiers], [...new Set(names)]);
+    assert.equal(weight, names.length);
+});
 
 test("packed lowered modules share private records, globals, statics and default arguments", (t) => {
     const steps = "    state.value += advance();\n".repeat(3400);
