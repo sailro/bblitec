@@ -48,7 +48,10 @@ export const ARTIFACT_ROOTS = [
         name: "code-quality-cache",
         owner: "npm run lint:cpp clean results (src/lint-cache.ts)",
     },
-    { name: "generation-stamps", owner: "scene -- compile" },
+    {
+        name: "generation-stamps",
+        owner: "scene -- compile, bblitec --incremental",
+    },
     { name: "inventory", owner: "tools/ir-inventory.mjs" },
     { name: "ios", owner: "tools/ios.ps1" },
     { name: "ios-vcpkg", owner: "tools/ios.ps1 dependency install" },

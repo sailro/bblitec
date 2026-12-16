@@ -1,33 +1,36 @@
 /** Each independent dist consumer owns a lock until it exits. */
 import { existsSync, mkdirSync, unlinkSync, writeFileSync } from "node:fs";
-import { dirname } from "node:path";
+import { dirname, resolve } from "node:path";
 
-const lockPath = `artifacts/.dist-locks/${process.pid}.json`;
-
-let held = false;
+let lockPath: string | undefined;
 
 function release(): void {
-    if (!held) return;
-    held = false;
+    if (!lockPath) return;
     try {
         unlinkSync(lockPath);
     } catch {
         // Already gone: a concurrent cleaner decided we were dead, or the
         // artifacts directory went away. Neither is worth failing a run over.
     }
+    lockPath = undefined;
 }
 
 /** Children share their parent's lock; independent processes retain separate ones. */
-export function holdDistLock(command: string): void {
+export function holdDistLock(
+    command: string,
+    repositoryRoot = process.cwd(),
+): void {
     if (process.env.BBLITE_DIST_LOCK_HELD === "1") return;
-    if (held) return;
-    mkdirSync(dirname(lockPath), { recursive: true });
+    if (lockPath) return;
+    const artifacts = resolve(repositoryRoot, "artifacts");
+    const path = resolve(artifacts, `.dist-locks/${process.pid}.json`);
+    mkdirSync(dirname(path), { recursive: true });
     writeFileSync(
-        lockPath,
+        path,
         JSON.stringify({ pid: process.pid, command, started: Date.now() }),
     );
-    held = true;
-    if (existsSync("artifacts/.dist-writer.lock")) {
+    lockPath = path;
+    if (existsSync(resolve(artifacts, ".dist-writer.lock"))) {
         release();
         throw new Error(
             "dist is being rebuilt; wait for the build to finish before starting a command.",

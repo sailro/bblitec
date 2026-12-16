@@ -4,6 +4,7 @@ import {
     deployedPayloads,
     generatorWouldReconfigure,
     incompatibleCacheEntries,
+    invalidateStaleDeployment,
     payloadOrphans,
     readCacheSnapshot,
 } from "./build-stamp.js";
@@ -114,6 +115,9 @@ export async function buildShippingTree(
         generatorWouldReconfigure(directory, scene.output, root)
     )
         await run("configure", args);
+    if (state.dependencies !== undefined)
+        for (const payload of deployedPayloads(directory, scene.output))
+            invalidateStaleDeployment(directory, payload);
     await run("build", [
         "--build",
         directory,

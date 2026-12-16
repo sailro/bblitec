@@ -1,4 +1,5 @@
 import { closeSync, openSync, readSync } from "node:fs";
+import { readFile } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 
 import { isDataUrl } from "./data-url.js";
@@ -21,6 +22,15 @@ export function localAssetPath(
         return undefined;
     }
     return resolve(dirname(inputPath), source);
+}
+
+/** Model packagers read local buffers and textures beside the model, not the entry. */
+export async function readModelFile(
+    path: string,
+    inputs?: Set<string>,
+): Promise<Uint8Array> {
+    inputs?.add(path);
+    return new Uint8Array(await readFile(path));
 }
 
 /** A file's first `length` bytes, or all of a shorter file. */

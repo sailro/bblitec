@@ -129,6 +129,11 @@ Commands follow `npm run scene --`. Targets are registry IDs, local TypeScript o
 - After restoring source files with preserved size/timestamps, use `npm run build -- --force`; it bypasses the
   metadata reuse check, not the consumer lock.
 - Finish generation before native builds and shared-header edits before concurrent builds. Logs go in `artifacts/`.
+- For an ad-hoc TypeScript or HTML entry, add `--incremental` to `bblitec` to reuse generation with unchanged arguments,
+  compiler, manifest inputs, public directory file lists and generated outputs. Manifest inputs include local model
+  buffers and textures. Source edits rerun TypeScript analysis. When the resulting manifest, inline payloads and
+  packaging inputs match, the compiler can reuse assets and engine output. Native edits refresh the build stamp.
+  Omit the flag or set `BBLITE_COLD_BUILD=1` to regenerate. For native-only edits, `scene -- build` skips generation.
 - Ad-hoc sources use folders by stem and diagnostic-only comparisons. `bblitec` URL/page flags: `--public-dir <dir>`
   maps deployment-relative assets (registry scenes use pinned `lab/public`), `--mirror-public-dir` mirrors matching
   loader assets from `--public-dir` when an application computes dynamic asset paths at runtime, `--public-url <url>`
@@ -250,7 +255,8 @@ node dist/src/scene-command.js neutrality <saved-baseline-directory>
 - Native fixtures (`test/native-fixture.ts`) take `bblite_core`'s standard and options from `native/CMakeLists.txt` and
   refuse fixtures that restate them. Successful builds are cached in `artifacts/native-fixture-cache/` (30 days);
   `BBLITE_FIXTURE_CACHE=0` disables it. `BBLITE_FIXTURE_CACHE_STATS=1` prints per-process hits, misses, bypasses,
-  publication counts and compiler time. Generated programs (`runGeneratedProgram`) precompile their leading
+  publication counts and compiler time. RmlUi fixtures reuse individual PAL objects when flags and inputs match.
+  Generated programs (`runGeneratedProgram`) precompile their leading
   `#include <...>` lines once per test process in `artifacts/native-fixture-pch/<pid>/` (removed at exit); each unit
   also compiles a throw of every precompiled class it throws, without which clang-cl copies those exceptions bitwise
   (`test/pch-exception-copies.test.ts`). IR tests that compare a program's output with Node's build with
@@ -276,7 +282,8 @@ node dist/src/scene-command.js neutrality <saved-baseline-directory>
   (`native/native-header-cache.cmake`). The clang-cl PCH precompiles C++20 STL, `<bblite/runtime.hpp>`,
   `<bblite/pal_image.hpp>` (when image codecs are active), and backend C headers via a forced-include exception record
   (`bblite_pch_exceptions.hpp`) for Microsoft-ABI CatchableType copy constructors, sharing cache keys across trees under
-  ccache.
+  ccache. In development, 64 or more generated units starting with `#include "application.hpp"` use a separate
+  clang-cl application PCH. Each PCH's digest keys its consumers; a byte-identical PCH leaves their objects current.
 - Other caches: `.cache/assets`, `artifacts/shader-cache` (Tint/DXC).
 
 ## Shader compilation

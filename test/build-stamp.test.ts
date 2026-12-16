@@ -106,6 +106,33 @@ test("a same-size native edit inside one file-system clock tick moves the stamp"
     assert.notEqual(computeBuildStamp(generated, root).stamp, first);
 });
 
+test("native patch series and overlay changes invalidate the embedded stamp", (t) => {
+    const root = scratchRepository();
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+    const generated = resolve(root, "generated/scene");
+    const stamp = () => computeBuildStamp(generated, root).stamp;
+    const initial = stamp();
+    for (const [directory, name] of [
+        ["patches", "manifest.json"],
+        ["patches/layout", "0001-flex.patch"],
+        ["vcpkg-overlay-ports/sample", "fix.diff"],
+    ] as const) {
+        const folder = resolve(root, "native", directory);
+        mkdirSync(folder, { recursive: true });
+        const path = resolve(folder, name);
+        const tick = new Date();
+        writeFileSync(path, "first");
+        utimesSync(path, tick, tick);
+        const added = stamp();
+        assert.notEqual(added, initial, name);
+        writeFileSync(path, "other");
+        utimesSync(path, tick, tick);
+        assert.notEqual(stamp(), added, name);
+        rmSync(path);
+        assert.equal(stamp(), initial, name);
+    }
+});
+
 test("application units and their shared headers participate in build identity", (t) => {
     const root = scratchRepository();
     t.after(() => rmSync(root, { recursive: true, force: true }));

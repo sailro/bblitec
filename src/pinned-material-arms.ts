@@ -19,7 +19,6 @@
  */
 import {
     asIndex,
-    glbDocument,
     GLTF_TRANSMISSION_PLAN,
     selectedVariantIndex,
 } from "./gltf-document.js";
@@ -307,9 +306,6 @@ type GltfDocument = {
     animations?: unknown;
     textures?: unknown;
 };
-
-/** The shared tolerant reader, through this module's typed view of it. */
-const glbView = (path: string): GltfDocument | undefined => glbDocument(path);
 
 /** One material's composer input, plus what it takes to name and place it. */
 export interface MaterialSubject {
@@ -738,7 +734,7 @@ export async function materialSubjects(
  * would need the scene's own lowered state rather than its asset.
  */
 export async function composeGltfMaterials(
-    path: string,
+    document: JsonObject,
     scene: {
         linearImageProcessing?: boolean;
         clusteredLights?: { hasSpots: boolean };
@@ -746,8 +742,6 @@ export async function composeGltfMaterials(
         sceneLightmap?: SceneLightmapSelection;
     } = {},
 ): Promise<readonly PinnedComposedMaterial[]> {
-    const document = glbView(path);
-    if (!document) return [];
     if (!packagedGltfMeshPlan(document).materials.length) return [];
     const { PBR_HAS_ENV } = await importPinnedModule<{
         PBR_HAS_ENV: number;
@@ -944,7 +938,7 @@ export interface PinnedGeometryTaskRequest {
 }
 
 export async function composeRenderableVariants(
-    path: string,
+    document: JsonObject,
     arms: readonly PinnedSceneArm[],
     materialIndexBase = 0,
     scene: {
@@ -976,8 +970,7 @@ export async function composeRenderableVariants(
     } = {},
     geometryTasks: readonly PinnedGeometryTaskRequest[] = [],
 ): Promise<readonly PinnedRenderableVariant[]> {
-    const document = glbView(path);
-    if (!document || arms.length === 0) return [];
+    if (arms.length === 0) return [];
     if (!packagedGltfMeshPlan(document).materials.length) return [];
     // The first primitive drawn with each material. A material used on two
     // primitives with different attribute sets composes two variants; the
@@ -1282,9 +1275,7 @@ function pluginVariantFields(
  * flag unconditionally.
  */
 /** The material construction count across the source's base and variant phases. */
-export async function gltfMaterialCount(path: string): Promise<number> {
-    const document = glbView(path);
-    if (!document) return 0;
+export async function gltfMaterialCount(document: JsonObject): Promise<number> {
     const plan = await gltfVariantPlan(document);
     return plan.baseCount + plan.materials.length;
 }
@@ -1872,21 +1863,20 @@ export async function composeScenePbrVariants(
 
 /** Source-ordered renderables and names from the packaged mesh schedule. */
 export async function gltfRenderables(
-    document: GltfDocument,
+    document: JsonObject,
     /** The `KHR_materials_variants` a scene selected, by name. */
     selectedVariantName?: string,
 ): Promise<
     ReadonlyArray<{ material: number; features: number; name: string }>
 > {
-    const record = document as unknown as Record<string, unknown>;
-    const nodes = asRecords(record.nodes),
-        meshes = asRecords(record.meshes);
+    const nodes = asRecords(document.nodes),
+        meshes = asRecords(document.meshes);
     const primitives = meshes.map((mesh) => asRecords(mesh.primitives));
-    const basePlan = packagedGltfMeshPlan(record);
+    const basePlan = packagedGltfMeshPlan(document);
     // A selected variant reassigns which material a mapped primitive draws
     // with, so the arms compose for the material the frame actually carries.
-    selectedVariantIndex(record, selectedVariantName, "composition");
-    const variantPlan = await gltfVariantPlan(record);
+    selectedVariantIndex(document, selectedVariantName, "composition");
+    const variantPlan = await gltfVariantPlan(document);
     const selectedMaterials =
         selectedVariantName === undefined
             ? undefined
@@ -1922,10 +1912,8 @@ export async function gltfRenderables(
  * The mesh attribute bits per renderable, in the runtime's handle order.
  */
 export async function gltfRenderableFeatures(
-    path: string,
+    document: JsonObject,
 ): Promise<readonly number[]> {
-    const document = glbView(path);
-    if (!document) return [];
     return (await gltfRenderables(document)).map(
         (renderable) => renderable.features,
     );

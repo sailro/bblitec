@@ -8,13 +8,21 @@ import {
 } from "node:fs";
 import { join, resolve } from "node:path";
 import test from "node:test";
+import ts from "typescript";
 import {
     cachedBakeSync,
     moduleClosureBytes,
     moduleIdentity,
 } from "../src/bake-cache.js";
 import { resolveBrowserPath } from "../src/browser-path.js";
-import { cachedBrowserGeneratedString } from "../src/compiler/browser-generated-string.js";
+import {
+    browserGeneratedString,
+    cachedBrowserGeneratedString,
+} from "../src/compiler/browser-generated-string.js";
+import { pngDimensions } from "../src/compiler/asset-bytes-sync.js";
+import { createCompilerProgram } from "../src/compiler/program.js";
+import { executeApplicationFunction } from "../src/compiler/executed-application-function.js";
+import { parseDataUrl } from "../src/data-url.js";
 import { cachedIblBrdfLut } from "../src/ibl-brdf-lut.js";
 
 // The replay cache for the deterministic executed bakes. Its contract:
@@ -268,6 +276,64 @@ test("replays the BRDF-LUT bake instead of relaunching Chromium", async (t) => {
     } finally {
         removeEntries(kind);
     }
+});
+
+test("repeated generation calls use fresh arguments and respect changed closure literals", () => {
+    const { checker, sourceFile } = createCompilerProgram(
+        'function label(n: number) { return "prefix" + n; }',
+        "generation-label.ts",
+    );
+    const target = sourceFile.statements.find(ts.isFunctionDeclaration)!;
+    const run = (prefix: string, value: number) =>
+        executeApplicationFunction(
+            {
+                checker,
+                fail: (_node, message) => assert.fail(message),
+                foldEnclosing: () => undefined,
+                standInText: (expression) =>
+                    ts.isStringLiteral(expression) ? prefix : undefined,
+            },
+            target,
+            [value],
+            "label",
+        );
+    assert.equal(run("a", 1), "a1");
+    assert.equal(run("a", 2), "a2");
+    assert.equal(run("b", 3), "b3");
+    assert.equal(run("a", 4), "a4");
+});
+
+test("a Canvas2D helper edited at the same path bakes the new image dimensions", (t) => {
+    if (!browserResolves()) return t.skip("no capture browser resolves");
+    const widthOf = (width: number) => {
+        const { checker, sourceFile } = createCompilerProgram(
+            `function texture(): string {
+                const canvas = document.createElement("canvas");
+                canvas.width = ${width};
+                canvas.height = 1;
+                return canvas.toDataURL();
+            }
+            texture();`,
+            "canvas-recompile.ts",
+        );
+        const statement = sourceFile.statements.at(-1)!;
+        assert.ok(ts.isExpressionStatement(statement));
+        assert.ok(ts.isCallExpression(statement.expression));
+        const result = browserGeneratedString(
+            checker,
+            statement.expression,
+            () => undefined,
+            () => undefined,
+        );
+        assert.ok(result);
+        const png = parseDataUrl(result);
+        assert.ok(png);
+        return pngDimensions(png.bytes)?.width;
+    };
+    withCacheEnabled(() => {
+        assert.equal(widthOf(1), 1);
+        assert.equal(widthOf(2), 2);
+    });
 });
 
 test("replays the Canvas2D helper string instead of relaunching Chromium", (t) => {

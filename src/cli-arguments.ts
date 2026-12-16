@@ -17,6 +17,7 @@ interface EntryCliOptions extends SharedCliOptions {
     initialSearch?: string;
     publicDir?: string;
     mirrorPublicDir: boolean;
+    incremental: boolean;
     publicUrl?: string;
     siteRoot?: string;
     /** An HTML page's site public directory, when not `publicDir`. */
@@ -54,6 +55,7 @@ const OPTION_FLAGS: ReadonlyArray<{ flag: string; value?: string }> = [
     { flag: "--initial-search", value: "<query>" },
     { flag: "--public-dir", value: "<directory>" },
     { flag: "--mirror-public-dir" },
+    { flag: "--incremental" },
     { flag: "--public-url", value: "<url>" },
     { flag: "--site-url", value: "<url>" },
     { flag: "--env", value: "<NAME=value>" },
@@ -126,6 +128,7 @@ export function parseArguments(arguments_: readonly string[]): CliOptions {
     let initialSearch: string | undefined;
     let publicDir: string | undefined;
     let mirrorPublicDir = false;
+    let incremental = false;
     let publicUrl: string | undefined;
     let siteUrl: string | undefined;
     const environment = new Map<string, string>();
@@ -197,6 +200,9 @@ export function parseArguments(arguments_: readonly string[]): CliOptions {
                 conditions.push(value);
                 index += 1;
                 break;
+            case "--incremental":
+                incremental = true;
+                break;
             case "--mirror-public-dir":
                 mirrorPublicDir = true;
                 break;
@@ -240,6 +246,10 @@ export function parseArguments(arguments_: readonly string[]): CliOptions {
         if (input !== undefined) {
             throw new Error("--scene cannot be combined with an entry path.");
         }
+        if (incremental)
+            throw new Error(
+                "--incremental is for an entry path; use scene -- compile for registered scenes.",
+            );
         const registryOwned = [
             ...(title !== undefined ? ["--title"] : []),
             ...(search !== undefined ? ["--search"] : []),
@@ -277,6 +287,7 @@ export function parseArguments(arguments_: readonly string[]): CliOptions {
         ...(initialSearch !== undefined ? { initialSearch } : {}),
         ...(publicDir ? { publicDir } : {}),
         mirrorPublicDir,
+        incremental,
         ...(publicUrl ? { publicUrl } : {}),
         ...(siteRoot ? { siteRoot } : {}),
         ...(sitePublicDir ? { sitePublicDir } : {}),

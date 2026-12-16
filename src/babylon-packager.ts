@@ -1,11 +1,10 @@
-import { mkdirSync, writeFileSync } from "node:fs";
+import { GeneratedTree } from "./generated-tree.js";
 import { downloadCached } from "./asset-download-cache.js";
-import { readFile } from "node:fs/promises";
 import { basename, dirname, extname, resolve } from "node:path";
 import { asObject, asRecords } from "./json-fields.js";
 import { packageBabylonMeshWalks } from "./babylon-mesh-walks.js";
 import type { CompiledMeshWalk } from "./gltf-mesh-walks.js";
-import { urlFilePath } from "./asset-source.js";
+import { readModelFile, urlFilePath } from "./asset-source.js";
 import { CUBE_FACE_SUFFIXES } from "./cube-face-suffixes.js";
 
 const textureFields = [
@@ -41,9 +40,10 @@ function safeTextureName(source: string): string {
 async function readResource(
     source: string,
     baseDirectory: string,
+    inputs?: Set<string>,
 ): Promise<Uint8Array> {
     if (/^https?:\/\//i.test(source)) return downloadCached(source);
-    return new Uint8Array(await readFile(resolve(baseDirectory, source)));
+    return readModelFile(resolve(baseDirectory, source), inputs);
 }
 
 export async function packageBabylon(
@@ -52,8 +52,10 @@ export async function packageBabylon(
     destination: string,
     meshWalks: readonly (CompiledMeshWalk | undefined)[] = [],
     loadTextures = true,
+    inputs?: Set<string>,
+    tree = new GeneratedTree(dirname(destination)),
 ): Promise<void> {
-    const rootBytes = await readResource(source, baseDirectory);
+    const rootBytes = await readResource(source, baseDirectory, inputs);
     const parsed: unknown = JSON.parse(new TextDecoder().decode(rootBytes));
     const document = asObject(parsed);
     if (!document) throw new Error(".babylon JSON root must be an object.");
@@ -104,16 +106,14 @@ export async function packageBabylon(
                 const resource = resources[index];
                 if (!resource) return;
                 const output = resolve(dirname(destination), resource.output);
-                mkdirSync(dirname(output), { recursive: true });
-                writeFileSync(
+                tree.write(
                     output,
-                    await readResource(resource.source, baseDirectory),
+                    await readResource(resource.source, baseDirectory, inputs),
                 );
             }
         },
     );
     await Promise.all(workers);
 
-    mkdirSync(dirname(destination), { recursive: true });
-    writeFileSync(destination, `${JSON.stringify(document)}\n`);
+    tree.write(resolve(destination), `${JSON.stringify(document)}\n`);
 }

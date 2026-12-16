@@ -1,6 +1,6 @@
-import { mkdirSync, writeFileSync } from "node:fs";
+import { GeneratedTree } from "./generated-tree.js";
 import { compressedTextureFormat } from "./compressed-texture-format.js";
-import { dirname, resolve } from "node:path";
+import { resolve } from "node:path";
 import ts from "typescript";
 import { CompileAsset } from "./compiler/types.js";
 import {
@@ -660,8 +660,7 @@ export interface AssetSpecializationFeatures {
 }
 
 /**
- * Every packaged glTF document, parsed once for everything generation asks
- * of it: the specializer and the asset feature join both read these.
+ * Packaged glTF documents shared by specialization, feature activation and composition.
  */
 export function gltfAssetDocuments(
     outputRoot: string,
@@ -692,6 +691,7 @@ export function emitAssetSpecializations(
     outputRoot: string,
     assets: CompileAsset[],
     documents: ReadonlyMap<string, JsonRecord>,
+    tree = new GeneratedTree(outputRoot),
 ): AssetSpecializationFeatures {
     const gltfAssets = assets.filter((asset) => asset.kind === "gltf");
     if (gltfAssets.length === 0) {
@@ -747,10 +747,8 @@ export function emitAssetSpecializations(
             }),
         };
     });
-    const output = resolve(outputRoot, "upstream/gltf-specialization.json");
-    mkdirSync(dirname(output), { recursive: true });
-    writeFileSync(
-        output,
+    tree.write(
+        "upstream/gltf-specialization.json",
         `${JSON.stringify(specializations, null, 2)}
 `,
     );

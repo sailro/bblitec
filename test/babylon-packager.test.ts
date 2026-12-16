@@ -41,7 +41,22 @@ test("packages Babylon scene textures beside rewritten JSON", async () => {
     );
 
     try {
-        await packageBabylon("scene.babylon", sourceDirectory, destination);
+        const inputs = new Set<string>();
+        await packageBabylon(
+            "scene.babylon",
+            sourceDirectory,
+            destination,
+            [],
+            true,
+            inputs,
+        );
+        assert.equal(inputs.size, 8);
+        for (const name of [
+            "scene.babylon",
+            "diffuse image.jpg",
+            "cube_nz.jpg",
+        ])
+            assert.ok(inputs.has(resolve(sourceDirectory, name)));
         const document = JSON.parse(readFileSync(destination, "utf8")) as {
             materials: Array<{
                 diffuseTexture: { name: string };
@@ -69,12 +84,18 @@ test("packages Babylon scene textures beside rewritten JSON", async () => {
             JSON.stringify(document),
         );
         const disabled = resolve(root, "disabled/scene.babylon");
+        inputs.clear();
         await packageBabylon(
             "disabled.babylon",
             sourceDirectory,
             disabled,
             [],
             false,
+            inputs,
+        );
+        assert.deepEqual(
+            inputs,
+            new Set([resolve(sourceDirectory, "disabled.babylon")]),
         );
         assert.deepEqual(JSON.parse(readFileSync(disabled, "utf8")), document);
         assert.equal(existsSync(resolve(disabled, "../textures")), false);

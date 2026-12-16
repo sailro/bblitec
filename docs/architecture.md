@@ -15,7 +15,7 @@ Source pin: [upstream/babylon-lite.json](../upstream/babylon-lite.json). `upstre
 | --- | --- | --- |
 | Compiler | `src/ir/` | TypeScript to typed IR, generation folds, engine reach, storage, C++ emission |
 | Compiler services | `src/compiler/` | Program and symbols, options and result, engine and platform spellings the emitter shares |
-| Pipeline | `cli.ts`, `compose-pipeline.ts`, `upstream-lower.ts` | Composition, assets, output |
+| Pipeline | `cli.ts`, `cli-generate.ts`, `compose-pipeline.ts`, `upstream-lower.ts` | Composition, assets, output |
 | Pinned execution | `pinned-*.ts`, `executed-module-assets.ts` | Source producers and recording adapters |
 | Lowerers | `src/lowering/` | Pinned AST translation |
 | Runtime | `native/include/bblite/` | Handles, JS identities, scene state, scheduling |

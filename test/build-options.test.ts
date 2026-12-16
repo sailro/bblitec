@@ -29,6 +29,10 @@ import {
 } from "../src/build-options.js";
 import { listFiles } from "../src/tooling/records.js";
 import {
+    deployedPayloads,
+    invalidateStaleDeployment,
+} from "../src/build-stamp.js";
+import {
     cppFunction,
     cppRecord,
     optionalNativeFixtureTools,
@@ -834,10 +838,98 @@ test("shader sidecar loading rejects unbounded generated indices", () => {
     );
 });
 
-test("shader deployment tracks only the selected backend, including the last removal", (t) => {
+function deploymentTools() {
     const { cmake, ninja: pathNinja } = discoverDevelopmentTools();
     const ninja = pathNinja ?? optionalNativeFixtureTools(false)?.ninja;
-    if (!cmake || !ninja) return t.skip("CMake and Ninja required");
+    return cmake && ninja ? { cmake, ninja } : undefined;
+}
+
+test("deployment repairs missing or changed copies and adds older assets", (t) => {
+    const tools = deploymentTools();
+    if (!tools) return t.skip("CMake and Ninja required");
+    const { cmake, ninja } = tools;
+    const root = mkdtempSync(join(tmpdir(), "bblite-deploy-"));
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+    const build = join(root, "build");
+    const shader = join(root, "upstream/shaders/sample.slots");
+    mkdirSync(join(root, "upstream/shaders"), { recursive: true });
+    writeFileSync(shader, "A");
+    writeFileSync(
+        join(root, "CMakeLists.txt"),
+        [
+            "cmake_minimum_required(VERSION 3.24)",
+            "project(deploy NONE)",
+            "add_executable(bblite_native IMPORTED)",
+            'set_target_properties(bblite_native PROPERTIES IMPORTED_LOCATION "${CMAKE_BINARY_DIR}/app")',
+            'set(BBLITE_GENERATED_DIR "${CMAKE_SOURCE_DIR}")',
+            `include("${resolve("native/asset-deployment.cmake").replaceAll("\\", "/")}")`,
+            `include("${resolve("native/shader-deployment.cmake").replaceAll("\\", "/")}")`,
+        ].join("\n") + "\n",
+    );
+    runCaptured(
+        cmake,
+        [
+            "-G",
+            "Ninja",
+            `-DCMAKE_MAKE_PROGRAM=${ninja}`,
+            "-S",
+            root,
+            "-B",
+            build,
+        ],
+        "configure deployment fixture",
+    );
+    const buildOnly = () =>
+        runCaptured(cmake, ["--build", build], "deploy fixture");
+    const deploy = () => {
+        for (const payload of deployedPayloads(build, root))
+            invalidateStaleDeployment(build, payload);
+        return buildOnly();
+    };
+    buildOnly();
+    const asset = join(root, "assets/file.bin");
+    mkdirSync(join(root, "assets"));
+    writeFileSync(asset, "A");
+    utimesSync(asset, 1, 1);
+    buildOnly();
+    const copy = join(build, "assets/file.bin");
+    const shaderCopy = join(build, "shaders/sample.slots");
+    assert.equal(readFileSync(copy, "utf8"), "A");
+    const extra = join(root, "assets/older.bin");
+    writeFileSync(extra, "x");
+    utimesSync(extra, 1, 1);
+    buildOnly();
+    assert.equal(readFileSync(join(build, "assets/older.bin"), "utf8"), "x");
+    assert.doesNotMatch(
+        deploy(),
+        /Syncing generated assets|Generating bblite-shaders-deployed/,
+    );
+    for (const file of [copy, shaderCopy]) rmSync(file);
+    deploy();
+    for (const file of [copy, shaderCopy])
+        assert.equal(readFileSync(file, "utf8"), "A");
+    for (const file of [
+        join(build, ".bblite_assets.stamp"),
+        join(build, "bblite-shaders-deployed.stamp"),
+    ])
+        utimesSync(file, 2, 2);
+    for (const file of [asset, shader]) {
+        writeFileSync(file, "B");
+        utimesSync(file, 1, 1);
+    }
+    deploy();
+    for (const file of [copy, shaderCopy])
+        assert.equal(readFileSync(file, "utf8"), "B");
+    assert.doesNotMatch(
+        deploy(),
+        /Syncing generated assets|Generating bblite-shaders-deployed/,
+    );
+});
+
+test("shader deployment tracks only the selected backend, including the last removal", (t) => {
+    const tools = deploymentTools();
+    if (!tools) return t.skip("CMake and Ninja required");
+    const { cmake, ninja } = tools;
     const root = mkdtempSync(join(tmpdir(), "bblite-shaders-"));
     t.after(() => rmSync(root, { recursive: true, force: true }));
     const build = join(root, "build");
@@ -895,6 +987,10 @@ test("shader deployment tracks only the selected backend, including the last rem
     const unowned = join(payload, "mesh/unowned.slots");
     writeFileSync(unowned, "not installed by this build");
     writeFileSync(shader, "second");
+    // Make the edit strictly newer even if both writes land in one filesystem tick.
+    const stamp = join(build, "bblite-shaders-deployed.stamp");
+    const edited = statSync(stamp).mtimeMs / 1000 + 1;
+    utimesSync(shader, edited, edited);
     deploy();
     assert.equal(
         readFileSync(join(payload, "mesh/p.native.wgsl"), "utf8"),

@@ -16,12 +16,9 @@
 // Inputs are keyed by their bytes: a checkout, rebase or stash rewrites
 // every file it touches with a new mtime and the same content, and a
 // stamp keyed on mtimes regenerated the whole registry after each one.
-// The digests are cached per process by size and mtime, so a population
-// run reads each shared input once; the repository's own tools -- the
-// compiler under `dist/`, the pins -- are digested the same way. Outputs
-// are keyed by size and mtime, the identity ninja trusts for the same
-// files one step later: nothing rewrites them with identical bytes, and
-// an edited one must miss.
+// A population run caches shared input digests within the process.
+// Outputs use file identity, size and timestamps to detect replacement
+// or edits without reading every packaged asset on every cache hit.
 //
 // The record lives under `artifacts/`, not inside the generated tree:
 // a record that moves with the compiler's own stamp would make two
@@ -31,7 +28,8 @@
 // Two things the input digest deliberately does NOT cover, and what
 // covers them instead:
 //
-//   * the handwritten native sources. They reach the tree only through
+//   * native implementation files (not shared compiler inputs like
+//     file_types.inc). They reach the tree only through
 //     the build stamp, which is derived rather than generated: a hit
 //     recomputes it over the unchanged generated C++ and the current
 //     native sources and rewrites the two stamp files if they moved, so a
@@ -42,26 +40,31 @@
 //     miss.
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync, statSync } from "node:fs";
-import { dirname, relative, resolve } from "node:path";
+import { dirname, isAbsolute, relative, resolve } from "node:path";
 import { createRequire } from "node:module";
+import ts from "typescript";
+import {
+    isRelativeSpecifier,
+    moduleSpecifiers,
+} from "./typescript-module-specifiers.js";
 import { browserIdentity } from "./bake-cache.js";
 import {
     buildStampHeader,
     buildStampHeaderPath,
     buildStampInputsPath,
     computeBuildStamp,
-    type StampInput,
 } from "./build-stamp.js";
 import { GeneratedTree, isCompiledShaderOutput } from "./generated-tree.js";
 import {
     contentFingerprint,
+    contentDigest,
     hashEntries,
-    inputIdentity,
+    listFiles,
     metadataFingerprint,
     writeJsonRecord,
 } from "./tooling/records.js";
 import { artifactDirectory } from "./tooling/artifacts.js";
-import { isRecord } from "./json-fields.js";
+import { arrayOf, isRecord, isString } from "./json-fields.js";
 import { compilerDistSource } from "./repository-root.js";
 import type { HostPageProgram } from "./compiler/types.js";
 
@@ -78,14 +81,21 @@ function configuredAtlas(
     return configuredSpriteAtlasBundle(repositoryRoot);
 }
 
+/** Inputs to packaging after TypeScript lowering: the compiler's projection and the files packaging reads. */
+export interface PackagingInputs {
+    readonly projection: string;
+    readonly files: string[];
+}
+
 interface GenerationStamp {
     version: 2;
     /** The repository files the generation read, as the manifest lists them. */
     inputs: string[];
     /** Digest of everything the generation read. */
     input: string;
-    /** Digest of the size and mtime of everything it wrote. */
+    /** Metadata fingerprint of the files generation wrote. */
     output: string;
+    packaging?: { files: string[]; input: string };
     /** Wall time the generation took, a scheduling hint for the next one. */
     durationMs?: number;
 }
@@ -143,6 +153,23 @@ function sceneCompileIdentity(scene: GenerationScene): string | undefined {
     });
 }
 
+/** Keep ad-hoc output records separate from the registry's scene ids. */
+export function entryGenerationId(output: string): string {
+    return `entries/${hashEntries([resolve(output)])}`;
+}
+
+/** New public files, including previously missing fetch targets, have no manifest entry. */
+export function publicDirectoryMembership(
+    ...directories: (string | undefined)[]
+): string {
+    const roots = new Set(
+        directories.flatMap((directory) =>
+            directory ? [resolve(directory)] : [],
+        ),
+    );
+    return hashEntries([...roots].flatMap((root) => listFiles(root)));
+}
+
 /** Where a scene's record lives; the directory is disposable. */
 export function generationStampPath(
     sceneId: string,
@@ -168,144 +195,89 @@ export function historicalGenerationCostMs(
         ?.durationMs;
 }
 
-/**
- * Strip JS line and block comments while preserving string literals so
- * prose comments cannot masquerade as relative module imports.
- */
-function stripJsComments(source: string): string {
-    if (!source.includes("//") && !source.includes("/*")) {
-        return source;
-    }
-    const chunks: string[] = [];
-    let spanStart = 0;
-    let index = 0;
-    while (index < source.length) {
-        const ch = source[index]!;
-        const next = source[index + 1];
-        if (ch === "'" || ch === '"' || ch === "`") {
-            const quote = ch;
-            index += 1;
-            while (index < source.length) {
-                const c = source[index]!;
-                index += 1;
-                if (c === "\\") {
-                    if (index < source.length) {
-                        index += 1;
-                    }
-                    continue;
-                }
-                if (c === quote) break;
-            }
-            continue;
-        }
-        if (ch === "/" && next === "/") {
-            if (index > spanStart) {
-                chunks.push(source.slice(spanStart, index));
-            }
-            index += 2;
-            while (index < source.length && source[index] !== "\n") {
-                index += 1;
-            }
-            spanStart = index;
-            continue;
-        }
-        if (ch === "/" && next === "*") {
-            if (index > spanStart) {
-                chunks.push(source.slice(spanStart, index));
-            }
-            chunks.push(" ");
-            index += 2;
-            while (
-                index + 1 < source.length &&
-                !(source[index] === "*" && source[index + 1] === "/")
-            ) {
-                index += 1;
-            }
-            index = Math.min(source.length, index + 2);
-            spanStart = index;
-            continue;
-        }
-        index += 1;
-    }
-    if (spanStart < source.length) {
-        chunks.push(source.slice(spanStart));
-    }
-    return chunks.join("");
-}
-
-const RELATIVE_MODULE_PATTERN =
-    /(?:\bfrom\s+|(?:^|[;\n\r])[ \t]*import[ \t]+)["'](\.\.?\/[^"']+\.(?:m|c)?js)["']|\b(?:import|require(?:Module)?)\s*\(\s*["'](\.\.?\/[^"']+\.(?:m|c)?js)["']\s*\)|\bnew\s+URL\s*\(\s*["'](\.\.?\/[^"']+\.(?:m|c)?js)["']\s*,\s*import\.meta\.url\s*\)/g;
-
-function extractRelativeModuleSpecifiers(source: string): string[] {
-    const stripped = stripJsComments(source);
-    const specifiers = new Set<string>();
-    RELATIVE_MODULE_PATTERN.lastIndex = 0;
-    let match: RegExpExecArray | null;
-    while ((match = RELATIVE_MODULE_PATTERN.exec(stripped)) !== null) {
-        const specifier = match[1] ?? match[2] ?? match[3];
-        if (specifier) specifiers.add(specifier);
-    }
-    return [...specifiers];
-}
+const compilerEntries = ["bblitec.js", "cli.js"];
 
 function isInsideDirectory(candidate: string, directory: string): boolean {
     const rel = relative(directory, candidate);
-    return rel !== "" && !rel.startsWith("..") && !rel.startsWith("/");
-}
-
-function compilerClosure(
-    distSrcDirectory: string,
-): { readonly files: string[]; readonly digest: string } | undefined {
-    const root = resolve(distSrcDirectory);
-    const entries = [resolve(root, "bblitec.js"), resolve(root, "cli.js")];
-    if (!entries.every((entry) => existsSync(entry))) {
-        return undefined;
-    }
-    const digests = new Map<string, string>();
-    const queue = [...entries];
-    while (queue.length > 0) {
-        const current = queue.pop()!;
-        if (digests.has(current)) continue;
-        let bytes: Buffer;
-        try {
-            bytes = readFileSync(current);
-        } catch {
-            return undefined;
-        }
-        digests.set(current, createHash("sha256").update(bytes).digest("hex"));
-        const base = dirname(current);
-        for (const specifier of extractRelativeModuleSpecifiers(
-            bytes.toString("utf8"),
-        )) {
-            const target = resolve(base, specifier);
-            if (!isInsideDirectory(target, root)) continue;
-            if (!existsSync(target)) return undefined;
-            if (!digests.has(target)) queue.push(target);
-        }
-    }
-    const files = [...digests.keys()].sort();
-    // Matches `contentFingerprint(files)` entry layout (`<rel>/\t<sha256>`).
-    const digest = hashEntries(
-        files.map((file) => {
-            const rootKey = relative(process.cwd(), file).replaceAll("\\", "/");
-            return `${rootKey}/\t${digests.get(file)!}`;
-        }),
-    );
-    return { files, digest };
+    return rel !== "" && !rel.startsWith("..") && !isAbsolute(rel);
 }
 
 /**
- * The transitive emitted JavaScript closure reachable from `bblitec.js` and
- * `cli.js` under `distSrcDirectory`. Restricting the generation stamp to this
- * closure means edits to build/harness/shipping modules outside the compiler
- * do not invalidate scene generation stamps. Returns `undefined` if the entry
- * points are absent or any relative import cannot be resolved, in which case
- * callers fall back to fingerprinting the whole directory.
+ * The emitted JS reachable from the compiler entry points. A missing
+ * dependency means the caller must fingerprint the entire directory.
+ * Source snippets inside strings aren't imports of the compiler.
  */
 export function compilerClosureFiles(
     distSrcDirectory: string,
 ): string[] | undefined {
-    return compilerClosure(distSrcDirectory)?.files;
+    const root = resolve(distSrcDirectory);
+    const files = new Set(compilerEntries.map((entry) => resolve(root, entry)));
+    for (const path of files) {
+        let source: string;
+        try {
+            source = readFileSync(path, "utf8");
+        } catch {
+            return undefined;
+        }
+        const file = ts.createSourceFile(path, source, ts.ScriptTarget.Latest);
+        for (const { text } of moduleSpecifiers(file, { nodeBridges: true })) {
+            if (!isRelativeSpecifier(text) || !/\.[mc]?js$/.test(text))
+                continue;
+            const target = resolve(dirname(path), text);
+            if (isInsideDirectory(target, root)) files.add(target);
+        }
+    }
+    return [...files].sort();
+}
+
+/**
+ * Parsing the entire compiler costs more than reading it. Reuse its module
+ * list only while every listed path and byte still matches: a new edge
+ * must change an importer already in the list.
+ */
+export function compilerFingerprint(
+    root: string,
+    repositoryRoot: string,
+): string {
+    const record = generationStampPath("compiler/closure", repositoryRoot);
+    const digest = (files: string[]): string =>
+        hashEntries(
+            files.map((file) => {
+                const path = relative(root, file).replaceAll("\\", "/");
+                const sha = createHash("sha256")
+                    .update(readFileSync(file))
+                    .digest("hex");
+                return `${path}\t${sha}`;
+            }),
+        );
+    try {
+        const previous: unknown = JSON.parse(readFileSync(record, "utf8"));
+        if (
+            isRecord(previous) &&
+            arrayOf(previous.files, isString) &&
+            typeof previous.digest === "string"
+        ) {
+            const files = previous.files.map((file) => resolve(root, file));
+            if (
+                compilerEntries.every((entry) =>
+                    files.includes(resolve(root, entry)),
+                ) &&
+                files.every((file) => isInsideDirectory(file, root)) &&
+                digest(files) === previous.digest
+            )
+                return previous.digest;
+        }
+    } catch {
+        // Missing or unreadable record, or a module moved: trace the imports.
+    }
+    const files = compilerClosureFiles(root);
+    if (!files) return contentFingerprint([root]);
+    const fingerprint = digest(files);
+    writeJsonRecord(record, {
+        files: files.map((file) => relative(root, file).replaceAll("\\", "/")),
+        digest: fingerprint,
+    });
+    return fingerprint;
 }
 
 /**
@@ -325,7 +297,7 @@ function sharedGenerationInputs(repositoryRoot: string): string | undefined {
     }
     const compiler = compilerDistSource();
     const compilerDigest = existsSync(compiler)
-        ? (compilerClosure(compiler)?.digest ?? contentFingerprint([compiler]))
+        ? compilerFingerprint(compiler, repositoryRoot)
         : undefined;
     const shared = compilerDigest
         ? hashEntries([
@@ -335,6 +307,10 @@ function sharedGenerationInputs(repositoryRoot: string): string | undefined {
                   resolve(repositoryRoot, "package-lock.json"),
                   resolve(repositoryRoot, "upstream"),
                   resolve(repositoryRoot, "native/vcpkg.json"),
+                  resolve(
+                      repositoryRoot,
+                      "native/include/bblite/file_types.inc",
+                  ),
               ])}`,
               `CHROME_PATH=${process.env.CHROME_PATH ?? ""}`,
               `BBLITE_BAKE_CACHE=${process.env.BBLITE_BAKE_CACHE ?? ""}`,
@@ -347,14 +323,15 @@ function sharedGenerationInputs(repositoryRoot: string): string | undefined {
 
 /**
  * Digest of everything one generation reads, over a known input list.
- * `undefined` when there is no compiler to digest, which the caller
- * treats as a miss.
+ * A missing file, or one changed during a generation being recorded,
+ * cannot prove a hit. Check the status time too: an editor can restore mtime.
  */
 function generationInputFingerprint(
     scene: GenerationScene,
     inputs: readonly string[],
     compilerArguments: readonly string[],
     repositoryRoot = process.cwd(),
+    startedAt?: number,
 ): string | undefined {
     const shared = sharedGenerationInputs(repositoryRoot);
     if (shared === undefined) return undefined;
@@ -362,18 +339,25 @@ function generationInputFingerprint(
     // too. Generation children inherit the same explicit bundle selection.
     const atlas = configuredAtlas(repositoryRoot);
     const sceneOptions = sceneCompileIdentity(scene);
-    return hashEntries([
+    const entries = [
         "generation-stamp v3",
         `shared ${shared}`,
         ...(atlas ? [`sprite-atlas-bundle ${atlas.identity}`] : []),
         `arguments ${JSON.stringify(compilerArguments)}`,
         ...(sceneOptions !== undefined ? [`scene ${sceneOptions}`] : []),
-        ...[...inputs]
-            .sort()
-            .map(
-                (input) => `${input}\t${inputIdentity(input, repositoryRoot)}`,
-            ),
-    ]);
+    ];
+    for (const input of [...inputs].sort()) {
+        const path = resolve(repositoryRoot, input);
+        const stat = statSync(path, { throwIfNoEntry: false });
+        if (
+            !stat?.isFile() ||
+            (startedAt !== undefined &&
+                Math.max(stat.mtimeMs, stat.ctimeMs) >= startedAt)
+        )
+            return undefined;
+        entries.push(`${input}\t${contentDigest(path, stat)}`);
+    }
+    return hashEntries(entries);
 }
 
 /**
@@ -382,13 +366,16 @@ function generationInputFingerprint(
  */
 function isGenerationOutput(relativePath: string): boolean {
     return (
-        !isCompiledShaderOutput(relativePath) &&
+        !(
+            relativePath.startsWith("upstream/shaders/") &&
+            isCompiledShaderOutput(relativePath)
+        ) &&
         relativePath !== buildStampHeaderPath &&
         relativePath !== buildStampInputsPath
     );
 }
 
-/** Digest of the size and mtime of every file generation wrote. */
+/** Shader products and the refreshed stamp pair are not generation outputs. */
 export function generationOutputFingerprint(outputDirectory: string): string {
     return metadataFingerprint([outputDirectory], isGenerationOutput);
 }
@@ -441,45 +428,81 @@ export function generationIsCurrent(
 }
 
 /**
- * The generated half of the previous stamp listing, reusable on a hit:
- * the output digest has just proved no generated file moved, so their
- * digests are the ones recorded, and only the native half is recomputed.
- * Anything unreadable falls back to digesting the tree.
+ * Hash ordered manifest data, not V8's array storage or object identities.
+ * Escape the tag prefix so real strings cannot alias values JSON would lose.
+ * Unexpected non-data values make the projection ineligible for reuse.
  */
-function recordedGeneratedInputs(
-    outputDirectory: string,
-): StampInput[] | undefined {
-    const listing = resolve(outputDirectory, buildStampInputsPath);
-    if (!existsSync(listing)) return undefined;
-    try {
-        const value = JSON.parse(readFileSync(listing, "utf8")) as {
-            inputs?: StampInput[];
-        };
-        return value.inputs?.filter((input) =>
-            input.path.startsWith("generated/"),
-        );
-    } catch {
+export function packagingFingerprint(
+    manifest: unknown,
+    payloads: ReadonlyMap<string, string>,
+): string | undefined {
+    let supported = true;
+    const text = JSON.stringify(
+        [manifest, [...payloads]],
+        function (this: object, key: string, value: unknown) {
+            if (value === undefined)
+                return Object.hasOwn(this, key) ? "#undefined" : "#hole";
+            if (typeof value === "number") {
+                if (Object.is(value, -0)) return "#-0";
+                if (!Number.isFinite(value)) return `#${value}`;
+            }
+            if (typeof value === "string" && value.startsWith("#"))
+                return "#" + value;
+            if (
+                value !== null &&
+                typeof value === "object" &&
+                !Array.isArray(value)
+            ) {
+                const prototype: unknown = Object.getPrototypeOf(value);
+                if (prototype !== Object.prototype && prototype !== null)
+                    supported = false;
+            }
+            return value;
+        },
+    );
+    return supported
+        ? createHash("sha256").update(text).digest("hex")
+        : undefined;
+}
+
+/** A source edit can change the application C++ without changing any packaging input. */
+export function currentPackaging(
+    scene: GenerationScene,
+    compilerArguments: readonly string[],
+    projection: string,
+    repositoryRoot = process.cwd(),
+): PackagingInputs | undefined {
+    const recorded = readGenerationStamp(
+        generationStampPath(scene.id, repositoryRoot),
+    );
+    const packaging = recorded?.packaging;
+    if (
+        !recorded ||
+        !packaging ||
+        !arrayOf(packaging.files, isString) ||
+        typeof packaging.input !== "string" ||
+        generationInputFingerprint(
+            scene,
+            packaging.files,
+            [...compilerArguments, projection],
+            repositoryRoot,
+        ) !== packaging.input ||
+        generationOutputFingerprint(resolve(scene.output)) !== recorded.output
+    )
         return undefined;
-    }
+    return { projection, files: packaging.files };
 }
 
 /**
- * Rewrite the build stamp pair over an unchanged generated tree so the
- * executable's identity follows the native sources. Returns whether either
- * file moved.
+ * Refresh the stamp from both source trees, including native builds that
+ * skip generation. Returns whether either file moved.
  */
 export function refreshBuildStamp(
     outputDirectory: string,
-    options: { generatedInputsChanged?: boolean } = {},
+    options: { repositoryRoot?: string } = {},
 ): boolean {
     const output = resolve(outputDirectory);
-    const { stamp, inputs } = computeBuildStamp(
-        output,
-        process.cwd(),
-        options.generatedInputsChanged
-            ? undefined
-            : recordedGeneratedInputs(output),
-    );
+    const { stamp, inputs } = computeBuildStamp(output, options.repositoryRoot);
     const tree = new GeneratedTree(output);
     const wroteHeader = tree.write(
         buildStampHeaderPath,
@@ -504,7 +527,11 @@ export function recordGeneration(
     scene: GenerationScene,
     compilerArguments: readonly string[],
     startedAt: number,
-    options: { durationMs?: number; repositoryRoot?: string } = {},
+    options: {
+        durationMs?: number;
+        repositoryRoot?: string;
+        packaging?: PackagingInputs;
+    } = {},
 ): boolean {
     const repositoryRoot = options.repositoryRoot ?? process.cwd();
     const output = resolve(scene.output);
@@ -535,23 +562,33 @@ export function recordGeneration(
         )
     )
         return false;
-    const editedDuringRun = inputs.some((input) => {
-        const path = resolve(repositoryRoot, input);
-        return existsSync(path) && statSync(path).mtimeMs >= startedAt;
-    });
-    if (editedDuringRun) return false;
     const input = generationInputFingerprint(
         scene,
         inputs,
         compilerArguments,
         repositoryRoot,
+        startedAt,
     );
     if (input === undefined) return false;
+    const packaging = options.packaging;
+    const packageInput =
+        packaging &&
+        generationInputFingerprint(
+            scene,
+            packaging.files,
+            [...compilerArguments, packaging.projection],
+            repositoryRoot,
+            startedAt,
+        );
+    if (packaging && packageInput === undefined) return false;
     writeJsonRecord(generationStampPath(scene.id, repositoryRoot), {
         version: 2,
         inputs,
         input,
         output: generationOutputFingerprint(output),
+        ...(packaging && packageInput
+            ? { packaging: { files: packaging.files, input: packageInput } }
+            : {}),
         durationMs: options.durationMs ?? Date.now() - startedAt,
     } satisfies GenerationStamp);
     return true;
