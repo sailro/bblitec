@@ -1778,16 +1778,7 @@ std::string ui_get_style_property(Engine& engine, UiElementHandle element, std::
     const auto attribute = record.attributes.find("style");
     if (attribute == record.attributes.end())
         return {};
-    const std::string_view source = attribute->second;
-    std::string value;
-    for_each_css_declaration(source, [&](std::string_view declaration) {
-        const std::size_t colon = declaration.find(':');
-        if (colon != std::string_view::npos &&
-            css_property_name_equals(trim_css_token(declaration.substr(0, colon)), name)) {
-            value = css_declared_value(trim_css_token(declaration.substr(colon + 1)));
-        }
-    });
-    return value;
+    return css_declared_value(pal::last_css_declaration(attribute->second, name));
 }
 
 std::string ui_remove_style_property(Engine& engine, UiElementHandle element,

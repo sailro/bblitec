@@ -17,6 +17,12 @@ int main() {
     {
         Engine engine;
         const auto panel = ui_create_element(engine, "div");
+        // Semicolons inside strings and functions are not declaration boundaries.
+        ui_set_attribute(engine, panel, "style",
+                         "--Tag:'ab;cd';--tag:var(--other, 'a;b');width:1px;WIDTH:2px !important;");
+        assert(ui_get_style_property(engine, panel, "--Tag") == "'ab;cd'");
+        assert(ui_get_style_property(engine, panel, "--tag") == "var(--other, 'a;b')");
+        assert(ui_get_style_property(engine, panel, "width") == "2px");
         const std::string authored =
             "display:block;width:100px;padding:1px 2px 3px 4px;overflow-wrap:anywhere;";
         ui_set_attribute(engine, panel, "style", authored);

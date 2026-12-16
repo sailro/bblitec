@@ -94,6 +94,8 @@ int run() {
                                                                  {"aria-valuemax", "1"},
                                                                  {"aria-valuenow", "0.5"}}})
             ui_set_attribute(engine, first, name, value);
+        // The important focus rule overrides the inline write only while it matches.
+        ui_set_style_property(engine, first, "stroke", "#0000ff");
         const auto skipped = circle("50", "-1");
         const auto second = circle("75", "0");
         ui_append_to_root(engine, svg);
@@ -102,7 +104,7 @@ int run() {
         ui_add_style_rule(engine, sheet,
                           {.selector = UiStyleSelectorKind::Class,
                            .primary = "thumb",
-                           .style = "stroke:#ff0000;",
+                           .style = "stroke:#101010;stroke:#ff0000 !important;",
                            .focus_visible = true});
         ui_append_to_root(engine, sheet);
         std::vector<std::string> log;
@@ -167,6 +169,8 @@ int run() {
         expect(second, "Tab within the root");
         assert(runtime.projected_elements.at(svg.value).svg_markup.find("stroke=\"#ff0000\"") ==
                std::string::npos);
+        assert(runtime.projected_elements.at(svg.value).svg_markup.find("stroke=\"#0000ff\"") !=
+               std::string::npos);
         dispatch_dom_batch(engine, pal::prepare_dom_platform_input(engine, arrow));
         assert(first_keys == 1);
         tab();
@@ -215,6 +219,7 @@ int run() {
         assert(refused && ui_tab_index(engine, first) == 0);
 
         // Hit regions follow geometry even with no stroke or fill paint.
+        static_cast<void>(ui_remove_style_property(engine, first, "stroke"));
         ui_set_attribute(engine, first, "stroke", "none");
         ui_set_attribute(engine, first, "stroke-width", "4");
         ui_set_style_property(engine, first, "pointer-events", "stroke");

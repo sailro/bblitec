@@ -953,10 +953,10 @@ ProjectedUiStyleSource project_ui_style_source(std::string_view style) {
     ProjectedUiStyleSource result;
     result.private_declarations = filter_private_ui_declarations(style, true);
     result.public_declarations = filter_private_ui_declarations(style, false);
-    std::string public_probe = result.public_declarations;
-    result.declares_pointer_events = !take_css_declaration(public_probe, "pointer-events").empty();
+    result.declares_pointer_events =
+        !last_css_declaration(result.public_declarations, "pointer-events").empty();
     const std::string declared_width =
-        js::string_lower(take_css_declaration(public_probe, "width"));
+        js::string_lower(std::string(last_css_declaration(result.public_declarations, "width")));
     if ((declared_width == "max-content" || declared_width == "fit-content") &&
         result.private_declarations.find("--bbl-intrinsic-min-width") == std::string::npos) {
         if (!result.private_declarations.empty() && result.private_declarations.back() != ';')
@@ -1438,9 +1438,8 @@ void UiRmlRuntime::sync_style_sheet(bool viewport_changed) {
         observes_generated_content = observes_generated_content || rule.content.has_value();
         std::string public_style;
         if (rule.generated != UiGeneratedPart::None) {
-            std::string declarations = filter_private_ui_declarations(rule.style, true);
             const bool abs_inline =
-                !take_css_declaration(declarations, "--bbl-absolute-inline").empty();
+                !last_css_declaration(rule.style, "--bbl-absolute-inline").empty();
             if (rule.content || abs_inline) {
                 const bool uses_state = rule_uses_interaction_state(rule);
                 any_generated_state_rule = any_generated_state_rule || uses_state;
@@ -1923,8 +1922,7 @@ std::string UiRmlRuntime::resolved_style_attribute(UiElementHandle handle,
         !source_declares_pointer_events && !record.style_properties.contains("pointer-events") &&
         (has_pointer_listeners(handle, record) || ui_activates_link(record) ||
          ui_activates_label(engine, record))) {
-        std::string probe = style;
-        if (take_css_declaration(probe, "pointer-events").empty())
+        if (last_css_declaration(style, "pointer-events").empty())
             append("pointer-events:auto;");
     }
     // A negative tabindex keeps an element focusable but out of Tab navigation. An SVG
@@ -2262,9 +2260,9 @@ void UiRmlRuntime::update_intrinsic_widths(bool force_remeasure) {
                 computed.width().type == Rml::Style::Width::Percentage &&
                 computed.position() != Rml::Style::Position::Absolute &&
                 computed.position() != Rml::Style::Position::Fixed) {
-                std::string child_style =
+                const auto& child_style =
                     handle_at(projected_elements, child_handle).resolved_style;
-                std::string width = take_css_declaration(child_style, "width");
+                std::string width(last_css_declaration(child_style, "width"));
                 const UiElementRecord& child_record = handle_at(engine.ui_elements, child_handle);
                 if (const auto dynamic_width = child_record.style_properties.find("width");
                     dynamic_width != child_record.style_properties.end()) {

@@ -770,6 +770,20 @@ inline bool is_private_ui_declaration(std::string_view declaration) {
            !declaration.substr(first).starts_with("--bbl-text-gradient");
 }
 
+/** Read the last matching declaration without copying or rewriting the rest of the list. */
+inline std::string_view last_css_declaration(std::string_view style, std::string_view name,
+                                             bool public_only = false) {
+    std::string_view value;
+    for_each_css_declaration(style, [&](std::string_view declaration) {
+        const auto colon = declaration.find(':');
+        if (colon != std::string_view::npos &&
+            css_property_name_equals(trim_css_token(declaration.substr(0, colon)), name) &&
+            !(public_only && is_private_ui_declaration(declaration)))
+            value = trim_css_token(declaration.substr(colon + 1));
+    });
+    return value;
+}
+
 std::string filter_private_ui_declarations(std::string_view style, bool retain_private);
 std::string ui_style_rule_selector(const UiStyleRule& rule, bool origin_only = false);
 std::uint32_t ui_style_rule_specificity(const UiStyleRule& rule);
@@ -1521,21 +1535,22 @@ struct UiRmlRuntime {
         CascadedUiDeclaration cascaded;
         const std::size_t source_order =
             for_each_rule([&](const UiStyleRule& rule, std::size_t rule_order) {
-                std::string style = filter_private_ui_declarations(rule.style, false);
-                consider_cascaded_declaration(cascaded, take_css_declaration(style, property),
-                                              ui_style_rule_specificity(rule), rule_order);
+                const auto value = last_css_declaration(rule.style, property, true);
+                if (!value.empty())
+                    consider_cascaded_declaration(cascaded, value, ui_style_rule_specificity(rule),
+                                                  rule_order);
             });
         constexpr std::uint32_t inline_specificity = 0xffffffffu;
         if (const auto inline_style = record.attributes.find("style");
             inline_style != record.attributes.end()) {
-            std::string style = filter_private_ui_declarations(inline_style->second, false);
-            consider_cascaded_declaration(cascaded, take_css_declaration(style, property),
-                                          inline_specificity, source_order);
+            consider_cascaded_declaration(
+                cascaded, last_css_declaration(inline_style->second, property, true),
+                inline_specificity, source_order);
         }
         if (const auto written = record.style_properties.find(std::string(property));
             written != record.style_properties.end())
-            consider_cascaded_declaration(cascaded, std::string(trim_css_token(written->second)),
-                                          inline_specificity, source_order + 1);
+            consider_cascaded_declaration(cascaded, written->second, inline_specificity,
+                                          source_order + 1);
         return cascaded.value;
     }
 
