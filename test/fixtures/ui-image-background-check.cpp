@@ -25,6 +25,23 @@ int main() try {
 
     using namespace bbl;
     assert(SDL_Init(SDL_INIT_VIDEO));
+    {
+        struct Log final : Rml::SystemInterface {
+            Rml::String error;
+            bool LogMessage(Rml::Log::Type type, const Rml::String& message) override {
+                if (type == Rml::Log::LT_ERROR)
+                    error += message;
+                return true;
+            }
+        } log;
+        Rml::SetSystemInterface(&log);
+        assert(Rml::Initialise());
+        pal::register_ui_style_properties();
+        pal::register_ui_background_properties();
+        Rml::Shutdown();
+        if (!log.error.empty())
+            throw std::runtime_error(log.error);
+    }
     auto* window = SDL_CreateWindow("UI backgrounds", 640, 480, SDL_WINDOW_HIDDEN);
     assert(window);
     {
@@ -231,6 +248,59 @@ int main() try {
         update();
         assert(!raw(image)->GetLocalProperty("decorator"));
         assert(!raw(scaled)->GetProperty<Rml::TransformPtr>("transform"));
+
+        // CSS URL masks must not go through RmlUi's native mask-image decorator parser.
+        const auto sheet = ui_create_element(engine, "style");
+        ui_append_to_root(engine, sheet);
+        ui_add_class_style(engine, sheet, "masked",
+                           "background-color:#123456;bbl-mask-image:url(\"left-cover.png\");");
+        const auto masked = ui_create_element(engine, "div");
+        ui_set_attribute(engine, masked, "class", "masked");
+        ui_set_attribute(engine, masked, "style",
+                         "position:absolute;left:300px;top:200px;width:32px;height:32px;");
+        ui_append_to_root(engine, masked);
+        const auto check_mask = [&](bool active, int red = 0x12) {
+            update();
+            auto* box = raw(masked);
+            assert(!box->GetComputedValues().has_mask_image());
+            assert(box->GetComputedValues().background_color().alpha == (active ? 0 : 255));
+            const auto& paint = pal::record_ui_rml_frame(runtime, 640, 480);
+            const auto tinted = std::ranges::any_of(paint.textures, [red](const auto& texture) {
+                if (!texture.rgba)
+                    return false;
+                const auto& bytes = *texture.rgba;
+                for (std::size_t i = 0; i < bytes.size(); i += 4) {
+                    if (bytes[i] == red && bytes[i + 1] == 0x34 && bytes[i + 2] == 0x56 &&
+                        bytes[i + 3] == 255)
+                        return true;
+                }
+                return false;
+            });
+            assert(tinted == active);
+        };
+        check_mask(true);
+        assert(raw(masked)->GetProperty("decorator")->ToString().find("contain 50% 50%") !=
+               std::string::npos);
+        ui_set_style_property(engine, masked, "bbl-mask-image", "none");
+        check_mask(false);
+        const std::string url = "url(\"data:image/png;base64," + png_b64 + "\")";
+        ui_set_style_property(engine, masked, "bbl-mask-image", url);
+        check_mask(true);
+        assert(ui_remove_style_property(engine, masked, "bbl-mask-image") == url);
+        check_mask(true);
+        ui_set_style_property(engine, masked, "background-color", "#773456");
+        check_mask(true, 0x77);
+        assert(ui_remove_style_property(engine, masked, "background-color") == "#773456");
+        check_mask(true);
+        ui_remove_attribute(engine, masked, "class");
+        ui_set_style_property(engine, masked, "background-color", "#123456");
+        check_mask(false);
+        for (const char* name : {"mask", "-webkit-mask"}) {
+            ui_set_style_property(engine, masked, name, url + " center / contain no-repeat");
+            check_mask(true);
+            ui_set_style_property(engine, masked, name, "none");
+            check_mask(false);
+        }
     }
     SDL_DestroyWindow(window);
     SDL_Quit();

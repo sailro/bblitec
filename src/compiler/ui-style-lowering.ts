@@ -1583,17 +1583,26 @@ export class UiStyleLowering {
             const property = declaration.slice(0, colon).trim().toLowerCase();
             let literal = declaration.slice(colon + 1).trim();
             let nativeProperty = nativeUiImageProperty(property);
-            if (property === "background-image") {
+            const maskImage = nativeProperty === "bbl-mask-image";
+            if (property === "background-image" || maskImage) {
                 const source = uiBackgroundImageSource(literal);
-                if (source !== undefined) {
+                if (
+                    source !== undefined &&
+                    !/__BBLITE_UI_STYLE_\d+__/.test(source)
+                ) {
+                    const url = source.replaceAll(
+                        UiStyleLowering.UI_MASKED_SEMICOLON,
+                        ";",
+                    );
                     const { output } = this.context.assetRegistry.registerAsset(
-                        documentAssetSource(this.context, source),
+                        documentAssetSource(this.context, url),
                         "texture",
                     );
                     // LunaSVG rasterizes an SVG image for its decorator.
                     if (/\.svg$/i.test(output))
                         this.context.reachFeature("ui:inline-svg", site);
-                    literal = JSON.stringify(output);
+                    const path = JSON.stringify(output);
+                    literal = maskImage ? `url(${path})` : path;
                 }
             } else if (property === "clip") {
                 nativeProperty = "bbl-zero-clip";
@@ -1840,6 +1849,7 @@ export class UiStyleLowering {
     /** RmlUi string and list values its animations do not key. */
     private static readonly UI_UNKEYED_PROPERTIES = new Set<string>([
         "bbl-background-image",
+        "bbl-mask-image",
         "bbl-background-size",
         "bbl-background-repeat",
         "bbl-background-origin",

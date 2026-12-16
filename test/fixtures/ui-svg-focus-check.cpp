@@ -53,6 +53,27 @@ static void check_svg_coverage(bbl::Engine& engine, bbl::pal::UiRmlRuntime& runt
     sample(3, 9, 17, 0);
 }
 
+// An SVG alpha mask needs only the SVG plugin, not a second raster image decoder.
+static void check_svg_mask(bbl::Engine& engine, bbl::pal::UiRmlRuntime& runtime) {
+    using namespace bbl;
+    const auto box = ui_create_element(engine, "div");
+    ui_set_attribute(engine, box, "style",
+                     "position:absolute;width:20px;height:10px;background-color:#123456;");
+    const auto image = js::string_to_base64(
+        R"(<svg xmlns="http://www.w3.org/2000/svg" width="2" height="1"><rect width="1" height="1"/></svg>)");
+    ui_set_style_property(engine, box, "bbl-mask-image",
+                          "url(data:image/svg+xml;base64," + image + ")");
+    ui_append_to_root(engine, box);
+    pal::update_ui_rml_runtime(runtime, 320, 240);
+    const auto& frame = pal::record_ui_rml_frame(runtime, 320, 240);
+    const std::vector<std::uint8_t> expected{0x12, 0x34, 0x56, 255, 0, 0, 0, 0};
+    assert(std::ranges::any_of(frame.textures, [&](const auto& texture) {
+        return texture.width == 2 && texture.height == 1 && texture.rgba &&
+               *texture.rgba == expected;
+    }));
+    ui_remove(engine, box);
+}
+
 // The painted shape, its client rectangle and the pointer target share one viewport.
 static void check_svg_viewport(bbl::Engine& engine, bbl::pal::UiRmlRuntime& runtime) {
     using namespace bbl;
@@ -369,6 +390,7 @@ int run() {
         assert(!ui_svg_screen_ctm(engine, ui_create_svg_element(engine, "svg")));
 
         check_svg_coverage(engine, runtime);
+        check_svg_mask(engine, runtime);
         check_svg_viewport(engine, runtime);
 
         // A stylesheet's text-shadow:none reaches SVG text as font-effect:none.

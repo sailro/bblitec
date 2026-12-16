@@ -2127,15 +2127,49 @@ test("retains transform hints in projected image rules", () => {
     );
 });
 
-test("lowers CSS mask properties in retained stylesheets", () => {
-    const { cpp } = compileIrSource(
+test("keeps CSS mask images separate from native mask decorators", () => {
+    const { cpp, manifest } = compileIrSource(
         engineProgram(`    const style = document.createElement("style");
-    style.textContent = ".badge { background-color: #ffffff; -webkit-mask: var(--img) center / contain no-repeat; mask: var(--img) center / contain no-repeat; }";
-    document.head.appendChild(style);`),
+    style.textContent = \`
+        .badge { background-color: #ffffff; -webkit-mask: var(--img) center / contain no-repeat; mask: var(--img) center / contain no-repeat; }
+        .icon { mask-image: var(--art); }
+        .hint { -webkit-mask-image: var(--other); }
+        .stamp { mask-image: url(images/mark.png); }
+        .outline { -webkit-mask-image: url(images/outline.svg); }
+    \`;
+    document.head.appendChild(style);
+    const tile = document.createElement("div");
+    tile.style.maskImage = "url(icon.png)";
+    tile.style.setProperty("-webkit-mask-image", "none");
+    console.log(tile.style.getPropertyValue("mask-image"), tile.style.removeProperty("-webkit-mask-image"));`),
         { fileName: "ui-css-mask.ts" },
     );
+    assert.ok(manifest.features.includes("ui:inline-svg"));
+    for (const source of ["images/mark.png", "images/outline.svg"]) {
+        const mask = manifest.assets.find((asset) => asset.source === source);
+        assert.ok(mask && mask.kind === "texture");
+        assert.ok(cpp.includes(`bbl-mask-image:url(\\"${mask.output}\\")`));
+    }
     assert.match(cpp, /mask:var\(--img\) center \/ contain no-repeat/);
     assert.match(cpp, /-webkit-mask:var\(--img\) center \/ contain no-repeat/);
+    assert.match(cpp, /bbl-mask-image:var\(--art\)/);
+    assert.match(cpp, /bbl-mask-image:var\(--other\)/);
+    assert.match(
+        cpp,
+        /ui_set_style_property\(\w+, \w+tile, "bbl-mask-image", std::string\("url\(icon\.png\)"\)/,
+    );
+    assert.match(
+        cpp,
+        /ui_set_style_property\(\w+, \w+tile, "bbl-mask-image", std::string\("none"\)/,
+    );
+    assert.match(
+        cpp,
+        /ui_get_style_property\(\w+, \w+tile, "bbl-mask-image"\)/,
+    );
+    assert.match(
+        cpp,
+        /ui_remove_style_property\(\w+, \w+tile, "bbl-mask-image"\)/,
+    );
 });
 
 test("folds aliased Object.freeze records and pure helper calls in retained stylesheet templates", () => {

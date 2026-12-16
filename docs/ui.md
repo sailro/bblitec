@@ -105,7 +105,8 @@ before implementing: a source refusal does not mean RmlUi lacks the feature.
 
 ## Limits
 
-- `mix-blend-mode: normal | multiply` composites the filtered group against its stacking context. `isolation: isolate` bounds the backdrop for blending descendants. Other blend modes and general `mask-image` refuse.
+- `mix-blend-mode: normal | multiply` composites the filtered group against its stacking context. `isolation: isolate` bounds the backdrop for blending descendants. Other blend modes refuse.
+- `mask-image` and `-webkit-mask-image` support a single URL as an alpha mask for the background colour, or `none`. They do not mask descendants.
 - `image-rendering: pixelated` and `crisp-edges` select nearest sampling for images, backgrounds and canvases.
 - Wheel scrolling supports `scroll-snap-type` with `proximity`, single-value `scroll-snap-align` and `scroll-padding`. Mandatory snapping refuses.
 - Whole raster backgrounds with `will-change: transform` use a reduced texture level selected by painted size.

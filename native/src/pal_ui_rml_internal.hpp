@@ -1088,7 +1088,8 @@ public:
      * by that ratio, so they stay the image's intrinsic size while its pixels are the device's.
      */
     Rml::TextureHandle svg_texture(Rml::Vector2i& texture_dimensions,
-                                   const std::vector<Rml::byte>& encoded);
+                                   const std::vector<Rml::byte>& encoded,
+                                   const std::optional<std::array<int, 4>>& mask_tint);
 #endif
 
     Rml::TextureHandle GenerateTexture(Rml::Span<const Rml::byte> source,

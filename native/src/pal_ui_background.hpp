@@ -29,11 +29,10 @@ inline void register_ui_background_properties() {
           std::pair{"bbl-background-repeat", "repeat"},
           std::pair{"bbl-background-origin", "padding-box"},
           std::pair{"bbl-background-attachment", "scroll"}, std::pair{"mask", "none"},
-          std::pair{"-webkit-mask", "none"}, std::pair{"mask-image", "none"},
-          std::pair{"-webkit-mask-image", "none"}, std::pair{"mask-size", "auto"},
-          std::pair{"-webkit-mask-size", "auto"}, std::pair{"mask-position", "0% 0%"},
-          std::pair{"-webkit-mask-position", "0% 0%"}, std::pair{"mask-repeat", "repeat"},
-          std::pair{"-webkit-mask-repeat", "repeat"}})
+          std::pair{"-webkit-mask", "none"}, std::pair{"bbl-mask-image", "none"},
+          std::pair{"mask-size", "auto"}, std::pair{"-webkit-mask-size", "auto"},
+          std::pair{"mask-position", "0% 0%"}, std::pair{"-webkit-mask-position", "0% 0%"},
+          std::pair{"mask-repeat", "repeat"}, std::pair{"-webkit-mask-repeat", "repeat"}})
         Rml::StyleSheetSpecification::RegisterProperty(name, initial, false).AddParser("string");
     // The position's two offsets, which animations interpolate, set through the shorthand once
     // the projection gives it both (ui_background_offsets).
@@ -150,8 +149,9 @@ struct UiBackgroundUrlLayer {
     std::string color = "transparent";
 };
 
-/** Parses a single-layer CSS `background` shorthand carrying a `url(...)` image. */
-inline std::optional<UiBackgroundUrlLayer> ui_background_url_layer(std::string_view value) {
+/** Parses a single URL layer with the caller's defaults for omitted values. */
+inline std::optional<UiBackgroundUrlLayer>
+ui_background_url_layer(std::string_view value, UiBackgroundUrlLayer layer = {}) {
     std::vector<std::string> tokens;
     std::string current;
     int depth = 0;
@@ -208,7 +208,6 @@ inline std::optional<UiBackgroundUrlLayer> ui_background_url_layer(std::string_v
         return std::nullopt;
     flush();
 
-    UiBackgroundUrlLayer layer;
     bool found_url = false;
     bool after_slash = false;
     std::vector<std::string> pos_tokens;
@@ -346,55 +345,21 @@ struct UiScopedStyleProperty {
     }
 };
 
-/**
- * Extracts a `url(...)` alpha-mask decorator string (`bbl-mask://<r>,<g>,<b>,<a>/<url>`) from a
- * CSS `mask` / `-webkit-mask` / `mask-image` value, tinted by `tint`. Returns nullopt if no URL
- * is present.
- */
-inline std::optional<Rml::String> ui_mask_decorator(std::string_view mask_value,
-                                                    Rml::Colourb tint) {
-    const auto lower = js::string_lower(std::string(mask_value));
-    const std::size_t url_pos = lower.find("url(");
-    if (url_pos == std::string::npos)
-        return std::nullopt;
-    const std::size_t close_pos = mask_value.find(')', url_pos + 4);
-    if (close_pos == std::string::npos)
-        return std::nullopt;
-    std::string_view url = mask_value.substr(url_pos + 4, close_pos - (url_pos + 4));
-    while (!url.empty() && std::isspace(static_cast<unsigned char>(url.front())))
-        url.remove_prefix(1);
-    while (!url.empty() && std::isspace(static_cast<unsigned char>(url.back())))
-        url.remove_suffix(1);
-    if (url.size() >= 2 && ((url.front() == '"' && url.back() == '"') ||
-                            (url.front() == '\'' && url.back() == '\''))) {
-        url.remove_prefix(1);
-        url.remove_suffix(1);
-    }
-    if (url.empty())
-        return std::nullopt;
-    std::string mode = "contain";
-    if (lower.find("cover") != std::string::npos)
-        mode = "cover";
-    else if (lower.find("contain") != std::string::npos)
-        mode = "contain";
-    else if (lower.find("no-repeat") == std::string::npos &&
-             lower.find("repeat") != std::string::npos)
-        mode = "repeat";
-    std::string position = "50% 50%";
-    if (lower.find("left") != std::string::npos || lower.find("right") != std::string::npos ||
-        lower.find("top") != std::string::npos || lower.find("bottom") != std::string::npos) {
-        const std::string x = lower.find("left") != std::string::npos    ? "0%"
-                              : lower.find("right") != std::string::npos ? "100%"
-                                                                         : "50%";
-        const std::string y = lower.find("top") != std::string::npos      ? "0%"
-                              : lower.find("bottom") != std::string::npos ? "100%"
-                                                                          : "50%";
-        position = x + " " + y;
-    }
+/** Paint the alpha of one image in the element's background colour. */
+inline Rml::String ui_mask_decorator(std::string_view value, Rml::Colourb tint) {
+    UiBackgroundUrlLayer defaults;
+    defaults.position = "50% 50%";
+    defaults.repeat = "no-repeat";
+    const auto layer = ui_background_url_layer(value, std::move(defaults));
+    if (!layer)
+        throw std::runtime_error("A retained UI mask requires a single URL.");
+    const auto mode = layer->size == "cover" || layer->size == "contain" ? layer->size
+                      : layer->repeat == "repeat"                        ? "repeat"
+                                                                         : "contain";
     const std::string source = "bbl-mask://" + std::to_string(tint.red) + "," +
                                std::to_string(tint.green) + "," + std::to_string(tint.blue) + "," +
-                               std::to_string(tint.alpha) + "/" + std::string(url);
-    return "image(\"" + source + "\" " + mode + " " + position + ") padding-box";
+                               std::to_string(tint.alpha) + "/" + layer->image;
+    return "image(\"" + source + "\" " + mode + " " + layer->position + ") padding-box";
 }
 
 struct UiBackgroundElementState {
@@ -500,22 +465,17 @@ private:
         const Rml::Property* bg_image_prop =
             id_bg_image != Rml::PropertyId::Invalid ? element.GetProperty(id_bg_image) : nullptr;
         const bool has_bg_image = bg_image_prop && bg_image_prop->Get<Rml::String>() != "none";
-        const Rml::Property* mask_prop = nullptr;
-        if (id_mask != Rml::PropertyId::Invalid)
-            mask_prop = element.GetProperty(id_mask);
-        if ((!mask_prop || mask_prop->Get<Rml::String>().empty() ||
-             mask_prop->Get<Rml::String>() == "none") &&
-            id_webkit_mask != Rml::PropertyId::Invalid)
-            mask_prop = element.GetProperty(id_webkit_mask);
-        if ((!mask_prop || mask_prop->Get<Rml::String>().empty() ||
-             mask_prop->Get<Rml::String>() == "none") &&
-            id_mask_image != Rml::PropertyId::Invalid)
-            mask_prop = element.GetProperty(id_mask_image);
-        if ((!mask_prop || mask_prop->Get<Rml::String>().empty() ||
-             mask_prop->Get<Rml::String>() == "none") &&
-            id_webkit_mask_image != Rml::PropertyId::Invalid)
-            mask_prop = element.GetProperty(id_webkit_mask_image);
-        const Rml::String mask = mask_prop ? mask_prop->Get<Rml::String>() : Rml::String{};
+        Rml::String mask;
+        for (const auto id : {id_mask, id_webkit_mask, id_mask_image}) {
+            if (id == Rml::PropertyId::Invalid)
+                continue;
+            const auto* property = element.GetProperty(id);
+            if (!property)
+                continue;
+            mask = property->Get<Rml::String>();
+            if (!mask.empty() && mask != "none")
+                break;
+        }
         const bool has_mask = !mask.empty() && mask != "none";
         const bool has_bbl_transform = id_bbl_transform != Rml::PropertyId::Invalid &&
                                        element.GetLocalProperty(id_bbl_transform) != nullptr;
@@ -540,21 +500,14 @@ private:
         std::optional<Rml::String> decorator;
         std::optional<Rml::String> masked_background_override;
         if (has_mask) {
-            // Read the authored background-color before our transparent override.
-            Rml::Colourb tint{255, 255, 255, 255};
-            if (state.background_color.applied) {
-                if (state.background_color.original &&
-                    state.background_color.original->unit == Rml::Unit::COLOUR)
-                    tint = state.background_color.original->Get<Rml::Colourb>();
-            } else {
-                const auto bg = element.GetComputedValues().background_color();
-                if (bg.alpha > 0)
-                    tint = bg;
-            }
-            if (auto masked = ui_mask_decorator(mask, tint)) {
-                decorator = std::move(*masked);
-                masked_background_override = "transparent";
-            }
+            // Resolve the current cascade, not our transparent override or a stale inline tint.
+            if (state.background_color.applied)
+                changed = state.background_color.set(element, Rml::PropertyId::BackgroundColor,
+                                                     std::nullopt) ||
+                          changed;
+            const auto tint = element.GetProperty<Rml::Colourb>("background-color");
+            decorator = ui_mask_decorator(mask, tint);
+            masked_background_override = "transparent";
         }
         if (!decorator && has_bg_image) {
             const auto size = id_bg_size != Rml::PropertyId::Invalid
@@ -672,8 +625,7 @@ private:
         id_bg_repeat = Rml::StyleSheetSpecification::GetPropertyId("bbl-background-repeat");
         id_mask = Rml::StyleSheetSpecification::GetPropertyId("mask");
         id_webkit_mask = Rml::StyleSheetSpecification::GetPropertyId("-webkit-mask");
-        id_mask_image = Rml::StyleSheetSpecification::GetPropertyId("mask-image");
-        id_webkit_mask_image = Rml::StyleSheetSpecification::GetPropertyId("-webkit-mask-image");
+        id_mask_image = Rml::StyleSheetSpecification::GetPropertyId("bbl-mask-image");
         id_scale = Rml::StyleSheetSpecification::GetPropertyId("scale");
         id_bbl_transform = Rml::StyleSheetSpecification::GetPropertyId("bbl-transform");
         id_zero_clip = Rml::StyleSheetSpecification::GetPropertyId("bbl-zero-clip");
@@ -686,7 +638,6 @@ private:
     Rml::PropertyId id_mask = Rml::PropertyId::Invalid;
     Rml::PropertyId id_webkit_mask = Rml::PropertyId::Invalid;
     Rml::PropertyId id_mask_image = Rml::PropertyId::Invalid;
-    Rml::PropertyId id_webkit_mask_image = Rml::PropertyId::Invalid;
     Rml::PropertyId id_scale = Rml::PropertyId::Invalid;
     Rml::PropertyId id_bbl_transform = Rml::PropertyId::Invalid;
     Rml::PropertyId id_zero_clip = Rml::PropertyId::Invalid;

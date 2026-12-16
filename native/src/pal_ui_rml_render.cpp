@@ -583,6 +583,18 @@ void UiRenderRecorder::ReleaseGeometry(Rml::CompiledGeometryHandle handle) {
     delete reinterpret_cast<Geometry*>(handle);
 }
 
+#if BBLITE_HAS_IMAGE_DECODER || BBLITE_UI_INLINE_SVG
+// Only the source coverage contributes to an alpha mask. Both decoders supply RGBA here.
+static void tint_mask(std::span<Rml::byte> pixels, const std::array<int, 4>& tint) {
+    for (std::size_t offset = 0; offset < pixels.size(); offset += 4) {
+        const int alpha = (static_cast<int>(pixels[offset + 3]) * tint[3]) / 255;
+        for (std::size_t channel = 0; channel < 3; ++channel)
+            pixels[offset + channel] = static_cast<Rml::byte>(tint[channel] * alpha / 255);
+        pixels[offset + 3] = static_cast<Rml::byte>(alpha);
+    }
+}
+#endif
+
 Rml::TextureHandle UiRenderRecorder::LoadTexture(Rml::Vector2i& texture_dimensions,
                                                  const Rml::String& source) {
 #if BBLITE_WORKERS
@@ -747,8 +759,8 @@ Rml::TextureHandle UiRenderRecorder::LoadTexture(Rml::Vector2i& texture_dimensio
                         : resolved_source.substr(extension_offset + 1);
     }
 #if BBLITE_UI_INLINE_SVG
-    if (js::string_lower(extension) == "svg" && !mask_tint) {
-        const Rml::TextureHandle handle = svg_texture(texture_dimensions, encoded);
+    if (js::string_lower(extension) == "svg") {
+        const Rml::TextureHandle handle = svg_texture(texture_dimensions, encoded, mask_tint);
         if (handle && nearest_texture)
             reinterpret_cast<Texture*>(handle)->nearest = true;
         return handle;
@@ -786,14 +798,7 @@ Rml::TextureHandle UiRenderRecorder::LoadTexture(Rml::Vector2i& texture_dimensio
     // SDL_image returns straight alpha. RmlUi vertices and every backend
     // consumer use premultiplied-alpha composition.
     if (mask_tint) {
-        const auto& tint = *mask_tint;
-        for (std::size_t offset = 0; offset < pixels.size(); offset += 4) {
-            const int alpha = (static_cast<int>(pixels[offset + 3]) * tint[3]) / 255;
-            pixels[offset] = static_cast<Rml::byte>(tint[0] * alpha / 255);
-            pixels[offset + 1] = static_cast<Rml::byte>(tint[1] * alpha / 255);
-            pixels[offset + 2] = static_cast<Rml::byte>(tint[2] * alpha / 255);
-            pixels[offset + 3] = static_cast<Rml::byte>(alpha);
-        }
+        tint_mask(pixels, *mask_tint);
     } else {
         for (std::size_t offset = 0; offset < pixels.size(); offset += 4) {
             const int alpha = pixels[offset + 3];
@@ -822,8 +827,10 @@ UiSvgRootElement::Rasterizer UiSvgRootElement::GetRasterizer() const {
  * An SVG image LunaSVG rasterizes at `raster_density`. RmlUi scales a texture's dimensions
  * by that ratio, so they stay the image's intrinsic size while its pixels are the device's.
  */
-Rml::TextureHandle UiRenderRecorder::svg_texture(Rml::Vector2i& texture_dimensions,
-                                                 const std::vector<Rml::byte>& encoded) {
+Rml::TextureHandle
+UiRenderRecorder::svg_texture(Rml::Vector2i& texture_dimensions,
+                              const std::vector<Rml::byte>& encoded,
+                              const std::optional<std::array<int, 4>>& mask_tint) {
     const auto document = lunasvg::Document::loadFromData(
         reinterpret_cast<const char*>(encoded.data()), encoded.size());
     if (!document || !(document->width() > 0) || !(document->height() > 0))
@@ -849,6 +856,8 @@ Rml::TextureHandle UiRenderRecorder::svg_texture(Rml::Vector2i& texture_dimensio
             out[3] = row[3];
         }
     }
+    if (mask_tint)
+        tint_mask(pixels, *mask_tint);
     const Rml::TextureHandle handle = GenerateTexture(pixels, raster);
     texture_dimensions = {pixels_of(document->width()), pixels_of(document->height())};
     return handle;
