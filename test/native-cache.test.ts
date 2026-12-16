@@ -10,7 +10,7 @@ import {
     utimesSync,
     writeFileSync,
 } from "node:fs";
-import { isAbsolute, join, relative, resolve } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import test from "node:test";
 import { listFiles } from "../src/tooling/records.js";
 import {
@@ -58,7 +58,7 @@ endif()
         });
         writeFileSync(
             join(generated, "upstream/include/bblite/value.hpp"),
-            "#include <bblite/upstream/constants.hpp>\n",
+            '#pragma once\r\n  # include "upstream/constants.hpp" // transitive\r\n',
         );
         writeFileSync(header(generated), "#define FIXTURE_VALUE 2\n");
         writeFileSync(
@@ -70,7 +70,7 @@ endif()
     // neither the other's compile line nor its dependencies.
     writeFileSync(
         join(source, "src/main.cpp"),
-        '#include <bblite/value.hpp>\n#include <cstdio>\nint other();\nint main() { std::printf("%d%d", FIXTURE_VALUE, other()); }\n',
+        '\uFEFF#include <bblite/value.hpp>\n#include <cstdio>\nint other();\nint main() { std::printf("%d%d", FIXTURE_VALUE, other()); }\n',
     );
     writeFileSync(
         join(source, "src/other.cpp"),
@@ -260,6 +260,7 @@ bblite_shared_pch(NAME check_pch TARGETS check HEADERS <bblite/shared.hpp> <vect
     const build = (
         native: string,
         name: string,
+        expected = "45",
     ): { build: string; log: string } => {
         writeFileSync(log, "");
         const directory = join(native, `build-${name}`);
@@ -280,7 +281,7 @@ bblite_shared_pch(NAME check_pch TARGETS check HEADERS <bblite/shared.hpp> <vect
         run(["--build", directory]);
         assert.equal(
             execFileSync(join(directory, "check.exe"), { encoding: "utf8" }),
-            name === "disabled" ? "05" : "45",
+            expected,
         );
         return { build: directory, log: readFileSync(log, "utf8") };
     };
@@ -327,16 +328,18 @@ bblite_shared_pch(NAME check_pch TARGETS check HEADERS <bblite/shared.hpp> <vect
         "direct_cache_hit",
         "direct_cache_hit",
     ]);
-    const disabled = build(checkoutA, "disabled");
+    const disabled = build(checkoutA, "disabled", "05");
     assert.deepEqual(compiles(disabled.log).sort(), [
         "cache_miss",
         "direct_cache_hit",
         "direct_cache_hit",
     ]);
+    const sharedHeader = join(checkoutA, "include/bblite/shared.hpp");
+    const originalHeader = readFileSync(sharedHeader);
     // A header the PCH holds changes: the PCH is rebuilt and every unit
     // compiles against it, none from an entry keyed on the old PCH.
     writeFileSync(
-        join(checkoutA, "include/bblite/shared.hpp"),
+        sharedHeader,
         "#pragma once\n#include <vector>\ninline int shared_value() { return 3; }\n",
     );
     run(["--build", second.build]);
@@ -344,6 +347,21 @@ bblite_shared_pch(NAME check_pch TARGETS check HEADERS <bblite/shared.hpp> <vect
         execFileSync(join(second.build, "check.exe"), { encoding: "utf8" }),
         "34",
     );
+
+    // Reverting must retrieve the original objects, not the last objects
+    // stored under a result key shared by both PCH revisions.
+    writeFileSync(sharedHeader, originalHeader);
+    writeFileSync(log, "");
+    run(["--build", second.build]);
+    assert.equal(
+        execFileSync(join(second.build, "check.exe"), { encoding: "utf8" }),
+        "45",
+    );
+    assert.deepEqual(compiles(readFileSync(log, "utf8")), [
+        "direct_cache_hit",
+        "direct_cache_hit",
+        "direct_cache_hit",
+    ]);
 
     // The PCH records the absolute paths it was built from, so another
     // checkout builds its own rather than one naming the first's files.
@@ -360,6 +378,78 @@ bblite_shared_pch(NAME check_pch TARGETS check HEADERS <bblite/shared.hpp> <vect
     );
     assert.ok(bytes.includes("checkout-b"));
     assert.ok(!bytes.includes("checkout-a"));
+
+    // An application PCH sees generated headers, but changes to those
+    // headers must not invalidate the shared PCH or its consumers.
+    const native = checkout("application");
+    const generated = tree(native, "app");
+    const header = join(generated, "sources/application.hpp");
+    mkdirSync(dirname(header));
+    const appHeader = (value: number): void =>
+        writeFileSync(
+            header,
+            `#pragma once
+#include <memory>
+#include <exception>
+#include <bblite/features/has_value.hpp>
+namespace bbl::ir {
+struct Thrown { std::shared_ptr<int> payload; };
+inline std::exception_ptr capture(std::shared_ptr<int> value) {
+    try { throw Thrown{value}; } catch (...) { return std::current_exception(); }
+}
+}
+inline int app_value() { return HAS_VALUE ? ${value} : 0; }
+`,
+        );
+    appHeader(6);
+    writeFileSync(
+        join(native, "src/app.cpp"),
+        `#include "application.hpp"
+int app() {
+    auto value = std::make_shared<int>(app_value());
+    auto error = bbl::ir::capture(value);
+    return value.use_count() == 2 ? *value : -1;
+}
+`,
+    );
+    writeFileSync(
+        join(native, "src/main.cpp"),
+        '#include <cstdio>\nint app();\nint main() { std::printf("%d%d", shared_value(), app()); }\n',
+    );
+    const project = join(native, "CMakeLists.txt");
+    writeFileSync(
+        project,
+        `add_library(app OBJECT src/app.cpp)
+target_link_libraries(app PRIVATE bblite_features)
+target_include_directories(app PRIVATE "${dirname(header).replaceAll("\\", "/")}")
+bblite_shared_pch(APPLICATION NAME app_pch TARGETS app
+    HEADERS <bblite/shared.hpp> "${header.replaceAll("\\", "/")}" EXCEPTION_TYPES std::exception)
+target_sources(check PRIVATE $<TARGET_OBJECTS:app>)
+`,
+        { flag: "a" },
+    );
+    const application = build(native, "app", "46");
+    assert.deepEqual(compiles(application.log), Array(5).fill("cache_miss"));
+    const rebuild = (expected: string): string[] => {
+        writeFileSync(log, "");
+        run(["--build", application.build]);
+        assert.equal(
+            execFileSync(join(application.build, "check.exe"), {
+                encoding: "utf8",
+            }),
+            expected,
+        );
+        return compiles(readFileSync(log, "utf8"));
+    };
+    assert.deepEqual(rebuild("46"), []);
+    // A timestamp-only edit may restore the PCH, but the object is current.
+    appHeader(6);
+    assert.deepEqual(rebuild("46"), ["direct_cache_hit"]);
+    assert.deepEqual(rebuild("46"), []);
+    appHeader(7);
+    assert.deepEqual(rebuild("47"), ["cache_miss", "cache_miss"]);
+    appHeader(6);
+    assert.deepEqual(rebuild("46"), ["direct_cache_hit", "direct_cache_hit"]);
 });
 
 test("content-addressed compile inputs stay under the cache root without ccache", (t) => {

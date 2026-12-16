@@ -14,7 +14,7 @@
 if(NOT BBLITE_NATIVE_CACHE_DIR)
     message(FATAL_ERROR "native-header-cache.cmake requires the cache root compiler-cache.cmake sets (BBLITE_NATIVE_CACHE_DIR).")
 endif()
-set(BBLITE_GENERATED_INCLUDE_DIR "${BBLITE_GENERATED_DIR}/upstream/include")
+get_filename_component(BBLITE_GENERATED_INCLUDE_DIR "${BBLITE_GENERATED_DIR}/upstream/include" ABSOLUTE)
 get_filename_component(BBLITE_CACHED_SOURCE_DIR "${BBLITE_NATIVE_CACHE_DIR}/sources" ABSOLUTE)
 
 # Remove orphaned content-addressed object/dep files left behind in this build
@@ -54,6 +54,11 @@ function(_bblite_register_active_cached_source copy_path)
     endif()
 endfunction()
 
+# Both scanners prefix a newline so a first-line include, including one
+# after a UTF-8 BOM, has the same anchor as later directives.
+string(ASCII 239 187 191 _bblite_utf8_bom)
+set(_bblite_include_prefix "\n(${_bblite_utf8_bom})?[ \t]*#[ \t]*include[ \t]*")
+
 # The files one file includes: repository files (beside it or under
 # native/include) and generated headers, the latter by include name.
 function(_bblite_file_includes file out_repository out_generated)
@@ -65,12 +70,15 @@ function(_bblite_file_includes file out_repository out_generated)
             set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${file}")
         endif()
         get_filename_component(directory "${file}" DIRECTORY)
-        file(STRINGS "${file}" lines REGEX "^[ \t]*#[ \t]*include[ \t]*[<\"][^>\"]+[>\"]")
+        # Scan the buffer once instead of processing every source line.
+        file(READ "${file}" content)
+        string(REGEX MATCHALL "${_bblite_include_prefix}[<\"][^>\"\n]+[>\"]" lines "\n${content}")
         set(repository "")
         set(generated "")
         foreach(line IN LISTS lines)
-            string(REGEX REPLACE "^[ \t]*#[ \t]*include[ \t]*[<\"]([^>\"]+)[>\"].*" "\\1" name "${line}")
-            if(line MATCHES "^[ \t]*#[ \t]*include[ \t]*\"" AND EXISTS "${directory}/${name}")
+            string(REGEX MATCH "([<\"])([^>\"]+)[>\"]$" include_name "${line}")
+            set(name "${CMAKE_MATCH_2}")
+            if(CMAKE_MATCH_1 STREQUAL "\"" AND EXISTS "${directory}/${name}")
                 get_filename_component(local "${directory}/${name}" ABSOLUTE)
                 string(FIND "${local}" "${BBLITE_GENERATED_INCLUDE_DIR}/" generated_at)
                 if(generated_at EQUAL 0)
@@ -190,25 +198,38 @@ endfunction()
 # Generated .cpp files are intentionally NOT appended to CMAKE_CONFIGURE_DEPENDS
 # (generatorWouldReconfigure tracks generated source freshness directly when the
 # native cache is active, avoiding mid-build Ninja RERUN_CMAKE churn).
+function(_bblite_cache_source output source)
+    # The optional third argument is the normalized application unit.
+    if(ARGC GREATER 2)
+        string(SHA256 digest "${ARGV2}")
+    else()
+        file(SHA256 "${source}" digest)
+    endif()
+    string(SUBSTRING "${digest}" 0 16 digest)
+    get_filename_component(stem "${source}" NAME_WE)
+    get_filename_component(extension "${source}" LAST_EXT)
+    set(copy "${BBLITE_CACHED_SOURCE_DIR}/${stem}-${digest}${extension}")
+    file(LOCK "${copy}.lock" GUARD FUNCTION TIMEOUT 60)
+    file(TOUCH "${copy}.lock")
+    if(NOT EXISTS "${copy}")
+        # Publish only complete copies, without configure_file's implicit
+        # reconfigure dependency on the generated source.
+        if(ARGC GREATER 2)
+            file(WRITE "${copy}.partial" "${ARGV2}")
+        else()
+            file(COPY_FILE "${source}" "${copy}.partial")
+        endif()
+        file(RENAME "${copy}.partial" "${copy}")
+    endif()
+    _bblite_register_active_cached_source("${copy}")
+    set(${output} "${copy}" PARENT_SCOPE)
+endfunction()
+
 function(bblite_content_addressed_sources output)
     set(copies "")
     file(MAKE_DIRECTORY "${BBLITE_CACHED_SOURCE_DIR}")
     foreach(source IN LISTS ARGN)
-        file(SHA256 "${source}" digest)
-        string(SUBSTRING "${digest}" 0 16 digest)
-        get_filename_component(stem "${source}" NAME_WE)
-        get_filename_component(extension "${source}" LAST_EXT)
-        set(copy "${BBLITE_CACHED_SOURCE_DIR}/${stem}-${digest}${extension}")
-        # Written under another name and renamed, so an interrupted configure
-        # never leaves a partial file under the content's name.
-        file(LOCK "${copy}.lock" TIMEOUT 60)
-        file(TOUCH "${copy}.lock")
-        if(NOT EXISTS "${copy}")
-            configure_file("${source}" "${copy}.partial" COPYONLY)
-            file(RENAME "${copy}.partial" "${copy}")
-        endif()
-        file(LOCK "${copy}.lock" RELEASE)
-        _bblite_register_active_cached_source("${copy}")
+        _bblite_cache_source(copy "${source}")
         list(APPEND copies "${copy}")
     endforeach()
     set(${output} "${copies}" PARENT_SCOPE)
@@ -218,16 +239,19 @@ endfunction()
 # quoted include is `(..|sources/)*application.hpp` normalize that include to
 # `"application.hpp"` and receive `${BBLITE_GENERATED_DIR}/sources` in their
 # include directories; units with other relative includes stay in place.
-function(bblite_content_addressed_application_sources output out_with_app_header)
+function(bblite_content_addressed_application_sources output out_with_app_header out_preamble)
     set(copies "")
     set(with_app_header "")
+    set(preamble "")
     file(MAKE_DIRECTORY "${BBLITE_CACHED_SOURCE_DIR}")
     foreach(source IN LISTS ARGN)
-        file(STRINGS "${source}" quoted_includes REGEX "^[ \t]*#[ \t]*include[ \t]*\"[^\"]+\"")
+        # Read once for both the include scan and normalization.
+        file(READ "${source}" content)
+        string(REGEX MATCHALL "${_bblite_include_prefix}\"[^\"\n]+\"" quoted_includes "\n${content}")
         set(can_cache TRUE)
         set(needs_app_header FALSE)
         foreach(line IN LISTS quoted_includes)
-            if(line MATCHES "^[ \t]*#[ \t]*include[ \t]*\"(\\.\\./|sources/)*application\\.hpp\"")
+            if(line MATCHES "^${_bblite_include_prefix}\"(\\.\\./|sources/)*application\\.hpp\"")
                 set(needs_app_header TRUE)
             else()
                 set(can_cache FALSE)
@@ -239,7 +263,6 @@ function(bblite_content_addressed_application_sources output out_with_app_header
             continue()
         endif()
         if(needs_app_header)
-            file(READ "${source}" content)
             string(
                 REGEX REPLACE
                 "([ \t]*#[ \t]*include[ \t]*\")(\\.\\./|sources/)*application\\.hpp(\")"
@@ -247,28 +270,24 @@ function(bblite_content_addressed_application_sources output out_with_app_header
                 normalized
                 "${content}"
             )
-            string(SHA256 digest "${normalized}")
-            string(SUBSTRING "${digest}" 0 16 digest)
-            get_filename_component(stem "${source}" NAME_WE)
-            get_filename_component(extension "${source}" LAST_EXT)
-            set(copy "${BBLITE_CACHED_SOURCE_DIR}/${stem}-${digest}${extension}")
-            file(LOCK "${copy}.lock" TIMEOUT 60)
-            file(TOUCH "${copy}.lock")
-            if(NOT EXISTS "${copy}")
-                file(WRITE "${copy}.partial" "${normalized}")
-                file(RENAME "${copy}.partial" "${copy}")
-            endif()
-            file(LOCK "${copy}.lock" RELEASE)
-            _bblite_register_active_cached_source("${copy}")
+            _bblite_cache_source(copy "${source}" "${normalized}")
             list(APPEND copies "${copy}")
             list(APPEND with_app_header "${copy}")
+            # A forced preamble must not move an include ahead of a define,
+            # a conditional or another header. Only the leading include of
+            # the normalized application modules qualifies.
+            string(SUBSTRING "${normalized}" 0 512 prefix)
+            if(prefix MATCHES "^(${_bblite_utf8_bom})?([ \t\r\n]|//[^\n]*\n)*#include \"application\\.hpp\"")
+                list(APPEND preamble "${copy}")
+            endif()
         else()
-            bblite_content_addressed_sources(single_copy "${source}")
-            list(APPEND copies ${single_copy})
+            _bblite_cache_source(copy "${source}")
+            list(APPEND copies "${copy}")
         endif()
     endforeach()
     set(${output} "${copies}" PARENT_SCOPE)
     set(${out_with_app_header} "${with_app_header}" PARENT_SCOPE)
+    set(${out_preamble} "${preamble}" PARENT_SCOPE)
 endfunction()
 
 # Give every repository and copied generated unit of the targets its own
@@ -321,7 +340,7 @@ endfunction()
 # EXCEPTION_TYPES emits a content-addressed forced-include header so clang-cl
 # preserves Microsoft-ABI CatchableType copy constructors for PCH-declared types.
 function(bblite_shared_pch)
-    cmake_parse_arguments(PARSE_ARGV 0 arg "" "NAME" "TARGETS;HEADERS;EXCEPTION_TYPES")
+    cmake_parse_arguments(PARSE_ARGV 0 arg "APPLICATION" "NAME" "TARGETS;HEADERS;EXCEPTION_TYPES")
     set(text "// A precompiled header of native/CMakeLists.txt.\n")
     foreach(header IN LISTS arg_HEADERS)
         if(header MATCHES "^<")
@@ -352,6 +371,19 @@ function(bblite_shared_pch)
                 "inline void bblite_pch_thrown_${exception_index}(const ${exception_type}& value) { throw value; }\n")
             math(EXPR exception_index "${exception_index} + 1")
         endforeach()
+        if(arg_APPLICATION)
+            # These additional exceptions are declared only when the application
+            # reaches their headers. clang-cl's __if_exists tests the final name.
+            string(APPEND exception_text "namespace bbl::ir {} namespace bbl::pal {} namespace bbl::pinned {}\n")
+            foreach(exception_type IN ITEMS
+                    bbl::ir::Unsupported bbl::ir::Thrown bbl::pinned::ThrownValue
+                    bbl::pal::InvalidCanvasState bbl::pal::CanvasRangeError
+                    bbl::pal::DataCloneError bbl::pal::ComputeTextureValidationError)
+                string(APPEND exception_text
+                    "__if_exists(${exception_type}) { inline void bblite_pch_thrown_${exception_index}(const ${exception_type}& value) { throw value; } }\n")
+                math(EXPR exception_index "${exception_index} + 1")
+            endforeach()
+        endif()
         string(SHA256 exception_key "${exception_text}")
         string(SUBSTRING "${exception_key}" 0 16 exception_key)
         get_filename_component(
@@ -368,7 +400,12 @@ function(bblite_shared_pch)
         file(LOCK "${exception_record}.lock" RELEASE)
     endif()
     add_library(${arg_NAME} OBJECT "${source}")
-    target_link_libraries(${arg_NAME} PRIVATE bblite_core)
+    if(arg_APPLICATION)
+        target_link_libraries(${arg_NAME} PRIVATE bblite_features)
+        target_include_directories(${arg_NAME} PRIVATE "${BBLITE_GENERATED_DIR}/sources" "${BBLITE_GENERATED_INCLUDE_DIR}")
+    else()
+        target_link_libraries(${arg_NAME} PRIVATE bblite_core)
+    endif()
     # As clang-cl's /Yc does, the PCH instantiates the templates its headers
     # leave pending, so no user instantiates them again.
     target_compile_options(
@@ -379,18 +416,22 @@ function(bblite_shared_pch)
     set_property(TARGET ${arg_NAME} PROPERTY CXX_COMPILER_LAUNCHER "${launcher}")
     # The compile's output object is the PCH the units read. A source's
     # OBJECT_DEPENDS takes no generator expression, so the units depend on a
-    # stamp touched after each compile of it.
+    # stamp written after each compile of it. ccache's depend mode can
+    # distinguish PCH revisions in the manifest but store their objects
+    # under the same result key. Include the digest in the key itself.
     set(pch "$<TARGET_OBJECTS:${arg_NAME}>")
     set(stamp "${CMAKE_CURRENT_BINARY_DIR}/${arg_NAME}.stamp")
+    set(stamp_script "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/pch-stamp.cmake")
     add_custom_command(
         OUTPUT "${stamp}"
-        COMMAND "${CMAKE_COMMAND}" -E touch "${stamp}"
-        DEPENDS "${pch}"
+        COMMAND "${CMAKE_COMMAND}" "-DPCH=${pch}" "-DSTAMP=${stamp}" -P "${stamp_script}"
+        DEPENDS "${pch}" "${stamp_script}"
         VERBATIM
     )
     add_custom_target(${arg_NAME}_stamp DEPENDS "${stamp}")
     foreach(target IN LISTS arg_TARGETS)
         add_dependencies(${target} ${arg_NAME}_stamp)
+        set_property(TARGET ${target} APPEND PROPERTY CXX_COMPILER_LAUNCHER "extra_files_to_hash=${stamp}")
         target_compile_options(${target} PRIVATE "SHELL:-Xclang -include-pch -Xclang ${pch}")
         if(exception_record)
             get_filename_component(exception_name "${exception_record}" NAME)
