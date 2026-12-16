@@ -120,7 +120,8 @@ buffer; SDL delays draw encoding until final writes exist. Resize recreates targ
   rendered frame; animation frames, timers and `performance.now()` read it. Each repaint presents only its completed
   animation frame, after the Window updated the document and its CSS animations at that frame's time. A frame waits
   for that update only when it changed the document or RmlUi's next update (animations, transitions, caret blink,
-  scrolling, animated gradient text) is due by then.
+  scrolling, animated gradient text) is due by then. Realms without a capture clock use wall time for timers and
+  `performance.now()`. Wall-clock intervals retain their original cadence and coalesce missed ticks.
 - Native jobs (`pal_native_job.hpp`) settle on the realm in start order, one task each, on the shared bounded workers
   (`pal_native_workers.hpp`); native work never waits on native work. Jobs: `loadTexture2D` decode, `loadGltf`
   reads/parsing/decoding, IBL BRDF reads, packaged `fetch` reads, audio device opens and decodes.

@@ -418,14 +418,19 @@ double performance_origin_milliseconds() {
 double performance_milliseconds() {
     require_runtime_execution("a clock read");
 #if BBLITE_WORKERS
-    // A realm on its fixed capture clock has one time, its animation frames'.
-    if (const auto* loop = EventLoop::current_if_any())
+    // A capture clock belongs to its rendering realm. Other workers still
+    // service wall-clock timers and never step the thread-local frame clock.
+    const auto* loop = EventLoop::current_if_any();
+    if (loop) {
         if (const auto time = loop->fixed_animation_time())
             return *time;
+    } else
 #endif
-    auto& state = performance_clock_state();
-    if (state.fixed)
-        return state.milliseconds;
+    {
+        const auto& state = performance_clock_state();
+        if (state.fixed)
+            return state.milliseconds;
+    }
     // Sequence origin initialization strictly before reading `now` so the first call never
     // returns a negative delta under unspecified binary-operand evaluation order.
     const double origin = performance_origin_milliseconds();

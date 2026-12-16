@@ -766,7 +766,7 @@ private:
         for (auto& check : checks)
             invoke(std::move(check));
     }
-    void fire_timer(TimerId id) {
+    void fire_timer(TimerId id, Clock::time_point due = {}) {
         const auto found = timers_.find(id);
         if (found == timers_.end())
             return;
@@ -786,6 +786,7 @@ private:
             unsigned value;
             ~Reset() { target = value; }
         } reset{timer_nesting_, previous_nesting};
+        const auto started = timer.repeat && !timer.frame_due ? Clock::now() : Clock::time_point{};
         invoke(timer.callback);
         if (timer.repeat && timers_.contains(id)) {
             auto& next = timers_.at(id);
@@ -794,8 +795,14 @@ private:
             ++next.nesting;
             if (next.frame_due)
                 *next.frame_due += std::chrono::duration<double, std::milli>(next.delay).count();
-            else
-                deadlines_.push(Deadline{Clock::now() + next.delay, id});
+            else {
+                // Keep the interval's phase. Missed ticks before this invocation
+                // coalesce; time spent in the callback counts toward the next tick.
+                const auto late = next.delay > Clock::duration::zero()
+                                      ? (started - due) % next.delay
+                                      : Clock::duration::zero();
+                deadlines_.push(Deadline{started + next.delay - late, id});
+            }
         }
     }
     /** The oldest pending ordered completion, once its event has arrived; the next one that has
@@ -832,7 +839,7 @@ private:
             if (next.due > now)
                 break;
             deadlines_.pop();
-            post([this, id = next.id] { fire_timer(id); });
+            post([this, next] { fire_timer(next.id, next.due); });
         }
     }
     void fire_animation_frame() {

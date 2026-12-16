@@ -381,6 +381,32 @@ void computation_without_graphics() {
     worker.join();
 }
 
+void interval_overrun() {
+    EventLoop loop;
+    EventLoop::TimerId interval = 0;
+    int ticks = 0;
+    int before_timeout = 0;
+    loop.run([&] {
+        interval = loop.set_timer(
+            [&] {
+                if (++ticks == 1) {
+                    // The next interval has already fallen due when the callback
+                    // schedules this timeout. Do not start a fresh delay on return.
+                    std::this_thread::sleep_for(65ms);
+                    loop.set_timer(
+                        [&] {
+                            before_timeout = ticks;
+                            loop.clear_timer(interval);
+                            loop.close();
+                        },
+                        0ms);
+                }
+            },
+            25ms, true);
+    });
+    require(before_timeout == 2, "Overdue intervals must coalesce ahead of a later timeout");
+}
+
 void timers_and_errors() {
     EventLoop loop;
     int ticks = 0;
@@ -720,6 +746,7 @@ int main(int argc, char** argv) {
         animation_receipt_cancellation();
         computation_without_graphics();
         timers_and_errors();
+        interval_overrun();
         terminate_busy_and_release_on_owner();
         terminate_idle_and_before_initialization();
         closing_before_cleanup();
