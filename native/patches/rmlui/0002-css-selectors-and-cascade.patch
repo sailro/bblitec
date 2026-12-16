@@ -1,4 +1,4 @@
-CSS stylesheet parsing, selectors and cascade: functional selectors, scoped :has()
+Retained element metadata, CSS stylesheet parsing, selectors and cascade: functional selectors, scoped :has()
 invalidation, placeholder matching, quoted/nested declarations, !important in stylesheets
 and inline styles, CSS-wide keyword resolution (including revert to the
 user-agent origin), style-attribute replacement/removal, var() substitution
@@ -157,10 +157,10 @@ index ff80bf1..ebccde2 100644
  };
  
 diff --git a/Source/Core/ElementMeta.h b/Source/Core/ElementMeta.h
-index 112b6dd..06cad1e 100644
+index 112b6dd..c04cc9b 100644
 --- a/Source/Core/ElementMeta.h
 +++ b/Source/Core/ElementMeta.h
-@@ -24,6 +24,10 @@ struct ElementMeta {
+@@ -24,6 +24,12 @@ struct ElementMeta {
  	ElementEffects effects;
  	ElementScroll scroll;
  	Style::ComputedValues computed_values;
@@ -168,6 +168,8 @@ index 112b6dd..06cad1e 100644
 +	PropertyIdSet style_attribute_properties;
 +	Vector<String> style_attribute_custom_properties;
 +	Vector<ShorthandId> style_attribute_var_shorthands;
++	// Retain the geometry actually painted, not intermediate layout measurements.
++	Vector2f painted_offset, painted_size;
  };
  
  struct ElementMetaPool {

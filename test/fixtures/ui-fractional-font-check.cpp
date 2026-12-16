@@ -12,6 +12,7 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <tuple>
 #include <vector>
 
 namespace {
@@ -26,6 +27,8 @@ struct Recorder final : Rml::RenderInterface {
     Rml::TextureHandle drawn = 0;
     std::map<Rml::CompiledGeometryHandle, float> tops;
     Rml::TextureHandle image = 0;
+    Rml::Matrix4f transform = Rml::Matrix4f::Identity();
+    Rml::Vector4f image_center{};
     float glyph_top = 0, image_top = 0, background_top = 0;
     Rml::CompiledGeometryHandle CompileGeometry(Rml::Span<const Rml::Vertex> vertices,
                                                 Rml::Span<const int>) override {
@@ -36,6 +39,8 @@ struct Recorder final : Rml::RenderInterface {
     void RenderGeometry(Rml::CompiledGeometryHandle id, Rml::Vector2f offset,
                         Rml::TextureHandle texture) override {
         drawn = texture;
+        if (texture && texture == image)
+            image_center = transform * Rml::Vector4f{offset.x + 6.f, offset.y + 5.f, 0.f, 1.f};
         if (texture)
             (texture == image ? image_top : glyph_top) = offset.y + tops.at(id);
         else
@@ -54,7 +59,9 @@ struct Recorder final : Rml::RenderInterface {
         return id;
     }
     void ReleaseTexture(Rml::TextureHandle id) override { assert(textures.erase(id) == 1); }
-    void SetTransform(const Rml::Matrix4f*) override {}
+    void SetTransform(const Rml::Matrix4f* value) override {
+        transform = value ? *value : Rml::Matrix4f::Identity();
+    }
     Rml::LayerHandle PushLayer() override { return next++; }
     void PopLayer() override {}
     void CompositeLayers(Rml::LayerHandle, Rml::LayerHandle, Rml::BlendMode,
@@ -158,6 +165,102 @@ void check_paint_origin(Rml::Context& layout, Recorder& recorder) {
     assert(paint("paint", .375f).second == origin.second);
     row->SetProperty("transform", "translateX(1px)");
     assert(paint("paint", .375f).second == moved.second);
+    document->Close();
+    layout.Update();
+    assert(Rml::ReleaseTexture("tile.png"));
+}
+
+void check_scrolled_layer(Rml::Context& layout, Recorder& recorder, Clock& clock) {
+    for (const auto& test :
+         std::vector<std::tuple<int, int, int, bool, bool>>{{100, 76, 400, false, true},
+                                                            {100, 76, 400, true, false},
+                                                            {100, 76, 2000, false, false},
+                                                            {600, 200, 2000, false, true}}) {
+        const auto [width, height, distance, hidden, retained] = test;
+        auto* document = layout.LoadDocumentFromMemory(R"(<rml><head><style>
+            @keyframes glow { from { opacity:.9; } to { opacity:.99; } }
+            #panel { position:absolute; top:.375px; width:620px; height:220px; transform:scale(.8); transition:transform 240ms ease; animation:glow 2s linear infinite alternate; }
+            #panel.open { transform:scale(1); }
+            #view { display:block; position:relative; overflow:auto; }
+            scrollbarvertical { width:10px; }
+            scrollbarhorizontal { height:10px; }
+            #row { display:block; position:absolute; left:0; width:52px; height:48px; background-color:#080; }
+            img { position:absolute; left:8px; top:20px; width:12px; height:10px; }
+        </style></head><body><div id="panel"><div id="view"><div id="row"><img src="tile.png"/></div>
+        <div style="display:block;width:1px;height:2400px;"></div></div></div></body></rml>)");
+        assert(document);
+        auto* panel = document->GetElementById("panel");
+        auto* view = document->GetElementById("view");
+        auto* row = document->GetElementById("row");
+        view->SetProperty("width", std::to_string(width) + "px");
+        view->SetProperty("height", std::to_string(height) + "px");
+        if (hidden)
+            view->SetProperty("overflow", "hidden");
+        row->SetProperty("top", std::to_string(distance + 10) + ".375px");
+        document->Show();
+        const auto tick = [&] {
+            clock.now += .04;
+            layout.Update();
+            recorder.image_top = recorder.background_top = -1;
+            layout.Render();
+        };
+        tick();
+        tick();
+        assert(view->GetClientWidth() == width - (hidden ? 0 : 10));
+        panel->SetClass("open", true);
+        for (int i = 0; i < 10; ++i)
+            tick();
+        view->SetScrollTop(static_cast<float>(distance));
+        tick();
+        tick();
+        assert(row->GetAbsoluteOffset(Rml::BoxArea::Border).y == 10.75f);
+        assert(recorder.image_top == (retained ? 30.f : 31.f));
+        assert(recorder.background_top == (retained ? 10.f : 11.f));
+        view->SetScrollTop(1851);
+        tick();
+        view->SetScrollTop(static_cast<float>(distance));
+        tick();
+        assert(recorder.image_top == (retained ? 30.f : 31.f));
+        assert(recorder.background_top == (retained ? 10.f : 11.f));
+        row->SetProperty("left", "2px");
+        tick();
+        assert(recorder.image_top == 31 && recorder.background_top == 11);
+        document->Close();
+        layout.Update();
+        assert(Rml::ReleaseTexture("tile.png"));
+    }
+}
+
+void check_transform_origin(Rml::Context& layout, Recorder& recorder) {
+    auto* document = layout.CreateDocument();
+    document->SetInnerRML(
+        "<div id='parent' style='position:absolute;width:60px;height:60px;'>"
+        "<img id='tile' src='tile.png' style='position:absolute;left:8.375px;top:10.5px;"
+        "width:12px;height:10px;'/></div>");
+    document->Show();
+    auto* parent = document->GetElementById("parent");
+    auto* tile = document->GetElementById("tile");
+    for (const char* transform : {"rotate(180deg)", "scale(-1)", "rotate(90deg)", "scale(.5)"}) {
+        tile->SetProperty("transform", transform);
+        layout.Update();
+        recorder.image_center = {};
+        layout.Render();
+        // Painted geometry rotates around the snapped center, not the layout center.
+        assert(std::abs(recorder.image_center.x - 14.f) < .001f);
+        assert(std::abs(recorder.image_center.y - 16.f) < .001f);
+        const auto* matrix = tile->GetTransformMatrix();
+        assert(matrix);
+        const auto center = *matrix * Rml::Vector4f{14.375f, 15.5f, 0, 1};
+        assert(std::abs(center.x - 14.375f) < .001f && std::abs(center.y - 15.5f) < .001f);
+        Rml::Vector2f hit{center.x, center.y};
+        assert(tile->Project(hit));
+        assert(std::abs(hit.x - 14.375f) < .001f && std::abs(hit.y - 15.5f) < .001f);
+    }
+    parent->SetProperty("top", ".375px");
+    parent->SetProperty("transform", "rotate(180deg)");
+    layout.Update();
+    layout.Render();
+    assert(std::abs(recorder.image_center.y - 44.f) < .001f);
     document->Close();
     layout.Update();
     assert(Rml::ReleaseTexture("tile.png"));
@@ -325,6 +428,8 @@ void check_engine(bool windows) {
     }
     auto* layout = Rml::CreateContext("fractional", {640, 240});
     assert(layout);
+    check_scrolled_layer(*layout, recorder, system);
+    check_transform_origin(*layout, recorder);
     check_layer_origin(*layout, recorder, system);
     check_paint_origin(*layout, recorder);
     auto* document = layout->CreateDocument();
