@@ -17436,6 +17436,58 @@ main().catch(console.error);
     });
 });
 
+test("a Lite engine tap adopts its audio context and disposes the stream without static sound playback", (t) => {
+    const body = `const context = new AudioContext();
+const audio = await createAudioEngineAsync({ audioContext: context, volume: 0.25 });
+if (audio.audioContext !== context) throw new Error("context");
+const tap = createAudioEngineMediaStream(audio);
+const stream = tap.stream;
+if (stream.getAudioTracks()[0]!.kind !== "audio" || !stream.active) throw new Error("capture");
+disposeAudioEngineMediaStream(tap);
+if (stream.active) throw new Error("live");`;
+    const imports = [
+        "createAudioEngineAsync",
+        "createAudioEngineMediaStream",
+        "disposeAudioEngineMediaStream",
+    ];
+    for (const realm of [false, true]) {
+        const source = engineProgram(
+            realm
+                ? `window.addEventListener("pointerdown", async () => { ${body} });`
+                : body,
+            { imports },
+        );
+        const { cpp, manifest } = compileIrSource(
+            realm
+                ? source.replace(
+                      "await startEngine(engine);",
+                      'await startEngine(engine); canvas.dataset.ready = "true";',
+                  )
+                : source,
+            { fileName: "tap.ts" },
+        );
+        assert.deepEqual(manifest.audioLibraryRoots, imports);
+        assert.ok(!manifest.features.includes("audio:static-sound"));
+        assert.match(cpp, /\.audio_context = \w+_context;/);
+        assert.match(cpp, /\.volume = 0\.25;/);
+        assert.match(cpp, /->stream;/);
+        assert.match(cpp, /bbl::dispose_audio_engine_media_stream\(/);
+        buildIrNative(
+            t,
+            "ir-engine-native/audio-tap-" + (realm ? "realm" : "settled"),
+            cpp,
+            manifest.features,
+            {
+                flags: featureMacroFlags(manifest.features),
+                emit: {
+                    ...DEFAULT_UPSTREAM_EMIT_OPTIONS,
+                    audioLibraryRoots: manifest.audioLibraryRoots ?? [],
+                },
+            },
+        );
+    }
+});
+
 test("plays Web Audio through the Lite audio engine in a realm: packaged clips fetched and decoded, a graph of gains and looping sources, its parameters written each frame", (t) => {
     const { cpp, manifest } = compileIrSource(
         `import { createAudioEngineAsync, createEngine, createSceneContext, createSoundSourceAsync, onBeforeRender, registerScene, startEngine, unlockAudioEngineAsync, type AudioEngine } from "babylon-lite";

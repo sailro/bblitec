@@ -326,10 +326,15 @@ function navigatesWindow(program: IrProgram, checker: ts.TypeChecker): boolean {
     );
 }
 
-/** A retained element needs the document; Blob, bitmap and IndexedDB jobs use the realm loop. */
+/** Retained elements and media handles need the Window; data jobs use its realm loop. */
 function needsApplicationRealm(program: IrProgram): boolean {
     return someExpression(program, (expression) => {
-        if (expression.kind === "new-intrinsic" && expression.name === "Blob")
+        if (
+            expression.kind === "new-intrinsic" &&
+            (expression.name === "Blob" ||
+                expression.name === "MediaStream" ||
+                expression.name === "AudioContext")
+        )
             return true;
         if (
             expression.kind === "call" &&

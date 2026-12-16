@@ -141,6 +141,7 @@ import { MEDIA_QUERY, windowViewportSizeCpp } from "../compiler/canvas.js";
 import {
     AUDIO_NODE_FACTORIES,
     AUDIO_PARAM_SCHEDULES,
+    MEDIA_STREAM_TRACK_LISTS,
 } from "../compiler/web-audio-members.js";
 import { webAudioMemberCall } from "../lowering/web-platform-schema.js";
 import { regexpConstruction } from "../compiler/regexp-unicode.js";
@@ -5399,6 +5400,7 @@ const NATIVE_INTRINSIC_ROWS: readonly NativeIntrinsicRow[] = [
     ...webDataRows(),
     ...webStreamRows(),
     ...objectUrlRows(),
+    ...mediaStreamRows(),
     ...webAudioRows(),
     ...localeRows(),
 ];
@@ -6816,6 +6818,133 @@ function objectUrlRows(): NativeIntrinsicRow[] {
     ];
 }
 
+/** Canvas and stream objects need no audio graph. The graph factories share their handles. */
+function mediaStreamRows(): NativeIntrinsicRow[] {
+    const row = (
+        name: string,
+        spell: Speller,
+        bodyHeader?: string,
+    ): NativeIntrinsicRow => ({
+        name,
+        spell,
+        features: ["platform:media-stream"],
+        ...(bodyHeader ? { bodyHeader } : {}),
+    });
+    const stream = heldHandle("media-stream");
+    const track = heldHandle("media-stream-track");
+    return [
+        row(
+            "MediaStream",
+            (call, spelling) => {
+                const [source] = plainArguments(call, spelling, 0, 1);
+                return {
+                    cpp: source
+                        ? `bbl::ir::construct_media_stream(${spelling.convert(source, "value")})`
+                        : "bbl::pal::create_media_stream()",
+                    held: stream,
+                };
+            },
+            "ir_media_stream.hpp",
+        ),
+        row(
+            "HTMLCanvasElement.prototype.captureStream",
+            (call, spelling) => {
+                const [rate] = plainArguments(call, spelling, 0, 1);
+                return {
+                    cpp: `(static_cast<void>(${receiver(call, spelling, "value")}), bbl::ir::capture_stream(${optionalValue(spelling, rate)}))`,
+                    held: stream,
+                };
+            },
+            "ir_media_stream.hpp",
+        ),
+        ...MEDIA_STREAM_TRACK_LISTS.map(([name]) =>
+            row(`MediaStream.prototype.${name}`, (call, spelling) => {
+                plainArguments(call, spelling, 0, 0);
+                const list = webAudioMemberCall("MediaStream", name)(
+                    receiver(call, spelling, stream),
+                    [],
+                );
+                return { cpp: `bbl::ir::engine_array(${list})`, held: "value" };
+            }),
+        ),
+        ...(["addTrack", "removeTrack"] as const).map((name) =>
+            row(`MediaStream.prototype.${name}`, (call, spelling) => {
+                const [item] = plainArguments(call, spelling, 1, 1);
+                return {
+                    cpp: webAudioMemberCall("MediaStream", name)(
+                        receiver(call, spelling, stream),
+                        [spelling.convert(item!, track)],
+                    ),
+                    held: "void",
+                };
+            }),
+        ),
+        row("MediaStream.prototype.getTrackById", (call, spelling) => {
+            const [id] = plainArguments(call, spelling, 1, 1);
+            const found = webAudioMemberCall("MediaStream", "getTrackById")(
+                receiver(call, spelling, stream),
+                [spelling.string(id!)],
+            );
+            return { cpp: `bbl::ir::nullable_engine(${found})`, held: "value" };
+        }),
+        ...(
+            [
+                ["MediaStream", "clone", stream],
+                ["MediaStreamTrack", "clone", track],
+                ["MediaStreamTrack", "stop", track],
+            ] as const
+        ).map(([record, name, owner]) =>
+            row(`${record}.prototype.${name}`, (call, spelling) => {
+                plainArguments(call, spelling, 0, 0);
+                return {
+                    cpp: webAudioMemberCall(record, name)(
+                        receiver(call, spelling, owner),
+                        [],
+                    ),
+                    held: name === "stop" ? "void" : owner,
+                };
+            }),
+        ),
+        row(
+            "MediaRecorder.isTypeSupported",
+            (call, spelling) => {
+                const [type] = plainArguments(call, spelling, 1, 1);
+                return {
+                    cpp: `bbl::pal::media_recorder_type_supported(${spelling.string(type!)})`,
+                    held: "boolean",
+                };
+            },
+            "pal_media_stream.hpp",
+        ),
+        row(
+            "MediaRecorder",
+            (call, spelling) => {
+                const [source, options] = plainArguments(call, spelling, 1, 2);
+                return {
+                    cpp: `bbl::ir::construct_media_recorder(${spelling.convert(source!, stream)}, ${optionalValue(spelling, options)})`,
+                    held: "value",
+                };
+            },
+            "ir_media_stream.hpp",
+        ),
+        ...(["start", "stop", "pause", "resume", "requestData"] as const).map(
+            (name) =>
+                row(`MediaRecorder.prototype.${name}`, (call, spelling) => {
+                    const [time] = plainArguments(
+                        call,
+                        spelling,
+                        0,
+                        name === "start" ? 1 : 0,
+                    );
+                    return {
+                        cpp: `(static_cast<void>(${receiver(call, spelling, "value")}), static_cast<void>(${optionalValue(spelling, time)}), bbl::pal::uninhabited_member<void>("MediaRecorder.${name}"))`,
+                        held: "void",
+                    };
+                }),
+        ),
+    ];
+}
+
 /**
  * A Web Audio graph an application builds: its context's node factories and
  * decode, a node's edges and a source's schedule, a parameter's automation,
@@ -6897,7 +7026,7 @@ function webAudioRows(): NativeIntrinsicRow[] {
             (call, spelling) => {
                 const [st] = plainArguments(call, spelling, 1, 1);
                 return {
-                    cpp: `bbl::pal::audio_create_media_stream_source(${context(call, spelling)}, bbl::ir::unbox_engine<std::shared_ptr<bbl::pal::MediaStream>>(${spelling.convert(st!, "value")}, "a media-stream"))`,
+                    cpp: `bbl::pal::audio_create_media_stream_source(${context(call, spelling)}, ${spelling.convert(st!, heldHandle("media-stream"))})`,
                     held: heldHandle("audio-node"),
                 };
             },
@@ -7778,49 +7907,6 @@ export const IR_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
         },
     ]),
     [
-        "MediaRecorder",
-        (call, spelling) => {
-            const args = plainArguments(call, spelling, 1, 2)
-                .map(
-                    (a) => `static_cast<void>(${spelling.convert(a, "value")})`,
-                )
-                .join(", ");
-            return {
-                cpp: `(${args}, []() -> bbl::ir::Value { static const bbl::ir::Shape& shape = bbl::ir::Shape::literal({"state", "mimeType"}); return bbl::ir::make_object(shape, {bbl::ir::Value(std::string("inactive")), bbl::ir::Value(std::string("video/mp4"))}); }())`,
-                held: "value",
-            };
-        },
-    ],
-    ...(["start", "stop", "pause", "resume"] as const).map(
-        (method): [string, Speller] => [
-            `MediaRecorder.prototype.${method}`,
-            (call, spelling) => {
-                const args = plainArguments(call, spelling, 0, 1)
-                    .map(
-                        (a) =>
-                            `static_cast<void>(${spelling.convert(a, "value")})`,
-                    )
-                    .join(", ");
-                return {
-                    cpp: `(static_cast<void>(${receiver(call, spelling, "value")})${args ? `, ${args}` : ""})`,
-                    held: "void",
-                };
-            },
-        ],
-    ),
-    ...(["getAudioTracks", "getTracks", "getVideoTracks"] as const).map(
-        (method): [string, Speller] => [
-            `MediaStream.prototype.${method}`,
-            (call, spelling) => {
-                plainArguments(call, spelling, 0, 0);
-                return {
-                    cpp: `(static_cast<void>(${receiver(call, spelling, "value")}), bbl::ir::Value(bbl::js::Array<bbl::ir::Value>{}))`,
-                    held: "value",
-                };
-            },
-        ],
-    ),
-    [
         "Image",
         (call, spelling) => {
             const args = plainArguments(call, spelling, 0, 2);
@@ -8570,53 +8656,6 @@ export const IR_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
             return {
                 cpp: `(static_cast<void>(${recv}), 16.0)`,
                 held: "number",
-            };
-        },
-    ],
-    [
-        "MediaRecorder.isTypeSupported",
-        (call, spelling) => {
-            const [mime] = plainArguments(call, spelling, 1, 1);
-            return {
-                cpp: `(static_cast<void>(${spelling.string(mime!)}), false)`,
-                held: "boolean",
-            };
-        },
-    ],
-    [
-        "MediaStream.prototype.addTrack",
-        (call, spelling) => {
-            const [track] = plainArguments(call, spelling, 1, 1);
-            return {
-                cpp: `(static_cast<void>(${receiver(call, spelling, "value")}), static_cast<void>(${spelling.convert(track!, "value")}))`,
-                held: "void",
-            };
-        },
-    ],
-    [
-        "MediaStreamTrack.prototype.stop",
-        (call, spelling) => ({
-            cpp: `static_cast<void>(${receiver(call, spelling, "value")})`,
-            held: "void",
-        }),
-    ],
-    [
-        "MediaStreamTrack.prototype.clone",
-        (call, spelling) => ({
-            cpp: `${receiver(call, spelling, "value")}`,
-            held: "value",
-        }),
-    ],
-    [
-        "HTMLCanvasElement.prototype.captureStream",
-        (call, spelling) => {
-            const [fps] = plainArguments(call, spelling, 0, 1);
-            const discard = fps
-                ? `static_cast<void>(${spelling.number(fps)}); `
-                : "";
-            return {
-                cpp: `[&]() -> bbl::ir::Value { static_cast<void>(${receiver(call, spelling, "value")}); ${discard}static const bbl::ir::Shape& s = bbl::ir::Shape::literal({}); return bbl::ir::make_object(s, {}); }()`,
-                held: "value",
             };
         },
     ],

@@ -24,6 +24,7 @@
 #include <bblite/features/workers.hpp>
 #include "pal_audio_labsound_internal.hpp"
 
+#include <bblite/js_realm_state.hpp>
 #include <bblite/teardown.hpp>
 
 #include "pal_audio_sdl_device.hpp"
@@ -800,6 +801,10 @@ std::shared_ptr<AudioPlaybackDevice> audio_open_device(bool capture) {
 }
 
 AudioContextHandle audio_create_context() {
+    // A page can construct Web Audio contexts independently of any engine.
+    // Close them with their realm, before the Window host calls SDL_Quit.
+    if (js::realm_state.active)
+        return audio_create_context(js::realm_scratch<std::shared_ptr<AudioSession>>());
     return create_context(audio_open_device(audio_begin_context()));
 }
 

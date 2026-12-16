@@ -145,6 +145,101 @@ console.log(canvas.toDataURL(), canvas.toDataURL("image/jpeg", 0.75));`,
     });
 });
 
+test("canvas capture retains track identity, clone lifetimes and recorder exceptions without audio", (t) => {
+    const { cpp, manifest } = compileIrSource(
+        `const canvas = document.createElement("canvas");
+const stream = canvas.captureStream(0);
+const first = stream.getTracks();
+const track = first[0]!;
+if (!stream.active || first.length !== 1 || track.kind !== "video" || !track.enabled ||
+    track.readyState !== "live" || stream.getAudioTracks().length) throw new Error("initial");
+if (first === stream.getTracks() || track !== stream.getVideoTracks()[0]) throw new Error("identity");
+stream.addTrack(track);
+if (stream.getTracks().length !== 1 || stream.getTrackById(track.id) !== track ||
+    stream.getTrackById("missing") !== null) throw new Error("lookup");
+
+track.enabled = false;
+const copy = new MediaStream(stream);
+const pair = new MediaStream([track, track]);
+const clone = stream.clone();
+const other = clone.getTracks()[0]!;
+if (other === track || other.enabled || other.id === track.id || clone.id === stream.id ||
+    copy.getTracks()[0] !== track || pair.getTracks().length !== 1) throw new Error("copies");
+track.enabled = true;
+if (other.enabled || !track.enabled) throw new Error("independent");
+pair.removeTrack(track);
+if (pair.active || pair.getTracks().length !== 0 || !stream.active) throw new Error("remove");
+track.stop();
+if (stream.active || copy.active || !clone.active || stream.getTracks()[0]!.readyState !== "ended")
+    throw new Error("stop");
+const fork = track.clone();
+if (fork.readyState !== "live" || !fork.label || fork.label !== track.label) throw new Error("source");
+fork.stop();
+other.stop();
+if (track.clone().readyState !== "ended") throw new Error("released source");
+
+let failures = "";
+for (const rate of [-1, NaN, Infinity]) {
+    try { canvas.captureStream(rate); } catch (e) { failures += (e as Error).name + " "; }
+}
+let order = "";
+try {
+    new MediaRecorder(stream, {
+        get videoBitsPerSecond() { order += "V"; return 3000; },
+        get audioBitsPerSecond() { order += "A"; return 1200; },
+        get mimeType() { order += "M"; return "video/x-unsupported"; },
+    });
+} catch (e) { failures += (e as Error).name + " "; }
+try { new MediaRecorder(stream); } catch (e) { failures += (e as Error).name; }
+if (order !== "AMV" || failures !== "NotSupportedError TypeError TypeError NotSupportedError NotSupportedError")
+    throw new Error(order + failures);
+globalThis.close();`,
+        { fileName: "capture.ts" },
+    );
+    assert.ok(manifest.features.includes("platform:media-stream"));
+    assert.ok(
+        !manifest.features.some((feature) => feature.startsWith("audio:")),
+    );
+    runWindowUi(t, "ui-media-stream", cpp);
+});
+
+test("media support queries need neither a Window nor an encoder", (t) => {
+    const { cpp, manifest } = compileIrSource(
+        `function unused() { return new MediaStream(); }
+console.log(MediaRecorder.isTypeSupported("video/mp4"));`,
+        { fileName: "media-support.ts" },
+    );
+    assert.deepEqual(manifest.features, ["core", "platform:media-stream"]);
+    assert.doesNotMatch(cpp, /run_window_application|ir_media_stream.hpp/);
+    if (!native) return t.skip("Native compiler unavailable.");
+    runGeneratedProgram(native, "ir-browser/media-support", cpp, {
+        flags: OBSERVE_CONSOLE_FLAGS,
+        expectedOutput: "false\n",
+    });
+});
+
+test("a standalone MediaStream starts inactive without an audio graph", (t) => {
+    const { cpp, manifest } = compileIrSource(
+        `const empty = new MediaStream();
+console.log(empty.active, empty.getTracks().length);
+globalThis.close();`,
+        { fileName: "empty-stream.ts" },
+    );
+    assert.ok(manifest.features.includes("platform:media-stream"));
+    assert.ok(!manifest.features.includes("audio:engine"));
+    if (!native) return t.skip("Native compiler unavailable.");
+    runGeneratedProgram(
+        native,
+        "ir-browser/empty-stream",
+        cpp + headlessRealmHost({ timeoutMs: 2000 }),
+        {
+            flags: ["/DBBLITE_WORKERS=1", ...OBSERVE_CONSOLE_FLAGS],
+            expectedOutput: "false 0\n",
+            timeoutMs: 5000,
+        },
+    );
+});
+
 test("cloneNode copies the authored node and insertAdjacentElement places the detached clone", (t) => {
     const { cpp, manifest } = compileIrSource(
         `const row = document.createElement("div");

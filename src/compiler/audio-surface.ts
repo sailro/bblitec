@@ -57,6 +57,7 @@ const AUDIO_INTERFACES: Readonly<Record<string, string>> = {
     "audio-node": "AudioNode",
     "audio-param": "AudioParam",
     "audio-element": "HTMLAudioElement",
+    "media-stream-track": "MediaStreamTrack",
 };
 
 /**
@@ -90,6 +91,8 @@ export function audioWrite(
     | undefined {
     const record = AUDIO_INTERFACES[kind];
     if (!record) return undefined;
+    if (kind === "media-stream-track" && property === "enabled")
+        return { record, form: "boolean", feature: "platform:media-stream" };
     if (kind === "audio-param")
         return property === "value" ? { record, form: "number" } : undefined;
     if (kind === "audio-element") {

@@ -528,7 +528,7 @@ const featureImplications: Partial<Record<Feature, readonly Feature[]>> = {
     "audio:spatial-sound": ["audio:static-sound", "audio:panner"],
     // The engine's tap lowers with the family, into a stream destination.
     "audio:engine-media-stream": [
-        "audio:static-sound",
+        "audio:pinned-engine",
         "audio:media-stream",
         "platform:media-stream",
     ],

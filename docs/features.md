@@ -188,8 +188,9 @@ Heightfields require square ground grids. Contract: [physics](fidelity.md#physic
 
 - LabSound/SDL3 via the Lite audio engine (`createAudioEngineAsync`, `unlockAudioEngineAsync`, `disposeAudioEngine`).
 - `audioContext`: buffer source, gain, oscillator, biquad filter, panner, stereo panner nodes; buffers (`createBuffer`, `getChannelData`), `decodeAudioData`, `connect`/`disconnect`, `AudioParam` scheduling (`setValueAtTime`, linear/exponential ramps, `cancelScheduledValues`), `start`/`stop`.
+- `MediaStream`: canvas capture, audio graph sources and destinations, Lite engine taps, track lists, lookup, cloning, enable and stop. No recording encoder: `MediaRecorder.isTypeSupported` returns false and construction throws `NotSupportedError`.
 - `createSoundSourceAsync`/`disposeSoundSource` route program-built nodes to master output.
-- Limits & refusals: `PannerNode` is equal-power (`"HRTF"` refuses: no HRTF data packaged); buffer sources loop whole buffers only (`loopStart`/`loopEnd` or loop with duration throws at `start`); `new AudioContext()`, media elements, and media streams refuse. `<video>`: [UI](ui.md#dom-and-events), [fidelity](fidelity.md#semantic-contract).
+- Limits & refusals: `PannerNode` is equal-power (`"HRTF"` refuses: no HRTF data packaged); buffer sources loop whole buffers only (`loopStart`/`loopEnd` or loop with duration throws at `start`); media elements outside the supported video path refuse. `<video>`: [UI](ui.md#dom-and-events), [fidelity](fidelity.md#semantic-contract).
 
 ## Shadows and navigation
 

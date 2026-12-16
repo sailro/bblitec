@@ -580,12 +580,6 @@ export function emitEngineRead(
             value: true,
         };
     }
-    if (object.handle === "audio-engine-media-stream" && name === "stream") {
-        return {
-            cpp: `[&]() -> bbl::ir::Value { static const bbl::ir::Shape& s = bbl::ir::Shape::literal({"getTracks", "getAudioTracks", "getVideoTracks", "addTrack"}); auto empty_arr = bbl::ir::Value(bbl::ir::Function(bbl::js::make_closure(std::tuple<>{}, [](auto&, bbl::ir::Value, bbl::js::Array<bbl::ir::Value>) -> bbl::ir::Value { return bbl::ir::make_array({}); }))); auto noop = bbl::ir::Value(bbl::ir::Function(bbl::js::make_closure(std::tuple<>{}, [](auto&, bbl::ir::Value, bbl::js::Array<bbl::ir::Value>) -> bbl::ir::Value { return bbl::ir::Value(); }))); return bbl::ir::make_object(s, {empty_arr, empty_arr, empty_arr, noop}); }()`,
-            value: true,
-        };
-    }
     if (
         object.handle === "message-channel" &&
         (name === "port1" || name === "port2")
