@@ -18,16 +18,28 @@ struct Recorder final : Rml::RenderInterface {
     std::map<Rml::TextureHandle, std::vector<Rml::byte>> textures;
     std::size_t next = 1;
     Rml::TextureHandle drawn = 0;
-    Rml::CompiledGeometryHandle CompileGeometry(Rml::Span<const Rml::Vertex>,
+    std::map<Rml::CompiledGeometryHandle, float> tops;
+    Rml::TextureHandle image = 0;
+    float glyph_top = 0, image_top = 0;
+    Rml::CompiledGeometryHandle CompileGeometry(Rml::Span<const Rml::Vertex> vertices,
                                                 Rml::Span<const int>) override {
-        return next++;
+        const auto id = next++;
+        tops.emplace(id, vertices[0].position.y);
+        return id;
     }
-    void RenderGeometry(Rml::CompiledGeometryHandle, Rml::Vector2f,
+    void RenderGeometry(Rml::CompiledGeometryHandle id, Rml::Vector2f offset,
                         Rml::TextureHandle texture) override {
         drawn = texture;
+        if (texture)
+            (texture == image ? image_top : glyph_top) = offset.y + tops.at(id);
     }
-    void ReleaseGeometry(Rml::CompiledGeometryHandle) override {}
-    Rml::TextureHandle LoadTexture(Rml::Vector2i&, const Rml::String&) override { return 0; }
+    void ReleaseGeometry(Rml::CompiledGeometryHandle id) override { tops.erase(id); }
+    Rml::TextureHandle LoadTexture(Rml::Vector2i& size, const Rml::String&) override {
+        size = {12, 10};
+        image = next++;
+        textures[image] = {};
+        return image;
+    }
     Rml::TextureHandle GenerateTexture(Rml::Span<const Rml::byte> bytes, Rml::Vector2i) override {
         const auto id = next++;
         textures.emplace(id, std::vector<Rml::byte>(bytes.begin(), bytes.end()));
@@ -68,6 +80,51 @@ void check_cache() {
     assert(!bitmap.expired() && copy.bitmap_data[0] == 123);
     copy = {};
     assert(bitmap.expired());
+}
+
+void check_paint_origin(Rml::Context& layout, Recorder& recorder) {
+    auto* document = layout.CreateDocument();
+    document->SetInnerRML(
+        "<div id='box' style='position:absolute;width:100px;height:80px;'>"
+        "<div id='row' style='position:absolute;top:10.375px;width:90px;height:60px;'>"
+        "<div style='font-family:fixture;font-size:14px;line-height:20px;'>A</div>"
+        "<img src='tile.png' style='position:absolute;top:30px;width:12px;height:10px;'/>"
+        "</div></div>");
+    document->Show();
+    auto* box = document->GetElementById("box");
+    auto* row = document->GetElementById("row");
+    const auto paint = [&](const char* containment, float top) {
+        box->SetProperty("top", std::to_string(top) + "px");
+        box->SetProperty("contain", containment);
+        layout.Update();
+        recorder.glyph_top = recorder.image_top = -1;
+        layout.Render();
+        assert(recorder.glyph_top >= 0 && recorder.image_top >= 0);
+        assert(row->GetAbsoluteOffset(Rml::BoxArea::Border).y == top + 10.375f);
+        return std::pair{recorder.glyph_top, recorder.image_top};
+    };
+    const auto origin = paint("none", 0);
+    // Paint containment snaps the box origin separately from its contents.
+    assert(paint("paint", .375f) == origin);
+    assert(paint("layout paint", .375f) == origin);
+    const auto moved = paint("content", .625f);
+    assert(moved.first == origin.first + 1 && moved.second == origin.second + 1);
+    assert(paint("layout", .375f).second == moved.second);
+    assert(paint("paint", .375f) == origin);
+    // Rotating the row paints its children in the row's local axes. A translation alone does not.
+    auto* tile = row->GetChild(1);
+    tile->SetProperty("top", "30.375px");
+    assert(paint("paint", .375f).second == moved.second);
+    row->SetProperty("contain", "paint");
+    assert(paint("paint", .375f).second == origin.second);
+    row->SetProperty("contain", "none");
+    row->SetProperty("transform", "rotate(2deg)");
+    assert(paint("paint", .375f).second == origin.second);
+    row->SetProperty("transform", "translateX(1px)");
+    assert(paint("paint", .375f).second == moved.second);
+    document->Close();
+    layout.Update();
+    assert(Rml::ReleaseTexture("tile.png"));
 }
 
 void check_engine(bool windows) {
@@ -179,6 +236,7 @@ void check_engine(bool windows) {
     }
     auto* layout = Rml::CreateContext("fractional", {640, 240});
     assert(layout);
+    check_paint_origin(*layout, recorder);
     auto* document = layout->CreateDocument();
     document->SetAttribute("style", "font-family:fixture;font-size:11.52px;");
     document->SetInnerRML("<div id='parent'><span id='child'>WWWW</span></div>");

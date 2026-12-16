@@ -74,7 +74,7 @@
     {
       "library": "rmlui",
       "file": "native/patches/rmlui/0005-dom-elements-scroll-and-forms.patch",
-      "purpose": "DOM elements, transform-layer detection, fractional inset positioning, half-open box edges and rounded border hit testing, focused button activation, canceled and detached press cleanup, scoped :has() and column layout invalidation, scrolling (overscroll axes, scrollbar-gutter), container queries, images (object-fit), single-line text metrics and form/search controls",
+      "purpose": "DOM elements, transform-layer detection, local paint origins, fractional inset positioning, half-open box edges and rounded border hit testing, focused button activation, canceled and detached press cleanup, scoped :has() and column layout invalidation, scrolling (overscroll axes, scrollbar-gutter), container queries, images (object-fit), single-line text metrics and form/search controls",
       "upstream": { "state": "unsubmitted" },
       "variants": ["all"]
     },
@@ -88,7 +88,7 @@
     {
       "library": "rmlui",
       "file": "native/patches/rmlui/0007-fonts-and-text.patch",
-      "purpose": "Fractional font sizes/advances/kerning/letter-spacing, owning bounded font-face caches, subpixel origins and device-scale text effects, text wrapping/clamping and core CMake wiring",
+      "purpose": "Fractional font sizes/advances/kerning/letter-spacing, owning bounded font-face caches, local glyph origins and device-scale text effects, text wrapping/clamping and core CMake wiring",
       "upstream": { "state": "unsubmitted" },
       "variants": ["all"]
     },
