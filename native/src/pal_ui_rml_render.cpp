@@ -967,38 +967,27 @@ void UiRenderRecorder::RenderShader(Rml::CompiledShaderHandle shader_handle,
     if (!shader.texture || shader.minimum != minimum || shader.extent != extent ||
         shader.dimensions.x != int(width) || shader.dimensions.y != int(height)) {
         release_gradient_texture(shader);
-        const bool cacheable = static_cast<std::uint64_t>(width) * height <= 65536u;
+        // A live gradient can share its immutable pixels at any size. The size limit
+        // controls retention after the last shader releases the texture.
         std::string cache_key;
-        if (cacheable) {
-            const auto append_bytes = [&cache_key](const auto& val) {
-                cache_key.append(reinterpret_cast<const char*>(&val), sizeof(val));
-            };
-            const int fn = static_cast<int>(shader.function);
-            append_bytes(fn);
-            append_bytes(shader.repeating);
-            append_bytes(shader.p);
-            append_bytes(shader.v);
-            append_bytes(minimum);
-            append_bytes(extent);
-            append_bytes(width);
-            append_bytes(height);
-            for (const GradientStop& stop : shader.stops) {
-                append_bytes(stop.position);
-                append_bytes(stop.color);
-            }
+        const auto append_bytes = [&cache_key](const auto& val) {
+            cache_key.append(reinterpret_cast<const char*>(&val), sizeof(val));
+        };
+        const int fn = static_cast<int>(shader.function);
+        append_bytes(fn);
+        append_bytes(shader.repeating);
+        append_bytes(shader.p);
+        append_bytes(shader.v);
+        append_bytes(minimum);
+        append_bytes(extent);
+        append_bytes(width);
+        append_bytes(height);
+        for (const GradientStop& stop : shader.stops) {
+            append_bytes(stop.position);
+            append_bytes(stop.color);
         }
-        bool cache_hit = false;
-        if (cacheable) {
-            if (const auto found = cached_gradient_textures.find(cache_key);
-                found != cached_gradient_textures.end() && found->second.texture) {
-                shader.texture = found->second.texture;
-                shader.texture_cached = true;
-                shader.cache_key = std::move(cache_key);
-                ++found->second.ref_count;
-                cache_hit = true;
-            }
-        }
-        if (!cache_hit) {
+        auto& cached = cached_gradient_textures[cache_key];
+        if (!cached.texture) {
             const UiCpuProfile::Timer timer(cpu, cpu.sample.gradient_ms);
             if (cpu.enabled)
                 ++cpu.sample.gradients;
@@ -1018,30 +1007,12 @@ void UiRenderRecorder::RenderShader(Rml::CompiledShaderHandle shader_handle,
                     pixels[offset + 3] = color.alpha;
                 }
             }
-            shader.texture = GenerateTexture(
+            cached.texture = GenerateTexture(
                 pixels, Rml::Vector2i{static_cast<int>(width), static_cast<int>(height)});
-            if (cacheable && cached_gradient_textures.size() >= 128) {
-                for (auto it = cached_gradient_textures.begin();
-                     it != cached_gradient_textures.end();) {
-                    if (it->second.ref_count == 0) {
-                        if (it->second.texture)
-                            ReleaseTexture(it->second.texture);
-                        it = cached_gradient_textures.erase(it);
-                    } else {
-                        ++it;
-                    }
-                }
-            }
-            if (cacheable && cached_gradient_textures.size() < 128) {
-                cached_gradient_textures.emplace(cache_key,
-                                                 CachedGradientTexture{shader.texture, 1});
-                shader.cache_key = std::move(cache_key);
-                shader.texture_cached = true;
-            } else {
-                shader.texture_cached = false;
-                shader.cache_key.clear();
-            }
         }
+        ++cached.ref_count;
+        shader.texture = cached.texture;
+        shader.cache_key = std::move(cache_key);
         shader.minimum = minimum;
         shader.extent = extent;
         shader.dimensions = {static_cast<int>(width), static_cast<int>(height)};
@@ -1060,21 +1031,16 @@ void UiRenderRecorder::RenderShader(Rml::CompiledShaderHandle shader_handle,
 void UiRenderRecorder::release_gradient_texture(GradientShader& shader) {
     if (!shader.texture)
         return;
-    if (shader.texture_cached) {
-        if (const auto found = cached_gradient_textures.find(shader.cache_key);
-            found != cached_gradient_textures.end() && found->second.ref_count > 0) {
-            --found->second.ref_count;
-            if (found->second.ref_count == 0 && cached_gradient_textures.size() > 64) {
-                if (found->second.texture)
-                    ReleaseTexture(found->second.texture);
-                cached_gradient_textures.erase(found);
-            }
-        }
-        shader.cache_key.clear();
-        shader.texture_cached = false;
-    } else {
-        ReleaseTexture(shader.texture);
+    const auto found = cached_gradient_textures.find(shader.cache_key);
+    if (found == cached_gradient_textures.end() || found->second.ref_count == 0)
+        throw std::logic_error("Releasing an unowned UI gradient texture.");
+    const auto pixels = static_cast<std::uint64_t>(shader.dimensions.x) * shader.dimensions.y;
+    if (--found->second.ref_count == 0 &&
+        (pixels > 65536u || cached_gradient_textures.size() > 64)) {
+        ReleaseTexture(found->second.texture);
+        cached_gradient_textures.erase(found);
     }
+    shader.cache_key.clear();
     shader.texture = {};
 }
 

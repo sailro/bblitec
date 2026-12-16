@@ -1,5 +1,4 @@
 #include "pal_ui_rml.cpp"
-#include "../../artifacts/ui-gradient-background/styles.hpp"
 
 namespace bbl::pal {
 std::string asset_path(std::string_view) { throw std::runtime_error("Unexpected asset read"); }
@@ -21,7 +20,9 @@ int main() try {
         const auto owner = ui_create_element(engine, "div");
         ui_set_attribute(
             engine, owner, "style",
-            std::string("position:absolute;left:20px;top:30px;width:80px;height:60px;") + layers);
+            "position:absolute;left:20px;top:30px;width:80px;height:60px;"
+            "bbl-background-image:linear-gradient(red,red) padding-box / 4px 32px / 50% 50%,"
+            "linear-gradient(blue,blue) padding-box / 40px 6px / 100% 100%;");
         ui_append_to_root(engine, owner);
         pal::UiRmlRuntime runtime(engine, window, 640, 480);
         auto* raw = runtime.projected_elements.at(owner.value).element;
@@ -77,7 +78,8 @@ int main() try {
         bounds(pal::record_ui_rml_frame(runtime, 640, 480), 1, 98, 44, 4, 32);
         ui_set_attribute(
             engine, owner, "style",
-            std::string("position:absolute;left:20px;top:30px;width:160px;height:60px;") + resized);
+            "position:absolute;left:20px;top:30px;width:160px;height:60px;"
+            "bbl-background-image:linear-gradient(to right,red,blue) padding-box / 50% 25% / 50% 50%;");
         update();
         const auto& changed = pal::record_ui_rml_frame(runtime, 640, 480);
         bounds(changed, 0, 60, 52.5f, 80, 15);
@@ -206,6 +208,39 @@ int main() try {
         update();
         check(pal::record_ui_rml_frame(runtime, 640, 480).draws.size() == 1,
               "A written none paints no background");
+        // Equal gradients larger than the idle cache limit share pixels only while live.
+        const auto peer = ui_create_element(engine, "div");
+        ui_append_to_root(engine, peer);
+        update();
+        const char* large = "position:absolute;left:8px;top:10px;width:340px;height:200px;"
+                            "bbl-background-image:linear-gradient(red,blue);";
+        ui_set_attribute(engine, owner, "style", large);
+        ui_set_attribute(engine, peer, "style", large);
+        const auto images = [&] {
+            update();
+            std::vector<std::uint64_t> ids;
+            for (const auto& draw : pal::record_ui_rml_frame(runtime, 640, 480).draws)
+                if (draw.texture_id)
+                    ids.push_back(draw.texture_id);
+            return ids;
+        };
+        const auto pair = images();
+        check(pair.size() == 2, "Two gradient draws required");
+        check(pair.front() == pair.back(), "Live gradient textures differ");
+        ui_set_background(engine, peer, "linear-gradient(blue,red)");
+        const auto changed_pair = images();
+        check(changed_pair.size() == 2 && changed_pair.front() == pair.front() &&
+                  changed_pair.back() != pair.front(),
+              "A distinct gradient changed its peer");
+        ui_remove(engine, peer);
+        const auto single = images();
+        check(single.size() == 1 && single.front() == pair.front(), "The live gradient was lost");
+        ui_set_style_property(engine, owner, "bbl-background-image", "none");
+        check(images().empty(), "Released gradients still paint");
+        ui_set_background(engine, owner, "linear-gradient(red,blue)");
+        const auto restored = images();
+        check(restored.size() == 1 && restored.front() != pair.front(),
+              "Idle oversized texture retained");
         // A padding-box clip is the plain layer's own paint box; a content-box clip refuses.
         ui_set_attribute(
             engine, owner, "style",

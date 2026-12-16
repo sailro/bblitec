@@ -1153,7 +1153,6 @@ private:
         Rml::Vector2f v{};
         std::vector<GradientStop> stops;
         Rml::TextureHandle texture{};
-        bool texture_cached = false;
         std::string cache_key;
         Rml::Vector2f minimum{};
         Rml::Vector2f extent{};
