@@ -559,11 +559,20 @@ double ui_scroll_offset(Engine& engine, UiElementHandle element, bool left) {
     return left ? rect.scroll_left : rect.scroll_top;
 }
 
+static void request_ui_scroll(Engine& engine, UiElementHandle element, UiScrollRequest request) {
+    if (!ui_is_connected(engine, element))
+        return;
+    mark_ui_records_changed(engine, {element});
+    engine.ui_scroll_requests.emplace_back(element, request);
+    // A Window resolves the scroll range against layout at the write, even for zero.
+    // Later style changes must not affect its clamping or initial transition state.
+    if (engine.ui_measure_element)
+        static_cast<void>(engine.ui_measure_element(engine, element));
+}
+
 void ui_set_scroll_offset(Engine& engine, UiElementHandle element, bool left, double value) {
     // WebIDL unrestricted double: a non-finite offset scrolls to the start.
-    mark_ui_changed(engine, ui_element(engine, element));
-    engine.ui_scroll_requests.emplace_back(
-        element, UiScrollOffset{left, std::isfinite(value) ? value : 0.0});
+    request_ui_scroll(engine, element, UiScrollOffset{left, std::isfinite(value) ? value : 0.0});
 }
 
 std::string ui_computed_style(Engine& engine, UiElementHandle element, std::string_view property) {
@@ -2273,11 +2282,6 @@ UiScrollIntoView::Alignment scroll_alignment(std::string_view value) {
                                           "' is not a valid enum value of type "
                                           "ScrollLogicalPosition.");
 }
-
-void request_scroll_into_view(Engine& engine, UiElementHandle element, UiScrollIntoView request) {
-    mark_ui_changed(engine, ui_element(engine, element));
-    engine.ui_scroll_requests.emplace_back(element, request);
-}
 } // namespace
 
 void ui_scroll_into_view(Engine& engine, UiElementHandle element, std::string_view block,
@@ -2292,14 +2296,14 @@ void ui_scroll_into_view(Engine& engine, UiElementHandle element, std::string_vi
     request.inline_axis = scroll_alignment(inline_axis);
     // `auto` follows the scrolling box's scroll-behavior, which the projection never sets.
     request.smooth = behavior == "smooth";
-    request_scroll_into_view(engine, element, request);
+    request_ui_scroll(engine, element, request);
 }
 
 void ui_scroll_into_view(Engine& engine, UiElementHandle element, bool align_to_top) {
     UiScrollIntoView request;
     request.block =
         align_to_top ? UiScrollIntoView::Alignment::Start : UiScrollIntoView::Alignment::End;
-    request_scroll_into_view(engine, element, request);
+    request_ui_scroll(engine, element, request);
 }
 
 double ui_tab_index(Engine& engine, UiElementHandle element) {

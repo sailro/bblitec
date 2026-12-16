@@ -2150,21 +2150,13 @@ void UiRmlRuntime::update_intrinsic_widths() {
         std::vector<IntrinsicChild> children;
     };
 
-    const auto is_display_none_in_tree = [](Rml::Element* element) {
-        for (Rml::Element* cursor = element; cursor; cursor = cursor->GetParentNode()) {
-            if (cursor->GetComputedValues().display() == Rml::Style::Display::None)
-                return true;
-        }
-        return false;
-    };
-
     bool cleared_width = false;
     for (const auto index : connected_indices) {
         ProjectedUiElement& projected = projected_elements[index];
         if (!projected.element || !projected.intrinsic_width.applied) {
             continue;
         }
-        if (is_display_none_in_tree(projected.element)) {
+        if (!projected.element->IsDisplayed()) {
             continue;
         }
         projected.intrinsic_width.set(*projected.element, Rml::PropertyId::Width, std::nullopt);
@@ -2180,7 +2172,7 @@ void UiRmlRuntime::update_intrinsic_widths() {
         if (!projected.element || projected.intrinsic_min_width.empty()) {
             continue;
         }
-        if (is_display_none_in_tree(projected.element)) {
+        if (!projected.element->IsDisplayed()) {
             continue;
         }
         if (!projected.element->GetComputedValues().width_auto()) {

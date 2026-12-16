@@ -133,6 +133,64 @@ std::shared_ptr<WindowPresenter> create_window_sdl_gpu_presenter(SDL_Window*) {
     return std::make_shared<InputOrderPresenter>();
 }
 
+static void check_scroll_writes(Engine& engine) {
+    const auto scroller = ui_create_element(engine, "div");
+    ui_set_attribute(engine, scroller, "style",
+                     "position:absolute;top:80px;left:100px;width:60px;height:40px;"
+                     "overflow:hidden;transition:left 2s linear;");
+    const auto content = ui_create_element(engine, "div");
+    ui_set_attribute(engine, content, "style", "width:90px;height:90px;");
+    ui_append_child(engine, scroller, content);
+
+    // Detached scroll requests cannot take effect when the box is later attached.
+    ui_set_scroll_offset(engine, scroller, false, 500);
+    ui_append_to_root(engine, scroller);
+    // Even a zero write establishes the before-change style for a transition.
+    ui_set_scroll_offset(engine, scroller, true, 0);
+    ui_set_style_property(engine, scroller, "left", "200px");
+    assert(window_element_size(scroller).left == 100);
+    assert(ui_scroll_offset(engine, scroller, false) == 0);
+
+    // Clamp against the scroll range at assignment, not after the following resize.
+    ui_set_scroll_offset(engine, scroller, false, 500);
+    ui_set_scroll_offset(engine, scroller, true, 500);
+    ui_set_attribute(engine, content, "style", "width:190px;height:190px;");
+    assert(ui_scroll_offset(engine, scroller, false) == 50);
+    assert(ui_scroll_offset(engine, scroller, true) == 30);
+
+    // overflow:hidden is still scrollable by script. Use the old position of the target.
+    const auto target = ui_create_element(engine, "div");
+    ui_set_style_property(engine, target, "height", "10px");
+    ui_append_child(engine, scroller, target);
+    ui_scroll_into_view(engine, target, "end", "nearest", "instant");
+    ui_set_style_property(engine, content, "height", "290px");
+    assert(ui_scroll_offset(engine, scroller, false) == 160);
+    ui_remove(engine, scroller);
+
+    // A previous box under display:none cannot scroll or start a transition on reveal.
+    const auto wrapper = ui_create_element(engine, "div");
+    const auto sheet = ui_create_element(engine, "style");
+    ui_append_to_root(engine, sheet);
+    ui_add_class_style(engine, sheet, "port",
+                       "position:absolute;top:80px;left:100px;width:60px;height:40px;"
+                       "overflow:hidden;transition:left 2s linear;");
+    ui_add_class_style(engine, sheet, "shift", "left:200px;");
+    const auto port = ui_create_element(engine, "div");
+    ui_set_class(engine, port, "port", true);
+    ui_append_child(engine, port, content);
+    ui_append_child(engine, wrapper, port);
+    ui_append_to_root(engine, wrapper);
+    assert(window_element_size(port).left == 100);
+    ui_set_style_property(engine, wrapper, "display", "none");
+    ui_set_scroll_offset(engine, port, false, 500);
+    ui_set_style_property(engine, wrapper, "display", "");
+    ui_set_class(engine, port, "shift", true);
+    assert(window_element_size(port).left == 200);
+    assert(ui_scroll_offset(engine, port, false) == 0);
+    ui_remove(engine, wrapper);
+    ui_remove(engine, sheet);
+}
+
 static void check_host_metrics(UiElementHandle canvas) {
     auto& doc = current_document();
     auto& host = *doc.host;
@@ -754,6 +812,7 @@ int main() {
                 fixture_time += 50;
                 ui_set_text(owner, moving, "tick");
                 assert(window_element_size(moving).left == 100);
+                check_scroll_writes(owner);
                 check_host_metrics(canvas);
                 // The following packets must see a newly added listener even
                 // before another document snapshot is published.

@@ -520,7 +520,7 @@ bool UiRmlRuntime::sync_scroll_requests() {
         auto* element = target.value < projected_elements.size()
                             ? projected_elements[target.value].element
                             : nullptr;
-        if (!element)
+        if (!element || !element->IsDisplayed())
             continue;
         if (const auto* offset = std::get_if<UiScrollOffset>(&request)) {
             // RmlUi clamps to the scroll range in its own pixels, which carry the zoom.
