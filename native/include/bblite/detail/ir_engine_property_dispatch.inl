@@ -602,10 +602,10 @@ ui_element_get(Engine& engine, UiElementHandle ui, std::string_view key) {
         return Value(ui_get_attribute(ui_engine, ui, "name"));
     if (key == "ariaLabel")
         return Value(ui_get_attribute(ui_engine, ui, "aria-label"));
-    if (key == "type") {
-        std::string t = ui_get_attribute(ui_engine, ui, "type");
-        return Value(t.empty() ? std::string("text") : std::move(t));
-    }
+    if (key == "inputMode")
+        return Value(bbl::ui_get_enumerated_attribute(ui_engine, ui, "inputmode", {"none", "text", "tel", "url", "email", "numeric", "decimal", "search"}));
+    if (key == "type")
+        return Value(ui_element_type(ui_engine, ui));
     if (key == "disabled")
         return Value(ui_has_attribute(ui_engine, ui, "disabled"));
     if (key == "hidden")
@@ -819,7 +819,7 @@ ui_element_get(Engine& engine, UiElementHandle ui, std::string_view key) {
 }
 
 [[nodiscard]] BBLITE_IR_ENGINE_INLINE bool ui_element_has(std::string_view key) {
-    static constexpr std::array<std::string_view, 54> kKeys{{"id", "className", "title", "placeholder", "src", "href", "alt", "name", "ariaLabel", "type", "disabled", "hidden", "readOnly", "tagName", "nodeName", "textContent", "innerText", "innerHTML", "value", "checked", "tabIndex", "isConnected", "isContentEditable", "scrollLeft", "scrollTop", "style", "parentElement", "parentNode", "children", "childNodes", "firstChild", "lastChild", "firstElementChild", "lastElementChild", "nextSibling", "previousSibling", "nextElementSibling", "previousElementSibling", "nodeType", "setPointerCapture", "releasePointerCapture", "hasPointerCapture", "focus", "blur", "getAttribute", "setAttribute", "removeAttribute", "hasAttribute", "contains", "width", "height", "clientWidth", "clientHeight", "getBoundingClientRect"}};
+    static constexpr std::array<std::string_view, 55> kKeys{{"id", "className", "title", "placeholder", "src", "href", "alt", "name", "ariaLabel", "inputMode", "type", "disabled", "hidden", "readOnly", "tagName", "nodeName", "textContent", "innerText", "innerHTML", "value", "checked", "tabIndex", "isConnected", "isContentEditable", "scrollLeft", "scrollTop", "style", "parentElement", "parentNode", "children", "childNodes", "firstChild", "lastChild", "firstElementChild", "lastElementChild", "nextSibling", "previousSibling", "nextElementSibling", "previousElementSibling", "nodeType", "setPointerCapture", "releasePointerCapture", "hasPointerCapture", "focus", "blur", "getAttribute", "setAttribute", "removeAttribute", "hasAttribute", "contains", "width", "height", "clientWidth", "clientHeight", "getBoundingClientRect"}};
     for (const std::string_view candidate : kKeys)
         if (key == candidate)
             return true;
@@ -874,6 +874,10 @@ BBLITE_IR_ENGINE_INLINE bool ui_element_set(Engine& engine, UiElementHandle ui,
             ui_remove_attribute(ui_engine, ui, "aria-label");
         else
             ui_set_attribute(ui_engine, ui, "aria-label", to_string(value));
+        return true;
+    }
+    if (key == "inputMode") {
+        ui_set_attribute(ui_engine, ui, "inputmode", to_string(value));
         return true;
     }
     if (key == "type") {

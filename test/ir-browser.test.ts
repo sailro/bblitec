@@ -967,6 +967,113 @@ test("writes an element's text and the string attributes it reflects through the
         assert.match(cpp, pattern);
 });
 
+test("Window controls reflect IDL keywords, form state and scroll offsets", (t) => {
+    const { cpp, manifest } = compileIrSource(
+        `const log = document.createElement("div");
+log.id = "log";
+document.body.append(log);
+let order = "";
+function record(value: string): void { order += value; log.textContent = order; }
+const sheet = document.createElement("style");
+sheet.textContent = ".box{width:100px;height:100px;overflow:auto}.tall{width:300px;height:400px}";
+document.head.appendChild(sheet);
+// draggable: images (and links with an href) drag by default.
+const img = document.createElement("img");
+record(img.draggable ? "1" : "x");
+img.alt = "";
+img.draggable = false;
+record(img.draggable || img.alt !== "" ? "x" : "2");
+const link = document.createElement("a");
+const plain = document.createElement("div");
+record(!link.draggable && !plain.draggable ? "3" : "x");
+// maxLength: -1 when absent; a negative write throws IndexSizeError.
+const name = document.createElement("input");
+name.id = "name";
+record(String(name.maxLength));
+name.maxLength = 5;
+try { name.maxLength = -1; } catch { record("M"); }
+record(String(name.maxLength));
+name.placeholder = "Name";
+name.autocomplete = "off";
+name.pattern = "[a-z]+";
+record(name.placeholder + name.pattern + (name.getAttribute("autocomplete") ?? ""));
+// inputMode is limited to its keywords.
+record(name.inputMode === "" ? "i" : "x");
+name.inputMode = "NUMERIC";
+record(name.inputMode);
+name.setAttribute("inputmode", "bogus");
+record(name.inputMode === "" ? "b" : "x");
+name.inputMode = "numeric";
+// spellcheck inherits; the document default checks.
+const field = document.createElement("div");
+record(field.spellcheck ? "d" : "x");
+field.spellcheck = false;
+field.append(name);
+record(name.spellcheck ? "x" : "c");
+name.spellcheck = true;
+record(name.spellcheck ? "C" : "x");
+name.spellcheck = false;
+const check = document.createElement("input");
+check.type = "checkbox";
+check.id = "check";
+const label = document.createElement("label");
+label.id = "label";
+label.htmlFor = "check";
+label.textContent = "Toggle";
+record(label.htmlFor);
+// type is limited to its element's keywords; a missing or invalid
+// value is the default state's.
+const typed = document.createElement("input");
+record(typed.type + check.type);
+typed.type = "range";
+record(typed.type);
+const send = document.createElement("button");
+record(send.type);
+send.type = "button";
+record(send.type);
+function keyword(control: HTMLInputElement | HTMLButtonElement, key: "type" | "inputMode"): string {
+    return control[key];
+}
+send.setAttribute("TYPE", "RESET");
+if (keyword(send, "type") !== "reset" || send.getAttribute("type") !== "RESET")
+    throw new Error("button type");
+if (keyword(name, "inputMode") !== "numeric" || keyword(check, "type") !== "checkbox")
+    throw new Error("computed keyword");
+send.setAttribute("type", "bogus");
+record(send.type);
+const box = document.createElement("div");
+box.id = "box";
+box.className = "box";
+const tall = document.createElement("div");
+tall.className = "tall";
+box.append(tall);
+document.body.append(img, link, plain, field, check, label, box);
+box.scrollTop = 50;
+box.scrollLeft = 1000;
+globalThis.close();`,
+        { fileName: "ui-idl-attributes.ts" },
+    );
+    assert.ok(manifest.features.includes("ui:rml"));
+    assert.ok(!manifest.features.includes("input:dom"));
+    runWindowUi(t, "ui-idl-attributes", cpp);
+});
+
+test("setting a button type does not admit projected input or unknown control types", () => {
+    for (const receiver of [
+        'document.createElement("input")',
+        'document.createElement("div")',
+        "document.body",
+    ]) {
+        const statement = `${receiver}.setAttribute("type", "file");`;
+        for (const source of [statement, engineProgram(statement)])
+            assert.throws(
+                () =>
+                    compileIrSource(source, { fileName: "projected-type.ts" }),
+                /The attribute 'type', which lowers by what is known of the element/,
+            );
+    }
+});
+
 test("a boxed stylesheet stays live across suspension", (t) => {
     const { cpp, manifest } = compileIrSource(
         `async function install(css: string, refresh: boolean) {

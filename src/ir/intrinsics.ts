@@ -2732,6 +2732,10 @@ function uiRows(): [string, Speller][] {
                     if (
                         style === undefined &&
                         lowerAttr !== "href" &&
+                        !(
+                            lowerAttr === "type" &&
+                            spelling.receiverInterface() === "HTMLButtonElement"
+                        ) &&
                         UI_PROJECTED_ATTRIBUTES.has(lowerAttr)
                     )
                         spelling.refuse(

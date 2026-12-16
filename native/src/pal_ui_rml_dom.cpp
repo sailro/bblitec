@@ -1479,6 +1479,22 @@ std::string ui_get_url_attribute(Engine& engine, UiElementHandle element, std::s
     }
 }
 
+std::string ui_element_type(Engine& engine, UiElementHandle element) {
+    const auto& tag = ui_element(engine, element).tag;
+    if (tag == "button")
+        return ui_get_enumerated_attribute(engine, element, "type", {"submit", "reset", "button"},
+                                           "submit");
+    if (tag == "input")
+        return ui_get_enumerated_attribute(
+            engine, element, "type",
+            {"text",     "hidden", "search", "tel",      "url",   "email",
+             "password", "date",   "month",  "week",     "time",  "datetime-local",
+             "number",   "range",  "color",  "checkbox", "radio", "file",
+             "submit",   "image",  "reset",  "button"},
+            "text");
+    return ui_get_attribute(engine, element, "type");
+}
+
 std::string ui_get_enumerated_attribute(Engine& engine, UiElementHandle element,
                                         std::string_view name,
                                         std::initializer_list<std::string_view> keywords,
@@ -2586,7 +2602,7 @@ bool ui_element_prefers_visible_focus(Engine& engine, UiElementHandle element) {
         return true;
     if (record->tag != "input")
         return false;
-    const std::string type = js::string_lower(ui_get_attribute(engine, element, "type"));
+    const std::string type = ui_element_type(engine, element);
     return type != "button" && type != "checkbox" && type != "color" && type != "file" &&
            type != "hidden" && type != "image" && type != "radio" && type != "range" &&
            type != "reset" && type != "submit";

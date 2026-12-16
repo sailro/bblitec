@@ -172,6 +172,8 @@ js::Array<UiElementHandle> ui_query_markup_all(Engine&, UiElementHandle,
 std::string ui_get_attribute(Engine& engine, UiElementHandle element, std::string_view name);
 /** The element's lowercase tag name (e.g. "div", "img", "#text"). */
 std::string ui_tag_name(Engine& engine, UiElementHandle element);
+/** The type IDL value, including input and button keyword defaults. */
+std::string ui_element_type(Engine& engine, UiElementHandle element);
 /** The element's DOM `tagName`/`nodeName`: ASCII-uppercased unless it starts with `#` (e.g. `#text`). */
 [[nodiscard]] inline std::string ui_upper_tag_name(Engine& engine, UiElementHandle element) {
     std::string tag = ui_tag_name(engine, element);

@@ -13,7 +13,7 @@ import {
     materialRecordProperties,
     materialSourceStoreCpp,
 } from "./assignments.js";
-import { UI_REFLECTED_ATTRIBUTES } from "./ui-operations.js";
+import { UI_REFLECTED_ATTRIBUTES, uiInputModeCpp } from "./ui-operations.js";
 
 /** The generated C++20 detail header carrying dynamic property dispatchers. */
 export const ENGINE_PROPERTY_DISPATCH_PATH =
@@ -632,11 +632,16 @@ const UI_ELEMENT_PROPERTIES: readonly DynamicPropertyEntry[] = [
         has: "always",
     },
     {
-        keys: ["type"],
-        getBody: [
-            'std::string t = ui_get_attribute(ui_engine, ui, "type");',
-            'return Value(t.empty() ? std::string("text") : std::move(t));',
+        keys: ["inputMode"],
+        get: `Value(${uiInputModeCpp("ui_engine", "ui")})`,
+        set: [
+            'ui_set_attribute(ui_engine, ui, "inputmode", to_string(value));',
         ],
+        has: "always",
+    },
+    {
+        keys: ["type"],
+        get: "Value(ui_element_type(ui_engine, ui))",
         set: [
             'ui_set_attribute(ui_engine, ui, "type",',
             "                 is_nullish(value) ? std::string{} : to_string(value));",

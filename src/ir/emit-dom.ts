@@ -4,6 +4,7 @@ import {
     UI_DISABLED_TAGS,
     UI_FORM_VALUE_TAGS,
     UI_IDL_ATTRIBUTES,
+    uiInputModeCpp,
     UI_LINK_TAGS,
     UI_REFLECTED_ATTRIBUTES,
     uiCanvasSizeCpp,
@@ -479,7 +480,12 @@ export function uiElementRead(
         };
     if (name === "type")
         return {
-            cpp: `[&](const std::string& t) { return t.empty() ? std::string("text") : t; }(${uiGetAttributeCpp(engine, object.cpp, stringLiteral("type"))})`,
+            cpp: `bbl::ui_element_type(${engine}, ${object.cpp})`,
+            primitive: "string",
+        };
+    if (name === "inputMode")
+        return {
+            cpp: uiInputModeCpp(engine, object.cpp),
             primitive: "string",
         };
     if (name === "isConnected")
