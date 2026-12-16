@@ -2678,6 +2678,7 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                 const bool capture_ready = !final_screenshot_saved && frame_reached(final_frame);
                 const bool checkpoint_ready = next_checkpoint != screenshot_checkpoints.end() &&
                                               frame_reached(next_checkpoint->frame);
+                const long capture_frame = checkpoint_ready ? next_checkpoint->frame : final_frame;
                 const bool capture = canvases_ready && source_ready &&
                                      !frame_options.screenshot_path.empty() &&
                                      (capture_ready || checkpoint_ready);
@@ -2797,9 +2798,8 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                                      presented, input_finished - started,
                                      layout_finished - input_finished, record_ms, present_ms,
                                      monotonic_milliseconds() - started);
-                    // The tape steps once per engine frame, as the browser's
-                    // steps once per animation frame; a page with no live
-                    // canvas steps once per presented frame.
+                    // A skipped canvas sequence does not consume an input. Advance once
+                    // per new sequence presented, or per presentation without a live canvas.
                     if (!waiting_for_engine)
                         input_replay.dispatch(
                             frames.empty() || frozen ? presented : static_cast<long>(engine_frames),
@@ -2818,6 +2818,10 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                                   << canvas.frame.height << '[' << box.left << ',' << box.top << ','
                                   << box.width << ',' << box.height << ']';
                         }
+                        if (display.input_replay_next_frame != 0)
+                            trace << " replay-next=" << display.input_replay_next_frame;
+                        if (capture)
+                            trace << " capture-frame=" << capture_frame;
                         trace << '\n';
                         std::cerr << trace.str();
                     }

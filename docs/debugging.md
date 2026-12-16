@@ -88,8 +88,10 @@ npm run scene -- check <check-id> [--backend sdl_gpu|dawn] [--phase <id>] [--kee
 - `checks/<id>.json` defines phases (frames, input, env) and expectations (captures, state, images, logs); plugins in
   `checks/plugins/`. A twin builds the unchanged no-query source. `observe.captureReady` selects the awaited dataset flag.
 - Prefer numeric checks where small missing objects could pass image gates.
-- Input tape: one entry per frame (a Window realm's engine frame while a canvas renders), queued as SDL events the
-  next frame's drain delivers (`PlatformInputReplay`); `-` or `UiIdle@0:0` idles; `<entry>*<n>` repeats.
+- Input tape: `PlatformInputReplay` queues one entry per frame for the next SDL event drain. A Window with a live
+  canvas advances once per new presented sequence, not for skipped sequences. `-` or `UiIdle@0:0` idles; `<entry>*<n>` repeats.
+  With `BBLITE_WINDOW_TRACE=1` and `BBLITE_RUNTIME_TRACE_INTERVAL=1`, match each `capture-frame` to `replay-next`,
+  the next zero-based tape index after dispatch. The captured image precedes that dispatch.
   `UiMove@x:y` always sends motion. Coordinate button entries send motion only when the position changes.
   `UiWheelUp` and `UiWheelDown` target the canvas center; append `@x:y` for a window point. A Window
   realm's document answers `Dataset@key=value` (primary canvas data attribute), `GlobalCall@name` (a function the

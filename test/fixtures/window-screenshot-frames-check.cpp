@@ -3,6 +3,7 @@
 #include <atomic>
 #include <cassert>
 #include <fstream>
+#include <sstream>
 
 static SDL_Window* hidden_window(const char* title, int width, int height, SDL_WindowFlags flags) {
     return SDL_CreateWindow(title, width, height, flags | SDL_WINDOW_HIDDEN);
@@ -104,7 +105,8 @@ std::string environment_variable(const char* name) {
         return std::to_string(frame_delta);
     if (key == "BBLITE_TEST_PASS")
         return "1";
-    if (engine_capture && key == "BBLITE_CAPTURE_ENGINE_FRAMES")
+    if (key == "BBLITE_RUNTIME_TRACE_INTERVAL" ||
+        (engine_capture && (key == "BBLITE_CAPTURE_ENGINE_FRAMES" || key == "BBLITE_WINDOW_TRACE")))
         return "1";
     if (engine_capture && key == "BBLITE_INPUT_REPLAY")
         return "KeyA";
@@ -315,17 +317,25 @@ int main() {
 #if BBLITE_HAS_ENGINE
     engine_capture = true;
     capture_ui = true;
+    checkpoint_frames = "2";
     frame_delta = 10;
-    assert(run_window_application(
-               [](WorkerRealm& realm) {
-                   on_dom_keyboard(window_document_engine(), DomEventTarget::window(), "keydown", 1,
-                                   [](const PlatformKeyboardEvent&) {
-                                       replayed_after_canvas = saw_canvas.load();
-                                   });
-                   delayed_canvas(realm, 12);
-               },
-               engine_options) == 0);
+    std::ostringstream trace;
+    auto* previous = std::cerr.rdbuf(trace.rdbuf());
+    const int status = run_window_application(
+        [](WorkerRealm& realm) {
+            on_dom_keyboard(
+                window_document_engine(), DomEventTarget::window(), "keydown", 1,
+                [](const PlatformKeyboardEvent&) { replayed_after_canvas = saw_canvas.load(); });
+            delayed_canvas(realm, 12);
+        },
+        engine_options);
+    std::cerr.rdbuf(previous);
+    assert(status == 0);
     assert(saw_canvas && replayed_after_canvas);
-    assert(captures == std::vector<std::string>{final_path});
+    assert((captures == std::vector<std::string>{parsed[1].path, final_path}));
+    // The single replay entry is exhausted before either screenshot.
+    const auto log = trace.str();
+    assert(log.find(" replay-next=1 capture-frame=2\n") != std::string::npos);
+    assert(log.find(" replay-next=1 capture-frame=6\n") != std::string::npos);
 #endif
 }
