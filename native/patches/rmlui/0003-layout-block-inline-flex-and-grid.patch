@@ -1,5 +1,5 @@
-Block, balanced columns, inline, replaced, flex and grid layout formatting: shrink-to-fit
-sizing (with cyclic percentage limits and replaced intrinsic contributions),
+Block, balanced columns, inline, replaced, flex and grid layout formatting: intrinsic widths, auto margins and
+shrink-to-fit sizing (with cyclic percentage limits and replaced intrinsic contributions),
 adjoining block margin collapse, fractional inset sizing, collapsible CSS white space, font-derived
 line leading, fractional text widths, inline kerning and line boxes, legacy -webkit-line-clamp, aspect-ratio, layout/paint
 containment, flex defaults/order/first-baseline/fractional centering/overflow alignment/intrinsic sizing/automatic
@@ -3066,7 +3066,7 @@ index a98cf01..95430fc 100644
  	virtual float GetShrinkToFitWidth() const;
  
 diff --git a/Source/Core/Layout/LayoutDetails.cpp b/Source/Core/Layout/LayoutDetails.cpp
-index c39dbbf..9a7a914 100644
+index c39dbbf..fd5f8f6 100644
 --- a/Source/Core/Layout/LayoutDetails.cpp
 +++ b/Source/Core/Layout/LayoutDetails.cpp
 @@ -5,13 +5,133 @@
@@ -3487,10 +3487,7 @@ index c39dbbf..9a7a914 100644
 -	float shrink_to_fit_width = layout_box->GetShrinkToFitWidth();
 -	if (containing_block.x >= 0)
 +	else
- 	{
--		const float available_width =
--			Math::Max(0.f, containing_block.x - box.GetSizeAcross(BoxDirection::Horizontal, BoxArea::Margin, BoxArea::Padding));
--		shrink_to_fit_width = Math::Min(shrink_to_fit_width, available_width);
++	{
 +		// Use a large size for the box content width, so that it is practically unconstrained. This makes the formatting
 +		// procedure act as if under a maximum content constraint. Children with percentage sizing values may be scaled
 +		// based on this width (such as 'width' or 'margin'), if so, the layout is considered undefined like in CSS 2.
@@ -3507,7 +3504,10 @@ index c39dbbf..9a7a914 100644
 +		shrink_to_fit_width = layout_box->GetShrinkToFitWidth();
 +	}
 +	if (!intrinsic_width && containing_block.x >= 0)
-+	{
+ 	{
+-		const float available_width =
+-			Math::Max(0.f, containing_block.x - box.GetSizeAcross(BoxDirection::Horizontal, BoxArea::Margin, BoxArea::Padding));
+-		shrink_to_fit_width = Math::Min(shrink_to_fit_width, available_width);
 +		// CSS 2.1 section 10.3.7: shrink-to-fit width is
 +		// min(max(preferred minimum width, available width), preferred width),
 +		// where 'left' and 'right' take part in an absolutely positioned element's available width.
@@ -3564,6 +3564,15 @@ index c39dbbf..9a7a914 100644
  ComputedAxisSize LayoutDetails::BuildComputedVerticalSize(const ComputedValues& computed)
  {
  	return ComputedAxisSize{computed.height(), computed.min_height(), computed.max_height(), computed.padding_top(), computed.padding_bottom(),
+@@ -383,7 +717,7 @@ Vector2f LayoutDetails::CalculateSizeForReplacedElement(const Vector2f specified
+ }
+ 
+ void LayoutDetails::BuildBoxWidth(Box& box, const ComputedValues& computed, float min_width, float max_width, Vector2f containing_block,
+-	Element* element, bool replaced_element, float override_shrink_to_fit_width)
++	Element* element, bool replaced_element)
+ {
+ 	RMLUI_ZoneScoped;
+ 
 @@ -416,7 +750,7 @@ void LayoutDetails::BuildBoxWidth(Box& box, const ComputedValues& computed, floa
  	auto GetInsetWidth = [&] {
  		// For absolutely positioned elements (and only those), the 'left' and 'right' values are part of the box's width constraint.
@@ -3573,16 +3582,77 @@ index c39dbbf..9a7a914 100644
  		return 0.f;
  	};
  
-@@ -427,7 +761,7 @@ void LayoutDetails::BuildBoxWidth(Box& box, const ComputedValues& computed, floa
+@@ -425,9 +759,12 @@ void LayoutDetails::BuildBoxWidth(Box& box, const ComputedValues& computed, floa
+ 	{
+ 		// Apply the shrink-to-fit algorithm here to find the width of the element.
  		// See CSS 2.1 section 10.3.7 for when this should be applied.
++		// Intrinsic keywords share auto's unresolved length, but max-content does not
++		// shrink to the remaining space beside a positioned box's insets.
++		const auto keyword = computed.width_keyword();
  		const bool shrink_to_fit = !replaced_element &&
- 			((computed.float_() != Style::Float::None) || (absolutely_positioned && inset_auto) ||
+-			((computed.float_() != Style::Float::None) || (absolutely_positioned && inset_auto) ||
 -				(computed.display() == Style::Display::InlineBlock || computed.display() == Style::Display::InlineFlex));
++			(keyword != Style::WidthKeyword::Auto || (computed.float_() != Style::Float::None) || (absolutely_positioned && inset_auto) ||
 +				(computed.display() == Style::Display::InlineBlock || computed.display() == Style::Display::InlineFlex || computed.display() == Style::Display::InlineGrid));
  
  		if (!shrink_to_fit)
  		{
-@@ -504,7 +838,7 @@ void LayoutDetails::BuildBoxHeight(Box& box, const ComputedValues& computed, flo
+@@ -435,40 +772,28 @@ void LayoutDetails::BuildBoxWidth(Box& box, const ComputedValues& computed, floa
+ 			content_area.x = containing_block.x - (GetInsetWidth() + box.GetSizeAcross(BoxDirection::Horizontal, BoxArea::Margin, BoxArea::Padding));
+ 			content_area.x = Math::Max(0.0f, content_area.x);
+ 		}
+-		else if (override_shrink_to_fit_width >= 0)
+-		{
+-			content_area.x = override_shrink_to_fit_width;
+-		}
+ 		else
+ 		{
+-			content_area.x = GetShrinkToFitWidth(element, containing_block);
++			content_area.x = GetShrinkToFitWidth(element, containing_block, keyword == Style::WidthKeyword::MaxContent);
+ 		}
+ 	}
+-	// Otherwise, the margins that are set to auto will pick up the remaining width of the containing block.
+-	else if (num_auto_margins > 0)
+-	{
+-		const float margin =
+-			(containing_block.x - (GetInsetWidth() + box.GetSizeAcross(BoxDirection::Horizontal, BoxArea::Margin))) / float(num_auto_margins);
+ 
+-		if (margins_auto[0])
+-			box.SetEdge(BoxArea::Margin, BoxEdge::Left, margin);
+-		if (margins_auto[1])
+-			box.SetEdge(BoxArea::Margin, BoxEdge::Right, margin);
+-	}
++	// Resolve auto margins against the final width, including intrinsic sizes and min/max constraints.
++	content_area.x = Math::Clamp(content_area.x, min_width, max_width);
++	box.SetContent(content_area);
+ 
+-	// Clamp the calculated width; if the width is changed by the clamp, then the margins need to be recalculated if
+-	// they were set to auto.
+-	const float clamped_width = Math::Clamp(content_area.x, min_width, max_width);
+-	if (clamped_width != content_area.x)
++	if (num_auto_margins > 0 && !(absolutely_positioned && inset_auto))
+ 	{
+-		content_area.x = clamped_width;
+-		box.SetContent(content_area);
+-
+-		if (num_auto_margins > 0)
+-			BuildBoxWidth(box, computed, min_width, max_width, containing_block, element, replaced_element, clamped_width);
++		const float remaining = containing_block.x - GetInsetWidth() - box.GetSizeAcross(BoxDirection::Horizontal, BoxArea::Margin);
++		// In left-to-right layout an overflowing block starts at its left edge. With definite
++		// insets, the right auto margin takes the deficit unless only the left margin is auto.
++		const float margin = Math::Max(remaining, 0.f) / float(num_auto_margins);
++		const float deficit = absolutely_positioned ? Math::Min(remaining, 0.f) : 0.f;
++		if (margins_auto[0])
++			box.SetEdge(BoxArea::Margin, BoxEdge::Left, margins_auto[1] ? margin : margin + deficit);
++		if (margins_auto[1])
++			box.SetEdge(BoxArea::Margin, BoxEdge::Right, margin + deficit);
+ 	}
+-	else
+-		box.SetContent(content_area);
+ }
+ 
+ void LayoutDetails::BuildBoxHeight(Box& box, const ComputedValues& computed, float min_height, float max_height, float containing_block_height)
+@@ -504,7 +829,7 @@ void LayoutDetails::BuildBoxHeight(Box& box, const ComputedValues& computed, flo
  	auto GetInsetHeight = [&] {
  		// For absolutely positioned elements (and only those), the 'top' and 'bottom' values are part of the box's height constraint.
  		if (absolutely_positioned)
@@ -3592,7 +3662,7 @@ index c39dbbf..9a7a914 100644
  	};
  
 diff --git a/Source/Core/Layout/LayoutDetails.h b/Source/Core/Layout/LayoutDetails.h
-index 18a9ccc..35311d1 100644
+index 18a9ccc..55c7c04 100644
 --- a/Source/Core/Layout/LayoutDetails.h
 +++ b/Source/Core/Layout/LayoutDetails.h
 @@ -8,6 +8,7 @@ namespace Rml {
@@ -3684,6 +3754,18 @@ index 18a9ccc..35311d1 100644
  	/// Build computed axis size along the vertical direction (height and friends).
  	static ComputedAxisSize BuildComputedVerticalSize(const ComputedValues& computed);
  	/// Resolve edge sizes from a computed axis size.
+@@ -109,10 +149,8 @@ private:
+ 	/// @param[in] containing_block The size of the containing block.
+ 	/// @param[in] element The element the box is being generated for.
+ 	/// @param[in] replaced_element True when the element is a replaced element.
+-	/// @param[in] override_shrink_to_fit_width Provide a fixed shrink-to-fit width instead of formatting the element when its properties allow
+-	/// shrinking.
+ 	static void BuildBoxWidth(Box& box, const ComputedValues& computed, float min_width, float max_width, Vector2f containing_block, Element* element,
+-		bool replaced_element, float override_shrink_to_fit_width = -1);
++		bool replaced_element);
+ 	/// Builds the block-specific height and vertical margins of a Box.
+ 	/// @param[in,out] box The box to generate. The padding and borders must be set on the box already. The content area is used instead of the height
+ 	/// property, and -1 means auto height.
 diff --git a/Source/Core/Layout/LayoutEngine.cpp b/Source/Core/Layout/LayoutEngine.cpp
 index ebed838..bde1b77 100644
 --- a/Source/Core/Layout/LayoutEngine.cpp

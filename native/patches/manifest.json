@@ -46,21 +46,21 @@
     {
       "library": "rmlui",
       "file": "native/patches/rmlui/0001-css-properties-and-values.patch",
-      "purpose": "CSS property definitions, IDs, units, value parsers, font shorthand, CSS-wide keywords, percentage math, portable number parsing and computed-value storage",
+      "purpose": "CSS property definitions, intrinsic width keywords, IDs, units, value parsers, font shorthand, CSS-wide keywords, percentage math, portable number parsing and computed-value storage",
       "upstream": { "state": "unsubmitted" },
       "variants": ["all"]
     },
     {
       "library": "rmlui",
       "file": "native/patches/rmlui/0002-css-selectors-and-cascade.patch",
-      "purpose": "Stylesheet parsing, functional selectors, :has() subject indexing, !important cascade, CSS-wide keyword resolution, style-attribute updates and computed-style evaluation",
+      "purpose": "Stylesheet parsing, functional selectors, :has() subject indexing, !important cascade, CSS-wide keyword resolution, style-attribute updates, intrinsic width keywords and computed-style evaluation",
       "upstream": { "state": "unsubmitted" },
       "variants": ["all"]
     },
     {
       "library": "rmlui",
       "file": "native/patches/rmlui/0003-layout-block-inline-flex-and-grid.patch",
-      "purpose": "Block, balanced columns, inline, replaced, flex and grid formatting: shrink-to-fit, adjoining block margins, fractional inset sizing, fractional text widths, inline kerning and line boxes, collapsible white space, containment, aspect-ratio, flex alignment with fractional centering and overflow, intrinsic sizing and CSS grid layout with spanning growth limits",
+      "purpose": "Block, balanced columns, inline, replaced, flex and grid formatting: intrinsic widths, shrink-to-fit, auto margins, adjoining block margins, fractional inset sizing, fractional text widths, inline kerning and line boxes, collapsible white space, containment, aspect-ratio, flex alignment with fractional centering and overflow, intrinsic sizing and CSS grid layout with spanning growth limits",
       "upstream": { "state": "unsubmitted" },
       "variants": ["all"]
     },
@@ -74,7 +74,7 @@
     {
       "library": "rmlui",
       "file": "native/patches/rmlui/0005-dom-elements-scroll-and-forms.patch",
-      "purpose": "DOM elements, transform-layer detection, local paint origins, fractional inset positioning, half-open box edges and rounded border hit testing, focused button activation, canceled and detached press cleanup, scoped :has() and column layout invalidation, scrolling (overscroll axes, scrollbar-gutter), container queries, images (object-fit), single-line text metrics and form/search controls",
+      "purpose": "DOM elements, transform-layer detection, local paint origins, fractional inset positioning, horizontal inset invalidation, half-open box edges and rounded border hit testing, focused button activation, canceled and detached press cleanup, scoped :has() and column layout invalidation, scrolling (overscroll axes, scrollbar-gutter), container queries, images (object-fit), single-line text metrics and form/search controls",
       "upstream": { "state": "unsubmitted" },
       "variants": ["all"]
     },

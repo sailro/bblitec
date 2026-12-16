@@ -1,6 +1,6 @@
 DOM elements, focused button activation, canceled and detached press cleanup, scrolling and form controls: fragment roots,
 generated-box ownership, column layout and relative-selector invalidation, container queries, independent overscroll axes,
-stable scrollbar-gutter, stacking-context isolation, transform-layer detection, containment clipping and local paint origins, fractional inset positioning,
+stable scrollbar-gutter, stacking-context isolation, transform-layer detection, containment clipping and local paint origins, fractional inset positioning and shrink-to-fit invalidation,
 clip-path, half-open box edges and rounded border hit testing, inline style-attribute updates and transitions,
 animation update scheduling, CSS zoom ratio propagation, object-fit and
 pixel-snapped images with CSS sampling, horizontal range layout with Home/End keys, single-line input and textarea
@@ -479,7 +479,7 @@ index 31e798a..2899504 100644
  
  	if (within_element)
 diff --git a/Source/Core/Element.cpp b/Source/Core/Element.cpp
-index f4b656aca..b62550723 100644
+index f4b656aca..f2bbd1b7e 100644
 --- a/Source/Core/Element.cpp
 +++ b/Source/Core/Element.cpp
 @@ -26,10 +26,13 @@
@@ -853,6 +853,26 @@ index f4b656aca..b62550723 100644
  	{
  		// Force a relayout if any of the changed properties require it.
  		const PropertyIdSet changed_properties_forcing_layout =
+@@ -1829,14 +1994,14 @@ void Element::OnPropertyChange(const PropertyIdSet& changed_properties)
+ 		}
+ 		else if (top_right_bottom_left_changed)
+ 		{
+-			// Normally, the position properties only affect the position of the element and not the layout. Thus, these properties are not registered
+-			// as affecting layout. However, when absolutely positioned elements with both left & right, or top & bottom are set to definite values,
+-			// they affect the size of the element and thereby also the layout. This layout-dirtying condition needs to be registered manually.
++			// A single horizontal inset can constrain shrink-to-fit. Adding or removing an
++			// inset also changes auto margins, even when the width itself is definite.
+ 			using namespace Style;
+ 			const ComputedValues& computed = GetComputedValues();
+ 			const bool absolutely_positioned = (computed.position() == Position::Absolute || computed.position() == Position::Fixed);
+-			const bool sized_width =
+-				(computed.width().type == Width::Auto && computed.left().type != Left::Auto && computed.right().type != Right::Auto);
++			const bool sized_width = (changed_properties.Contains(PropertyId::Left) || changed_properties.Contains(PropertyId::Right)) &&
++				(computed.width_auto() || computed.width_keyword() == WidthKeyword::FitContent ||
++					computed.margin_left().type == Margin::Auto || computed.margin_right().type == Margin::Auto);
+ 			const bool sized_height =
+ 				(computed.height().type == Height::Auto && computed.top().type != Top::Auto && computed.bottom().type != Bottom::Auto);
+ 
 @@ -1884,16 +2049,23 @@ void Element::OnPropertyChange(const PropertyIdSet& changed_properties)
  		changed_properties.Contains(PropertyId::TransformOriginY) || changed_properties.Contains(PropertyId::TransformOriginZ);
  

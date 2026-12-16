@@ -955,14 +955,6 @@ ProjectedUiStyleSource project_ui_style_source(std::string_view style) {
     result.public_declarations = filter_private_ui_declarations(style, false);
     result.declares_pointer_events =
         !last_css_declaration(result.public_declarations, "pointer-events").empty();
-    const std::string declared_width =
-        js::string_lower(std::string(last_css_declaration(result.public_declarations, "width")));
-    if ((declared_width == "max-content" || declared_width == "fit-content") &&
-        result.private_declarations.find("--bbl-intrinsic-min-width") == std::string::npos) {
-        if (!result.private_declarations.empty() && result.private_declarations.back() != ';')
-            result.private_declarations += ';';
-        result.private_declarations += "--bbl-intrinsic-min-width:max-content;";
-    }
     return result;
 }
 
@@ -2124,7 +2116,7 @@ bool UiRmlRuntime::sync_transform_origins() {
     return changed;
 }
 
-void UiRmlRuntime::update_intrinsic_widths(bool force_remeasure) {
+void UiRmlRuntime::update_intrinsic_widths() {
     struct IntrinsicChild {
         Rml::Element* element = nullptr;
         std::string width;
@@ -2153,23 +2145,13 @@ void UiRmlRuntime::update_intrinsic_widths(bool force_remeasure) {
         if (is_display_none_in_tree(projected.element)) {
             continue;
         }
-        // Row-flex `max-content` containers keep their children's measured sizes
-        // across unrelated DOM updates; clearing and re-applying the same width
-        // would trigger two full-document RmlUi layout passes unnecessarily.
-        if (projected.intrinsic_min_width == "max-content" && !force_remeasure &&
-            !projected.intrinsic_dirty) {
-            continue;
-        }
-        projected.intrinsic_dirty = false;
         projected.intrinsic_width.set(*projected.element, Rml::PropertyId::Width, std::nullopt);
-        projected.intrinsic_width_value.clear();
         cleared_width = true;
     }
     any_intrinsic_dirty = false;
     if (cleared_width)
         context->Update();
 
-    bool max_content_applied = false;
     std::vector<IntrinsicParent> parents;
     for (const auto index : connected_indices) {
         ProjectedUiElement& projected = projected_elements[index];
@@ -2179,72 +2161,9 @@ void UiRmlRuntime::update_intrinsic_widths(bool force_remeasure) {
         if (is_display_none_in_tree(projected.element)) {
             continue;
         }
-        if (has_active_authored_width(*projected.element)) {
+        if (!projected.element->GetComputedValues().width_auto()) {
             continue;
         }
-        if (projected.intrinsic_min_width == "max-content") {
-            const Rml::Style::ComputedValues& parent_computed =
-                projected.element->GetComputedValues();
-            const Rml::Style::Display display = parent_computed.display();
-            const Rml::Style::FlexDirection direction = parent_computed.flex_direction();
-            if ((display == Rml::Style::Display::Flex ||
-                 display == Rml::Style::Display::InlineFlex) &&
-                (direction == Rml::Style::FlexDirection::Row ||
-                 direction == Rml::Style::FlexDirection::RowReverse)) {
-                float children_width = 0.0f;
-                std::size_t in_flow_count = 0;
-                for (const UiElementHandle child_handle : engine.ui_elements[index].children) {
-                    if (child_handle.value >= projected_elements.size() ||
-                        !handle_at(projected_elements, child_handle).element) {
-                        continue;
-                    }
-                    Rml::Element* child = handle_at(projected_elements, child_handle).element;
-                    const Rml::Style::ComputedValues& computed = child->GetComputedValues();
-                    if (computed.display() == Rml::Style::Display::None ||
-                        computed.position() == Rml::Style::Position::Absolute ||
-                        computed.position() == Rml::Style::Position::Fixed) {
-                        continue;
-                    }
-                    const Rml::Box& child_box = child->GetBox();
-                    children_width += child_box.GetSize(Rml::BoxArea::Border).x +
-                                      child_box.GetEdge(Rml::BoxArea::Margin, Rml::BoxEdge::Left) +
-                                      child_box.GetEdge(Rml::BoxArea::Margin, Rml::BoxEdge::Right);
-                    ++in_flow_count;
-                }
-                if (in_flow_count > 0) {
-                    const auto col_gap = parent_computed.column_gap();
-                    const float gap_px =
-                        col_gap.type == Rml::Style::LengthPercentage::Length ? col_gap.value : 0.0f;
-                    float total =
-                        children_width +
-                        static_cast<float>(in_flow_count > 1 ? in_flow_count - 1 : 0) * gap_px;
-                    if (parent_computed.box_sizing() == Rml::Style::BoxSizing::BorderBox) {
-                        const Rml::Box& parent_box = projected.element->GetBox();
-                        total += parent_box.GetEdge(Rml::BoxArea::Padding, Rml::BoxEdge::Left) +
-                                 parent_box.GetEdge(Rml::BoxArea::Padding, Rml::BoxEdge::Right) +
-                                 parent_box.GetEdge(Rml::BoxArea::Border, Rml::BoxEdge::Left) +
-                                 parent_box.GetEdge(Rml::BoxArea::Border, Rml::BoxEdge::Right);
-                    }
-                    const float ratio =
-                        Rml::ElementUtilities::GetDensityIndependentPixelRatio(projected.element);
-                    const double dp_width =
-                        std::ceil(static_cast<double>(ratio > 0.0f ? total / ratio : total));
-                    if (dp_width > 0.0) {
-                        const std::string width_text =
-                            detail::css_serialized_number(dp_width) + "dp";
-                        if (projected.intrinsic_width_value != width_text ||
-                            !projected.intrinsic_width.applied) {
-                            projected.intrinsic_width.set_string(*projected.element, "width",
-                                                                 width_text);
-                            projected.intrinsic_width_value = width_text;
-                            max_content_applied = true;
-                        }
-                    }
-                }
-            }
-            continue;
-        }
-
         IntrinsicParent parent{projected.element,
                                UiElementHandle{index, engine.ui_elements[index].generation},
                                projected.intrinsic_min_width,
@@ -2275,11 +2194,8 @@ void UiRmlRuntime::update_intrinsic_widths(bool force_remeasure) {
             parents.push_back(std::move(parent));
         }
     }
-    if (parents.empty()) {
-        if (max_content_applied)
-            context->Update();
+    if (parents.empty())
         return;
-    }
 
     // CSS max-content sizing treats percentage widths as auto when the
     // containing block is itself shrink-to-fit. RmlUi exposes no intrinsic

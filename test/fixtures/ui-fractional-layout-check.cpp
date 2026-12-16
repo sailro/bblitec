@@ -95,6 +95,88 @@ int main() {
             assert(width(shrunk) < 300.f && std::abs(width(shrunk) - width(shrunk_child)) < 1.f);
         }
     }
+    {
+        Engine engine;
+        const auto label = ui_create_element(engine, "div");
+        ui_set_attribute(engine, label, "style",
+                         "position:fixed;left:0;top:20px;box-sizing:border-box;width:max-content;"
+                         "max-width:420px;white-space:normal;overflow-wrap:break-word;"
+                         "padding:2px 6px;border:9px solid transparent;"
+                         "font-family:monospace;font-size:12px;line-height:16px;");
+        ui_append_to_root(engine, label);
+        pal::UiRmlRuntime runtime(engine, window, 640, 480);
+        const auto size = [&] {
+            pal::update_ui_rml_runtime(runtime, 640, 480);
+            return runtime.projected_elements.at(label.value)
+                .element->GetBox()
+                .GetSize(Rml::BoxArea::Border);
+        };
+        const auto text = "Letters make a long line with enough room to wrap";
+        ui_set_text(engine, label, text);
+        const auto full = size();
+        assert(full.x > 235 && full.x <= 420 && full.y == 38);
+        // Reuse a short label's position before placing the next one. Its maximum
+        // content width must be measurable even when the box extends off screen.
+        ui_set_text(engine, label, "Brief");
+        ui_set_style_property(engine, label, "left", "405px");
+        assert(size().x < 235);
+        ui_set_text(engine, label, text);
+        assert(size() == full);
+        ui_set_style_property(engine, label, "max-width", "210px");
+        assert(size().x == 210 && size().y > full.y);
+        ui_set_style_property(engine, label, "max-width", "420px");
+        for (const auto* width : {"fit-content", "auto"}) {
+            ui_set_style_property(engine, label, "width", width);
+            for (const auto* side : {"left", "right"}) {
+                ui_set_style_property(engine, label, side, "405px");
+                const auto narrow = size();
+                assert(narrow.x == 235 && narrow.y > full.y);
+                ui_set_style_property(engine, label, side, "60px");
+                assert(size() == full);
+                ui_set_style_property(engine, label, side, "405px");
+                assert(size() == narrow);
+                ui_set_style_property(engine, label, side, "auto");
+                assert(size() == full);
+            }
+        }
+    }
+    {
+        Engine engine;
+        const auto sheet = ui_create_element(engine, "style");
+        ui_add_class_style(engine, sheet, "row",
+                           "position:absolute;left:15px;right:36px;margin:0 auto;width:max-content;"
+                           "display:flex;flex-wrap:wrap;column-gap:13px;padding:0 6px;");
+        ui_append_child(engine, ui_document_root(engine, UiDocumentPart::Head), sheet);
+        const auto row = ui_create_element(engine, "div");
+        ui_set_attribute(engine, row, "class", "row");
+        ui_append_to_root(engine, row);
+        for (const char* width : {"124px", "175px"}) {
+            const auto item = ui_create_element(engine, "div");
+            ui_set_attribute(engine, item, "style",
+                             std::string("height:20px;flex-shrink:0;width:") + width);
+            ui_append_child(engine, row, item);
+        }
+        pal::UiRmlRuntime runtime(engine, window, 640, 480);
+        const auto check = [&](float x, float width, float height) {
+            pal::update_ui_rml_runtime(runtime, 640, 480);
+            auto* element = runtime.projected_elements.at(row.value).element;
+            assert(element->GetAbsoluteOffset(Rml::BoxArea::Border).x == x);
+            assert(element->GetBox().GetSize(Rml::BoxArea::Border) == Rml::Vector2f(width, height));
+        };
+        // Auto margins share the space left after intrinsic sizing and the width cap.
+        check(147.5f, 324, 20);
+        ui_set_style_property(engine, row, "max-width", "260px");
+        check(173.5f, 272, 40);
+        ui_set_style_property(engine, row, "right", "auto");
+        check(15, 272, 40);
+        ui_set_style_property(engine, row, "width", "220px");
+        check(15, 232, 40);
+        ui_set_style_property(engine, row, "right", "36px");
+        check(193.5f, 232, 40);
+        // When the row overflows, the start margin must not become negative.
+        ui_set_style_property(engine, row, "left", "400px");
+        check(400, 232, 40);
+    }
     SDL_DestroyWindow(window);
     SDL_Quit();
 }

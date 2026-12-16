@@ -912,8 +912,6 @@ struct ProjectedUiElement {
     UiElementHandle parent{};
     std::vector<UiElementHandle> child_order;
     std::string intrinsic_min_width;
-    std::string intrinsic_width_value;
-    bool intrinsic_dirty = false;
     std::optional<float> form_spacing;
     bool text_wrapped = false;
     bool markup_content_overridden = false;
@@ -1626,12 +1624,6 @@ struct UiRmlRuntime {
 
     void sync_tree();
 
-    /** A declared width other than auto, its CSS-wide keywords resolved (RmlUi patch 0066). */
-    static bool has_active_authored_width(Rml::Element& element) {
-        const Rml::Property* width = element.GetLocalProperty(Rml::PropertyId::Width);
-        return width && width->unit != Rml::Unit::KEYWORD;
-    }
-
     bool sync_container_queries();
 
     bool sync_hover_states(std::vector<std::uint32_t>* changed_indices = nullptr);
@@ -1692,7 +1684,7 @@ struct UiRmlRuntime {
     bool sync_outlines(bool styles_changed = true);
     bool sync_transform_origins();
 
-    void update_intrinsic_widths(bool force_remeasure = false);
+    void update_intrinsic_widths();
 
     /**
      * The visible engine canvases a GPU renderer presents beneath this frame:
@@ -1871,10 +1863,9 @@ struct UiRmlRuntime {
         for (std::size_t depth = 0;
              depth < engine.ui_elements.size() && cursor.value < projected_elements.size();
              ++depth) {
-            auto& proj = projected_elements[cursor.value];
-            if (!proj.intrinsic_min_width.empty()) {
-                proj.intrinsic_dirty = true;
+            if (!projected_elements[cursor.value].intrinsic_min_width.empty()) {
                 any_intrinsic_dirty = true;
+                return;
             }
             cursor = engine.ui_elements[cursor.value].parent;
             if (cursor.value == invalid_handle)

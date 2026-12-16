@@ -884,7 +884,7 @@ void update_ui_rml_runtime(UiRmlRuntime& runtime, std::uint32_t width, std::uint
         (tree_changed && !text_only && (!inline_only || runtime.inline_touched_intrinsic));
     cpu.split(cpu.sample.decorations, checkpoint);
     if (intrinsic_changed)
-        runtime.update_intrinsic_widths(viewport_changed || root_font_changed);
+        runtime.update_intrinsic_widths();
     cpu.split(cpu.sample.intrinsic, checkpoint);
     // Scrolling needs the settled layout; client rectangles then report the scrolled boxes.
     const bool scrolled = runtime.sync_scroll_requests();
