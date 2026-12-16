@@ -283,6 +283,8 @@ inline const Class abort_controller_class{"AbortController",
                                                    double offset = 0.0,
                                                    std::optional<double> length = std::nullopt) {
     const auto start = js::to_index(offset);
+    if (start)
+        bytes.require_attached();
     if (!start || *start > bytes.byte_length())
         throw js::NamedError("RangeError", "Start offset is outside the bounds of the buffer");
     std::size_t size = bytes.byte_length() - *start;

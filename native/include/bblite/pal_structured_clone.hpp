@@ -51,8 +51,14 @@ struct Transferable {
 using CloneId = std::uint32_t;
 struct CloneUndefined {};
 struct CloneNull {};
+struct CloneBigInt {
+    std::string decimal;
+};
 struct CloneArray {
+    // No node can have this id. A missing index differs from an own undefined.
+    static constexpr CloneId hole = std::numeric_limits<CloneId>::max();
     std::vector<CloneId> elements;
+    std::optional<CloneId> properties{};
 };
 struct CloneObject {
     std::vector<std::pair<std::string, CloneId>> properties;
@@ -72,10 +78,11 @@ struct CloneSet {
 struct CloneDate {
     double time;
 };
-/** A Blob: its type and its bytes (HTML's serializable Blob). */
+/** A Blob or File. Only a File carries a display name. */
 struct CloneBlob {
     std::string type;
     std::vector<std::uint8_t> bytes;
+    std::optional<std::string> name;
 };
 /** The class a buffer view is received as; a DataView has no element type. */
 enum class CloneViewKind : std::uint8_t {
@@ -97,9 +104,9 @@ struct CloneView {
     std::size_t byte_offset;
     std::size_t byte_length;
 };
-using CloneNode =
-    std::variant<CloneUndefined, CloneNull, bool, double, std::string, CloneArray, CloneObject,
-                 CloneBuffer, CloneTransfer, CloneMap, CloneSet, CloneDate, CloneView, CloneBlob>;
+using CloneNode = std::variant<CloneUndefined, CloneNull, bool, double, std::string, CloneArray,
+                               CloneObject, CloneBuffer, CloneTransfer, CloneMap, CloneSet,
+                               CloneDate, CloneView, CloneBlob, CloneBigInt>;
 
 /** Edges are indices: cycles neither share JS ownership nor form native leaks. */
 struct SerializedMessage {
@@ -146,6 +153,10 @@ public:
         return {id, true};
     }
 
+    /** A later getter may release the last source reference. Keep addresses
+     * used as identities live until serialization finishes, never across realms. */
+    void retain(std::shared_ptr<const void> identity) { retained_.push_back(std::move(identity)); }
+
     CloneId transferable(Transferable& value) const {
         const auto& objects = identities(CloneIdentitySpace::object);
         const auto found = objects.find(&value);
@@ -157,6 +168,10 @@ public:
     SerializedMessage finish(CloneId root) && {
         if (root >= nodes_.size())
             throw DataCloneError("Message has no root.");
+        // A getter can detach a listed buffer during serialization. Recheck
+        // the list before committing any transfer, including an earlier buffer.
+        for (auto* value : transfer_list_)
+            static_cast<void>(value->transfer_identity());
         SerializedMessage result{root, std::move(nodes_), {}};
         result.transfers.reserve(transfer_list_.size());
         // Serialization must finish before transfer side effects begin. The
@@ -183,6 +198,7 @@ private:
     std::vector<CloneNode> nodes_;
     std::array<Identities, static_cast<std::size_t>(CloneIdentitySpace::view) + 1> identities_;
     std::vector<Transferable*> transfer_list_;
+    std::vector<std::shared_ptr<const void>> retained_;
 };
 
 /** Temporary decode memoization lives and is destroyed on the receiving realm. */
@@ -251,15 +267,29 @@ public:
         const auto found = decoded_.find(id);
         if (found == decoded_.end())
             return nullptr;
-        const auto* value = std::any_cast<T>(&found->second);
+        const auto* value = std::any_cast<T>(&found->second.native);
         if (!value)
             throw DataCloneError("Incompatible receiving types for one message identity.");
         return value;
     }
     template <typename T> void remember(CloneId id, T value) {
         node(id);
-        if (!decoded_.emplace(id, std::move(value)).second)
+        if (!decoded_.emplace(id, Decoded{std::move(value), {}}).second)
             throw DataCloneError("Message identity was decoded twice.");
+    }
+    /** Views and their buffer can be read both as native storage and as
+     * program objects. Keep the wrapper alongside the native identity. */
+    template <typename Wrap> auto wrapped(CloneId id, Wrap wrap) {
+        const auto found = decoded_.find(id);
+        if (found != decoded_.end() && found->second.wrapper.has_value()) {
+            const auto* known = std::any_cast<decltype(wrap())>(&found->second.wrapper);
+            if (!known)
+                throw DataCloneError("Incompatible wrappers for one message identity.");
+            return *known;
+        }
+        auto value = wrap();
+        decoded_.at(id).wrapper = value;
+        return value;
     }
     std::unique_ptr<TransferredResource> take_transfer(CloneId id) {
         const auto index = get<CloneTransfer>(id).index;
@@ -272,7 +302,11 @@ private:
     SerializedMessage message_;
     mutable std::unordered_map<CloneId, std::unordered_map<std::string_view, CloneId>>
         property_indices_;
-    std::unordered_map<CloneId, std::any> decoded_;
+    struct Decoded {
+        std::any native;
+        std::any wrapper;
+    };
+    std::unordered_map<CloneId, Decoded> decoded_;
 };
 
 } // namespace bbl::pal

@@ -199,6 +199,29 @@ template <typename F> [[nodiscard]] Finally<std::decay_t<F>> finally(F&& action)
     return Finally<std::decay_t<F>>(std::forward<F>(action));
 }
 
+namespace detail {
+/** The detachment bit lives as long as the vector, including a zero-length
+ * one. The aliasing shared_ptr retains both in the same allocation. */
+template <class Storage> struct BufferOwner {
+    Storage storage;
+    bool detached = false;
+};
+template <class T, class... Args>
+std::shared_ptr<std::vector<T>> buffer_storage(bool*& detached, Args&&... args) {
+    auto owner =
+        std::make_shared<BufferOwner<std::vector<T>>>(std::vector<T>(std::forward<Args>(args)...));
+    detached = &owner->detached;
+    return {owner, &owner->storage};
+}
+template <class T>
+std::shared_ptr<std::vector<T>> retain_storage(bool*& detached,
+                                               std::shared_ptr<std::vector<T>> values) {
+    auto owner = std::make_shared<BufferOwner<std::shared_ptr<std::vector<T>>>>(std::move(values));
+    detached = &owner->detached;
+    return {owner, owner->storage.get()};
+}
+} // namespace detail
+
 /**
  * JavaScript ArrayBuffer storage for scene-owned binary data.
  *
@@ -208,11 +231,11 @@ template <typename F> [[nodiscard]] Finally<std::decay_t<F>> finally(F&& action)
  */
 class ArrayBuffer {
 public:
-    ArrayBuffer() : bytes_(std::make_shared<std::vector<std::uint8_t>>()) {}
+    ArrayBuffer() : bytes_(detail::buffer_storage<std::uint8_t>(detached_)) {}
     explicit ArrayBuffer(std::vector<std::uint8_t> bytes)
-        : bytes_(std::make_shared<std::vector<std::uint8_t>>(std::move(bytes))) {}
+        : bytes_(detail::buffer_storage<std::uint8_t>(detached_, std::move(bytes))) {}
     explicit ArrayBuffer(std::shared_ptr<std::vector<std::uint8_t>> bytes)
-        : bytes_(std::move(bytes)) {}
+        : bytes_(detail::retain_storage(detached_, std::move(bytes))) {}
     /** A SharedArrayBuffer: bytes no agent but this realm's reaches. */
     [[nodiscard]] static ArrayBuffer shared_bytes(std::vector<std::uint8_t> bytes) {
         ArrayBuffer buffer(std::move(bytes));
@@ -225,12 +248,7 @@ public:
     template <typename T>
         requires std::is_trivially_copyable_v<T>
     explicit ArrayBuffer(const std::shared_ptr<std::vector<T>>& values)
-        : external_owner_(values), external_data_(reinterpret_cast<std::uint8_t*>(values->data())),
-          external_length_(values->size() * sizeof(T)),
-          clear_owner_([](void* owner) { static_cast<std::vector<T>*>(owner)->clear(); }),
-          owner_length_([](const void* owner) {
-              return static_cast<const std::vector<T>*>(owner)->size() * sizeof(T);
-          }) {}
+        : ArrayBuffer(values, nullptr) {}
     template <typename T>
         requires std::is_trivially_copyable_v<T>
     explicit ArrayBuffer(std::vector<T>& values)
@@ -267,6 +285,12 @@ public:
     [[nodiscard]] bool retains_storage() const { return bytes_ || external_owner_; }
     /** Whether the buffer is a SharedArrayBuffer rather than an ArrayBuffer. */
     [[nodiscard]] bool shared() const { return shared_; }
+    /** Detachment is shared by aliases and differs from an attached, empty buffer. */
+    [[nodiscard]] bool detached() const { return retains_storage() && *detached_; }
+    void require_attached() const {
+        if (detached())
+            throw NamedError("TypeError", "The ArrayBuffer is detached.");
+    }
     /** Whether a transfer can detach this buffer: it owns its storage or shares a typed array's. */
     [[nodiscard]] bool detachable() const { return !shared_ && (bytes_ || clear_owner_); }
     /**
@@ -275,6 +299,7 @@ public:
      * address a view holds never dangles.
      */
     [[nodiscard]] std::vector<std::uint8_t> detach() {
+        require_attached();
         if (!detachable())
             throw std::logic_error("This ArrayBuffer cannot be detached.");
         std::vector<std::uint8_t> bytes(data(), data() + byte_length());
@@ -282,6 +307,7 @@ public:
             bytes_->clear();
         else
             clear_owner_(external_owner_.get());
+        *detached_ = true;
         return bytes;
     }
     [[nodiscard]] const void* identity() const {
@@ -295,6 +321,21 @@ public:
     }
 
 private:
+    template <typename T>
+        requires std::is_trivially_copyable_v<T>
+    ArrayBuffer(const std::shared_ptr<std::vector<T>>& values, bool* detached)
+        : detached_(detached),
+          external_owner_(detached ? values : detail::retain_storage(detached_, values)),
+          external_data_(reinterpret_cast<std::uint8_t*>(values->data())),
+          external_length_(values->size() * sizeof(T)),
+          clear_owner_([](void* owner) { static_cast<std::vector<T>*>(owner)->clear(); }),
+          owner_length_([](const void* owner) {
+              return static_cast<const std::vector<T>*>(owner)->size() * sizeof(T);
+          }) {}
+    ArrayBuffer(const std::shared_ptr<std::vector<std::uint8_t>>& values, bool* detached)
+        : detached_(detached), bytes_(values) {}
+    // Points into the allocation retained by bytes_ or external_owner_.
+    bool* detached_ = nullptr;
     std::shared_ptr<std::vector<std::uint8_t>> bytes_;
     std::shared_ptr<void> external_owner_;
     std::uint8_t* external_data_ = nullptr;
@@ -303,6 +344,7 @@ private:
     void (*clear_owner_)(void*) = nullptr;
     std::size_t (*owner_length_)(const void*) = nullptr;
     bool shared_ = false;
+    template <typename T> friend class TypedArray;
 };
 
 /** ToIndex: NaN reads 0 and a fraction truncates; a negative or unsafe value is no index. */
@@ -332,18 +374,19 @@ public:
     using iterator = typename std::vector<T>::iterator;
     using const_iterator = typename std::vector<T>::const_iterator;
 
-    TypedArray() : values_(std::make_shared<std::vector<T>>()) {}
-    explicit TypedArray(std::size_t count) : values_(std::make_shared<std::vector<T>>(count)) {}
+    TypedArray() : values_(detail::buffer_storage<T>(detached_)) {}
+    explicit TypedArray(std::size_t count) : values_(detail::buffer_storage<T>(detached_, count)) {}
     TypedArray(std::size_t count, const T& value)
-        : values_(std::make_shared<std::vector<T>>(count, value)) {}
+        : values_(detail::buffer_storage<T>(detached_, count, value)) {}
     TypedArray(std::initializer_list<T> values)
-        : values_(std::make_shared<std::vector<T>>(values)) {}
+        : values_(detail::buffer_storage<T>(detached_, values)) {}
     TypedArray(std::vector<T> values)
-        : values_(std::make_shared<std::vector<T>>(std::move(values))) {}
-    explicit TypedArray(std::shared_ptr<std::vector<T>> values) : values_(std::move(values)) {}
+        : values_(detail::buffer_storage<T>(detached_, std::move(values))) {}
+    explicit TypedArray(std::shared_ptr<std::vector<T>> values)
+        : values_(detail::retain_storage(detached_, std::move(values))) {}
     template <typename Iterator>
     TypedArray(Iterator first, Iterator last)
-        : values_(std::make_shared<std::vector<T>>(first, last)) {}
+        : values_(detail::buffer_storage<T>(detached_, first, last)) {}
     explicit TypedArray(const ArrayBuffer& buffer, double byte_offset = 0.0,
                         std::optional<double> length = std::nullopt) {
         if (!buffer.retains_storage()) {
@@ -351,6 +394,7 @@ public:
                 "Numeric TypedArray views require retained ArrayBuffer storage.");
         }
         const std::size_t offset = buffer_view_index(byte_offset);
+        buffer.require_attached();
         const std::optional<std::size_t> count =
             length ? std::optional<std::size_t>{buffer_view_index(*length)} : std::nullopt;
         if (offset % sizeof(T) != 0 || offset > buffer.byte_length()) {
@@ -374,9 +418,13 @@ public:
     }
     [[nodiscard]] bool empty() const { return size() == 0; }
     [[nodiscard]] ArrayBuffer buffer() const {
-        return view_ ? view_->buffer : ArrayBuffer(values_);
+        if (view_)
+            return view_->buffer;
+        return ArrayBuffer(values_, detached_);
     }
-    [[nodiscard]] std::size_t byte_offset() const { return view_ ? view_->offset : 0; }
+    [[nodiscard]] std::size_t byte_offset() const {
+        return view_ && !view_->buffer.detached() ? view_->offset : 0;
+    }
     [[nodiscard]] std::size_t byte_length() const { return size() * sizeof(T); }
     /** Whether the elements live in owned contiguous storage rather than a buffer view. */
     [[nodiscard]] bool owns_elements() const { return !view_; }
@@ -475,6 +523,7 @@ private:
             throw std::runtime_error("TypedArray view write exceeds its length.");
         std::memcpy(view_->buffer.data() + view_->offset + index * sizeof(T), &value, sizeof(T));
     }
+    bool* detached_ = nullptr; // owned together with values_
     std::shared_ptr<std::vector<T>> values_;
     std::shared_ptr<BufferView> view_;
 };
@@ -1121,15 +1170,19 @@ public:
           length_(byte_length == std::numeric_limits<std::size_t>::max()
                       ? buffer.byte_length() - byte_offset
                       : byte_length) {
+        buffer_.require_attached();
         if (offset_ > buffer.byte_length() || length_ > buffer.byte_length() - offset_) {
             throw std::runtime_error("DataView exceeds ArrayBuffer.");
         }
     }
 
     [[nodiscard]] ArrayBuffer buffer() const { return buffer_; }
-    [[nodiscard]] std::size_t byte_offset() const { return offset_; }
-    /** A view of a detached buffer is out of bounds and reads empty. */
+    [[nodiscard]] std::size_t byte_offset() const {
+        buffer_.require_attached();
+        return offset_;
+    }
     [[nodiscard]] std::size_t byte_length() const {
+        buffer_.require_attached();
         return offset_ + length_ > buffer_.byte_length() ? 0 : length_;
     }
     [[nodiscard]] const void* identity() const { return identity_.get(); }
@@ -5507,6 +5560,7 @@ template <typename Values> inline Values typed_array_reverse(Values values) {
 /** `ArrayBuffer`/`SharedArrayBuffer.prototype.slice`: a new buffer of the same class holding a copy of the relative byte range. */
 [[nodiscard]] inline ArrayBuffer array_buffer_slice(const ArrayBuffer& buffer, double begin_value,
                                                     double end_value) {
+    buffer.require_attached();
     const auto [begin, end] = relative_slice_bounds(buffer.byte_length(), begin_value, end_value);
     std::vector<std::uint8_t> bytes(buffer.data() + begin, buffer.data() + end);
     if (buffer.shared())

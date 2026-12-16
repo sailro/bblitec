@@ -1,6 +1,7 @@
 #include "pal_ui_rml.cpp"
 #include "pal_platform_events.hpp"
 #include "window-frame-clock-fixture.hpp"
+#include <bblite/ir_web_files.hpp>
 #include <cassert>
 #include <filesystem>
 
@@ -139,6 +140,13 @@ int main() {
                             assert(selected.get() &&
                                    std::string(selected.get()->bytes.begin(),
                                                selected.get()->bytes.end()) == "{\"parts\":[]}");
+                            const auto files = ir::input_files_value(document_engine, input);
+                            const auto file = ir::element(files, 0.0);
+                            const auto name = ir::get(file, "name");
+                            assert(ir::unbox<std::string>(name) == "selected.json");
+                            assert(ir::get(file, "size") == ir::Value(12.0));
+                            assert(ir::instance_of(file, ir::file_class));
+                            assert(ir::instance_of(file, ir::blob_class));
                             if (++*changes == 3) {
                                 done = true;
                                 realm.close();

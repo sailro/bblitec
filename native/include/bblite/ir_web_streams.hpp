@@ -26,6 +26,7 @@ namespace detail {
 [[nodiscard]] inline Value blob_stream_method(const Value& self, Array<Value> arguments);
 [[nodiscard]] inline Value blob_size(const Value& self, Array<Value> arguments);
 [[nodiscard]] inline Value blob_type(const Value& self, Array<Value> arguments);
+[[nodiscard]] inline Value file_name(const Value& self, Array<Value> arguments);
 [[nodiscard]] inline Value stream_pipe_through_method(const Value& self, Array<Value> arguments);
 [[nodiscard]] inline Value stream_locked(const Value& self, Array<Value> arguments);
 [[nodiscard]] inline Value construct_response(Array<Value> arguments);
@@ -127,6 +128,14 @@ inline const Class blob_class{
     {{"size", &detail::blob_size, nullptr}, {"type", &detail::blob_type, nullptr}},
     &detail::construct_blob,
     {}};
+inline const Class file_class{"File",  &blob_class, {}, {{"name", &detail::file_name, nullptr}},
+                              nullptr, {}};
+
+[[nodiscard]] inline Value blob_value(js::Blob blob) {
+    const auto& cls = blob.name() ? file_class : blob_class;
+    return detail::make_builtin(cls, HostObject(std::move(blob)));
+}
+
 inline const Class readable_stream_class{"ReadableStream",
                                          nullptr,
                                          {{"pipeThrough", &detail::stream_pipe_through_method},
@@ -204,7 +213,7 @@ inline const Class response_class{"Response",
             type = to_string(given);
     }
     const std::vector<std::string> whole{std::move(bytes)};
-    return detail::make_builtin(blob_class, HostObject(js::Blob::from_parts(whole, type)));
+    return blob_value(js::Blob::from_parts(whole, type));
 }
 
 /** `blob.stream()`: its bytes as one chunk, then the stream's end. */
@@ -491,6 +500,13 @@ inline Value blob_size(const Value& self, Array<Value>) {
 inline Value blob_type(const Value& self, Array<Value>) {
     return Value(host_of<js::Blob>(self, "Blob.prototype.type").type());
 }
+inline Value file_name(const Value& self, Array<Value>) {
+    const auto& name = host_of<js::Blob>(self, "File.prototype.name").name();
+    if (!name)
+        throw js::NamedError("TypeError",
+                             "File.prototype.name called on an incompatible receiver.");
+    return Value(*name);
+}
 inline Value stream_pipe_through_method(const Value& self, Array<Value> arguments) {
     return stream_pipe_through(self, argument(arguments, 0));
 }
@@ -579,8 +595,7 @@ inline Value response_ok(const Value& self, Array<Value>) {
 
 /** Wraps raw bytes as a JS `Blob` (`exportSceneAsGlb`). */
 [[nodiscard]] inline Value make_blob_bytes(std::vector<std::uint8_t> bytes, std::string type) {
-    return detail::make_builtin(
-        blob_class, HostObject(js::Blob::from_bytes(std::move(bytes), std::move(type))));
+    return blob_value(js::Blob::from_bytes(std::move(bytes), std::move(type)));
 }
 
 /** Extracts raw GLB/glTF bytes from a JS `Blob`, `ArrayBuffer`, or typed array view. */
