@@ -210,6 +210,27 @@ int main() try {
         static_cast<void>(ui_remove_style_property(engine, warning, "display"));
         update();
         assert(rawWarning->GetProperty("display")->ToString() == "none");
+
+        // A structural edit in another root must not hide an inline style change
+        // from the post-layout decorator pass.
+        const auto image = ui_create_element(engine, "div");
+        const auto scaled = ui_create_element(engine, "div");
+        ui_append_to_root(engine, image);
+        ui_append_to_root(engine, scaled);
+        update();
+        ui_set_attribute(engine, image, "style", "bbl-background-image:linear-gradient(red,blue);");
+        ui_set_style_property(engine, scaled, "scale", "0.75");
+        ui_append_child(engine, parent, ui_create_element(engine, "span"));
+        update();
+        assert(raw(image)->GetProperty("decorator")->ToString().find("linear-gradient") !=
+               std::string::npos);
+        assert(raw(scaled)->GetProperty<Rml::TransformPtr>("transform"));
+        ui_remove_attribute(engine, image, "style");
+        ui_set_style_property(engine, scaled, "scale", "1");
+        ui_set_attribute(engine, parent, "class", "changed");
+        update();
+        assert(!raw(image)->GetLocalProperty("decorator"));
+        assert(!raw(scaled)->GetProperty<Rml::TransformPtr>("transform"));
     }
     SDL_DestroyWindow(window);
     SDL_Quit();

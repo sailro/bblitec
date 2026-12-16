@@ -921,9 +921,12 @@ bool UiRmlRuntime::update_element(UiElementHandle handle, bool force_style_reche
     projected.attributes = record.attributes;
     sync_parameterized_keyframe_attrs(raw, record);
 
-    if (resolved_style_changed || projected.style_properties != record.style_properties ||
-        projected.style_property_order != record.style_property_order) {
+    if (resolved_style_changed || style_props_changed) {
         replay_style_properties(projected, record, raw, resolved_style_changed);
+        // A concurrent tree edit can localize the post-layout passes to other roots.
+        // Include inline changes even when they do not affect selector matching.
+        if (!selector_changed && !force_style_recheck)
+            dirty_selector_handles.push_back(handle);
     }
     record_animation_property_change(handle, projected, record);
     projected.style_properties = record.style_properties;
