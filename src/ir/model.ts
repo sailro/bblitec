@@ -1009,15 +1009,13 @@ export function recordLocalInitializer(
 
 /** A local id no function of the program uses yet. */
 export function freshLocalId(program: IrProgram): number {
-    return (
-        Math.max(
-            0,
-            ...program.functions.flatMap((fn) => [
-                ...fn.locals.map((local) => local.id),
-                ...fn.parameters.map((parameter) => parameter.local.id),
-            ]),
-        ) + 1
-    );
+    let highest = 0;
+    for (const fn of program.functions) {
+        for (const local of fn.locals) highest = Math.max(highest, local.id);
+        for (const parameter of fn.parameters)
+            highest = Math.max(highest, parameter.local.id);
+    }
+    return highest + 1;
 }
 
 /** Whether `expression` (through views) is a `null` or `undefined` constant. */

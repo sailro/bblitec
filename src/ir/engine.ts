@@ -1346,6 +1346,20 @@ export function literalRead(
     return index < 0 ? undefined : literal.fields[index];
 }
 
+/** Record a call and, for case splitting, the function whose body or default contains it. */
+function recordCallSite<T extends IrFunction | IrLocal>(
+    calls: Map<T, IrExpression[]>,
+    target: T,
+    expression: IrExpression,
+    caller: IrFunction,
+    owners?: Map<IrExpression, IrFunction>,
+): void {
+    const list = calls.get(target);
+    if (list) list.push(expression);
+    else calls.set(target, [expression]);
+    owners?.set(expression, caller);
+}
+
 /**
  * The functions a local never reassigned is declared with, every read of
  * the local a call of it (`const plane = (...) => ...; plane(a);`): their
@@ -1353,6 +1367,7 @@ export function literalRead(
  */
 export function localCalledFunctions(
     program: IrProgram,
+    owners?: Map<IrExpression, IrFunction>,
 ): Map<IrFunction, IrExpression[]> {
     const reads = new Map<IrLocal, number>();
     const calls = new Map<IrLocal, IrExpression[]>();
@@ -1372,10 +1387,7 @@ export function localCalledFunctions(
                         ? unview(expression.callee.value)
                         : undefined;
                 if (callee?.kind === "local")
-                    calls.set(callee.local, [
-                        ...(calls.get(callee.local) ?? []),
-                        expression,
-                    ]);
+                    recordCallSite(calls, callee.local, expression, fn, owners);
             },
             (statement) => {
                 const initializer =
@@ -1408,6 +1420,7 @@ export function localCalledFunctions(
  */
 export function directCalls(
     program: IrProgram,
+    owners?: Map<IrExpression, IrFunction>,
 ): Map<IrFunction, IrExpression[]> {
     const calls = new Map<IrFunction, IrExpression[]>();
     const closures: (IrExpression & { kind: "closure" })[] = [];
@@ -1444,9 +1457,13 @@ export function directCalls(
                     expression.kind === "call" &&
                     expression.callee.kind === "function"
                 ) {
-                    const list = calls.get(expression.callee.function) ?? [];
-                    list.push(expression);
-                    calls.set(expression.callee.function, list);
+                    recordCallSite(
+                        calls,
+                        expression.callee.function,
+                        expression,
+                        fn,
+                        owners,
+                    );
                 }
             },
             (statement) => {

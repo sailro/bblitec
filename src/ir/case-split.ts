@@ -77,6 +77,7 @@ import type { ShaderStage } from "../shader-ir.js";
 import {
     freshLocalId,
     frozenArgument,
+    type IrArgument,
     type IrBlock,
     type IrExpression,
     type IrFunction,
@@ -364,28 +365,29 @@ interface ForwardedCallSiteInfo {
     readonly calls: readonly (IrExpression & { kind: "call" })[];
 }
 
+/** Rebuild sites and owners together after replacing call expressions. */
+function indexSplitCalls(
+    program: IrProgram,
+    owners: Map<IrExpression, IrFunction>,
+): Map<IrFunction, IrExpression[]> {
+    owners.clear();
+    const sites = directCalls(program, owners);
+    for (const [fn, calls] of localCalledFunctions(program, owners))
+        sites.set(fn, calls);
+    return sites;
+}
+
 function splitCallSites(
     program: IrProgram,
     checker: ts.TypeChecker,
     mode: "direct" | "forwarding" = "direct",
 ): Map<IrFunction, ForwardedCallSiteInfo> {
     const info = new Map<IrFunction, ForwardedCallSiteInfo>();
-    let sites = new Map([
-        ...directCalls(program),
-        ...localCalledFunctions(program),
-    ]);
+    const callOwners = new Map<IrExpression, IrFunction>();
+    let sites = indexSplitCalls(program, callOwners);
     const candidates = [...sites.keys()];
     const taken = takenAsMaterial(program);
     let next = freshLocalId(program);
-    const callOwners = new Map<IrExpression, IrFunction>();
-    const indexCallOwners = () => {
-        callOwners.clear();
-        for (const fn of program.functions)
-            walker((expression) => {
-                if (expression.kind === "call") callOwners.set(expression, fn);
-            }).block(fn.body);
-    };
-    indexCallOwners();
     for (const fn of candidates) {
         const calls = sites.get(fn);
         if (!calls) continue;
@@ -459,40 +461,8 @@ function splitCallSites(
                 outcomes: calls.map((_, index) => index),
             },
         ]);
-        // Each call passes its index, after an undefined for each
-        // parameter it leaves out.
-        const index = new Map(calls.map((call, at) => [call, at]));
         const parameters = fn.parameters.map((each) => each.local);
-        rewriteCallSiteOwners(program, calls, callOwners, (expression) => {
-            const at = index.get(expression);
-            if (at === undefined || expression.kind !== "call")
-                return undefined;
-            const omitted = fn.parameters.length - expression.arguments.length;
-            return {
-                ...expression,
-                arguments: [
-                    ...expression.arguments,
-                    ...Array.from({ length: omitted }, () => ({
-                        spread: false,
-                        value: {
-                            kind: "constant" as const,
-                            value: undefined,
-                            node: expression.node,
-                            type: checker.getUndefinedType(),
-                        },
-                    })),
-                    {
-                        spread: false,
-                        value: {
-                            kind: "constant",
-                            value: at,
-                            node: expression.node,
-                            type: number,
-                        },
-                    },
-                ],
-            };
-        });
+        appendCallSiteArguments(fn, calls, callOwners, checker);
         fn.parameters.push({ local: site, rest: false });
         if (forwardsOptions) {
             info.set(fn, {
@@ -546,11 +516,7 @@ function splitCallSites(
             callSiteSelections.add(selected);
             return selected;
         });
-        sites = new Map([
-            ...directCalls(program),
-            ...localCalledFunctions(program),
-        ]);
-        indexCallOwners();
+        sites = indexSplitCalls(program, callOwners);
     }
     return info;
 }
@@ -3521,25 +3487,62 @@ function callSiteBounds(
     });
 }
 
-/** Rewrites only the caller functions that contain at least one expression in `calls`. */
-function rewriteCallSiteOwners(
-    program: IrProgram,
+/** Append selectors after the original parameters, padding omitted arguments. */
+function appendCallSiteArguments(
+    fn: IrFunction,
     calls: readonly IrExpression[],
-    callOwners: ReadonlyMap<IrExpression, IrFunction> | undefined,
-    rewrite: (
-        expression: IrExpression,
+    callOwners: ReadonlyMap<IrExpression, IrFunction>,
+    checker: ts.TypeChecker,
+    lifted?: (
+        expression: IrExpression & { kind: "call" },
         caller: IrFunction,
-    ) => IrExpression | undefined,
+        at: number,
+    ) => readonly IrArgument[],
 ): void {
     const owners = new Set<IrFunction>();
-    if (callOwners) {
-        for (const call of calls) {
-            const owner = callOwners.get(call);
-            if (owner) owners.add(owner);
-        }
+    const index = new Map<IrExpression, number>();
+    for (const [at, call] of calls.entries()) {
+        const owner = callOwners.get(call);
+        if (!owner) throw new Error("Missing owner of a split call site.");
+        owners.add(owner);
+        index.set(call, at);
     }
-    for (const caller of owners.size > 0 ? owners : program.functions)
-        rewriteFunction(caller, (expression) => rewrite(expression, caller));
+    for (const caller of owners) {
+        const replace = (
+            expression: IrExpression,
+        ): IrExpression | undefined => {
+            if (expression.kind !== "call") return undefined;
+            const at = index.get(expression);
+            if (at === undefined) return undefined;
+            const args = [...expression.arguments];
+            while (args.length < fn.parameters.length)
+                args.push({
+                    spread: false,
+                    value: {
+                        kind: "constant",
+                        value: undefined,
+                        node: expression.node,
+                        type: checker.getUndefinedType(),
+                    },
+                });
+            if (lifted) args.push(...lifted(expression, caller, at));
+            else
+                args.push({
+                    spread: false,
+                    value: {
+                        kind: "constant",
+                        value: at,
+                        node: expression.node,
+                        type: checker.getNumberType(),
+                    },
+                });
+            // A replacement normally ends the walk. Its fresh root is not
+            // indexed, but an argument can call this same helper again.
+            return nested.expression({ ...expression, arguments: args });
+        };
+        const nested = rewriter(replace);
+        rewriteFunction(caller, replace);
+    }
 }
 
 /** Property paths (depth 1-2) read on `param` inside `callee.body` (and 1-hop pure sub-helpers). */
@@ -5020,12 +5023,7 @@ function specializeFactoryCallers(
     let nextId = freshLocalId(program);
     const numberType = checker.getNumberType();
     const callOwners = new Map<IrExpression, IrFunction>();
-    for (const caller of program.functions)
-        walker((expression) => {
-            if (expression.kind === "call") callOwners.set(expression, caller);
-        }).block(caller.body);
-
-    for (const [fn, calls] of localCalledFunctions(program)) {
+    for (const [fn, calls] of localCalledFunctions(program, callOwners)) {
         if (
             fn.async ||
             fn.generator ||
@@ -5127,38 +5125,7 @@ function specializeFactoryCallers(
             replacements.set(fCall, selection(fCall, arms, creations, checker));
         }
 
-        const index = new Map(calls.map((c, i) => [c, i]));
-        const origParamCount = fn.parameters.length;
-        rewriteCallSiteOwners(program, calls, callOwners, (expression) => {
-            const at = index.get(expression);
-            if (at === undefined || expression.kind !== "call")
-                return undefined;
-            const omitted = origParamCount - expression.arguments.length;
-            return {
-                ...expression,
-                arguments: [
-                    ...expression.arguments,
-                    ...Array.from({ length: omitted }, () => ({
-                        spread: false as const,
-                        value: {
-                            kind: "constant" as const,
-                            value: undefined,
-                            node: expression.node,
-                            type: checker.getUndefinedType(),
-                        },
-                    })),
-                    {
-                        spread: false as const,
-                        value: {
-                            kind: "constant" as const,
-                            value: at,
-                            node: expression.node,
-                            type: numberType,
-                        },
-                    },
-                ],
-            };
-        });
+        appendCallSiteArguments(fn, calls, callOwners, checker);
         fn.parameters.push({ local: realSiteParam, rest: false });
         rewriteFunction(fn, (expression) => replacements.get(expression));
     }
@@ -5184,20 +5151,8 @@ function splitCreationsByCallSites(
 
     for (let pass = 0; pass < 2; pass++) {
         let changed = false;
-        let sites = new Map([
-            ...directCalls(program),
-            ...localCalledFunctions(program),
-        ]);
         const callOwners = new Map<IrExpression, IrFunction>();
-        const refreshCallOwners = () => {
-            callOwners.clear();
-            for (const caller of program.functions)
-                walker((expression) => {
-                    if (expression.kind === "call")
-                        callOwners.set(expression, caller);
-                }).block(caller.body);
-        };
-        refreshCallOwners();
+        let sites = indexSplitCalls(program, callOwners);
         const candidates = [...sites.keys()];
         for (const fn of candidates) {
             const calls = sites.get(fn);
@@ -6095,22 +6050,13 @@ function splitCreationsByCallSites(
                     return result;
                 };
 
-                const index = new Map(calls.map((call, at) => [call, at]));
-                const origParamCount = fn.parameters.length;
-                rewriteCallSiteOwners(
-                    program,
+                appendCallSiteArguments(
+                    fn,
                     calls,
                     callOwners,
-                    (expression, caller) => {
-                        const at = index.get(expression);
-                        if (at === undefined || expression.kind !== "call")
-                            return undefined;
-                        const omitted =
-                            origParamCount - expression.arguments.length;
-                        const extraArgs: {
-                            readonly spread: false;
-                            readonly value: IrExpression;
-                        }[] = [];
+                    checker,
+                    (expression, caller, at) => {
+                        const extraArgs: IrArgument[] = [];
                         const dispatch = siteDispatches.get(at);
                         if (realSiteParam) {
                             const siteArg: IrExpression = dispatch
@@ -6171,22 +6117,7 @@ function splitCreationsByCallSites(
                                 }
                             }).expression(extra.value);
                         }
-                        return {
-                            ...expression,
-                            arguments: [
-                                ...expression.arguments,
-                                ...Array.from({ length: omitted }, () => ({
-                                    spread: false,
-                                    value: {
-                                        kind: "constant" as const,
-                                        value: undefined,
-                                        node: expression.node,
-                                        type: checker.getUndefinedType(),
-                                    },
-                                })),
-                                ...extraArgs,
-                            ],
-                        };
+                        return extraArgs;
                     },
                 );
                 if (realSiteParam)
@@ -6299,11 +6230,7 @@ function splitCreationsByCallSites(
                     );
                 });
             }
-            sites = new Map([
-                ...directCalls(program),
-                ...localCalledFunctions(program),
-            ]);
-            refreshCallOwners();
+            sites = indexSplitCalls(program, callOwners);
         }
         if (!changed) break;
     }
