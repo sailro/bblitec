@@ -412,6 +412,11 @@ public:
         inbox_->animation_requested_ = true;
         return id;
     }
+    /** A layout read can precede the callbacks or occur inside the last one. */
+    bool awaiting_rendering_update() const {
+        require_owner();
+        return !animation_callbacks_.empty() || inbox_->animation_active_serial_ != 0;
+    }
     void cancel_animation_frame(AnimationFrameId id) {
         require_owner();
         animation_callbacks_.erase(id);

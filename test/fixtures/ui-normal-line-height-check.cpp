@@ -49,6 +49,10 @@ int main() {
         update();
         assert(element(parent)->GetLineHeight() == 24);
         assert(element(child)->GetLineHeight() == 20);
+        ui_set_style_property(engine, parent, "line-height", "200%");
+        update();
+        assert(element(parent)->GetLineHeight() == 24);
+        assert(element(child)->GetLineHeight() == 24);
         ui_set_style_property(engine, parent, "line-height", "30px");
         update();
         assert(element(parent)->GetLineHeight() == 30);

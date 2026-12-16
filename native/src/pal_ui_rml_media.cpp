@@ -1,8 +1,11 @@
+#include <bblite/features/has_browser_file.hpp>
 #include <bblite/features/has_image_decoder.hpp>
 #include <bblite/features/workers.hpp>
 #include <bblite/js_search_params.hpp>
 #include <bblite/pal_packaged_responses.hpp>
 #include "pal_ui_rml_internal.hpp"
+#include <bblite/detail/pal_canvas_pixels_impl.inl>
+#include <bblite/detail/pal_image_sampling_impl.inl>
 
 namespace bbl {
 
@@ -78,10 +81,23 @@ std::shared_ptr<UiImageRequest> image_request(Engine& engine, UiElementHandle el
                 return;
             try {
 #if BBLITE_HAS_IMAGE_DECODER
-                auto bytes = read_image_source_bytes(request->source);
-                const auto image = pal::decode_image(js::ArrayBuffer(std::move(bytes)));
-                request->width = image.width;
-                request->height = image.height;
+#if BBLITE_HAS_BROWSER_FILE
+                if (request->source.starts_with("blob:")) {
+                    // A loaded image survives revocation. A new request must still resolve
+                    // the URL in its own realm, never through an earlier image's pixels.
+                    const auto bytes =
+                        js::object_url_bytes(engine, js::object_url_handle(request->source));
+                    request->bitmap = pal::canvas_bitmap(pal::decode_image(*bytes));
+                    request->width = request->bitmap->width;
+                    request->height = request->bitmap->height;
+                    mark_ui_changed(engine);
+                } else
+#endif
+                {
+                    const auto image = pal::decode_image(read_image_source_bytes(request->source));
+                    request->width = image.width;
+                    request->height = image.height;
+                }
                 request->decoded = true;
 #endif
             } catch (const pal::WorkerTerminated&) {
@@ -248,14 +264,6 @@ void ui_set_dimension_attribute(Engine& engine, UiElementHandle element, std::st
 
 namespace {
 
-UiElementRecord::CanvasState& ui_canvas(Engine& engine, UiElementHandle element) {
-    UiElementRecord& record = ui_element(engine, element);
-    if (!record.canvas) {
-        throw std::runtime_error("Canvas2D operation requires a canvas element.");
-    }
-    return *record.canvas;
-}
-
 UiElementRecord::CanvasPoint canvas_point(const UiElementRecord::CanvasState& canvas, double x,
                                           double y) {
     return pal::canvas_transformed(canvas.drawing.transform, x, y);
@@ -284,11 +292,9 @@ UiElementHandle ui_primary_canvas(Engine& engine, std::string_view id) {
     ui_set_style_property(engine, canvas, "width", "100%");
     ui_set_style_property(engine, canvas, "height", "100%");
     pal::reset_canvas(ui_canvas(engine, canvas), engine.options.width, engine.options.height);
-    auto& initial_rect = ui_element(engine, canvas).client_rect;
-    initial_rect.width = static_cast<double>(engine.options.width);
-    initial_rect.height = static_cast<double>(engine.options.height);
-    initial_rect.offset_width = initial_rect.width;
-    initial_rect.offset_height = initial_rect.height;
+    const double width = engine.options.width;
+    const double height = engine.options.height;
+    ui_element(engine, canvas).client_rect = {0, 0, width, height, width, height};
     ui_append_to_root(engine, canvas);
     return canvas;
 }
@@ -572,50 +578,15 @@ void ui_canvas_set_image_smoothing(Engine& engine, UiElementHandle element, bool
 
 void ui_canvas_set_image_smoothing_quality(Engine& engine, UiElementHandle element,
                                            std::string value) {
-    if (value == "low" || value == "medium" || value == "high")
-        ui_canvas(engine, element).drawing.image_smoothing_quality = std::move(value);
+    pal::set_canvas_image_smoothing_quality(ui_canvas(engine, element), std::move(value));
 }
 
 void ui_canvas_put_image_data(Engine& engine, UiElementHandle element,
                               std::span<const std::uint8_t> source, double source_width,
                               double source_height, double destination_x, double destination_y) {
     auto& canvas = ui_canvas(engine, element);
-    const int width = std::max(0, static_cast<int>(std::floor(source_width)));
-    const int height = std::max(0, static_cast<int>(std::floor(source_height)));
-    const int target_width = std::max(0, static_cast<int>(std::floor(canvas.width)));
-    const int target_height = std::max(0, static_cast<int>(std::floor(canvas.height)));
-    const std::size_t required = static_cast<std::size_t>(width) * height * 4;
-    if (source.size() < required) {
-        throw std::runtime_error("Canvas ImageData RGBA storage is smaller than its dimensions.");
-    }
-    const std::size_t target_size = static_cast<std::size_t>(target_width) * target_height * 4;
-    if (canvas.pixels.size() != target_size) {
-        canvas.pixels.assign(target_size, 0);
-    }
-    const int dx = static_cast<int>(std::floor(destination_x));
-    const int dy = static_cast<int>(std::floor(destination_y));
-    for (int y = 0; y < height; ++y) {
-        const int target_y = dy + y;
-        if (target_y < 0 || target_y >= target_height)
-            continue;
-        for (int x = 0; x < width; ++x) {
-            const int target_x = dx + x;
-            if (target_x < 0 || target_x >= target_width)
-                continue;
-            const std::size_t source_offset = (static_cast<std::size_t>(y) * width + x) * 4;
-            const std::size_t target_offset =
-                (static_cast<std::size_t>(target_y) * target_width + target_x) * 4;
-            const std::uint8_t alpha = source[source_offset + 3];
-            canvas.pixels[target_offset] = static_cast<std::uint8_t>(
-                static_cast<unsigned>(source[source_offset]) * alpha / 255);
-            canvas.pixels[target_offset + 1] = static_cast<std::uint8_t>(
-                static_cast<unsigned>(source[source_offset + 1]) * alpha / 255);
-            canvas.pixels[target_offset + 2] = static_cast<std::uint8_t>(
-                static_cast<unsigned>(source[source_offset + 2]) * alpha / 255);
-            canvas.pixels[target_offset + 3] = alpha;
-        }
-    }
-    ++canvas.pixel_revision;
+    pal::put_canvas_image_data(canvas, source, source_width, source_height, destination_x,
+                               destination_y);
     mark_canvas_changed(engine, canvas);
 }
 
@@ -1037,6 +1008,8 @@ void UiRmlRuntime::refuse_unpresented_canvas(Rml::Element& canvas, const UiConte
             refuse("under a transform");
         if (values.group_opacity() < 1)
             refuse("under opacity");
+        if (values.mix_blend_mode() != Rml::Style::MixBlendMode::Normal)
+            refuse("under blend effects");
         if (values.has_filter() || values.has_backdrop_filter() || values.has_mask_image())
             refuse("under a filter or mask");
         if (const Rml::Property* clip_path = element->GetLocalProperty("clip-path");
@@ -1060,7 +1033,9 @@ void UiRmlRuntime::render_canvas(UiElementHandle handle, Rml::Element& element) 
         return;
     if (element.GetProperty("object-fit")->Get<int>() != 0)
         throw std::runtime_error("Retained canvas object-fit currently supports fill only.");
-    const Rml::Vector2f offset = element.GetAbsoluteOffset(Rml::BoxArea::Content);
+    // Snap the painted backing store as a unit, like an image. Fractional layout
+    // must not shift each blit's texel centres under the device pixel grid.
+    const Rml::Vector2f offset = element.GetAbsoluteOffset(Rml::BoxArea::Content).Round();
     const double layout_width = element.GetClientWidth();
     const double layout_height = element.GetClientHeight();
     if (record.canvas->width <= 0.0 || record.canvas->height <= 0.0 || layout_width <= 0.0 ||

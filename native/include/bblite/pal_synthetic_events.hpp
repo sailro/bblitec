@@ -62,13 +62,14 @@ inline void read_modifier_keys(PlatformModifierKeys& keys, const js::JsonValue& 
         const auto value = options.get(name);
         return value.is_undefined() ? fallback : value.to_number();
     };
-    if (kind == OwnedDomEvent::Kind::Mouse || kind == OwnedDomEvent::Kind::Pointer) {
+    if (event.has_mouse_payload()) {
         // The target the pointer left or entered, as the options document boxes it.
         const auto related = options.get("relatedTarget");
         if (related.instance_of<DomEventTargetValue>())
             event.dom->related_target = related.asserted_instance<DomEventTargetValue>().target;
         else if (!related.is_null() && !related.is_undefined())
             throw js::NamedError("TypeError", "relatedTarget requires an EventTarget or null.");
+        event.detail = js::to_int32(number("detail"));
         event.button = js::to_int16(number("button"));
         event.buttons = js::to_uint16(number("buttons"));
         event.client_x = number("clientX");
@@ -77,6 +78,9 @@ inline void read_modifier_keys(PlatformModifierKeys& keys, const js::JsonValue& 
         event.screen_y = number("screenY");
         event.movement_x = js::to_int32(number("movementX"));
         event.movement_y = js::to_int32(number("movementY"));
+        read_modifier_keys(event, options);
+    }
+    if (kind == OwnedDomEvent::Kind::Wheel) {
         // A WheelEvent's deltas, in CSS pixels as the platform's wheel events carry them.
         event.delta_x = number("deltaX");
         event.delta_y = number("deltaY");
@@ -84,7 +88,6 @@ inline void read_modifier_keys(PlatformModifierKeys& keys, const js::JsonValue& 
             throw js::NamedError(
                 "NotSupportedError",
                 "A WheelEvent deltaMode other than DOM_DELTA_PIXEL is not represented.");
-        read_modifier_keys(event, options);
     }
     if (kind == OwnedDomEvent::Kind::Pointer) {
         event.pointer_id = js::to_int32(number("pointerId"));

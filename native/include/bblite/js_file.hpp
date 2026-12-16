@@ -147,6 +147,16 @@ inline void revoke_object_url(Engine& engine, ObjectUrlHandle handle) {
 }
 
 /**
+ * The object URL a loader's URL names; a load of another string, or of a
+ * revoked URL, fails as the browser's fetch of it does.
+ */
+[[nodiscard]] inline ObjectUrlHandle object_url_handle(std::string_view url) {
+    if (const auto handle = object_url_of(url))
+        return *handle;
+    throw std::runtime_error("Native object URL is unknown or has been revoked.");
+}
+
+/**
  * `revokeObjectURL` of a URL string: one `object_url_string` wrote names
  * the URL it revokes; the browser ignores any other string, and so does this.
  */

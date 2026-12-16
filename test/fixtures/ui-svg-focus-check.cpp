@@ -15,6 +15,44 @@ std::string environment_variable(const char*) { return {}; }
 double performance_milliseconds() { return 0; }
 } // namespace bbl::pal
 
+// Chromium, one device pixel per CSS pixel. Check the texture RmlUi actually uploads.
+static void check_svg_coverage(bbl::Engine& engine, bbl::pal::UiRmlRuntime& runtime) {
+    using namespace bbl;
+    const auto host = ui_create_element(engine, "div");
+    ui_set_inner_rml(
+        engine, host,
+        R"svg(<svg xmlns="http://www.w3.org/2000/svg" width="18" height="12" viewBox="0 0 18 12">
+        <rect width="18" height="12" fill="#ffffff"/>
+        <g fill="#000000">
+            <circle cx="2" cy="2" r="0.3"/><circle cx="4.5" cy="3.5" r="0.4"/><circle cx="3" cy="6" r="0.5"/>
+            <g transform="translate(12 6) rotate(34)">
+                <path d="M-3 -2H3v.6h-6zM-3 -.4H3v.6h-6zM-3 1.2H3v.6h-6z"/>
+                <rect x="-.5" y="-3" width="1" height="6" fill="#ffffff"/>
+            </g>
+        </g>
+        <rect x="1" y="9" width="4" height="2" fill="#11804a"/>
+    </svg>)svg");
+    ui_append_to_root(engine, host);
+    pal::update_ui_rml_runtime(runtime, 320, 240);
+    const auto& frame = pal::record_ui_rml_frame(runtime, 320, 240);
+    const auto texture = std::ranges::find_if(
+        frame.textures, [](const auto& t) { return t.width == 18 && t.height == 12 && t.rgba; });
+    assert(texture != frame.textures.end());
+    const auto sample = [&](int x, int y, int red, int tolerance) {
+        const auto actual = texture->rgba->at((y * 18 + x) * 4);
+        if (std::abs(actual - red) > tolerance)
+            throw std::runtime_error("SVG coverage at " + std::to_string(x) + "," +
+                                     std::to_string(y) + ": " + std::to_string(actual));
+    };
+    sample(1, 1, 208, 6);
+    sample(4, 3, 51, 2);
+    sample(2, 5, 174, 8);
+    sample(10, 2, 191, 2);
+    sample(10, 3, 127, 2);
+    sample(11, 6, 255, 8);
+    sample(3, 9, 17, 0);
+}
+
 int run() {
     using namespace bbl;
     assert(SDL_Init(SDL_INIT_VIDEO));
@@ -175,6 +213,94 @@ int run() {
             refused = true;
         }
         assert(refused && ui_tab_index(engine, first) == 0);
+
+        // Hit regions follow geometry even with no stroke or fill paint.
+        ui_set_attribute(engine, first, "stroke", "none");
+        ui_set_attribute(engine, first, "stroke-width", "4");
+        ui_set_style_property(engine, first, "pointer-events", "stroke");
+        const auto hits = [&](double x) {
+            pal::update_ui_rml_runtime(runtime, 320, 240);
+            return runtime.svg_hit(svg, {static_cast<float>(20 + x), 110}) == first;
+        };
+        assert(!hits(25) && hits(36) && !hits(38));
+        const auto bounds = runtime.projected_elements.at(svg.value).svg_hits.front().bounds;
+        ui_set_attribute(engine, first, "fill", "none");
+        ui_set_style_property(engine, first, "pointer-events", "all");
+        assert(hits(25) && hits(36));
+        ui_set_style_property(engine, first, "pointer-events", "fill");
+        assert(hits(25) && !hits(36));
+        assert(runtime.projected_elements.at(svg.value).svg_hits.front().bounds == bounds);
+
+        // A shape-only edit can switch the retained root between literal paint and tint.
+        ui_set_style_property(engine, svg, "color", "#123456");
+        pal::update_ui_rml_runtime(runtime, 320, 240);
+        for (const auto shape : {first, skipped, second})
+            ui_set_attribute(engine, shape, "fill", "currentColor");
+        assert(hits(25));
+        assert(root->HasAttribute("data-bbl-current-color"));
+        assert(root->GetComputedValues().image_color() == Rml::Colourb(18, 52, 86));
+        ui_set_attribute(engine, first, "fill", "#00ff00");
+        assert(hits(25));
+        assert(!root->HasAttribute("data-bbl-current-color"));
+        assert(root->GetComputedValues().image_color() == Rml::Colourb(255, 255, 255));
+        ui_set_attribute(engine, first, "fill", "currentColor");
+        assert(hits(25));
+        assert(root->GetComputedValues().image_color() == Rml::Colourb(18, 52, 86));
+        expect(second, "shape paint changes");
+
+        // Unrelated tree updates retain the drawing. Moving just a shape must
+        // change its hit region, including when the same node is moved back.
+        const auto sibling = ui_create_element(engine, "div");
+        ui_append_to_root(engine, sibling);
+        assert(hits(25) && !hits(10));
+        ui_set_attribute(engine, first, "cx", "10");
+        assert(hits(10) && !hits(25));
+        ui_set_attribute(engine, first, "cx", "25");
+        ui_remove(engine, sibling);
+        assert(hits(25) && !hits(10));
+
+        // Screen coordinates include the SVG viewport and CSS transform, not just layout.
+        ui_set_attribute(engine, svg, "viewBox", "-50 -50 100 100");
+        ui_set_style_property(engine, svg, "transform", "rotate(90deg) scale(0.5)");
+        pal::update_ui_rml_runtime(runtime, 320, 240);
+        const auto matrix = ui_svg_screen_ctm(engine, svg);
+        assert(matrix && std::abs((*matrix)->b - 0.5) < 0.001 &&
+               std::abs((*matrix)->c + 0.5) < 0.001);
+        const auto point = js::dom_point_origin();
+        point->x = 60;
+        point->y = 115;
+        const auto user = js::dom_point_matrix_transform(point, js::dom_matrix_inverse(*matrix));
+        assert(std::abs(user->x - 10) < 0.001 && std::abs(user->y - 20) < 0.001);
+        runtime.sync_client_rects(true, nullptr);
+        const auto thumb = ui_get_client_rect(engine, first);
+        assert(std::abs(thumb.left - 40) < 0.001 && std::abs(thumb.top - 117.5) < 0.001);
+        assert(std::abs(thumb.bounding_width - 10) < 0.001 &&
+               std::abs(thumb.bounding_height - 10) < 0.001);
+        assert(!ui_svg_screen_ctm(engine, ui_create_svg_element(engine, "svg")));
+
+        check_svg_coverage(engine, runtime);
+
+        // A stylesheet's text-shadow:none reaches SVG text as font-effect:none.
+        const auto label = ui_create_svg_element(engine, "text");
+        ui_set_attribute(engine, label, "class", "caption");
+        ui_set_attribute(engine, label, "y", "16");
+        ui_set_text(engine, label, "caption");
+        ui_append_child(engine, svg, label);
+        ui_add_class_style(engine, sheet, "caption", "font-effect:none;text-transform:uppercase;");
+        pal::update_ui_rml_runtime(runtime, 320, 240);
+        assert(runtime.projected_elements.at(svg.value).svg_markup.find("CAPTION") !=
+               std::string::npos);
+        ui_set_text(engine, label, "updated");
+        pal::update_ui_rml_runtime(runtime, 320, 240);
+        assert(runtime.projected_elements.at(svg.value).svg_markup.find("UPDATED") !=
+               std::string::npos);
+        ui_add_class_style(engine, sheet, "caption", "font-effect:shadow(1px 2px #111);");
+        try {
+            pal::update_ui_rml_runtime(runtime, 320, 240);
+            throw std::logic_error("An unrepresented SVG font effect was dropped.");
+        } catch (const std::runtime_error& error) {
+            assert(std::string_view(error.what()).find("font-effect") != std::string_view::npos);
+        }
     }
     SDL_DestroyWindow(window);
     SDL_Quit();

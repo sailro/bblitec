@@ -59,7 +59,8 @@ std::string environment_variable(const char* name) {
         return "100";
     return {};
 }
-double performance_milliseconds() { return 0; }
+std::atomic<int> fixture_time = 0;
+double performance_milliseconds() { return fixture_time.load(); }
 double monotonic_milliseconds() {
     return std::chrono::duration<double, std::milli>(EventLoop::Clock::now().time_since_epoch())
         .count();
@@ -87,6 +88,13 @@ struct InputOrderPresenter final : WindowPresenter {
                 event.type = type;
                 assert(SDL_PushEvent(&event));
             }
+            event = {};
+            event.type = SDL_EVENT_KEY_DOWN;
+            event.key.scancode = SDL_SCANCODE_S;
+            event.key.key = SDLK_S;
+            event.key.which = ~0u;
+            event.key.down = true;
+            assert(SDL_PushEvent(&event));
             event = {};
             event.type = SDL_EVENT_MOUSE_MOTION;
             event.motion.which = replay_ui_mouse_id;
@@ -137,7 +145,9 @@ static void check_host_metrics(UiElementHandle canvas) {
     latest->height = 540;
     latest->pixel_ratio = 2;
     latest->input = {PointerPrecision::Coarse, false};
-    latest->elements[canvas.value].rectangle = {150, 50, 160, 90};
+    auto displayed = doc.engine.ui_elements;
+    displayed[canvas.value].client_rect = {150, 50, 160, 90};
+    latest->elements.capture(displayed);
     std::uint64_t requested = 0;
     {
         // The host is awaiting this input transaction. With no pending
@@ -198,6 +208,7 @@ int main() {
     assert(canvas_window);
     {
         Engine engine;
+        dom_input(engine).canvas_background = false;
         const auto canvas = ui_create_element(engine, "canvas");
         ui_element(engine, canvas).external_gpu_canvas = true;
         ui_set_attribute(
@@ -236,8 +247,156 @@ int main() {
         event.motion.x = 145;
         event.motion.y = 25;
         assert(!handle_ui_rml_event(runtime, event));
+        // A canceled DOM click withholds the native activation, not the end of :active.
+        int clicks = 0, activations = 0;
+        ui_on_click(engine, button, [&] { ++activations; });
+        on_dom_pointer(engine, DomEventTarget::node(button.value), "click", 903,
+                       [&](const PlatformMouseEvent& click) {
+                           if (++clicks == 1)
+                               click.prevent_default();
+                       });
+        update_ui_rml_runtime(runtime, 320, 240);
+        SDL_Event press{};
+        press.type = SDL_EVENT_MOUSE_BUTTON_DOWN;
+        press.button.button = SDL_BUTTON_LEFT;
+        press.button.down = true;
+        press.button.x = 145;
+        press.button.y = 25;
+        const auto send = [&] {
+            auto batch = prepare_dom_platform_input(engine, press);
+            assert(batch);
+            dispatch_dom_batch(engine, batch);
+            assert(batch->ready());
+            if (batch->default_prevented)
+                end_withheld_ui_press(engine, press);
+            else
+                handle_ui_rml_event(runtime, press);
+            update_ui_rml_runtime(runtime, 320, 240);
+            return batch->default_prevented;
+        };
+        assert(!send());
+        auto* raw = runtime.projected_elements.at(button.value).element;
+        assert(raw->IsPseudoClassSet("active"));
+        press.type = SDL_EVENT_MOUSE_BUTTON_UP;
+        press.button.down = false;
+        press.button.button = SDL_BUTTON_RIGHT;
+        end_withheld_ui_press(engine, press);
+        assert(raw->IsPseudoClassSet("active"));
+        press.button.button = SDL_BUTTON_LEFT;
+        assert(send() && clicks == 1);
+        assert(!raw->IsPseudoClassSet("active") && raw->IsPseudoClassSet("hover"));
+        assert(runtime.context->GetFocusElement() == raw);
         event.motion.x = 265;
         assert(!handle_ui_rml_event(runtime, event));
+        event.motion.x = 145;
+        assert(!handle_ui_rml_event(runtime, event));
+        assert(!raw->IsPseudoClassSet("active") && clicks == 1 && activations == 0);
+        press.type = SDL_EVENT_MOUSE_BUTTON_DOWN;
+        press.button.down = true;
+        assert(!send() && raw->IsPseudoClassSet("active"));
+        press.type = SDL_EVENT_MOUSE_BUTTON_UP;
+        press.button.down = false;
+        assert(!send() && clicks == 2 && activations == 1);
+        assert(!raw->IsPseudoClassSet("active"));
+
+        // A key reveals pointer focus before capture, even if its default is withheld.
+        assert(ui_active_element(engine) == button && !engine.ui_focus_visible);
+        const auto release = press;
+        bool expected = false;
+        int keys = 0;
+        on_dom_keyboard(
+            engine, DomEventTarget::window(), "keydown", 904,
+            [&](const PlatformKeyboardEvent& key) {
+                ++keys;
+                assert(ui_active_element(engine) == button);
+                assert(engine.ui_focus_visible == expected);
+                key.prevent_default();
+            },
+            true);
+        const auto key = [&](SDL_Scancode code, SDL_Keymod mods, bool visible) {
+            expected = visible;
+            press = {};
+            press.type = SDL_EVENT_KEY_DOWN;
+            press.key.scancode = code;
+            press.key.mod = mods;
+            press.key.down = true;
+            const auto before = keys;
+            assert(send() && keys == before + 1);
+            assert(raw->IsPseudoClassSet("focus-visible") == visible);
+            press.type = SDL_EVENT_KEY_UP;
+            press.key.down = false;
+            press.key.mod = SDL_KMOD_NONE;
+            assert(!send());
+            assert(raw->IsPseudoClassSet("focus-visible") == visible);
+        };
+        key(SDL_SCANCODE_RCTRL, SDL_KMOD_RCTRL, false);
+        key(SDL_SCANCODE_Q, SDL_KMOD_LCTRL, false);
+        key(SDL_SCANCODE_Q, SDL_KMOD_LALT, false);
+        key(SDL_SCANCODE_Q, SDL_KMOD_LGUI, false);
+        key(SDL_SCANCODE_S, SDL_KMOD_NONE, true);
+        key(SDL_SCANCODE_LCTRL, SDL_KMOD_LCTRL, true);
+        ui_record_focus(engine, button, false);
+        key(SDL_SCANCODE_ESCAPE, SDL_KMOD_NONE, true);
+        ui_record_focus(engine, button, false);
+        key(SDL_SCANCODE_LSHIFT, SDL_KMOD_LSHIFT, true);
+        press = release;
+
+        // Suppress a canceled drop but still end the drag. The next drag can drop normally.
+        struct DragEvents final : Rml::EventListener {
+            int ends = 0, drops = 0;
+            void ProcessEvent(Rml::Event& e) override {
+                if (e == Rml::EventId::Dragend)
+                    ++ends;
+                if (e == Rml::EventId::Dragdrop)
+                    ++drops;
+            }
+        } drag;
+        auto* destination = runtime.projected_elements.at(overlay.value).element;
+        raw->SetProperty("drag", "drag-drop");
+        raw->AddEventListener("dragend", &drag);
+        destination->AddEventListener("dragdrop", &drag);
+        runtime.context->Update();
+        for (bool cancel : {true, false}) {
+            runtime.context->ProcessMouseMove(145, 25, 0);
+            runtime.context->ProcessMouseButtonDown(0, 0);
+            runtime.context->ProcessMouseMove(265, 25, 0);
+            if (cancel)
+                end_withheld_ui_press(engine, press);
+            else
+                runtime.context->ProcessMouseButtonUp(0, 0);
+            assert(!raw->IsPseudoClassSet("active"));
+            assert(drag.ends == (cancel ? 1 : 2) && drag.drops == (cancel ? 0 : 1));
+        }
+        raw->RemoveEventListener("dragend", &drag);
+        destination->RemoveEventListener("dragdrop", &drag);
+
+        // A page panel owns its padding and border even without listeners.
+        const auto panel = ui_create_element(engine, "div");
+        ui_set_attribute(engine, panel, "style",
+                         "position:fixed;left:10px;top:10px;width:40px;height:40px;"
+                         "padding:10px;border:5px solid transparent;z-index:2;");
+        ui_append_to_root(engine, panel);
+        const auto child = ui_create_element(engine, "div");
+        ui_set_attribute(engine, child, "style", "width:40px;height:40px;");
+        ui_append_child(engine, panel, child);
+        on_dom_pointer(engine, DomEventTarget::node(child.value), "pointerdown", 902,
+                       [](const PlatformMouseEvent&) {});
+        const auto check_hit = [&](int pos, UiElementHandle expected) {
+            const auto target = DomEventTarget::node(expected.value);
+            assert(engine.dom_input->hit_path(pos, pos).front() == target);
+            assert(ui_element_from_point(engine, pos, pos) == target);
+        };
+        update_ui_rml_runtime(runtime, 320, 240);
+        check_hit(12, panel);
+        check_hit(20, panel);
+        check_hit(35, child);
+        ui_set_style_property(engine, panel, "pointer-events", "none");
+        update_ui_rml_runtime(runtime, 320, 240);
+        check_hit(20, canvas);
+        check_hit(35, canvas);
+        ui_set_style_property(engine, child, "pointer-events", "auto");
+        update_ui_rml_runtime(runtime, 320, 240);
+        check_hit(35, child);
     }
     SDL_DestroyWindow(canvas_window);
     SDL_Quit();
@@ -296,17 +455,99 @@ int main() {
         const auto before_draw = source.ui_revision;
         ui_canvas_set_fill_style(source, canvas, "#123456");
         ui_canvas_fill_rect(source, canvas, 0, 0, 20, 20);
+        assert(ui_element(display, canvas).canvas->draws.empty());
+        auto full_canvas = snapshot_document(source);
         auto canvas_snapshot = snapshot_document(source, source.ui_text_revision, canvas_since);
         assert(source.ui_revision == before_draw);
         assert(canvas_snapshot->text_updates && canvas_snapshot->text_updates->empty());
         assert(canvas_snapshot->elements.empty() && canvas_snapshot->canvas_updates.size() == 1);
         ui_canvas_clear_rect(source, canvas, 0, 0, 300, 150);
+        // The full record copy and the draw-only delta each capture the old frame.
+        apply_document(display, std::move(*full_canvas), {});
+        assert(ui_element(display, canvas).canvas->draws.size() == 1);
+        assert(ui_element(source, canvas).canvas->draws.empty());
+        ui_canvas_clear_rect(display, canvas, 0, 0, 300, 150);
         apply_document(display, std::move(*canvas_snapshot), {});
         assert(ui_element(display, canvas).canvas->draws.size() == 1);
         apply_document(display,
                        std::move(*snapshot_document(source, source.ui_text_revision, canvas_since)),
                        {});
         assert(ui_element(display, canvas).canvas->draws.empty());
+
+        // A queued delta cannot update the next occupant of a recycled slot.
+        ui_canvas_fill_rect(source, canvas, 0, 0, 20, 20);
+        auto stale = snapshot_document(source, source.ui_text_revision, canvas_since);
+        ui_remove(display, canvas);
+        retire_ui_element_record(display, canvas);
+        const auto next = ui_create_element(display, "canvas");
+        assert(next.value == canvas.value && next.generation != canvas.generation);
+        bool refused = false;
+        try {
+            apply_document(display, std::move(*stale), {});
+        } catch (const std::out_of_range&) {
+            refused = true;
+        }
+        assert(refused && ui_element(display, next).canvas->draws.empty());
+    }
+    {
+        Engine source, display;
+        const auto first = ui_create_element(source, "div");
+        const auto second = ui_create_element(source, "div");
+        ui_append_to_root(source, first);
+        ui_append_to_root(source, second);
+        const auto child = ui_create_element(source, "span");
+        ui_append_child(source, first, child);
+        for (int i = 0; i < 256; ++i)
+            ui_create_element(source, "div");
+        apply_document(display, std::move(*snapshot_document(source)), {});
+        const auto since = source.ui_record_revision;
+        ui_append_child(source, second, child);
+        ui_set_text(source, child, "moved");
+        ui_set_attribute(source, child, "title", "test");
+        ui_on_click(source, child, [] {});
+        auto update = snapshot_document(source, std::nullopt, 0, since);
+        assert(update->slot_count == source.ui_elements.size() && update->elements.size() == 3);
+        ui_set_text(source, child, "later");
+        apply_document(display, std::move(*update), {});
+        assert(ui_element(display, first).children.empty());
+        assert(ui_element(display, second).children.at(0) == child);
+        const auto& moved = ui_element(display, child);
+        assert(moved.parent == second && moved.text == "moved");
+        assert(moved.click_callbacks.size() == 1 && moved.attributes.at("title") == "test");
+        const auto next = source.ui_record_revision;
+        ui_remove(source, child);
+        retire_ui_element_record(source, child);
+        const auto replacement = ui_create_element(source, "b");
+        assert(replacement.value == child.value && replacement.generation != child.generation);
+        ui_set_class(source, replacement, "current", true);
+        ui_set_event_handler(source, replacement, "mousedown", [](const PlatformMouseEvent&) {});
+        ui_append_child(source, first, replacement);
+        const auto label = ui_create_element(source, "i");
+        ui_insert_child(source, first, label, replacement);
+        apply_document(display, std::move(*snapshot_document(source, std::nullopt, 0, next)), {});
+        assert(!handle_find(display.ui_elements, child));
+        assert(ui_element(display, first).children.front() == label);
+        assert(ui_element(display, second).children.empty());
+        const auto& fresh = ui_element(display, replacement);
+        assert(fresh.tag == "b" && fresh.attributes.at("class") == "current");
+        assert(fresh.click_callbacks.empty() && fresh.event_callbacks.contains("mousedown"));
+        const auto last = source.ui_record_revision;
+        ui_set_event_handler(source, replacement, "mousedown", {});
+        ui_remove_attribute(source, replacement, "class");
+        ui_insert_child(source, first, replacement, label);
+        apply_document(display, std::move(*snapshot_document(source, std::nullopt, 0, last)), {});
+        assert(ui_element(display, first).children.front() == replacement);
+        assert(ui_element(display, replacement).event_callbacks.empty());
+        assert(!ui_element(display, replacement).attributes.contains("class"));
+
+        const auto revision = source.ui_revision;
+        const auto records = source.ui_record_revision;
+        const auto body = ui_document_root(source, UiDocumentPart::Body);
+        assert(!source.ui_only_records_changed_since(revision, records));
+        apply_document(display, std::move(*snapshot_document(source)), {});
+        assert(ui_element(display, first).parent == body &&
+               !ui_element(display, first).attached_to_root);
+        assert(ui_element(display, second).parent == body);
     }
     const auto initialize = [](WorkerRealm& realm) {
         auto& engine = window_document_engine();
@@ -331,9 +572,20 @@ int main() {
             assert(window_document_engine().document_hidden == hidden);
             visibility_changes.push_back(hidden);
         });
+        ui_focus(engine, button, false);
+        on_dom_keyboard(
+            engine, DomEventTarget::window(), "keydown", 905,
+            [button](const PlatformKeyboardEvent& key) {
+                auto& document = window_document_engine();
+                assert(ui_active_element(document) == button);
+                assert(document.ui_focus_visible && key.code == "KeyS");
+                key.prevent_default();
+            },
+            true);
         on_dom_pointer(
             engine, DomEventTarget::node(button.value), "pointerdown", 1,
             [button, canvas, frame](const PlatformMouseEvent& pointer) {
+                assert(window_document_engine().ui_focus_visible);
                 // A repeated hidden state dispatches no second change.
                 assert((visibility_changes == std::vector<bool>{true, false}));
                 animation_at_down = animation_count;
@@ -359,6 +611,54 @@ int main() {
                 assert(ui_computed_style(owner, button, "visibility") == "visible");
                 assert(ui_computed_style(owner, button, "z-index") == "auto");
                 assert(ui_computed_style(owner, button, "opacity") == "1");
+                // Repeatedly replace a measured subtree. A detached object remains
+                // usable, but its last nonempty layout must not survive the removal.
+                const auto panel = ui_create_element(owner, "div");
+                ui_set_attribute(owner, panel, "style", "position:absolute;left:200px;top:80px;");
+                ui_append_to_root(owner, panel);
+                const auto kept = ui_create_element(owner, "div");
+                ui_set_style_property(owner, kept, "height", "19px");
+                ui_append_child(owner, panel, kept);
+                assert(window_element_size(kept).offset_height == 19);
+                assert(ui_computed_style(owner, kept, "display") == "block");
+                ui_remove(owner, kept);
+                assert(window_element_size(kept).offset_height == 0);
+                assert(ui_element(owner, kept).computed_style.display.empty());
+                for (int i = 1; i <= 16; ++i) {
+                    const auto child = ui_create_element(owner, "div");
+                    ui_set_style_property(owner, child, "height", std::to_string(i) + "px");
+                    ui_append_child(owner, panel, child);
+                    assert(window_element_size(panel).offset_height == i);
+                    ui_remove(owner, child);
+                }
+                ui_set_style_property(owner, kept, "height", "37px");
+                ui_append_child(owner, panel, kept);
+                assert(window_element_size(panel).offset_height == 37);
+                assert(ui_computed_style(owner, kept, "display") == "block");
+                // An unclassified write mixed with a known one must publish both.
+                ui_element(owner, kept).style_properties.at("height") = "23px";
+                ++owner.ui_revision;
+                ui_set_class(owner, panel, "wide", true);
+                assert(window_element_size(panel).offset_height == 23);
+                ui_replace_children(owner, panel);
+                assert(window_element_size(kept).offset_height == 0);
+                ui_remove(owner, panel);
+                const auto sheet = ui_create_element(owner, "style");
+                ui_append_to_root(owner, sheet);
+                ui_add_class_style(owner, sheet, "moving",
+                                   "position:absolute;top:80px;left:100px;width:10px;height:10px;"
+                                   "transition:left 100ms linear;");
+                const auto moving = ui_create_element(owner, "div");
+                ui_set_class(owner, moving, "moving", true);
+                ui_append_to_root(owner, moving);
+                assert(window_element_size(moving).left == 100);
+                ui_set_style_property(owner, moving, "left", "200px");
+                assert(window_element_size(moving).left == 100);
+                // Layout may be flushed repeatedly in this input callback without
+                // advancing the document's animation timeline between reads.
+                fixture_time += 50;
+                ui_set_text(owner, moving, "tick");
+                assert(window_element_size(moving).left == 100);
                 check_host_metrics(canvas);
                 // The following packets must see a newly added listener even
                 // before another document snapshot is published.

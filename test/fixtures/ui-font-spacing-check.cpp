@@ -54,7 +54,7 @@ int main() {
     const std::string controller = "\xF0\x9F\x8E\xAE";
     const std::string vs15 = "\xEF\xB8\x8E";
     const std::string vs16 = "\xEF\xB8\x8F";
-    const std::string open = "<span style=\"font-family:bbl-emoji;line-height:0;\">";
+    const std::string open = "<bbl-emoji style=\"font-family:bbl-emoji;line-height:0;\">";
     using bbl::pal::ui_normalize_emoji_presentation;
     using bbl::pal::ui_text_needs_emoji_normalization;
     assert(!ui_text_needs_emoji_normalization("Speed < 100 & laps > 2"));
@@ -64,19 +64,20 @@ int main() {
     assert(ui_text_needs_emoji_normalization(controller + vs15));
     assert(ui_text_needs_emoji_normalization("#" + vs16));
     assert(ui_normalize_emoji_presentation("plain ASCII") == "plain ASCII");
-    assert(ui_normalize_emoji_presentation("#" + vs16) == open + "#</span>");
+    assert(ui_normalize_emoji_presentation("#" + vs16) == open + "#</bbl-emoji>");
     assert(ui_normalize_emoji_presentation(arrow + pause) == arrow + pause);
-    assert(ui_normalize_emoji_presentation(controller) == open + controller + "</span>");
-    assert(ui_normalize_emoji_presentation(arrow + vs16) == open + arrow + "</span>");
+    assert(ui_normalize_emoji_presentation(controller) == open + controller + "</bbl-emoji>");
+    assert(ui_normalize_emoji_presentation(arrow + vs16) == open + arrow + "</bbl-emoji>");
     assert(ui_normalize_emoji_presentation(controller + vs15) == controller);
     const std::string attributed = "<span title=\"a > " + controller + vs16 + "\">";
     assert(ui_normalize_emoji_presentation(attributed + controller + "</span>") ==
-           attributed + open + controller + "</span></span>");
+           attributed + open + controller + "</bbl-emoji></span>");
     assert(ui_normalize_emoji_presentation(attributed + "text</span>") ==
            attributed + "text</span>");
     assert(ui_normalize_emoji_presentation("before " + controller + " between " + arrow + vs16 +
-                                           " after") ==
-           "before " + open + controller + "</span> between " + open + arrow + "</span> after");
+                                           " after") == "before " + open + controller +
+                                                            "</bbl-emoji> between " + open + arrow +
+                                                            "</bbl-emoji> after");
     Recorder recorder;
     System system;
     Rml::SetSystemInterface(&system);
@@ -179,7 +180,7 @@ int main() {
     document->SetAttribute(
         "style", "width:100%;height:100%;font-family:fixture;font-size:16dp;pointer-events:none;");
     document->SetStyleSheetContainer(Rml::Factory::InstanceStyleSheetString(
-        std::string(bbl::pal::ui_user_agent_css) +
+        std::string(bbl::pal::ui_user_agent_css) + std::string(bbl::pal::ui_overlay_pointer_css) +
         ".menu{position:absolute;top:0;left:0;width:100%;height:100%;display:flex;align-items:center;justify-content:center;}"
         ".menu-panel{width:420dp;max-width:92vw;max-height:92vh;overflow:auto;display:flex;flex-direction:column;align-items:center;padding:34dp 30dp;}"
         ".menu-title{font-size:32dp;line-height:1.05;text-align:center;margin:0 0 10dp;}"

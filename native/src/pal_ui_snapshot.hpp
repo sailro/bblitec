@@ -20,6 +20,15 @@ struct UiSnapshotSurface {
         : left(x), top(y), width(w), height(h), samples(sample_count),
           pixels(static_cast<std::size_t>(w) * h * sample_count) {}
 
+    static void composite_pixel(Pixel& dst, const Pixel& src, bool multiply) {
+        const float inv_a = 1.f - src[3];
+        for (int i = 0; i < 3; ++i) {
+            const float factor = multiply ? dst[i] + (1.f - dst[3]) : 1.f;
+            dst[i] = src[i] * factor + dst[i] * inv_a;
+        }
+        dst[3] = src[3] + dst[3] * inv_a;
+    }
+
     Pixel read(int x, int y) const {
         x -= left;
         y -= top;
@@ -65,7 +74,7 @@ struct UiSnapshotSurface {
     template <class Shade>
     void draw(const UiRenderFrame& frame, std::uint32_t first, std::uint32_t count, int clip_left,
               int clip_top, std::uint32_t clip_width, std::uint32_t clip_height, Shade&& shade,
-              bool constant_white_shade = false) {
+              bool constant_white_shade = false, bool multiply = false) {
         const auto* verts = frame.vertices.data();
         const auto* idxs = frame.indices.data();
         const int max_x = left + static_cast<int>(width);
@@ -191,12 +200,7 @@ struct UiSnapshotSurface {
                             source[1] *= cg;
                             source[2] *= cb;
                             source[3] *= ca;
-                            auto& dst = cell[s];
-                            const float inv_a = 1.f - source[3];
-                            dst[0] = source[0] + dst[0] * inv_a;
-                            dst[1] = source[1] + dst[1] * inv_a;
-                            dst[2] = source[2] + dst[2] * inv_a;
-                            dst[3] = source[3] + dst[3] * inv_a;
+                            composite_pixel(cell[s], source, multiply);
                         }
                     }
                     px_wa += da_dx;
@@ -480,22 +484,18 @@ inline std::vector<std::uint8_t> snapshot_ui_layer(const UiRenderFrame& frame,
                             const auto& s = f_row[x - composite.left];
                             if (s[3] <= 0.f && s[0] == 0.f && s[1] == 0.f && s[2] == 0.f)
                                 continue;
-                            const float inv_a = 1.f - s[3];
                             auto* cell =
                                 d_row + static_cast<std::size_t>(x - dst_surface.left) * ds;
-                            for (std::uint32_t k = 0; k < ds; ++k) {
-                                cell[k][0] = s[0] + cell[k][0] * inv_a;
-                                cell[k][1] = s[1] + cell[k][1] * inv_a;
-                                cell[k][2] = s[2] + cell[k][2] * inv_a;
-                                cell[k][3] = s[3] + cell[k][3] * inv_a;
-                            }
+                            for (std::uint32_t k = 0; k < ds; ++k)
+                                UiSnapshotSurface::composite_pixel(cell[k], s, composite.multiply);
                         }
                     }
                 } else {
-                    dst_surface.draw(frame, composite.first_index, composite.index_count,
-                                     composite.left, composite.top, composite.width,
-                                     composite.height,
-                                     [&](float u, float v) { return filtered.sample(u, v); });
+                    dst_surface.draw(
+                        frame, composite.first_index, composite.index_count, composite.left,
+                        composite.top, composite.width, composite.height,
+                        [&](float u, float v) { return filtered.sample(u, v); }, false,
+                        composite.multiply);
                 }
             } else
                 throw std::runtime_error(

@@ -5,6 +5,6 @@ test("fractional UI fonts retain CSS sizes, pixels and live handles with bounded
     runRmlUiFixture(t, "ui-fractional-font");
 });
 
-test("fractional UI fonts contribute their actual width to intrinsic layouts", (t) => {
+test("fractional UI text retains intrinsic widths and rounds individual line boxes", (t) => {
     runRmlUiFixture(t, "ui-fractional-layout");
 });

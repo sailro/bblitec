@@ -26,8 +26,8 @@ struct UiSvgGlyphCell {
 };
 
 /**
- * A drawn SVG element's hit geometry in user units (SVG 1.1 §16.6, visiblePainted): its fill
- * area when filled, the band within half its stroke width when stroked, a text's glyph cells.
+ * A drawn SVG element's hit geometry in user units (SVG 1.1 §16.6): its selected fill
+ * area and stroke band, or a text's glyph cells.
  * An event over it targets `target` (a textPath for the glyphs it lays out).
  */
 struct UiSvgHitShape {
@@ -139,7 +139,8 @@ inline bool ui_svg_hits(const UiSvgHitShape& shape, UiSvgPoint point) {
     if (shape.bounds) {
         // Outside its bounds nothing hits; the slack leaves every rounding edge to the exact test.
         const auto& [left, top, width, height] = *shape.bounds;
-        const double slack = 1e-9 * (1 + std::abs(left) + std::abs(top) + width + height);
+        const double slack = std::max(0.0, shape.stroke_width) / 2 +
+                             1e-9 * (1 + std::abs(left) + std::abs(top) + width + height);
         if (point.x < left - slack || point.x > left + width + slack || point.y < top - slack ||
             point.y > top + height + slack)
             return false;
@@ -164,27 +165,24 @@ inline bool ui_svg_hits(const UiSvgHitShape& shape, UiSvgPoint point) {
     return false;
 }
 
-/** The shape's bounds in user units: its outline, widened by half its stroke, and its cells. */
+/** Layout bounds in user units do not depend on stroke paint or pointer-events. */
 inline std::optional<std::array<double, 4>> ui_svg_hit_bounds(const UiSvgHitShape& shape) {
     double left = INFINITY, top = INFINITY, right = -INFINITY, bottom = -INFINITY;
-    const auto add = [&](UiSvgPoint point, double margin) {
-        left = std::min(left, point.x - margin);
-        top = std::min(top, point.y - margin);
-        right = std::max(right, point.x + margin);
-        bottom = std::max(bottom, point.y + margin);
+    const auto add = [&](UiSvgPoint point) {
+        left = std::min(left, point.x);
+        top = std::min(top, point.y);
+        right = std::max(right, point.x);
+        bottom = std::max(bottom, point.y);
     };
-    // Only a positive width strokes (ui_svg_hits).
-    const double reach = std::max(0.0, shape.stroke_width) / 2;
     for (const auto& line : shape.outline)
         for (const auto point : line)
-            add(point, reach);
+            add(point);
     for (const auto& cell : shape.cells) {
         const double c = cell.direction.x, s = cell.direction.y;
         for (const double along : {0.0, cell.advance})
             for (const double across : {-cell.ascent, cell.descent})
                 add({cell.origin.x + along * c - across * s,
-                     cell.origin.y + along * s + across * c},
-                    0);
+                     cell.origin.y + along * s + across * c});
     }
     if (left > right)
         return std::nullopt;

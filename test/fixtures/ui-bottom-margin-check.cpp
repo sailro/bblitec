@@ -10,7 +10,7 @@ double performance_milliseconds() { return 0; }
 int main() try {
     using namespace bbl;
     assert(SDL_Init(SDL_INIT_VIDEO));
-    auto* window = SDL_CreateWindow("Bottom margins", 640, 480, SDL_WINDOW_HIDDEN);
+    auto* window = SDL_CreateWindow("Block margins", 640, 480, SDL_WINDOW_HIDDEN);
     assert(window);
     {
         Engine engine;
@@ -18,6 +18,8 @@ int main() try {
             const char* name;
             UiElementHandle parent, next;
             float height, next_y;
+            UiElementHandle first{};
+            float parent_y = 0, first_y = 0;
         };
         std::vector<Case> cases;
         const auto make = [&](const std::string& style, UiElementHandle parent = {}) {
@@ -61,6 +63,29 @@ int main() try {
         add_case("minimum height barrier", "min-height:40px;", "margin-bottom:8px;", 41, 49);
         add_case("scroll context barrier", "overflow:auto;", "margin-bottom:8px;", 29, 37);
         add_case("flow-root context barrier", "display:flow-root;", "margin-bottom:8px;", 29, 37);
+        const auto add_top = [&](const char* name, const char* parent_style,
+                                 const char* child_style, float parent_y, float first_y,
+                                 float height, const char* nested_style = nullptr) {
+            const auto root = make("position:absolute;left:0;top:0;width:180px;");
+            make("height:20px;margin-bottom:3px;", root);
+            const auto parent = make(parent_style, root);
+            const auto first = make(std::string("height:20px;margin-top:10px;") + child_style,
+                                    nested_style ? make(nested_style, parent) : parent);
+            const auto next = make("height:10px;", root);
+            cases.push_back(
+                {name, parent, next, height, parent_y + height, first, parent_y, first_y});
+        };
+        add_top("preceding sibling", "", "", 30, 30, 20);
+        add_top("first grid child", "", "display:grid;", 30, 30, 20);
+        add_top("nested mixed top", "margin-top:5px;", "", 26, 26, 20, "margin-top:-4px;");
+        add_top("nested negative top", "margin-top:-5px;", "margin-top:-12px;", 11, 11, 20,
+                "margin-top:-8px;");
+        add_top("top padding barrier", "padding-top:2px;", "", 23, 35, 32);
+        add_top("top border barrier", "border-top:1px solid black;", "", 23, 34, 31);
+        add_top("definite height allows top", "height:40px;", "", 30, 30, 40);
+        add_top("scroll top barrier", "overflow:auto;", "", 23, 33, 30);
+        add_top("flow-root top barrier", "display:flow-root;", "", 23, 33, 30);
+        add_top("flex top barrier", "display:flex;", "", 23, 33, 30);
         pal::UiRmlRuntime runtime(engine, window, 640, 480);
         const auto verify = [&](const Case& item) {
             auto* parent = runtime.projected_elements.at(item.parent.value).element;
@@ -70,7 +95,13 @@ int main() try {
             if (std::abs(height - item.height) > .1f || std::abs(next_y - item.next_y) > .1f) {
                 std::fprintf(stderr, "%s: height %.3f/%.3f, following %.3f/%.3f\n", item.name,
                              height, item.height, next_y, item.next_y);
-                throw std::runtime_error("Bottom margin layout mismatch");
+                throw std::runtime_error("Block margin layout mismatch");
+            }
+            if (item.first.value != invalid_handle) {
+                auto* first = runtime.projected_elements.at(item.first.value).element;
+                if (parent->GetAbsoluteOffset(Rml::BoxArea::Border).y != item.parent_y ||
+                    first->GetAbsoluteOffset(Rml::BoxArea::Border).y != item.first_y)
+                    throw std::runtime_error(item.name);
             }
         };
         for (const auto& item : cases)
@@ -85,6 +116,6 @@ int main() try {
     SDL_DestroyWindow(window);
     SDL_Quit();
 } catch (const std::exception& error) {
-    std::fprintf(stderr, "Bottom margin fixture: %s\n", error.what());
+    std::fprintf(stderr, "Block margin fixture: %s\n", error.what());
     return 1;
 }

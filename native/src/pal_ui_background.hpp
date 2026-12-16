@@ -1,5 +1,6 @@
 #pragma once
 
+#include "pal_ui_style_properties.hpp"
 #include <RmlUi/Core/Element.h>
 #include <RmlUi/Core/PropertyDefinition.h>
 #include <RmlUi/Core/StyleSheetSpecification.h>
@@ -393,7 +394,7 @@ inline std::optional<Rml::String> ui_mask_decorator(std::string_view mask_value,
 struct UiBackgroundElementState {
     Rml::ObserverPtr<Rml::Element> element;
     UiScopedStyleProperty image, background_color, transform, opacity, pointer_events, display;
-    Rml::TransformPtr source_transform;
+    Rml::TransformPtr base_transform, source_transform;
     float source_scale = 1;
 };
 
@@ -401,11 +402,15 @@ struct UiBackgroundElementState {
 class UiBackgroundStyles {
 public:
     void clear() {
+        changed_transforms.clear();
         states.clear();
         dynamic_elements.clear();
         ids_ready = false;
     }
-    bool sync(Rml::Element& document, bool full_walk = true, bool any_dirty = true) {
+    const auto& transform_changes() const { return changed_transforms; }
+
+    bool sync(Rml::Element& document, bool full_walk = true) {
+        changed_transforms.clear();
         if (!full_walk && dynamic_elements.empty())
             return false;
         ensure_ids();
@@ -414,15 +419,13 @@ public:
             dynamic_elements.clear();
             visit_subtree(document, false, true, changed);
             prune();
-        } else {
-            sync_dynamic(changed, any_dirty);
-            if (any_dirty)
-                prune();
-        }
+        } else
+            sync_dynamic(changed);
         return changed;
     }
 
     bool sync_subtrees(const std::vector<Rml::Element*>& roots) {
+        changed_transforms.clear();
         if (roots.empty() && dynamic_elements.empty())
             return false;
         ensure_ids();
@@ -432,7 +435,7 @@ public:
                 continue;
             visit_subtree(*root, ancestor_clipped(root->GetParentNode()), false, changed);
         }
-        sync_dynamic(changed, false);
+        sync_dynamic(changed);
         prune();
         return changed;
     }
@@ -455,30 +458,39 @@ private:
                 zc && zc->Get<float>() != 0)
                 clipped = true;
         }
-        sync_one(element, clipped, rebuild_dynamic, changed);
+        const bool dynamic = sync_one(element, clipped, changed);
+        // A delayed keyframe can introduce a transform without a base declaration.
+        if (dynamic || element.HasActiveAnimations()) {
+            if (rebuild_dynamic ||
+                std::none_of(dynamic_elements.begin(), dynamic_elements.end(),
+                             [&](const auto& entry) { return entry.element.get() == &element; }))
+                dynamic_elements.push_back(
+                    {element.GetObserverPtr(), element.HasActiveAnimations()});
+        }
         for (int index = 0; index < element.GetNumChildren(true); ++index)
             visit_subtree(*element.GetChild(index), clipped, rebuild_dynamic, changed);
     }
 
-    void sync_dynamic(bool& changed, bool any_dirty) {
-        for (auto& ref : dynamic_elements) {
-            if (!ref)
+    void sync_dynamic(bool& changed) {
+        for (auto& entry : dynamic_elements) {
+            if (!entry.element)
                 continue;
-            auto& element = *ref.get();
-            // On idle or localized frames, only elements running a CSS animation/transition
-            // can change transform/scale without an explicit DOM/style dirty pass.
-            if (!any_dirty && !element.HasActiveAnimations())
-                continue;
-            sync_one(element, ancestor_clipped(&element), false, changed);
+            auto& element = *entry.element.get();
+            // RmlUi releases the last animated property before our projection pass.
+            // Sample once after completion to restore the underlying declaration.
+            const bool was_animating =
+                std::exchange(entry.animating, element.HasActiveAnimations());
+            if (was_animating || entry.animating)
+                sync_one(element, ancestor_clipped(&element), changed);
         }
     }
 
     void prune() {
         std::erase_if(states, [](const auto& entry) { return !entry.second.element; });
-        std::erase_if(dynamic_elements, [](const auto& ref) { return !ref; });
+        std::erase_if(dynamic_elements, [](const auto& entry) { return !entry.element; });
     }
 
-    void sync_one(Rml::Element& element, bool clipped, bool rebuild_dynamic, bool& changed) {
+    bool sync_one(Rml::Element& element, bool clipped, bool& changed) {
         const Rml::Property* bg_image_prop =
             id_bg_image != Rml::PropertyId::Invalid ? element.GetProperty(id_bg_image) : nullptr;
         const bool has_bg_image = bg_image_prop && bg_image_prop->Get<Rml::String>() != "none";
@@ -510,7 +522,7 @@ private:
                                    element.GetLocalProperty(authored_display_name) == nullptr;
         if (!(clipped || has_bg_image || has_mask || transformed || shrink_to_fit ||
               states.contains(&element)))
-            return;
+            return false;
         const Rml::String image =
             has_bg_image ? bg_image_prop->Get<Rml::String>() : Rml::String{"none"};
         const float scale = has_scale_prop ? element.GetProperty(id_scale)->Get<float>() : 1.0f;
@@ -518,13 +530,6 @@ private:
         if (state.element != &element) {
             state = {};
             state.element = element.GetObserverPtr();
-        }
-        if (clipped || transformed) {
-            if (rebuild_dynamic ||
-                std::none_of(dynamic_elements.begin(), dynamic_elements.end(),
-                             [&](const auto& ref) { return ref && ref.get() == &element; })) {
-                dynamic_elements.push_back(state.element);
-            }
         }
         std::optional<Rml::String> decorator;
         std::optional<Rml::String> masked_background_override;
@@ -569,7 +574,12 @@ private:
                     throw std::runtime_error("Repeating sized UI backgrounds are not represented.");
                 const auto position = ui_background_position(element);
                 // The style engine keeps the image path unquoted.
-                const auto source = '"' + image + '"';
+                Rml::String source = "\"";
+                if (ui_transform_layer(element))
+                    source += ui_layer_prefix;
+                if (ui_nearest_image_sampling(element))
+                    source += ui_nearest_prefix;
+                source += image + '"';
                 // An explicit size is a layer with its own box the image fills,
                 // placed at the position's offsets (RmlUi patch 0025).
                 if (size != "auto" && size != "contain" && size != "cover")
@@ -602,12 +612,16 @@ private:
                                                                      : "inline-block"}
                                     : std::nullopt) ||
                   changed;
+        bool transform_changed;
         if (transformed) {
+            // An independent scale may outlive the animated transform. Keep the
+            // original transform separate from the last projected keyframe.
+            if (!state.transform.applied)
+                state.base_transform =
+                    element.GetProperty(Rml::PropertyId::Transform)->Get<Rml::TransformPtr>();
             const auto source =
                 has_bbl_transform ? element.GetProperty(id_bbl_transform)->Get<Rml::TransformPtr>()
-                : state.transform.applied
-                    ? state.source_transform
-                    : element.GetProperty(Rml::PropertyId::Transform)->Get<Rml::TransformPtr>();
+                                  : state.base_transform;
             if (!state.transform.applied || state.source_transform != source ||
                 state.source_scale != scale) {
                 Rml::Transform::PrimitiveList primitives;
@@ -621,17 +635,21 @@ private:
                         ? *Rml::StyleSheetSpecification::GetProperty(Rml::PropertyId::Transform)
                                ->GetDefaultValue()
                         : Rml::Transform::MakeProperty(std::move(primitives));
-                changed =
-                    state.transform.set(element, Rml::PropertyId::Transform, property) || changed;
+                transform_changed =
+                    state.transform.set(element, Rml::PropertyId::Transform, property);
                 state.source_transform = source;
                 state.source_scale = scale;
             } else
-                changed = state.transform.set(element, Rml::PropertyId::Transform,
-                                              state.transform.applied) ||
-                          changed;
+                transform_changed = state.transform.set(element, Rml::PropertyId::Transform,
+                                                        state.transform.applied);
         } else
-            changed =
-                state.transform.set(element, Rml::PropertyId::Transform, std::nullopt) || changed;
+            transform_changed =
+                state.transform.set(element, Rml::PropertyId::Transform, std::nullopt);
+        if (transform_changed) {
+            changed_transforms.push_back(state.element);
+            changed = true;
+        }
+        return clipped || transformed;
     }
 
     void ensure_ids() {
@@ -661,7 +679,12 @@ private:
     Rml::PropertyId id_bbl_transform = Rml::PropertyId::Invalid;
     Rml::PropertyId id_zero_clip = Rml::PropertyId::Invalid;
     std::unordered_map<Rml::Element*, UiBackgroundElementState> states;
-    std::vector<Rml::ObserverPtr<Rml::Element>> dynamic_elements;
+    struct DynamicElement {
+        Rml::ObserverPtr<Rml::Element> element;
+        bool animating;
+    };
+    std::vector<DynamicElement> dynamic_elements;
+    std::vector<Rml::ObserverPtr<Rml::Element>> changed_transforms;
 };
 
 } // namespace bbl::pal

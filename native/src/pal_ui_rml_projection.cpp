@@ -1,7 +1,12 @@
+#include <bblite/features/has_browser_file.hpp>
+#include <bblite/features/has_image_decoder.hpp>
 #include <bblite/features/ui_inline_svg.hpp>
 #include <bblite/features/ui_svg_images.hpp>
 #include "pal_ui_packaged_mirror.hpp"
 #include "pal_ui_rml_internal.hpp"
+#if BBLITE_UI_INLINE_SVG
+#include <lunasvg/lunasvg.h>
+#endif
 
 namespace bbl {
 
@@ -61,6 +66,23 @@ std::optional<std::string> UiRmlRuntime::projected_attribute_name(const UiElemen
     return name;
 }
 
+std::string UiRmlRuntime::projected_element_attribute(const UiElementRecord& record,
+                                                      const std::string& name,
+                                                      const std::string& value) {
+    if (record.svg_namespace && (name == "fill" || name == "stroke"))
+        return ui_svg_paint(value);
+#if BBLITE_HAS_BROWSER_FILE && BBLITE_HAS_IMAGE_DECODER
+    if (name == "src" && record.tag == "img" && value.starts_with("blob:")) {
+        if (!record.image_request || !record.image_request->bitmap)
+            return {};
+        auto& images = render_interface.blob_images;
+        std::erase_if(images, [](const auto& entry) { return entry.second.expired(); });
+        images[value] = record.image_request->bitmap;
+    }
+#endif
+    return projected_attribute_value(name, value);
+}
+
 std::string UiRmlRuntime::projected_attribute_value(std::string_view name,
                                                     const std::string& source_value) const {
     std::string value = source_value;
@@ -68,6 +90,33 @@ std::string UiRmlRuntime::projected_attribute_value(std::string_view name,
         value = project_css(std::move(value));
     }
     return value;
+}
+
+void UiRmlRuntime::sync_host_text(Rml::Element& parent) {
+    const auto found = event_targets.find(&parent);
+    if (found == event_targets.end())
+        return;
+    const auto handle = ui_element_handle_at(engine, found->second.element);
+    if (handle.value == invalid_handle)
+        return;
+    auto& projected = projected_elements.at(handle.value);
+    const auto& record = ui_element(engine, handle);
+    if (projected.element != &parent || !record.inner_rml.empty() || record.svg_namespace ||
+        record.markup_owner.value != invalid_handle)
+        return;
+    const bool wrapped = text_needs_flex_wrapper(parent);
+    if (!record.text.empty() && record.children.empty() && wrapped != projected.text_wrapped &&
+        parent.GetNumChildren() == 1) {
+        rewrap_projected_content(handle, projected, record, parent, wrapped);
+    }
+    for (const auto child : record.children) {
+        const auto& node = ui_element(engine, child);
+        if (node.tag != "#text")
+            continue;
+        auto& text = projected_elements.at(child.value);
+        if (text.element && text.element->GetParentNode() == &parent)
+            replace_projected_text_node(text, node, *text.element);
+    }
 }
 
 bool UiRmlRuntime::sync_text_wrappers(const std::vector<UiElementHandle>* dirty_roots) {
@@ -343,7 +392,7 @@ bool UiRmlRuntime::has_pointer_listeners(UiElementHandle handle,
 }
 
 void UiRmlRuntime::append_element(Rml::Element& parent, UiElementHandle handle) {
-    UiProjectionScope projection_scope(projecting);
+    UiFlagScope projection_scope(projecting);
     invalidate_gradient_text();
     ensure_projection_size();
     const UiElementRecord& record = ui_element(engine, handle);
@@ -385,11 +434,7 @@ void UiRmlRuntime::append_element(Rml::Element& parent, UiElementHandle handle) 
         const auto projected_name = projected_attribute_name(record, name);
         if (name == "style" || !projected_name)
             continue;
-        raw->SetAttribute(*projected_name,
-                          projected_attribute_value(
-                              name, record.svg_namespace && (name == "fill" || name == "stroke")
-                                        ? ui_svg_paint(source_value)
-                                        : source_value));
+        raw->SetAttribute(*projected_name, projected_element_attribute(record, name, source_value));
     }
     if (record.tag == "input" && record.checked) {
         if (*record.checked)
@@ -447,7 +492,13 @@ void UiRmlRuntime::append_element(Rml::Element& parent, UiElementHandle handle) 
         return;
     }
     for (const UiElementHandle child : record.children) {
-        if (ui_element(engine, child).tag != "style")
+        if (ui_element(engine, child).tag == "style")
+            continue;
+        // A newly attached subtree may contain nodes moved out of the old tree.
+        // Reuse their elements and listeners rather than materializing a second copy.
+        if (pending_reparents.contains(child.value))
+            sync_element(*raw, child);
+        else
             append_element(*raw, child);
     }
     project_select_selection(*raw, handle);
@@ -583,7 +634,7 @@ void UiRmlRuntime::replace_projected_text_node(ProjectedUiElement& projected,
 }
 
 void UiRmlRuntime::apply_attribute_diff(const ProjectedUiElement& projected,
-                                        const UiElementRecord& record, Rml::Element& raw) const {
+                                        const UiElementRecord& record, Rml::Element& raw) {
     for (const auto& [name, old_value] : projected.attributes) {
         static_cast<void>(old_value);
         const auto projected_name = projected_attribute_name(record, name);
@@ -596,11 +647,7 @@ void UiRmlRuntime::apply_attribute_diff(const ProjectedUiElement& projected,
             continue;
         const auto existing = projected.attributes.find(name);
         if (existing == projected.attributes.end() || existing->second != value) {
-            raw.SetAttribute(*projected_name,
-                             projected_attribute_value(
-                                 name, record.svg_namespace && (name == "fill" || name == "stroke")
-                                           ? ui_svg_paint(value)
-                                           : value));
+            raw.SetAttribute(*projected_name, projected_element_attribute(record, name, value));
         }
     }
 }
@@ -698,7 +745,7 @@ void UiRmlRuntime::rewrap_projected_content(UiElementHandle handle, ProjectedUiE
 }
 
 bool UiRmlRuntime::update_element(UiElementHandle handle, bool force_style_recheck) {
-    UiProjectionScope projection_scope(projecting);
+    UiFlagScope projection_scope(projecting);
     ProjectedUiElement& projected = handle_at(projected_elements, handle);
     UiElementRecord& record = ui_element(engine, handle);
     if (!projected.element)
@@ -745,23 +792,25 @@ bool UiRmlRuntime::update_element(UiElementHandle handle, bool force_style_reche
         !inner_rml_changed && !markup_content_changed && !listeners_changed && !checked_changed &&
         !selected_changed && !parent_changed) {
         if (record.svg_namespace) {
-            sync_svg_element(handle, raw, false);
+            sync_svg_element(handle, raw, false, true);
             return false;
         }
         Rml::Element& children_parent = raw;
         const bool order_changed = projected.child_order != record.children;
-        bool sibling_dirty = order_changed;
+        // Selector and order changes are rechecked on the completed tree in sync_tree.
+        // Forcing subsequent siblings here would project their entire subtrees twice.
+        bool children_changed = order_changed;
         for (const UiElementHandle child : record.children) {
             if (ui_element(engine, child).tag == "style")
                 continue;
-            if (sync_element(children_parent, child, sibling_dirty))
-                sibling_dirty = true;
+            if (sync_element(children_parent, child, false))
+                children_changed = true;
         }
         for (const UiElementHandle child : record.markup_children) {
             if (!handle_at(projected_elements, child).element)
                 bind_markup_descendant(handle, raw, child);
             if (update_element(child, false))
-                sibling_dirty = true;
+                children_changed = true;
         }
         if (order_changed) {
             tree_structure_or_selector_changed = true;
@@ -775,7 +824,7 @@ bool UiRmlRuntime::update_element(UiElementHandle handle, bool force_style_reche
                 sync_child_order(children_parent, record.children);
             projected.child_order = record.children;
         }
-        if (sibling_dirty && record.tag == "select")
+        if (children_changed && record.tag == "select")
             project_select_selection(raw, handle);
         return false;
     }
@@ -895,19 +944,16 @@ bool UiRmlRuntime::update_element(UiElementHandle handle, bool force_style_reche
 
     attach_listeners(projected, handle);
     Rml::Element& children_parent = raw;
-    const bool child_force = force_style_recheck || selector_changed;
     const bool order_changed = projected.child_order != record.children;
-    bool sibling_dirty = child_force || order_changed;
     for (const UiElementHandle child : record.children) {
         if (ui_element(engine, child).tag == "style")
             continue;
-        if (sync_element(children_parent, child, sibling_dirty))
-            sibling_dirty = true;
+        sync_element(children_parent, child, force_style_recheck);
     }
     for (const UiElementHandle child : record.markup_children) {
         if (!handle_at(projected_elements, child).element)
             bind_markup_descendant(handle, raw, child);
-        update_element(child, child_force);
+        update_element(child, force_style_recheck);
     }
     if (order_changed) {
         tree_structure_or_selector_changed = true;
@@ -981,32 +1027,84 @@ std::optional<UiSvgFont> UiRmlRuntime::svg_font(const std::string& family, int w
 }
 
 void UiRmlRuntime::sync_svg_element(UiElementHandle handle, Rml::Element& raw,
-                                    bool attributes_changed) {
+                                    bool attributes_changed, bool unchanged_root) {
     const auto& root = ui_element(engine, handle);
     const RetainedUiSelectorTree tree{engine, ui_active_element(engine), false};
     const UiSelectorMatcher matcher{tree};
+    std::unordered_map<std::uint32_t, std::vector<std::pair<const UiStyleRule*, std::size_t>>>
+        matched_rules_cache;
+    auto& drawing = handle_at(projected_elements, handle);
+    auto previous = std::move(drawing.svg_drawing);
+    const auto& computed = raw.GetComputedValues();
+    const auto color = computed.color();
+    const auto* parent = raw.GetParentNode();
+    UiSvgDrawingInputs inputs{color,
+                              parent && parent->GetComputedValues().pointer_events() ==
+                                            Rml::Style::PointerEvents::None,
+                              {},
+                              {}};
+    bool reusable = unchanged_root && previous && drawing.child_order == root.children;
+    bool vector_only = true;
+    const auto collect = [&](UiElementHandle node) -> const auto& {
+        if (engine.dom_input && engine.dom_input->pointer_elements.contains(node.value))
+            inputs.pointer_targets.push_back(node);
+        auto& rules = matched_rules_cache[node.value];
+        const auto match = [&](const UiStyleRule& rule, std::size_t order) {
+            rules.emplace_back(&rule, order);
+            inputs.rules.emplace_back(node, order, ui_style_rule_specificity(rule), rule.style);
+        };
+        if (node == handle)
+            for_each_matching_style_rule(node, match);
+        else
+            for_each_matching_svg_rule(node, matcher, match);
+        return rules;
+    };
+    collect(handle);
     // Rules on shapes and texts may set presentation and text properties, which the markup
     // resolves, and authored variables; a private declaration carries another feature.
-    const auto check_rules = [&](UiElementHandle node) {
-        for_each_matching_svg_rule(node, matcher, [](const UiStyleRule& rule, std::size_t) {
-            for_each_css_declaration(rule.style, [](std::string_view declaration) {
+    const auto sync_shape = [&](const auto& self, UiElementHandle node) -> void {
+        // Shapes have no separate RmlUi element. Keep their inputs so the inline update
+        // path can tell when it must rebuild this root's markup and hit regions.
+        const auto& record = ui_element(engine, node);
+        auto& projected = handle_at(projected_elements, node);
+        // Text and images depend on font or resource state outside this tree.
+        if (record.tag == "text" || record.tag == "textPath" || record.tag == "image")
+            vector_only = false;
+        if (!ui_svg_shape(record) || !record.inner_rml.empty() || !record.event_callbacks.empty() ||
+            !record.click_callbacks.empty() || projected.attributes != record.attributes ||
+            projected.style_properties != record.style_properties ||
+            projected.text != record.text || projected.child_order != record.children) {
+            reusable = false;
+            projected.attributes = record.attributes;
+            projected.style_properties = record.style_properties;
+            projected.text = record.text;
+            projected.child_order = record.children;
+        }
+        for (const auto& match : collect(node)) {
+            for_each_css_declaration(match.first->style, [](std::string_view declaration) {
                 const auto colon = declaration.find(':');
                 const auto name = js::string_lower(std::string(trim_css_token(declaration.substr(
                     0, colon == std::string_view::npos ? declaration.size() : colon))));
+                // text-shadow:none lowers to an empty RmlUi effect list. The SVG plugin
+                // paints its own glyphs without inheriting the surrounding font effects.
+                if (name == "font-effect" && colon != std::string_view::npos &&
+                    ascii_iequals(split_css_important(declaration.substr(colon + 1)).first, "none"))
+                    return;
                 if (!name.empty() && !ui_svg_text_style_property(name) &&
                     !(name.starts_with("--") && !name.starts_with("--bbl-")))
-                    throw std::runtime_error(
-                        "Stylesheet rules on SVG shapes require SVG DOM projection.");
+                    throw std::runtime_error("Stylesheet property '" + name +
+                                             "' on an SVG shape requires SVG DOM projection.");
             });
-        });
+        }
+        for (const auto child : record.children)
+            self(self, child);
     };
-    for (const auto child : root.children) {
-        check_rules(child);
-        for (const auto grandchild : ui_element(engine, child).children)
-            check_rules(grandchild);
+    for (const auto child : root.children)
+        sync_shape(sync_shape, child);
+    if (reusable && vector_only && *previous == inputs) {
+        drawing.svg_drawing = std::move(previous);
+        return;
     }
-    const auto& computed = raw.GetComputedValues();
-    const auto color = computed.color();
     UiSvgContext context;
     context.color = "rgba(" + std::to_string(color.red) + "," + std::to_string(color.green) + "," +
                     std::to_string(color.blue) + "," + std::to_string(color.alpha / 255.0) + ")";
@@ -1025,36 +1123,13 @@ void UiRmlRuntime::sync_svg_element(UiElementHandle handle, Rml::Element& raw,
         return svg_font(family, weight, italic);
     };
     // pointer-events inherits: the root's parent gives the value the root does not declare.
-    if (const auto* parent = raw.GetParentNode())
-        context.pointer_events =
-            parent->GetComputedValues().pointer_events() == Rml::Style::PointerEvents::None
-                ? "none"
-                : "auto";
-    std::unordered_map<std::uint32_t, std::vector<std::pair<const UiStyleRule*, std::size_t>>>
-        matched_rules_cache;
-    const auto matched_rules_for = [&](UiElementHandle node)
-        -> const std::vector<std::pair<const UiStyleRule*, std::size_t>>& {
-        auto [it, inserted] = matched_rules_cache.try_emplace(node.value);
-        if (inserted) {
-            auto& matched = it->second;
-            if (node == handle) {
-                for_each_matching_style_rule(node, [&](const UiStyleRule& rule, std::size_t order) {
-                    matched.emplace_back(&rule, order);
-                });
-            } else {
-                for_each_matching_svg_rule(node, matcher,
-                                           [&](const UiStyleRule& rule, std::size_t order) {
-                                               matched.emplace_back(&rule, order);
-                                           });
-            }
-        }
-        return it->second;
-    };
+    if (inputs.parent_ignores_pointer)
+        context.pointer_events = "none";
     auto markup = ui_svg_markup(
         engine, handle,
         [&](UiElementHandle node, std::string_view property) {
             const auto& record = ui_element(engine, node);
-            const auto& matched = matched_rules_for(node);
+            const auto& matched = matched_rules_cache.at(node.value);
             return cascade_declaration(record, property, [&](auto&& callback) {
                 for (const auto& [rule, order] : matched)
                     callback(*rule, order);
@@ -1062,25 +1137,25 @@ void UiRmlRuntime::sync_svg_element(UiElementHandle handle, Rml::Element& raw,
             });
         },
         context);
-    auto& projected = handle_at(projected_elements, handle);
-    if (markup.current_color)
-        raw.SetAttribute("data-bbl-current-color", "true");
-    else {
+    if (markup.current_color) {
+        if (raw.GetAttribute<Rml::String>("data-bbl-current-color", "") != "true")
+            raw.SetAttribute("data-bbl-current-color", "true");
+    } else {
         raw.RemoveAttribute("data-bbl-current-color");
         raw.RemoveProperty("image-color");
     }
-    if (attributes_changed || projected.svg_markup != markup.source) {
+    if (attributes_changed || drawing.svg_markup != markup.source) {
         raw.SetInnerRML(inline_svg_images(markup.source));
-        projected.svg_markup = std::move(markup.source);
+        drawing.svg_markup = std::move(markup.source);
     }
-    projected.child_order = root.children;
+    drawing.child_order = root.children;
     // Children taking the pointer make RmlUi's hit test reach the root, which answers for
     // them; its own box then takes the pointer only as its own pointer-events say.
     const bool children_take_pointer =
         std::any_of(markup.hits.begin(), markup.hits.end(),
                     [](const pal::UiSvgHitShape& hit) { return hit.pointer; });
-    projected.svg_hits = std::move(markup.hits);
-    projected.svg_view_box = markup.view_box;
+    drawing.svg_hits = std::move(markup.hits);
+    drawing.svg_view_box = markup.view_box;
 #if BBLITE_UI_INLINE_SVG
     if (auto* svg = dynamic_cast<UiSvgRootElement*>(&raw)) {
         svg->own_events = markup.takes_pointer;
@@ -1090,10 +1165,12 @@ void UiRmlRuntime::sync_svg_element(UiElementHandle handle, Rml::Element& raw,
                        : nullptr;
     }
 #endif
-    projected.svg_pointer_events.set_string(raw, "pointer-events",
-                                            children_take_pointer && !markup.takes_pointer
-                                                ? std::optional<Rml::String>{"auto"}
-                                                : std::nullopt);
+    drawing.svg_pointer_events.set_string(raw, "pointer-events",
+                                          children_take_pointer && !markup.takes_pointer
+                                              ? std::optional<Rml::String>{"auto"}
+                                              : std::nullopt);
+    if (vector_only)
+        drawing.svg_drawing = std::make_unique<UiSvgDrawingInputs>(std::move(inputs));
 }
 
 bool UiRmlRuntime::sync_text_updates() {
@@ -1119,6 +1196,8 @@ bool UiRmlRuntime::sync_text_updates() {
         const auto& record = engine.ui_elements[index];
         if (record.text_revision <= projected_text_revision)
             continue;
+        if (ui_svg_shape(record))
+            return fallback("svg-text", static_cast<std::uint32_t>(index));
         auto& projected = projected_elements.at(index);
         auto* element = projected.element;
         if (!element)
@@ -1191,6 +1270,12 @@ bool UiRmlRuntime::sync_inline_updates() {
         if (!projected.element) {
             if (record.attached_to_root && record.tag != "style")
                 return fail("unprojected-root", &record);
+            if (ui_svg_shape(record) &&
+                (projected.attributes != record.attributes ||
+                 projected.style_properties != record.style_properties ||
+                 projected.child_order != record.children || projected.text != record.text) &&
+                svg_root_of({index, record.generation}))
+                return fail("svg-shape", &record);
             continue;
         }
         if (record.tag == "style" || projected.parent != record.parent ||
@@ -1495,10 +1580,15 @@ void UiRmlRuntime::sync_tree() {
     last_sync_was_full = full_style_recheck;
     private_style_rules_dirty = false;
     if (full_style_recheck || tree_structure_or_selector_changed)
-        refresh_current_color_svg_elements();
+        refresh_svg_elements();
+    // Detaching a subtree from the DOM need not destroy its RmlUi elements.
+    // Reclaim listeners only after the dispatcher has released them.
+    std::erase_if(listeners, [](const auto& listener) { return listener->unused(); });
     event_targets.clear();
-    for (std::uint32_t index = 0; index < projected_elements.size(); ++index)
-        if (auto* element = projected_elements[index].element)
+    // Neither a text node nor its anonymous flex/grid box is a hit-test element.
+    for (std::uint32_t index = 0; index < engine.ui_elements.size(); ++index)
+        if (auto* element = projected_elements[index].element;
+            element && engine.ui_elements[index].tag != "#text")
             event_targets.emplace(element, DomEventTarget::node(index));
     projected_root_children = engine.ui_root_children;
     projected_revision = engine.ui_revision;
@@ -1610,6 +1700,32 @@ bool UiRmlRuntime::sync_container_queries() {
     return true;
 }
 
+// Project the four corners, keeping offset, client and scroll dimensions in layout space.
+static UiClientRect project_client_rect(UiClientRect rect, const Rml::Matrix4f* transform) {
+    if (!transform)
+        return rect;
+    double left = INFINITY, top = INFINITY, right = -INFINITY, bottom = -INFINITY;
+    for (double x : {rect.left, rect.left + rect.offset_width})
+        for (double y : {rect.top, rect.top + rect.offset_height}) {
+            const auto corner =
+                *transform * Rml::Vector4f(static_cast<float>(x), static_cast<float>(y), 0, 1);
+            if (corner.w == 0)
+                return rect;
+            const auto projected = corner.PerspectiveDivide();
+            if (!std::isfinite(projected.x) || !std::isfinite(projected.y))
+                return rect;
+            left = std::min<double>(left, projected.x);
+            top = std::min<double>(top, projected.y);
+            right = std::max<double>(right, projected.x);
+            bottom = std::max<double>(bottom, projected.y);
+        }
+    rect.left = left;
+    rect.top = top;
+    rect.bounding_width = right - left;
+    rect.bounding_height = bottom - top;
+    return rect;
+}
+
 void UiRmlRuntime::sync_client_rects(bool all_elements,
                                      const std::vector<UiElementHandle>* dirty_roots) {
     const std::size_t limit = std::min(projected_elements.size(), engine.ui_elements.size());
@@ -1656,53 +1772,25 @@ void UiRmlRuntime::sync_client_rects(bool all_elements,
         const Rml::Vector2f offset = element->GetAbsoluteOffset(Rml::BoxArea::Border);
         const float offset_width = element->GetOffsetWidth();
         const float offset_height = element->GetOffsetHeight();
-        double rect_left = static_cast<double>(offset.x);
-        double rect_top = static_cast<double>(offset.y);
-        if (const Rml::Matrix4f* transform = element->EnsureTransformMatrix()) {
-            const Rml::Vector4f corners[4] = {
-                *transform * Rml::Vector4f(offset.x, offset.y, 0.0f, 1.0f),
-                *transform * Rml::Vector4f(offset.x + offset_width, offset.y, 0.0f, 1.0f),
-                *transform * Rml::Vector4f(offset.x, offset.y + offset_height, 0.0f, 1.0f),
-                *transform *
-                    Rml::Vector4f(offset.x + offset_width, offset.y + offset_height, 0.0f, 1.0f),
-            };
-            float min_x = std::numeric_limits<float>::infinity();
-            float min_y = std::numeric_limits<float>::infinity();
-            bool valid = true;
-            for (const auto& corner : corners) {
-                if (corner.w == 0.0f) {
-                    valid = false;
-                    break;
-                }
-                const Rml::Vector3f projected = corner.PerspectiveDivide();
-                if (!std::isfinite(projected.x) || !std::isfinite(projected.y)) {
-                    valid = false;
-                    break;
-                }
-                min_x = std::min(min_x, projected.x);
-                min_y = std::min(min_y, projected.y);
-            }
-            if (valid) {
-                rect_left = static_cast<double>(min_x);
-                rect_top = static_cast<double>(min_y);
-            }
-        }
-        const UiClientRect next_rect = {rect_left,
-                                        rect_top,
-                                        static_cast<double>(element->GetClientWidth()),
-                                        static_cast<double>(element->GetClientHeight()),
-                                        static_cast<double>(offset_width),
-                                        static_cast<double>(offset_height),
-                                        static_cast<double>(element->GetScrollLeft()),
-                                        static_cast<double>(element->GetScrollTop()),
-                                        static_cast<double>(element->GetComputedValues().zoom()),
-                                        static_cast<double>(element->GetScrollWidth()),
-                                        static_cast<double>(element->GetScrollHeight())};
+        const auto* transform = element->EnsureTransformMatrix();
+        const UiClientRect next_rect = project_client_rect(
+            {offset.x, offset.y, element->GetClientWidth(), element->GetClientHeight(),
+             offset_width, offset_height, element->GetScrollLeft(), element->GetScrollTop(),
+             element->GetComputedValues().zoom(), element->GetScrollWidth(),
+             element->GetScrollHeight()},
+            transform);
         const Rml::Vector2f content = element->GetAbsoluteOffset(Rml::BoxArea::Content);
         const Rml::Vector2f content_size = element->GetBox().GetSize(Rml::BoxArea::Content);
-        const UiContentBox next_box = {
-            static_cast<double>(content.x), static_cast<double>(content.y),
-            static_cast<double>(content_size.x), static_cast<double>(content_size.y)};
+        UiContentBox next_box{content.x, content.y, content_size.x, content_size.y};
+        if (record.svg_namespace && transform) {
+            const auto origin = *transform * Rml::Vector4f(content.x, content.y, 0, 1);
+            const auto x = *transform * Rml::Vector4f(1, 0, 0, 0);
+            const auto y = *transform * Rml::Vector4f(0, 1, 0, 0);
+            if (origin.w == 0 || x.w != 0 || y.w != 0)
+                throw std::runtime_error("An SVG screen matrix requires an affine CSS transform.");
+            next_box = {origin.x / origin.w, origin.y / origin.w, content_size.x, content_size.y,
+                        x.x / origin.w,      x.y / origin.w,      y.x / origin.w, y.y / origin.w};
+        }
         if (next_rect != record.client_rect || next_box != record.content_box) {
             record.client_rect = next_rect;
             record.content_box = next_box;
@@ -1723,7 +1811,8 @@ void UiRmlRuntime::sync_client_rects(bool all_elements,
         return;
     }
     bool any_updated = false;
-    if (dirty_roots && !dirty_roots->empty()) {
+    const auto& transforms = background_styles.transform_changes();
+    if ((dirty_roots && !dirty_roots->empty()) || !transforms.empty()) {
         std::vector<std::uint8_t> visited(limit, 0);
         const auto visit = [&](const auto& self, std::uint32_t index) -> void {
             if (index >= limit || visited[index])
@@ -1737,8 +1826,13 @@ void UiRmlRuntime::sync_client_rects(bool all_elements,
             for (const UiElementHandle child : rec.markup_children)
                 self(self, child.value);
         };
-        for (const UiElementHandle root : *dirty_roots)
-            visit(visit, root.value);
+        if (dirty_roots)
+            for (const UiElementHandle root : *dirty_roots)
+                visit(visit, root.value);
+        // A transformed ancestor moves the whole subtree, including on the final frame.
+        for (const auto& element : transforms)
+            if (const auto it = event_targets.find(element.get()); it != event_targets.end())
+                visit(visit, it->second.element);
         for (const std::uint32_t index : tracked_metric_indices) {
             if (index < limit && !visited[index] && update_one(index, false))
                 any_updated = true;
@@ -1810,19 +1904,16 @@ void UiRmlRuntime::svg_client_rect(UiElementHandle handle, UiElementRecord& reco
     }
     if (left > right)
         return;
-    record.client_rect = {left, top, 0, 0, right - left, bottom - top, 0, 0, 1};
+    record.client_rect =
+        project_client_rect({left, top, 0, 0, right - left, bottom - top, 0, 0, 1},
+                            handle_at(projected_elements, *root).element->EnsureTransformMatrix());
 }
 
-void UiRmlRuntime::refresh_current_color_svg_elements() {
-    Rml::ElementList svg_elements;
+void UiRmlRuntime::refresh_svg_elements() {
+    svg_elements.clear();
     document->GetElementsByTagName(svg_elements, "svg");
-    current_color_svg_elements.clear();
-    current_color_svg_elements.reserve(svg_elements.size());
     percentage_viewport_svg_elements.clear();
     for (Rml::Element* element : svg_elements) {
-        if (element->HasAttribute("data-bbl-current-color")) {
-            current_color_svg_elements.push_back(element);
-        }
         const bool width = element->HasAttribute("data-bbl-viewport-width");
         const bool height = element->HasAttribute("data-bbl-viewport-height");
         if (width || height)
@@ -1843,7 +1934,10 @@ void UiRmlRuntime::check_percentage_svg_viewports() const {
 bool UiRmlRuntime::sync_svg_current_colors() {
     check_percentage_svg_viewports();
     bool changed = false;
-    for (Rml::Element* element : current_color_svg_elements) {
+    // A shape edit or focus rule can change the paint without changing the root list.
+    for (Rml::Element* element : svg_elements) {
+        if (!element->HasAttribute("data-bbl-current-color"))
+            continue;
         const Rml::Style::ComputedValues& computed = element->GetComputedValues();
         const Rml::Colourb color = computed.color();
         const Rml::Colourb image_color = computed.image_color();

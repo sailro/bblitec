@@ -12,6 +12,7 @@ std::atomic<bool> fixture_source_ready = false, slow_started = false;
 std::atomic<int> fixture_callbacks = 0, retire_checks = 0, dispatched_ticks = 0;
 std::atomic<int> pointer_moves = 0;
 bool release_slow = false;
+bbl::UiElementHandle marker;
 int pulses = 0, attempts = 0;
 const auto deadline = EventLoop::Clock::now() + 5s;
 
@@ -45,13 +46,8 @@ public:
     }
     bool wait_for(std::chrono::milliseconds) {
         require(EventLoop::Clock::now() < deadline, "Window repaint fixture failed to progress");
-        if (pulses == 2 && !slow_started) {
-            std::unique_lock lock(producer_mutex);
-            require(producer_changed.wait_until(lock, deadline, [] { return slow_started.load(); }),
-                    "Second RAF was never dispatched");
-        } else {
-            std::this_thread::yield();
-        }
+        // Keep serving synchronous layout queries during the slow callback.
+        std::this_thread::yield();
         return true;
     }
 };
@@ -84,6 +80,10 @@ void request_frame(bbl::pal::WorkerRealm& realm,
         const int frame = ++fixture_callbacks;
         if (frame == 2) {
             request_frame(realm, run);
+            auto& engine = bbl::pal::window_document_engine();
+            ui_set_attribute(engine, marker, "style", "display:none;");
+            require(bbl::pal::window_element_size(marker).width == 0,
+                    "Hidden marker still has width");
             std::unique_lock lock(producer_mutex);
             // Queue input before the next pulse can observe this slow RAF.
             SDL_Event event{};
@@ -96,6 +96,10 @@ void request_frame(bbl::pal::WorkerRealm& realm,
             producer_changed.notify_all();
             require(producer_changed.wait_until(lock, deadline, [] { return release_slow; }),
                     "Next heartbeat did not release presentation of the old image");
+            EventLoop::current().queue_microtask([&engine] {
+                ui_set_attribute(engine, marker, "style",
+                                 "width:32px;height:20px;background-color:blue;");
+            });
         }
         run->publish(40, 40, std::make_shared<bbl::pal::OffscreenImage>());
         if (frame == 1)
@@ -131,11 +135,18 @@ struct ReceiptPresenter final : WindowPresenter {
         ++retire_checks;
         return fixture_source_ready;
     }
-    bool present(std::span<const WindowCanvasFrame> frames, const UiRenderFrame&,
+    bool present(std::span<const WindowCanvasFrame> frames, const UiRenderFrame& ui,
                  const std::string&) override {
         ++attempts;
         require(frames.size() == 1, "Window lost its canvas frame");
+        const auto painted = [&](bool blue) {
+            return std::any_of(ui.vertices.begin(), ui.vertices.end(), [&](const auto& v) {
+                return v.alpha == 255 && v.green == 0 && (blue ? v.blue : v.red) == 255 &&
+                       (blue ? v.red : v.blue) == 0;
+            });
+        };
         if (attempts <= 2) {
+            require(painted(false), "Initial marker was not painted red");
             require(frames[0].frame.sequence == 2 && fixture_callbacks == 1 &&
                         dispatched_ticks == 1,
                     "Completed RAF did not present its new image or retry repeated RAF");
@@ -150,8 +161,11 @@ struct ReceiptPresenter final : WindowPresenter {
                 release_slow = true;
             }
             producer_changed.notify_all();
+            require(painted(false),
+                    "Presented an intermediate synchronous layout during an unfinished RAF");
             return true;
         }
+        require(painted(true), "Completed frame did not paint the restored marker blue");
         require(attempts == 4 && frames[0].frame.sequence == 4 && fixture_callbacks == 3 &&
                     dispatched_ticks == 3 && pointer_moves == 1,
                 "Completed next RAF did not replace the expired image");
@@ -174,6 +188,9 @@ int main() {
         const auto canvas = ui_create_element(engine, "canvas");
         ui_set_attribute(engine, canvas, "style", "width:40px;height:40px;");
         ui_append_to_root(engine, canvas);
+        marker = ui_create_element(engine, "div");
+        ui_set_attribute(engine, marker, "style", "width:44px;height:20px;background-color:red;");
+        ui_append_to_root(engine, marker);
         on_dom_pointer(engine, DomEventTarget::window(), "pointermove", 1,
                        [canvas](const PlatformMouseEvent& event) {
                            require(window_element_size(canvas).width == 40,

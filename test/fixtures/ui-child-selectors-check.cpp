@@ -97,6 +97,89 @@ int main() {
         ui_append_to_root(engine, direct);
         color(direct, 0, 0, 255);
         assert(runtime.projected_elements.at(direct.value).element == original);
+        // The script keeps a detached button alive, not its old native listeners.
+        const auto button = ui_create_element(engine, "button");
+        int calls = 0;
+        ui_on_click(engine, button, [&] {
+            if (++calls == 1) {
+                ui_remove(engine, button);
+                pal::update_ui_rml_runtime(runtime, 640, 480);
+                ui_append_child(engine, parent, button);
+                pal::update_ui_rml_runtime(runtime, 640, 480);
+            }
+        });
+        const auto retained = runtime.listeners.size();
+        for (int i = 0; i < 4; ++i) {
+            ui_append_child(engine, parent, button);
+            pal::update_ui_rml_runtime(runtime, 640, 480);
+            auto* control = runtime.projected_elements.at(button.value).element;
+            control->DispatchEvent("click", {});
+            assert(calls == i + 1);
+            ui_remove(engine, button);
+            pal::update_ui_rml_runtime(runtime, 640, 480);
+            assert(!runtime.projected_elements.at(button.value).element);
+            assert(runtime.listeners.size() == retained);
+        }
+    }
+    {
+        Engine engine;
+        pal::UiRmlRuntime runtime(engine, window, 640, 480);
+        auto* document = runtime.context->CreateDocument();
+        const auto sheet = [&](const std::string& selector) {
+            document->SetStyleSheetContainer(Rml::Factory::InstanceStyleSheetString(
+                "div { background-color: #000000; }" + selector +
+                " { background-color: #aa0000; }"));
+        };
+        document->SetInnerRML(
+            "<div id='row' class='group'><div id='box'><div id='leaf'/></div></div>"
+            "<div id='next'><div id='other'/></div><div id='last'/>");
+        document->Show();
+        auto* box = document->GetElementById("box");
+        auto* leaf = document->GetElementById("leaf");
+        auto* row = document->GetElementById("row");
+        assert(row && box && leaf);
+        const auto check = [&](const char* id, bool active) {
+            runtime.context->Update();
+            auto* target = document->GetElementById(id);
+            const auto color =
+                target->GetProperty(Rml::PropertyId::BackgroundColor)->Get<Rml::Colourb>();
+            assert(color.red == (active ? 0xaa : 0));
+        };
+        // A changed leaf can affect the subject, its descendants and its following siblings.
+        sheet("div.group#row:has(> #box > .chosen), .group:has(.chosen) #box, "
+              ".group:has(> #box > .chosen) + #next #other, .group:has(.chosen) ~ #last");
+        check("row", false);
+        leaf->SetClass("chosen", true);
+        for (auto id : {"row", "box", "other", "last"})
+            check(id, true);
+        auto removed = box->RemoveChild(leaf);
+        for (auto id : {"row", "box", "other", "last"})
+            check(id, false);
+        box->AppendChild(std::move(removed));
+        check("other", true);
+        row->SetClass("group", false);
+        check("other", false);
+        row->SetClass("group", true);
+        check("row", true);
+        leaf->SetClass("chosen", false);
+        check("last", false);
+        sheet(".group:has(> #box:hover) #leaf");
+        check("leaf", false);
+        box->SetPseudoClass("hover", true);
+        check("leaf", true);
+        box->SetPseudoClass("hover", false);
+        check("leaf", false);
+        // Relative siblings and nested predicates can reach beyond the ancestor chain.
+        sheet(".group:not(:has(.chosen)), #next:has(+ .chosen)");
+        check("row", true);
+        leaf->SetClass("chosen", true);
+        check("row", false);
+        check("next", false);
+        document->GetElementById("last")->SetClass("chosen", true);
+        check("next", true);
+        document->GetElementById("last")->SetClass("chosen", false);
+        check("next", false);
+        document->Close();
     }
     SDL_DestroyWindow(window);
     SDL_Quit();

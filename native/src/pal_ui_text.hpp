@@ -1,12 +1,22 @@
 #pragma once
 
 #include "pal_ui_emoji.hpp"
+#include <RmlUi/Core/Element.h>
 #include <RmlUi/Core/StringUtilities.h>
 #include <string>
 #include <string_view>
 #include <utility>
 
 namespace bbl::pal {
+
+// A color-font run is part of its surrounding text, not an authored span.
+// Keep it out of selector matching and structural child counts.
+class UiEmojiRun final : public Rml::Element {
+public:
+    explicit UiEmojiRun(const Rml::String& tag) : Rml::Element(tag) {
+        SetPseudoElement(PseudoElement::Internal);
+    }
+};
 
 // RmlUi's default font engine does not shape variation selectors. Select the
 // color face for Unicode's emoji defaults or explicit VS16, and leave ordinary
@@ -70,8 +80,8 @@ inline std::string ui_normalize_emoji_presentation(std::string markup) {
             (!text_selector && ui_default_emoji_presentation(static_cast<char32_t>(point)));
         if (emoji || text_selector) {
             constexpr std::string_view open =
-                "<span style=\"font-family:bbl-emoji;line-height:0;\">";
-            constexpr std::string_view close = "</span>";
+                "<bbl-emoji style=\"font-family:bbl-emoji;line-height:0;\">";
+            constexpr std::string_view close = "</bbl-emoji>";
             if (!modified) {
                 result.reserve(markup.size() + open.size() + close.size());
                 modified = true;

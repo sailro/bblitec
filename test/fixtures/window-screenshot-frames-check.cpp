@@ -1,5 +1,6 @@
 #include "pal_ui_rml.cpp"
 #include "window-frame-clock-fixture.hpp"
+#include <atomic>
 #include <cassert>
 #include <fstream>
 
@@ -35,6 +36,11 @@ namespace {
 const std::string final_path = "artifacts/window-screenshot-frames/final.png";
 std::string checkpoint_frames;
 bool capture_ui = false;
+bool engine_capture = false;
+std::atomic<bool> saw_canvas = false;
+#if BBLITE_HAS_ENGINE
+bool replayed_after_canvas = false;
+#endif
 bool reject_first_checkpoint = false;
 bool checked_cleanup = false;
 int presentation_count = 0;
@@ -71,6 +77,21 @@ void request_ready_frame(bbl::pal::WorkerRealm& realm, bbl::UiElementHandle canv
         request_ready_frame(realm, canvas, run, frame + 1);
     });
 }
+#if BBLITE_HAS_ENGINE
+// Present the loading document for longer than the entire engine capture.
+void delayed_canvas(bbl::pal::WorkerRealm& realm, int remaining) {
+    realm.request_animation_frame([&realm, remaining](double) {
+        if (remaining > 0) {
+            delayed_canvas(realm, remaining - 1);
+            return;
+        }
+        auto& engine = bbl::pal::window_document_engine();
+        const auto canvas = bbl::ui_create_element(engine, "canvas");
+        bbl::ui_append_to_root(engine, canvas);
+        request_ready_frame(realm, canvas, bbl::pal::window_canvas(canvas)->rendering_context());
+    });
+}
+#endif
 } // namespace
 
 namespace bbl::pal {
@@ -83,6 +104,10 @@ std::string environment_variable(const char* name) {
         return std::to_string(frame_delta);
     if (key == "BBLITE_TEST_PASS")
         return "1";
+    if (engine_capture && key == "BBLITE_CAPTURE_ENGINE_FRAMES")
+        return "1";
+    if (engine_capture && key == "BBLITE_INPUT_REPLAY")
+        return "KeyA";
     if (key == "BBLITE_MAX_FRAMES")
         return "9";
     if (key == "BBLITE_SCREENSHOT_FRAME")
@@ -104,8 +129,10 @@ struct ScreenshotPresenter final : WindowPresenter {
     OffscreenDevice graphics;
     OffscreenDevice& device() override { return graphics; }
     bool can_present() override { return true; }
-    bool present(std::span<const WindowCanvasFrame>, const UiRenderFrame& ui,
+    bool present(std::span<const WindowCanvasFrame> frames, const UiRenderFrame& ui,
                  const std::string& capture) override {
+        if (engine_capture && !frames.empty())
+            saw_canvas = true;
         if (!checked_cleanup && !checkpoint_frames.empty()) {
             for (const auto& checkpoint :
                  window_screenshot_checkpoints(checkpoint_frames, read_frame_options(), 6)) {
@@ -282,4 +309,21 @@ int main() {
                },
                engine_options) == 1);
     assert(captures.empty());
+
+#if BBLITE_HAS_ENGINE
+    engine_capture = true;
+    capture_ui = true;
+    frame_delta = 10;
+    assert(run_window_application(
+               [](WorkerRealm& realm) {
+                   on_dom_keyboard(window_document_engine(), DomEventTarget::window(), "keydown", 1,
+                                   [](const PlatformKeyboardEvent&) {
+                                       replayed_after_canvas = saw_canvas.load();
+                                   });
+                   delayed_canvas(realm, 12);
+               },
+               engine_options) == 0);
+    assert(saw_canvas && replayed_after_canvas);
+    assert(captures == std::vector<std::string>{final_path});
+#endif
 }

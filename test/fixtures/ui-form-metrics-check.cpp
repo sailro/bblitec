@@ -132,12 +132,33 @@ int main() try {
             labels[index] = label;
         }
 
+        const std::string editor_style =
+            "display:block;font-family:Consolas;font-weight:800;font-size:17px;"
+            "line-height:17px;padding:0;border:none;";
+        const auto input = add("input", editor_style);
+        ui_set_attribute(engine, input, "type", "text");
+        const auto area = add("textarea", editor_style);
+        ui_set_attribute(engine, area, "rows", "1");
         UiRmlRuntime runtime(engine, window, 640, 480);
         update_ui_rml_runtime(runtime, 640, 480);
         static_cast<void>(record_ui_rml_frame(runtime, 640, 480));
         const auto element = [&](UiElementHandle handle) {
             return runtime.projected_elements.at(handle.value).element;
         };
+        // Chromium floors the intrinsic single-line box at the font's normal
+        // line spacing without changing the authored line-height or textarea rows.
+        require(element(input)->GetLineHeight() == 17.f, "computed line height");
+        require(element(input)->GetBox().GetSize().y == 20.f, "short input line height");
+        require(element(area)->GetBox().GetSize().y == 17.f, "textarea row height");
+        ui_set_style_property(engine, input, "font-size", "24px");
+        update_ui_rml_runtime(runtime, 640, 480);
+        require(element(input)->GetBox().GetSize().y == 28.f, "input font change");
+        ui_set_style_property(engine, input, "line-height", "32px");
+        update_ui_rml_runtime(runtime, 640, 480);
+        require(element(input)->GetBox().GetSize().y == 32.f, "tall input line height");
+        ui_set_style_property(engine, input, "height", "12px");
+        update_ui_rml_runtime(runtime, 640, 480);
+        require(element(input)->GetBox().GetSize().y == 12.f, "authored input height");
         // Chromium sizes this select to 180x19: border, a 4px inset, the
         // longest label rounded up, then 16px for the arrow.
         const auto size = element(intrinsic)->GetBox().GetSize(Rml::BoxArea::Border);

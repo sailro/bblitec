@@ -142,6 +142,16 @@ int main() try {
         const auto& frame = pal::record_ui_rml_frame(runtime, 640, 480);
         assert(std::any_of(frame.draws.begin(), frame.draws.end(),
                            [](const auto& draw) { return draw.texture_id != 0; }));
+        // The same source can be smooth on one box and pixelated on another.
+        const auto nearest_backgrounds = [&](const char* sampling) {
+            ui_set_style_property(engine, parent, "image-rendering", sampling);
+            update();
+            const auto& painted = pal::record_ui_rml_frame(runtime, 640, 480);
+            return std::count_if(painted.draws.begin(), painted.draws.end(),
+                                 [](const auto& draw) { return draw.nearest_sampling; });
+        };
+        assert(nearest_backgrounds("pixelated") == 1);
+        assert(nearest_backgrounds("auto") == 0);
         // A colour after a keyword resets the clip.
         write_background("#abcdef");
         update();

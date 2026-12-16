@@ -1,5 +1,6 @@
 #include "pal_ui_packaged_mirror.hpp"
 #include "pal_ui_rml.cpp"
+#include "ui-text-content.hpp"
 #include <RmlUi/Core/ElementScroll.h>
 #include <cassert>
 
@@ -14,15 +15,6 @@ void set_http_document_origin(std::string_view) {}
 std::string environment_variable(const char*) { return {}; }
 double performance_milliseconds() { return 0; }
 } // namespace bbl::pal
-
-std::string text_content(Rml::Element& element) {
-    if (auto* text = dynamic_cast<Rml::ElementText*>(&element))
-        return text->GetText();
-    std::string result;
-    for (int i = 0; i < element.GetNumChildren(); ++i)
-        result += text_content(*element.GetChild(i));
-    return result;
-}
 
 int main() {
     using namespace bbl;

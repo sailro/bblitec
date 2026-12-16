@@ -443,7 +443,7 @@ inline UiSvgMarkup ui_svg_markup(const Engine& engine, UiElementHandle root_hand
         bool raster = false;
         std::optional<UiSvgDropShadow> drop_shadow = std::nullopt;
     };
-    // pointer-events: auto is visiblePainted (SVG 1.1 §16.6), the one painted form represented.
+    // auto uses painted geometry. fill, stroke and all select geometry independent of paint.
     // As for HTML elements, a reached pointer listener opts an element in unless a declaration
     // decides; otherwise the value inherits.
     const auto takes_pointer = [&](UiElementHandle handle, const UiElementRecord& record,
@@ -454,11 +454,10 @@ inline UiSvgMarkup ui_svg_markup(const Engine& engine, UiElementHandle root_hand
                         ? "auto"
                         : std::string(inherited);
         const auto keyword = ui_svg_paint_keyword(value);
-        if (keyword != "auto" && keyword != "visiblepainted" && keyword != "none")
-            throw std::runtime_error("Retained SVG pointer-events supports auto, visiblePainted "
-                                     "and none, not '" +
-                                     value + "'.");
-        return std::pair{value, keyword != "none"};
+        if (keyword != "auto" && keyword != "visiblepainted" && keyword != "none" &&
+            keyword != "stroke" && keyword != "fill" && keyword != "all")
+            throw std::runtime_error("Unsupported retained SVG pointer-events: " + value);
+        return std::pair{keyword, keyword != "none"};
     };
     const auto [root_pointer, root_takes_pointer] =
         takes_pointer(root_handle, root, context.pointer_events);
@@ -676,7 +675,8 @@ inline UiSvgMarkup ui_svg_markup(const Engine& engine, UiElementHandle root_hand
             // Painted geometry: a fill area (a line has none) and a stroke band of its width.
             UiSvgHitShape hit;
             hit.target = handle;
-            hit.pointer = takes_pointer(handle, child, parent_pointer).second;
+            const auto [mode, enabled] = takes_pointer(handle, child, parent_pointer);
+            hit.pointer = enabled;
             auto outline = ui_svg_shape_outline(child, [&](std::string_view name) {
                 const auto found = child.attributes.find(std::string(name));
                 return found == child.attributes.end() ? 0.0 : ui_svg_pixels(found->second, name);
@@ -701,8 +701,11 @@ inline UiSvgMarkup ui_svg_markup(const Engine& engine, UiElementHandle root_hand
                                  std::move(hit), true, std::nullopt});
                 continue;
             }
-            hit.fill = tag != "line" && ui_svg_paint_keyword(values[0]) != "none";
-            if (ui_svg_paint_keyword(values[1]) != "none")
+            const bool painted = mode == "auto" || mode == "visiblepainted";
+            hit.fill = tag != "line" && (mode == "all" || mode == "fill" ||
+                                         (painted && ui_svg_paint_keyword(values[0]) != "none"));
+            if (mode == "all" || mode == "stroke" ||
+                (painted && ui_svg_paint_keyword(values[1]) != "none"))
                 hit.stroke_width =
                     values[2].empty() ? 1.0 : ui_svg_pixels(values[2], "stroke-width");
             const auto shadow = ui_svg_parse_drop_shadow(resolve(handle, child, "filter", ""));

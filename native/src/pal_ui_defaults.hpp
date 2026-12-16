@@ -4,6 +4,12 @@
 
 namespace bbl::pal {
 
+// Scene overlays, unlike Window pages, leave the scene canvas exposed by default.
+inline constexpr std::string_view ui_overlay_pointer_css =
+    "html{pointer-events:none;}summary,input[type=number],input[type=checkbox],input[type=color],"
+    ":where(input[type=range]),select,select selectbox,select option,scrollbarvertical,"
+    "scrollbarhorizontal{pointer-events:auto;}\n";
+
 // Browser defaults stay below author rules for both constructed elements and
 // unbound innerHTML descendants. Keep one sheet for the PAL and layout fixtures.
 // Control colors are Chromium 152's light palette; each :bbl-dark-scheme
@@ -20,7 +26,7 @@ inline constexpr std::string_view ui_user_agent_css =
     // Chromium's video: its poster (docs/fidelity.md) fits its box, keeping its aspect ratio.
     "video{object-fit:contain;}\n"
     "details,summary{display:block;}\n"
-    "summary{tab-index:auto;pointer-events:auto;cursor:pointer;}\n"
+    "summary{tab-index:auto;cursor:pointer;}\n"
     // Chromium's inside disclosure marker: a 0.66em symbol and 0.4em before the text,
     // placed inside the content box by UiSummaryElement so authored padding pads around both.
     "details > summary:first-of-type{decorator:bbl-native-control-mark();}\n"
@@ -79,13 +85,13 @@ inline constexpr std::string_view ui_user_agent_css =
     "input[type=number]{display:inline-block;box-sizing:content-box;padding:2px 3px;"
     "border-width:1px;border-style:solid;border-color:#767676;"
     "background-color:#ffffff;color:#000000;font-family:sans-serif;font-size:13.333333px;"
-    "font-weight:normal;font-style:normal;line-height:normal;tab-index:auto;pointer-events:auto;}\n"
+    "font-weight:normal;font-style:normal;line-height:normal;tab-index:auto;}\n"
     "input[type=number]:where(:bbl-dark-scheme){border-color:#858585;background-color:#3b3b3b;"
     "color:#ffffff;}\n"
     "input:where([type=number]:disabled){opacity:0.45;}\n"
     "input[type=checkbox]{display:inline-block;width:13px;height:13px;margin:3px 3px 3px 4px;"
     "padding:0;border-width:1px;border-style:solid;border-color:#767676;border-radius:2px;background-color:#ffffff;"
-    "box-sizing:border-box;tab-index:auto;pointer-events:auto;}\n"
+    "box-sizing:border-box;tab-index:auto;}\n"
     "input[type=checkbox]:where(:bbl-dark-scheme){border-color:#858585;background-color:#3b3b3b;}\n"
     "input[type=checkbox]:checked{background-color:#0075ff;border-color:#0075ff;"
     "decorator:bbl-native-control-mark();}\n"
@@ -96,7 +102,7 @@ inline constexpr std::string_view ui_user_agent_css =
     "input:where([type=checkbox]:disabled){opacity:0.45;}\n"
     "input[type=color]{display:inline-block;width:50px;height:27px;box-sizing:border-box;"
     "padding:1px 2px;border-width:1px;border-style:solid;border-color:#767676;border-radius:2px;background-color:#efefef;"
-    "tab-index:auto;pointer-events:auto;cursor:pointer;}\n"
+    "tab-index:auto;cursor:pointer;}\n"
     "input[type=color]:where(:bbl-dark-scheme){border-color:#6b6b6b;background-color:#6b6b6b;}\n"
     "input:where([type=color]:disabled){opacity:0.45;}\n"
     // Chromium's search field: border-box sizing, and its cancel button after the text, shown
@@ -110,15 +116,15 @@ inline constexpr std::string_view ui_user_agent_css =
     "padding:0;border-width:1px;border-style:solid;border-color:#767676;border-radius:2px;"
     "background-color:#ffffff;color:#000000;font-family:sans-serif;font-size:13.333333px;"
     "font-weight:normal;font-style:normal;line-height:normal;"
-    "tab-index:auto;pointer-events:auto;nav-up:none;nav-down:none;}\n"
+    "tab-index:auto;nav-up:none;nav-down:none;}\n"
     "select:where(:bbl-dark-scheme){border-color:#858585;background-color:#3b3b3b;"
     "color:#ffffff;}\n"
     "select selectvalue{display:block;overflow:hidden;white-space:nowrap;focus:none;}\n"
     "select selectarrow{width:20px;height:20px;background-color:transparent;focus:none;"
     "decorator:bbl-native-select-arrow();}\n"
     "select selectbox{display:block;background-color:#ffffff;color:#000000;"
-    "border-width:1px;border-style:solid;border-color:#767676;max-height:240px;pointer-events:auto;}\n"
-    "select option{display:block;padding:2px 4px;pointer-events:auto;}\n"
+    "border-width:1px;border-style:solid;border-color:#767676;max-height:240px;}\n"
+    "select option{display:block;padding:2px 4px;}\n"
     "select option:hover,select option:checked{background-color:#0075ff;color:#ffffff;}\n"
     // Chromium's open menu is a separate widget; it takes the closed control's palette.
     "select:where(:bbl-dark-scheme) selectbox{background-color:#3b3b3b;color:#ffffff;"
@@ -126,7 +132,7 @@ inline constexpr std::string_view ui_user_agent_css =
     "select:where(:bbl-dark-scheme) option:hover,select:where(:bbl-dark-scheme) option:checked"
     "{background-color:#99c8ff;color:#3b3b3b;}\n"
     ":where(input[type=range]){display:inline-block;box-sizing:content-box;width:auto;height:auto;margin:2px;padding:0;"
-    "border-width:0;tab-index:auto;pointer-events:auto;}\n"
+    "border-width:0;tab-index:auto;}\n"
     ":where(input[type=range]){decorator:bbl-native-range();}\n"
     ":where(input[type=range]) > :where(slidertrack){height:auto;margin:0;background-color:transparent;border-width:0;}\n"
     ":where(input[type=range]) > :where(sliderbar){width:16px;height:16px;background-color:transparent;}\n"
@@ -135,10 +141,8 @@ inline constexpr std::string_view ui_user_agent_css =
     // RmlUi creates unstyled scrollbar elements on overflow. In particular,
     // an auto-width vertical scrollbar consumes the entire containing block.
     // Give both axes density-independent geometry and a visible drag handle.
-    // Built-in scroll controls need input even though the overlay document
-    // passes through pointer events by default, just like reached buttons.
-    "scrollbarvertical{width:15dp;pointer-events:auto;}\n"
-    "scrollbarhorizontal{height:15dp;pointer-events:auto;}\n"
+    "scrollbarvertical{width:15dp;}\n"
+    "scrollbarhorizontal{height:15dp;}\n"
     "scrollbarvertical,scrollbarhorizontal,scrollbarcorner{background-color:#fcfcfc;}\n"
     "scrollbarvertical slidertrack{width:15dp;}\n"
     "scrollbarhorizontal slidertrack{height:15dp;}\n"

@@ -145,6 +145,53 @@ int main() try {
         const auto track_rect = ui_get_client_rect(engine, track);
         expect_near(static_cast<float>(track_rect.top), 260.f);
         expect_near(static_cast<float>(track_rect.height), 200.f);
+
+        // Insets resolve to layout units before opposing edges size the box and before
+        // transforms. The sign matters: a negative fraction truncates toward zero.
+        const auto anchor = ui_create_element(engine, "div");
+        ui_set_attribute(engine, anchor, "style",
+                         "position:absolute;left:200px;top:120px;width:117px;height:85px;"
+                         "transform-origin:0 0;transform:scale(.5);");
+        const auto inset = ui_create_element(engine, "div");
+        ui_append_child(engine, anchor, inset);
+        ui_append_to_root(engine, anchor);
+        ui_set_attribute(engine, inset, "style",
+                         "position:absolute;left:-37.2px;right:4.2px;top:3.8px;bottom:7.8px;");
+        pal::update_ui_rml_runtime(runtime, 1280, 720);
+        const auto fitted = ui_get_client_rect(engine, inset);
+        assert(fitted.left == 181.40625 && fitted.top == 121.8984375);
+        assert(fitted.bounding_width == 75 && fitted.bounding_height == 36.703125);
+        ui_set_attribute(engine, inset, "style",
+                         "position:relative;right:33.3%;bottom:-1.2px;width:24px;height:10px;");
+        pal::update_ui_rml_runtime(runtime, 1280, 720);
+        const auto shifted = ui_get_client_rect(engine, inset);
+        assert(shifted.left == 180.5234375 && shifted.top == 120.59375);
+        ui_remove(engine, anchor);
+
+        // Identical inline declarations share projection, but not across viewport changes.
+        ui_set_attribute(engine, track, "style", "width:calc(10vw - 2px);height:200px;");
+        pal::update_ui_rml_runtime(runtime, 1280, 720);
+        expect_near(static_cast<float>(ui_get_client_rect(engine, track).offset_width), 126.f);
+        pal::update_ui_rml_runtime(runtime, 800, 600);
+        expect_near(static_cast<float>(ui_get_client_rect(engine, track).offset_width), 78.f);
+        ui_set_attribute(engine, track, "style", "width:10px;height:200px;");
+
+        // A transformed ancestor changes the visual border box, not the layout dimensions.
+        ui_set_style_property(engine, rail, "transform", "scale(0.5)");
+        ui_set_style_property(engine, track, "border", "2px solid red");
+        pal::update_ui_rml_runtime(runtime, 1280, 720);
+        const auto scaled = ui_get_client_rect(engine, track);
+        expect_near(static_cast<float>(scaled.offset_width), 14.f);
+        expect_near(static_cast<float>(scaled.offset_height), 204.f);
+        expect_near(static_cast<float>(scaled.width), 10.f);
+        expect_near(static_cast<float>(scaled.height), 200.f);
+        expect_near(static_cast<float>(scaled.bounding_width), 7.f);
+        expect_near(static_cast<float>(scaled.bounding_height), 102.f);
+        ui_set_style_property(engine, rail, "transform", "rotate(90deg)");
+        pal::update_ui_rml_runtime(runtime, 1280, 720);
+        const auto rotated = ui_get_client_rect(engine, track);
+        expect_near(static_cast<float>(rotated.bounding_width), 204.f);
+        expect_near(static_cast<float>(rotated.bounding_height), 14.f);
     }
     SDL_DestroyWindow(window);
     SDL_Quit();

@@ -192,6 +192,7 @@ int main() {
     expect_parse_error("UiText@00", "Text input replay contains invalid UTF-8 byte encoding.");
     expect_parse_error("UiText@zz", "Text input replay contains invalid UTF-8 byte encoding.");
     expect_parse_error("UiClick@10", "A coordinate input replay action requires @x:y.");
+    expect_parse_error("UiWheelUp@10", "A coordinate input replay action requires @x:y.");
     expect_parse_error("WindowResize@10:abc",
                        "A coordinate input replay action requires integer x:y values.");
 
@@ -278,6 +279,21 @@ int main() {
         assert(events[1].type == SDL_EVENT_MOUSE_WHEEL && events[1].wheel.y == -1.f);
     }
 
+    // A zoom or scroll can target a window point without moving the system cursor.
+    replay_source = "UiWheelUp@17:23,UiWheelDown@0:39";
+    PlatformInputReplay wheel_replay;
+    Engine wheel_engine;
+    wheel_replay.dispatch(0, window, wheel_engine);
+    wheel_replay.dispatch(1, window, wheel_engine);
+    {
+        const auto events = drain_events();
+        assert(events.size() == 2);
+        assert(events[0].type == SDL_EVENT_MOUSE_WHEEL && events[0].wheel.y == 1.f &&
+               events[0].wheel.mouse_x == 17.f && events[0].wheel.mouse_y == 23.f);
+        assert(events[1].type == SDL_EVENT_MOUSE_WHEEL && events[1].wheel.y == -1.f &&
+               events[1].wheel.mouse_x == 0.f && events[1].wheel.mouse_y == 39.f);
+    }
+
     // WindowResize@320:240 and WindowClose.
     all_replay.dispatch(5, window, engine);
     int resized_w = 0, resized_h = 0;
@@ -341,6 +357,39 @@ int main() {
         assert(events[5].type == SDL_EVENT_KEY_UP && events[5].key.scancode == SDL_SCANCODE_A &&
                events[5].key.mod == SDL_KMOD_CTRL);
     }
+
+    // A resumed tape keeps held keys on its engine. The Window can consume the packets
+    // after the chord has ended, without borrowing or changing the live keyboard state.
+    const auto host_modifiers = SDL_GetModState();
+    replay_source = "+ControlLeft,+ControlRight,-ControlLeft,+ShiftRight,+AltLeft,+MetaRight,"
+                    "UiWheelUp@40:50,UiClick@33:44,-AltLeft,-ControlRight,UiMove@81:96,"
+                    "-MetaRight,-ShiftRight,MouseLeft";
+    Engine chord_engine;
+    sync_engine_canvas_size(window, chord_engine);
+    PlatformInputReplay first;
+    for (long frame = 0; frame < 5; ++frame)
+        first.dispatch(frame, window, chord_engine);
+    PlatformInputReplay resumed;
+    for (long frame = 5; frame < 14; ++frame)
+        resumed.dispatch(frame, window, chord_engine);
+    assert(SDL_GetModState() == host_modifiers);
+    int keys = 0, pointers = 0;
+    for (const auto& event : drain_events()) {
+        if (!is_replayed_ui_event(event))
+            continue;
+        if (event.type == SDL_EVENT_KEY_DOWN || event.type == SDL_EVENT_KEY_UP) {
+            ++keys;
+            if (keys == 3)
+                assert(event.key.mod == SDL_KMOD_RCTRL);
+            continue;
+        }
+        PlatformMouseEvent pointer{};
+        set_dom_pointer_context(1.0, pointer, event);
+        ++pointers;
+        assert(pointer.ctrl_key == (pointers <= 4) && pointer.alt_key == (pointers <= 4));
+        assert(pointer.shift_key == (pointers <= 5) && pointer.meta_key == (pointers <= 5));
+    }
+    assert(keys == 10 && pointers == 7);
 
     SDL_DestroyWindow(window);
     SDL_Quit();

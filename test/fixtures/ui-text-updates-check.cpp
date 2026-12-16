@@ -196,6 +196,103 @@ int main() {
         assert(raw(plain)->GetChild(0)->GetTagName() == "span");
         static_cast<void>(record_ui_rml_frame(runtime, 640, 480));
     }
+    {
+        Engine engine;
+        const auto label = ui_create_element(engine, "div");
+        ui_set_attribute(
+            engine, label, "style",
+            "position:absolute;left:40px;top:40px;display:flex;pointer-events:auto;font:20px Arial;");
+        const auto text = ui_create_text_node(engine, "Sample");
+        ui_append_child(engine, label, text);
+        ui_append_to_root(engine, label);
+        UiRmlRuntime runtime(engine, window, 640, 480);
+        const auto check = [&] {
+            update_ui_rml_runtime(runtime, 640, 480);
+            auto* box = runtime.projected_elements.at(text.value).element;
+            const auto size = box->GetBox().GetSize();
+            const auto point = box->GetAbsoluteOffset(Rml::BoxArea::Content) + size * 0.5f;
+            assert(size.x > 0 && size.y > 0);
+            auto* hit = runtime.context->GetElementAtPoint(point);
+            assert(runtime.event_path(hit).front() == DomEventTarget::node(label.value));
+        };
+        check();
+        const auto sibling = ui_create_element(engine, "div");
+        ui_append_to_root(engine, sibling);
+        check();
+        ui_set_style_property(engine, label, "display", "grid");
+        ui_set_text(engine, text, "Second");
+        check();
+        ui_set_style_property(engine, label, "display", "flex");
+        check();
+    }
+    {
+        Engine engine;
+        const auto sheet = ui_create_element(engine, "style");
+        ui_add_class_style(engine, sheet, "row", "display:flex;align-items:center;gap:4px;");
+        ui_add_class_style(engine, sheet, "grid", "display:grid;grid-template-columns:1fr;");
+        ui_append_to_root(engine, sheet);
+        // A specialized instancer must still wrap text during the initial projection.
+        const auto summary = ui_create_element(engine, "summary");
+        ui_set_attribute(engine, summary, "class", "row");
+        const auto caption = ui_create_text_node(engine, "caption");
+        ui_append_child(engine, summary, caption);
+        ui_append_to_root(engine, summary);
+        UiRmlRuntime runtime(engine, window, 640, 480);
+        assert(runtime.projected_elements.at(caption.value).text_wrapped);
+        for (const char* tag : {"span", "button"}) {
+            const auto group = ui_create_element(engine, tag);
+            ui_set_attribute(engine, group, "class", "row");
+            const auto label = ui_create_text_node(engine, "abc");
+            const auto image = ui_create_element(engine, "i");
+            ui_set_attribute(engine, image, "style", "width:6px;height:7px;");
+            ui_append_child(engine, group, image);
+            ui_append_child(engine, group, label);
+            // A host can start empty and acquire text after projection.
+            const auto late = ui_create_element(engine, tag);
+            ui_append_to_root(engine, late);
+            update_ui_rml_runtime(runtime, 640, 480);
+            ui_append_to_root(engine, group);
+            ui_set_text(engine, late, "new");
+            ui_set_attribute(engine, late, "class", "row");
+            const auto leaf = ui_create_element(engine, tag);
+            ui_set_attribute(engine, leaf, "class", "grid");
+            ui_set_text(engine, leaf, "xyz");
+            ui_append_to_root(engine, leaf);
+            // The first style pass must create anonymous items before measuring the row.
+            runtime.sync_tree();
+            runtime.context->Update();
+            const auto& text = runtime.projected_elements.at(label.value);
+            assert(runtime.projected_elements.at(late.value).text_wrapped);
+            assert(text.text_wrapped);
+            assert(text.element->GetBox().GetSize().x > 0);
+            assert(runtime.projected_elements.at(leaf.value).text_wrapped);
+            const auto check = [&](const char* cls, bool wrap) {
+                ui_set_attribute(engine, group, "class", cls);
+                ui_set_attribute(engine, leaf, "class", cls);
+                update_ui_rml_runtime(runtime, 640, 480);
+                assert(text.text_wrapped == wrap);
+                assert(runtime.projected_elements.at(leaf.value).text_wrapped == wrap);
+                assert(runtime.projected_elements.at(group.value).element->GetChild(0) ==
+                       runtime.projected_elements.at(image.value).element);
+            };
+            check("", false);
+            check("row", true);
+            check("grid", true);
+            ui_remove(engine, leaf);
+            ui_remove(engine, group);
+            ui_remove(engine, late);
+            update_ui_rml_runtime(runtime, 640, 480);
+            ui_set_attribute(engine, group, "class", "");
+            ui_set_text(engine, label, "again");
+            ui_append_to_root(engine, group);
+            update_ui_rml_runtime(runtime, 640, 480);
+            assert(!runtime.projected_elements.at(label.value).text_wrapped);
+            ui_set_attribute(engine, group, "class", "row");
+            runtime.sync_tree();
+            runtime.context->Update();
+            assert(runtime.projected_elements.at(label.value).text_wrapped);
+        }
+    }
     check_hidden_hud(window);
     SDL_DestroyWindow(window);
     SDL_Quit();

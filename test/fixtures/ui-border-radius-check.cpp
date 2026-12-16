@@ -74,6 +74,20 @@ int main() {
         ui_set_style_property(engine, spinner, "border-radius", "75%");
         update();
         expect_ellipse(*raw, 96, 48, 4, 75);
+        // Hit testing uses the same overlap-scaled ellipse as painting, including the border.
+        assert(!raw->IsPointWithinElement({21, 21}));
+        assert(!raw->IsPointWithinElement({115, 67}));
+        assert(!raw->IsPointWithinElement({28, 28}));
+        assert(raw->IsPointWithinElement({68, 21}));
+        assert(raw->IsPointWithinElement({23, 43}));
+        assert(raw->IsPointWithinElement({113, 43}));
+        assert(raw->IsPointWithinElement({68, 44}));
+
+        // Shared edges belong to the next box, not both.
+        assert(raw->IsPointWithinElement({20, 44}));
+        assert(raw->IsPointWithinElement({68, 20}));
+        assert(!raw->IsPointWithinElement({116, 44}));
+        assert(!raw->IsPointWithinElement({68, 68}));
 
         // Absolute radii keep fractional precision; each shorthand corner resolves independently.
         ui_set_style_property(engine, spinner, "border-radius", "12.5px 25% 10% 0");
@@ -86,6 +100,8 @@ int main() {
         expect_near(corners[2].x, 9.6f);
         expect_near(corners[2].y, 4.8f);
         assert(corners[3] == Rml::Vector2f(0));
+        assert(!raw->IsPointWithinElement({21, 21}));
+        assert(raw->IsPointWithinElement({21, 67}));
 
         ui_set_style_property(engine, spinner, "border-radius", "50%");
         ui_set_attribute(engine, spinner, "class", "spinner outlined");
@@ -122,6 +138,23 @@ int main() {
         update();
         expect_ellipse(*raw, 120, 48, 4);
         assert(!pal::record_ui_rml_frame(runtime, 640, 480).textures.empty());
+    }
+    {
+        Engine engine;
+        const auto button = ui_create_element(engine, "button");
+        ui_set_attribute(
+            engine, button, "style",
+            "position:absolute;left:150px;top:20px;box-sizing:border-box;"
+            "width:22px;height:22px;border:none;padding:0;border-radius:50%;pointer-events:auto;");
+        ui_append_to_root(engine, button);
+        pal::UiRmlRuntime runtime(engine, window, 640, 480);
+        auto* raw = runtime.projected_elements.at(button.value).element;
+        assert(raw && runtime.context->GetElementAtPoint({161, 31}) == raw);
+        assert(runtime.context->GetElementAtPoint({151, 22}) != raw);
+        assert(runtime.context->GetElementAtPoint({154, 24}) == raw);
+        ui_set_style_property(engine, button, "border-radius", "0");
+        pal::update_ui_rml_runtime(runtime, 640, 480);
+        assert(runtime.context->GetElementAtPoint({151, 22}) == raw);
     }
     SDL_DestroyWindow(window);
     SDL_Quit();

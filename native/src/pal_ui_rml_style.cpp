@@ -451,64 +451,6 @@ std::string rml_css_transitions(std::string_view source) {
     return result;
 }
 
-std::string rml_css_grid_baseline_fallback(std::string_view declarations) {
-    // RmlUi's grid formatter refuses `baseline` alignment on grid containers;
-    // degrade only grid rules' `baseline` alignment to `flex-start` while
-    // leaving flex `align-items: baseline` intact.
-    bool is_grid = false;
-    bool has_baseline = false;
-    for_each_css_declaration(
-        declarations,
-        [&](std::string_view declaration, std::size_t) {
-            const auto colon = declaration.find(':');
-            if (colon == std::string_view::npos)
-                return;
-            const auto name = trim_css_token(declaration.substr(0, colon));
-            const auto [declared, _] = split_css_important(declaration.substr(colon + 1));
-            const auto value = trim_css_token(declared);
-            if (ascii_iequals(name, "display") &&
-                (ascii_iequals(value, "grid") || ascii_iequals(value, "inline-grid"))) {
-                is_grid = true;
-            } else if ((ascii_iequals(name, "align-items") ||
-                        ascii_iequals(name, "justify-items") || ascii_iequals(name, "align-self") ||
-                        ascii_iequals(name, "justify-self")) &&
-                       ascii_iequals(value, "baseline")) {
-                has_baseline = true;
-            }
-        },
-        false);
-    if (!is_grid || !has_baseline)
-        return std::string(declarations);
-    std::string result;
-    result.reserve(declarations.size());
-    std::size_t copied = 0;
-    for_each_css_declaration(
-        declarations,
-        [&](std::string_view declaration, std::size_t end) {
-            const auto colon = declaration.find(':');
-            if (colon == std::string_view::npos)
-                return;
-            const auto name = trim_css_token(declaration.substr(0, colon));
-            if (!ascii_iequals(name, "align-items") && !ascii_iequals(name, "justify-items") &&
-                !ascii_iequals(name, "align-self") && !ascii_iequals(name, "justify-self"))
-                return;
-            const auto [declared, important] = split_css_important(declaration.substr(colon + 1));
-            if (!ascii_iequals(trim_css_token(declared), "baseline"))
-                return;
-            const std::size_t start =
-                static_cast<std::size_t>(declaration.data() - declarations.data());
-            result.append(declarations.substr(copied, start - copied));
-            result += name;
-            result += ":flex-start";
-            if (important)
-                result += " !important";
-            copied = end;
-        },
-        false);
-    result.append(declarations.substr(copied));
-    return result;
-}
-
 std::string rml_css_filter_arguments(std::string value) {
     // RmlUi's drop-shadow shorthand is ordered: its color precedes lengths.
     // Browser CSS also permits a trailing color, including in live style writes.
@@ -1271,12 +1213,14 @@ void UiRmlRuntime::set_projected_property(Rml::Element& element, const std::stri
         element.RemoveProperty("--bbl-transform-origin");
     }
     const bool checked = name == "float" || name == "clear" || name == "object-fit" ||
-                         name == "filter" || name == "overflow-wrap" || name == "word-break" ||
-                         name == "flex" || name.starts_with("flex-") || name == "align-self" ||
-                         name == "align-content" || name == "row-gap" || name == "column-gap" ||
-                         name.starts_with("padding-") || name == "margin-left" ||
-                         name == "margin-right" || name == "box-shadow" || name == "accent-color" ||
-                         name == "color-scheme" || name == "text-decoration" || name == "order";
+                         name == "filter" || name == "mix-blend-mode" || name == "overflow-wrap" ||
+                         name == "word-break" || name == "flex" || name.starts_with("flex-") ||
+                         name == "align-self" || name == "align-content" || name == "row-gap" ||
+                         name == "column-gap" || name == "columns" || name == "break-inside" ||
+                         name == "column-rule" || name.starts_with("padding-") ||
+                         name == "margin-left" || name == "margin-right" || name == "box-shadow" ||
+                         name == "accent-color" || name == "color-scheme" ||
+                         name == "text-decoration" || name == "order";
     // Motion values keep their case (keyframes names) and refuse rather than drop, as a
     // background colour (custom property names keep their case) does.
     const bool motion = is_ui_motion_property(name);
@@ -1405,6 +1349,9 @@ void UiRmlRuntime::sync_style_sheet(bool viewport_changed) {
     if (!viewport_changed && projected_style_revision == engine.ui_style_revision &&
         document->GetStyleSheetContainer())
         return;
+    // Viewport, density and root-font changes all rebuild the sheet. Inline CSS
+    // length math must be evaluated against the same metrics as that sheet.
+    projected_style_attributes.clear();
     parameterized_keyframes_dirty = false;
     // Browser user-agent defaults belong below author rules, in the
     // user-agent origin revert rolls back to. Keeping them in this cascade
@@ -1412,8 +1359,13 @@ void UiRmlRuntime::sync_style_sheet(bool viewport_changed) {
     // participate in the ordinary RmlUi cascade.
     std::string user_agent(ui_user_agent_css);
     user_agent +=
-        "html{width:100%;height:100%;font-family:initial;font-size:initial;line-height:initial;"
-        "pointer-events:none;}head{display:none;}body{display:block;height:100%;}\n";
+        "html{width:100%;height:100%;font-family:initial;font-size:initial;line-height:initial;}"
+        "head{display:none;}body{display:block;height:100%;}\n";
+    // Only the synthetic overlay passes through to a background scene. A Window
+    // has real canvas elements, so ordinary boxes participate in CSS hit testing.
+    const bool overlay = !engine.dom_input || engine.dom_input->canvas_background;
+    if (overlay)
+        user_agent += ui_overlay_pointer_css;
     user_agent = project_css(std::move(user_agent));
     std::string source;
     std::vector<Rml::String> selectors;
@@ -1463,7 +1415,7 @@ void UiRmlRuntime::sync_style_sheet(bool viewport_changed) {
                               &generated_rule_sources, &element_rules_cache, &element_rule_sources,
                               &any_private_state_rule, &any_generated_state_rule,
                               &rule_uses_interaction_state, &animation_declarations,
-                              &collect_selector_attrs, &rule_order,
+                              &collect_selector_attrs, &rule_order, overlay,
                               this](std::uint32_t style_elem_index, std::size_t rule_index,
                                     const UiStyleRule& rule) {
         const std::size_t order = rule_order++;
@@ -1484,7 +1436,7 @@ void UiRmlRuntime::sync_style_sheet(bool viewport_changed) {
             observes_focus_within ||
             ui_selector_uses_test(rule.sequence, UiSelectorTestKind::FocusWithin);
         observes_generated_content = observes_generated_content || rule.content.has_value();
-        std::string public_declarations;
+        std::string public_style;
         if (rule.generated != UiGeneratedPart::None) {
             std::string declarations = filter_private_ui_declarations(rule.style, true);
             const bool abs_inline =
@@ -1497,12 +1449,12 @@ void UiRmlRuntime::sync_style_sheet(bool viewport_changed) {
                      abs_inline, uses_state, rule.orientation, rule.viewport, rule.media});
                 generated_rule_sources.push_back(&rule);
             }
-            public_declarations = filter_private_ui_declarations(rule.style, false);
+            public_style = filter_private_ui_declarations(rule.style, false);
         } else if (rule.range == UiRangePart::None && rule.scrollbar == UiScrollbarPart::None) {
             ProjectedUiStyleSource projected_source = project_ui_style_source(rule.style);
-            public_declarations = std::move(projected_source.public_declarations);
+            public_style = std::move(projected_source.public_declarations);
             if (!projected_source.private_declarations.empty() ||
-                projected_source.declares_pointer_events) {
+                (overlay && projected_source.declares_pointer_events)) {
                 const bool uses_state = rule_uses_interaction_state(rule);
                 any_private_state_rule = any_private_state_rule || uses_state;
                 private_rules_cache.push_back({order, ui_style_rule_specificity(rule),
@@ -1512,10 +1464,8 @@ void UiRmlRuntime::sync_style_sheet(bool viewport_changed) {
                 private_rule_sources.push_back(&rule);
             }
         } else {
-            public_declarations = filter_private_ui_declarations(rule.style, false);
+            public_style = filter_private_ui_declarations(rule.style, false);
         }
-        const std::string public_style =
-            rml_css_grid_baseline_fallback(std::move(public_declarations));
         require_parsed_motion(public_style);
         if (public_style.find("animation:") != std::string::npos ||
             public_style.find("animation :") != std::string::npos) {
@@ -1936,7 +1886,7 @@ void UiRmlRuntime::StyleRuleBucketIndex::collect(const UiElementRecord& record,
 }
 
 std::string UiRmlRuntime::resolved_style_attribute(UiElementHandle handle,
-                                                   const UiElementRecord& record) const {
+                                                   const UiElementRecord& record) {
     std::string style;
     const auto append = [&style](std::string_view declaration) {
         if (declaration.empty())
@@ -1967,20 +1917,15 @@ std::string UiRmlRuntime::resolved_style_attribute(UiElementHandle handle,
         inline_style != record.attributes.end())
         append(inline_style->second);
 
-    // The retained document covers the viewport, but browser overlays do
-    // not replace the scene canvas as an input target. Keep ordinary UI
-    // transparent to hit-testing and opt reached listeners back in. An
-    // explicit source pointer-events declaration still wins.
-    std::string pointer_events_probe = style;
-    const bool has_pointer_events =
-        record.style_properties.contains("pointer-events") ||
-        !take_css_declaration(pointer_events_probe, "pointer-events").empty() ||
-        source_declares_pointer_events;
-    if (!has_pointer_events &&
-        (!record.click_callbacks.empty() || !record.event_callbacks.empty() ||
-         ui_activates_link(record) || ui_activates_label(engine, record) ||
-         (engine.dom_input && engine.dom_input->pointer_elements.contains(handle.value)))) {
-        append("pointer-events:auto;");
+    // Only the pass-through overlay needs to opt listeners back in. In a page a
+    // listener must not override pointer-events inherited from an ancestor.
+    if ((!engine.dom_input || engine.dom_input->canvas_background) &&
+        !source_declares_pointer_events && !record.style_properties.contains("pointer-events") &&
+        (has_pointer_listeners(handle, record) || ui_activates_link(record) ||
+         ui_activates_label(engine, record))) {
+        std::string probe = style;
+        if (take_css_declaration(probe, "pointer-events").empty())
+            append("pointer-events:auto;");
     }
     // A negative tabindex keeps an element focusable but out of Tab navigation. An SVG
     // root is one RmlUi stop for itself and its shapes (`ui_svg_next_tab_stop`).
@@ -1991,7 +1936,21 @@ std::string UiRmlRuntime::resolved_style_attribute(UiElementHandle handle,
             append("tab-index:none;");
     } else if (const auto order = ui_tab_order(record); order && record.tag != "canvas")
         append(*order < 0 ? "tab-index:none;" : "tab-index:auto;");
-    return projected_attribute_value("style", style);
+    // Match selectors and synthesize input behavior on every read. Only the
+    // conversion of the resulting declaration text is shared between elements.
+    if (style.empty())
+        return {};
+    if (const auto it = projected_style_attributes.find(style);
+        it != projected_style_attributes.end())
+        return it->second;
+    auto projected = project_css(style);
+    // Keep changing user-authored CSS from accumulating for the page lifetime.
+    if (style.size() <= 1024 && projected.size() <= 4096) {
+        if (projected_style_attributes.size() >= 256)
+            projected_style_attributes.clear();
+        projected_style_attributes.emplace(std::move(style), projected);
+    }
+    return projected;
 }
 
 /**
@@ -2034,51 +1993,42 @@ bool UiRmlRuntime::sync_outlines(bool styles_changed) {
                 engine.ui_elements[index]);
             projected.outline = take_css_declaration(style, "--bbl-outline");
             projected.outline_offset = take_css_declaration(style, "--bbl-outline-offset");
-        } else if (projected.outline.empty() || projected.outline == "none") {
-            continue;
         }
         const auto& outline = projected.outline;
-        const auto& offset_text = projected.outline_offset;
-        auto* ring = parent->QuerySelector("bbl-outline");
-        if (outline.empty() || outline == "none") {
-            if (ring) {
-                parent->RemoveChild(ring);
-                projected.last_outline_style.clear();
-                projected.has_last_outline_radii = false;
-                changed = true;
-            }
-            if (projected.outline_positioned_parent) {
-                parent->RemoveProperty("position");
-                projected.outline_positioned_parent = false;
-                changed = true;
-            }
+        if (outline.empty() && !projected.outline_ring)
             continue;
-        }
         const double width = std::strtod(outline.c_str(), nullptr);
-        const double offset = std::strtod(offset_text.c_str(), nullptr);
-        // The ring's border draws the outline's line style: solid or dashed.
         std::string_view line_style = "solid";
         auto styled = outline.find(" solid ");
         if (styled == std::string::npos) {
             line_style = "dashed";
             styled = outline.find(" dashed ");
         }
-        if (width <= 0.0 || styled == std::string::npos)
+        // Only the generated ring belongs to this origin. Nested elements
+        // retain their own outlines when the ancestor's selector changes.
+        if (width <= 0.0 || styled == std::string::npos) {
+            if (auto state = std::move(projected.outline_ring)) {
+                if (auto* ring = state->element.get())
+                    parent->RemoveChild(ring);
+                state->position.set(*parent, Rml::PropertyId::Position, std::nullopt);
+                changed = true;
+            }
             continue;
-        bool ring_created = false;
-        if (!ring) {
-            auto node = document->CreateElement("bbl-outline");
-            ring = node.get();
-            parent->AppendChild(std::move(node));
-            ring_created = true;
+        }
+        if (!projected.outline_ring)
+            projected.outline_ring = std::make_unique<UiOutlineRing>();
+        auto& state = *projected.outline_ring;
+        auto* ring = state.element.get();
+        const bool ring_created = !ring;
+        if (ring_created) {
+            ring = parent->AppendChild(document->CreateElement("bbl-outline"));
+            state.element = ring->GetObserverPtr();
             changed = true;
         }
         const auto& computed = parent->GetComputedValues();
-        if (computed.position() == Rml::Style::Position::Static) {
-            parent->SetProperty("position", "relative");
-            projected.outline_positioned_parent = true;
-            changed = true;
-        }
+        if (computed.position() == Rml::Style::Position::Static)
+            changed |= state.position.set_string(*parent, "position", "relative");
+        const double offset = std::strtod(projected.outline_offset.c_str(), nullptr);
         const double extent = width + offset;
         // The ring's CSS pixels carry its parent's zoom.
         const float ring_ratio = Rml::ElementUtilities::GetDensityIndependentPixelRatio(parent);
@@ -2093,9 +2043,9 @@ bool UiRmlRuntime::sync_outlines(bool styles_changed) {
             inset("left", computed.border_left_width()) + "border:" + std::to_string(width) +
             "dp " + std::string(line_style) + " " + outline.substr(styled + line_style.size() + 2) +
             ";";
-        if (ring_created || projected.last_outline_style != ring_style) {
+        if (ring_created || state.style != ring_style) {
             ring->SetAttribute("style", ring_style);
-            projected.last_outline_style = ring_style;
+            state.style = ring_style;
             changed = true;
         }
         const auto radii = parent->GetRenderBox(Rml::BoxArea::Border).GetBorderRadius();
@@ -2108,15 +2058,13 @@ bool UiRmlRuntime::sync_outlines(bool styles_changed) {
                 radii[corner] + Rml::Vector2f(static_cast<float>(extent) * ring_ratio),
                 Rml::Vector2f(0));
         }
-        if (ring_created || !projected.has_last_outline_radii ||
-            projected.last_outline_radii != next_radii) {
+        if (ring_created || state.radii != next_radii) {
             // The outline's outer edge follows the border radius by its extent; an inset one
             // (negative offset) cannot round below square.
             for (std::size_t corner = 0; corner < radii.size(); ++corner)
                 ring->SetProperty(corner_properties[corner],
                                   Rml::Property(next_radii[corner], Rml::Unit::PX));
-            projected.last_outline_radii = next_radii;
-            projected.has_last_outline_radii = true;
+            state.radii = next_radii;
             changed = true;
         }
     }

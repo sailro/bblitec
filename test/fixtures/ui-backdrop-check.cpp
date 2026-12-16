@@ -1,7 +1,6 @@
 #include "pal_ui_backdrop.hpp"
 #include <cassert>
 #include <cmath>
-#include <iostream>
 #include <numbers>
 
 using namespace bbl::pal;
@@ -187,5 +186,4 @@ int main() {
             assert(index < frame.vertices.size());
         assert(backdrop.composite_index_count == 6);
     }
-    std::cout << "ui-backdrop-check: ok\n";
 }

@@ -5,13 +5,15 @@ namespace bbl {
 namespace pal {
 
 void UiEventListener::ProcessEvent(Rml::Event& event) {
-    if (event_type == "focus") {
-        // RmlUi focuses every newly entered ancestor before publishing
-        // its actual focus leaf. Resolve that leaf after dispatch ends.
+    if (event_type == "focus" || event_type == "blur") {
+        // RmlUi notifies every ancestor entering or leaving the focus chain.
+        // Dispatch DOM focus and blur once, after the default action settles.
         if (!projecting)
             native_focus_pending = true;
         return;
     }
+    // A handler can trigger a nested projection that detaches this very listener.
+    UiFlagScope dispatch_scope(dispatching);
     if (event_type == "form-change" || event_type == "color-input" ||
         event_type == "color-change") {
         if (projecting)
@@ -240,7 +242,7 @@ void UiRmlRuntime::attach_listeners(ProjectedUiElement& projected, UiElementHand
         projected.event_listeners_attached["form-search"] = true;
     }
     if (!projected.event_listeners_attached["focus"]) {
-        add_listener("focus", "focus");
+        projected.element->AddEventListener(Rml::EventId::Focus, &focus_listener);
         projected.event_listeners_attached["focus"] = true;
     }
     if (!projected.click_listener_attached && ui_needs_click_listener(engine, record)) {
@@ -307,10 +309,30 @@ void UiRmlRuntime::sync_native_focus() {
     native_focus_pending = false;
     for (auto* cursor = context->GetFocusElement(); cursor; cursor = cursor->GetParentNode()) {
         if (const auto found = event_targets.find(cursor); found != event_targets.end()) {
-            const UiElementHandle element{found->second.element};
-            ui_focus(engine, svg_focus_target(*cursor, element), engine.ui_focus_visible);
+            const auto element = ui_element_handle_at(engine, found->second.element);
+            if (element.value == invalid_handle)
+                continue;
+            const auto target = svg_focus_target(*cursor, element);
+            if (pressing) {
+                // A plain container can hold RmlUi focus, but a press on it
+                // only focuses a focusable ancestor, or blurs the old field.
+                const auto& record = ui_element(engine, target);
+                if (!ui_tab_order(record) && !ui_is_content_editable(engine, target) &&
+                    (record.tag == "a" ? !ui_is_link(record) : ui_tab_index(engine, target) < 0))
+                    continue;
+                // Pressing the already focused element preserves its indication.
+                if (target == ui_active_element(engine))
+                    return;
+                engine.ui_focus_modality_keyboard = false;
+            }
+            ui_focus(engine, target);
             return;
         }
+    }
+    if (pressing) {
+        engine.ui_focus_modality_keyboard = false;
+        if (ui_active_element(engine).value != invalid_handle)
+            ui_clear_focus(engine);
     }
 }
 
@@ -547,6 +569,65 @@ bool UiRmlRuntime::sync_focus_within() {
     return changed;
 }
 
+/** Snap a wheel destination to a nearby aligned descendant of this scrollport. */
+static float wheel_snap_distance(Rml::Element& port, int axis, float distance) {
+    if (distance == 0)
+        return distance;
+    const auto type = port.GetProperty("scroll-snap-type")->ToString();
+    if (type != "both proximity" && type != (axis ? "y proximity" : "x proximity") &&
+        type != (axis ? "block proximity" : "inline proximity"))
+        return distance;
+    const float extent = axis ? port.GetClientHeight() : port.GetClientWidth();
+    const auto padding = [&](const char* name) {
+        return port.ResolveNumericValue(port.GetProperty(name)->GetNumericValue(), extent);
+    };
+    const float start = padding(axis ? "scroll-padding-top" : "scroll-padding-left");
+    const float end = extent - padding(axis ? "scroll-padding-bottom" : "scroll-padding-right");
+    const float origin = port.GetAbsoluteOffset(Rml::BoxArea::Padding)[axis];
+    float best = distance, tolerance = (end - start) / 3.f;
+    const auto visit = [&](const auto& self, Rml::Element& parent) -> void {
+        for (int i = 0; i < parent.GetNumChildren(); ++i) {
+            auto& box = *parent.GetChild(i);
+            const auto& style = box.GetComputedValues();
+            if (style.display() == Rml::Style::Display::None ||
+                style.position() == Rml::Style::Position::Fixed)
+                continue;
+            const int align = box.GetProperty("scroll-snap-align")->Get<int>();
+            if (align) {
+                // start, center and end align the same fraction of both boxes.
+                const float fraction = (align - 1) * .5f;
+                const float point = box.GetAbsoluteOffset(Rml::BoxArea::Border)[axis] - origin +
+                                    fraction * box.GetBox().GetSize(Rml::BoxArea::Border)[axis];
+                const float candidate = point - start - fraction * (end - start);
+                const float gap = std::abs(candidate - distance);
+                if (candidate * distance > 0 && gap < tolerance) {
+                    best = candidate;
+                    tolerance = gap;
+                }
+            }
+            // Descendants of a nested scroller belong to its own snap selection.
+            if ((axis ? style.overflow_y() : style.overflow_x()) == Rml::Style::Overflow::Visible)
+                self(self, box);
+        }
+    };
+    visit(visit, port);
+    return best;
+}
+
+static bool process_ui_wheel(UiRmlRuntime& runtime, Rml::Element* hover,
+                             const SDL_MouseWheelEvent& event) {
+    Rml::Vector2f pixels{static_cast<float>(dom_wheel_delta(event, DomWheelAxis::x)),
+                         static_cast<float>(dom_wheel_delta(event, DomWheelAxis::y))};
+    const float density = runtime.density_ratio;
+    pixels *= density;
+    if (auto* port = hover ? hover->GetClosestScrollableContainer(pixels) : nullptr)
+        for (int axis = 0; axis < 2; ++axis)
+            pixels[axis] = wheel_snap_distance(*port, axis, pixels[axis]);
+    // The pinned RmlUi Context::ProcessMouseWheel takes units of 80 dp, not CSS pixels.
+    return runtime.context->ProcessMouseWheel(pixels / (80.f * density),
+                                              RmlSDL::GetKeyModifierState());
+}
+
 bool handle_ui_rml_event(UiRmlRuntime& runtime, SDL_Event& event) {
     if (event.type == SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED) {
         runtime.update_density_ratio();
@@ -633,14 +714,6 @@ bool handle_ui_rml_event(UiRmlRuntime& runtime, SDL_Event& event) {
             return false;
         }
     }
-    if (event.type == SDL_EVENT_KEY_DOWN || event.type == SDL_EVENT_MOUSE_BUTTON_DOWN) {
-        const bool visible = event.type == SDL_EVENT_KEY_DOWN;
-        runtime.engine.ui_focus_modality_keyboard = visible;
-        if (runtime.engine.ui_focus_visible != visible) {
-            runtime.engine.ui_focus_visible = visible;
-            ++runtime.engine.ui_focus_revision;
-        }
-    }
     // Pointer lock belongs exclusively to the scene canvas. Letting RmlUi
     // inspect relative-mode packets can both consume the application's look
     // events and ask SDL to show a UI cursor while the browser contract says
@@ -710,12 +783,13 @@ bool handle_ui_rml_event(UiRmlRuntime& runtime, SDL_Event& event) {
         canvas_target = is_canvas_target(pointer_target);
     }
     const bool result =
-        replay_key ? event.type == SDL_EVENT_KEY_DOWN
-                         ? runtime.context->ProcessKeyDown(RmlSDL::ConvertKey(event.key.key),
+        event.type == SDL_EVENT_MOUSE_WHEEL ? process_ui_wheel(runtime, pointer_target, event.wheel)
+        : replay_key ? event.type == SDL_EVENT_KEY_DOWN
+                           ? runtime.context->ProcessKeyDown(RmlSDL::ConvertKey(event.key.key),
+                                                             replay_modifiers)
+                           : runtime.context->ProcessKeyUp(RmlSDL::ConvertKey(event.key.key),
                                                            replay_modifiers)
-                         : runtime.context->ProcessKeyUp(RmlSDL::ConvertKey(event.key.key),
-                                                         replay_modifiers)
-                   : RmlSDL::InputEventHandler(runtime.context, runtime.window, event);
+                     : RmlSDL::InputEventHandler(runtime.context, runtime.window, event);
     if (runtime.default_prevented && event.type == SDL_EVENT_MOUSE_BUTTON_DOWN) {
         // The restored focus is no press's.
         runtime.pressing = false;
@@ -725,6 +799,10 @@ bool handle_ui_rml_event(UiRmlRuntime& runtime, SDL_Event& event) {
         } else if (current_focus) {
             current_focus->Blur();
         }
+    } else if (runtime.pressing && event.button.button == SDL_BUTTON_LEFT && pointer_target) {
+        // Moving focus to an ancestor already in the chain sends no new
+        // focus event. Resolve the final leaf even without a listener signal.
+        runtime.native_focus_pending = true;
     }
     runtime.sync_native_focus();
     // Canvas DOM listeners make it a RmlUi hit target, not an overlay that owns

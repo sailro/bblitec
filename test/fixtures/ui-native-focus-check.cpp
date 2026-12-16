@@ -19,7 +19,11 @@ int main() {
         const auto panel = ui_create_element(engine, "div");
         ui_set_attribute(engine, panel, "style", "position:absolute;left:20px;top:20px;");
         const auto label = ui_create_element(engine, "label");
+        // A native press must resolve the live generation, not the slot's first owner.
+        const auto retired = ui_create_element(engine, "button");
+        retire_ui_element_record(engine, retired);
         const auto input = ui_create_element(engine, "input");
+        assert(input.value == retired.value && input.generation != retired.generation);
         ui_set_attribute(engine, input, "type", "range");
         ui_set_attribute(engine, input, "min", "0");
         ui_set_attribute(engine, input, "max", "4");
@@ -121,6 +125,94 @@ int main() {
                        [&](const PlatformMouseEvent&) { ui_focus(engine, input); });
         assert(!ui_clear_focus(engine));
         assert(ui_active_element(engine) == input);
+
+        // A press on an ancestor already in the field's focus chain has no
+        // new RmlUi focus event. The field still loses DOM focus exactly once.
+        const auto group = ui_create_element(engine, "div");
+        ui_set_attribute(engine, group, "style",
+                         "position:absolute;left:20px;top:120px;width:300px;height:60px;"
+                         "pointer-events:auto;");
+        const auto field = ui_create_element(engine, "input");
+        ui_set_attribute(engine, field, "type", "text");
+        ui_set_attribute(engine, field, "style", "width:100px;height:24px;");
+        ui_append_child(engine, group, field);
+        ui_append_to_root(engine, group);
+        bool cancel = true;
+        int blurs = 0, focusouts = 0;
+        ui_on_event(engine, group, "mousedown", [&](const PlatformMouseEvent& event) {
+            if (cancel)
+                event.prevent_default();
+        });
+        ui_on_event(engine, field, "blur", [&](const PlatformMouseEvent&) { ++blurs; });
+        on_dom_pointer(engine, DomEventTarget::node(group.value), "focusout", 5,
+                       [&](const PlatformMouseEvent& event) {
+                           ++focusouts;
+                           assert(event.dom->bubbles);
+                           assert(!event.dom->related_target);
+                       });
+        ui_focus(engine, field, true);
+        pal::update_ui_rml_runtime(runtime, 640, 480);
+        const auto click_group = [&] {
+            press.button.x = 280;
+            press.button.y = 140;
+            press.type = SDL_EVENT_MOUSE_BUTTON_DOWN;
+            send(press);
+            press.type = SDL_EVENT_MOUSE_BUTTON_UP;
+            send(press);
+        };
+        click_group();
+        assert(ui_active_element(engine) == field && blurs == 0 && focusouts == 0);
+        cancel = false;
+        click_group();
+        assert(ui_active_element(engine).value == invalid_handle);
+        assert(blurs == 1 && focusouts == 1);
+        assert(!runtime.projected_elements.at(field.value).element->IsPseudoClassSet("focus"));
+        ui_set_tab_index(engine, group, -1);
+        pal::update_ui_rml_runtime(runtime, 640, 480);
+        click_group();
+        assert(ui_active_element(engine) == group);
+        off_dom_pointer(engine, DomEventTarget::node(group.value), "focusout", 5);
+
+        assert(!engine.ui_focus_visible);
+        ui_focus(engine, group, true);
+        pal::update_ui_rml_runtime(runtime, 640, 480);
+        click_group();
+        assert(ui_active_element(engine) == group && engine.ui_focus_visible);
+
+        // A pointer-focused text field shows a ring without putting subsequent
+        // programmatic focus into keyboard mode.
+        press.button.x = 50;
+        press.button.y = 130;
+        press.type = SDL_EVENT_MOUSE_BUTTON_DOWN;
+        send(press);
+        press.type = SDL_EVENT_MOUSE_BUTTON_UP;
+        send(press);
+        assert(ui_active_element(engine) == field && engine.ui_focus_visible);
+        assert(
+            runtime.projected_elements.at(field.value).element->IsPseudoClassSet("focus-visible"));
+
+        // A programmatically focused button is activatable even outside the Tab order.
+        const auto choice = ui_create_element(engine, "button");
+        ui_set_tab_index(engine, choice, -1);
+        ui_set_text(engine, choice, "Choice");
+        int activations = 0;
+        ui_on_click(engine, choice, [&] { ++activations; });
+        ui_append_child(engine, group, choice);
+        ui_focus(engine, choice);
+        assert(!engine.ui_focus_visible);
+        pal::update_ui_rml_runtime(runtime, 640, 480);
+        assert(runtime.context->GetFocusElement() ==
+               runtime.projected_elements.at(choice.value).element);
+        key(SDLK_RETURN);
+        assert(activations == 1);
+        live_key(SDLK_KP_ENTER);
+        assert(activations == 2);
+        key(SDLK_SPACE);
+        assert(activations == 3);
+        ui_set_boolean_attribute(engine, choice, "disabled", true);
+        pal::update_ui_rml_runtime(runtime, 640, 480);
+        key(SDLK_RETURN);
+        assert(activations == 3);
     }
     SDL_DestroyWindow(window);
     SDL_Quit();

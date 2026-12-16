@@ -46,7 +46,28 @@ int main() {
         ui_set_style_property(engine, automatic, "position", "absolute");
         ui_set_style_property(engine, automatic, "top", "100px");
         ui_append_to_root(engine, automatic);
+        const auto lines = ui_create_element(engine, "div");
+        ui_set_attribute(
+            engine, lines, "style",
+            "position:absolute;top:300px;white-space:pre;font-size:12px;line-height:13.8px;");
+        ui_set_text(engine, lines, "one\ntwo\nthree");
+        ui_append_to_root(engine, lines);
         pal::UiRmlRuntime runtime(engine, window, 640, 480);
+        // Chromium rounds each line to the nearest 1/64 CSS pixel, not the total.
+        auto* text = runtime.projected_elements.at(lines.value).element;
+        assert(std::abs(text->GetLineHeight() - 13.8f) < .001f);
+        assert(text->GetBox().GetSize().y == 3 * 13.796875f);
+        ui_set_style_property(engine, lines, "line-height", "13.81px");
+        pal::update_ui_rml_runtime(runtime, 640, 480);
+        assert(text->GetBox().GetSize().y == 3 * 13.8125f);
+        // A unitless multiplier and a percentage can compute to the same CSS
+        // length but differ by one layout unit per line.
+        ui_set_style_property(engine, lines, "line-height", "1.1");
+        pal::update_ui_rml_runtime(runtime, 640, 480);
+        assert(text->GetBox().GetSize().y == 3 * 13.1875f);
+        ui_set_style_property(engine, lines, "line-height", "110%");
+        pal::update_ui_rml_runtime(runtime, 640, 480);
+        assert(text->GetBox().GetSize().y == 3 * 13.203125f);
         const auto width = [&](UiElementHandle handle) {
             return runtime.projected_elements.at(handle.value)
                 .element->GetBox()

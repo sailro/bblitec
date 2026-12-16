@@ -17,10 +17,12 @@ int main() try {
     assert(window);
     {
         Engine engine;
+        const auto host = ui_create_element(engine, "div");
+        ui_append_to_root(engine, host);
         const auto panel = ui_create_element(engine, "div");
         ui_set_attribute(engine, panel, "style",
                          "display:grid;grid-template-columns:1fr auto;width:236px;");
-        ui_append_to_root(engine, panel);
+        ui_append_child(engine, host, panel);
         const auto label = ui_create_element(engine, "span");
         ui_set_text(engine, label, "Before");
         ui_append_child(engine, panel, label);
@@ -110,6 +112,39 @@ int main() try {
         decorator.RenderElement(raw(), fresh);
         assert(texture().id != id);
         decorator.ReleaseElementData(fresh);
+
+        // A newly attached parent can already have retained children.
+        auto* const control = raw();
+        auto* const caption = runtime.projected_elements.at(label.value).element;
+        const auto replacement = ui_create_element(engine, "div");
+        ui_append_child(engine, replacement, range);
+        ui_append_child(engine, replacement, label);
+        ui_replace_with(engine, panel, {replacement});
+        ui_set_text(engine, label, "Moved");
+        update();
+        auto* const parent = runtime.projected_elements.at(replacement.value).element;
+        assert(raw() == control && control->GetParentNode() == parent);
+        assert(runtime.projected_elements.at(label.value).element == caption);
+        assert(parent->GetNumChildren() == 2 && control->GetNextSibling() == caption);
+        assert(caption->GetInnerRML() == "Moved");
+        ui_append_child(engine, panel, label);
+        ui_append_child(engine, panel, range);
+        ui_replace_with(engine, replacement, {panel});
+        update();
+        assert(raw() == control && caption->GetNextSibling() == control);
+
+        // A projection error before the new parent is visited leaves a detached
+        // element owned by the runtime. Teardown must preserve the exception.
+        ui_append_child(engine, replacement, label);
+        ui_append_child(engine, host, replacement);
+        ui_set_attribute(engine, range, "type", "color");
+        try {
+            update();
+            assert(false);
+        } catch (const std::runtime_error& error) {
+            assert(std::string_view(error.what()).starts_with("Changing a projected input"));
+            assert(runtime.pending_reparents.contains(label.value));
+        }
     }
     SDL_DestroyWindow(window);
     SDL_Quit();

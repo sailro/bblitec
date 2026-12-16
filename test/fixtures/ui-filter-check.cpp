@@ -67,17 +67,16 @@ int main() try {
             }
         }
         {
-            // CSS Filter Effects 1 §5.3.4: drop-shadow() takes a blur radius (sigma = radius / 2),
-            // whereas blur() takes sigma directly.
-            UiRenderComposite shadow_comp{};
+            // Filter Effects 1: both lengths are standard deviations, unlike box-shadow.
+            UiLayerComposite shadow_comp{};
             shadow_comp.width = 100;
             shadow_comp.height = 100;
             UiFilter shadow_f{};
             shadow_f.kind = UiFilterKind::DropShadow;
-            shadow_f.sigma = 6.0f;
+            shadow_f.sigma = 3.0f;
             shadow_comp.filters.push_back(shadow_f);
 
-            UiRenderComposite blur_comp{};
+            UiLayerComposite blur_comp{};
             blur_comp.width = 100;
             blur_comp.height = 100;
             UiFilter blur_f{};
@@ -286,6 +285,50 @@ int main() try {
         at(2000);
         filters = at(2010);
         assert(filters.size() == 2 && color(filters[0], "grayscale", 0) && filters[1].sigma == 0);
+    }
+    {
+        // Resolving an unchanged variable filter on a class change must not start
+        // a transition that masks the keyframes on the same property.
+        Engine engine;
+        const auto sheet = ui_create_element(engine, "style");
+        ui_append_to_root(engine, sheet);
+        ui_add_class_style(engine, sheet, "base",
+                           "width:40px;height:30px;background:white;--level:1;"
+                           "filter:brightness(var(--level));transition:filter 500ms ease;");
+        ui_set_style_keyframes(engine, sheet,
+                               "@keyframes pulse{0%,100%{bbl-transform:translateX(0px);}"
+                               "25%,50%{bbl-transform:translateX(4px);filter:hue-rotate(-60deg) "
+                               "saturate(2) brightness(1.2);}}");
+        ui_add_class_style(engine, sheet, "pulse", "animation:pulse 400ms linear;");
+        const auto panel = ui_create_element(engine, "div");
+        ui_set_attribute(engine, panel, "class", "base");
+        ui_append_to_root(engine, panel);
+        UiRmlRuntime runtime(engine, window, 640, 480);
+        const auto sample = [&](double time) {
+            fixture_time = time;
+            update_ui_rml_runtime(runtime, 640, 480);
+            const auto& frame = record_ui_rml_frame(runtime, 640, 480);
+            return frame.composites.empty() ? std::vector<UiFilter>{} : frame.composites[0].filters;
+        };
+        sample(3000);
+        ui_set_class(engine, panel, "pulse", true);
+        sample(3000);
+        sample(3050);
+        sample(3100);
+        const auto peak = sample(3150);
+        assert(peak.size() == 3);
+        assert(std::abs(peak[2].matrix[0] - 1.2f) < .001f);
+        for (int time = 3200; time <= 3400; time += 50)
+            sample(time);
+        const auto settled = sample(3450);
+        assert(settled.size() == 1 && settled[0].matrix[0] == 1);
+        // A different argument of the same filter still starts a transition.
+        ui_set_class(engine, panel, "pulse", false);
+        sample(3500);
+        ui_set_style_property(engine, panel, "filter", "brightness(2)");
+        sample(3500);
+        const auto changing = sample(3550);
+        assert(changing.size() == 1 && changing[0].matrix[0] > 1 && changing[0].matrix[0] < 2);
     }
     for (const auto& [filter, variable, error_text] :
          std::vector<std::tuple<std::string, std::string, std::string>>{
