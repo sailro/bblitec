@@ -94,6 +94,17 @@ int main() {
             assert(runtime.projected_elements.at(shrunk.value).intrinsic_width.applied);
             assert(width(shrunk) < 300.f && std::abs(width(shrunk) - width(shrunk_child)) < 1.f);
         }
+        // Only a computed auto width needs the percentage-child pass. CSS-wide
+        // resets restore it even after an explicit intrinsic or definite width.
+        for (const char* value : {"max-content", "fit-content", "240px"}) {
+            ui_set_style_property(engine, shrunk, "width", value);
+            pal::update_ui_rml_runtime(runtime, 640, 480);
+            assert(!runtime.projected_elements.at(shrunk.value).intrinsic_width.applied);
+            ui_set_style_property(engine, shrunk, "width", "initial");
+            pal::update_ui_rml_runtime(runtime, 640, 480);
+            assert(runtime.projected_elements.at(shrunk.value).intrinsic_width.applied);
+            assert(width(shrunk) < 300.f && std::abs(width(shrunk) - width(shrunk_child)) < 1.f);
+        }
     }
     {
         Engine engine;

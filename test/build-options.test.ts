@@ -221,7 +221,7 @@ test("normalizes retained CSS cascade keywords and measures width resets", () =>
     assert.match(declarations, /result = std::string\(\s*trim_css_token/);
     assert.doesNotMatch(declarations, /result = ascii_lower/);
 
-    // Display and width are RmlUi's cascade, CSS-wide keywords resolved (patch 0066).
+    // The computed cascade distinguishes automatic widths from intrinsic keywords.
     const styleSource = cppFunction(
         projection,
         "ProjectedUiStyleSource project_ui_style_source(",
@@ -231,12 +231,10 @@ test("normalizes retained CSS cascade keywords and measures width resets", () =>
         cppFunction(projection, "bool text_needs_flex_wrapper("),
         /element\.GetComputedValues\(\)\.display\(\)/,
     );
-    const intrinsic = cppFunction(
-        projection,
-        "bool has_active_authored_width(",
+    assert.match(
+        cppFunction(projection, "void UiRmlRuntime::update_intrinsic_widths("),
+        /GetComputedValues\(\)\.width_auto\(\)/,
     );
-    assert.match(intrinsic, /GetLocalProperty\(Rml::PropertyId::Width\)/);
-    assert.match(intrinsic, /Rml::Unit::KEYWORD/);
     assert.match(
         cppFunction(projection, "std::string cascaded_declaration("),
         /cascade_declaration\(record, property,[\s\S]*for_each_matching_style_rule\(handle, callback\)/,
@@ -245,10 +243,11 @@ test("normalizes retained CSS cascade keywords and measures width resets", () =>
     assert.match(cascade, /CascadedUiDeclaration cascaded/);
     assert.match(
         cascade,
-        /consider_cascaded_declaration\(cascaded, take_css_declaration\(style, property\),\s*ui_style_rule_specificity\(rule\), rule_order\)/,
+        /last_css_declaration\(rule\.style, property, true\)/,
     );
+    assert.match(cascade, /ui_style_rule_specificity\(rule\),\s*rule_order\)/);
     assert.match(cascade, /inline_specificity, source_order\)/);
-    assert.match(cascade, /inline_specificity, source_order \+ 1\)/);
+    assert.match(cascade, /inline_specificity,\s*source_order \+ 1\)/);
     const setAttribute = projection.slice(
         projection.indexOf("void ui_set_attribute"),
         projection.indexOf("void ui_set_style_property"),
