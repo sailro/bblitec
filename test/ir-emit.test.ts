@@ -338,6 +338,21 @@ console.log(values[NaN], alias[1.5], Object.isFrozen(values));
     return expectNodeOutput(t, "array-properties", cpp, source);
 });
 
+test("calls through a local or callback retain unchecked results", (t) => {
+    const source = `
+function apply(fn: () => number) {
+    return fn();
+}
+const data = new Float32Array([3, NaN]);
+for (const i of [0, 1, 2, -1, 1.5]) {
+    const read = () => data[i];
+    const fn = i === 0 ? () => 4 : read;
+    console.log(read(), typeof fn(), apply(read), apply(fn) === undefined);
+}`;
+    const { cpp } = compileIrSource(source, { fileName: "callback-result.ts" });
+    return expectNodeOutput(t, "callback-result", cpp, source);
+});
+
 test("function returns track later unchecked writes to captured locals", (t) => {
     const source = `
 function sample(values: Float32Array, i: number) {

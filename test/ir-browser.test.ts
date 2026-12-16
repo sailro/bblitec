@@ -1302,6 +1302,47 @@ test("stores a value's ToString to an element's DOMString property", () => {
     assert.match(cpp, /bbl::ir::variant_to_string\(/);
 });
 
+test("DOM assignments snapshot the receiver and return the unconverted RHS", (t) => {
+    const { cpp } = compileIrSource(
+        `const first = document.createElement("span");
+const second = document.createElement("span");
+let target = first;
+let reads = 0;
+const names: Record<string, string> = { present: "ready" };
+function choose() {
+    target = second;
+    return names[++reads === 1 ? "present" : "missing"];
+}
+const update = () => (target.textContent = choose());
+if (update() !== "ready" || first.textContent !== "ready" || second.textContent !== "")
+    throw new Error("text written to the wrong receiver");
+second.textContent = "previous";
+if (update() !== undefined || second.textContent !== "" || Number(reads) !== 2)
+    throw new Error("missing text was converted before observing the assignment");
+document.body.appendChild(second);
+const writeHtml = () => (second.innerHTML = choose());
+if (writeHtml() !== undefined || second.textContent !== "undefined" || Number(reads) !== 3)
+    throw new Error("HTML conversion changed the assignment result");
+const setName = () => (second.className = choose());
+if (setName() !== undefined || second.className !== "undefined" || Number(reads) !== 4)
+    throw new Error("attribute conversion changed the assignment result");
+if (document.body.querySelector("span") !== second) throw new Error("missing element");
+target = first;
+function swap() { target = second; return "written"; }
+target.textContent = swap();
+if (first.textContent !== "written" || second.textContent !== "undefined")
+    throw new Error("statement wrote to the wrong receiver");
+target = first;
+const result = (target.textContent = swap());
+if (result !== "written" || second.textContent !== "undefined")
+    throw new Error("string assignment wrote to the wrong receiver");
+globalThis.close();`,
+        { fileName: "text-result.ts" },
+    );
+    assert.match(cpp, /bbl::ui_set_text\([^;]*bbl::ir::nullable_dom_string\(/);
+    runWindowUi(t, "ui-text-result", cpp);
+});
+
 test("stores null and undefined to textContent, a nullable DOMString, as empty text", () => {
     const { cpp } = compileIrSource(
         engineProgram(`    const label = document.createElement("span");

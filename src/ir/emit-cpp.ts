@@ -3484,9 +3484,24 @@ class ProgramEmitter {
             this.convert(local.cpp, local.held, handle, node) !== receiver
         )
             return undefined;
-        const target = this.convert("bbl_target", local.held, handle, node);
-        const definition = `[](const ${this.heldType(local.held)}& bbl_target, const std::string& bbl_css) { ${body(target)} }`;
-        return `${this.dispatcher(scope, "sheet", definition)}(${local.cpp}, ${css});`;
+        return this.dispatchStyleSheet(scope, local, node, body, css);
+    }
+
+    private dispatchStyleSheet(
+        scope: Scope,
+        receiver: Spelled,
+        node: ts.Node,
+        body: (element: string) => string,
+        css: string,
+    ): string {
+        const target = this.convert(
+            "bbl_target",
+            receiver.held,
+            heldHandle("ui-element"),
+            node,
+        );
+        const definition = `[](const ${this.heldType(receiver.held)}& bbl_target, const std::string& bbl_css) { ${body(target)} }`;
+        return `${this.dispatcher(scope, "sheet", definition)}(${receiver.cpp}, ${css});`;
     }
 
     private dispatcher(
@@ -4068,6 +4083,40 @@ class ProgramEmitter {
         );
     }
 
+    /** Evaluate the DOM receiver before an RHS that can reassign it.
+     * The captured handle must not use a dispatcher closing over the old local.
+     */
+    private storeReceiver(
+        receiver: IrExpression,
+        rhs: IrExpression,
+        scope: Scope,
+        bindings: EngineBinding[],
+    ): EngineOperand {
+        const object = this.propertyObjectOperand(receiver, scope);
+        if (object.handle !== "ui-element" || !this.expressionHasEffects(rhs))
+            return object;
+        const cpp = this.temporary();
+        bindings.push({
+            expression: receiver,
+            statements: [`const auto ${cpp} = ${object.cpp};`],
+        });
+        return {
+            cpp,
+            expression: receiver,
+            handle: object.handle,
+            ...(object.applyStyleSheet && {
+                applyStyleSheet: (body, css) =>
+                    this.dispatchStyleSheet(
+                        scope,
+                        { cpp, held: heldHandle("ui-element") },
+                        receiver.node,
+                        body,
+                        css,
+                    ),
+            }),
+        };
+    }
+
     /** A store to a handle-held object's property, as a statement; undefined for another store. */
     private engineStore(value: IrExpression, scope: Scope): string | undefined {
         // A native node-particle system's scalar, named by its indices.
@@ -4147,10 +4196,15 @@ class ProgramEmitter {
             !this.engineTypeOf(value.target.object, true)
         )
             return undefined;
-        const object = this.propertyObjectOperand(value.target.object, scope);
         // A value read lane by lane whose read runs code is bound once
         // first, where reading the object runs none.
         const bindings: EngineBinding[] = [];
+        const object = this.storeReceiver(
+            value.target.object,
+            value.value,
+            scope,
+            bindings,
+        );
         const write = this.engine(value.node, scope).write(
             object,
             value.target.name,
@@ -4170,7 +4224,7 @@ class ProgramEmitter {
     }
 
     /**
-     * `object.name = <engine object>` whose value is read
+     * An engine property assignment whose value is read
      * (`const camera = (scene.camera = createArcRotateCamera(...))`): the
      * value bound once, stored through the engine spelling, and yielded;
      * undefined for another assignment.
@@ -4209,18 +4263,28 @@ class ProgramEmitter {
                 node,
                 "A store on an engine object whose receiver runs code, read as a value, is not spelled yet.",
             );
+        const bindings: EngineBinding[] = [];
+        const receiver = this.storeReceiver(
+            target.object,
+            expression.value,
+            scope,
+            bindings,
+        );
+        const capture = bindings
+            .flatMap((binding) => binding.statements)
+            .join(" ");
         const value = this.engineOperand(expression.value, scope);
         if (value.handle) {
             const stored = this.temporary();
             const write = this.engine(node, scope).write(
-                this.propertyObjectOperand(target.object, scope),
+                receiver,
                 target.name,
                 { ...value, cpp: stored },
                 expression,
                 undefined,
             );
             return {
-                cpp: `[&]() { auto ${stored} = ${value.cpp}; ${write} return ${this.convert(stored, heldHandle(value.handle), kind, node)}; }()`,
+                cpp: `[&]() { ${capture}auto ${stored} = ${value.cpp}; ${write} return ${this.convert(stored, heldHandle(value.handle), kind, node)}; }()`,
                 held: kind,
             };
         }
@@ -4228,27 +4292,34 @@ class ProgramEmitter {
         if (
             spelled.held === "boolean" ||
             spelled.held === "number" ||
-            spelled.held === "string"
+            spelled.held === "string" ||
+            (receiver.handle === "ui-element" && spelled.held === "value")
         ) {
             const stored = this.temporary();
+            // The setter converts its input; the assignment yields the original value.
+            const bound = { cpp: stored, held: spelled.held };
             const operand: EngineOperand = {
+                boxed: () => this.boxed(bound, node),
+                stringified: () => this.stringOf(bound, node),
                 cpp: stored,
                 expression: expression.value,
                 ...(spelled.held === "boolean"
                     ? { asBoolean: () => stored }
                     : spelled.held === "number"
                       ? { asNumber: () => stored }
-                      : { text: () => stored }),
+                      : spelled.held === "string"
+                        ? { text: () => stored }
+                        : {}),
             };
             const write = this.engine(node, scope).write(
-                this.propertyObjectOperand(target.object, scope),
+                receiver,
                 target.name,
                 operand,
                 expression,
                 undefined,
             );
             return {
-                cpp: `[&]() { const auto ${stored} = ${spelled.cpp}; ${write} return ${this.convert(stored, spelled.held, kind, node)}; }()`,
+                cpp: `[&]() { ${capture}const auto ${stored} = ${spelled.cpp}; ${write} return ${this.convert(stored, spelled.held, kind, node)}; }()`,
                 held: kind,
             };
         }
