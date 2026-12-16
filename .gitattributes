@@ -23,7 +23,7 @@
 *.patch text eol=lf whitespace=-blank-at-eol,-blank-at-eof,-space-before-tab
 *.diff text eol=lf whitespace=-blank-at-eol,-blank-at-eof,-space-before-tab
 # DecoratorGradient.cpp contains CRLF in the pinned upstream Git blob.
-native/patches/rmlui/0026-gradient-opacity.patch -text
+native/patches/rmlui/0006-backgrounds-borders-and-effects.patch -text
 *.png binary
 *.br binary
 *.ts text eol=lf

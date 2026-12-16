@@ -4,6 +4,7 @@
 #include <RmlUi/Core/FontGlyph.h>
 #include "pal_ui_font_system.hpp"
 #include "pal_ui_font_win32.hpp"
+#include "pal_ui_style_properties.hpp"
 #include <ft2build.h>
 #include FT_FREETYPE_H
 #include <cassert>
@@ -14,13 +15,18 @@
 #include <vector>
 
 namespace {
+struct Clock final : Rml::SystemInterface {
+    double now = 0;
+    double GetElapsedTime() override { return now; }
+};
+
 struct Recorder final : Rml::RenderInterface {
     std::map<Rml::TextureHandle, std::vector<Rml::byte>> textures;
     std::size_t next = 1;
     Rml::TextureHandle drawn = 0;
     std::map<Rml::CompiledGeometryHandle, float> tops;
     Rml::TextureHandle image = 0;
-    float glyph_top = 0, image_top = 0;
+    float glyph_top = 0, image_top = 0, background_top = 0;
     Rml::CompiledGeometryHandle CompileGeometry(Rml::Span<const Rml::Vertex> vertices,
                                                 Rml::Span<const int>) override {
         const auto id = next++;
@@ -32,6 +38,8 @@ struct Recorder final : Rml::RenderInterface {
         drawn = texture;
         if (texture)
             (texture == image ? image_top : glyph_top) = offset.y + tops.at(id);
+        else
+            background_top = offset.y + tops.at(id);
     }
     void ReleaseGeometry(Rml::CompiledGeometryHandle id) override { tops.erase(id); }
     Rml::TextureHandle LoadTexture(Rml::Vector2i& size, const Rml::String&) override {
@@ -46,6 +54,15 @@ struct Recorder final : Rml::RenderInterface {
         return id;
     }
     void ReleaseTexture(Rml::TextureHandle id) override { assert(textures.erase(id) == 1); }
+    void SetTransform(const Rml::Matrix4f*) override {}
+    Rml::LayerHandle PushLayer() override { return next++; }
+    void PopLayer() override {}
+    void CompositeLayers(Rml::LayerHandle, Rml::LayerHandle, Rml::BlendMode,
+                         Rml::Span<const Rml::CompiledFilterHandle>) override {}
+    Rml::CompiledFilterHandle CompileFilter(const Rml::String&, const Rml::Dictionary&) override {
+        return next++;
+    }
+    void ReleaseFilter(Rml::CompiledFilterHandle) override {}
     void EnableScissorRegion(bool) override {}
     void SetScissorRegion(Rml::Rectanglei) override {}
 };
@@ -86,7 +103,8 @@ void check_paint_origin(Rml::Context& layout, Recorder& recorder) {
     auto* document = layout.CreateDocument();
     document->SetInnerRML(
         "<div id='box' style='position:absolute;width:100px;height:80px;'>"
-        "<div id='row' style='position:absolute;top:10.375px;width:90px;height:60px;'>"
+        "<div id='row' style='position:absolute;top:10.375px;width:90px;height:60px;"
+        "background-color:#080;'>"
         "<div style='font-family:fixture;font-size:14px;line-height:20px;'>A</div>"
         "<img src='tile.png' style='position:absolute;top:30px;width:12px;height:10px;'/>"
         "</div></div>");
@@ -97,7 +115,7 @@ void check_paint_origin(Rml::Context& layout, Recorder& recorder) {
         box->SetProperty("top", std::to_string(top) + "px");
         box->SetProperty("contain", containment);
         layout.Update();
-        recorder.glyph_top = recorder.image_top = -1;
+        recorder.glyph_top = recorder.image_top = recorder.background_top = -1;
         layout.Render();
         assert(recorder.glyph_top >= 0 && recorder.image_top >= 0);
         assert(row->GetAbsoluteOffset(Rml::BoxArea::Border).y == top + 10.375f);
@@ -106,11 +124,29 @@ void check_paint_origin(Rml::Context& layout, Recorder& recorder) {
     const auto origin = paint("none", 0);
     // Paint containment snaps the box origin separately from its contents.
     assert(paint("paint", .375f) == origin);
+    assert(recorder.background_top == 10);
     assert(paint("layout paint", .375f) == origin);
     const auto moved = paint("content", .625f);
     assert(moved.first == origin.first + 1 && moved.second == origin.second + 1);
     assert(paint("layout", .375f).second == moved.second);
+    assert(recorder.background_top == 11);
     assert(paint("paint", .375f) == origin);
+    // Transform hints establish an origin even with no matrix. Translate alone does not.
+    for (const char* value :
+         {"transform", "opacity, transform", "rotate", "scale", "perspective", "transform-style"}) {
+        box->SetProperty("will-change", value);
+        assert(paint("none", .375f) == origin);
+        assert(recorder.background_top == 10);
+        assert(paint("none", .625f) == moved);
+    }
+    for (const char* value : {"opacity", "translate", "filter", "auto"}) {
+        box->SetProperty("will-change", value);
+        assert(paint("none", .375f).second == moved.second);
+    }
+    box->SetProperty("will-change", "transform");
+    assert(paint("none", .375f) == origin);
+    box->RemoveProperty("will-change");
+    assert(paint("none", .375f).second == moved.second);
     // Rotating the row paints its children in the row's local axes. A translation alone does not.
     auto* tile = row->GetChild(1);
     tile->SetProperty("top", "30.375px");
@@ -127,12 +163,65 @@ void check_paint_origin(Rml::Context& layout, Recorder& recorder) {
     assert(Rml::ReleaseTexture("tile.png"));
 }
 
+void check_layer_origin(Rml::Context& layout, Recorder& recorder, Clock& clock) {
+    auto* document = layout.LoadDocumentFromMemory(R"(<rml><head><style>
+        @keyframes glow { from { opacity:.9; } to { opacity:.99; } }
+        .panel { position:absolute; width:100px; height:80px; transform:scale(.8); transition:transform 240ms ease; animation:glow 2s linear infinite alternate; }
+        .panel.open { transform:scale(1); }
+        .row { position:absolute; top:10.375px; width:90px; height:60px; background-color:#080; }
+        .label { font-family:fixture; font-size:14px; line-height:20px; }
+    </style></head><body><div class="panel" id="panel"></div></body></rml>)");
+    assert(document);
+    const auto row =
+        "<div class='row' id='row'><div class='label' id='label'>A</div>"
+        "<img src='tile.png' style='position:absolute;top:30px;width:12px;height:10px;'/></div>";
+    auto* panel = document->GetElementById("panel");
+    panel->SetInnerRML(row);
+    document->Show();
+    const auto paint = [&](int count) {
+        for (int i = 0; i < count; ++i) {
+            clock.now += .04;
+            layout.Update();
+            recorder.glyph_top = recorder.image_top = recorder.background_top = -1;
+            layout.Render();
+        }
+        assert(recorder.glyph_top >= 0 && recorder.image_top >= 0 && recorder.background_top >= 0);
+    };
+    paint(2);
+    panel->SetClass("open", true);
+    paint(10);
+    const float glyph = recorder.glyph_top;
+    panel->SetClass("open", false);
+    panel->SetProperty("top", ".375px");
+    paint(10);
+    panel->SetClass("open", true);
+    paint(10);
+    assert(document->GetElementById("row")->GetAbsoluteOffset(Rml::BoxArea::Border).y == 10.75f);
+    assert(recorder.glyph_top == glyph && recorder.image_top == 40 &&
+           recorder.background_top == 10);
+    // Repainting the text and image does not move the untouched background.
+    document->GetElementById("label")->SetProperty("color", "#123456");
+    paint(1);
+    assert(recorder.glyph_top == glyph + 1 && recorder.image_top == 41 &&
+           recorder.background_top == 10);
+    // A reattached subtree cannot reuse the previous layer's background origin.
+    auto detached = panel->RemoveChild(panel->GetChild(0));
+    panel->AppendChild(std::move(detached));
+    paint(1);
+    assert(recorder.glyph_top == glyph + 1 && recorder.image_top == 41 &&
+           recorder.background_top == 11);
+    document->Close();
+    layout.Update();
+    assert(Rml::ReleaseTexture("tile.png"));
+}
+
 void check_engine(bool windows) {
     Recorder recorder;
-    Rml::SystemInterface system;
+    Clock system;
     Rml::SetSystemInterface(&system);
     Rml::SetRenderInterface(&recorder);
     assert(Rml::Initialise());
+    bbl::pal::register_ui_style_properties();
     auto* freetype = Rml::GetFontEngineInterface();
     auto* renderer = freetype;
 #if defined(_WIN32)
@@ -236,6 +325,7 @@ void check_engine(bool windows) {
     }
     auto* layout = Rml::CreateContext("fractional", {640, 240});
     assert(layout);
+    check_layer_origin(*layout, recorder, system);
     check_paint_origin(*layout, recorder);
     auto* document = layout->CreateDocument();
     document->SetAttribute("style", "font-family:fixture;font-size:11.52px;");

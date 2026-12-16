@@ -74,21 +74,21 @@
     {
       "library": "rmlui",
       "file": "native/patches/rmlui/0005-dom-elements-scroll-and-forms.patch",
-      "purpose": "DOM elements, transform-layer detection, local paint origins, fractional inset positioning, containing block and inset invalidation, static-position restoration, half-open box edges and rounded border hit testing, focused button activation, canceled and detached press cleanup, scoped :has() and column layout invalidation, display-aware transitions and scrolling (programmatic offsets, overscroll axes, scrollbar-gutter), container queries, images (object-fit), single-line text metrics and form/search controls",
+      "purpose": "DOM elements, local paint origins for containment, transform hints and retained animated layers, fractional inset positioning, containing block and inset invalidation, static-position restoration, half-open box edges and rounded border hit testing, focused button activation, canceled and detached press cleanup, scoped :has() and column layout invalidation, display-aware transitions and scrolling (programmatic offsets, overscroll axes, scrollbar-gutter), container queries, images (object-fit), single-line text metrics and form/search controls",
       "upstream": { "state": "unsubmitted" },
       "variants": ["all"]
     },
     {
       "library": "rmlui",
       "file": "native/patches/rmlui/0006-backgrounds-borders-and-effects.patch",
-      "purpose": "Backgrounds, gradient tiles under borders, column rules, borders (dashed/double/image/percentage radii), sized/repeating decorators, box-shadow blur, clip-path, backdrop roots, group opacity, isolated multiply blending and premultiplied colour rounding",
+      "purpose": "Backgrounds, local paint and clip offsets, gradient tiles under borders, column rules, borders (dashed/double/image/percentage radii), sized/repeating decorators, box-shadow blur, clip-path, backdrop roots, group opacity, isolated multiply blending and premultiplied colour rounding",
       "upstream": { "state": "unsubmitted", "related": "https://github.com/mikke89/RmlUi/pull/962" },
       "variants": ["all"]
     },
     {
       "library": "rmlui",
       "file": "native/patches/rmlui/0007-fonts-and-text.patch",
-      "purpose": "Fractional font sizes/advances/kerning/letter-spacing, owning bounded font-face caches, local glyph origins and device-scale text effects, text wrapping/clamping and core CMake wiring",
+      "purpose": "Fractional font sizes/advances/kerning/letter-spacing, owning bounded font-face caches, retained glyph origins and device-scale text effects, text wrapping/clamping and core CMake wiring",
       "upstream": { "state": "unsubmitted" },
       "variants": ["all"]
     },
