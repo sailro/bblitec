@@ -146,12 +146,19 @@ int main() {
         update();
         const auto single_face = text(plain)->GetFontFaceHandle();
         const auto single_width = raw(plain)->GetBox().GetSize().x;
+        ui_set_style_property(engine, plain, "font-family", "system-ui, system-ui");
+        update();
+        assert(text(plain)->GetFontFaceHandle() == single_face);
         ui_set_style_property(engine, parent, "font-family", "monospace");
         ui_set_attribute(engine, plain, "style",
                          "display:inline-block;font-weight:600;"
                          "font-family:system-ui,-apple-system,'Segoe UI',Roboto,sans-serif;");
         update();
-        assert(text(plain)->GetFontFaceHandle() == single_face);
+        // A distinct fallback list may need its own handle, but must keep the
+        // primary face (and its metrics) despite the inherited family change.
+        const auto list_face = text(plain)->GetFontFaceHandle();
+        auto* fonts = Rml::GetFontEngineInterface();
+        assert(&fonts->GetFontMetrics(list_face) == &fonts->GetFontMetrics(single_face));
         assert(raw(plain)->GetBox().GetSize().x == single_width);
 
         // An inherited font change in the same batch must still project style.

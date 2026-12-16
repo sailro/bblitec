@@ -55,14 +55,16 @@ inline std::optional<UiFontEffectRaster> ui_font_effect_raster(const Rml::FontGl
 inline void ui_font_effect_mesh(Rml::RenderManager& manager, const UiFontEffectRaster& raster,
                                 Rml::CallbackTextureSource& base_texture,
                                 Rml::Vector2f glyph_origin, const Rml::FontEffect& effect,
-                                float opacity, Rml::TexturedMeshList& meshes) {
+                                float opacity, Rml::TexturedMeshList& meshes,
+                                Rml::Vector2f uv0 = {0, 0}, Rml::Vector2f uv1 = {1, 1}) {
     meshes.emplace_back();
     meshes.back().texture = (raster.texture ? *raster.texture : base_texture).GetTexture(manager);
     auto color = effect.GetColour();
     color.alpha = static_cast<Rml::byte>(std::clamp(std::lround(color.alpha * opacity), 0l, 255l));
     Rml::MeshUtilities::GenerateQuad(
         meshes.back().mesh, glyph_origin + Rml::Vector2f(raster.offset),
-        Rml::Vector2f(raster.dimensions), color.ToPremultiplied(), {0, 0}, {1, 1});
+        Rml::Vector2f(raster.dimensions), color.ToPremultiplied(),
+        raster.texture ? Rml::Vector2f{0, 0} : uv0, raster.texture ? Rml::Vector2f{1, 1} : uv1);
 }
 
 } // namespace bbl::pal

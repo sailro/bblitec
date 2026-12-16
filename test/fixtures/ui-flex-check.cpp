@@ -161,6 +161,35 @@ int main() {
             ui_set_attribute(engine, handle, "style", style);
             return handle;
         };
+        // Negative main-axis space is aligned, not discarded or assigned to auto margins.
+        const auto tight = make("position:absolute;display:flex;width:10px;height:10px;gap:1px;");
+        const auto lead = make("flex:none;width:7px;height:7px;");
+        const auto tail = make("flex:none;width:7px;height:7px;");
+        ui_append_child(engine, tight, lead);
+        ui_append_child(engine, tight, tail);
+        ui_append_to_root(engine, tight);
+        const auto overflow = [&](const char* axis, const char* justify, float first, float last) {
+            ui_set_style_property(engine, tight, "flex-direction", axis);
+            ui_set_style_property(engine, tight, "justify-content", justify);
+            update();
+            const auto offset = [&](UiElementHandle item) {
+                const auto delta = element(item)->GetAbsoluteOffset(Rml::BoxArea::Border) -
+                                   element(tight)->GetAbsoluteOffset(Rml::BoxArea::Content);
+                return axis[0] == 'r' ? delta.x : delta.y;
+            };
+            assert(offset(lead) == first && offset(tail) == last);
+        };
+        overflow("row", "center", -2.5f, 5.5f);
+        overflow("row", "flex-end", -5, 3);
+        overflow("row-reverse", "end", 3, -5);
+        overflow("row-reverse", "space-between", 3, -5);
+        overflow("row-reverse", "space-around", 8, 0);
+        overflow("column-reverse", "space-evenly", 8, 0);
+        overflow("column", "right", 0, 8);
+        ui_set_style_property(engine, lead, "margin-top", "auto");
+        overflow("column", "center", -2.5f, 5.5f);
+        ui_remove(engine, tight);
+
         const auto column =
             make("position:fixed;top:10px;right:18px;display:flex;flex-direction:column;"
                  "align-items:center;padding:14px 20px;box-sizing:border-box;");
@@ -293,6 +322,31 @@ int main() {
         update();
         for (size_t index = 0; index < rows.size(); ++index)
             measured(rows[index], contributions[index].width, contributions[index].label);
+        // Chromium: a nested row may paint past the column's edge without
+        // widening its shrink-to-fit ancestor. The paragraph must wrap.
+        const auto anchor = make("position:absolute;width:0;height:0;");
+        const auto tray =
+            make("position:absolute;display:flex;flex-direction:column;padding:10px;");
+        const auto card = make("display:flex;flex-direction:column;min-width:160px;padding:8px;");
+        const auto stack = make("display:flex;flex-direction:column;min-width:0;");
+        const auto highlight = make("display:flex;margin:0 -7px;padding:4px 7px;");
+        ui_append_child(engine, highlight, make("height:20px;min-width:0;flex:1;"));
+        ui_append_child(engine, stack, highlight);
+        const auto paragraph = make("font-size:14px;white-space:normal;");
+        ui_set_text(engine, paragraph,
+                    "Some text here which is definitely long enough to wrap on multiple lines");
+        ui_append_child(engine, stack, paragraph);
+        ui_append_child(engine, card, stack);
+        ui_append_child(engine, tray, card);
+        ui_append_child(engine, anchor, tray);
+        ui_append_to_root(engine, anchor);
+        update();
+        measured(tray, 196, "negative margins do not inflate min-content");
+        measured(card, 176, "padding around the minimum width");
+        measured(stack, 160, "the stack keeps its allocated width");
+        measured(highlight, 174, "the highlighted row still overhangs");
+        ui_remove(engine, anchor);
+
         // Without automatic minimums the items share the measured width.
         const auto zero_minimums =
             make("position:fixed;top:400px;right:18px;display:flex;align-items:start;");
@@ -359,6 +413,30 @@ int main() {
         update();
         measured(zero_basis_row, 100, "an inflexible zero basis contributes its minimum");
         measured(zero_basis, 100, "an inflexible zero basis keeps its minimum");
+
+        // Two centered rows each split the spare space in layout units. Keeping
+        // both half-units would move the innermost child across a pixel boundary.
+        const auto outer = make("position:absolute;top:0;display:flex;align-items:center;"
+                                "width:180px;height:40px;");
+        const auto inner = make("display:flex;align-items:center;");
+        const auto spacer = make("width:32px;height:23.265625px;");
+        const auto caption = make("width:50px;height:13px;");
+        ui_append_child(engine, inner, spacer);
+        ui_append_child(engine, inner, caption);
+        ui_append_child(engine, outer, inner);
+        ui_append_to_root(engine, outer);
+        const auto top = [&](UiElementHandle item) {
+            return element(item)->GetAbsoluteOffset(Rml::BoxArea::Border).y;
+        };
+        update();
+        assert(top(inner) == 8.359375f && top(caption) == 13.484375f);
+        ui_set_style_property(engine, spacer, "height", "23.28125px");
+        update();
+        assert(top(inner) == 8.359375f && top(caption) == 13.5f);
+        ui_set_style_property(engine, spacer, "height", "40.015625px");
+        update();
+        assert(top(inner) == 0.f && top(caption) == 13.5f);
+        ui_remove(engine, outer);
 
         // Chromium 156: actual first-line baselines align mixed fonts and
         // can enlarge the flex line beyond either item's own height.

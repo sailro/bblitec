@@ -2,7 +2,7 @@ CSS animations, transitions and easing: exact CSS easing functions and
 keywords, millisecond times, negative delays, animation shorthand grammar
 (directions and fill modes), duration and delay longhands, author inline
 transitions, transform key ownership, visibility transitions, clip-path
-transitions, percentage math and CSS zoom in animated properties,
+transitions, value-based filter lists, percentage math and CSS zoom,
 box-shadow list interpolation, and premultiplied sRGB colour interpolation.
 
 diff --git a/Include/RmlUi/Core/Animation.h b/Include/RmlUi/Core/Animation.h
@@ -83,6 +83,44 @@ index ba75415..83b5343 100644
  };
  
  } // namespace Rml
+diff --git a/Source/Core/Variant.cpp b/Source/Core/Variant.cpp
+index d583aee..448bd9a 100644
+--- a/Source/Core/Variant.cpp
++++ b/Source/Core/Variant.cpp
+@@ -1,5 +1,6 @@
+ #include "../../Include/RmlUi/Core/Variant.h"
+ #include "../../Include/RmlUi/Core/DecorationTypes.h"
++#include "../../Include/RmlUi/Core/StyleSheetTypes.h"
+ #include <string.h>
+ 
+ namespace Rml {
+@@ -520,7 +521,25 @@ bool Variant::operator==(const Variant& other) const
+ 	case TRANSITIONLIST: return DEFAULT_VARIANT_COMPARE(TransitionList);
+ 	case ANIMATIONLIST: return DEFAULT_VARIANT_COMPARE(AnimationList);
+ 	case DECORATORSPTR: return DEFAULT_VARIANT_COMPARE(DecoratorsPtr);
+-	case FILTERSPTR: return DEFAULT_VARIANT_COMPARE(FiltersPtr);
++	case FILTERSPTR:
++	{
++		// Resolving var() reparses the list. Equal filters must not start a
++		// transition that takes the property away from a keyframe animation.
++		const auto& a = GetReference<FiltersPtr>();
++		const auto& b = other.GetReference<FiltersPtr>();
++		if (a == b)
++			return true;
++		if (!a || !b || a->list.size() != b->list.size())
++			return false;
++		for (size_t i = 0; i < a->list.size(); ++i)
++		{
++			const auto& left = a->list[i];
++			const auto& right = b->list[i];
++			if (left.type != right.type || left.instancer != right.instancer || left.properties.GetProperties() != right.properties.GetProperties())
++				return false;
++		}
++		return true;
++	}
+ 	case FONTEFFECTSPTR: return DEFAULT_VARIANT_COMPARE(FontEffectsPtr);
+ 	case COLORSTOPLIST: return DEFAULT_VARIANT_COMPARE(ColorStopList);
+ 	case BOXSHADOWLIST: return DEFAULT_VARIANT_COMPARE(BoxShadowList);
 diff --git a/Source/Core/ElementAnimation.cpp b/Source/Core/ElementAnimation.cpp
 index 1da5368..7f07690 100644
 --- a/Source/Core/ElementAnimation.cpp

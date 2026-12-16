@@ -1,18 +1,18 @@
-Block, inline, replaced, flex and grid layout formatting: shrink-to-fit
+Block, balanced columns, inline, replaced, flex and grid layout formatting: shrink-to-fit
 sizing (with cyclic percentage limits and replaced intrinsic contributions),
-descendant bottom-margin collapse, collapsible CSS white space, font-derived
-line leading, legacy -webkit-line-clamp, aspect-ratio, layout/paint
-containment, flex defaults/order/first-baseline/intrinsic sizing/automatic
+adjoining block margin collapse, fractional inset sizing, collapsible CSS white space, font-derived
+line leading, fractional text widths, inline kerning and line boxes, legacy -webkit-line-clamp, aspect-ratio, layout/paint
+containment, flex defaults/order/first-baseline/fractional centering/overflow alignment/intrinsic sizing/automatic
 minimums, and native CSS grid formatting (explicit and auto-flow placement,
-named template areas, intrinsic/relative/auto-repeat tracks and percentage
+named template areas, spanning growth limits, intrinsic/relative/auto-repeat tracks and percentage
 row heights). See also closed upstream issue
 https://github.com/mikke89/RmlUi/issues/1005.
 
 diff --git a/Source/Core/Layout/BlockContainer.cpp b/Source/Core/Layout/BlockContainer.cpp
-index 03233d0..0c638b5 100644
+index 03233d0..8f41a13 100644
 --- a/Source/Core/Layout/BlockContainer.cpp
 +++ b/Source/Core/Layout/BlockContainer.cpp
-@@ -2,6 +2,7 @@
+@@ -2,11 +2,15 @@
  #include "../../../Include/RmlUi/Core/ComputedValues.h"
  #include "../../../Include/RmlUi/Core/Element.h"
  #include "../../../Include/RmlUi/Core/ElementScroll.h"
@@ -20,7 +20,15 @@ index 03233d0..0c638b5 100644
  #include "../../../Include/RmlUi/Core/Profiling.h"
  #include "FloatedBoxSpace.h"
  #include "InlineContainer.h"
-@@ -16,12 +17,24 @@ BlockContainer::BlockContainer(ContainerBox* _parent_container, FloatedBoxSpace*
+ #include "LayoutDetails.h"
+ #include "LineBox.h"
++#include "FormattingContext.h"
++#include "../../../Include/RmlUi/Core/Core.h"
++#include "../../../Include/RmlUi/Core/SystemInterface.h"
+ 
+ namespace Rml {
+ 
+@@ -16,12 +20,24 @@ BlockContainer::BlockContainer(ContainerBox* _parent_container, FloatedBoxSpace*
  {
  	RMLUI_ASSERT(element);
  	RMLUI_ASSERT(box.GetSize().x >= 0.f);
@@ -45,7 +53,7 @@ index 03233d0..0c638b5 100644
  	}
  }
  
-@@ -33,10 +46,34 @@ bool BlockContainer::Close(BlockContainer* parent_block_container)
+@@ -33,10 +49,34 @@ bool BlockContainer::Close(BlockContainer* parent_block_container)
  	if (!CloseOpenInlineContainer())
  		return false;
  
@@ -70,7 +78,7 @@ index 03233d0..0c638b5 100644
 +				if (const Box* child_box = child->GetIfBox())
 +				{
 +					const Vector2f child_margin = GetBottomMarginStrut(*child);
-+					bottom_margin = {Math::Max(bottom_margin.x, child_margin.x), Math::Min(bottom_margin.y, child_margin.y)};
++					bottom_margin = CollapseMargins(bottom_margin, child_margin);
 +					box_cursor -= child_box->GetEdge(BoxArea::Margin, BoxEdge::Bottom);
 +					box.SetEdge(BoxArea::Margin, BoxEdge::Bottom, bottom_margin.x + bottom_margin.y);
 +				}
@@ -81,9 +89,203 @@ index 03233d0..0c638b5 100644
  
  		if (!parent_block_container)
  		{
-@@ -298,29 +335,30 @@ Vector2f BlockContainer::NextBoxPosition(const Box& child_box, Style::Clear clea
- 			const float open_bottom_margin = open_box->GetEdge(BoxArea::Margin, BoxEdge::Bottom);
- 			const float margin_sum = open_bottom_margin + child_top_margin;
+@@ -126,7 +166,7 @@ BlockContainer* BlockContainer::OpenBlockBox(Element* child_element, const Box&
+ 	auto child_container_ptr = MakeUnique<BlockContainer>(this, space, child_element, child_box, min_height, max_height);
+ 	BlockContainer* child_container = child_container_ptr.get();
+ 
+-	child_container->position = NextBoxPosition(child_box, child_element->GetComputedValues().clear());
++	child_container->position = NextBoxPosition(child_box, child_element->GetComputedValues().clear(), child_container);
+ 	child_element->SetOffset(child_container->position - position, element);
+ 
+ 	child_container->ResetScrollbars(child_box);
+@@ -150,8 +190,13 @@ LayoutBox* BlockContainer::AddBlockLevelBox(UniquePtr<LayoutBox> block_level_box
+ 
+ 	// Clear any floats to avoid overlapping them. In CSS, it is allowed to instead shrink the box and place it next to
+ 	// any floats, but we keep it simple here for now and just clear them.
+-	Vector2f child_position = NextBoxPosition(child_box, Style::Clear::Both);
++	return PlaceBlockLevelBox(std::move(block_level_box_ptr), child_element, child_box, NextBoxPosition(child_box, Style::Clear::Both),
++		child_box.GetEdge(BoxArea::Margin, BoxEdge::Bottom));
++}
+ 
++LayoutBox* BlockContainer::PlaceBlockLevelBox(UniquePtr<LayoutBox> block_level_box_ptr, Element* child_element, const Box& child_box,
++	Vector2f child_position, float bottom_margin_size)
++{
+ 	child_element->SetOffset(child_position - position, element);
+ 
+ 	if (child_element->GetPosition() == Style::Position::Relative)
+@@ -161,7 +206,7 @@ LayoutBox* BlockContainer::AddBlockLevelBox(UniquePtr<LayoutBox> block_level_box
+ 	child_boxes.push_back(std::move(block_level_box_ptr));
+ 
+ 	if (!EncloseChildBox(block_level_box, child_position, child_box.GetSize(BoxArea::Border),
+-			{child_box.GetEdge(BoxArea::Margin, BoxEdge::Right), child_box.GetEdge(BoxArea::Margin, BoxEdge::Bottom)}))
++			{child_box.GetEdge(BoxArea::Margin, BoxEdge::Right), bottom_margin_size}))
+ 		return nullptr;
+ 
+ 	return block_level_box;
+@@ -197,7 +242,7 @@ void BlockContainer::CloseInlineElement(InlineBoxHandle handle)
+ 
+ void BlockContainer::AddBreak()
+ {
+-	const float line_height = element->GetLineHeight();
++	const float line_height = LayoutDetails::LineHeight(element);
+ 
+ 	// Check for an inline box as our last child; if so, we can simply end its line and bail.
+ 	if (InlineContainer* inline_container = GetOpenInlineContainer())
+@@ -210,6 +255,103 @@ void BlockContainer::AddBreak()
+ 	box_cursor += line_height;
+ }
+ 
++// Auto-height multicolumn flow of unbreakable block boxes. Only the partition search
++// repeats: descendants, including their floats, are laid out once at column width.
++bool BlockContainer::FormatColumns(int count)
++{
++	const Vector2f available = LayoutDetails::GetContainingBlock(this, Style::Position::Static).size;
++	const auto& computed = element->GetComputedValues();
++	if (box.GetSize().y >= 0.f || computed.line_clamp())
++		GetSystemInterface()->LayoutNotRepresented(element, "Fixed-height or line-clamped columns");
++	const float gap = element->GetLocalProperty(PropertyId::ColumnGap) ? ResolveValue(computed.column_gap(), available.x) : computed.font_size();
++	const float width = Math::Max(0.f, (available.x - gap * (count - 1)) / count);
++	struct Item {
++		Element* child;
++		UniquePtr<LayoutBox> layout;
++		float before, height;
++	};
++	Vector<Item> items;
++	float total = 0.f, lower = 0.f, bottom = 0.f;
++	for (int i = 0; i < element->GetNumChildren(); ++i)
++	{
++		Element* child = element->GetChild(i);
++		if (child->GetDisplay() == Style::Display::None)
++			continue;
++		if (auto* text = rmlui_dynamic_cast<ElementText*>(child))
++		{
++			if (text->GetText().find_first_not_of(" \t\r\n\f") == String::npos)
++				continue;
++		}
++		if (child->GetDisplay() != Style::Display::Block || child->GetComputedValues().float_() != Style::Float::None ||
++			(child->GetPosition() != Style::Position::Static && child->GetPosition() != Style::Position::Relative) ||
++			child->GetProperty(PropertyId::BreakInside)->Get<int>() != 1)
++			GetSystemInterface()->LayoutNotRepresented(child, "Columns require in-flow block children with break-inside: avoid");
++
++		Box initial;
++		LayoutDetails::BuildBox(initial, {width, -1.f}, child);
++		auto layout = FormattingContext::FormatIndependent(this, child, &initial, FormattingContextType::Block);
++		const Box& measured = child->GetBox();
++		const float top = measured.GetEdge(BoxArea::Margin, BoxEdge::Top);
++		if (top < 0.f || measured.GetEdge(BoxArea::Margin, BoxEdge::Bottom) < 0.f)
++			GetSystemInterface()->LayoutNotRepresented(child, "Negative block margins in columns");
++		const float before = Math::Max(bottom, top);
++		const float height = measured.GetSize(BoxArea::Border).y;
++		lower = Math::Max(lower, height + (items.empty() ? before : 0.f));
++		total += before + height;
++		bottom = measured.GetEdge(BoxArea::Margin, BoxEdge::Bottom);
++		items.push_back({child, std::move(layout), before, height});
++	}
++
++	// The unfragmented flow includes the trailing margin. Adjoining margins
++	// collapse within a column and are discarded at an unforced break.
++	float upper = total + bottom;
++	lower = Math::Max(lower, upper / count);
++	const auto partition = [&](float limit, bool place) {
++		int column = 0;
++		float y = 0.f;
++		for (auto& item : items)
++		{
++			y += item.before;
++			if (y + item.height > limit)
++			{
++				if (++column == count)
++					return false;
++				y = 0.f;
++			}
++			if (place)
++			{
++				const Box& child_box = item.child->GetBox();
++				const float x = column * (width + gap) + child_box.GetEdge(BoxArea::Margin, BoxEdge::Left);
++				if (!PlaceBlockLevelBox(std::move(item.layout), item.child, child_box, position + box.GetPosition() + Vector2f(x, y), 0.f))
++					return false;
++			}
++			y += item.height;
++		}
++		if (place)
++			element->SetColumnLayout(column, width, gap);
++		return true;
++	};
++	if (partition(lower, false))
++		upper = lower;
++	else
++	{
++		while (upper - lower > 1.f / 1024.f)
++		{
++			const float mid = lower + (upper - lower) * 0.5f;
++			if (mid == lower || mid == upper)
++				break;
++			if (partition(mid, false))
++				upper = mid;
++			else
++				lower = mid;
++		}
++	}
++	if (!partition(upper, true))
++		return false;
++	box_cursor = upper;
++	return true;
++}
++
+ void BlockContainer::AddFloatElement(Element* element, Vector2f visible_overflow_size)
+ {
+ 	if (InlineContainer* inline_container = GetOpenInlineContainer())
+@@ -276,49 +418,76 @@ Vector2f BlockContainer::NextBoxPosition() const
+ 	return box_position;
+ }
+ 
+-Vector2f BlockContainer::NextBoxPosition(const Box& child_box, Style::Clear clear_property) const
++Vector2f BlockContainer::NextBoxPosition(const Box& child_box, Style::Clear clear_property, BlockContainer* child)
+ {
+-	const float child_top_margin = child_box.GetEdge(BoxArea::Margin, BoxEdge::Top);
+-
++	const float margin = child_box.GetEdge(BoxArea::Margin, BoxEdge::Top);
++	Vector2f adjoining = MarginStrut(margin);
+ 	Vector2f box_position = NextBoxPosition();
+-
+ 	box_position.x += child_box.GetEdge(BoxArea::Margin, BoxEdge::Left);
+-	box_position.y += child_top_margin;
++	box_position.y += margin;
+ 
+-	float clear_margin = space->DetermineClearPosition(box_position.y, clear_property) - box_position.y;
+-	if (clear_margin > 0.f)
++	const float cleared = space->DetermineClearPosition(box_position.y, clear_property);
++	if (cleared > box_position.y)
++		box_position.y = cleared;
++	else if (const LayoutBox* previous = GetOpenLayoutBox())
+ 	{
+-		box_position.y += clear_margin;
++		if (const Box* previous_box = previous->GetIfBox())
++		{
++			adjoining = CollapseMargins(GetBottomMarginStrut(*previous), adjoining);
++			box_position.y += adjoining.x + adjoining.y - (previous_box->GetEdge(BoxArea::Margin, BoxEdge::Bottom) + margin);
++		}
+ 	}
+-	else if (const LayoutBox* block_box = GetOpenLayoutBox())
++	else if (!root_space && box_cursor == 0.f && box.GetPosition().y == 0.f)
+ 	{
+-		// Check for a collapsing vertical margin with our last child, which will be vertically adjacent to the new box.
+-		if (const Box* open_box = block_box->GetIfBox())
+-		{
+-			const float open_bottom_margin = open_box->GetEdge(BoxArea::Margin, BoxEdge::Bottom);
+-			const float margin_sum = open_bottom_margin + child_top_margin;
++		// The first in-flow block shares its parent's top edge when no border,
++		// padding, line box or clearance separates them (CSS 2.2 8.3.1).
++		adjoining = CollapseMargins(top_margin, adjoining);
++		ShiftAdjoiningTop((adjoining.x + adjoining.y) - (top_margin.x + top_margin.y));
++		box_position.y = position.y;
++		if (child)
++			child->top_adjoins_parent = true;
++	}
++	if (child)
++		child->top_margin = adjoining;
++	return box_position;
++}
  
 -			// The collapsed margin size depends on the sign of each margin, according to CSS behavior. The margins have
 -			// already been added to the 'box_position', so subtract their sum as needed.
@@ -102,18 +304,33 @@ index 03233d0..0c638b5 100644
 -				box_position.y += Math::Min(child_top_margin, open_bottom_margin) - margin_sum;
 -				break;
 -			}
-+			// Keep the positive maximum and negative minimum separately when
-+			// the preceding block exported margins from nested descendants.
-+			const Vector2f previous = GetBottomMarginStrut(*block_box);
-+			const Vector2f next = MarginStrut(child_top_margin);
-+			const float collapsed = Math::Max(previous.x, next.x) + Math::Min(previous.y, next.y);
-+			box_position.y += collapsed - margin_sum;
++void BlockContainer::ShiftAdjoiningTop(float delta)
++{
++	if (delta == 0.f)
++		return;
++
++	// These boxes are still open. Move the entire adjoining chain in formatting
++	// space; only its outermost element changes offset relative to its parent.
++	BlockContainer* current = this;
++	while (true)
++	{
++		current->position.y += delta;
++		auto* parent = static_cast<BlockContainer*>(current->GetParent());
++		if (!current->top_adjoins_parent)
++		{
++			current->element->SetOffset(current->position - parent->position, parent->element);
++			return;
  		}
++		current = parent;
  	}
++}
  
- 	return box_position;
- }
- 
+-	return box_position;
++Vector2f BlockContainer::CollapseMargins(Vector2f a, Vector2f b)
++{
++	return {Math::Max(a.x, b.x), Math::Min(a.y, b.y)};
++}
++
 +Vector2f BlockContainer::MarginStrut(float margin)
 +{
 +	return {Math::Max(0.f, margin), Math::Min(0.f, margin)};
@@ -124,12 +341,10 @@ index 03233d0..0c638b5 100644
 +	if (child.GetType() == Type::BlockContainer)
 +		return static_cast<const BlockContainer&>(child).bottom_margin;
 +	return MarginStrut(child.GetIfBox()->GetEdge(BoxArea::Margin, BoxEdge::Bottom));
-+}
-+
+ }
+ 
  void BlockContainer::PlaceQueuedFloats(float vertical_position)
- {
- 	if (!queued_float_elements.empty())
-@@ -332,8 +370,16 @@ void BlockContainer::PlaceQueuedFloats(float vertical_position)
+@@ -332,8 +501,16 @@ void BlockContainer::PlaceQueuedFloats(float vertical_position)
  	}
  }
  
@@ -146,7 +361,7 @@ index 03233d0..0c638b5 100644
  	auto& computed = element->GetComputedValues();
  
  	float content_width = 0.0f;
-@@ -368,7 +414,7 @@ float BlockContainer::GetShrinkToFitWidth() const
+@@ -368,7 +545,7 @@ float BlockContainer::GetShrinkToFitWidth() const
  	}
  
  	float min_width, max_width;
@@ -155,7 +370,7 @@ index 03233d0..0c638b5 100644
  	content_width = Math::Clamp(content_width, min_width, max_width);
  
  	return content_width;
-@@ -417,6 +463,9 @@ void BlockContainer::ResetContents()
+@@ -417,6 +594,9 @@ void BlockContainer::ResetContents()
  	box_cursor = 0;
  	interrupted_line_box.reset();
  
@@ -165,7 +380,7 @@ index 03233d0..0c638b5 100644
  	inner_content_size = {};
  	inner_content_margin_size = {};
  }
-@@ -470,8 +519,13 @@ InlineContainer* BlockContainer::EnsureOpenInlineContainer()
+@@ -470,8 +650,13 @@ InlineContainer* BlockContainer::EnsureOpenInlineContainer()
  
  const LayoutBox* BlockContainer::GetOpenLayoutBox() const
  {
@@ -181,7 +396,7 @@ index 03233d0..0c638b5 100644
  	return nullptr;
  }
  
-@@ -527,6 +581,12 @@ void BlockContainer::PlaceFloat(Element* element, float vertical_position, Vecto
+@@ -527,6 +712,12 @@ void BlockContainer::PlaceFloat(Element* element, float vertical_position, Vecto
  	element->SetOffset(border_position - position, GetElement());
  }
  
@@ -195,7 +410,7 @@ index 03233d0..0c638b5 100644
  {
  	// Return the baseline of our last child that itself has a baseline.
 diff --git a/Source/Core/Layout/BlockContainer.h b/Source/Core/Layout/BlockContainer.h
-index 5fa38c3..3232d8a 100644
+index 5fa38c3..8661739 100644
 --- a/Source/Core/Layout/BlockContainer.h
 +++ b/Source/Core/Layout/BlockContainer.h
 @@ -5,6 +5,7 @@
@@ -206,7 +421,26 @@ index 5fa38c3..3232d8a 100644
  class FloatedBoxSpace;
  class LineBox;
  class InlineBox;
-@@ -96,11 +97,25 @@ public:
+@@ -56,6 +57,9 @@ public:
+ 	/// @return A pointer to the added block-level box.
+ 	LayoutBox* AddBlockLevelBox(UniquePtr<LayoutBox> block_level_box, Element* element, const Box& box);
+ 
++	// Balance in-flow children across equal-width columns without splitting boxes.
++	bool FormatColumns(int count);
++
+ 	// Adds an element to this block container to be handled as a floating element.
+ 	void AddFloatElement(Element* element, Vector2f visible_overflow_size);
+ 
+@@ -81,7 +85,7 @@ public:
+ 	/// @param[in] child_box The dimensions of the new box.
+ 	/// @param[in] clear_property Specifies any floated boxes to be cleared (vertically skipped).
+ 	/// @return The next position in the block formatting context space.
+-	Vector2f NextBoxPosition(const Box& child_box, Style::Clear clear_property) const;
++	Vector2f NextBoxPosition(const Box& child_box, Style::Clear clear_property, BlockContainer* child = nullptr);
+ 
+ 	// Places all queued floating elements.
+ 	void PlaceQueuedFloats(float vertical_position);
+@@ -96,18 +100,37 @@ public:
  	Box& GetBox();
  	const Box& GetBox() const;
  
@@ -231,26 +465,30 @@ index 5fa38c3..3232d8a 100644
 +	bool GetBaselineOfFirstLine(float& out_baseline) const override;
  
  private:
++	LayoutBox* PlaceBlockLevelBox(UniquePtr<LayoutBox> child, Element* child_element, const Box& child_box, Vector2f child_position, float bottom_margin_size);
  	InlineContainer* EnsureOpenInlineContainer();
-@@ -108,6 +123,8 @@ private:
+ 	InlineContainer* GetOpenInlineContainer();
  	const InlineContainer* GetOpenInlineContainer() const;
  
  	const LayoutBox* GetOpenLayoutBox() const;
 +	static Vector2f MarginStrut(float margin);
++	static Vector2f CollapseMargins(Vector2f a, Vector2f b);
++	void ShiftAdjoiningTop(float delta);
 +	static Vector2f GetBottomMarginStrut(const LayoutBox& child);
  
  	/// Increment our cursor and content size, to enclose a sized block-level child box.
  	/// @param[in] child The child box.
-@@ -145,6 +162,8 @@ private:
+@@ -145,6 +168,9 @@ private:
  
  	// The vertical position of the next block box to be added to this box, relative to our box's top content edge.
  	float box_cursor = 0.f;
-+	// Positive maximum and negative minimum of adjoining bottom margins.
-+	Vector2f bottom_margin;
++	// Positive maximum and negative minimum of adjoining margins, including siblings.
++	Vector2f top_margin, bottom_margin;
++	bool top_adjoins_parent = false;
  
  	// Stores the floated boxes in the current block formatting context, if we are the root of the formatting context.
  	UniquePtr<FloatedBoxSpace> root_space;
-@@ -157,6 +176,10 @@ private:
+@@ -157,6 +183,10 @@ private:
  	// Stores the unplaced part of a line box that was split by a block-level box.
  	UniquePtr<LineBox> interrupted_line_box;
  
@@ -262,10 +500,18 @@ index 5fa38c3..3232d8a 100644
  	// This is extended as child block boxes are closed, or from external formatting contexts.
  	Vector2f inner_content_size;
 diff --git a/Source/Core/Layout/BlockFormattingContext.cpp b/Source/Core/Layout/BlockFormattingContext.cpp
-index 526da4b..561e620 100644
+index 526da4b..11b1f77 100644
 --- a/Source/Core/Layout/BlockFormattingContext.cpp
 +++ b/Source/Core/Layout/BlockFormattingContext.cpp
-@@ -66,10 +66,12 @@ static OuterDisplayType GetOuterDisplayType(Style::Display display)
+@@ -8,6 +8,7 @@
+ #include "BlockContainer.h"
+ #include "FloatedBoxSpace.h"
+ #include "LayoutDetails.h"
++#include <cmath>
+ 
+ namespace Rml {
+ 
+@@ -66,10 +67,12 @@ static OuterDisplayType GetOuterDisplayType(Style::Display display)
  	case Style::Display::Block:
  	case Style::Display::FlowRoot:
  	case Style::Display::Flex:
@@ -278,7 +524,7 @@ index 526da4b..561e620 100644
  	case Style::Display::InlineFlex:
  	case Style::Display::InlineTable: return OuterDisplayType::InlineLevel;
  
-@@ -104,6 +106,7 @@ UniquePtr<LayoutBox> BlockFormattingContext::Format(ContainerBox* parent_contain
+@@ -104,6 +107,7 @@ UniquePtr<LayoutBox> BlockFormattingContext::Format(ContainerBox* parent_contain
  
  	float min_height, max_height;
  	LayoutDetails::GetDefiniteMinMaxHeight(min_height, max_height, element->GetComputedValues(), box, containing_block.y);
@@ -286,7 +532,38 @@ index 526da4b..561e620 100644
  
  	UniquePtr<BlockContainer> container = MakeUnique<BlockContainer>(parent_container, nullptr, element, box, min_height, max_height);
  
-@@ -142,6 +145,7 @@ bool BlockFormattingContext::FormatBlockBox(BlockContainer* parent_container, El
+@@ -111,15 +115,27 @@ UniquePtr<LayoutBox> BlockFormattingContext::Format(ContainerBox* parent_contain
+ 
+ 	container->ResetScrollbars(box);
+ 
++	int column_count = 0;
++	if (const Property* columns = element->GetProperty(PropertyId::Columns); columns->unit == Unit::NUMBER)
++	{
++		const float count = columns->Get<float>();
++		if (!(count >= 1.f && count <= 256.f && std::floor(count) == count))
++			GetSystemInterface()->LayoutNotRepresented(element, "A column count outside the integers 1 to 256");
++		else
++			column_count = int(count);
++	}
++
+ 	// Format the element's children. In rare cases, it is possible that we need three iterations: Once to enable the
+ 	// horizontal scrollbar, then to enable the vertical scrollbar, and finally to format with both scrollbars enabled.
+ 	for (int layout_iteration = 0; layout_iteration < 3; layout_iteration++)
+ 	{
+ 		bool all_children_formatted = true;
+-		for (int i = 0; i < element->GetNumChildren() && all_children_formatted; i++)
++		if (column_count)
++			all_children_formatted = container->FormatColumns(column_count);
++		else
+ 		{
+-			if (!FormatBlockContainerChild(container.get(), element->GetChild(i)))
+-				all_children_formatted = false;
++			for (int i = 0; i < element->GetNumChildren() && all_children_formatted; i++)
++				all_children_formatted = FormatBlockContainerChild(container.get(), element->GetChild(i));
+ 		}
+ 
+ 		if (all_children_formatted && container->Close(nullptr))
+@@ -142,6 +158,7 @@ bool BlockFormattingContext::FormatBlockBox(BlockContainer* parent_container, El
  	LayoutDetails::BuildBox(box, containing_block, element);
  	float min_height, max_height;
  	LayoutDetails::GetDefiniteMinMaxHeight(min_height, max_height, element->GetComputedValues(), box, containing_block.y);
@@ -530,10 +807,10 @@ index f508cf4..ca92c0b 100644
  
  } // namespace Rml
 diff --git a/Source/Core/Layout/FlexFormattingContext.cpp b/Source/Core/Layout/FlexFormattingContext.cpp
-index 68ec692..ef0ee86 100644
+index 68ec692a1..3e31469a0 100644
 --- a/Source/Core/Layout/FlexFormattingContext.cpp
 +++ b/Source/Core/Layout/FlexFormattingContext.cpp
-@@ -1,17 +1,93 @@
+@@ -1,17 +1,94 @@
  #include "FlexFormattingContext.h"
  #include "../../../Include/RmlUi/Core/ComputedValues.h"
  #include "../../../Include/RmlUi/Core/Element.h"
@@ -547,6 +824,7 @@ index 68ec692..ef0ee86 100644
 +#include "GridPlacement.h"
 +#include "../../../Include/RmlUi/Core/Context.h"
  #include <algorithm>
++#include <cmath>
  #include <float.h>
  #include <numeric>
 +#include <stdexcept>
@@ -627,7 +905,7 @@ index 68ec692..ef0ee86 100644
  UniquePtr<LayoutBox> FlexFormattingContext::Format(ContainerBox* parent_container, Element* element, const Box* override_initial_box)
  {
  	RMLUI_ZoneScopedC(0xAFAF4F);
-@@ -39,6 +115,7 @@ UniquePtr<LayoutBox> FlexFormattingContext::Format(ContainerBox* parent_containe
+@@ -39,6 +116,7 @@ UniquePtr<LayoutBox> FlexFormattingContext::Format(ContainerBox* parent_containe
  
  	LayoutDetails::GetMinMaxWidth(context.flex_min_size.x, context.flex_max_size.x, computed, box, containing_block.x);
  	LayoutDetails::GetMinMaxHeight(context.flex_min_size.y, context.flex_max_size.y, computed, box, containing_block.y);
@@ -635,7 +913,7 @@ index 68ec692..ef0ee86 100644
  
  	const Vector2f box_content_size = box.GetSize();
  	const bool auto_height = (box_content_size.y < 0.0f);
-@@ -94,9 +171,13 @@ UniquePtr<LayoutBox> FlexFormattingContext::Format(ContainerBox* parent_containe
+@@ -94,9 +172,13 @@ UniquePtr<LayoutBox> FlexFormattingContext::Format(ContainerBox* parent_containe
  
  Vector2f FlexFormattingContext::GetMaxContentSize(Element* element)
  {
@@ -650,7 +928,7 @@ index 68ec692..ef0ee86 100644
  	auto flex_container_box = MakeUnique<FlexContainer>(element, &root);
  
  	FlexFormattingContext context;
-@@ -105,11 +186,13 @@ Vector2f FlexFormattingContext::GetMaxContentSize(Element* element)
+@@ -105,11 +187,13 @@ Vector2f FlexFormattingContext::GetMaxContentSize(Element* element)
  	context.flex_available_content_size = Vector2f(-1, -1);
  	context.flex_content_containing_block = infinity;
  	context.flex_max_size = Vector2f(FLT_MAX, FLT_MAX);
@@ -664,7 +942,7 @@ index 68ec692..ef0ee86 100644
  	return flex_resulting_content_size;
  }
  
-@@ -126,17 +209,20 @@ struct FlexItem {
+@@ -126,17 +210,20 @@ struct FlexItem {
  
  	Element* element;
  	Box box;
@@ -685,7 +963,7 @@ index 68ec692..ef0ee86 100644
  
  	// Used for resolving flexible length
  	enum class Violation : uint8_t { None = 0, Min, Max };
-@@ -149,6 +235,7 @@ struct FlexItem {
+@@ -149,6 +236,7 @@ struct FlexItem {
  
  	// Used for resolving cross size
  	float hypothetical_cross_size; // Outer size
@@ -693,7 +971,7 @@ index 68ec692..ef0ee86 100644
  	float used_cross_size;         // Outer size
  	float cross_offset;            // Offset within line
  	float cross_baseline_top;      // Only used for baseline cross alignment
-@@ -167,10 +254,10 @@ struct FlexLineContainer {
+@@ -167,10 +255,10 @@ struct FlexLineContainer {
  	Vector<FlexLine> lines;
  };
  
@@ -706,7 +984,7 @@ index 68ec692..ef0ee86 100644
  
  	const float padding_border = padding_border_a + padding_border_b;
  	const float margin = margin_a + margin_b;
-@@ -202,6 +289,20 @@ static void GetItemSizing(FlexItem::Size& destination, const ComputedAxisSize& c
+@@ -202,6 +290,20 @@ static void GetItemSizing(FlexItem::Size& destination, const ComputedAxisSize& c
  	}
  }
  
@@ -727,7 +1005,7 @@ index 68ec692..ef0ee86 100644
  static float GetInnerUsedMainSize(const FlexItem& item)
  {
  	// Due to floating-point precision the outer size may be smaller than `sum_edges`, so clamp the result to zero.
-@@ -220,14 +321,27 @@ void FlexFormattingContext::Format(Vector2f& flex_resulting_content_size, Vector
+@@ -220,14 +322,27 @@ void FlexFormattingContext::Format(Vector2f& flex_resulting_content_size, Vector
  	// For details, see https://drafts.csswg.org/css-flexbox/#layout-algorithm
  
  	const ComputedValues& computed_flex = element_flex->GetComputedValues();
@@ -758,7 +1036,7 @@ index 68ec692..ef0ee86 100644
  
  	const float main_available_size = (main_axis_horizontal ? flex_available_content_size.x : flex_available_content_size.y);
  	const float cross_available_size = (!main_axis_horizontal ? flex_available_content_size.x : flex_available_content_size.y);
-@@ -244,13 +358,109 @@ void FlexFormattingContext::Format(Vector2f& flex_resulting_content_size, Vector
+@@ -244,13 +359,109 @@ void FlexFormattingContext::Format(Vector2f& flex_resulting_content_size, Vector
  	const float main_size_base_value = (main_available_size < 0.0f ? 0.0f : main_available_size);
  	const float cross_size_base_value = (cross_available_size < 0.0f ? 0.0f : cross_available_size);
  
@@ -870,7 +1148,7 @@ index 68ec692..ef0ee86 100644
  
  	for (int i = 0; i < num_flex_children; i++)
  	{
-@@ -263,6 +473,8 @@ void FlexFormattingContext::Format(Vector2f& flex_resulting_content_size, Vector
+@@ -263,6 +474,8 @@ void FlexFormattingContext::Format(Vector2f& flex_resulting_content_size, Vector
  		}
  		else if (computed.position() == Style::Position::Absolute || computed.position() == Style::Position::Fixed)
  		{
@@ -879,7 +1157,7 @@ index 68ec692..ef0ee86 100644
  			ContainerBox* absolute_containing_block = LayoutDetails::GetContainingBlock(flex_container_box, computed.position()).container;
  			absolute_containing_block->AddAbsoluteElement(element, {}, element_flex);
  			continue;
-@@ -272,26 +484,49 @@ void FlexFormattingContext::Format(Vector2f& flex_resulting_content_size, Vector
+@@ -272,26 +485,49 @@ void FlexFormattingContext::Format(Vector2f& flex_resulting_content_size, Vector
  			flex_container_box->AddRelativeElement(element);
  		}
  
@@ -936,7 +1214,7 @@ index 68ec692..ef0ee86 100644
  		item.align_self = computed.align_self();
  
  		static_assert(int(Style::AlignSelf::FlexStart) == int(Style::AlignItems::FlexStart) + 1 &&
-@@ -302,12 +537,35 @@ void FlexFormattingContext::Format(Vector2f& flex_resulting_content_size, Vector
+@@ -302,12 +538,35 @@ void FlexFormattingContext::Format(Vector2f& flex_resulting_content_size, Vector
  		if (item.align_self == Style::AlignSelf::Auto)
  			item.align_self = static_cast<Style::AlignSelf>(static_cast<int>(computed_flex.align_items()) + 1);
  
@@ -973,7 +1251,7 @@ index 68ec692..ef0ee86 100644
  		{
  			item.inner_flex_base_size = ResolveValue(computed.flex_basis(), main_size_base_value);
  			if (computed.box_sizing() == Style::BoxSizing::BorderBox)
-@@ -323,39 +581,132 @@ void FlexFormattingContext::Format(Vector2f& flex_resulting_content_size, Vector
+@@ -323,39 +582,132 @@ void FlexFormattingContext::Format(Vector2f& flex_resulting_content_size, Vector
  		{
  			// The element is auto-sized, and yet its box was given a definite size. This can happen e.g. due to intrinsic sizing or aspect ratios.
  			item.inner_flex_base_size = GetMainSize(item.box);
@@ -1068,8 +1346,8 @@ index 68ec692..ef0ee86 100644
 +				max_content_width = Math::Max(max_content_width, item.inner_flex_base_size);
 +			item.hypothetical_main_size = Math::Clamp(max_content_width, item.main.min_size, item.main.max_size) + item.main.sum_edges;
 +		}
- 
 +
+ 
 +		if (is_grid) {
 +			const auto first = grid_columns.begin() + item.grid_column, end = first + item.grid_span;
 +			const bool automatic_minimum = std::any_of(first, end, [](const auto& track) { return track.automatic_minimum; });
@@ -1119,7 +1397,7 @@ index 68ec692..ef0ee86 100644
  	{
  		return;
  	}
-@@ -363,7 +714,12 @@ void FlexFormattingContext::Format(Vector2f& flex_resulting_content_size, Vector
+@@ -363,7 +715,12 @@ void FlexFormattingContext::Format(Vector2f& flex_resulting_content_size, Vector
  	// -- Collect the items into lines --
  	FlexLineContainer container;
  
@@ -1133,7 +1411,7 @@ index 68ec692..ef0ee86 100644
  	{
  		container.lines.emplace_back(std::move(items));
  	}
-@@ -400,10 +756,11 @@ void FlexFormattingContext::Format(Vector2f& flex_resulting_content_size, Vector
+@@ -400,10 +757,11 @@ void FlexFormattingContext::Format(Vector2f& flex_resulting_content_size, Vector
  		items.shrink_to_fit();
  	}
  
@@ -1146,7 +1424,7 @@ index 68ec692..ef0ee86 100644
  		{
  			for (size_t i = 0; i < line.items.size() - 1; i++)
  			{
-@@ -425,12 +782,41 @@ void FlexFormattingContext::Format(Vector2f& flex_resulting_content_size, Vector
+@@ -425,12 +783,41 @@ void FlexFormattingContext::Format(Vector2f& flex_resulting_content_size, Vector
  			  return a.accumulated_hypothetical_main_size < b.accumulated_hypothetical_main_size;
  		  })->accumulated_hypothetical_main_size;
  
@@ -1189,7 +1467,7 @@ index 68ec692..ef0ee86 100644
  		const float available_flex_space = used_main_size - line.accumulated_hypothetical_main_size; // Possibly negative
  
  		const bool flex_mode_grow = (available_flex_space > 0.f);
-@@ -553,7 +939,36 @@ void FlexFormattingContext::Format(Vector2f& flex_resulting_content_size, Vector
+@@ -553,12 +940,41 @@ void FlexFormattingContext::Format(Vector2f& flex_resulting_content_size, Vector
  		const float remaining_free_space = used_main_size -
  			std::accumulate(line.items.begin(), line.items.end(), 0.f, [](float value, const FlexItem& item) { return value + item.used_main_size; });
  
@@ -1223,11 +1501,38 @@ index 68ec692..ef0ee86 100644
 +				item.main_offset = grid_column_offsets[column] + item.main.margin_a + item.main_auto_margin_size_a;
 +			}
 +			continue;
-+		} else if (remaining_free_space > 0.0f)
++		} else if (!line.items.empty() && remaining_free_space != 0.0f)
  		{
  			const int num_auto_margins = std::accumulate(line.items.begin(), line.items.end(), 0,
  				[](int value, const FlexItem& item) { return value + int(item.main.auto_margin_a) + int(item.main.auto_margin_b); });
-@@ -593,8 +1008,19 @@ void FlexFormattingContext::Format(Vector2f& flex_resulting_content_size, Vector
+ 
+-			if (num_auto_margins > 0)
++			if (num_auto_margins > 0 && remaining_free_space > 0.0f)
+ 			{
+ 				// Distribute the remaining space to the auto margins.
+ 				const float space_per_auto_margin = remaining_free_space / float(num_auto_margins);
+@@ -576,7 +992,19 @@ void FlexFormattingContext::Format(Vector2f& flex_resulting_content_size, Vector
+ 				using Style::JustifyContent;
+ 				const int num_items = int(line.items.size());
+ 
+-				switch (computed_flex.justify_content())
++				// Only positive free space is distributed to auto margins. With
++				// overflow, distributed alignment falls back to safe alignment.
++				auto justify = computed_flex.justify_content();
++				if (remaining_free_space < 0.f)
++				{
++					if (justify == JustifyContent::SpaceBetween)
++						justify = JustifyContent::FlexStart;
++					else if (justify == JustifyContent::SpaceAround || justify == JustifyContent::SpaceEvenly)
++						justify = JustifyContent::Start;
++				}
++				if (!main_axis_horizontal && (justify == JustifyContent::Left || justify == JustifyContent::Right))
++					justify = JustifyContent::Start;
++				switch (justify)
+ 				{
+ 				case JustifyContent::SpaceBetween:
+ 					if (num_items > 1)
+@@ -593,8 +1021,19 @@ void FlexFormattingContext::Format(Vector2f& flex_resulting_content_size, Vector
  						break;
  					}
  					//-fallthrough
@@ -1239,7 +1544,7 @@ index 68ec692..ef0ee86 100644
 +				case JustifyContent::Right:
 +				case JustifyContent::Start:
 +				case JustifyContent::End:
-+					if ((computed_flex.justify_content() == JustifyContent::Start || computed_flex.justify_content() == JustifyContent::Left) == direction_reverse)
++					if ((justify == JustifyContent::Start || justify == JustifyContent::Left) == direction_reverse)
 +						line.items.front().main_auto_margin_size_a = remaining_free_space;
 +					else
 +						line.items.back().main_auto_margin_size_b = remaining_free_space;
@@ -1247,7 +1552,7 @@ index 68ec692..ef0ee86 100644
  				case JustifyContent::Center:
  					line.items.front().main_auto_margin_size_a = 0.5f * remaining_free_space;
  					line.items.back().main_auto_margin_size_b = 0.5f * remaining_free_space;
-@@ -642,7 +1068,7 @@ void FlexFormattingContext::Format(Vector2f& flex_resulting_content_size, Vector
+@@ -642,7 +1081,7 @@ void FlexFormattingContext::Format(Vector2f& flex_resulting_content_size, Vector
  	}
  
  	// Apply cross axis gaps to every item in every line except the last line.
@@ -1256,7 +1561,7 @@ index 68ec692..ef0ee86 100644
  	{
  		for (size_t i = 0; i < container.lines.size() - 1; i++)
  		{
-@@ -663,6 +1089,10 @@ void FlexFormattingContext::Format(Vector2f& flex_resulting_content_size, Vector
+@@ -663,6 +1102,10 @@ void FlexFormattingContext::Format(Vector2f& flex_resulting_content_size, Vector
  		const bool single_line_definite_cross_size = (cross_available_size >= 0.f && flex_single_line);
  		return stretched && single_line_definite_cross_size;
  	};
@@ -1267,7 +1572,7 @@ index 68ec692..ef0ee86 100644
  
  	// -- Determine cross size (§9.4) --
  	// First, determine the cross size of each item, format it if necessary.
-@@ -672,16 +1102,42 @@ void FlexFormattingContext::Format(Vector2f& flex_resulting_content_size, Vector
+@@ -672,16 +1115,42 @@ void FlexFormattingContext::Format(Vector2f& flex_resulting_content_size, Vector
  		{
  			if (CanSkipHypotheticalCrossSize(item))
  				continue;
@@ -1314,7 +1619,7 @@ index 68ec692..ef0ee86 100644
  				}
  				else
  				{
-@@ -693,8 +1149,8 @@ void FlexFormattingContext::Format(Vector2f& flex_resulting_content_size, Vector
+@@ -693,8 +1162,8 @@ void FlexFormattingContext::Format(Vector2f& flex_resulting_content_size, Vector
  				if (content_size.x < 0.0f)
  				{
  					item.box.SetContent(Vector2f(content_size.x, GetInnerUsedMainSize(item)));
@@ -1325,7 +1630,7 @@ index 68ec692..ef0ee86 100644
  				}
  				else
  				{
-@@ -716,33 +1172,133 @@ void FlexFormattingContext::Format(Vector2f& flex_resulting_content_size, Vector
+@@ -716,33 +1185,133 @@ void FlexFormattingContext::Format(Vector2f& flex_resulting_content_size, Vector
  		{
  			RMLUI_ASSERT(std::none_of(line.items.begin(), line.items.end(), [&](const auto& item) { return CanSkipHypotheticalCrossSize(item); }));
  
@@ -1469,7 +1774,7 @@ index 68ec692..ef0ee86 100644
  				remaining_space -= add_space_to_line;
  				container.lines[i].cross_size += static_cast<float>(add_space_to_line);
  			}
-@@ -750,7 +1306,7 @@ void FlexFormattingContext::Format(Vector2f& flex_resulting_content_size, Vector
+@@ -750,7 +1319,7 @@ void FlexFormattingContext::Format(Vector2f& flex_resulting_content_size, Vector
  	}
  
  	// Determine the used cross size of items.
@@ -1478,16 +1783,21 @@ index 68ec692..ef0ee86 100644
  	{
  		for (FlexItem& item : line.items)
  		{
-@@ -805,6 +1361,8 @@ void FlexFormattingContext::Format(Vector2f& flex_resulting_content_size, Vector
+@@ -805,14 +1374,20 @@ void FlexFormattingContext::Format(Vector2f& flex_resulting_content_size, Vector
  					// Do nothing, cross offset set above with this behavior.
  					break;
  				case AlignSelf::FlexEnd: item.cross_offset = item.cross.margin_a + remaining_space; break;
+-				case AlignSelf::Center: item.cross_offset = item.cross.margin_a + 0.5f * remaining_space; break;
 +				case AlignSelf::Start: item.cross_offset = item.cross.margin_a + (wrap_reverse ? remaining_space : 0.f); break;
 +				case AlignSelf::End: item.cross_offset = item.cross.margin_a + (wrap_reverse ? 0.f : remaining_space); break;
- 				case AlignSelf::Center: item.cross_offset = item.cross.margin_a + 0.5f * remaining_space; break;
++				case AlignSelf::Center:
++					// Divide in CSS layout units, truncating toward zero even for overflow.
++					// Two nested centers must not round two half-units into an extra pixel.
++					item.cross_offset = item.cross.margin_a + std::trunc(std::round(remaining_space * 64.f) * .5f) / 64.f;
++					break;
  				case AlignSelf::Baseline:
  				{
-@@ -812,7 +1370,7 @@ void FlexFormattingContext::Format(Vector2f& flex_resulting_content_size, Vector
+ 					// We don't currently have a good way to get the true baseline here, so we make a very rough zero-effort approximation.
  					const float baseline_heuristic = 0.5f * item.element->GetLineHeight();
  					const float sum_edges_top = (wrap_reverse ? item.cross.sum_edges - item.cross.sum_edges_a : item.cross.sum_edges_a);
  
@@ -1496,7 +1806,7 @@ index 68ec692..ef0ee86 100644
  
  					const float baseline_edge_distance = (wrap_reverse ? item.used_cross_size - item.cross_baseline_top : item.cross_baseline_top);
  					if (baseline_edge_distance > max_baseline_edge_distance)
-@@ -854,15 +1412,21 @@ void FlexFormattingContext::Format(Vector2f& flex_resulting_content_size, Vector
+@@ -854,15 +1429,21 @@ void FlexFormattingContext::Format(Vector2f& flex_resulting_content_size, Vector
  		}
  	}
  
@@ -1520,7 +1830,7 @@ index 68ec692..ef0ee86 100644
  		const float remaining_free_space = used_cross_size - accumulated_lines_cross_size;
  		const int num_lines = int(container.lines.size());
  
-@@ -888,6 +1452,13 @@ void FlexFormattingContext::Format(Vector2f& flex_resulting_content_size, Vector
+@@ -888,6 +1469,13 @@ void FlexFormattingContext::Format(Vector2f& flex_resulting_content_size, Vector
  				//-fallthrough
  			case AlignContent::FlexStart: container.lines.back().cross_spacing_b = remaining_free_space; break;
  			case AlignContent::FlexEnd: container.lines.front().cross_spacing_a = remaining_free_space; break;
@@ -1534,7 +1844,7 @@ index 68ec692..ef0ee86 100644
  			case AlignContent::Center:
  				container.lines.front().cross_spacing_a = 0.5f * remaining_free_space;
  				container.lines.back().cross_spacing_b = 0.5f * remaining_free_space;
-@@ -932,7 +1503,42 @@ void FlexFormattingContext::Format(Vector2f& flex_resulting_content_size, Vector
+@@ -932,7 +1520,42 @@ void FlexFormattingContext::Format(Vector2f& flex_resulting_content_size, Vector
  			else
  				line.cross_offset = cursor + line.cross_spacing_a;
  
@@ -1578,7 +1888,7 @@ index 68ec692..ef0ee86 100644
  		}
  	}
  
-@@ -943,30 +1549,67 @@ void FlexFormattingContext::Format(Vector2f& flex_resulting_content_size, Vector
+@@ -943,30 +1566,67 @@ void FlexFormattingContext::Format(Vector2f& flex_resulting_content_size, Vector
  	bool baseline_set = false;
  
  	// -- Format items --
@@ -1653,18 +1963,20 @@ index 68ec692..ef0ee86 100644
  			flex_visible_overflow_size = Math::Max(flex_visible_overflow_size, overflow_size);
  
  			// Return the margin size of the direct flex items, so that we can scroll over to them with their full margin visible.
-@@ -974,9 +1617,49 @@ void FlexFormattingContext::Format(Vector2f& flex_resulting_content_size, Vector
+@@ -974,9 +1634,51 @@ void FlexFormattingContext::Format(Vector2f& flex_resulting_content_size, Vector
  				Vector2f{item.box.GetEdge(BoxArea::Margin, BoxEdge::Right), item.box.GetEdge(BoxArea::Margin, BoxEdge::Bottom)};
  			const Vector2f item_scrollable_content_size = item_offset + item.box.GetSize(BoxArea::Border) + margin_bottom_right;
  			flex_scrollable_content_size = Math::Max(flex_scrollable_content_size, item_scrollable_content_size);
 +
 +			if (!is_grid && is_min_content_pass)
 +			{
++				// The intrinsic contribution is the margin box. Visible overflow (for example a
++				// nested row with negative margins) still paints, but does not widen its ancestors.
 +				const float item_border_min_w = Math::Max(
 +					item.box.GetSize(BoxArea::Border).x,
 +					item_layout_box->GetShrinkToFitWidth() +
 +						item.box.GetSizeAcross(BoxDirection::Horizontal, BoxArea::Border, BoxArea::Padding));
-+				const float item_min_w = Math::Max(item_border_min_w, visible_overflow.x) +
++				const float item_min_w = item_border_min_w +
 +					item.box.GetEdge(BoxArea::Margin, BoxEdge::Left) + item.box.GetEdge(BoxArea::Margin, BoxEdge::Right);
 +				if (main_axis_horizontal)
 +				{
@@ -1698,7 +2010,7 @@ index 68ec692..ef0ee86 100644
 +	const float min_content_w = is_grid
 +		? GridTracksExtent(grid_columns, main_gap_size)
 +		: (main_axis_horizontal ? Math::Max(flex_scrollable_content_size.x, row_min_content_sum)
-+								: Math::Max(Math::Max(flex_scrollable_content_size.x, flex_visible_overflow_size.x), col_min_content_max));
++								: Math::Max(flex_scrollable_content_size.x, col_min_content_max));
 +	flex_container_box->SetMinContentWidth(Math::Clamp(min_content_w, flex_min_size.x, flex_max_size.x));
  	flex_resulting_content_size = MainCrossToVec2(used_main_size, used_cross_size);
  }
@@ -1716,7 +2028,7 @@ index d14fa87..aae9e3e 100644
  
  } // namespace Rml
 diff --git a/Source/Core/Layout/FormattingContext.cpp b/Source/Core/Layout/FormattingContext.cpp
-index bc80967..a4b39e6 100644
+index bc80967..214f607 100644
 --- a/Source/Core/Layout/FormattingContext.cpp
 +++ b/Source/Core/Layout/FormattingContext.cpp
 @@ -23,7 +23,7 @@ UniquePtr<LayoutBox> FormattingContext::FormatIndependent(ContainerBox* parent_c
@@ -1733,7 +2045,7 @@ index bc80967..a4b39e6 100644
  		type = FormattingContextType::Table;
  	}
 -	else if (display == Display::InlineBlock || display == Display::FlowRoot || display == Display::TableCell || computed.float_() != Float::None ||
-+	else if (element->IsInlineSizeContainer() || display == Display::InlineBlock || display == Display::FlowRoot || display == Display::TableCell || computed.float_() != Float::None ||
++	else if (element->GetLocalProperty(PropertyId::Columns) || element->IsInlineSizeContainer() || display == Display::InlineBlock || display == Display::FlowRoot || display == Display::TableCell || computed.float_() != Float::None ||
  		computed.position() == Position::Absolute || computed.position() == Position::Fixed || computed.overflow_x() != Overflow::Visible ||
  		computed.overflow_y() != Overflow::Visible || !element->GetParentNode() || element->GetParentNode()->GetDisplay() == Display::Flex)
  	{
@@ -2010,10 +2322,10 @@ index 0000000..94b2015
 +} // namespace Rml
 diff --git a/Source/Core/Layout/GridTrackSizing.h b/Source/Core/Layout/GridTrackSizing.h
 new file mode 100644
-index 0000000..dccd5a5
+index 0000000..1b1e78a
 --- /dev/null
 +++ b/Source/Core/Layout/GridTrackSizing.h
-@@ -0,0 +1,449 @@
+@@ -0,0 +1,460 @@
 +#pragma once
 +
 +#include "../../../Include/RmlUi/Core/Types.h"
@@ -2038,7 +2350,7 @@ index 0000000..dccd5a5
 +	Kind kind = Kind::Auto;
 +	bool automatic_minimum = true;
 +	float minimum = 0.f, maximum = 0.f;
-+	bool fixed_maximum = false;
++	bool fixed_maximum = false, intrinsic_limit = false;
 +	bool auto_fit = false, collapsed = false;
 +	float fraction = 0.f;
 +	float min_content = 0.f, max_content = 0.f;
@@ -2339,6 +2651,7 @@ index 0000000..dccd5a5
 +			for (size_t index = first; index < end; ++index) {
 +				const auto& item = contributions[index];
 +				bool flexible = false;
++				bool intrinsic_maximum = false;
 +				float current = gap * float(item.span - 1), factors = 0.f;
 +				for (size_t i = item.begin; i < item.begin + item.span; ++i) flexible |= tracks[i].kind == GridTrack::Kind::Flexible;
 +				if (maximum && flexible && item.span > 1) continue;
@@ -2346,7 +2659,11 @@ index 0000000..dccd5a5
 +					return !track.collapsed && (maximum ? track.kind != GridTrack::Kind::Fixed && !track.fixed_maximum : track.automatic_minimum);
 +				};
 +				for (size_t i = item.begin; i < item.begin + item.span; ++i) {
-+					const auto& track = tracks[i];
++					auto& track = tracks[i];
++					if (eligible(track) && track.kind == GridTrack::Kind::Auto && !track.fixed_maximum) {
++						intrinsic_maximum = true;
++						if (maximum) track.intrinsic_limit = true;
++					}
 +					const float base = track.automatic_minimum ? track.min_content : track.minimum;
 +					current += maximum ? std::max(base, track.fixed_maximum ? track.maximum : track.kind == GridTrack::Kind::Fixed ? track.minimum : track.max_content) : base;
 +					if (eligible(track)) factors += flexible && item.span > 1 ? track.fraction : 1.f;
@@ -2360,8 +2677,14 @@ index 0000000..dccd5a5
 +				for (bool beyond_limits : {false, true}) {
 +					while (extra > 0.f) {
 +						auto room = [&](size_t i) {
-+							return !maximum && !beyond_limits && tracks[i].fixed_maximum
-+								? std::max(0.f, tracks[i].maximum - tracks[i].min_content - increases[i - item.begin]) : std::numeric_limits<float>::max();
++							const auto& track = tracks[i];
++							// A shorter span may already have set an intrinsic growth limit,
++							// including zero. A track with no contribution is still unbounded.
++							if (beyond_limits && intrinsic_maximum && track.fixed_maximum) return 0.f;
++							if (maximum || beyond_limits || (!track.fixed_maximum && !track.intrinsic_limit))
++								return std::numeric_limits<float>::max();
++							const float limit = track.fixed_maximum ? track.maximum : track.max_content;
++							return std::max(0.f, limit - track.min_content - increases[i - item.begin]);
 +						};
 +						float growing = 0.f;
 +						for (size_t i = item.begin; i < item.begin + item.span; ++i)
@@ -2464,10 +2787,12 @@ index 0000000..dccd5a5
 +
 +} // namespace Rml
 diff --git a/Source/Core/Layout/InlineBox.cpp b/Source/Core/Layout/InlineBox.cpp
-index 557e674..98db290 100644
+index 557e674..80d6eb4 100644
 --- a/Source/Core/Layout/InlineBox.cpp
 +++ b/Source/Core/Layout/InlineBox.cpp
-@@ -2,6 +2,7 @@
+@@ -1,7 +1,9 @@
+ #include "InlineBox.h"
++#include "LayoutDetails.h"
  #include "../../../Include/RmlUi/Core/Box.h"
  #include "../../../Include/RmlUi/Core/Element.h"
  #include "../../../Include/RmlUi/Core/FontMetrics.h"
@@ -2475,9 +2800,12 @@ index 557e674..98db290 100644
  
  namespace Rml {
  
-@@ -24,7 +25,7 @@ void InlineBoxBase::GetStrut(float& out_total_height_above, float& out_total_dep
+@@ -22,9 +24,9 @@ InlineLevelBox* InlineBoxBase::AddChild(UniquePtr<InlineLevelBox> child)
+ void InlineBoxBase::GetStrut(float& out_total_height_above, float& out_total_depth_below) const
+ {
  	const FontMetrics& font_metrics = GetFontMetrics();
- 	const float line_height = GetElement()->GetLineHeight();
+-	const float line_height = GetElement()->GetLineHeight();
++	const float line_height = LayoutDetails::LineHeight(GetElement());
  
 -	const float half_leading = 0.5f * (line_height - (font_metrics.ascent + font_metrics.descent));
 +	const float half_leading = std::floor(0.5f * (line_height - (font_metrics.ascent + font_metrics.descent)));
@@ -2485,9 +2813,18 @@ index 557e674..98db290 100644
  	out_total_depth_below = line_height - out_total_height_above;
  }
 diff --git a/Source/Core/Layout/InlineContainer.cpp b/Source/Core/Layout/InlineContainer.cpp
-index 2af53e5..3039589 100644
+index 2af53e5..f2f2c94 100644
 --- a/Source/Core/Layout/InlineContainer.cpp
 +++ b/Source/Core/Layout/InlineContainer.cpp
+@@ -23,7 +23,7 @@ InlineContainer::InlineContainer(BlockContainer* _parent, float _available_width
+ 	position = parent->NextBoxPosition();
+ 
+ 	const auto& computed = parent->GetElement()->GetComputedValues();
+-	element_line_height = computed.line_height().value;
++	element_line_height = LayoutDetails::LineHeight(parent->GetElement());
+ 	wrap_content = (computed.white_space() != Style::WhiteSpace::Nowrap);
+ 	text_align = computed.text_align();
+ }
 @@ -158,6 +158,19 @@ void InlineContainer::CloseOpenLineBox(bool split_all_open_boxes, UniquePtr<Line
  		// Our parent block container acts as the containing block for our inline boxes.
  		line_box->Close(parent->GetElement(), parent->GetPosition(), text_align);
@@ -2558,7 +2895,7 @@ index 931f61d..9c6c33e 100644
  
  private:
 diff --git a/Source/Core/Layout/InlineLevelBox.cpp b/Source/Core/Layout/InlineLevelBox.cpp
-index 8e18d66..c84b0bc 100644
+index 8e18d66..7678027 100644
 --- a/Source/Core/Layout/InlineLevelBox.cpp
 +++ b/Source/Core/Layout/InlineLevelBox.cpp
 @@ -2,6 +2,8 @@
@@ -2570,7 +2907,20 @@ index 8e18d66..c84b0bc 100644
  #include "../../../Include/RmlUi/Core/FontEngineInterface.h"
  #include "LayoutDetails.h"
  #include "LayoutPools.h"
-@@ -162,10 +164,46 @@ FragmentConstructor InlineLevelBox_Text::CreateFragment(InlineLayoutMode mode, f
+@@ -137,6 +139,12 @@ void InlineLevelBox_Atomic::Submit(const PlacedFragment& placed_fragment)
+ 	SubmitElementOnLayout();
+ }
+ 
++// Round a shaped run up to a layout unit, not each token or glyph.
++static float TextLayoutWidth(float advance)
++{
++	return Math::RoundUp(advance * 64.f) / 64.f;
++}
++
+ InlineLevelBox_Text::InlineLevelBox_Text(ElementText* element) : InlineLevelBox(element) {}
+ 
+ FragmentConstructor InlineLevelBox_Text::CreateFragment(InlineLayoutMode mode, float available_width, float right_spacing_width, bool first_box,
+@@ -162,10 +170,69 @@ FragmentConstructor InlineLevelBox_Text::CreateFragment(InlineLayoutMode mode, f
  	if (overflow)
  		out_overflow_handle = line_begin + line_length;
  
@@ -2582,7 +2932,7 @@ index 8e18d66..c84b0bc 100644
  	fragments.push_back(std::move(line_contents));
  
 -	return FragmentConstructor{FragmentType::TextRun, line_width, fragment_handle, out_overflow_handle};
-+	return FragmentConstructor{FragmentType::TextRun, line_width, fragment_handle, out_overflow_handle, ends_in_collapsible_space,
++	return FragmentConstructor{FragmentType::TextRun, TextLayoutWidth(line_width), fragment_handle, out_overflow_handle, ends_in_collapsible_space,
 +		forced_line_break};
 +}
 +
@@ -2591,7 +2941,7 @@ index 8e18d66..c84b0bc 100644
 +	return white_space == Style::WhiteSpace::Normal || white_space == Style::WhiteSpace::Nowrap || white_space == Style::WhiteSpace::Preline;
 +}
 +
-+float InlineLevelBox_Text::TrimTrailingWhiteSpace(LayoutFragmentHandle handle)
++float InlineLevelBox_Text::TrimTrailingWhiteSpace(LayoutFragmentHandle handle, float layout_width)
 +{
 +	// CSS Text 3 4.1.3: collapsible spaces ending a line are removed; preserved ones (pre-wrap) hang.
 +	ElementText* text_element = GetTextElement();
@@ -2606,20 +2956,43 @@ index 8e18d66..c84b0bc 100644
 +	if (spaces_begin == contents.size())
 +		return 0.f;
 +
-+	const Character prior = (content_end == String::npos
-+			? Character::Null
-+			: StringUtilities::ToCharacter(StringUtilities::SeekBackwardUTF8(contents.data() + content_end, contents.data()),
-+				  contents.data() + spaces_begin));
-+	const float width =
-+		ElementUtilities::GetStringWidth(text_element, StringView(contents.data() + spaces_begin, contents.data() + contents.size()), prior);
++	const StringView kept(contents.data(), contents.data() + spaces_begin);
++	const float remaining = spaces_begin ? TextLayoutWidth(ElementUtilities::GetStringWidth(text_element, kept)) : 0.f;
 +	if (removed)
 +		contents.erase(spaces_begin);
-+	return width;
++	return Math::Max(layout_width - remaining, 0.f);
++}
++
++// Kerning crosses a zero-spacing inline boundary with unchanged shaping.
++// The pair adjusts the advance of the last glyph on the left.
++float InlineLevelBox_Text::KerningAdjustment(LayoutFragmentHandle handle, InlineLevelBox_Text& next, LayoutFragmentHandle next_handle)
++{
++	const String& left = fragments[(size_t)handle];
++	const String& right = next.fragments[(size_t)next_handle];
++	if (left.empty() || right.empty() || left.back() == ' ' || right.front() == ' ')
++		return 0.f;
++
++	ElementText* a = GetTextElement();
++	ElementText* b = next.GetTextElement();
++	const auto& av = a->GetComputedValues();
++	const auto& bv = b->GetComputedValues();
++	if (a->GetFontFaceHandle() != b->GetFontFaceHandle() || av.letter_spacing() != bv.letter_spacing() ||
++		av.font_kerning() != bv.font_kerning() || av.language() != bv.language() || av.direction() != bv.direction())
++		return 0.f;
++
++	const Character prior = StringUtilities::ToCharacter(StringUtilities::SeekBackwardUTF8(&left.back(), left.data()), left.data() + left.size());
++	const StringView first(right.data(), StringUtilities::SeekForwardUTF8(right.data() + 1, right.data() + right.size()));
++	const float adjustment = ElementUtilities::GetStringWidth(b, first, prior) - ElementUtilities::GetStringWidth(b, first);
++	if (adjustment == 0.f)
++		return 0.f;
++
++	const float advance = ElementUtilities::GetStringWidth(a, left);
++	return TextLayoutWidth(Math::Max(0.f, advance + adjustment)) - TextLayoutWidth(advance);
  }
  
  void InlineLevelBox_Text::Submit(const PlacedFragment& placed_fragment)
 diff --git a/Source/Core/Layout/InlineLevelBox.h b/Source/Core/Layout/InlineLevelBox.h
-index af1220d..82b1bb9 100644
+index af1220d..c61a4c5 100644
 --- a/Source/Core/Layout/InlineLevelBox.h
 +++ b/Source/Core/Layout/InlineLevelBox.h
 @@ -25,6 +25,9 @@ public:
@@ -2627,16 +3000,17 @@ index af1220d..82b1bb9 100644
  	virtual void Submit(const PlacedFragment& placed_fragment) = 0;
  
 +	// At a line end: removes the spaces ending the fragment, or lets them hang, returning their width.
-+	virtual float TrimTrailingWhiteSpace(LayoutFragmentHandle /*handle*/) { return 0.f; }
++	virtual float TrimTrailingWhiteSpace(LayoutFragmentHandle /*handle*/, float /*layout_width*/) { return 0.f; }
 +
  	float GetHeightAboveBaseline() const { return height_above_baseline; }
  	float GetDepthBelowBaseline() const { return depth_below_baseline; }
  	Style::VerticalAlign::Type GetVerticalAlign() const { return vertical_align_type; }
-@@ -103,11 +106,15 @@ public:
+@@ -103,11 +106,16 @@ public:
  
  	void Submit(const PlacedFragment& placed_fragment) override;
  
-+	float TrimTrailingWhiteSpace(LayoutFragmentHandle handle) override;
++	float TrimTrailingWhiteSpace(LayoutFragmentHandle handle, float layout_width) override;
++	float KerningAdjustment(LayoutFragmentHandle handle, InlineLevelBox_Text& next, LayoutFragmentHandle next_handle);
 +
  	String DebugDumpNameValue() const override;
  
@@ -2692,10 +3066,10 @@ index a98cf01..95430fc 100644
  	virtual float GetShrinkToFitWidth() const;
  
 diff --git a/Source/Core/Layout/LayoutDetails.cpp b/Source/Core/Layout/LayoutDetails.cpp
-index c39dbbf..4b045d9 100644
+index c39dbbf..9a7a914 100644
 --- a/Source/Core/Layout/LayoutDetails.cpp
 +++ b/Source/Core/Layout/LayoutDetails.cpp
-@@ -5,13 +5,117 @@
+@@ -5,13 +5,133 @@
  #include "../../../Include/RmlUi/Core/ElementText.h"
  #include "../../../Include/RmlUi/Core/Math.h"
  #include "../../../Include/RmlUi/Core/Profiling.h"
@@ -2713,6 +3087,22 @@ index c39dbbf..4b045d9 100644
  
  namespace Rml {
  
++// Resolve each inset to CSS layout units before positioning or sizing the box.
++// Negative values truncate towards zero. Transforms apply to the resulting box.
++float LayoutDetails::ResolveInset(Style::LengthPercentageAuto value, float base)
++{
++	return std::trunc(ResolveValue(value, base) * 64.f) / 64.f;
++}
++
++float LayoutDetails::LineHeight(Element* element)
++{
++	// Resolve unitless multipliers down to layout units. Lengths round to
++	// the nearest unit. Keep the computed CSS value unquantized.
++	const Style::LineHeight height = element->GetComputedValues().line_height();
++	const float units = height.value * 64.f;
++	return (height.inherit_type == Style::LineHeight::Number ? std::floor(units) : std::round(units)) / 64.f;
++}
++
 +// The intrinsic widths measured in the open layout pass, by element and the inputs each was measured under.
 +struct LayoutMeasures {
 +	// What a measure depends on besides its element.
@@ -2813,7 +3203,7 @@ index c39dbbf..4b045d9 100644
  // Convert width or height of a border box to the width or height of its corresponding content box.
  static inline float BorderSizeToContentSize(float border_size, float border_padding_edges_size)
  {
-@@ -21,6 +125,148 @@ static inline float BorderSizeToContentSize(float border_size, float border_padd
+@@ -21,6 +141,148 @@ static inline float BorderSizeToContentSize(float border_size, float border_padd
  	return Math::Max(0.0f, border_size - border_padding_edges_size);
  }
  
@@ -2962,7 +3352,7 @@ index c39dbbf..4b045d9 100644
  void LayoutDetails::BuildBox(Box& box, Vector2f containing_block, Element* element, BuildBoxMode box_context)
  {
  	if (!element)
-@@ -30,6 +276,8 @@ void LayoutDetails::BuildBox(Box& box, Vector2f containing_block, Element* eleme
+@@ -30,6 +292,8 @@ void LayoutDetails::BuildBox(Box& box, Vector2f containing_block, Element* eleme
  	}
  
  	const ComputedValues& computed = element->GetComputedValues();
@@ -2971,7 +3361,7 @@ index c39dbbf..4b045d9 100644
  
  	// Calculate the padding area.
  	box.SetEdge(BoxArea::Padding, BoxEdge::Top, Math::Max(0.0f, ResolveValue(computed.padding_top(), containing_block.x)));
-@@ -56,7 +304,7 @@ void LayoutDetails::BuildBox(Box& box, Vector2f containing_block, Element* eleme
+@@ -56,7 +320,7 @@ void LayoutDetails::BuildBox(Box& box, Vector2f containing_block, Element* eleme
  
  	// Calculate the content area and constraints. 'auto' width and height are handled later.
  	// For inline non-replaced elements, width and height are ignored, so we can skip the calculations.
@@ -2980,7 +3370,7 @@ index c39dbbf..4b045d9 100644
  	{
  		content_area.x = ResolveValueOr(computed.width(), containing_block.x, -1.f);
  		content_area.y = ResolveValueOr(computed.height(), containing_block.y, -1.f);
-@@ -70,6 +318,12 @@ void LayoutDetails::BuildBox(Box& box, Vector2f containing_block, Element* eleme
+@@ -70,6 +334,12 @@ void LayoutDetails::BuildBox(Box& box, Vector2f containing_block, Element* eleme
  			ResolveValueOr(computed.max_height(), containing_block.y, FLT_MAX),
  		};
  
@@ -2993,7 +3383,7 @@ index c39dbbf..4b045d9 100644
  		// Adjust sizes for the given box sizing model.
  		if (computed.box_sizing() == Style::BoxSizing::BorderBox)
  		{
-@@ -94,6 +348,9 @@ void LayoutDetails::BuildBox(Box& box, Vector2f containing_block, Element* eleme
+@@ -94,6 +364,9 @@ void LayoutDetails::BuildBox(Box& box, Vector2f containing_block, Element* eleme
  
  		if (replaced_element)
  			content_area = CalculateSizeForReplacedElement(content_area, min_size, max_size, intrinsic_size, intrinsic_ratio);
@@ -3003,7 +3393,7 @@ index c39dbbf..4b045d9 100644
  	}
  
  	box.SetContent(content_area);
-@@ -104,10 +361,16 @@ void LayoutDetails::BuildBox(Box& box, Vector2f containing_block, Element* eleme
+@@ -104,10 +377,16 @@ void LayoutDetails::BuildBox(Box& box, Vector2f containing_block, Element* eleme
  
  void LayoutDetails::GetMinMaxWidth(float& min_width, float& max_width, const ComputedValues& computed, const Box& box, float containing_block_width)
  {
@@ -3023,7 +3413,7 @@ index c39dbbf..4b045d9 100644
  	{
  		const float border_padding_width = box.GetSizeAcross(BoxDirection::Horizontal, BoxArea::Border, BoxArea::Padding);
  		min_width = BorderSizeToContentSize(min_width, border_padding_width);
-@@ -197,7 +460,7 @@ void LayoutDetails::BuildBoxSizeAndMargins(Box& box, Vector2f min_size, Vector2f
+@@ -197,7 +476,7 @@ void LayoutDetails::BuildBoxSizeAndMargins(Box& box, Vector2f min_size, Vector2f
  {
  	const ComputedValues& computed = element->GetComputedValues();
  
@@ -3032,7 +3422,7 @@ index c39dbbf..4b045d9 100644
  	{
  		// For inline elements, their calculations are straightforward. No worrying about auto margins and dimensions, etc.
  		// Evaluate the margins. Any declared as 'auto' will resolve to 0.
-@@ -210,11 +473,17 @@ void LayoutDetails::BuildBoxSizeAndMargins(Box& box, Vector2f min_size, Vector2f
+@@ -210,11 +489,17 @@ void LayoutDetails::BuildBoxSizeAndMargins(Box& box, Vector2f min_size, Vector2f
  	{
  		// The element is block, so we need to run the box through the ringer to potentially evaluate auto margins and dimensions.
  		BuildBoxWidth(box, computed, min_size.x, max_size.x, containing_block, element, replaced_element);
@@ -3051,7 +3441,7 @@ index c39dbbf..4b045d9 100644
  {
  	RMLUI_ASSERT(element);
  
-@@ -223,7 +492,7 @@ float LayoutDetails::GetShrinkToFitWidth(Element* element, Vector2f containing_b
+@@ -223,7 +508,7 @@ float LayoutDetails::GetShrinkToFitWidth(Element* element, Vector2f containing_b
  	// maximum constraint.
  	Box box;
  	float min_height, max_height;
@@ -3060,7 +3450,7 @@ index c39dbbf..4b045d9 100644
  	LayoutDetails::GetDefiniteMinMaxHeight(min_height, max_height, element->GetComputedValues(), box, containing_block.y);
  
  	if (box.GetSize().x >= 0.f)
-@@ -231,42 +500,91 @@ float LayoutDetails::GetShrinkToFitWidth(Element* element, Vector2f containing_b
+@@ -231,42 +516,91 @@ float LayoutDetails::GetShrinkToFitWidth(Element* element, Vector2f containing_b
  		return box.GetSize().x;
  	}
  
@@ -3124,7 +3514,7 @@ index c39dbbf..4b045d9 100644
 +		const auto& computed = element->GetComputedValues();
 +		float inset_width = 0.f;
 +		if (computed.position() == Style::Position::Absolute || computed.position() == Style::Position::Fixed)
-+			inset_width = ResolveValue(computed.left(), containing_block.x) + ResolveValue(computed.right(), containing_block.x);
++			inset_width = LayoutDetails::ResolveInset(computed.left(), containing_block.x) + LayoutDetails::ResolveInset(computed.right(), containing_block.x);
 +		const float available_width = Math::Max(0.f,
 +			containing_block.x - inset_width - box.GetSizeAcross(BoxDirection::Horizontal, BoxArea::Margin, BoxArea::Padding));
 +		if (shrink_to_fit_width > available_width)
@@ -3174,7 +3564,16 @@ index c39dbbf..4b045d9 100644
  ComputedAxisSize LayoutDetails::BuildComputedVerticalSize(const ComputedValues& computed)
  {
  	return ComputedAxisSize{computed.height(), computed.min_height(), computed.max_height(), computed.padding_top(), computed.padding_bottom(),
-@@ -427,7 +745,7 @@ void LayoutDetails::BuildBoxWidth(Box& box, const ComputedValues& computed, floa
+@@ -416,7 +750,7 @@ void LayoutDetails::BuildBoxWidth(Box& box, const ComputedValues& computed, floa
+ 	auto GetInsetWidth = [&] {
+ 		// For absolutely positioned elements (and only those), the 'left' and 'right' values are part of the box's width constraint.
+ 		if (absolutely_positioned)
+-			return ResolveValue(computed.left(), containing_block.x) + ResolveValue(computed.right(), containing_block.x);
++			return LayoutDetails::ResolveInset(computed.left(), containing_block.x) + LayoutDetails::ResolveInset(computed.right(), containing_block.x);
+ 		return 0.f;
+ 	};
+ 
+@@ -427,7 +761,7 @@ void LayoutDetails::BuildBoxWidth(Box& box, const ComputedValues& computed, floa
  		// See CSS 2.1 section 10.3.7 for when this should be applied.
  		const bool shrink_to_fit = !replaced_element &&
  			((computed.float_() != Style::Float::None) || (absolutely_positioned && inset_auto) ||
@@ -3183,8 +3582,17 @@ index c39dbbf..4b045d9 100644
  
  		if (!shrink_to_fit)
  		{
+@@ -504,7 +838,7 @@ void LayoutDetails::BuildBoxHeight(Box& box, const ComputedValues& computed, flo
+ 	auto GetInsetHeight = [&] {
+ 		// For absolutely positioned elements (and only those), the 'top' and 'bottom' values are part of the box's height constraint.
+ 		if (absolutely_positioned)
+-			return ResolveValue(computed.top(), containing_block_height) + ResolveValue(computed.bottom(), containing_block_height);
++			return LayoutDetails::ResolveInset(computed.top(), containing_block_height) + LayoutDetails::ResolveInset(computed.bottom(), containing_block_height);
+ 		return 0.f;
+ 	};
+ 
 diff --git a/Source/Core/Layout/LayoutDetails.h b/Source/Core/Layout/LayoutDetails.h
-index 18a9ccc..9985f45 100644
+index 18a9ccc..35311d1 100644
 --- a/Source/Core/Layout/LayoutDetails.h
 +++ b/Source/Core/Layout/LayoutDetails.h
 @@ -8,6 +8,7 @@ namespace Rml {
@@ -3203,10 +3611,13 @@ index 18a9ccc..9985f45 100644
  };
  
  /**
-@@ -40,6 +42,21 @@ enum class BuildBoxMode {
+@@ -40,6 +42,24 @@ enum class BuildBoxMode {
   */
  class LayoutDetails {
  public:
++	static float LineHeight(Element* element);
++	static float ResolveInset(Style::LengthPercentageAuto value, float base);
++
 +	/// Memoizes the intrinsic widths measured during one layout pass (LayoutEngine::FormatElement), in which a measure
 +	/// depends only on its element and the inputs it is measured under. A nested pass, which a layout callback may open
 +	/// after changing styles, discards the enclosing pass's measures.
@@ -3225,7 +3636,7 @@ index 18a9ccc..9985f45 100644
  	/// Generates the box dimensions for an element.
  	/// @param[out] box The box to be built.
  	/// @param[in] containing_block The dimensions of the content area of the block containing the element.
-@@ -49,6 +66,8 @@ public:
+@@ -49,6 +69,8 @@ public:
  
  	// Retrieves the minimum and maximum width from an element's computed values.
  	static void GetMinMaxWidth(float& min_width, float& max_width, const ComputedValues& computed, const Box& box, float containing_block_width);
@@ -3234,7 +3645,7 @@ index 18a9ccc..9985f45 100644
  
  	// Retrieves the minimum and maximum height from an element's computed values.
  	static void GetMinMaxHeight(float& min_height, float& max_height, const ComputedValues& computed, const Box& box, float containing_block_height);
-@@ -62,6 +81,12 @@ public:
+@@ -62,6 +84,12 @@ public:
  	/// @param[in] parent_container The parent container of the current box.
  	/// @param[in] position The position property of the current box.
  	/// @return The containing block box and size, possibly indefinite (represented by negative size) along one or both axes.
@@ -3247,7 +3658,7 @@ index 18a9ccc..9985f45 100644
  	static ContainingBlock GetContainingBlock(ContainerBox* parent_container, Style::Position position);
  
  	/// Builds margins of a Box, and resolves any auto width or height for non-inline elements. The height may be left unresolved if it depends on the
-@@ -77,11 +102,23 @@ public:
+@@ -77,11 +105,23 @@ public:
  	static void BuildBoxSizeAndMargins(Box& box, Vector2f min_size, Vector2f max_size, Vector2f containing_block, Element* element,
  		BuildBoxMode box_context, bool replaced_element);
  
@@ -3294,7 +3705,7 @@ index ebed838..bde1b77 100644
  
  	auto layout_box = FormattingContext::FormatIndependent(&root, element, nullptr, FormattingContextType::Block);
 diff --git a/Source/Core/Layout/LineBox.cpp b/Source/Core/Layout/LineBox.cpp
-index 722575a..1be155c 100644
+index 722575a..bdcaa69 100644
 --- a/Source/Core/Layout/LineBox.cpp
 +++ b/Source/Core/Layout/LineBox.cpp
 @@ -1,5 +1,6 @@
@@ -3304,7 +3715,7 @@ index 722575a..1be155c 100644
  #include "../../../Include/RmlUi/Core/StyleTypes.h"
  #include "InlineBox.h"
  #include "InlineLevelBox.h"
-@@ -21,7 +22,8 @@ void LineBox::SetLineBox(Vector2f _line_position, float _line_width, float _line
+@@ -21,18 +22,19 @@ void LineBox::SetLineBox(Vector2f _line_position, float _line_width, float _line
  bool LineBox::AddBox(InlineLevelBox* box, InlineLayoutMode layout_mode, LayoutOverflowHandle& inout_overflow_handle)
  {
  	RMLUI_ASSERT(!is_closed);
@@ -3314,7 +3725,43 @@ index 722575a..1be155c 100644
  
  	// Find the spacing this element must leave on its right side, to account for its parent inline boxes to be closed later.
  	float open_spacing_right = 0.f;
-@@ -77,6 +79,11 @@ bool LineBox::AddBox(InlineLevelBox* box, InlineLayoutMode layout_mode, LayoutOv
+ 	ForAllOpenFragments([&](const Fragment& fragment) { open_spacing_right += fragment.box->GetSpacingRight(); });
+ 
+-	const float box_placement_cursor = box_cursor + open_spacing_left;
++	float box_placement_cursor = box_cursor + open_spacing_left;
+ 
+ 	float available_width = FLT_MAX;
+ 	if (layout_mode != InlineLayoutMode::Nowrap)
+ 	{
+-		available_width = Math::RoundUp(line_width - box_placement_cursor);
++		available_width = line_width - box_placement_cursor;
+ 		if (available_width < 0.f)
+ 		{
+ 			if (layout_mode == InlineLayoutMode::WrapAny)
+@@ -51,6 +53,22 @@ bool LineBox::AddBox(InlineLevelBox* box, InlineLayoutMode layout_mode, LayoutOv
+ 		return true;
+ 	}
+ 
++	if (constructor.type == FragmentType::TextRun && constructor.layout_width > 0.f && open_spacing_left == 0.f)
++	{
++		const FragmentIndex i = EndingTextIndex();
++		if (i != RootFragmentIndex)
++		{
++			const Fragment& previous = fragments[i];
++			if (previous.position.x + previous.layout_width == box_cursor)
++			{
++				auto* left = rmlui_static_cast<InlineLevelBox_Text*>(previous.box);
++				auto* right = rmlui_static_cast<InlineLevelBox_Text*>(box);
++				AdjustTextRun(i, left->KerningAdjustment(previous.fragment_handle, *right, constructor.fragment_handle));
++				box_placement_cursor = box_cursor;
++			}
++		}
++	}
++
+ 	const FragmentIndex fragment_index = (FragmentIndex)fragments.size();
+ 
+ 	fragments.push_back(Fragment{box, constructor, box->GetVerticalAlign(), box_placement_cursor, open_fragments_leaf});
+@@ -77,6 +95,11 @@ bool LineBox::AddBox(InlineLevelBox* box, InlineLayoutMode layout_mode, LayoutOv
  
  		box_cursor = box_placement_cursor + constructor.layout_width;
  		open_spacing_left = 0.f;
@@ -3326,33 +3773,40 @@ index 722575a..1be155c 100644
  
  		if (constructor.overflow_handle)
  		{
-@@ -194,10 +201,37 @@ UniquePtr<LineBox> LineBox::SplitLine(bool split_all_open_boxes)
+@@ -194,10 +217,44 @@ UniquePtr<LineBox> LineBox::SplitLine(bool split_all_open_boxes)
  	return new_line;
  }
  
++LineBox::FragmentIndex LineBox::EndingTextIndex() const
++{
++	// Inline boxes only open and close around the runs they hold.
++	for (int i = (int)fragments.size() - 1; i >= 0; --i)
++		if (fragments[i].type != FragmentType::InlineBox)
++			return fragments[i].type == FragmentType::TextRun ? i : RootFragmentIndex;
++	return RootFragmentIndex;
++}
++
 +void LineBox::HangTrailingWhiteSpace()
 +{
-+	for (int i = (int)fragments.size() - 1; i >= 0; i--)
-+	{
-+		Fragment& fragment = fragments[i];
-+		if (fragment.type == FragmentType::InlineBox)
-+			continue;
-+		const float hanging =
-+			(fragment.type == FragmentType::TextRun ? Math::Min(fragment.box->TrimTrailingWhiteSpace(fragment.fragment_handle), fragment.layout_width)
-+													: 0.f);
-+		if (hanging <= 0.f)
-+			return;
-+
-+		// The run's closed ancestors end, and the empty boxes after it start, that much earlier.
-+		fragment.layout_width -= hanging;
-+		box_cursor -= hanging;
-+		for (FragmentIndex parent = fragment.parent; parent != RootFragmentIndex; parent = fragments[parent].parent)
-+			if (fragments[parent].children_end_index > 0)
-+				fragments[parent].layout_width = Math::Max(fragments[parent].layout_width - hanging, 0.f);
-+		for (int j = i + 1; j < (int)fragments.size(); j++)
-+			fragments[j].position.x -= hanging;
++	const FragmentIndex i = EndingTextIndex();
++	if (i == RootFragmentIndex)
 +		return;
-+	}
++	const Fragment& run = fragments[i];
++	AdjustTextRun(i, -run.box->TrimTrailingWhiteSpace(run.fragment_handle, run.layout_width));
++}
++
++void LineBox::AdjustTextRun(FragmentIndex index, float delta)
++{
++	if (delta == 0.f)
++		return;
++	Fragment& fragment = fragments[index];
++	fragment.layout_width += delta;
++	box_cursor += delta;
++	for (FragmentIndex parent = fragment.parent; parent != RootFragmentIndex; parent = fragments[parent].parent)
++		if (fragments[parent].children_end_index > 0)
++			fragments[parent].layout_width = Math::Max(fragments[parent].layout_width + delta, 0.f);
++	for (int j = index + 1; j < (int)fragments.size(); j++)
++		fragments[j].position.x += delta;
 +}
 +
  UniquePtr<LineBox> LineBox::DetermineVerticalPositioning(const InlineBoxRoot* root_inline_box, bool split_all_open_boxes, float& out_height_of_line)
@@ -3364,32 +3818,27 @@ index 722575a..1be155c 100644
  	UniquePtr<LineBox> new_line_box = SplitLine(split_all_open_boxes);
  
  	RMLUI_ASSERT(open_fragments_leaf == RootFragmentIndex); // Ensure all open fragments are either closed or split.
-@@ -332,6 +366,24 @@ void LineBox::Close(Element* offset_parent, Vector2f offset_parent_position, Sty
+@@ -332,6 +389,19 @@ void LineBox::Close(Element* offset_parent, Vector2f offset_parent_position, Sty
  	is_closed = true;
  }
  
 +bool LineBox::GetEndingTextRun(ElementText*& out_text, int& out_line, float& out_available_width) const
 +{
 +	RMLUI_ASSERT(is_closed);
-+	for (auto it = fragments.rbegin(); it != fragments.rend(); ++it)
-+	{
-+		// Inline boxes only open and close around the runs they hold.
-+		if (it->type == FragmentType::InlineBox)
-+			continue;
-+		if (it->type != FragmentType::TextRun)
-+			return false;
-+		out_text = rmlui_static_cast<InlineLevelBox_Text*>(it->box)->GetTextElement();
-+		out_line = (int)out_text->GetLines().size() - 1;
-+		out_available_width = line_width - offset_horizontal_alignment - it->position.x;
-+		return true;
-+	}
-+	return false;
++	const FragmentIndex i = EndingTextIndex();
++	if (i == RootFragmentIndex)
++		return false;
++	const Fragment& run = fragments[i];
++	out_text = rmlui_static_cast<InlineLevelBox_Text*>(run.box)->GetTextElement();
++	out_line = (int)out_text->GetLines().size() - 1;
++	out_available_width = line_width - offset_horizontal_alignment - run.position.x;
++	return true;
 +}
 +
  void LineBox::VerticallyAlignSubtree(const int subtree_root_index, const int children_end_index, float& max_ascent, float& max_descent)
  {
  	const int children_begin_index = subtree_root_index + 1;
-@@ -366,6 +418,8 @@ InlineBox* LineBox::GetOpenInlineBox()
+@@ -366,6 +436,8 @@ InlineBox* LineBox::GetOpenInlineBox()
  
  bool LineBox::CanCollapseLine() const
  {
@@ -3399,7 +3848,7 @@ index 722575a..1be155c 100644
  	for (const Fragment& fragment : fragments)
  	{
 diff --git a/Source/Core/Layout/LineBox.h b/Source/Core/Layout/LineBox.h
-index 7eed0cd..b91fb40 100644
+index 7eed0cd..b633bd3 100644
 --- a/Source/Core/Layout/LineBox.h
 +++ b/Source/Core/Layout/LineBox.h
 @@ -5,6 +5,7 @@
@@ -3421,17 +3870,19 @@ index 7eed0cd..b91fb40 100644
  	// Returns the baseline position, relative to the top of the line box.
  	// @note Only available after line has been closed.
  	float GetBaseline() const;
-@@ -117,6 +122,9 @@ private:
+@@ -117,6 +122,11 @@ private:
  	// Place an open fragment.
  	void CloseFragment(Fragment& open_fragment, float right_inner_edge_position);
  
 +	// Removes the white space ending the line's last text run from its text (or lets it hang) and from the line's width.
 +	void HangTrailingWhiteSpace();
++	FragmentIndex EndingTextIndex() const;
++	void AdjustTextRun(FragmentIndex index, float delta);
 +
  	// Splits the line, returning a new line if there are any open fragments.
  	UniquePtr<LineBox> SplitLine(bool split_all_open_boxes);
  
-@@ -173,6 +181,10 @@ private:
+@@ -173,6 +183,10 @@ private:
  	FragmentIndex open_fragments_leaf = RootFragmentIndex;
  
  	bool has_content = false;

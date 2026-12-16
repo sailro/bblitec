@@ -79,6 +79,37 @@ int main() try {
         expectNear(offset(span).x, 0, "removed placement and hidden predecessor");
         expectNear(offset(span).y, 0, "hidden item releases its occupied area");
         assert(raw(span) == identity && runtime.context->GetElementAtPoint({12, 12}) == identity);
+
+        // A spanning minimum first fills the growth limit established by
+        // single-track content. Only the excess grows both auto rows.
+        const auto rows = make("display:grid;align-items:center;width:300px;gap:8px;"
+                               "grid-template-columns:30px 180px 30px;");
+        const auto tall = make("grid-row:span 2;height:46px;");
+        const auto clipped = make("padding:4px;overflow:hidden;");
+        ui_append_child(engine, clipped, make("height:20px;"));
+        const auto marker = make("height:18px;");
+        const auto last = make("grid-column:2;grid-row:2;height:10px;");
+        for (auto h : {tall, clipped, marker, last})
+            ui_append_child(engine, rows, h);
+        ui_append_to_root(engine, rows);
+        update();
+        expectNear(raw(rows)->GetBox().GetSize().y, 46, "spanning minimum fits intrinsic limits");
+        expectNear(raw(marker)->GetAbsoluteOffset().y - raw(rows)->GetAbsoluteOffset().y, 5,
+                   "first row uses the clipped content height");
+        ui_set_style_property(engine, tall, "height", "54px");
+        update();
+        expectNear(raw(rows)->GetBox().GetSize().y, 54, "only extra height exceeds limits");
+        expectNear(raw(last)->GetAbsoluteOffset().y - raw(rows)->GetAbsoluteOffset().y, 42,
+                   "excess beyond both limits splits evenly");
+        ui_set_style_property(engine, last, "display", "none");
+        update();
+        expectNear(raw(marker)->GetAbsoluteOffset().y - raw(rows)->GetAbsoluteOffset().y, 5,
+                   "an empty track has no growth limit");
+        ui_set_style_property(engine, last, "height", "0px");
+        ui_set_style_property(engine, last, "display", "block");
+        update();
+        expectNear(raw(marker)->GetAbsoluteOffset().y - raw(rows)->GetAbsoluteOffset().y, 9.5f,
+                   "a zero contribution sets a growth limit");
     }
     {
         Engine engine;
@@ -242,7 +273,7 @@ int main() try {
                    "sparse locked-row cursor never retreats");
     }
     for (const auto* style :
-         {"grid-template-columns:subgrid;", "grid-template-columns:repeat(auto-fit,1fr);",
+         {"grid-template-columns:subgrid 10px;", "grid-template-columns:repeat(auto-fit,1fr);",
           "grid-template-columns:repeat(auto-fit,0px);width:300px;"}) {
         bool refused = false;
         try {
@@ -300,6 +331,33 @@ int main() try {
         ui_remove_style_property(engine, group, "isolation");
         pal::update_ui_rml_runtime(runtime, 640, 480);
         assert(runtime.context->GetElementAtPoint({40, 40}) == identity && raw(raised) == identity);
+    }
+    {
+        Engine engine;
+        const auto sheet = ui_create_element(engine, "style");
+        ui_add_style_rule(engine, sheet,
+                          {.selector = UiStyleSelectorKind::ClassDescendantTag,
+                           .primary = "cell",
+                           .tag = "span",
+                           .style = "min-width:0;white-space:nowrap;overflow:hidden;"
+                                    "text-overflow:ellipsis;font-size:12px;"});
+        ui_append_to_root(engine, sheet);
+        const auto grid = ui_create_element(engine, "button");
+        ui_set_attribute(engine, grid, "class", "cell");
+        ui_set_attribute(engine, grid, "style",
+                         "display:grid;width:180px;grid-template-columns:30px minmax(0,1fr);");
+        const auto label = ui_create_element(engine, "span");
+        ui_set_attribute(engine, label, "style",
+                         "grid-column:2;justify-self:start;align-self:end;line-height:1;");
+        ui_set_text(engine, label, "\xF0\x9F\x8E\xAE Start");
+        ui_append_child(engine, grid, label);
+        ui_append_to_root(engine, grid);
+        pal::UiRmlRuntime runtime(engine, window, 640, 480);
+        auto* raw = runtime.projected_elements.at(grid.value).element;
+        const auto text = runtime.projected_elements.at(label.value).element;
+        assert(text->GetBox().GetSize().x > 0 && text->GetBox().GetSize().x < 120);
+        expectNear(raw->GetScrollWidth(), raw->GetClientWidth(),
+                   "short mixed text does not overflow a grid track");
     }
     SDL_DestroyWindow(window);
     SDL_Quit();

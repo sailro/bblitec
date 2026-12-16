@@ -85,7 +85,9 @@ Backing dimensions, `scale`, full clear, `fillRect`/`strokeRect`, bounded paths,
 
 - DirectWrite on Windows (text effects via RmlUi kernels); FreeType with CoreText (macOS/iOS), Fontconfig (Linux), or Android discovery.
 - Color glyphs: CoreText on iOS, Android's text renderer. Android bundles Noto Sans Symbols 2.
-- Missing glyphs fall back per glyph. Sizes stay fractional (FreeType quantizes to 1/64 px); sizes > 16384 px refuse.
+- On Windows, missing glyph clusters try the next available DirectWrite face in CSS family order before the platform fallback.
+- Uniform, axis-aligned reductions rasterize text and effects at device size. A `will-change: transform` layer scales the original glyphs. Layout uses the unscaled advances.
+- Sizes stay fractional (FreeType quantizes to 1/64 px); sizes > 16384 px refuse.
 - Font selection, kerning, line-height rounding, and rasterization can differ from Chromium.
 - Gradient-clipped text uses per-glyph averaged colours (not a continuous gradient) with RmlUi outward outlines for strokes.
 

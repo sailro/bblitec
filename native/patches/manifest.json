@@ -46,21 +46,21 @@
     {
       "library": "rmlui",
       "file": "native/patches/rmlui/0001-css-properties-and-values.patch",
-      "purpose": "CSS property definitions, IDs, units, value parsers, CSS-wide keywords, percentage math, portable number parsing and computed-value storage",
+      "purpose": "CSS property definitions, IDs, units, value parsers, font shorthand, CSS-wide keywords, percentage math, portable number parsing and computed-value storage",
       "upstream": { "state": "unsubmitted" },
       "variants": ["all"]
     },
     {
       "library": "rmlui",
       "file": "native/patches/rmlui/0002-css-selectors-and-cascade.patch",
-      "purpose": "Stylesheet parsing, functional selectors, !important cascade, CSS-wide keyword resolution, style-attribute updates and computed-style evaluation",
+      "purpose": "Stylesheet parsing, functional selectors, :has() subject indexing, !important cascade, CSS-wide keyword resolution, style-attribute updates and computed-style evaluation",
       "upstream": { "state": "unsubmitted" },
       "variants": ["all"]
     },
     {
       "library": "rmlui",
       "file": "native/patches/rmlui/0003-layout-block-inline-flex-and-grid.patch",
-      "purpose": "Block, inline, replaced, flex and grid formatting: shrink-to-fit, collapsible white space, containment, aspect-ratio, flex alignment/intrinsic sizing and CSS grid layout",
+      "purpose": "Block, balanced columns, inline, replaced, flex and grid formatting: shrink-to-fit, adjoining block margins, fractional inset sizing, fractional text widths, inline kerning and line boxes, collapsible white space, containment, aspect-ratio, flex alignment with fractional centering and overflow, intrinsic sizing and CSS grid layout with spanning growth limits",
       "upstream": { "state": "unsubmitted" },
       "variants": ["all"]
     },
@@ -74,28 +74,35 @@
     {
       "library": "rmlui",
       "file": "native/patches/rmlui/0005-dom-elements-scroll-and-forms.patch",
-      "purpose": "DOM elements, context, scrolling (overscroll axes, scrollbar-gutter), container queries, images (object-fit) and form/search controls",
+      "purpose": "DOM elements, transform-layer detection, fractional inset positioning, half-open box edges and rounded border hit testing, focused button activation, canceled press cleanup, scoped :has() and column layout invalidation, scrolling (overscroll axes, scrollbar-gutter), container queries, images (object-fit), single-line text metrics and form/search controls",
       "upstream": { "state": "unsubmitted" },
       "variants": ["all"]
     },
     {
       "library": "rmlui",
       "file": "native/patches/rmlui/0006-backgrounds-borders-and-effects.patch",
-      "purpose": "Backgrounds, borders (dashed/double/image/percentage radii), sized/repeating decorators, box-shadow blur, clip-path, backdrop roots, group opacity and premultiplied colour rounding",
+      "purpose": "Backgrounds, column rules, borders (dashed/double/image/percentage radii), sized/repeating decorators, box-shadow blur, clip-path, backdrop roots, group opacity, isolated multiply blending and premultiplied colour rounding",
       "upstream": { "state": "unsubmitted", "related": "https://github.com/mikke89/RmlUi/pull/962" },
       "variants": ["all"]
     },
     {
       "library": "rmlui",
       "file": "native/patches/rmlui/0007-fonts-and-text.patch",
-      "purpose": "Fractional font sizes/advances/kerning/letter-spacing, owning bounded font-face caches, subpixel raster origin, text wrapping/clamping and core CMake wiring",
+      "purpose": "Fractional font sizes/advances/kerning/letter-spacing, owning bounded font-face caches, subpixel origins and device-scale text effects, text wrapping/clamping and core CMake wiring",
       "upstream": { "state": "unsubmitted" },
       "variants": ["all"]
     },
     {
       "library": "rmlui",
       "file": "native/patches/rmlui/0008-animations-and-transitions.patch",
-      "purpose": "CSS animations, transitions, easing functions, shorthand/duration/delay longhands, inline transitions, transform key ownership and box-shadow/colour interpolation",
+      "purpose": "CSS animations, transitions, easing functions, shorthand/duration/delay longhands, inline transitions, filter list equality, transform key ownership and box-shadow/colour interpolation",
+      "upstream": { "state": "unsubmitted" },
+      "variants": ["all"]
+    },
+    {
+      "library": "rmlui",
+      "file": "native/patches/rmlui/0009-inline-svg-rasterizer.patch",
+      "purpose": "Optional inline SVG rasterization callback for device-space coverage of small shapes",
       "upstream": { "state": "unsubmitted" },
       "variants": ["all"]
     },
