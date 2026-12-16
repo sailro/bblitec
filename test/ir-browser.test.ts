@@ -324,6 +324,50 @@ console.log(page === document, page.title);`,
     });
 });
 
+test("a forwarded Window listener reaches a realm independently of earlier uses", () => {
+    const hook = "(window as Window & {sample?: number}).sample = 5;";
+    const listener = `function attach(options: { target: EventTarget }) {
+    options.target.addEventListener("resize", () => {});
+}
+attach({ target: window });`;
+    assert.throws(
+        () =>
+            compileIrSource(
+                "function wrong(t: Window) { return t.screen; } wrong(window);",
+                { fileName: "forwarded-window-property.ts" },
+            ),
+        /library property read on a forwarded Window/,
+    );
+    for (const prefix of ["", hook]) {
+        for (const body of [
+            listener,
+            listener + hook,
+            listener.replace(
+                "EventTarget",
+                "Pick<EventTarget, 'addEventListener'>",
+            ),
+        ]) {
+            const { cpp, manifest } = compileIrSource(prefix + body, {
+                fileName: "forwarded-target.ts",
+            });
+            assert.ok(manifest.features.includes("input:dom"));
+            assert.ok(manifest.features.includes("platform:window"));
+            assert.match(cpp, /bbl::ir::window_object\(\)/);
+        }
+        for (const value of [
+            "Object.keys(window);",
+            "function take(value: object) { return value; } take(window);",
+        ])
+            assert.throws(
+                () =>
+                    compileIrSource(prefix + value, {
+                        fileName: "unknown-window-use.ts",
+                    }),
+                /The Window .* read as a value other than an identity comparison/,
+            );
+    }
+});
+
 test("custom dispatch alone reaches a Window and declines unknown event names", () => {
     const { cpp, manifest } = compileIrSource(
         'document.dispatchEvent(new CustomEvent("ping"));',
@@ -383,6 +427,35 @@ const init = {
 };
 const sent = document.dispatchEvent(new CustomEvent("ping", init));
 if (sent || n !== 1 || data.value !== 2 || reads !== "bcod") throw new Error("dispatch: " + reads);
+let clicks = 0;
+interface Target {
+    addEventListener(type: string, listener: (event: Event) => void): void;
+    removeEventListener(type: string, listener: (event: Event) => void): void;
+}
+function install(options: { target: Target }) {
+    function listen(event: Event) {
+        if (event.currentTarget !== window || event.target !== document.body)
+            throw new Error("forwarded target");
+        clicks++;
+    }
+    options.target.addEventListener("click", listen);
+    return () => options.target.removeEventListener("click", listen);
+}
+if (owner.defaultView !== window) throw new Error("default view");
+function put(o: Record<string, unknown>) { o.seen = 7; }
+const own = window as unknown as Record<string, unknown>;
+put(own);
+if (own.seen !== 7) throw new Error("forwarded properties");
+const remove = install({ target: window });
+document.body.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+remove();
+document.body.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+if (clicks !== 1) throw new Error("forwarded listener");
+function resize(target: EventTarget) { target.addEventListener("resize", () => {}); }
+let invalid = 0;
+try { resize({} as EventTarget); } catch { invalid++; }
+try { install({target: {} as EventTarget}); } catch { invalid++; }
+if (invalid !== 2) throw new Error("invalid receiver became a Window listener");
 globalThis.close();`,
         { fileName: "custom-dispatch.ts" },
     );

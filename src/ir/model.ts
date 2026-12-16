@@ -450,11 +450,11 @@ export type IrExpression = IrNode &
               readonly kind: "global";
               readonly name: string;
               /**
-               * A read of the Window whose every use reads or writes only
-               * members no library declares (`(globalThis as T).hook`,
-               * through a `const` alias too): its own properties.
+               * A Window read through its supported own properties, or passed
+               * as a DOM EventTarget. The latter requires an application realm
+               * when there is no scene engine.
                */
-              readonly ownProperties?: true;
+              readonly windowUse?: "properties" | "event-target";
           }
         /**
          * A program class read as a value, its constructor: `C` in

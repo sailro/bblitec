@@ -99,6 +99,7 @@ import {
     isTopLevelWindow,
     declaredSymbol,
     libraryGlobal,
+    libraryName,
     libraryStaticMember,
     namedMember,
     resolvedSymbol,
@@ -2981,9 +2982,8 @@ class Frontend {
     }
 
     /**
-     * A library global read as a value: the Window's own properties
-     * (`ownProperties`) where every use of a Window read reaches only
-     * members no library declares, directly or through a `const` alias.
+     * A Window value can expose program-owned properties or serve as a
+     * listener target, including an argument or field typed as EventTarget.
      */
     private globalRead(
         node: ts.Identifier,
@@ -3027,16 +3027,40 @@ class Frontend {
         ) {
             outer = outermostWrapper(outer.parent);
         }
-        const ownAsType = (n: ts.Node): boolean => {
-            let cur: ts.Node = n;
-            while (ts.isParenthesizedExpression(cur.parent)) cur = cur.parent;
-            if (!ts.isAsExpression(cur.parent)) return false;
-            const target = this.checker.getTypeFromTypeNode(cur.parent.type);
+        const targetContext = (expression: ts.Node): boolean => {
+            if (!ts.isExpression(expression)) return false;
+            const target = this.checker
+                .getContextualType(expression)
+                ?.getNonNullableType();
+            if (!target) return false;
+            const name = libraryName(target);
+            if (
+                name === "EventTarget" ||
+                name === "Window" ||
+                (target.isIntersection() &&
+                    target.types.some((t) => libraryName(t) === "Window"))
+            )
+                return true;
             const props = target.getProperties();
             return (
                 props.length > 0 &&
-                props.every((prop) => !declaredInDefaultLibrary(prop))
+                props.every(
+                    (p) =>
+                        p.name === "addEventListener" ||
+                        p.name === "removeEventListener",
+                )
             );
+        };
+        if (targetContext(node) || (outer !== node && targetContext(outer)))
+            return { kind: "global", name, windowUse: "event-target" };
+        const ownAsType = (n: ts.Node): boolean => {
+            const view = outermostWrapper(n);
+            if (view === n || !ts.isExpression(view)) return false;
+            const target = this.checker.getTypeAtLocation(view);
+            const props = target.getProperties();
+            if (props.length)
+                return props.every((prop) => !declaredInDefaultLibrary(prop));
+            return target.getStringIndexType()?.flags === ts.TypeFlags.Unknown;
         };
         const alias = outer.parent;
         const own =
@@ -3050,9 +3074,9 @@ class Frontend {
                     this.program,
                     this.checker,
                     declaredSymbol(this.checker, alias.name)!,
-                ).every(ownMember));
+                ).every((ref) => ownMember(ref) || targetContext(ref)));
         return own
-            ? { kind: "global", name, ownProperties: true }
+            ? { kind: "global", name, windowUse: "properties" }
             : { kind: "global", name };
     }
 
@@ -3471,6 +3495,18 @@ class Frontend {
                 ? this.constant(node, undefined)
                 : this.at(node, { kind: "global", name });
         }
+        // A forwarded Window supports its listener interface and identity, not
+        // dynamic reads of unrepresented browser services.
+        if (
+            libraryName(match) === "Window" &&
+            ts.isPropertyAccessExpression(node) &&
+            declaredInDefaultLibrary(accessedPropertySymbol(this.checker, node))
+        )
+            this.fail(
+                node,
+                "a library property read on a forwarded Window",
+                node.name.text,
+            );
         const member = members(node);
         const irClass = this.namedClass(node.expression);
         // A static the class declares; any other member (`prototype`, `name`)

@@ -13,6 +13,7 @@ import {
 import {
     generationValue,
     type GenerationValue,
+    type EngineFacts,
     possibleValues,
     recordMember,
     UNKNOWN_AT_GENERATION,
@@ -3565,6 +3566,26 @@ function mediaQueryListener(
     };
 }
 
+/** Structural listener interfaces may receive a DOM target or a program object.
+ * Feature reach and emission must make the same choice, including optional receivers. */
+export function structuralListenerName(
+    call: IrExpression,
+    host: EngineFacts | undefined,
+): string | undefined {
+    if (
+        !(host?.realm || host?.engine) ||
+        call.kind !== "call" ||
+        call.optional ||
+        call.callee.kind !== "method" ||
+        call.arguments.length < 2 ||
+        call.arguments.length > 3 ||
+        call.arguments.some((arg) => arg.spread)
+    )
+        return undefined;
+    const name = `EventTarget.prototype.${call.callee.name}`;
+    return ELEMENT_LISTENER_CHANGES.has(name) ? name : undefined;
+}
+
 /** The element listener changes a listener record may serve. */
 const ELEMENT_LISTENER_CHANGES: ReadonlySet<string> = new Set([
     "EventTarget.prototype.addEventListener",
@@ -3616,11 +3637,12 @@ function domListenerRows(): [string, Speller][] {
         );
     };
     const dynamicTargetPrelude = (
+        engine: string,
         methodName: string,
         jsMethodArgs: string,
         nativeListener = false,
     ): string =>
-        `${nativeListener ? "" : `if (raw_target.get_if<bbl::ir::ObjectRef>() && bbl::ir::has_property(raw_target, bbl::ir::Value(std::string(${cppStringLiteral(methodName)})))) { bbl::ir::MethodCache cache; static_cast<void>(bbl::ir::call_method(raw_target, ${cppStringLiteral(methodName)}, cache, bbl::js::Array<bbl::ir::Value>{${jsMethodArgs}})); return; } `}const bbl::DomEventTarget dom_target = [&]() -> bbl::DomEventTarget { if (const auto h = bbl::ir::engine_handle_if<bbl::UiElementHandle>(raw_target)) return bbl::DomEventTarget::node(h->value); if (const auto t = bbl::ir::engine_handle_if<bbl::DomEventTargetValue>(raw_target)) return t->target; if (raw_target.get_if<bbl::ir::ObjectRef>()) return bbl::DomEventTarget::window(); throw bbl::js::NamedError("TypeError", bbl::ir::type_of(raw_target) + " is not an EventTarget"); }(); `;
+        `${nativeListener ? "" : `if (raw_target.get_if<bbl::ir::ObjectRef>() && bbl::ir::has_property(raw_target, bbl::ir::Value(std::string(${cppStringLiteral(methodName)})))) { bbl::ir::MethodCache cache; static_cast<void>(bbl::ir::call_method(raw_target, ${cppStringLiteral(methodName)}, cache, bbl::js::Array<bbl::ir::Value>{${jsMethodArgs}})); return; } `}const auto dom_target = bbl::ir::require_event_target(${engine}, raw_target); `;
     const listenerTail = (params: {
         readonly addBody: string;
         readonly removeBody: string;
@@ -3664,6 +3686,7 @@ function domListenerRows(): [string, Speller][] {
             : addBody;
         const prelude = resolvedTarget.dynamic
             ? dynamicTargetPrelude(
+                  engineCpp,
                   methodName,
                   [
                       eventTypeValueCpp,
@@ -3872,7 +3895,7 @@ function domListenerRows(): [string, Speller][] {
                 );
                 if (windowDom) {
                     return {
-                        cpp: `[&](const bbl::ir::Value target) { if (target.get_if<bbl::ir::ObjectRef>() && bbl::ir::has_property(target, bbl::ir::Value(std::string("${methodName}")))) { bbl::ir::MethodCache cache; static_cast<void>(bbl::ir::call_method(target, "${methodName}", cache, bbl::js::Array<bbl::ir::Value>{${methodArgs}})); } else { ${windowDom.cpp}; } }(${receiver(call, spelling, "value")})`,
+                        cpp: `[&](const bbl::ir::Value target) { if (target.get_if<bbl::ir::ObjectRef>() && bbl::ir::has_property(target, bbl::ir::Value(std::string("${methodName}")))) { bbl::ir::MethodCache cache; static_cast<void>(bbl::ir::call_method(target, "${methodName}", cache, bbl::js::Array<bbl::ir::Value>{${methodArgs}})); } else if (target == bbl::ir::window_object()) { ${windowDom.cpp}; } else { throw bbl::js::NamedError("TypeError", "Expected a Window listener target."); } }(${receiver(call, spelling, "value")})`,
                         held: "void",
                     };
                 }

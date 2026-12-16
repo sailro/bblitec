@@ -104,6 +104,7 @@ import {
     offscreen2DCall,
     intrinsicInterface,
     servedEventMethodCalls,
+    structuralListenerName,
     regexpLiteralCpp,
     closureOf,
     dictionaryOf,
@@ -7829,7 +7830,7 @@ class ProgramEmitter {
                     expression.name,
                     node,
                     scope,
-                    expression.ownProperties === true,
+                    expression.windowUse !== undefined,
                 );
             case "class":
                 return {
@@ -10856,7 +10857,7 @@ class ProgramEmitter {
         name: string,
         node: ts.Node,
         scope: Scope,
-        ownProperties: boolean,
+        windowValue: boolean,
     ): Spelled {
         const value = IR_GLOBAL_VALUES.get(name)?.(
             this.intrinsicSpelling(node, scope),
@@ -10877,13 +10878,13 @@ class ProgramEmitter {
         if (accessor) return { cpp: accessor, held: "number" };
         // The Window, a top-level browsing context's every name of it
         // (`isTopLevelWindow`), compared by identity (`event.source !==
-        // window.parent`) or holding the program's own properties
-        // (`ownProperties`): one object for all of them. Any other use reads
+        // window.parent`), carrying program properties or forwarded as an
+        // EventTarget: one object for all of them. Any other use reads
         // members the object does not hold, so it refuses.
         if (isTopLevelWindow(name)) {
             const comparison = outermostWrapper(node).parent;
             if (
-                !ownProperties &&
+                !windowValue &&
                 (!ts.isBinaryExpression(comparison) ||
                     !equalityOperator(comparison.operatorToken.kind))
             )
@@ -12730,20 +12731,13 @@ class ProgramEmitter {
                         scope,
                         expression,
                     );
-                // Structural EventTarget interfaces (e.g. `{ addEventListener(...) }`)
-                // in a realm program may receive `window`, `document`, a `UiElementHandle`,
-                // or a plain JS mock object: dispatch through EventTarget.prototype.*
-                // which checks for a JS own method first and falls back to native DOM targets.
-                if (
-                    this.engineProgram?.facts.realm &&
-                    (callee.name === "addEventListener" ||
-                        callee.name === "removeEventListener") &&
-                    expression.arguments.length >= 2 &&
-                    expression.arguments.length <= 3 &&
-                    !expression.arguments.some((a) => a.spread)
-                ) {
+                const listener = structuralListenerName(
+                    expression,
+                    this.engineProgram?.facts,
+                );
+                if (listener) {
                     return this.intrinsicCall(
-                        `EventTarget.prototype.${callee.name}`,
+                        listener,
                         this.receiverOperand(callee.receiver, scope),
                         expression.arguments,
                         scope,
@@ -14134,18 +14128,14 @@ class ProgramEmitter {
                             callee.optional,
                             true,
                         );
-                        if (
-                            !link.optional &&
-                            this.engineProgram?.facts.realm &&
-                            (callee.name === "addEventListener" ||
-                                callee.name === "removeEventListener") &&
-                            link.arguments.length >= 2 &&
-                            link.arguments.length <= 3 &&
-                            !link.arguments.some((a) => a.spread)
-                        ) {
+                        const listener = structuralListenerName(
+                            link,
+                            this.engineProgram?.facts,
+                        );
+                        if (listener) {
                             return as(
                                 this.intrinsicCall(
-                                    `EventTarget.prototype.${callee.name}`,
+                                    listener,
                                     receiver,
                                     link.arguments,
                                     scope,

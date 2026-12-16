@@ -84,6 +84,7 @@ import {
 import {
     INTRINSIC_FEATURES,
     intrinsicCallFeatures,
+    structuralListenerName,
     offscreen2DCall,
 } from "./intrinsics.js";
 import type { IrExpression, IrFunction, IrLocal, IrProgram } from "./model.js";
@@ -240,7 +241,7 @@ function reachOnce(
                         : expression.kind === "new-intrinsic" ||
                             expression.kind === "global"
                           ? expression.name
-                          : undefined;
+                          : structuralListenerName(expression, state.facts);
                 // A produced URL's revocation is generation's: the bake
                 // driver's page held the URL (`executedUrlLocal`).
                 const [revoked] =

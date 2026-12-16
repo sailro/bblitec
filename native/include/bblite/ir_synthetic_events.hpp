@@ -156,10 +156,7 @@ template <typename Dispatch>
 }
 
 [[nodiscard]] inline bool dispatch_event(Engine& engine, const Value& receiver, Value record) {
-    const auto target = dom_instance_target(receiver, engine);
-    if (!target || &dom_target_owner(*target) != &engine)
-        throw js::NamedError("TypeError", "dispatchEvent requires a live EventTarget.");
-    return dispatch_event(engine, target->target, std::move(record));
+    return dispatch_event(engine, require_event_target(engine, receiver), std::move(record));
 }
 
 } // namespace bbl::ir

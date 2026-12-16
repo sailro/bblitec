@@ -165,6 +165,8 @@ scene_node_get(const EngineObject& object, std::string_view key) {
         if (!target->engine || target->owner_lifetime.expired())
             throw Unsupported("The event's document has expired.");
         auto& document = *target->engine;
+        if (key == "defaultView")
+            return window_object();
         if (key == "hidden")
             return Value(document.document_hidden);
         if (key == "visibilityState")

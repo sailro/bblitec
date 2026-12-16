@@ -330,6 +330,11 @@ function navigatesWindow(program: IrProgram, checker: ts.TypeChecker): boolean {
 function needsApplicationRealm(program: IrProgram): boolean {
     return someExpression(program, (expression) => {
         if (
+            expression.kind === "global" &&
+            expression.windowUse === "event-target"
+        )
+            return true;
+        if (
             expression.kind === "new-intrinsic" &&
             (expression.name === "Blob" ||
                 expression.name === "MediaStream" ||
