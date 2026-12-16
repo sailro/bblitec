@@ -485,6 +485,43 @@ int main() {
             ui_remove(engine, baseline_row);
         }
     }
+    {
+        Engine engine;
+        const auto row = ui_create_element(engine, "div");
+        ui_set_attribute(
+            engine, row, "style",
+            "position:relative;display:flex;align-items:center;justify-content:flex-end;"
+            "width:132px;height:63px;padding:8px 11px 6px 12px;border:2px solid black;");
+        const auto sibling = ui_create_element(engine, "div");
+        ui_set_attribute(engine, sibling, "style", "width:33px;height:21px;");
+        ui_append_child(engine, row, sibling);
+        const auto marker = ui_create_element(engine, "div");
+        ui_set_attribute(engine, marker, "style",
+                         "position:absolute;width:17px;height:16px;margin:1px 5px 3px 4px;");
+        ui_append_child(engine, row, marker);
+        ui_append_to_root(engine, row);
+        pal::UiRmlRuntime runtime(engine, window, 640, 480);
+        const auto check = [&](float x, float y) {
+            pal::update_ui_rml_runtime(runtime, 640, 480);
+            auto* element = runtime.projected_elements.at(marker.value).element;
+            assert(element->GetAbsoluteOffset(Rml::BoxArea::Border) == Rml::Vector2f(x, y));
+        };
+        // The static position aligns the margin box as the only flex item. Each
+        // definite inset supersedes that position on its own axis only.
+        check(124, 32.5f);
+        ui_set_style_property(engine, marker, "left", "8px");
+        check(14, 32.5f);
+        ui_set_style_property(engine, marker, "top", "12px");
+        check(14, 15);
+        static_cast<void>(ui_remove_style_property(engine, marker, "top"));
+        check(14, 32.5f);
+        static_cast<void>(ui_remove_style_property(engine, marker, "left"));
+        check(124, 32.5f);
+        ui_set_style_property(engine, row, "flex-direction", "column-reverse");
+        check(71, 11);
+        ui_set_style_property(engine, marker, "align-self", "flex-end");
+        check(124, 11);
+    }
     SDL_DestroyWindow(window);
     SDL_Quit();
 }
