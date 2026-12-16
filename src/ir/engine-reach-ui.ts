@@ -1039,25 +1039,12 @@ function reachInnerMarkup(
         });
 }
 
-/**
- * Whether a loader's URL is an object URL: `URL.createObjectURL(...)`, or a
- * local nothing reassigns it initializes (`objectUrlArgument`).
- */
-export function objectUrlArgument(value: IrExpression | undefined): boolean {
-    const call = value && heldValue(value);
-    return (
-        call?.kind === "call" &&
-        call.callee.kind === "intrinsic" &&
-        call.callee.name === "URL.createObjectURL"
-    );
-}
-
-/** The object URL a loader's URL operand names (`bbl::ir::object_url_handle`). */
+/** The object URL a loader's URL operand names (`bbl::js::object_url_handle`). */
 export function objectUrlHandleCpp(
     call: IrExpression,
     url: SpelledField,
 ): string {
-    return `bbl::ir::object_url_handle(${
+    return `bbl::js::object_url_handle(${
         url.text?.() ??
         refuse(call.node, "A loader's object URL is a string here.")
     })`;
@@ -1517,7 +1504,9 @@ export function hasWindowNavigationInRealm(state: ReachState): boolean {
 export function reachUiPostPasses(state: ReachState): {
     readonly lines: string[];
     readonly surface: boolean;
+    readonly dynamicImageStores: ReadonlySet<IrFunction>;
 } {
+    const dynamicImageStores = new Set<IrFunction>();
     // A created <style> element's text is its sheet, lowered at generation
     // (`UiStyleLowering`): the element held
     // in a local from its creation, or in a field every store of which
@@ -1758,16 +1747,18 @@ export function reachUiPostPasses(state: ReachState): {
                         }
                         return;
                     }
-                    // An img's src: every source the store may select packaged; the
-                    // store sets the source the run selects. A store whose sources
-                    // generation cannot find is refused where it is spelled.
-                    const sources =
+                    // Known img sources are packaged. A dynamic source can
+                    // also name a Blob created in this realm.
+                    if (
                         expression.target.name === "src" &&
                         expression.operator === undefined &&
                         elementTypeTag(expression.target.object.type) === "img"
-                            ? imageSources(state, expression.value)
-                            : undefined;
-                    if (sources) {
+                    ) {
+                        const sources = imageSources(state, expression.value);
+                        if (!sources) {
+                            dynamicImageStores.add(fn);
+                            return;
+                        }
                         for (const source of sources)
                             state.assetRegistry.registerImageSource(source);
                         const known = generationValue(expression.value);
@@ -1875,18 +1866,12 @@ export function reachUiPostPasses(state: ReachState): {
                     });
                     state.storeSpellings.set(expression, {
                         kind: STORE_SPELLING_KIND.styleSheet,
-                        includesSetText: true,
-                        statements: (engine, element, text) => {
-                            const branches = loweredSheets
-                                .map(
-                                    ({ source, lowered }, index) =>
-                                        `${index === 0 ? "if" : "else if"} (bbl_css == ${stringLiteral(source)}) { ${state.uiStyles.uiStyleSheetCpp(engine, element, lowered).join(" ")} }`,
-                                )
-                                .join(" ");
-                            return [
-                                `[&](const std::string& bbl_css) { ${branches} bbl::ui_set_text(${engine}, ${element}, bbl_css); }(${text ?? '""'});`,
-                            ];
-                        },
+                        dynamic: true,
+                        statements: (engine, element) =>
+                            loweredSheets.map(
+                                ({ source, lowered }, index) =>
+                                    `${index === 0 ? "if" : "else if"} (bbl_css == ${stringLiteral(source)}) { ${state.uiStyles.uiStyleSheetCpp(engine, element, lowered).join(" ")} }`,
+                            ),
                     });
                 },
                 () => undefined,
@@ -2103,5 +2088,5 @@ export function reachUiPostPasses(state: ReachState): {
             );
         }
     }
-    return hostPageMarkup;
+    return { ...hostPageMarkup, dynamicImageStores };
 }

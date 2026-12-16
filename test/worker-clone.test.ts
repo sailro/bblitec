@@ -13,13 +13,24 @@ test("structured worker messages preserve isolated graphs and exclusive transfer
         t.skip("Requires the Windows native fixture compiler.");
         return;
     }
-    const directory = resolve("artifacts/worker-clone-check");
-    mkdirSync(directory, { recursive: true });
-    const executable = resolve(directory, "check.exe");
-    runNativeFixtureCompiler(tools, [
-        resolve("test/fixtures/worker-clone-check.cpp"),
-        `/Fo${directory}/`,
-        `/Fe${executable}`,
-    ]);
-    execFileSync(executable, { stdio: "pipe", timeout: 15000 });
+    for (const [fixture, webObjects] of [
+        ["worker-clone-types", 0],
+        ["worker-clone", 0],
+        ["worker-clone", 1],
+    ] as const) {
+        const directory = resolve(
+            "artifacts",
+            `${fixture}-check`,
+            String(webObjects),
+        );
+        mkdirSync(directory, { recursive: true });
+        const executable = resolve(directory, "check.exe");
+        runNativeFixtureCompiler(tools, [
+            `/DBBLITE_WEB_OBJECTS=${webObjects}`,
+            resolve(`test/fixtures/${fixture}-check.cpp`),
+            `/Fo${directory}/`,
+            `/Fe${executable}`,
+        ]);
+        execFileSync(executable, { stdio: "pipe", timeout: 15000 });
+    }
 });

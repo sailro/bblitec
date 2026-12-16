@@ -460,6 +460,26 @@ export function isRecordEventFamily(
     return Object.hasOwn(RECORD_EVENTS, family);
 }
 
+/** A created event and a listener's record expose the same native payload fields. */
+export function constructedEventFieldsCpp(name: string): string {
+    if (name === "Event") return "[](const auto&, const auto&) {}";
+    const keyboard = name === "KeyboardEvent";
+    const entries = keyboard ? KEYBOARD_EVENT_MEMBERS : MOUSE_EVENT_MEMBERS;
+    const fields = [...entries]
+        .filter(
+            ([key, member]) =>
+                (member.payload !== "pointer" || name === "PointerEvent") &&
+                (!key.startsWith("delta") || name === "WheelEvent"),
+        )
+        .map(
+            ([key, member]) =>
+                `put(${stringLiteral(key)}, ${recordFieldCpp(member)});`,
+        );
+    if (name === "WheelEvent")
+        fields.push('put("deltaMode", bbl::ir::Value(0.0));');
+    return `[](const bbl::OwnedDomEvent& owned, const auto& put) { const auto& event = ${keyboard ? "*owned.keyboard()" : "owned.mouse()"}; ${fields.join(" ")} }`;
+}
+
 /** The native event a record family's function is called with (`bbl::PlatformMouseEvent`). */
 export function recordEventCpp(family: RecordEventFamily): string {
     return RECORD_EVENTS[family].cpp;
@@ -517,20 +537,32 @@ export function eventRecordCpp(
                 refuse(
                     `${reader}'s read of a Touch's ${name} is not spelled yet.`,
                 );
+    // A listener can keep its record beyond dispatch. Copy only the shared
+    // flags for the fields that change while other listeners run, never a
+    // pointer to the borrowed payload.
+    const getters: string[] = [];
+    const members = use.members.filter((name) => {
+        if (name !== "defaultPrevented" && name !== "currentTarget")
+            return true;
+        const read =
+            name === "defaultPrevented"
+                ? "bbl::ir::Value(flags.is_default_prevented())"
+                : `bbl::ir::nullable_engine(${domEventTargetCpp("flags", "currentTarget")})`;
+        getters.push(
+            `bbl::ir::define_accessor(record, "${name}", bbl::ir::Value(bbl::ir::Function(bbl::js::make_closure(std::tuple<bbl::PlatformEventFlags>{event}, [](auto& env, bbl::ir::Value, bbl::js::Array<bbl::ir::Value>) { const auto& flags = std::get<0>(env); return ${read}; }))), {});`,
+        );
+        return false;
+    });
     const fields = [
-        ...use.members.map((name) => {
+        ...members.map((name) => {
             // Its target, the native DOM target boxed: what an element
             // interface's `instanceof` tests (`dom_instance_target`).
             if (name === "target")
                 return `bbl::ir::box_engine(${domEventTargetCpp("event", "target")})`;
-            if (name === "currentTarget")
-                return `bbl::ir::box_engine(${domEventTargetCpp("event", "currentTarget")})`;
             if (name === "relatedTarget")
                 return `bbl::ir::box_engine(${domEventTargetCpp("event", "relatedTarget")})`;
             if (name === "type")
                 return "bbl::ir::Value(event.dom ? event.dom->type : std::string{})";
-            if (name === "defaultPrevented")
-                return "bbl::ir::Value(event.is_default_prevented())";
             if (name === "isTrusted")
                 return "bbl::ir::Value(event.dom ? event.dom->trusted : true)";
             if (name === "timeStamp")
@@ -584,7 +616,7 @@ export function eventRecordCpp(
         fields.push(`bbl::ir::box_engine(bbl::js::BaseEventRef(event))`);
     const names = [
         ...[
-            ...use.members,
+            ...members,
             ...use.methods.filter((method) => !use.members.includes(method)),
         ].map((name) => stringLiteral(name)),
         ...(use.native ? ["bbl::ir::native_event_key"] : []),
@@ -594,5 +626,9 @@ export function eventRecordCpp(
         family === "gamepad"
             ? `engine = &(${engine ?? refuse(`${reader} reads a gamepad without an engine.`)})`
             : "";
-    return `[${capture}](${event}& event) { static const bbl::ir::Shape& shape = bbl::ir::Shape::literal({${names.join(", ")}}); return bbl::ir::make_object(shape, {${fields.join(", ")}}); }`;
+    const make = `bbl::ir::make_object(shape, {${fields.join(", ")}})`;
+    const body = getters.length
+        ? `auto record = ${make}; ${getters.join(" ")} return record;`
+        : `return ${make};`;
+    return `[${capture}](${event}& event) { static const bbl::ir::Shape& shape = bbl::ir::Shape::literal({${names.join(", ")}}); ${body} }`;
 }

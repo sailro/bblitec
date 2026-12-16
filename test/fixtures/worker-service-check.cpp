@@ -1,3 +1,4 @@
+#include <bblite/ir_clone.hpp>
 #include <bblite/pal_worker.hpp>
 
 #include <iostream>
@@ -156,6 +157,50 @@ void nested_workers() {
     require(value == 3, "Nested worker channel failed");
 }
 
+void reply_on_transferred_port(pal::WorkerRealm& realm) {
+    realm.add_message_listener([&realm](const pal::WorkerMessage& event) {
+        const auto data = event->data<ir::Value>();
+        const auto port = ir::element(data, 0.0);
+        require(port == ir::element(data, 1.0), "Port references split during transfer");
+        const auto reply = ir::unbox_engine<std::shared_ptr<pal::MessagePort>>(port, "port");
+        const auto view = ir::element(data, 2.0);
+        require(ir::get(view, "buffer") == ir::element(data, 3.0), "Transferred buffer split");
+        reply->post_message(view);
+        ir::set_element(view, 1.0, 9.0);
+        reply->post_message(view);
+        realm.close();
+    });
+}
+
+void port_messages() {
+    const js::RealmScope scope;
+    pal::EventLoop loop;
+    pal::WorkerRealm realm(loop);
+    const auto channel = pal::create_message_channel();
+    ir::Value previous;
+    unsigned count = 0;
+    loop.run([&] {
+        channel->port1()->set_message_handler([&](const pal::WorkerMessage& event) {
+            const auto view = event->data<ir::Value>();
+            require(view == event->data<ir::Value>(), "Repeated message.data read lost identity");
+            require(view != previous, "Distinct messages reused the same wrapper");
+            require(ir::element_number(view, 1.0) == (count ? 9.0 : 7.0), "Message lost snapshot");
+            previous = view;
+            if (++count == 2)
+                loop.close();
+        });
+        const auto worker = realm.create_worker(reply_on_transferred_port);
+        const auto port = ir::box_engine(channel->port2());
+        const auto view = ir::make_typed<float>(ir::Value(2.0));
+        ir::set_element(view, 1.0, 7.0);
+        const auto buffer = ir::get(view, "buffer");
+        worker->post_message(ir::serialized_message(ir::make_array({port, port, view, buffer}),
+                                                    ir::make_array({port, buffer})));
+        require(ir::length_of(view) == 0, "Transferred view was not detached");
+    });
+    require(count == 2, "Missing port replies");
+}
+
 void realm_state_reset() {
     std::size_t first_identity = 0;
     double first_random = 0;
@@ -183,6 +228,7 @@ int main() {
         listener_error_cleanup();
         busy_termination();
         nested_workers();
+        port_messages();
         realm_state_reset();
         std::cout
             << "Worker service: independent modules, errors, nesting, termination and realm state passed.\n";

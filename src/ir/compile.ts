@@ -676,13 +676,11 @@ function engineProgram(
                               }
                             : {}),
                     }),
-                    // A worker application's: its workers' entries, the
-                    // messaging and cloning of program values.
                     ...(lowered.workers
-                        ? [
-                              lowered.workers.declarations(),
-                              "#include <bblite/ir_worker.hpp>",
-                          ]
+                        ? [lowered.workers.declarations()]
+                        : []),
+                    ...(lowered.facts.messaging
+                        ? ["#include <bblite/ir_worker.hpp>"]
                         : []),
                     meshProfileFallbackCpp(includes),
                     // The IR's engine helpers (`ir_engine.hpp`), in every

@@ -219,6 +219,8 @@ export interface EngineFacts {
      * runs (`nodeBlockLoaderFunctions`), is not one of them.
      */
     readonly realm: boolean;
+    /** Worker modules and locally entangled ports share the realm message loop. */
+    readonly messaging: boolean;
     /** The awaits of engine operations the stage settled. */
     readonly settledAwaits: readonly ts.Node[];
     /** The canvas lookups and instrumentation writes the stage erased. */
@@ -324,9 +326,20 @@ function navigatesWindow(program: IrProgram, checker: ts.TypeChecker): boolean {
     );
 }
 
-/** Whether the program holds a DOM element (a retained UI element) anywhere. */
-function holdsDocumentElement(program: IrProgram): boolean {
+/** A retained element needs the document; Blob, bitmap and IndexedDB jobs use the realm loop. */
+function needsApplicationRealm(program: IrProgram): boolean {
     return someExpression(program, (expression) => {
+        if (expression.kind === "new-intrinsic" && expression.name === "Blob")
+            return true;
+        if (
+            expression.kind === "call" &&
+            expression.callee.kind === "intrinsic" &&
+            (expression.callee.name === "indexedDB.open" ||
+                expression.callee.name === "createImageBitmap" ||
+                expression.callee.name ===
+                    "OffscreenCanvas.prototype.convertToBlob")
+        )
+            return true;
         const symbol = expression.type.getSymbol();
         return symbol !== undefined && isUiElementHandleType(symbol);
     });
@@ -357,6 +370,14 @@ export function engineStage(
     // A page running startup scripts is a window application: its scripts
     // and its entry share the window realm's loop, where its awaits wait.
     const pageRealm = program.startup.length > 0;
+    const messaging =
+        worker !== undefined ||
+        someExpression(
+            program,
+            (expression) =>
+                expression.kind === "new-intrinsic" &&
+                expression.name === "MessageChannel",
+        );
     const engine = someExpression(
         program,
         (expression) => engineCallName(expression) !== undefined,
@@ -371,11 +392,11 @@ export function engineStage(
         hoistNestedAwaits(program, checker);
         recordLocalInitializers(program);
         recordParameterArguments(program, checker);
-        const realm =
-            pageRealm || worker !== undefined || holdsDocumentElement(program);
+        const realm = pageRealm || messaging || needsApplicationRealm(program);
         return {
             engine,
             entryWrapper: undefined,
+            messaging,
             realm,
             settledAwaits: [],
             erasedBrowser: program.erasedBrowser,
@@ -487,7 +508,7 @@ export function engineStage(
     // program that navigates the window is a window application.
     const realm =
         pageRealm ||
-        worker !== undefined ||
+        messaging ||
         program.functions.some((fn) => fn.async && !generationOnly.has(fn)) ||
         navigatesWindow(program, checker);
     const presentationHost =
@@ -541,6 +562,7 @@ export function engineStage(
     return {
         engine,
         entryWrapper: wrapper?.function,
+        messaging,
         realm,
         settledAwaits,
         erasedBrowser: [

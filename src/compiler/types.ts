@@ -2303,6 +2303,7 @@ export type Feature =
     | "platform:idle-callbacks"
     | "platform:media-stream"
     | "image:runtime-decode"
+    | "browser:image-bitmap"
     | "image:packaged-bytes"
     | "image:canvas-encode"
     | "text:data"

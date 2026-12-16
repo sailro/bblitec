@@ -326,7 +326,7 @@ function everythingOnInputs(): FeatureActivationInputs {
             standardLightLists: true,
             imageBasedLighting: true,
             gpuInstancing: true,
-            // Derived the way cli.ts derives it: the feature list above
+            // Derived the way cli-generate.ts derives it: the feature list above
             // includes mesh:thin-instance-colors, so the emitted define is
             // on and the new capability row's cross-check must agree.
             gpuInstanceColors: true,

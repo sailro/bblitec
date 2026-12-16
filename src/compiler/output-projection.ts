@@ -38,6 +38,7 @@ export const featureSources: Record<Feature, string[]> = {
     "platform:idle-callbacks": [],
     "platform:media-stream": [],
     "image:runtime-decode": [],
+    "browser:image-bitmap": ["src/pal_image.cpp"],
     "image:packaged-bytes": [],
     "image:canvas-encode": ["src/pal_image.cpp"],
     "platform:window": ["src/pal_window_realm.cpp", "src/pal_media_query.cpp"],
@@ -482,6 +483,7 @@ const featureImplications: Partial<Record<Feature, readonly Feature[]>> = {
     ],
     // The seam's fetch runs over the native HTTP transport.
     "platform:web-platform": ["platform:http"],
+    "browser:image-bitmap": ["platform:web-objects", "image:runtime-decode"],
     "mesh:thin-instances": ["engine:gpu-retirement"],
     // The stream fetches its sources, decodes WebP images, retires GPU
     // generations behind the queue, parses JSON and collates source URLs.
@@ -957,9 +959,6 @@ export function renderMainIncludes(projection: MainIncludeProjection): string {
         (features.includes("storage:local") ||
         features.includes("storage:session")
             ? "#include <bblite/js_storage.hpp>\n"
-            : "") +
-        (features.includes("storage:indexeddb")
-            ? "#include <bblite/js_indexed_db.hpp>\n"
             : "") +
         (features.includes("browser:file")
             ? "#include <bblite/js_file.hpp>\n"

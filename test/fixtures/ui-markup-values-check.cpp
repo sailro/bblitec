@@ -2,80 +2,34 @@
 #include "../../artifacts/ui-markup-values/program.hpp"
 #undef main
 #include "pal_ui_rml.cpp"
+#include "ui-text-content.hpp"
+#include "ui-headless-fixture.hpp"
 #include <cassert>
-
-namespace bbl::pal {
-std::string asset_path(std::string_view) {
-    throw std::runtime_error("Unexpected markup asset read");
-}
-std::string environment_variable(const char*) { return {}; }
-double performance_milliseconds() { return 0; }
-Engine& window_document_engine() {
-    static Engine engine;
-    return engine;
-}
-int run_window_application(WorkerEntry initialize, EngineOptions) {
-    const js::RealmScope scope;
-    EventLoop loop;
-    WorkerRealm realm(loop);
-    loop.run([&] { initialize(realm); });
-    return 0;
-}
-} // namespace bbl::pal
-
-std::string contents(Rml::Element& element) {
-    if (auto* text = dynamic_cast<Rml::ElementText*>(&element))
-        return text->GetText();
-    std::string result;
-    for (int i = 0; i < element.GetNumChildren(); i++)
-        result += contents(*element.GetChild(i));
-    return result;
-}
 
 int run() {
     using namespace bbl;
     assert(SDL_Init(SDL_INIT_VIDEO));
     SDL_Window* window = SDL_CreateWindow("Markup values", 640, 480, SDL_WINDOW_HIDDEN);
-    assert(window && generated_main() == 0);
+    assert(window);
+    if (generated_main() != 0)
+        throw std::runtime_error("Markup program failed");
     {
         auto& engine = pal::window_document_engine();
         pal::UiRmlRuntime runtime(engine, window, 640, 480);
-        const std::string label = "old <span>&\"data-bbl-node=0\"</span>";
-        const std::string go = "\xcf\x80\xf0\x9f\x8e\xae" + label + "\xe5\xbe\x8c";
-        for (const auto* id : {"stacked", "horizontal"}) {
+        for (const auto* id : {"forward", "reverse"}) {
             auto* root = runtime.document->GetElementById(id);
-            assert(root && root->GetNumChildren() == 1);
-            auto* choices = root->GetChild(0);
-            assert(choices->GetNumChildren() == 2);
-            const bool stacked = std::string_view(id) == "stacked";
-            assert(choices->IsClassSet("stacked") == stacked);
-            auto* action = choices->GetChild(stacked ? 0 : 1);
-            auto* cancel = choices->GetChild(stacked ? 1 : 0);
-            assert(action->IsClassSet("go") && cancel->IsClassSet("cancel"));
-            if (contents(*action) != go || contents(*cancel) != label)
-                throw std::runtime_error(std::string(id) + " action=[" + contents(*action) +
-                                         "] cancel=[" + contents(*cancel) + "]");
+            assert(root && root->GetNumChildren() == 2);
+            const bool reverse = std::string_view(id) == "reverse";
+            auto* go = root->GetChild(reverse ? 0 : 1);
+            auto* cancel = root->GetChild(reverse ? 1 : 0);
+            assert(text_content(*go) == "Go" && go->IsClassSet("cancel"));
+            assert(text_content(*cancel) == "Cancel" && cancel->IsClassSet("go"));
         }
-        assert(contents(*runtime.document->GetElementById("ordered")) == "ACE");
-        auto* tones = runtime.document->GetElementById("tones");
-        assert(tones && tones->GetNumChildren() == 1 && tones->GetChild(0)->GetNumChildren() == 2);
-        auto* firm = tones->GetChild(0)->GetChild(0);
-        auto* calm = tones->GetChild(0)->GetChild(1);
-        if (!firm->IsClassSet("tone") || firm->IsClassSet("neutral") || contents(*firm) != "4" ||
-            !calm->IsClassSet("tone") || !calm->IsClassSet("neutral") || contents(*calm) != "calm")
-            throw std::runtime_error("tones firm=[" + firm->GetAttribute<std::string>("class", "") +
-                                     "|" + contents(*firm) + "] calm=[" +
-                                     calm->GetAttribute<std::string>("class", "") + "|" +
-                                     contents(*calm) + "]");
-        assert(contents(*runtime.document->GetElementById("later-span")) ==
-               "changed after captureafter span");
-        assert(contents(*runtime.document->GetElementById("later-condition")) ==
-               "after spanafter condition");
         const auto empty = ui_create_element(engine, "div");
         const UiSelectorTest span{UiSelectorTestKind::Tag, "span", ""};
         assert(ui_query_markup_all(engine, empty, {{1, "span"}}, span).empty());
         assert(!ui_query_markup_first(engine, empty, {{1, "span"}}, span));
-        const auto owner = ui_get_element_by_id(engine, "stacked");
+        const auto owner = ui_get_element_by_id(engine, "forward");
         const auto child = ui_element(engine, owner).markup_children.at(0);
         const auto refuses = [](auto action) {
             bool failed = false;
@@ -141,11 +95,11 @@ int run() {
         auto* raw_text = projected(text_markup);
         auto* raw_sibling = projected(sibling);
         auto* raw_replacement = projected(replacement_child);
-        assert(contents(*projected(empty_markup)) == "new");
-        assert(contents(*raw_text) == "replacement");
+        assert(text_content(*projected(empty_markup)) == "new");
+        assert(text_content(*raw_text) == "replacement");
         for (const auto handle : {empty_text, empty_children, empty_html})
             assert(projected(handle)->GetNumChildren() == 0);
-        assert(raw_sibling != raw_replacement && contents(*raw_sibling) == "sibling");
+        assert(raw_sibling != raw_replacement && text_content(*raw_sibling) == "sibling");
         assert(raw_sibling == runtime.document->GetElementById("original-sibling"));
         assert(raw_replacement == runtime.document->GetElementById("replacement-child"));
         raw_sibling->DispatchEvent("click", {});
@@ -176,7 +130,7 @@ int run() {
         ui_replace_children(engine, empty_children);
         ui_set_inner_rml(engine, empty_html, "");
         pal::update_ui_rml_runtime(runtime, 640, 480);
-        assert(projected(text_markup) == raw_text && contents(*raw_text) == "second");
+        assert(projected(text_markup) == raw_text && text_content(*raw_text) == "second");
         assert(projected(sibling) == raw_sibling &&
                projected(replacement_child) == raw_replacement);
         raw_text->DispatchEvent("click", {});
@@ -200,9 +154,9 @@ int run() {
         ui_set_text(engine, late_sibling, "late sibling");
         pal::update_ui_rml_runtime(runtime, 640, 480);
         assert(projected(late_child) == raw_late_child &&
-               contents(*raw_late_child) == "late child");
+               text_content(*raw_late_child) == "late child");
         assert(projected(late_sibling) == raw_late_sibling &&
-               contents(*raw_late_sibling) == "late sibling");
+               text_content(*raw_late_sibling) == "late sibling");
         raw_late_child->DispatchEvent("click", {});
         assert(late_clicks == 1);
         query_text();

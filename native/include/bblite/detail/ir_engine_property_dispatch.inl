@@ -431,6 +431,8 @@ BBLITE_IR_ENGINE_INLINE bool stored_engine_set(const StoredEngine& se,
 material_keys(const Engine& engine, MaterialHandle handle) {
     const MaterialRecord& rec = handle_at(engine.materials, handle);
     std::vector<std::string> out{"name", "baseColorFactor", "alphaBlend", "alpha", "doubleSided"};
+    if (rec.source_environment_intensity.has_value())
+        out.emplace_back("environmentIntensity");
     if (rec.source_albedo_texture.has_value())
         out.emplace_back("baseColorTexture");
     if (rec.source_emissive_texture.has_value())
@@ -443,6 +445,8 @@ material_keys(const Engine& engine, MaterialHandle handle) {
 [[nodiscard]] BBLITE_IR_ENGINE_INLINE std::optional<Value>
 material_get(const Engine& engine, MaterialHandle handle, std::string_view key) {
     const MaterialRecord& rec = handle_at(engine.materials, handle);
+    if (key == "environmentIntensity")
+        return rec.source_environment_intensity ? Value(*rec.source_environment_intensity) : Value();
     if (key == "name")
         return Value(rec.name);
     if (key == "baseColorFactor") {
@@ -487,6 +491,8 @@ material_get(const Engine& engine, MaterialHandle handle, std::string_view key) 
     if (material_has_always(key))
         return true;
     const MaterialRecord& rec = handle_at(engine.materials, handle);
+    if (key == "environmentIntensity")
+        return rec.source_environment_intensity.has_value();
     if (key == "baseColorTexture")
         return rec.source_albedo_texture.has_value();
     if (key == "emissiveTexture")
@@ -499,6 +505,11 @@ material_get(const Engine& engine, MaterialHandle handle, std::string_view key) 
 BBLITE_IR_ENGINE_INLINE bool material_set(Engine& engine, MaterialHandle handle,
                                           std::string_view key, const Value& value) {
     MaterialRecord& rec = handle_at(engine.materials, handle);
+    if (key == "environmentIntensity") {
+        rec.environment_intensity = static_cast<float>(*(rec.source_environment_intensity = unbox<double>(value)));
+        ++rec.ubo_version;
+        return true;
+    }
     if (key == "name") {
         rec.name = to_string(value);
         return true;
@@ -799,9 +810,9 @@ ui_element_get(Engine& engine, UiElementHandle ui, std::string_view key) {
             static const Shape& rect_shape =
                 Shape::literal({"left", "top", "right", "bottom", "width", "height", "x", "y"});
             return make_object(rect_shape,
-                               {Value(r.left), Value(r.top), Value(r.left + r.width),
-                                Value(r.top + r.height), Value(r.width), Value(r.height),
-                                Value(r.left), Value(r.top)});
+                               {Value(r.left), Value(r.top), Value(r.left + r.bounding_width),
+                                Value(r.top + r.bounding_height), Value(r.bounding_width),
+                                Value(r.bounding_height), Value(r.left), Value(r.top)});
         });
     }
     return std::nullopt;

@@ -86,6 +86,7 @@ import {
     elementCreation,
     generationValue,
     localInitializer,
+    objectUrlArgument,
     storedInputTypes,
     unview,
 } from "./engine.js";
@@ -291,25 +292,13 @@ function createdFileInput(object: EngineOperand): boolean {
     );
 }
 
+export const IR_WEB_FILES_HEADER = "ir_web_files.hpp";
+
 /**
  * The tag of an element the program creates (`document.createElement`),
  * held by a local: its lower-cased tag, null where generation does not
  * know it; undefined for an element it does not create.
  */
-/** The IR runtime header `fileInputSelection`'s helper (`input_files_value`) lives in. */
-export const FILE_INPUT_SELECTION_HEADER = "ir_web_files.hpp";
-
-/**
- * A created file input's selection (`input.files`), which
- * `input_files_value` answers (`ir_web_files.hpp`).
- */
-export function fileInputSelection(
-    object: IrExpression,
-    name: string,
-): boolean {
-    return name === "files" && createdTag({ expression: object }) === "input";
-}
-
 function createdTag(
     object: Pick<EngineOperand, "expression">,
 ): string | null | undefined {
@@ -329,21 +318,6 @@ function isCanvas2DContext(object: EngineOperand): boolean {
             (member) =>
                 libraryName(member.getSymbol()) === "CanvasRenderingContext2D",
         )
-    );
-}
-
-/** Whether a value is an object URL (`URL.createObjectURL`'s), directly or a local's never reassigned. */
-function objectUrlRead(value: IrExpression): boolean {
-    const read = unview(value);
-    const made =
-        read.kind === "local" && !read.local.reassigned
-            ? localInitializer(read.local)
-            : read;
-    const call = made && unview(made);
-    return (
-        call?.kind === "call" &&
-        call.callee.kind === "intrinsic" &&
-        call.callee.name === "URL.createObjectURL"
     );
 }
 
@@ -460,8 +434,9 @@ export function uiElementRead(
             value: true,
         };
     // A file input's selection (`input_files_value`).
-    if (fileInputSelection(object.expression, name))
+    if (name === "files" && createdTag(object) === "input")
         return {
+            bodyHeader: IR_WEB_FILES_HEADER,
             cpp: `bbl::ir::input_files_value(${engine}, ${object.cpp})`,
             value: true,
         };
@@ -857,9 +832,9 @@ export function uiElementWrite(store: UiElementStore): string | false {
     if (
         name === "href" &&
         declaresTags(object, UI_LINK_TAGS) &&
-        objectUrlRead(value.expression)
+        objectUrlArgument(value.expression)
     )
-        return `${uiSetDownloadUrlCpp(engine, object.cpp, `bbl::ir::object_url_handle(${text()})`)};`;
+        return `${uiSetDownloadUrlCpp(engine, object.cpp, `bbl::js::object_url_handle(${text()})`)};`;
     if (name === "download" && declaresTags(object, UI_LINK_TAGS))
         return `${uiSetDownloadNameCpp(engine, object.cpp, text())};`;
     // A created input's type a known one:
@@ -972,17 +947,22 @@ export function uiElementWrite(store: UiElementStore): string | false {
         name === "innerText" ||
         (name === "text" && declaresTags(object, ["option"]))
     ) {
-        if (
-            spelling?.kind === STORE_SPELLING_KIND.styleSheet &&
-            spelling.includesSetText
-        )
-            return spelling.statements(engine, object.cpp, text()).join(" ");
-        return [
-            ...(spelling?.kind === STORE_SPELLING_KIND.styleSheet
-                ? spelling.statements(engine, object.cpp)
-                : []),
-            `${uiSetTextCpp(engine, object.cpp, text())};`,
-        ].join(" ");
+        const sheet =
+            spelling?.kind === STORE_SPELLING_KIND.styleSheet
+                ? spelling
+                : undefined;
+        const write = (element: string, css: string) =>
+            [
+                ...(sheet?.statements(engine, element) ?? []),
+                `${uiSetTextCpp(engine, element, css)};`,
+            ].join(" ");
+        if (!sheet?.dynamic) return write(object.cpp, text());
+        const dispatch = (element: string) => write(element, "bbl_css");
+        const css = text();
+        return (
+            object.applyStyleSheet?.(dispatch, css) ??
+            `[&](const std::string& bbl_css) { ${dispatch(object.cpp)} }(${css});`
+        );
     }
     const reflected = UI_REFLECTED_ATTRIBUTES.get(name);
     // An IDL attribute with a setter of its own (a script's or a video's

@@ -1,3 +1,4 @@
+#include <bblite/ir_clone.hpp>
 #include <bblite/ir_engine.hpp>
 #include <bblite/ir_runtime.hpp>
 #include <bblite/js_generator.hpp>
@@ -13,12 +14,42 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace {
 
 using namespace bbl;
 using namespace bbl::ir;
+
+void check_view_properties() {
+    js::WeakIdentity weak;
+    {
+        const Value view = typed_value_from<std::uint8_t>(Array<double>{2.0});
+        weak = *view.get_if<ObjectRef>();
+        const Value peer = typed_value_from<std::uint8_t>(Array<double>{3.0});
+        PropertyCache cache;
+        set(view, "01", Value(4.0), cache);
+        set(peer, "01", Value(5.0), cache);
+        PropertyCache read;
+        assert(to_number(get(view, "01", read)) == 4.0);
+        const Value locked = make_object(Shape::literal({"value", "writable", "configurable"}),
+                                         {view, Value(false), Value(false)});
+        static_cast<void>(object_define_property(view, Value(std::string("01")), locked));
+        set(view, "01", Value(6.0), cache, Strictness::sloppy);
+        set(peer, "01", Value(7.0), cache);
+        assert(!remove(view, "01", Strictness::sloppy));
+        assert(!remove(view, "0", Strictness::sloppy));
+        assert(remove(view, "-0", Strictness::sloppy));
+        assert(to_number(get(peer, "01", read)) == 7.0);
+        assert(get(view, "01", read) == view);
+        static_cast<void>(js::collect_cycles());
+        assert(get(view, "01") == view);
+        assert(to_number(element(view, 0.0)) == 2.0);
+    }
+    static_cast<void>(js::collect_cycles());
+    assert(weak.expired());
+}
 
 void check_cpp1_concurrent_realms_and_restarts() {
     static const Class widget_class{"Widget", nullptr, {}, {}, nullptr, {}};
@@ -83,6 +114,7 @@ void check_cpp1_concurrent_realms_and_restarts() {
             for (int round = 0; round < 2; ++round) {
                 {
                     const js::RealmScope realm;
+                    check_view_properties();
                     const Value cls = class_value(widget_class);
                     const double expected = static_cast<double>(id * 100 + round);
                     private_define(cls, static_secret, Value(expected));
@@ -148,16 +180,100 @@ void check_cpp2_ir_weak_collections() {
         assert(js::gc::registry.weak_maps == 0);
         assert(js::gc::registry.nodes.size() == baseline_nodes);
 
+        // A composite handle has padding. Reboxing the same slot must find it without
+        // sending every light in a container to one hash bucket.
+        const Value lights = make_set();
+        std::unordered_set<std::size_t> hashes;
+        for (std::uint32_t slot = 0; slot < 128; ++slot) {
+            const Value key = box_engine(ClusteredLightHandle{slot, {2}, false});
+            static_cast<void>(set_add(lights, key));
+            hashes.insert(ir::detail::KeyHash{}(key));
+        }
+        assert(hashes.size() > 64);
+        assert(collection_has(lights, box_engine(ClusteredLightHandle{7, {2}, false})));
+        assert(!collection_has(lights, box_engine(ClusteredLightHandle{7, {3}, false})));
+        assert(!collection_has(lights, box_engine(ClusteredLightHandle{7, {2}, true})));
+
         // EngineObject keys remain supported in IR WeakMap/WeakSet.
         const Value mesh_key = box_engine(MeshHandle{3, 1});
         static_cast<void>(map_set(wm, mesh_key, Value(99.0)));
         assert(collection_has(wm, mesh_key));
         assert(to_number(map_get(wm, mesh_key)) == 99.0);
+
+        // A pick must resolve to the original object, not another occupant of its slot.
+        PickingInfo pick;
+        assert(picked_node(pick).is<js::Null>());
+        pick.hit = true;
+        pick.picked_kind = PickedNodeKind::mesh;
+        pick.picked_index = 3;
+        pick.state->picked_generation = 1;
+        const Value hit = picked_node(pick);
+        assert(strict_equals(hit, mesh_key));
+        assert(to_number(map_get(wm, hit)) == 99.0);
+        pick.state->picked_generation = 2;
+        assert(!strict_equals(picked_node(pick), hit));
+        assert(!collection_has(wm, picked_node(pick)));
+        // A named range can be empty without excluding the entire mesh.
+        const auto range = make_object(Shape::literal({"count", "start"}), {box(0.0), box(2.0)});
+        const auto entry =
+            make_object(Shape::literal({"mesh", "thinInstanceRange"}), {mesh_key, range});
+        const auto bytes = typed_value_from<std::uint8_t>(Array<double>{9.0, 7.0});
+        const Value data(
+            Function(js::make_closure(std::tuple{mesh_key, bytes},
+                                      [](auto& captures, Value self, Array<Value> args) -> Value {
+                                          assert(truthy(get(self, "vertex")));
+                                          if (!strict_equals(std::get<0>(captures), args[0]))
+                                              return Value(js::Null{});
+                                          return typed_subarray(std::get<1>(captures), 1.0, 2.0);
+                                      })));
+        const auto storage = make_object(
+            Shape::literal({"name", "type", "vertex", "data"}),
+            {box(std::string("mask")), box(std::string("array<u32>")), box(true), data});
+        const auto rule = make_object(
+            Shape::literal({"key", "wgsl", "storage"}),
+            {box(std::string("test")), box(std::string("code")), make_array({storage})});
+        const auto options = pick_options(
+            make_object(Shape::literal({"ignore", "discard"}), {make_array({entry}), rule}));
+        assert(options.ignore.size() == 1 && options.ignore[0].mesh == (MeshHandle{3, 1}));
+        assert(options.ignore[0].thin_instance_range);
+        assert((*options.ignore[0].thin_instance_range == std::array<double, 2>{2, 0}));
+        assert(options.discard && options.discard->storage.size() == 1);
+        const auto& binding = options.discard->storage.front();
+        assert(binding.vertex && !binding.data(MeshHandle{3, 2}));
+        assert(binding.data(MeshHandle{3, 1}) == std::vector<std::uint8_t>{7});
+        set_element(bytes, 1.0, 4.0);
+        assert(binding.data(MeshHandle{3, 1}) == std::vector<std::uint8_t>{4});
         assert(collection_delete(wm, mesh_key));
         assert(!collection_has(wm, mesh_key));
     }
     assert(js::gc::registry.nodes.empty());
     assert(js::gc::registry.weak_maps == 0);
+}
+
+void check_array_property_cycles() {
+    {
+        const js::RealmScope realm;
+        js::WeakIdentity original, copy;
+        {
+            const Value array = make_array();
+            original = array.get_if<Array<Value>>()->retained_storage();
+            PropertyCache cache;
+            set(array, "edge", array, cache);
+            static_cast<void>(js::collect_cycles());
+            assert(get(array, "edge") == array);
+
+            // An empty array has no element buffer to identify it by.
+            const Value cloned = structured_clone(array);
+            copy = cloned.get_if<Array<Value>>()->retained_storage();
+            assert(cloned != array && get(cloned, "edge") == cloned);
+            set_element(array, 3.0, 9.0);
+            assert(get(array, "edge") == array && length_of(cloned) == 0);
+        }
+        static_cast<void>(js::collect_cycles());
+        assert(original.expired() && copy.expired());
+        assert(js::gc::registry.weak_maps == 0);
+    }
+    assert(js::gc::registry.nodes.empty());
 }
 
 void check_cpp4_weak_engine_and_traced_dispatcher_cleanup() {
@@ -176,6 +292,21 @@ void check_cpp4_weak_engine_and_traced_dispatcher_cleanup() {
             const MaterialHandle handle = store_material_record(*engine, std::move(mat));
             pbr_mat = library::pbr_material(engine, handle);
             assert(pbr_mat.record().metallic_factor == 0.25f);
+
+            // A structural view of a material reads the optional property, not the
+            // renderer's default. Its first write keeps the source double and updates the GPU lane.
+            const auto reads = install_engine_object_reads(*engine);
+            const Value material = box_engine(handle);
+            const Value name(std::string("environmentIntensity"));
+            PropertyCache intensity;
+            assert(!has_property(material, name));
+            assert(get(material, "environmentIntensity", intensity).is<Undefined>());
+            const auto version = pbr_mat.record().ubo_version;
+            set(material, "environmentIntensity", Value(0.123456789), intensity);
+            assert(has_property(material, name));
+            assert(to_number(get(material, "environmentIntensity", intensity)) == 0.123456789);
+            assert(pbr_mat.record().environment_intensity == static_cast<float>(0.123456789));
+            assert(pbr_mat.record().ubo_version > version);
 
             // Proxy pointer dispatcher with a traced cleanup closure forming a cycle through canvas.
             {
@@ -495,6 +626,7 @@ void check_cpp8_value_variant_lifecycle() {
 int main() {
     check_cpp1_concurrent_realms_and_restarts();
     check_cpp2_ir_weak_collections();
+    check_array_property_cycles();
     check_cpp4_weak_engine_and_traced_dispatcher_cleanup();
     check_cpp5_bounded_shapes_and_dictionary_mode();
     check_cpp6_engine_slot_recycling_and_eviction();

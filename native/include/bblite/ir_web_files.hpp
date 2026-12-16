@@ -24,16 +24,6 @@ inline void revoke_object_url(const Value& url) {
     js::revoke_object_url(pal::window_document_engine(), to_string(url));
 }
 
-/**
- * The object URL a loader's URL names; a load of another string, or of a
- * revoked URL, fails as the browser's fetch of it does.
- */
-[[nodiscard]] inline ObjectUrlHandle object_url_handle(const std::string& url) {
-    if (const auto handle = js::object_url_of(url))
-        return *handle;
-    throw std::runtime_error("Native object URL is unknown or has been revoked.");
-}
-
 /** `blob.text()` (a File's too): a promise of its bytes as UTF-8, a byte order mark removed. */
 [[nodiscard]] inline Value blob_text(const Value& blob) {
     return promise_boxed(js::blob_text(detail::host_of<js::Blob>(blob, "Blob.prototype.text")));

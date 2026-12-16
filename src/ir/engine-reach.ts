@@ -81,7 +81,11 @@ import {
     passedFieldCalledFunctions,
     unview,
 } from "./engine.js";
-import { INTRINSIC_FEATURES, intrinsicCallFeatures } from "./intrinsics.js";
+import {
+    INTRINSIC_FEATURES,
+    intrinsicCallFeatures,
+    offscreen2DCall,
+} from "./intrinsics.js";
 import type { IrExpression, IrFunction, IrLocal, IrProgram } from "./model.js";
 import {
     commitRefusals,
@@ -696,6 +700,9 @@ function reachOnce(
         ...state.prepared.keys(),
         ...state.consumedOptions,
     ]);
+    const runtimeImages = [...hostPageMarkup.dynamicImageStores].some(
+        (fn) => !absorbed.has(fn),
+    );
     for (const { fn, expression, name } of state.intrinsicDemands)
         if (name !== undefined && !absorbed.has(fn))
             // A refusal of one call's features is that call's.
@@ -716,8 +723,12 @@ function reachOnce(
                         !hostPageMarkup.surface &&
                         receiver?.kind === "local" &&
                         state.facts.surfaceCanvases.has(receiver.local);
+                    const offscreen =
+                        expression.kind === "call" &&
+                        expression.callee.kind === "intrinsic" &&
+                        offscreen2DCall(name, expression.callee.receiver);
                     for (const feature of INTRINSIC_FEATURES.get(name) ?? [])
-                        if (!surface || feature !== "ui:rml")
+                        if (!(surface || offscreen) || feature !== "ui:rml")
                             reachFeature(state, feature, expression.node);
                     if (expression.kind === "call")
                         for (const feature of intrinsicCallFeatures(
@@ -726,6 +737,14 @@ function reachOnce(
                             state.checker,
                         ))
                             reachFeature(state, feature, expression.node);
+                    // An object URL can supply an img's pixels without a
+                    // packaged file. Downloads alone need no raster codecs.
+                    if (runtimeImages && name === "URL.createObjectURL")
+                        reachFeature(
+                            state,
+                            "browser:image-bitmap",
+                            expression.node,
+                        );
                     // A decode's decoders, those of the files its bytes may
                     // be (`decodedAudioCodecs`).
                     if (

@@ -4,6 +4,7 @@
  * `taskTexture`, `styleAttribute`, `markupQuery`, `packagedFetch`).
  */
 import { lightVectorAxis } from "../compiler/assignments.js";
+import { offscreenCanvasSizeCpp } from "../compiler/canvas.js";
 import { cameraVectorField } from "../compiler/camera-setters.js";
 import { isEngineObjectKind } from "../compiler/data-types/handles.js";
 import { assetMeshWalkCpp } from "../compiler/handle-collections.js";
@@ -95,6 +96,15 @@ export function emitEngineRead(
     // Reach-recorded contextual reads (`storeSpellings`, published task
     // targets/textures, and realm engine canvas).
     const spelling = options.storeSpellings.get(site);
+    if (
+        object.handle === "offscreen-canvas" &&
+        (name === ENGINE_MEMBER_DISPATCH.width ||
+            name === ENGINE_MEMBER_DISPATCH.height)
+    )
+        return {
+            cpp: offscreenCanvasSizeCpp(object.cpp, name),
+            primitive: "number",
+        };
     if (
         object.handle === "scene" &&
         name === ENGINE_MEMBER_DISPATCH.imageProcessing

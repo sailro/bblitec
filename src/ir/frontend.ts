@@ -308,6 +308,13 @@ export function pinnedOperationCall(
     };
 }
 
+// The non-isolated host does not expose this library binding. A bare
+// reference throws, whereas reading the property of the global object
+// yields undefined. Neither is an intrinsic constructor.
+const ABSENT_LIBRARY_GLOBALS: ReadonlySet<string> = new Set([
+    "SharedArrayBuffer",
+]);
+
 /** The library's global numbers (`NaN`, `Infinity`), read as constants. */
 const GLOBAL_NUMBERS: ReadonlyMap<string, number> = new Map([
     ["NaN", NaN],
@@ -2911,7 +2918,10 @@ class Frontend {
             const operand = unwrapExpression(node.expression);
             if (
                 ts.isIdentifier(operand) &&
-                isAbsentTypeofIdentifier(this.checker, operand)
+                (isAbsentTypeofIdentifier(this.checker, operand) ||
+                    ABSENT_LIBRARY_GLOBALS.has(
+                        libraryGlobal(this.checker, operand) ?? "",
+                    ))
             )
                 return this.constant(node, "undefined");
         }
@@ -3075,6 +3085,8 @@ class Frontend {
                     "a library binding that is no global",
                     node.text,
                 );
+            if (ABSENT_LIBRARY_GLOBALS.has(name))
+                return this.at(node, { kind: "unbound", name });
             return this.at(node, this.globalRead(node, name));
         }
         const irClass = this.namedClass(node);
@@ -3452,12 +3464,13 @@ class Frontend {
             !declaredInDefaultLibrary(
                 accessedPropertySymbol(this.checker, node),
             );
-        if (library && !expando)
-            return this.at(node, {
-                kind: "global",
-                // A member of the global object is the global it names.
-                name: globals(node) ?? `${library.owner}.${library.name}`,
-            });
+        if (library && !expando && !ABSENT_LIBRARY_GLOBALS.has(library.owner)) {
+            // A member of the global object is the global it names.
+            const name = globals(node) ?? `${library.owner}.${library.name}`;
+            return ABSENT_LIBRARY_GLOBALS.has(name)
+                ? this.constant(node, undefined)
+                : this.at(node, { kind: "global", name });
+        }
         const member = members(node);
         const irClass = this.namedClass(node.expression);
         // A static the class declares; any other member (`prototype`, `name`)
@@ -3579,6 +3592,16 @@ class Frontend {
                 value: this.expression(node.right),
             });
         }
+        const key = unwrapExpression(node.left);
+        if (
+            text === "in" &&
+            ts.isStringLiteralLike(key) &&
+            ABSENT_LIBRARY_GLOBALS.has(key.text) &&
+            GLOBAL_OBJECT_NAMES.has(
+                libraryGlobal(this.checker, node.right) ?? "",
+            )
+        )
+            return this.constant(node, false);
         // `#x in o`: a brand check, not a property key.
         if (text === "in" && ts.isPrivateIdentifier(node.left))
             return this.at(node, {
@@ -4075,7 +4098,7 @@ class Frontend {
                 ? libraryStaticMember(this.checker, target)
                 : undefined;
         const library = global ?? (member && `${member.owner}.${member.name}`);
-        if (library !== undefined)
+        if (library !== undefined && !ABSENT_LIBRARY_GLOBALS.has(library))
             return this.at(node, {
                 kind: "new-intrinsic",
                 name: library,

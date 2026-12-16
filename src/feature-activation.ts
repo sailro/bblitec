@@ -1996,7 +1996,13 @@ const runtimeFeatureTable: Record<Feature, RuntimeFeatureEntry> = {
     },
     "image:runtime-decode": {
         provenance:
-            "the HTML createImageBitmap decode of run-time image bytes; generation adds the WebP codec it links (image-codecs.ts)",
+            "runtime image decoding reaches the WebP codec (image-codecs.ts)",
+        consumers: CMAKE,
+        applicationRealm: true,
+    },
+    "browser:image-bitmap": {
+        provenance:
+            "createImageBitmap or a dynamic img source with object URLs decodes Blob pixels, including PNG and JPEG",
         consumers: CMAKE,
         applicationRealm: true,
     },
@@ -3560,7 +3566,7 @@ function emitOptionRows(
                 "a scene takes is decided by whether its composed " +
                 "variants carry the pinned skeleton mesh bit " +
                 "(pinnedFeaturesCarrySkeleton over the renderable " +
-                "mesh-feature table, cli.ts)",
+                "mesh-feature table, cli-generate.ts)",
             ["loader flag"],
         ),
         row(

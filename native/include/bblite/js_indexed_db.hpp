@@ -46,9 +46,9 @@ namespace bbl::js {
 
 // ── Stored values ─────────────────────────────────────────────────────
 
-[[nodiscard]] inline JsonValue idb_read_value(const std::string& stored) {
+template <typename T = JsonValue> [[nodiscard]] T idb_read_value(const std::string& stored) {
     pal::CloneReader reader(pal::deserialize_from_storage(stored));
-    return clone_read<JsonValue>(reader, reader.root());
+    return clone_read<T>(reader, reader.root());
 }
 
 // ── Keys ──────────────────────────────────────────────────────────────
@@ -352,11 +352,11 @@ struct IdbTransactionState {
     }
 };
 
-struct IdbCursorState {
+template <typename T> struct IdbCursorState {
     std::shared_ptr<IdbTransactionState> transaction;
     std::string store;
     std::optional<std::string> key;
-    JsonValue value;
+    T value;
     /** Queues the opening request's next settlement. */
     std::function<void()> advance;
     void gc_trace(const TraceVisitor& visitor) const { visitor(value); }
@@ -405,11 +405,12 @@ public:
 };
 
 /** `IDBCursorWithValue` over one store, in key order. */
-class IdbCursor {
+template <typename T> class IdbCursorOf {
 public:
-    IdbCursor() = default;
-    explicit IdbCursor(std::shared_ptr<detail::IdbCursorState> state) : state_(std::move(state)) {}
-    [[nodiscard]] JsonValue value() const { return state_->value; }
+    IdbCursorOf() = default;
+    explicit IdbCursorOf(std::shared_ptr<detail::IdbCursorState<T>> state)
+        : state_(std::move(state)) {}
+    [[nodiscard]] T value() const { return state_->value; }
     [[nodiscard]] JsonValue primary_key() const { return IdbKey::decode(*state_->key); }
     [[nodiscard]] JsonValue key() const { return primary_key(); }
     /** `cursor.continue()`: the opening request settles again at the next key, or with null. */
@@ -421,8 +422,9 @@ public:
     void gc_trace(const TraceVisitor& visitor) const { visitor(state_); }
 
 private:
-    std::shared_ptr<detail::IdbCursorState> state_;
+    std::shared_ptr<detail::IdbCursorState<T>> state_;
 };
+using IdbCursor = IdbCursorOf<JsonValue>;
 
 /** `IDBRequest` for get, put and delete: the read value, or the written key. */
 using IdbRequest = IdbRequestOf<JsonValue>;
@@ -438,13 +440,14 @@ public:
 
     [[nodiscard]] const std::string& name() const { return name_; }
 
-    [[nodiscard]] IdbRequest get(const JsonValue& key) const {
+    template <typename T = JsonValue>
+    [[nodiscard]] IdbRequestOf<T> get(const JsonValue& key) const {
         transaction_->require_active();
-        return queue([key = IdbKey::encode(key)](auto& transaction, const std::string& store,
-                                                 JsonValue& result) {
-            const auto stored = transaction.read(store, key);
-            result = stored ? idb_read_value(*stored) : JsonValue{};
-        });
+        return queue<T>(
+            [key = IdbKey::encode(key)](auto& transaction, const std::string& store, T& result) {
+                const auto stored = transaction.read(store, key);
+                result = stored ? idb_read_value<T>(*stored) : T{};
+            });
     }
 
     /** `store.put(value, key)`: the value's clone is taken now, as the call takes it. */
@@ -477,14 +480,17 @@ public:
     }
 
     /** `store.openCursor()`: each record in key order, read live as the cursor advances. */
-    [[nodiscard]] IdbCursorRequest open_cursor() const {
-        IdbCursorRequest request;
-        auto cursor = make_gc_shared<detail::IdbCursorState>();
+    template <typename T = JsonValue>
+    [[nodiscard]] IdbRequestOf<Nullable<IdbCursorOf<T>>> open_cursor() const {
+        using Cursor = IdbCursorOf<T>;
+        using Request = IdbRequestOf<Nullable<Cursor>>;
+        Request request;
+        auto cursor = make_gc_shared<detail::IdbCursorState<T>>();
         cursor->transaction = transaction_;
         cursor->store = name_;
         // A queued step holds its request, as a transaction holds its pending requests; the
         // cursor holds it weakly, since the request's result holds the cursor.
-        const auto step = [](IdbCursorRequest request, std::weak_ptr<detail::IdbCursorState> weak) {
+        const auto step = [](Request request, std::weak_ptr<detail::IdbCursorState<T>> weak) {
             return [request = std::move(request), weak = std::move(weak)] {
                 const auto at = weak.lock();
                 if (!at)
@@ -493,12 +499,12 @@ public:
                 detail::IdbTransactionState::settle(transaction, request.state(), [&] {
                     const auto next = transaction->next(at->store, at->key);
                     if (!next) {
-                        request.state().result = Nullable<IdbCursor>();
+                        request.state().result = Nullable<Cursor>();
                         return;
                     }
                     at->key = next->first;
-                    at->value = idb_read_value(next->second);
-                    request.state().result = Nullable<IdbCursor>(IdbCursor(at));
+                    at->value = idb_read_value<T>(next->second);
+                    request.state().result = Nullable<Cursor>(Cursor(at));
                 });
             };
         };
@@ -508,10 +514,10 @@ public:
             if (!state || !at)
                 return;
             state->done = false;
-            at->transaction->enqueue(step(IdbCursorRequest(state), weak));
+            at->transaction->enqueue(step(Request(state), weak));
         };
         transaction_->enqueue(step(request, cursor));
-        request.state().result = Nullable<IdbCursor>(IdbCursor(std::move(cursor)));
+        request.state().result = Nullable<Cursor>(Cursor(std::move(cursor)));
         return request;
     }
 
@@ -522,8 +528,9 @@ private:
             std::rethrow_exception(
                 dom_exception_error("The transaction is read-only.", "ReadOnlyError"));
     }
-    template <typename Run> [[nodiscard]] IdbRequest queue(Run run) const {
-        IdbRequest request;
+    template <typename T = JsonValue, typename Run>
+    [[nodiscard]] IdbRequestOf<T> queue(Run run) const {
+        IdbRequestOf<T> request;
         transaction_->enqueue(
             [transaction = transaction_, request, store = name_, run = std::move(run)] {
                 detail::IdbTransactionState::settle(transaction, request.state(), [&] {

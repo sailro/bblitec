@@ -1,19 +1,44 @@
 import assert from "node:assert/strict";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
+import { reachedImageCodecs } from "../src/image-codecs.js";
 import { compileIrSource, IrRefusals } from "../src/ir/compile.js";
+import { eventRecordCpp } from "../src/ir/event-records.js";
 import { RefusalInventory } from "../src/ir/inventory.js";
 import { IrRefusal } from "../src/ir/refusal.js";
 import {
     buildIrNative,
+    HEADLESS_REALM_FLAGS,
+    headlessRealmHost,
+    irRuntimeMacroFlags,
+    nativeFixtureVcpkgRoot,
     OBSERVE_CONSOLE_FLAGS,
     optionalNativeFixtureTools,
+    runFixtureExecutable,
     runGeneratedProgram,
+    runNativeFixtureCompiler,
+    runRmlUiFixture,
 } from "./native-fixture.js";
+import { emitUpstreamGenerated } from "../src/upstream-lower.js";
 import { engineProgram } from "./ir-fixture.js";
 
 const native = optionalNativeFixtureTools(false);
+
+function runWindowUi(
+    t: TestContext,
+    name: string,
+    cpp: string,
+    macros: Readonly<Record<string, 0 | 1>> = {},
+): void {
+    const dir = resolve("artifacts", name);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(
+        join(dir, "program.hpp"),
+        cpp + headlessRealmHost({ timeoutMs: 2000 }),
+    );
+    runRmlUiFixture(t, name, { macros: { BBLITE_WORKERS: 1, ...macros } });
+}
 
 // The browser host's operations through the IR pipeline, spelled by their
 // owners.
@@ -84,6 +109,261 @@ test("creates, appends, writes attributes and class lists through the UI operati
         assert.match(cpp, pattern);
     assert.ok(manifest.features.includes("ui:rml"));
     assert.match(cpp, /#include <bblite\/pal_ui\.hpp>/);
+});
+
+test("Blob.arrayBuffer reads binary data instead of manufacturing an empty buffer", (t) => {
+    const { cpp, manifest } = compileIrSource(
+        `const bytes = new Uint8Array([0, 128, 255]);
+const blob = new Blob([bytes]);
+const output = document.createElement("div");
+blob.arrayBuffer().then(buffer => { output.textContent = String(new Uint8Array(buffer)[2]); });`,
+        { fileName: "binary-blob.ts" },
+    );
+    assert.match(cpp, /bbl::ir::blob_array_buffer\(/);
+    assert.ok(manifest.features.includes("browser:file"));
+    buildIrNative(t, "ir-browser-native/binary-blob", cpp, manifest.features, {
+        flags: HEADLESS_REALM_FLAGS,
+    });
+});
+
+test("toDataURL encodes a retained canvas and reaches image codecs only on demand", (t) => {
+    const source = `const canvas = document.createElement("canvas");
+canvas.width = 3;
+canvas.height = 2;
+canvas.getContext("2d")!.fillRect(0, 0, 3, 2);`;
+    const draw = compileIrSource(source, { fileName: "draw.ts" });
+    assert.ok(!draw.manifest.features.includes("image:canvas-encode"));
+    const { cpp, manifest } = compileIrSource(
+        `${source}
+console.log(canvas.toDataURL(), canvas.toDataURL("image/jpeg", 0.75));`,
+        { fileName: "encode.ts" },
+    );
+    assert.ok(manifest.features.includes("image:canvas-encode"));
+    assert.equal(cpp.match(/bbl::ui_canvas_to_data_url\(/g)?.length, 2);
+    buildIrNative(t, "ir-browser-native/canvas-url", cpp, manifest.features, {
+        flags: HEADLESS_REALM_FLAGS,
+    });
+});
+
+test("cloneNode copies the authored node and insertAdjacentElement places the detached clone", (t) => {
+    const { cpp, manifest } = compileIrSource(
+        `const row = document.createElement("div");
+row.appendChild(document.createElement("span"));
+const shallow = row.cloneNode() as Element;
+const deep = row.cloneNode(true) as Element;
+console.log(row.insertAdjacentElement("afterend", shallow) === null);
+document.body.appendChild(row);
+row.insertAdjacentElement("afterend", deep);`,
+        { fileName: "copy.ts" },
+    );
+    assert.match(cpp, /ui_clone_node\([^;]+, false\)/);
+    assert.match(cpp, /ui_clone_node\([^;]+, true\)/);
+    assert.match(cpp, /nullable_engine\(bbl::ui_insert_adjacent_element\(/);
+    buildIrNative(t, "ir-browser-native/copy", cpp, manifest.features, {
+        flags: HEADLESS_REALM_FLAGS,
+    });
+    runRmlUiFixture(t, "ui-clone-node");
+});
+
+test("retained markup preserves query identity and isolates replacement listeners", (t) => {
+    const { cpp } = compileIrSource(
+        `function choices(id: string, reverse: boolean) {
+    const panel = document.createElement("div");
+    panel.id = id;
+    panel.innerHTML = reverse
+        ? '<button class="choice go">Go</button><button class="choice cancel">Cancel</button>'
+        : '<button class="choice cancel">Cancel</button><button class="choice go">Go</button>';
+    document.body.appendChild(panel);
+    const all = panel.querySelectorAll(".choice");
+    const go = panel.querySelector(".go") as HTMLElement;
+    const cancel = panel.querySelector(".cancel") as HTMLElement;
+    if (all.length !== 2 || go !== all[reverse ? 0 : 1] || go !== panel.querySelector(".go"))
+        throw new Error("markup order or identity");
+    go.className = "choice cancel";
+    cancel.className = "choice go";
+    if (panel.querySelector(".go") !== cancel || panel.querySelectorAll(".go").length !== 1)
+        throw new Error("stale markup class query");
+}
+choices("forward", false);
+choices("reverse", true);
+globalThis.close();`,
+        { fileName: "choices.ts" },
+    );
+    assert.match(cpp, /ui_query_markup_first\(/);
+    assert.match(cpp, /ui_query_markup_all\(/);
+    runWindowUi(t, "ui-markup-values", cpp);
+});
+
+test("a static markup query refuses a root with two innerHTML assignments", () => {
+    assert.throws(
+        () =>
+            compileIrSource(
+                `const panel = document.createElement("div");
+panel.innerHTML = '<span class="old"></span>';
+panel.innerHTML = '<span class="new"></span>';
+panel.querySelector(".old");`,
+                { fileName: "replaced.ts" },
+            ),
+        (error: unknown) =>
+            error instanceof IrRefusal &&
+            error.message.endsWith(
+                "Retained UI markup queries require innerHTML owned directly by the queried root.",
+            ),
+    );
+});
+
+test("element dispatch delivers the constructed event synchronously, including nested dispatch", (t) => {
+    const { cpp, manifest } = compileIrSource(
+        `const parent = document.createElement("section");
+const child = document.createElement("button");
+parent.appendChild(child);
+const change = new Event("change", { bubbles: true, cancelable: true });
+const key = new KeyboardEvent("keydown", { key: "End", bubbles: true });
+const seen = new WeakSet<Event>();
+seen.add(change);
+let log = "";
+child.addEventListener("keydown", e => {
+    if (e.key === "End" && !e.isTrusted) log += "K";
+});
+child.addEventListener("change", e => {
+    log += seen.has(e) ? "C" : "L";
+    child.dispatchEvent(key);
+    e.preventDefault();
+});
+parent.addEventListener("change", e => {
+    if (e === change && e.defaultPrevented && !e.isTrusted) log += "P";
+});
+if (child.dispatchEvent(change) || !change.defaultPrevented || log !== "CKP")
+    throw new Error("Missing synchronous canceled change");
+if (!child.dispatchEvent(new Event("change")) || log !== "CKPLK")
+    throw new Error("Unexpected bubbling or cancellation");
+const pointer = new PointerEvent("pointerdown", { bubbles:true, pointerId: 7, clientX: 24 });
+child.addEventListener("pointerdown", e => {
+    if (e.pointerId === 7 && e.clientX === 24) log += "D";
+    e.stopPropagation();
+});
+parent.addEventListener("pointerdown", () => { log += "bad"; });
+child.dispatchEvent(pointer);
+child.addEventListener("wheel", e => {
+    if (e.deltaY === -12) log += "W";
+});
+child.dispatchEvent(new WheelEvent("wheel", {deltaY:-12}));
+if (log !== "CKPLKDW") throw new Error("Incorrect pointer or wheel event");
+const init = { relatedTarget: parent, detail: 3, bubbles: true,
+    get deltaMode() { throw new Error("MouseEvent read a wheel-only option"); } };
+const over = new MouseEvent("mouseover", init);
+if (over.relatedTarget !== parent || over.target !== null || over.currentTarget !== null)
+    throw new Error("Incorrect targets before dispatch");
+parent.addEventListener("mouseover", e => {
+    if (e.currentTarget === parent && e.target === child && e.relatedTarget === parent) log += "A";
+}, true);
+child.addEventListener("mouseover", e => {
+    if (e === over && e.currentTarget === child && e.detail === 3) log += "B";
+});
+child.dispatchEvent(over);
+if (log !== "CKPLKDWAB" || over.target !== child || over.currentTarget !== null)
+    throw new Error("Incorrect targets after dispatch");
+globalThis.close();`,
+        { fileName: "dispatch.ts" },
+    );
+    assert.match(cpp, /bbl::ir::dispatch_event\(/);
+    assert.ok(manifest.features.includes("platform:web-objects"));
+    assert.ok(manifest.features.includes("input:dom"));
+    runWindowUi(t, "ui-event-dispatch", cpp, {
+        BBLITE_HAS_DOM_INPUT: 1,
+        BBLITE_WEB_OBJECTS: 1,
+    });
+});
+
+test("observer callbacks see a published Window layout once per change", (t) => {
+    const { cpp } = compileIrSource(
+        `const root = document.createElement("section");
+document.body.appendChild(root);
+let resizes = 0;
+let changes = 0;
+const Observer = window.ResizeObserver;
+const first = new Observer(() => { resizes++; });
+const second = new ResizeObserver(() => { resizes++; });
+first.observe(root);
+second.observe(root);
+const mutation = new MutationObserver(() => { changes++; });
+mutation.observe(root, { attributes: true });
+root.setAttribute("title", "updated");
+setTimeout(() => {
+    if (resizes !== 2 || changes !== 1) throw new Error("observer delivery");
+    first.disconnect();
+    second.disconnect();
+    mutation.disconnect();
+    globalThis.close();
+}, 0);`,
+        { fileName: "observer.ts" },
+    );
+    const name = "observer-constructor-values";
+    const dir = resolve("artifacts", name);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, "program.hpp"), cpp);
+    emitUpstreamGenerated(dir, ["core", "backend:sdl"]);
+    runRmlUiFixture(t, name, {
+        macros: {
+            BBLITE_WORKERS: 1,
+            BBLITE_OFFSCREEN_SURFACES: 1,
+            BBLITE_HAS_DOM_INPUT: 1,
+            BBLITE_HAS_PBR_RENDERER: 0,
+            BBLITE_HAS_SDL_GPU: 1,
+            BBLITE_HAS_DAWN: 0,
+        },
+        includeDirectories: [join(dir, "upstream/include")],
+    });
+});
+
+test("computed box sizing and edges use the native style of the element", (t) => {
+    const { cpp } = compileIrSource(
+        `const item = document.createElement("div");
+const css = getComputedStyle(item);
+console.log(css.boxSizing, css.paddingTop, css.paddingBottom, css.borderTopWidth, css.borderBottomWidth, css.transform);`,
+        { fileName: "box-edges.ts" },
+    );
+    for (const [member, property] of [
+        ["boxSizing", "box-sizing"],
+        ["paddingTop", "padding-top"],
+        ["paddingBottom", "padding-bottom"],
+        ["borderTopWidth", "border-top-width"],
+        ["borderBottomWidth", "border-bottom-width"],
+        ["transform", "transform"],
+    ]) {
+        assert.ok(
+            cpp.includes(
+                `define_accessor(style, "${member}", reader("${property}")`,
+            ),
+            member,
+        );
+    }
+    runRmlUiFixture(t, "ui-computed-box-edges");
+});
+
+test("computed style reads only the requested properties and retains live getters", (t) => {
+    const { cpp, manifest } = compileIrSource(
+        `const panel = document.createElement("div");
+const style = getComputedStyle(panel);
+console.log(style.getPropertyValue("--gap"), style.backgroundColor);
+panel.style.backgroundColor = "red";
+console.log(style.backgroundColor);`,
+        { fileName: "computed-style.ts" },
+    );
+    assert.match(
+        cpp,
+        /define_accessor\(style, "backgroundColor", reader\("background-color"\)/,
+    );
+    assert.doesNotMatch(cpp, /ui_computed_style\([^;]*, "/);
+    buildIrNative(
+        t,
+        "ir-browser-native/computed-style",
+        cpp,
+        manifest.features,
+        {
+            flags: HEADLESS_REALM_FLAGS,
+        },
+    );
 });
 
 test("refuses the element operations that lower by what is known of the element", () => {
@@ -497,10 +777,11 @@ test("reads an element's layout extents, a created canvas's client box its UI re
     const { cpp } = compileIrSource(
         engineProgram(`    const panel = document.createElement("div");
     const pad = document.createElement("canvas");
-    console.log(panel.offsetWidth, panel.clientHeight, pad.clientWidth);`),
+    console.log(panel.offsetWidth, panel.clientHeight, pad.clientWidth, panel.getBoundingClientRect().width);`),
         { fileName: "dom-layout-extents.ts" },
     );
     for (const pattern of [
+        /make_dom_rect\(box.left, box.top, box.bounding_width, box.bounding_height\)/,
         /std::round\(bbl::ui_get_client_rect\([^;]*panel[^;]*\)\.unzoomed\(\)\.offset_width\)/,
         /std::round\(bbl::ui_get_client_rect\([^;]*panel[^;]*\)\.unzoomed\(\)\.height\)/,
         /std::round\(bbl::ui_get_client_rect\([^;]*pad[^;]*\)\.unzoomed\(\)\.width\)/,
@@ -557,6 +838,100 @@ test("writes an element's text and the string attributes it reflects through the
         /bbl::ui_set_declared_attribute\(\w+, \w+image, \{"img", "input", "area"\}, "alt", "alt", [^;]*\);/,
     ])
         assert.match(cpp, pattern);
+});
+
+test("a boxed stylesheet stays live across suspension", (t) => {
+    const { cpp, manifest } = compileIrSource(
+        `async function install(css: string, refresh: boolean) {
+    let sheet = document.getElementById("sheet") as HTMLStyleElement | null;
+    if (!sheet) {
+        sheet = document.createElement("style");
+        sheet.textContent = css;
+    }
+    await Promise.resolve();
+    if (refresh) sheet.innerText = css;
+}
+install(".a{color:red}", true);
+install(".b{color:blue}", false);`,
+        { fileName: "async-styles.ts" },
+    );
+    assert.equal(cpp.match(/bbl::ui_set_text\(/g)?.length, 1);
+    assert.match(
+        cpp,
+        /\[\]\(const bbl::ir::Value& bbl_target,.*unbox_engine<bbl::UiElementHandle>\(bbl_target,/,
+    );
+    assert.match(
+        cpp,
+        /bbl_sheet_0\(\w+_sheet, \w+_css\);[\s\S]*co_await[\s\S]*bbl_sheet_0\(\w+_sheet, \w+_css\);/,
+    );
+    buildIrNative(t, "ir-browser-native/async-styles", cpp, manifest.features, {
+        flags: HEADLESS_REALM_FLAGS,
+    });
+});
+
+test("dynamic stylesheet writes share code, not targets or applications", (t) => {
+    const source = `let calls = 0;
+function choose() { return ++calls === 1; }
+function apply(css: string, side: boolean) {
+    const first = document.createElement("style");
+    const second = document.createElement("style");
+    if (side) {
+        first.textContent = css;
+    } else {
+        second.textContent = css;
+    }
+    first.textContent = choose() ? ".a{color:red}.c{color:green}" : ".b{color:blue}";
+}
+apply(".a{color:red}.c{color:green}", true);
+apply(".b{color:blue}", false);
+apply(String(calls), true);
+console.log(calls);
+globalThis.close();`;
+    const { cpp } = compileIrSource(source, { fileName: "styles.ts" });
+    assert.equal(cpp.match(/bbl::ui_clear_style_rules\(/g)?.length, 2);
+    assert.equal(cpp.match(/bbl::ui_add_class_style\(/g)?.length, 3);
+    assert.equal(cpp.match(/bbl::ui_set_text\(/g)?.length, 1);
+    return t.test(
+        "applies every rule in order at each write",
+        { skip: !native },
+        () => {
+            const host =
+                headlessRealmHost({ timeoutMs: 2000 }) +
+                `
+namespace bbl {
+UiElementHandle ui_create_element(Engine&, std::string_view) {
+    static std::uint32_t id = 0;
+    return {++id, 1};
+}
+void ui_clear_style_rules(Engine&, UiElementHandle h) { std::cout << h.value << ":"; }
+void ui_add_class_style(Engine&, UiElementHandle h, std::string name, std::string) {
+    std::cout << h.value << name;
+}
+void ui_set_text(Engine&, UiElementHandle h, std::string text) {
+    std::cout << h.value << text << "\\n";
+}
+}
+`;
+            const output = runGeneratedProgram(
+                native!,
+                "ir-browser/styles",
+                cpp + host,
+                {
+                    flags: ["/DBBLITE_WORKERS=1", ...OBSERVE_CONSOLE_FLAGS],
+                    timeoutMs: 5000,
+                },
+            );
+            assert.deepEqual(output.trim().split(/\r?\n/), [
+                "1:1a1c1.a{color:red}.c{color:green}",
+                "1:1a1c1.a{color:red}.c{color:green}",
+                "4:4b4.b{color:blue}",
+                "3:3b3.b{color:blue}",
+                "52", // Unrecognized text still reaches the setter, with no rule changes.
+                "5:5b5.b{color:blue}",
+                "3",
+            ]);
+        },
+    );
 });
 
 test("lowers a created <style> element's sheet and an element's click listener", () => {
@@ -803,6 +1178,25 @@ test("writes a known style attribute", () => {
     assert.match(cpp, /bbl::ui_set_attribute\(.*"style", ".*left:10px/);
 });
 
+test("passes font shorthands intact to the same parser as live declarations", () => {
+    const { cpp } = compileIrSource(
+        engineProgram(`    const sheet = document.createElement("style");
+    sheet.textContent = ".key{font:700 10.5px/1.2 var(--face);}";
+    const item = document.createElement("div");
+    item.setAttribute("style", "font:italic 11px/1.5 monospace;");
+    document.body.appendChild(item);`),
+        { fileName: "font-shorthand.ts" },
+    );
+    assert.match(
+        cpp,
+        /ui_add_class_style\(.*font:700 10\.5px\/1\.2 var\(--face\)/,
+    );
+    assert.match(
+        cpp,
+        /ui_set_attribute\(.*"style", "font:italic 11px\/1\.5 monospace/,
+    );
+});
+
 test("stores a value's ToString to an element's DOMString property", () => {
     const { cpp } = compileIrSource(
         engineProgram(`    const label = document.createElement("span");
@@ -1016,6 +1410,262 @@ test("removes a node, or a parent's child", () => {
     assert.match(cpp, /bbl::ui_remove\(\w+, \w+item\)/);
 });
 
+test("split programs include browser operation headers only in their consumers", (t) => {
+    const directory = resolve("artifacts/ir-browser");
+    mkdirSync(directory, { recursive: true });
+    const root = mkdtempSync(join(directory, "unit-headers-"));
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+    writeFileSync(
+        join(root, "store.ts"),
+        'export function openStore() { indexedDB.open("records"); }',
+    );
+    writeFileSync(
+        join(root, "paint.ts"),
+        `export function paint(ctx: OffscreenCanvasRenderingContext2D) {
+    ctx.fillStyle = "#ff8800";
+    ctx.fillRect(0, 0, 1, 1);
+    return ctx.getImageData(0, 0, 1, 1).data[0];
+}`,
+    );
+    writeFileSync(
+        join(root, "files.ts"),
+        `export function files() {
+    const input = document.createElement("input");
+    input.type = "file";
+    console.log(input.files!.length);
+}`,
+    );
+    writeFileSync(
+        join(root, "streams.ts"),
+        `export function streams(blob: Blob) {
+    const stream = blob.stream().pipeThrough(new DecompressionStream("gzip"));
+    console.log(stream.locked);
+}`,
+    );
+    const { cppFiles, cpp } = compileIrSource(
+        `import { openStore } from "./store";
+import { paint } from "./paint";
+import { files } from "./files";
+import { streams } from "./streams";
+openStore();
+files();
+const blob = new Blob(["data"]);
+URL.revokeObjectURL(URL.createObjectURL(blob));
+streams(blob);
+console.log(paint(new OffscreenCanvas(2, 2).getContext("2d")!));`,
+        { fileName: join(root, "main.ts") },
+    );
+    const owners = (name: string): string[] =>
+        [...cppFiles]
+            .filter(([, text]) =>
+                text.includes(`#include <bblite/${name}.hpp>`),
+            )
+            .map(([path]) => path)
+            .sort();
+    assert.deepEqual(owners("js_indexed_db"), []);
+    assert.deepEqual(owners("ir_indexed_db"), ["sources/store.cpp"]);
+    assert.deepEqual(owners("ir_canvas"), ["main.cpp", "sources/paint.cpp"]);
+    assert.deepEqual(owners("ir_web_files"), ["main.cpp", "sources/files.cpp"]);
+    assert.deepEqual(owners("ir_web_compression"), ["sources/streams.cpp"]);
+    assert.match(cpp, /#include <bblite\/ir_canvas\.hpp>/);
+    assert.match(cpp, /#include <bblite\/ir_indexed_db\.hpp>/);
+});
+
+test("opening a database alone reaches the storage service and its application realm", () => {
+    const { cpp, manifest } = compileIrSource('indexedDB.open("records");', {
+        fileName: "open.ts",
+    });
+    assert.ok(manifest.features.includes("storage:indexeddb"));
+    assert.match(cpp, /#include <bblite\/ir_indexed_db\.hpp>/);
+    const plain = compileIrSource("console.log(42);", { fileName: "plain.ts" });
+    assert.ok(!plain.manifest.features.includes("storage:indexeddb"));
+    assert.doesNotMatch(plain.cpp, /ir_indexed_db/);
+});
+
+test("MessageChannel delivers a transferred buffer on the realm loop without a worker module", (t) => {
+    const { cpp, manifest } = compileIrSource(
+        `const channel = new MessageChannel();
+const bytes = new Uint8Array([5, 4, 3]);
+channel.port1.onmessage = (event: MessageEvent<{bytes: Uint8Array; view: DataView}>) => {
+    const value = event.data;
+    console.log(value === event.data, value.bytes.buffer === value.view.buffer, value.view.getUint8(0));
+    channel.port1.close();
+    channel.port2.close();
+    globalThis.close();
+};
+channel.port2.postMessage({bytes, view: new DataView(bytes.buffer, 1, 2)}, [bytes.buffer]);
+console.log(bytes.byteLength);`,
+        { fileName: "channel.ts" },
+    );
+    assert.ok(manifest.features.includes("platform:workers"));
+    assert.match(cpp, /#include <bblite\/ir_worker.hpp>/);
+    assert.match(cpp, /run_window_application/);
+    const unused = compileIrSource(
+        "function unused() { return new MessageChannel(); } console.log(1);",
+        { fileName: "unused-channel.ts" },
+    );
+    assert.doesNotMatch(unused.cpp, /ir_worker.hpp|run_window_application/);
+    return t.test(
+        "the sender detaches before the message task",
+        { skip: !native },
+        () => {
+            runGeneratedProgram(
+                native!,
+                "ir-browser/channel",
+                cpp + headlessRealmHost({ timeoutMs: 2000 }),
+                {
+                    flags: [
+                        ...irRuntimeMacroFlags(manifest.features),
+                        "/DBBLITE_WORKERS=1",
+                        ...OBSERVE_CONSOLE_FLAGS,
+                    ],
+                    timeoutMs: 5000,
+                    expectedOutput: "0\ntrue true 4\n",
+                },
+            );
+        },
+    );
+});
+
+test("an object store cursor keeps its primary key and finishes before the transaction", (t) => {
+    const { cpp, manifest } = compileIrSource(
+        `const open = indexedDB.open("records", 2);
+open.onupgradeneeded = () => {
+    const db = open.result;
+    if (!db.objectStoreNames.contains("items")) db.createObjectStore("items");
+    console.log("upgrade");
+};
+open.onsuccess = () => {
+    const db = open.result;
+    const tx = db.transaction("items", "readwrite");
+    const store = tx.objectStore("items");
+    const read = store.get("a");
+    read.onsuccess = () => {
+        const saved = read.result as {label: string; data: Blob; again: Blob; view: DataView; bytes: Uint8Array} | undefined;
+        if (!saved) {
+            const bytes = new Uint8Array([0,255,42]);
+            const view = new DataView(bytes.buffer, 1, 2);
+            const data = new Blob([bytes], {type:"application/octet-stream"});
+            const record = {label: "first", data, again: data, view, bytes};
+            store.put(record, "a");
+            bytes[1] = 0;
+            record.label = "changed";
+            store.put({label: "second"}, 3);
+            return;
+        }
+        console.log(saved.label, saved.data.type, saved.data.size);
+        console.log(saved.data === saved.again, saved.bytes.buffer === saved.view.buffer, saved.view.getUint8(0));
+        void saved.data.arrayBuffer().then(buffer => console.log(new Uint8Array(buffer)[1]));
+        const request = store.openCursor();
+        request.onsuccess = () => {
+            const cursor = request.result;
+            if (!cursor) { console.log("end"); return; }
+            console.log(cursor.key, cursor.primaryKey, cursor.value.label);
+            store.delete(cursor.primaryKey);
+            cursor.continue();
+        };
+    };
+    tx.oncomplete = () => {
+        console.log("complete");
+        db.close();
+        const older = indexedDB.open("records", 1);
+        older.onerror = () => { console.log(older.error?.name); globalThis.close(); };
+    };
+};`,
+        { fileName: "cursor.ts" },
+    );
+    assert.match(cpp, /bbl::ir::idb_cursor_continue/);
+    assert.ok(manifest.features.includes("storage:indexeddb"));
+    const tools = optionalNativeFixtureTools();
+    return t.test(
+        "persists cloned records and Blobs across processes",
+        { skip: !tools },
+        () => {
+            const directory = resolve("artifacts/ir-browser/cursor");
+            mkdirSync(directory, { recursive: true });
+            const source = join(directory, "check.cpp");
+            const executable = join(directory, "check.exe");
+            writeFileSync(
+                source,
+                cpp +
+                    headlessRealmHost({ timeoutMs: 5000 }) +
+                    '\nconst char* bbl::pal::bblite_build_stamp() { return "cursor"; }\n',
+            );
+            runNativeFixtureCompiler(tools!, [
+                ...OBSERVE_CONSOLE_FLAGS,
+                ...irRuntimeMacroFlags(manifest.features),
+                "/DBBLITE_WORKERS=1",
+                source,
+                "native/src/js_gc.cpp",
+                "native/src/pal_indexed_db.cpp",
+                "native/src/pal.cpp",
+                `/Fo:${directory}/`,
+                `/Fe:${executable}`,
+                join(nativeFixtureVcpkgRoot, "lib/sqlite3.lib"),
+                join(nativeFixtureVcpkgRoot, "lib/SDL3.lib"),
+            ]);
+            const root = mkdtempSync(join(directory, "storage-"));
+            const run = () =>
+                runFixtureExecutable(executable, {
+                    timeoutMs: 15000,
+                    env: {
+                        ...tools!.environment,
+                        BBLITE_LOCAL_STORAGE_ROOT: root,
+                        PATH: `${join(nativeFixtureVcpkgRoot, "bin")};${tools!.environment.PATH ?? ""}`,
+                    },
+                }).replaceAll("\r\n", "\n");
+            try {
+                assert.equal(run(), "upgrade\ncomplete\nVersionError\n");
+                assert.equal(
+                    run(),
+                    "first application/octet-stream 3\ntrue true 255\n255\n3 3 second\na a first\nend\ncomplete\nVersionError\n",
+                );
+                assert.equal(run(), "complete\nVersionError\n");
+            } finally {
+                rmSync(root, { recursive: true, force: true });
+            }
+        },
+    );
+});
+
+test("an SVG client point maps through the inverse screen matrix without changing the source", (t) => {
+    const { cpp } = compileIrSource(
+        `const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+const m = svg.getScreenCTM()!;
+const p = svg.createSVGPoint();
+p.x = 22;
+p.y = 34;
+const user = p.matrixTransform(m.inverse());
+const back = user.matrixTransform(m);
+console.log(user.x, user.y, user === p, back.x, back.y, p.x, p.y, user.w);
+globalThis.close();`,
+        { fileName: "svg-points.ts" },
+    );
+    assert.match(cpp, /bbl::ui_svg_screen_ctm/);
+    return t.test("runs natively", { skip: !native }, () => {
+        const host =
+            headlessRealmHost({ timeoutMs: 2000 }) +
+            `
+namespace bbl {
+UiElementHandle ui_create_svg_element(Engine&, std::string_view) { return {1, 1}; }
+js::Nullable<js::DomMatrixHandle> ui_svg_screen_ctm(Engine&, UiElementHandle) {
+    return js::make_ref<js::DomMatrix>(js::DomMatrix{0, 2, -2, 0, 30, 20});
+}
+}
+`;
+        const output = runGeneratedProgram(
+            native!,
+            "ir-browser/svg-point",
+            cpp + host,
+            {
+                flags: ["/DBBLITE_WORKERS=1", ...OBSERVE_CONSOLE_FLAGS],
+                timeoutMs: 5000,
+            },
+        );
+        assert.equal(output.trim(), "7 4 false 22 34 22 34 1");
+    });
+});
+
 test("the window's timers are the IR's timers", (t) => {
     const { cpp } = compileIrSource(
         `const cancelled = window.setTimeout(() => console.log("cancelled"), 0);
@@ -1211,6 +1861,24 @@ test("runs an engine program's window timers on the engine's queues, as its glob
     assert.doesNotMatch(cpp, /bbl::ir::set_timer/);
 });
 
+test("a dynamic image source reaches Blob decoders, an object URL alone does not", () => {
+    const source = `
+const image = document.createElement("img");
+const url = URL.createObjectURL(new Blob(["bytes"]));
+`;
+    const codecs = (body: string) => {
+        const { manifest } = compileIrSource(source + body, {
+            fileName: "object-image.ts",
+        });
+        return reachedImageCodecs(".", [], manifest.features);
+    };
+    assert.deepEqual(
+        codecs("image.src = url; document.body.appendChild(image);"),
+        ["png", "jpeg", "webp"],
+    );
+    assert.deepEqual(codecs("console.log(url); URL.revokeObjectURL(url);"), []);
+});
+
 test("registers image load/error listeners and reads natural dimensions and canvas image data", () => {
     const { cpp } = compileIrSource(
         engineProgram(`    const img = document.createElement("img");
@@ -1276,6 +1944,19 @@ test("Node.prototype.contains and HTMLElement focus/blur tolerate boxed DOM targ
     assert.match(cpp, /bbl::ui_contains\(/);
     assert.match(cpp, /bbl::ui_focus\(/);
     assert.match(cpp, /bbl::ui_blur\(/);
+});
+
+test("retains transform hints in projected image rules", () => {
+    const { cpp } = compileIrSource(
+        engineProgram(`    const style = document.createElement("style");
+    style.textContent = ".badge { image-rendering: pixelated; will-change: opacity, transform; }";
+    document.head.appendChild(style);`),
+        { fileName: "image-layers.ts" },
+    );
+    assert.match(
+        cpp,
+        /ui_add_class_style\([^;]*"badge", "image-rendering:pixelated;will-change:opacity, transform;"/,
+    );
 });
 
 test("lowers CSS mask properties in retained stylesheets", () => {
@@ -1371,6 +2052,54 @@ document.head.appendChild(style);
         /A <style> element's text is a sheet generation knows here/,
     );
 });
+
+test(
+    "a retained capture listener record observes later keyboard cancellation",
+    { skip: !native },
+    () => {
+        const convert = eventRecordCpp(
+            "keyboard",
+            {
+                members: ["defaultPrevented", "currentTarget"],
+                methods: [],
+                methodCalls: new Set(),
+                async: false,
+                touchMembers: [],
+            },
+            "listener",
+            (message) => assert.fail(message),
+        );
+        runGeneratedProgram(
+            native!,
+            "ir-browser/retained-event",
+            `
+#include <bblite/runtime.hpp>
+#include <bblite/ir_runtime.hpp>
+#include <bblite/pal_dom_events.hpp>
+
+int main() {
+    const bbl::js::RealmScope realm;
+    bbl::Engine engine;
+    bbl::ir::PropertyCache canceled, target;
+    bbl::ir::Value retained;
+    const auto prevented = [&] { return bbl::ir::truthy(bbl::ir::get(retained, "defaultPrevented", canceled)); };
+    const auto active = [&] { return bbl::ir::truthy(bbl::ir::get(retained, "currentTarget", target)); };
+    const auto window = bbl::DomEventTarget::window();
+    bbl::DomEventListeners<bbl::PlatformKeyboardEvent> listeners;
+    listeners.add(window, "keydown", 1, [&](const auto& event) {
+        retained = ${convert}(event);
+        std::printf("%d %d;", prevented(), active());
+    }, true);
+    listeners.add(window, "keydown", 2, [](const auto& event) { event.prevent_default(); });
+    listeners.dispatch(bbl::dom_event(bbl::PlatformKeyboardEvent{}, "keydown", {window}),
+                       [](auto& callback, const auto& event) { callback(event); }, &engine);
+    std::printf("%d %d", prevented(), active());
+}
+`,
+            { expectedOutput: "0 1;1 0" },
+        );
+    },
+);
 
 test("passed-on DOM pointer listeners receive timeStamp, isTrusted and pointer record fields", () => {
     const { cpp } = compileIrSource(

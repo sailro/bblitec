@@ -70,11 +70,16 @@ export function windowViewportSizeCpp(
         : canvasSizeCpp(engine, { axis, client: false });
 }
 
+/** An OffscreenCanvas's live size, including zero on the detached sender. */
+export function offscreenCanvasSizeCpp(canvas: string, axis: string): string {
+    return `static_cast<double>(${canvas}->${axis}())`;
+}
+
 /** An OffscreenCanvas's `width` or `height` store. */
 export function offscreenCanvasSizeStoreCpp(
     canvas: string,
     axis: string,
     value: string,
 ): string {
-    return `${canvas}->set_${axis}(${value})`;
+    return `bbl::ir::set_offscreen_dimension(${canvas}, ${axis === "width"}, ${value})`;
 }

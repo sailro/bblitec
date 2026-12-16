@@ -41,9 +41,9 @@ function encodedImageCodec(bytes: Buffer | undefined): string | undefined {
 
 /**
  * The image codecs a program links: those its packaged assets reach, WebP
- * for a run-time `createImageBitmap` decode (`image:runtime-decode`), whose
- * bytes generation cannot see, PNG and JPEG for a canvas encode
- * (`image:canvas-encode`), and those of the images a packaged zip
+ * for run-time image bytes (`image:runtime-decode`), PNG and JPEG for a
+ * Blob decode (`browser:image-bitmap`) or canvas encode (`image:canvas-encode`),
+ * and those of the images a packaged zip
  * archive holds where a loader decodes bytes the program holds
  * (`image:packaged-bytes`).
  */
@@ -54,7 +54,10 @@ export function reachedImageCodecs(
 ): string[] {
     const reached = new Set<string>();
     if (features.includes("image:runtime-decode")) reached.add("webp");
-    if (features.includes("image:canvas-encode")) {
+    if (
+        features.includes("image:canvas-encode") ||
+        features.includes("browser:image-bitmap")
+    ) {
         reached.add("png");
         reached.add("jpeg");
     }

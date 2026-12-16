@@ -238,6 +238,11 @@ export interface EngineOperand {
     readonly cpp: string;
     readonly expression: IrExpression;
     readonly handle?: EngineObjectKind;
+    /** Apply a shared stylesheet dispatcher to this local at the store site. */
+    readonly applyStyleSheet?: (
+        body: (element: string) => string,
+        css: string,
+    ) => string | undefined;
     /** An object literal operand's field, spelled when asked. */
     readonly field?: (name: string) => EngineOperand | undefined;
     /**
@@ -365,6 +370,8 @@ export interface EngineOperand {
  */
 export interface EngineSpelled {
     readonly cpp: string;
+    /** Header required by this expression, not by the shared declarations. */
+    readonly bodyHeader?: string;
     readonly handle?: EngineObjectKind;
     readonly value?: true;
     /** The JavaScript primitive a native field read yields, which emission converts to the held form. */

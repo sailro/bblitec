@@ -4,6 +4,8 @@
  * Node, and the generated C++ must print the same.
  */
 import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { join, resolve } from "node:path";
 import test, { type TestContext } from "node:test";
 import { format } from "node:util";
 import { runInNewContext } from "node:vm";
@@ -49,6 +51,7 @@ function nodeStart(source: string): {
                     (...values: unknown[]) => lines.push(format(...values)),
                 ]),
             ),
+            structuredClone,
             exports: {},
         });
     } catch (error) {
@@ -140,6 +143,124 @@ async function expectNodeOutput(
     );
 }
 
+test("a body edit leaves other modules and shared declarations byte-identical", async (t) => {
+    const directory = resolve("artifacts/ir-emit");
+    mkdirSync(directory, { recursive: true });
+    const root = mkdtempSync(join(directory, "body-edit-"));
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+    const moduleSource = (name: string, change = "") => `
+export function ${name}(values: number[], x: number, item: { bonus: number }) {
+    ${change}
+    for (const n of values) { if (n === x) break; x += n; }
+    const add = (n: number) => x + n;
+    return add(item.bonus);
+}`;
+    writeFileSync(join(root, "second.ts"), moduleSource("second"));
+    const compile = (change: string) => {
+        writeFileSync(join(root, "first.ts"), moduleSource("first", change));
+        return compileIrSource(
+            `
+import { first } from "./first";
+import { second } from "./second";
+const item: { bonus: number; other?: number } = { bonus: 3, other: 7 };
+delete item.other;
+console.log(first([1, 2], 1, item), second([1, 2], 1, item));
+`,
+            { fileName: join(root, "main.ts") },
+        );
+    };
+    const { cppFiles, cpp } = compile("");
+    const caches = [
+        ...cpp.matchAll(/thread_local bbl::ir::PropertyCache (cache_\w+);/g),
+    ].map((m) => m[1]!);
+    assert.ok(caches.length >= 2);
+    assert.equal(new Set(caches).size, caches.length);
+    for (const name of caches) assert.ok(cpp.includes(`${name} = {};`));
+    assert.ok(cppFiles.has("sources/second.cpp"));
+    for (const change of [
+        "console.log(item.bonus);",
+        "while (x < 0) x++;",
+        "console.log(x++, x++);",
+        "const term = x * x; x += term;",
+    ]) {
+        const next = compile(change).cppFiles;
+        assert.deepEqual([...next.keys()], [...cppFiles.keys()]);
+        assert.deepEqual(
+            [...next.keys()].filter(
+                (file) => next.get(file) !== cppFiles.get(file),
+            ),
+            ["sources/first.cpp"],
+            change,
+        );
+    }
+    assert.deepEqual(compile("").cppFiles, cppFiles);
+    await t.test("standalone captures and caches", { skip: !native }, () => {
+        runGeneratedProgram(native!, "ir-emit/body-edit", cpp, {
+            expectedOutput: "4 4\n",
+            flags: OBSERVE_CONSOLE_FLAGS,
+        });
+    });
+});
+
+test("a shared selector re-reads live parameters, short circuits and keeps exceptions", (t) => {
+    const chain = (same = false) =>
+        Array.from(
+            { length: 18 },
+            (_, i) => `o.key === ${i} ? ${same ? 40 : i + 1} : `,
+        ).join("") + (same ? "40" : "-1");
+    const source = `
+let reads = 0;
+class Counter {
+    current = 0;
+    get key(): number {
+        ++reads;
+        if (this.current < 0) throw new Error("read");
+        return this.current;
+    }
+}
+function select(o: Counter) {
+    console.log(${chain()}, reads);
+    o.current = 7;
+    console.log(${chain(true)}, reads);
+    o.current = 16;
+    console.log(${chain()}, reads);
+    o.current = -1;
+    try { console.log(${chain(true)}); } catch { console.log("failed", reads); }
+}
+select(new Counter());
+`;
+    const { cpp } = compileIrSource(source, { fileName: "selector.ts" });
+    assert.equal(cpp.match(/const auto bbl_select_\d+ =/g)?.length, 1);
+    assert.equal(cpp.match(/bbl_select_\d+\(\)/g)?.length, 4);
+    return expectNodeOutput(t, "live-selector", cpp, source);
+});
+
+test("selector caches keep distinct property keys, local scope and mutations", (t) => {
+    const chain = (obj: string) =>
+        Array.from(
+            { length: 17 },
+            (_, i) => `${obj}.x === ${i} && ${obj}.y === 2 ? ${i} : `,
+        ).join("") + "-1";
+    const source = `
+interface Pair { x: number; y: number; }
+function choose(o: Pair) {
+    console.log(${chain("o")});
+    o.x = 11;
+    console.log(${chain("o")});
+    { const other = {x: 7, y: 2}; console.log(${chain("other")}); }
+}
+const a = {x:3, y:2};
+const b = {id: 5, y:3, x:1};
+choose(a);
+choose(b);
+console.log(a, b);`;
+    const { cpp } = compileIrSource(source, { fileName: "selector-pairs.ts" });
+    assert.equal(cpp.match(/const auto bbl_select_\d+ =/g)?.length, 1);
+    assert.equal(cpp.match(/bbl_select_\d+\(\)/g)?.length, 2);
+    assert.equal(cpp.match(/auto& bbl_read_\d+ = cache_/g)?.length, 2);
+    return expectNodeOutput(t, "selector-pairs", cpp, source);
+});
+
 test("records of two layouts are read through one view", (t) => {
     const source = `
 interface Named { name: string }
@@ -176,6 +297,87 @@ console.log(words, words.length, \`\${words[0]}\${sum}!\`);
 `;
     const { cpp } = compileIrSource(source, { fileName: "arrays.ts" });
     return expectNodeOutput(t, "arrays", cpp, source);
+});
+
+test("named array properties survive growth but do not change length", (t) => {
+    const source = `
+const values: number[] = [];
+const alias = values;
+values[NaN] = 4;
+values[-1] = 3;
+values[1.5] = 2;
+values[4294967295] = 6;
+values[1] = 5;
+console.log(values.length, Object.keys(alias).join(), JSON.stringify(values));
+console.log(alias[NaN], alias[-1] * 2, values[1.5], values[4294967295]);
+console.log(Object.hasOwn(values, NaN), NaN in alias, Object.entries(values).join());
+const copied = Object.assign({}, values);
+console.log(Object.keys(copied).join(), Object.values(copied).join());
+for (const key in values) {
+    console.log(key);
+    delete alias[-1];
+}
+alias.length = 0;
+console.log(values.length, Object.keys(values).join(), values[-1]);
+Object.freeze(values);
+try {
+    values[NaN] = 8;
+} catch {
+    console.log("write");
+}
+try {
+    delete alias[1.5];
+} catch {
+    console.log("delete");
+}
+console.log(values[NaN], alias[1.5], Object.isFrozen(values));
+`;
+    const { cpp } = compileIrSource(source, {
+        fileName: "array-properties.ts",
+    });
+    return expectNodeOutput(t, "array-properties", cpp, source);
+});
+
+test("function returns track later unchecked writes to captured locals", (t) => {
+    const source = `
+function sample(values: Float32Array, i: number) {
+    let current = 2;
+    function read() { return current; }
+    function forward() { return read(); }
+    const before = forward();
+    current = values[i];
+    const after = forward();
+    console.log(before, after, typeof after, read() ?? 4);
+}
+const values = new Float32Array([3, 5]);
+for (const i of [0, 1, 2, -1, 0.5, NaN]) sample(values, i);
+`;
+    const { cpp } = compileIrSource(source, {
+        fileName: "captured-return.ts",
+    });
+    return expectNodeOutput(t, "captured-return", cpp, source);
+});
+
+test("mutually recursive returns keep unchecked values regardless of call order", (t) => {
+    const source = `
+function sample(values: Float32Array, i: number) {
+    let current = 2;
+    function left(n: number): number {
+        if (n > 0) return right(n - 1);
+        return current;
+    }
+    function right(n: number): number { return left(n); }
+    const before = left(1);
+    current = values[i];
+    console.log(before, left(1), right(1), right(1) ?? 7);
+}
+const values = new Float32Array([3, 5]);
+for (const i of [0, 1, 2, -1, 0.5, NaN]) sample(values, i);
+`;
+    const { cpp } = compileIrSource(source, {
+        fileName: "recursive-return.ts",
+    });
+    return expectNodeOutput(t, "recursive-return", cpp, source);
 });
 
 test("closures share captured locals", (t) => {
@@ -555,6 +757,19 @@ console.log(pipeline.finish());
     return expectNodeOutput(t, "optional-natives", cpp, source);
 });
 
+test("a forwarded undefined struct selects the parameter default but null does not", (t) => {
+    const source = `
+interface Config { limit?: number }
+function read(c: Config = { limit: 42 }) { return c.limit ?? -1; }
+function send(c?: Config) { return read(c); }
+function nullable(c: Config | null = { limit: 8 }) { return c === null ? -3 : c.limit; }
+console.log(send(), send({limit: 0}), nullable(null), nullable());
+`;
+    const { cpp } = compileIrSource(source, { fileName: "forward-default.ts" });
+    assert.match(cpp, /std::optional<bbl::js::Ref<native_\d+>>/);
+    return expectNodeOutput(t, "forward-default", cpp, source);
+});
+
 test("holds literals of different keys in one native struct, a field absent where a literal lacks it, as Node does", (t) => {
     const source = `
 interface Special {
@@ -652,6 +867,53 @@ for (const pair of pairs) {
     assert.match(cpp, /std::optional<bool> f3_3\{\};/);
     assert.doesNotMatch(cpp, /make_array/);
     return expectNodeOutput(t, "tuples", cpp, source);
+});
+
+test("engine folding keeps record fields live across nested early returns", (t) => {
+    const source = `interface Pair { x: number; y: number }
+function pair(k: number): Pair {
+    if (k === 1) return { x: 1, y: 0 };
+    switch (k) {
+        case 2: return { x: 0, y: 1 };
+    }
+    return { x: 0, y: 0 };
+}
+function classify(k: number) {
+    const p = pair(k);
+    const n = (p.x > 0 ? 1 : 0) + (p.y > 0 ? 1 : 0);
+    if (n !== 1) return 0;
+    return 7;
+}
+for (const k of [1, 2, 0]) console.log(classify(k));`;
+    // Reach engine branch pruning without requiring a window or GPU.
+    const { cpp, manifest } = compileIrSource(
+        `import { lengthVec3 } from "babylon-lite";
+lengthVec3({ x: 0, y: 0, z: 0 });
+${source}`,
+        { fileName: "early-returns.ts" },
+    );
+    assert.match(cpp, /if \(!\(\w+_n == 1\.0\)\)/);
+    return expectNodeOutput(t, "early-returns", cpp, source, {
+        flags: irRuntimeMacroFlags(manifest.features),
+    });
+});
+
+test("Object.assign keeps shared fields and callable targets live, as Node does", (t) => {
+    const source = `
+const first = { n: 1 };
+const last = { n: 2 };
+const target = { child: first };
+const result = Object.assign(target, { child: last });
+result.child.n += 3;
+console.log(result === target, first.n, last.n, target.child.n);
+const fn = Object.assign((x: number) => x + result.child.n, { child: last });
+fn.child.n++;
+console.log(fn(4), fn.child === last, target.child.n);
+`;
+    const { cpp } = compileIrSource(source, {
+        fileName: "assign-references.ts",
+    });
+    return expectNodeOutput(t, "assign-references", cpp, source);
 });
 
 test("spreads native arrays into array literals and pushes, as Node does", (t) => {
@@ -852,6 +1114,29 @@ console.log(listed.join("|"), mixed.length, typeof mixed[0]);
     return expectNodeOutput(t, "native-sets", cpp, source);
 });
 
+test("a Map keeps record and array key identity across calls, as Node does", (t) => {
+    const source = `
+interface Item { id: number }
+const items = new Map<Item, number>();
+function store(item: Item) { items.set(item, 5); }
+function inspect(item: Item) {
+    console.log(items.has(item), items.get(item), items.delete(item), items.has(item));
+}
+const key = { id: 1 };
+store(key);
+inspect({ id: 1 });
+key.id++;
+inspect(key);
+const arrays = new Map<number[], number>();
+const list = [1];
+arrays.set(list, 8);
+list.push(2);
+console.log(arrays.get([1, 2]), arrays.get(list), arrays.delete(list));
+`;
+    const { cpp } = compileIrSource(source, { fileName: "object-keys.ts" });
+    return expectNodeOutput(t, "object-keys", cpp, source);
+});
+
 test("iterates a native map's entries as key and value copies, and its keys and values, live, as Node does", (t) => {
     const source = `
 interface Batch { readonly name: string; count: number }
@@ -974,6 +1259,25 @@ console.log(counts.light, counts.door, first.speed);
     assert.match(cpp, /bbl::js::Dictionary<std::string, std::string>/);
     assert.match(cpp, /bbl::js::Dictionary<std::string, double>/);
     return expectNodeOutput(t, "native-dictionaries", cpp, source);
+});
+
+test("in distinguishes absent keys from stored undefined across merged literal layouts", (t) => {
+    const source = `
+const entries = { a: { text: "ready" }, b: { code: 2 } } as const;
+function label(key: keyof typeof entries): string | null {
+    const row = entries[key];
+    return "text" in row ? row.text : null;
+}
+console.log(label("a"), label("b"));
+const slots: { name?: string | undefined }[] = [{}];
+console.log("name" in slots[0]!);
+slots[0]!.name = undefined;
+console.log("name" in slots[0]!);
+`;
+    const { cpp } = compileIrSource(source, {
+        fileName: "literal-presence.ts",
+    });
+    return expectNodeOutput(t, "literal-presence", cpp, source);
 });
 
 test("holds a property its type declares, which a store adds after the literal is made, in the literal's struct, as Node does", async (t) => {
@@ -1127,6 +1431,357 @@ void new Counter().bump();
     return expectNodeOutput(t, "async-receiver", cpp, source, {
         settled: true,
     });
+});
+
+test("typed arrays distinguish canonical numeric names from ordinary properties", (t) => {
+    const source = `
+"use strict";
+const data = new Uint8Array([5, 6]);
+const obj = data as Uint8Array & Record<string, number>;
+const names = ["01", "1.0", "1e0", "undefined", "3", "-0", "0", "1", "1.5",
+    "-1", "NaN", "Infinity", "-Infinity", "1e+21", "1e-7", "4294967295", "9007199254740991"];
+for (const key of names) {
+    console.log(key, obj[key] = 257, obj[key], key in obj, Object.hasOwn(obj, key));
+}
+console.log(Object.keys(data).join(), JSON.stringify(data));
+for (const key of ["0", "1", "-0", "01", "-1", "1.5"]) {
+    try { console.log(delete obj[key]); } catch { console.log("delete", key); }
+    let order = "";
+    try {
+        Object.defineProperty(data, key, {
+            get enumerable() { order += "e"; return true; },
+            get configurable() { order += "c"; return true; },
+            get value() { order += "v"; return 260; },
+            get writable() { order += "w"; return true; },
+        });
+        console.log(key, order, obj[key]);
+    } catch { console.log("define", key, order); }
+}
+try { Object.defineProperty(data, "0", { writable: false }); }
+catch { console.log("readonly"); }
+try { Object.defineProperty(data, "1", { get() { return 7; } }); }
+catch { console.log("accessor"); }
+const mixed: Record<string, unknown> = obj;
+try { mixed["NaN"] = 4n; } catch { console.log("coerced"); }
+console.log(data[-0], data[1], Object.keys(data).join());
+`;
+    const { cpp } = compileIrSource(source, {
+        fileName: "typed-properties.ts",
+    });
+    return expectNodeOutput(t, "typed-properties", cpp, source);
+});
+
+test("named descriptors retain flags and accessor halves across redefinition", (t) => {
+    const source = `
+function check(target: object) {
+    const obj = target as Record<string, number>;
+    Object.defineProperty(obj, "01", { value: 7 });
+    try { obj["01"] = 3; } catch { console.log("write"); }
+    try { delete obj["01"]; } catch { console.log("delete"); }
+    try { Object.defineProperty(obj, "01", { value: 8 }); } catch { console.log("redefine"); }
+    let x = 2;
+    Object.defineProperty(obj, "prop", { get() { return x; }, configurable: true, enumerable: true });
+    Object.defineProperty(obj, "prop", { set(n: number) { x = n; } });
+    obj["prop"] = 9;
+    console.log(obj["01"], x, obj["prop"], Object.keys(obj).join());
+    Object.defineProperty(obj, "prop", { value: NaN, configurable: false });
+    Object.defineProperty(obj, "prop", { value: NaN });
+    try { Object.defineProperty(obj, "prop", { value: 0 }); } catch { console.log("locked"); }
+    try {
+        Object.defineProperties(obj, {
+            a: { value: 1 }, b: { get value() { throw new Error("stop"); } }
+        });
+    } catch { console.log(Object.hasOwn(obj, "a")); }
+    try { Object.defineProperties(obj, null); } catch { console.log("invalid descriptors"); }
+}
+check({});
+check(new Uint8Array([5, 6]));
+check([1, 2]);
+`;
+    const { cpp } = compileIrSource(source, {
+        fileName: "named-descriptors.ts",
+    });
+    return expectNodeOutput(t, "named-descriptors", cpp, source);
+});
+
+test("enumeration snapshots names but reads live properties after a getter or setter runs", (t) => {
+    const source = `
+function source() {
+    const obj: Record<string, number> = {};
+    Object.defineProperty(obj, "first", { enumerable: true, get() {
+        delete obj["second"];
+        obj["last"] = 22;
+        obj["after"] = 4;
+        return 7;
+    }});
+    obj["second"] = 2;
+    obj["last"] = 3;
+    return obj;
+}
+console.log(JSON.stringify({ ...source() }), JSON.stringify(source()));
+console.log(Object.entries(source()).join(), Object.values(source()).join());
+console.log(Object.keys(Object.assign({}, source())).join(), JSON.stringify(structuredClone(source())));
+const values = [7, 8, 9];
+const target = {};
+Object.defineProperty(target, "0", { set(n: number) { values[1] = n; values.push(10); } });
+console.log(JSON.stringify(Object.assign(target, values)));
+`;
+    const { cpp } = compileIrSource(source, { fileName: "live-properties.ts" });
+    return expectNodeOutput(t, "live-properties", cpp, source);
+});
+
+test("structured clones keep view ranges, aliases and internal backing buffers", (t) => {
+    const source = `
+const base = new Float32Array([1, 3, 5, 7]);
+const buffer = base.buffer;
+Object.defineProperty(base, "buffer", { value: new ArrayBuffer(1) });
+const part = base.subarray(1, 3);
+const seen = new Map<Float32Array, string>([[part, "part"]]);
+const copy = structuredClone({ part, base, again: part, buffer, seen });
+copy.part[0] = 9;
+console.log(part.buffer === buffer, copy.part === copy.again, copy.buffer !== buffer);
+console.log(copy.buffer === copy.base.buffer, copy.part.buffer === copy.buffer);
+console.log(copy.part.byteOffset, copy.part.length, copy.buffer.byteLength, base[1], copy.base[1]);
+console.log(copy.seen.get(copy.part), copy.seen.has(part));
+`;
+    const { cpp } = compileIrSource(source, { fileName: "clone-views.ts" });
+    return expectNodeOutput(t, "clone-views", cpp, source);
+});
+
+test("cloned DataViews share the cloned bytes, not the sender's", (t) => {
+    const source = `
+const bytes = new ArrayBuffer(16);
+const a = new Uint8Array(bytes, 2, 4);
+const b = new DataView(bytes, 1, 8);
+a[0] = 63;
+const clone = structuredClone({ bytes, a, b, same: b });
+console.log(clone.b.buffer === clone.bytes, clone.b === clone.same, clone.b.byteOffset, clone.b.byteLength);
+clone.b.setUint8(1, 17);
+console.log(b.getUint8(1), clone.a[0], a[0]);
+`;
+    const { cpp, manifest } = compileIrSource(source, {
+        fileName: "clone-data-view.ts",
+    });
+    return expectNodeOutput(t, "clone-data-view", cpp, source, {
+        flags: irRuntimeMacroFlags(manifest.features),
+    });
+});
+
+test("a non-isolated realm has no shared buffer constructor", (t) => {
+    const source = `
+let calls = 0;
+function size() { calls++; return 8; }
+console.log(typeof SharedArrayBuffer, typeof globalThis.SharedArrayBuffer);
+if (typeof SharedArrayBuffer === "undefined")
+    console.log(new ArrayBuffer(4).byteLength);
+try { console.log(new SharedArrayBuffer(size()).byteLength); }
+catch (error) { console.log((error as Error).name, calls); }
+try { console.log(new globalThis.SharedArrayBuffer(size()).byteLength); }
+catch (error) { console.log((error as Error).name, calls); }
+try { const ctor = SharedArrayBuffer; console.log(typeof ctor); }
+catch (error) { console.log((error as Error).name); }
+function local() {
+    class SharedArrayBuffer { constructor(readonly size: number) {} }
+    return new SharedArrayBuffer(size()).size;
+}
+console.log(local(), calls);
+function shadow(SharedArrayBuffer: typeof ArrayBuffer) {
+    return new SharedArrayBuffer(17).byteLength;
+}
+const ctor = globalThis.SharedArrayBuffer ?? ArrayBuffer;
+const ordinary = new ctor(8);
+console.log("SharedArrayBuffer" in globalThis, globalThis.SharedArrayBuffer?.name);
+console.log(crossOriginIsolated, typeof Atomics, shadow(ArrayBuffer), ordinary.byteLength);
+const view = new Int32Array(ordinary);
+console.log(Atomics.store(view, 1, 7), Atomics.load(view, 1));
+try { console.log(ordinary instanceof SharedArrayBuffer); }
+catch (error) { console.log((error as Error).name); }
+try { console.log(ordinary instanceof globalThis.SharedArrayBuffer); }
+catch (error) { console.log((error as Error).name); }
+`;
+    const { cpp } = compileIrSource(source, { fileName: "non-isolated.ts" });
+    return expectNodeOutput(
+        t,
+        "non-isolated",
+        cpp,
+        "delete globalThis.SharedArrayBuffer; globalThis.crossOriginIsolated = false;\n" +
+            source,
+    );
+});
+
+test("structuredClone transfers backing buffers once after successful serialization", (t) => {
+    const source = `
+const bytes = new ArrayBuffer(16);
+const a = new Uint8Array(bytes, 2, 4);
+const b = new DataView(bytes, 1, 8);
+a[0] = 63;
+const item = {
+    get value() { console.log("read"); return bytes.byteLength; },
+    bytes, a, b, same: b,
+};
+try { structuredClone(item, {transfer:[bytes, bytes]}); }
+catch (error) { console.log((error as Error).name, bytes.byteLength); }
+try { structuredClone({ item, bad: () => 0 }, {transfer:[bytes]}); }
+catch (error) { console.log((error as Error).name, bytes.byteLength); }
+const copy = structuredClone(item, {transfer:[bytes]});
+console.log(copy.b === copy.same, copy.b.buffer === copy.bytes, copy.a.buffer === copy.bytes);
+console.log(copy.value, copy.b.getUint8(1), bytes.byteLength, a.length, a.byteOffset);
+try { structuredClone(bytes); } catch (error) { console.log((error as Error).name); }
+try { structuredClone(bytes, {transfer:[bytes]}); } catch (error) { console.log((error as Error).name); }
+try { console.log(b.byteLength); } catch (error) { console.log((error as Error).name); }
+`;
+    const { cpp, manifest } = compileIrSource(source, {
+        fileName: "clone-transfer.ts",
+    });
+    return expectNodeOutput(t, "clone-transfer", cpp, source, {
+        flags: irRuntimeMacroFlags(manifest.features),
+    });
+});
+
+test("structuredClone reads the original array keys even if a nested getter changes the source", (t) => {
+    const source = `
+const list: Array<number | { readonly value: number }> = [];
+list.push({ get value() {
+    list.length = 1;
+    list.push(6, 7, 8);
+    Object.defineProperty(list, "first", { enumerable: false });
+    Object.defineProperty(list, "late", { enumerable: true, value: 9 });
+    return 3;
+}});
+list[2] = 4;
+Object.defineProperty(list, "first", { enumerable: true, configurable: true, value: 5 });
+const copy = structuredClone(list);
+console.log(Object.keys(copy).join(), copy.length, copy[1], copy[2]);
+`;
+    const { cpp } = compileIrSource(source, { fileName: "clone-array.ts" });
+    return expectNodeOutput(t, "clone-array", cpp, source);
+});
+
+test("structuredClone snapshots map entries before reentrant key and value getters", (t) => {
+    const source = `
+let log = "";
+const m = new Map<{readonly x:number}, {readonly x:number}>();
+m.set({get x(){log += "k"; m.clear(); return 1;}}, {get x(){log += "v"; return 2;}});
+m.set({x:3},{x:4});
+const s = new Set<number|{readonly x:number}>();
+s.add({get x() { s.clear(); s.add(5); return 1; }});
+s.add(3);
+const copy = structuredClone({ m, s, big: 123456789012345678901234567890n });
+console.log(copy.m.size, log, m.size, copy.s.has(3), copy.s.has(5), s.size);
+console.log(copy.big === 123456789012345678901234567890n);
+`;
+    const { cpp } = compileIrSource(source, { fileName: "clone-entries.ts" });
+    return expectNodeOutput(t, "clone-entries", cpp, source);
+});
+
+test("checked reads take their values before a later argument mutates the receiver", (t) => {
+    const source = `
+const item = { label: "first", count: 7 };
+const list = ["before"];
+const numbers = new Float32Array([3, -0]);
+console.log(JSON.stringify(item), JSON.stringify(list), JSON.stringify(numbers));
+function change() {
+    item.label = "second";
+    item.count = 9;
+    list[0] = "after";
+    for (let i = 0; i < 128; i++) list.push("x");
+    numbers[1] = 4;
+    return list.length;
+}
+function show(label: string, count: number, entry: string, n: number, size: number) {
+    console.log(label, count, entry, 1 / n, size);
+}
+show(item.label!, item.count!, list[0]!, numbers[1]!, change());
+console.log(item.label, item.count, list[0], numbers[1]);
+`;
+    const { cpp } = compileIrSource(source, {
+        fileName: "read-before-write.ts",
+    });
+    assert.match(cpp, /bbl::ir::field_in\(/);
+    assert.match(cpp, /bbl::ir::field_number_checked\(/);
+    assert.match(cpp, /bbl::ir::element_in\(/);
+    assert.match(cpp, /bbl::ir::element_number_checked\(/);
+    return expectNodeOutput(t, "read-before-write", cpp, source);
+});
+
+test("optional reads observe a getter installed after warming a property cache", (t) => {
+    const source = `
+const obj: { label?: string; n?: number } = { label: "before", n: 7 };
+console.log(JSON.stringify(obj));
+function use() {
+    const label = obj.label;
+    const value = obj.n;
+    console.log(label, value, 1 / value!);
+}
+use();
+use();
+let calls = 0;
+Object.defineProperty(obj, "n", {
+    get() { calls++; obj.label = "after"; return -0; },
+});
+use();
+use();
+console.log(calls);
+`;
+    const { cpp } = compileIrSource(source, {
+        fileName: "getter-after-cache.ts",
+    });
+    assert.match(cpp, /unbox_optional<double>\(bbl::ir::get_in\(/);
+    return expectNodeOutput(t, "getter-after-cache", cpp, source);
+});
+
+test("an invalid unbox of a native element is not a catchable bounds error", (t) => {
+    const source = `
+const values = new Float32Array([1, 2]);
+function read(i: number) {
+    try {
+        const value = values[i]!;
+        console.log(value);
+    } catch {
+        console.log("caught");
+    }
+}
+read(-1);
+`;
+    const { cpp } = compileIrSource(source, { fileName: "strict-element.ts" });
+    assert.match(cpp, /unbox<double>\(bbl::ir::native_element\(/);
+    return t.test(
+        "the representation failure propagates",
+        { skip: !native },
+        () => {
+            assert.throws(
+                () =>
+                    runGeneratedProgram(
+                        native!,
+                        "ir-emit/strict-element",
+                        cpp,
+                        {
+                            flags: OBSERVE_CONSOLE_FLAGS,
+                        },
+                    ),
+                /Uncaught application error: .*representation is number holds a undefined/,
+            );
+        },
+    );
+});
+
+test("numeric reads guard the declared typed array against a replaced receiver", (t) => {
+    const source = `
+function sample(a: Float32Array, i: number) {
+    const pair = a[i++] * 3 + a[i] * 2;
+    console.log(pair, i, a[i] === undefined);
+}
+const box = { values: new Float32Array([3, 5, 7]) };
+console.log(JSON.stringify(box.values));
+for (const i of [0, 1, -1, 0.5, 2, 3, NaN, Infinity]) sample(box.values, i);
+Object.assign(box, { values: new Uint16Array([257, 513]) });
+sample(box.values, 0);
+Object.assign(box, { values: [9, 11] });
+sample(box.values, 0);
+`;
+    const { cpp } = compileIrSource(source, { fileName: "typed-number.ts" });
+    assert.match(cpp, /bbl::ir::element_number<float>\(/);
+    return expectNodeOutput(t, "typed-number", cpp, source);
 });
 
 test("moves a typed array's run within it, overlapping either way, as Node does", (t) => {
@@ -1313,6 +1968,38 @@ console.log(data.has("a"));
             });
         },
     );
+});
+
+test("JSON serialization keeps the original receiver and length but reads live array slots", (t) => {
+    const source = `
+let item: { readonly x: number; readonly toJSON?: undefined } = {
+    x: 7,
+    get toJSON() { item = { x: 9 }; return undefined; }
+};
+console.log(JSON.stringify(item), item.x);
+const list: Array<number | { readonly value: number }> = [];
+list.push({ get value() {
+    list[1] = 9;
+    for (let i = 0; i < 128; ++i) list.push(i);
+    list[2] = 10;
+    return 7;
+} }, 2, 3);
+console.log(JSON.stringify(list), list.length);
+const smaller: Array<number | { readonly toJSON: () => number }> = [];
+smaller.push({ get toJSON() {
+    smaller[0] = 99;
+    smaller.length = 1;
+    return () => 7;
+} }, 2, 3);
+console.log(JSON.stringify(smaller), smaller[0], smaller.length);
+`;
+    const { cpp, manifest } = compileIrSource(source, {
+        fileName: "json-live.ts",
+    });
+    assert.ok(manifest.features.includes("data:json-to-json"));
+    return expectNodeOutput(t, "json-live", cpp, source, {
+        flags: irRuntimeMacroFlags(manifest.features),
+    });
 });
 
 test("stringifies an object as its toJSON returns for its key, a member returning undefined skipped", (t) => {
@@ -2601,6 +3288,10 @@ function sumMixed(x: Node | number[] | number): number {
     return x.value;
 }
 
+const mixed: (number | boolean)[] = [3, false];
+function inspectMember(v: unknown): string {
+    return typeof v + ":" + String(v);
+}
 const vals: (number | string)[] = [10, "hi", 20];
 let primOut = "";
 for (const v of vals) primOut += describe(v) + "|";
@@ -2622,6 +3313,9 @@ const m3: Node | number[] | number = 4;
 
 console.log(
     primOut,
+    inspectMember(mixed[0]),
+    inspectMember(mixed[1]),
+    inspectMember(mixed[2]),
     describe(true),
     describe(false),
     wasNull,
@@ -2984,6 +3678,16 @@ void finish();
             settled: true,
         },
     );
+});
+
+test("recursive callbacks passed their own array run without expanding an infinite signature", (t) => {
+    const source = `type Step = (values: Step[][]) => number;
+const first: Step = (values) => values.length;
+const second: Step = (values) => values.length + 1;
+const steps = [first, second];
+for (const step of steps) console.log(step([steps]));`;
+    const { cpp } = compileIrSource(source, { fileName: "callback-cycle.ts" });
+    return expectNodeOutput(t, "callback-cycle", cpp, source);
 });
 
 test("escapes united multi-arity field closures called with omitted required arguments instead of unboxing undefined", (t) => {

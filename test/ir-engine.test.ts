@@ -1408,7 +1408,7 @@ main().catch(console.error);
     // reads the count the frame's call raised.
     assert.match(
         cpp,
-        /\[&\]\(\) \{ const auto (t\d+) = [^;]*frameFor[^;]*; const auto (t\d+) = \w*tint\([^;]*; const bbl::js::Ref<native_\d+>& (t\d+) = \2; return bbl::add_sprite_2d_index\([^;]*, \1, [^;]*\3->f0_0/,
+        /\[&\]\(\) \{ const auto (t\d+_\d+) = [^;]*frameFor[^;]*; const auto (t\d+_\d+) = \w*tint\([^;]*; const bbl::js::Ref<native_\d+>& (t\d+_\d+) = \2; return bbl::add_sprite_2d_index\([^;]*, \1, [^;]*\3->f0_0/,
     );
 });
 
@@ -1895,7 +1895,7 @@ main().catch(console.error);
     );
     assert.match(
         cpp,
-        /bbl::update_sprite_2d_index\([^;]*bbl::ir::unbox_engine<bbl::Sprite2DLayerHandle>\(bbl::ir::get\(\w+, "layer"/,
+        /bbl::update_sprite_2d_index\([^;]*bbl::ir::unbox_engine<bbl::Sprite2DLayerHandle>\(bbl::ir::get_in\(\w+, "layer"/,
     );
     // The patch names its color alone: every other field keeps the slot's.
     assert.match(
@@ -2297,6 +2297,10 @@ main().catch(console.error);
         ['shared.delete("lit");', undefined],
         ["shared.clear();", undefined],
         [
+            "function reset(): void { shared.clear(); } if (canvas.width) reset();",
+            undefined,
+        ],
+        [
             "shared.set(String(canvas.width), createStandardMaterial());",
             undefined,
         ],
@@ -2461,12 +2465,15 @@ test("passes a node material's textures under the binding names the call keys th
         fileName: file,
         publicDir: resolve("corpus/babylon-lite/lab/public"),
     });
-    for (const name of ["AtlasUV", "TriAtlas", "BiAtlas"])
-        assert.match(
+    const atlas =
+        /bbl::StoredTexture (l\d+_\d+_atlas) = bbl::load_file_texture\(/.exec(
             cpp,
-            new RegExp(
-                `bbl::node_material_texture\\("${name}", l\\d+_atlas\\)`,
-            ),
+        );
+    assert.ok(atlas);
+    for (const name of ["AtlasUV", "TriAtlas", "BiAtlas"])
+        assert.ok(
+            cpp.includes(`bbl::node_material_texture("${name}", ${atlas[1]})`),
+            name,
         );
 });
 
@@ -2575,7 +2582,7 @@ main().catch(console.error);
     });
     assert.match(
         cpp,
-        /bbl::set_node_input_texture\(bbl::ir::unbox_engine<bbl::NodeInputHandle>\(bbl::ir::get\(.*bbl::node_material_inputs\(\w+, \w+material\)\), "albedo", \w+\), "a node-input"\), /,
+        /bbl::set_node_input_texture\(bbl::ir::unbox_engine<bbl::NodeInputHandle>\(bbl::ir::get_in\(.*bbl::node_material_inputs\(\w+, \w+material\)\), "albedo", \w+\), "a node-input"\), /,
     );
     assert.ok(manifest.features.includes("material:node-inputs"));
     assert.throws(
@@ -2830,7 +2837,7 @@ test("unrolls a loop over a decoded graph's blocks at generation, one load per t
         assert.match(
             cpp,
             new RegExp(
-                `bbl::node_material_texture\\("${name}", bbl::ir::unbox_engine<bbl::StoredTexture>\\(bbl::ir::(?:get|field)\\(l\\d+_textures, (?:shape_\\d+\\(\\), \\d+, )?"${name}"`,
+                `bbl::node_material_texture\\("${name}", bbl::ir::unbox_engine<bbl::StoredTexture>\\(bbl::ir::(?:get|field)_in\\(l\\d+_textures, (?:shape_\\d+\\(\\), \\d+, )?"${name}"`,
             ),
         );
     }
@@ -10303,7 +10310,10 @@ main().catch(console.error);
     );
     // A view also read for a field the engine has not stays the dynamic
     // local the run answers reads of.
-    assert.match(cpp, /bbl::ir::get\([^;]*"tag"/);
+    assert.match(
+        cpp,
+        /bbl::ir::unbox_optional<std::string>\(bbl::ir::get_in\(\w+, "tag"/,
+    );
     // The scene's, read only for its native field, is the scene.
     assert.match(cpp, /\w+\.topology_rebuild_pending/);
     buildIrNative(t, "ir-engine-native/material-view", cpp, manifest.features);
@@ -13040,7 +13050,7 @@ void main();
         /#include <bblite\/ir_web_files\.hpp>/,
         /bbl::ir::create_object_url\(/,
         /bbl::ir::revoke_object_url\(/,
-        /bbl::ir::promise_boxed\(bbl::pal::rejecting_load\(\[&\] \{ return bbl::pal::load_realm_ktx2_texture\([^;]*bbl::js::object_url_ktx2_path\(bbl::pal::window_document_engine\(\), bbl::ir::object_url_handle\(/,
+        /bbl::ir::promise_boxed\(bbl::pal::rejecting_load\(\[&\] \{ return bbl::pal::load_realm_ktx2_texture\([^;]*bbl::js::object_url_ktx2_path\(bbl::pal::window_document_engine\(\), bbl::js::object_url_handle\(/,
         // The PNG's srgb is the run's, its other options generation's.
         /bbl::pal::load_realm_file_texture\([^;]*bbl::js::object_url_image\([^;]*bbl::TextureAddressMode::repeat[^;]*, false, (?!true|false)[^,]+, false\)/,
         /bbl::set_standard_diffuse_texture\(/,

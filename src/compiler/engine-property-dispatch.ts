@@ -8,6 +8,11 @@
  * a single property list so they cannot drift.
  */
 import { stringLiteral } from "../cpp-literals.js";
+import {
+    materialRecordField,
+    materialRecordProperties,
+    materialSourceStoreCpp,
+} from "./assignments.js";
 import { UI_REFLECTED_ATTRIBUTES } from "./ui-operations.js";
 
 /** The generated C++20 detail header carrying dynamic property dispatchers. */
@@ -56,7 +61,40 @@ const UI_STRING_REFLECTED_KEYS: readonly string[] = [
     "name",
 ];
 
+/** Dynamic views share the material writer's source double and render lane. */
+function materialSourceProperties(): DynamicPropertyEntry[] {
+    const properties: DynamicPropertyEntry[] = [];
+    for (const name of materialRecordProperties()) {
+        const field = materialRecordField(name);
+        if (
+            !field?.source ||
+            field.value !== "number" ||
+            typeof field.field !== "string"
+        )
+            continue;
+        const source = `rec.${field.source}`;
+        const present = { when: `${source}.has_value()` };
+        properties.push({
+            keys: [name],
+            get: `${source} ? Value(*${source}) : Value()`,
+            set: [
+                materialSourceStoreCpp(
+                    "rec",
+                    field.field,
+                    field.source,
+                    "unbox<double>(value)",
+                ),
+                "++rec.ubo_version;",
+            ],
+            has: present,
+            inKeys: present,
+        });
+    }
+    return properties;
+}
+
 const MATERIAL_PROPERTIES: readonly DynamicPropertyEntry[] = [
+    ...materialSourceProperties(),
     {
         keys: ["name"],
         get: "Value(rec.name)",
@@ -932,9 +970,9 @@ const UI_ELEMENT_PROPERTIES: readonly DynamicPropertyEntry[] = [
             "    static const Shape& rect_shape =",
             '        Shape::literal({"left", "top", "right", "bottom", "width", "height", "x", "y"});',
             "    return make_object(rect_shape,",
-            "                       {Value(r.left), Value(r.top), Value(r.left + r.width),",
-            "                        Value(r.top + r.height), Value(r.width), Value(r.height),",
-            "                        Value(r.left), Value(r.top)});",
+            "                       {Value(r.left), Value(r.top), Value(r.left + r.bounding_width),",
+            "                        Value(r.top + r.bounding_height), Value(r.bounding_width),",
+            "                        Value(r.bounding_height), Value(r.left), Value(r.top)});",
             "});",
         ],
         has: "always",
