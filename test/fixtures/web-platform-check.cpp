@@ -9,7 +9,7 @@
 #include <bblite/js_abort.hpp>
 #include <bblite/pal.hpp>
 #include <bblite/pal_event_loop.hpp>
-#include <bblite/pal_packaged_responses.hpp>
+#include <bblite/pal_packaged_fetch.hpp>
 #include <bblite/web_platform.hpp>
 #include <webp/encode.h>
 
@@ -29,6 +29,8 @@ namespace web = bbl::web_platform;
 
 // pal.cpp's clock reports a build's stamp; a fixture has none of its own.
 const char* bbl::pal::bblite_build_stamp() { return "web-platform-check"; }
+
+std::string bbl::asset_path(const std::string& path) { return path; }
 
 namespace {
 
@@ -184,6 +186,24 @@ js::Promise<js::PromiseVoid> ranges(std::string base, std::vector<std::string>& 
         lines.push_back("ir-init-refused mode=" + std::to_string(refused_member("mode")) +
                         " cache=" + std::to_string(refused_member("cache")) +
                         " redirect=" + std::to_string(refused_member("redirect")));
+    }
+    // A mirrored file has a raw path key but an escaped absolute response URL.
+    const std::string canonical = base + "/media/a%20b.bin";
+    const std::array candidates{
+        pal::PackagedFetchEntry{"/media/a b.bin", canonical, packaged_path}};
+    for (const auto& request :
+         {base + "/media/a b.bin", canonical, std::string("./a b.bin#part")}) {
+        const auto response = co_await pal::fetch_packaged(request, base + "/media/", candidates);
+        assert(response->url == canonical && response->status == 200);
+    }
+    for (const auto& request : {std::string("https://other.invalid/media/a b.bin"),
+                                canonical + "?other", base + "/media/missing.bin"}) {
+        try {
+            static_cast<void>(co_await pal::fetch_packaged(request, base + "/media/", candidates));
+            assert(false);
+        } catch (const std::runtime_error& error) {
+            assert(std::string_view(error.what()).starts_with("Unknown packaged asset:"));
+        }
     }
     static const std::string key = base + "/packaged.bin";
     static const std::array<pal::PackagedFetchEntry, 1> entries{

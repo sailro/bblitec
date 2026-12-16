@@ -1,15 +1,27 @@
 import { isRecord } from "../json-fields.js";
 import { readAssetTextSync } from "./asset-bytes-sync.js";
+import { packagedFetchCandidate } from "./static-fetch.js";
 import { resolveBundledAsset } from "./assets.js";
 import type { DeploymentOptions } from "./deployment.js";
 
 /** The text a packaged fetch of `logicalSource` serves, read at generation. */
-export function packagedBodyText(
+function packagedBodyText(
     options: DeploymentOptions & { readonly fileName: string },
     logicalSource: string,
 ): string {
     const asset = resolveBundledAsset(logicalSource, options.fileName, options);
     return readAssetTextSync(asset, options.fileName);
+}
+
+/** Resolve and register the same file the packaged fetch will read at runtime. */
+export function packagedFetchText(
+    context: Parameters<typeof packagedFetchCandidate>[0],
+    url: string,
+): string | undefined {
+    const candidate = packagedFetchCandidate(context, url);
+    return candidate.output
+        ? packagedBodyText(context.options, candidate.logicalSource)
+        : undefined;
 }
 
 /** A document's JSON text parsed at generation; `fail` refuses text that is not JSON. */

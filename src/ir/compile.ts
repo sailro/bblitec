@@ -76,7 +76,9 @@ import {
     type IrRefusal,
     type RecordedRefusal,
 } from "./refusal.js";
+import { buildStorageFlow } from "./storage-flow.js";
 import { analyzeStorage } from "./storage.js";
+import { validatePickInputs } from "./pick-discard.js";
 import { registerSourceFiles } from "./shader-builders.js";
 import { hasWindowNavigationInIr } from "./engine-reach-ui.js";
 
@@ -259,6 +261,10 @@ function lowerIr(
             bakedReadbacks,
         ),
     );
+    const flow = buildStorageFlow(ir, checker);
+    refusalOrigin("engine", () =>
+        validatePickInputs(ir, reach.pickInputs, flow),
+    );
     return {
         ir,
         facts,
@@ -267,6 +273,7 @@ function lowerIr(
             checker,
             facts.engine || facts.realm,
             programBakesVideos(checker, program),
+            flow,
         ),
         parts: {
             features: reach.features,

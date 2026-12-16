@@ -1683,6 +1683,8 @@ export type EngineArgument =
           readonly handleListElement?: EngineObjectKind;
           /** True when `spell` reads the outer argument as a boxed `bbl::ir::Value` instead of by fields. */
           readonly boxesBag?: true;
+          /** Fields the operation may write through the supplied object. */
+          readonly writesFields?: readonly string[];
           /** Field names whose values `spell` reads via `.boxed()` rather than natively. */
           readonly boxedFields?: readonly string[];
           /** Its native form, calling `engine()` only when the bag needs the program's engine. */
@@ -5401,6 +5403,7 @@ const VEC3_OPERAND = {
     out: {
         kind: "bag",
         boxesBag: true,
+        writesFields: ["x", "y", "z"],
         spell: (out) =>
             out.boxed?.() ??
             out.fail("A Vec3 operation's out is not held as a value here."),

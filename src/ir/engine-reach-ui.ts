@@ -1406,13 +1406,7 @@ export function libraryUrlSources(
             .filter(({ named }) => source.accepts(named))
             .map(({ requested, named }) => ({
                 logicalSource: requested,
-                output: packagedFetchCandidate(
-                    {
-                        assetRegistry: state.assetRegistry,
-                        options: state.options,
-                    },
-                    named,
-                ).output,
+                output: packagedFetchCandidate(state, named).output,
             }))
             .filter((candidate) => candidate.output !== "");
         if (candidates.length === 0) {

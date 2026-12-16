@@ -5,6 +5,7 @@
 import ts from "typescript";
 import { AssetRegistry } from "../compiler/asset-registry.js";
 import {
+    createPublicMirror,
     executedModuleReference,
     type ExecutedModuleReferenceContext,
 } from "../compiler/assets.js";
@@ -31,6 +32,7 @@ import { pinnedEnumMemberNamed } from "../compiler/option-helpers.js";
 import type { PropertyAnimationClip } from "../compiler/property-animation.js";
 import { SceneManifestRecorder } from "../compiler/scene-manifest.js";
 import { SHADOW_GENERATOR_FACTORIES } from "../compiler/shadow-generator-factories.js";
+import type { PackagedFetchCandidate } from "../compiler/static-fetch.js";
 import { CompilerSymbols, libraryGlobal } from "../compiler/symbols.js";
 import { unwrapExpression } from "../compiler/syntax.js";
 import type {
@@ -246,6 +248,8 @@ export interface EngineReach {
         IrLocal,
         NonNullable<ReturnType<typeof engineHandleKind>>
     >;
+    /** The fields projected into pick pipelines, checked against stores once storage has solved aliases. */
+    readonly pickInputs: ReadonlyMap<IrExpression, ReadonlySet<string>>;
     /** The stores by a key of several names, each name's (`keyedStore`), which emission selects by the key. */
     readonly keyedStores: ReadonlyMap<IrExpression, readonly KeyedStore[]>;
     /** Derived `ShaderMaterial` view dispatch tables keyed by view-creating function. */
@@ -1593,6 +1597,7 @@ export class ReachState {
     >;
     readonly taskTextures: Map<IrExpression, TaskTexture>;
     readonly taskTargets: Map<IrExpression, TaskTarget>;
+    readonly pickInputs = new Map<IrExpression, Set<string>>();
     readonly keyedStores: Map<IrExpression, readonly KeyedStore[]>;
     /** Whether a live pure-2D binding draws from the seeded JS generator. */
     jsRandomReached: boolean;
@@ -1974,6 +1979,10 @@ export class ReachState {
      * (`runsInPlace`).
      */
     readonly inPlaceBlocks: IrBlock[];
+    /** Calls nested in loops, regardless of which branch is being reached. */
+    loopedCalls: Set<IrExpression> | undefined;
+    /** Functions containing reads of each local, in program order. */
+    localReaders: Map<IrLocal, IrFunction[]> | undefined;
     // The features the library operations the program calls need, and
     // each program function's callers.
     readonly callers: Map<IrFunction, IrFunction[]>;
@@ -2004,7 +2013,10 @@ export class ReachState {
         readonly expression: IrExpression;
         readonly name: string | undefined;
     }[];
-    /** The files each packaged fetch may serve, by its call (`packagedFetchedFile`). */
+    /** Dynamic fetch tables share URL resolution only within this reach. */
+    readonly mirrorPublicDirUrls: ReturnType<typeof createPublicMirror>;
+    readonly fetchCandidates = new Map<string, PackagedFetchCandidate>();
+    /** The files each packaged fetch may serve, by its call. */
     readonly fetchedFiles: Map<IrExpression, readonly string[]>;
     // Each parameter typed as any scene node that every call passes one
     // kind of node (`sceneNodeKinds`).
@@ -2029,6 +2041,7 @@ export class ReachState {
         this.facts = inputs.facts;
         this.sourceFile = inputs.sourceFile;
         this.options = inputs.options;
+        this.mirrorPublicDirUrls = createPublicMirror(this.options);
         this.checker = inputs.checker;
         this.compilerProgram = inputs.compilerProgram;
         this.unorderedFunctions = inputs.unorderedFunctions;
@@ -2773,14 +2786,38 @@ export function soleReturn(fn: IrFunction): IrExpression | undefined {
 }
 
 /** Whether a call out of run order runs where an in-place block stands (`inPlaceBlocks`). */
-export function runsInPlace(state: ReachState, call: IrExpression): boolean {
+export function runsInPlace(
+    state: ReachState,
+    call: IrExpression,
+    accepts?: (block: IrBlock) => boolean,
+): boolean {
     return state.inPlaceBlocks.some((block) => {
+        if (accepts && !accepts(block)) return false;
         let holds = false;
         walker((expression) => {
             if (expression === call) holds = true;
         }).block(block);
         return holds;
     });
+}
+
+/** Limit collection proofs to actual readers, including captured locals. */
+export function localReaders(
+    state: ReachState,
+    local: IrLocal,
+): readonly IrFunction[] {
+    if (!state.localReaders) {
+        const readers = new Map<IrLocal, IrFunction[]>();
+        for (const fn of state.program.functions)
+            walkFunction(fn, (each) => {
+                if (each.kind !== "local") return;
+                const list = readers.get(each.local);
+                if (!list) readers.set(each.local, [fn]);
+                else if (list.at(-1) !== fn) list.push(fn);
+            });
+        state.localReaders = readers;
+    }
+    return state.localReaders.get(local) ?? [];
 }
 
 export function propertyReadLocals(state: ReachState): Set<IrLocal> {

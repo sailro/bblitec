@@ -7,13 +7,11 @@ import { compileAdaptations } from "../compiler/adaptations.js";
 import { gltfGroupFieldStore } from "../compiler/assignments.js";
 import { decodedAudioCodecs } from "../compiler/audio-surface.js";
 import { pinnedHandleKind } from "../compiler/data-types/pinned-handles.js";
-import { mirrorPublicDirUrls } from "../compiler/assets.js";
 import { packagedModuleUrl } from "../compiler/deployment.js";
 import { READ_PACKAGED_ARRAY_BUFFER } from "./synthetic-intrinsics.js";
 import {
     packagedFetchCandidate,
     packagedFetchCpp,
-    packagedFetchedFile,
     packagedResponseEntries,
     packagedResponsesRegistrationCpp,
 } from "../compiler/static-fetch.js";
@@ -270,10 +268,7 @@ function reachOnce(
                                           expression.node,
                                       ) ??
                                       patternUrls(state, url.value) ??
-                                      mirrorPublicDirUrls(
-                                          state.options,
-                                          "fetch",
-                                      ))
+                                      state.mirrorPublicDirUrls("fetch"))
                                     : undefined;
                             if (!urls)
                                 return refuse(
@@ -285,10 +280,7 @@ function reachOnce(
                             // the run computes.
                             const candidates = urls.map((each) => ({
                                 ...packagedFetchCandidate(
-                                    {
-                                        assetRegistry: state.assetRegistry,
-                                        options: state.options,
-                                    },
+                                    state,
                                     packagedModuleUrl(each),
                                 ),
                                 key: each,
@@ -296,14 +288,7 @@ function reachOnce(
                             state.fetchedFiles.set(
                                 expression,
                                 candidates.flatMap((candidate) =>
-                                    candidate.output
-                                        ? [
-                                              packagedFetchedFile(
-                                                  { options: state.options },
-                                                  candidate.logicalSource,
-                                              ),
-                                          ]
-                                        : [],
+                                    candidate.output ? [candidate.file] : [],
                                 ),
                             );
                             reachFeature(
@@ -344,10 +329,7 @@ function reachOnce(
                                     "A synchronous packaged ArrayBuffer read requires a known URL.",
                                 );
                             const candidate = packagedFetchCandidate(
-                                {
-                                    assetRegistry: state.assetRegistry,
-                                    options: state.options,
-                                },
+                                state,
                                 packagedModuleUrl(url),
                             );
                             if (!candidate.output)
@@ -1001,16 +983,13 @@ function reachOnce(
             state.features.has("audio:static-sound") ||
             state.features.has("audio:streaming-sound"))
     ) {
-        const urls = mirrorPublicDirUrls(state.options, "fetch");
+        const urls = state.mirrorPublicDirUrls("fetch");
         if (urls && urls.length > 0) {
             const candidates = urls
                 .map((requested) => ({
                     logicalSource: requested,
                     output: packagedFetchCandidate(
-                        {
-                            assetRegistry: state.assetRegistry,
-                            options: state.options,
-                        },
+                        state,
                         packagedModuleUrl(requested),
                     ).output,
                 }))
@@ -1059,6 +1038,7 @@ function reachOnce(
         ]),
         nodeParameterKinds: state.nodeParameterKinds,
         passedHandleParameters: state.passedHandleParameters,
+        pickInputs: state.pickInputs,
         keyedStores: state.keyedStores,
         shaderViewDerivations: state.shaderViewDerivations,
         jsRandomReached: state.jsRandomReached,

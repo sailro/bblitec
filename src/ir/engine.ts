@@ -25,10 +25,8 @@ import {
 import { CACHE_MODES } from "../compiler/http.js";
 import { sharedUpstreamStore } from "../upstream-source.js";
 import { browserGeneratedString } from "../compiler/browser-generated-string.js";
-import {
-    isImportMetaUrlSyntax,
-    moduleRelativeAssetHelper,
-} from "../compiler/module-relative-assets.js";
+import { isImportMetaUrlSyntax } from "../typescript-module-specifiers.js";
+import { moduleRelativeAssetHelper } from "../compiler/module-relative-assets.js";
 import { definesAccessors, hasEffects, type AccessorReads } from "./effects.js";
 import { splitCreationCases } from "./case-split.js";
 import {
@@ -441,10 +439,12 @@ export function engineStage(
         ...topLevel,
         ...(wrapper?.settled ?? []),
     ];
-    for (const node of settledAwaits) {
-        const promise = frameYields.get(node);
-        if (promise) dropUnreachedFunctions(program, promise);
-    }
+    dropUnreachedFunctions(
+        program,
+        settledAwaits
+            .map((node) => frameYields.get(node))
+            .filter((promise) => promise !== undefined),
+    );
     unpackDestructuredArrays(program);
     inlineEngineAliases(program);
     // What a pass that changed the program leaves the next ones to read.
@@ -762,6 +762,7 @@ const programFields = new WeakMap<
         readonly written: ReadonlySet<string> | undefined;
         /** The names a read of which may change the value. */
         readonly changing: ReadonlySet<string>;
+        readonly stores: readonly LiteralStore[];
     }
 >();
 /**
@@ -774,6 +775,19 @@ function engineObjectStore(object: IrExpression): boolean {
         object.kind !== "view" && engineHandleKind(object.type) !== undefined
     );
 }
+
+/** A possible in-place write. An indexed store or a mutating call may have no single known name. */
+interface LiteralStore {
+    readonly object: IrExpression;
+    readonly name: string | undefined;
+}
+
+export function literalStores(program: IrProgram): readonly LiteralStore[] {
+    const fields = programFields.get(program);
+    if (!fields) throw new Error("Missing program field analysis.");
+    return fields.stores;
+}
+
 /** Whether nothing writes a property named `name` (`programFields`). */
 export function unwrittenField(program: IrProgram, name: string): boolean {
     const written = programFields.get(program)?.written;
@@ -2071,15 +2085,20 @@ function recordLocalInitializers(program: IrProgram): void {
     const operandReads = new Map<IrLocal, number>();
     // A store, an update or a delete through a property or an element of
     // a local, at any depth, changes its literal.
+    const stores: LiteralStore[] = [];
     const stored = new Set<IrLocal>();
-    const storeThrough = (target: IrPlace): void => {
-        let object =
-            target.kind === "property" || target.kind === "element"
-                ? unview(target.object)
-                : undefined;
-        while (object?.kind === "property" || object?.kind === "element")
+    const storeThrough = (value: IrExpression, name?: string): void => {
+        stores.push({ object: value, name });
+        let object = unview(value);
+        while (object.kind === "property" || object.kind === "element")
             object = unview(object.object);
-        if (object?.kind === "local") stored.add(object.local);
+        if (object.kind === "local") stored.add(object.local);
+    };
+    const storeMember = (object: IrExpression, name: string): void => {
+        const owner = fieldOwner(object.type);
+        let members = storedMembers.get(owner);
+        if (!members) storedMembers.set(owner, (members = new Set()));
+        members.add(name);
     };
     const takenBy = (value: IrExpression, taker: IrLocal): void => {
         const read = unview(value);
@@ -2116,13 +2135,18 @@ function recordLocalInitializers(program: IrProgram): void {
                     expression.kind === "delete"
                         ? expression.target
                         : undefined;
-                if (writeTarget?.kind === "property") {
-                    const owner = fieldOwner(writeTarget.object.type);
-                    let members = storedMembers.get(owner);
-                    if (!members)
-                        storedMembers.set(owner, (members = new Set()));
-                    members.add(writeTarget.name);
-                }
+                if (writeTarget?.kind === "property")
+                    storeMember(writeTarget.object, writeTarget.name);
+                if (
+                    writeTarget?.kind === "property" ||
+                    writeTarget?.kind === "element"
+                )
+                    storeThrough(
+                        writeTarget.object,
+                        writeTarget.kind === "property"
+                            ? writeTarget.name
+                            : undefined,
+                    );
                 if (
                     expression.kind === "assign" &&
                     expression.target.kind === "property" &&
@@ -2150,17 +2174,23 @@ function recordLocalInitializers(program: IrProgram): void {
                     expression.kind === "call" &&
                     expression.callee.kind === "intrinsic" &&
                     expression.callee.name === "Object.assign"
-                )
+                ) {
+                    const target = expression.arguments[0];
                     for (const source of expression.arguments.slice(1)) {
                         const object = unview(source.value);
                         if (!source.spread && object.kind === "local")
                             assignedSources.push(object.local);
-                        if (source.spread || object.kind !== "object")
+                        if (source.spread || object.kind !== "object") {
                             assignsAny = true;
-                        else
-                            for (const field of object.layout.fields)
+                            if (target) storeThrough(target.value);
+                        } else
+                            for (const field of object.layout.fields) {
                                 writtenFields.add(field.name);
+                                if (target)
+                                    storeThrough(target.value, field.name);
+                            }
                     }
+                }
                 // A spread reads each own property of the object it copies,
                 // as a property read does, leaving it as it is.
                 if (expression.kind === "object-members")
@@ -2179,6 +2209,7 @@ function recordLocalInitializers(program: IrProgram): void {
                     iterationElementTaker(expression, "forEach") ??
                     iterationElementTaker(expression, "map") ??
                     iterationElementTaker(expression, "find");
+                const operationName = engineCallName(expression);
                 if (expression.kind === "property") {
                     count(fieldReads, expression.name);
                     const object = unview(expression.object);
@@ -2200,11 +2231,30 @@ function recordLocalInitializers(program: IrProgram): void {
                     const array = unview(expression.object);
                     if (array.kind === "local" && !readElements.has(expression))
                         count(elementReads, array.local);
-                } else if (engineCallName(expression) !== undefined) {
-                    for (const argument of expression.kind === "call"
-                        ? expression.arguments
-                        : [])
+                } else if (
+                    operationName !== undefined &&
+                    expression.kind === "call"
+                ) {
+                    const operation = engineOperation(operationName);
+                    for (const [
+                        index,
+                        argument,
+                    ] of expression.arguments.entries())
                         if (!argument.spread) {
+                            const parameter = operation?.parameters[index];
+                            // An output parameter is a store even when the operation
+                            // can fail without writing. Its aliases are not literals.
+                            if (
+                                parameter?.kind === "bag" &&
+                                parameter.writesFields
+                            ) {
+                                storeThrough(argument.value);
+                                for (const name of parameter.writesFields) {
+                                    storeMember(argument.value, name);
+                                    writtenFields.add(name);
+                                }
+                                continue;
+                            }
                             unchanging(argument.value);
                             // An operation's argument, or an element or a
                             // field of an array or object literal it takes,
@@ -2250,12 +2300,6 @@ function recordLocalInitializers(program: IrProgram): void {
                             name: expression.target.name,
                         });
                 }
-                if (
-                    expression.kind === "assign" ||
-                    expression.kind === "update" ||
-                    expression.kind === "delete"
-                )
-                    storeThrough(expression.target);
                 // `list.push(...)`: an array method changing its receiver.
                 const callee =
                     expression.kind === "call" ? expression.callee : undefined;
@@ -2268,7 +2312,7 @@ function recordLocalInitializers(program: IrProgram): void {
                     )
                         ? unview(callee.receiver)
                         : undefined;
-                if (receiver?.kind === "local") stored.add(receiver.local);
+                if (receiver) storeThrough(receiver);
             },
             (statement) => {
                 if (statement.kind === "declare" && statement.initializer) {
@@ -2380,6 +2424,7 @@ function recordLocalInitializers(program: IrProgram): void {
             }
     }
     programFields.set(program, {
+        stores,
         written: assignsAny ? undefined : writtenFields,
         changing: new Set(
             [...fieldReads].flatMap(([name, total]) =>
@@ -2498,6 +2543,13 @@ function recordLocalInitializers(program: IrProgram): void {
             }
     }
     readOnlyLiterals = new WeakSet(candidates);
+    // A write through an alias also invalidates its initializer for the
+    // partial evaluator. Newly added roots are visited by this same loop.
+    for (const local of stored) {
+        const initializer = localInitializer(local);
+        const source = initializer && unview(initializer);
+        if (source?.kind === "local") stored.add(source.local);
+    }
     changedLiterals = new WeakSet(stored);
     wholeLiterals = new WeakSet(
         [...candidates].filter(
@@ -2854,11 +2906,13 @@ export function generationValue(
 
 /**
  * `typeof value` the native platform answers whatever the run: a global or
- * a canvas element's member natively a function (`NATIVE_FUNCTION_GLOBALS`,
- * `CANVAS_FUNCTION_MEMBERS`); undefined otherwise.
+ * a canvas element's member with a known native type; undefined otherwise.
  */
-export function nativeTypeof(operand: IrExpression): "function" | undefined {
+export function nativeTypeof(
+    operand: IrExpression,
+): "function" | "object" | undefined {
     const read = unview(operand);
+    if (read.kind === "global" && read.name === "Atomics") return "object";
     if (read.kind === "global" && NATIVE_FUNCTION_GLOBALS.has(read.name))
         return "function";
     return read.kind === "property" &&
@@ -3694,6 +3748,16 @@ export function heldValue(expression: IrExpression): IrExpression {
     return initializer ? unview(initializer) : read;
 }
 
+/** An object URL created directly or held by a local that is never reassigned. */
+export function objectUrlArgument(value: IrExpression | undefined): boolean {
+    const call = value && heldValue(value);
+    return (
+        call?.kind === "call" &&
+        call.callee.kind === "intrinsic" &&
+        call.callee.name === "URL.createObjectURL"
+    );
+}
+
 /** The URLs the module-relative asset helper's calls name, by program (`foldModuleRelativeAssets`). */
 const moduleAssetUrls = new WeakMap<IrProgram, Set<string>>();
 
@@ -3815,7 +3879,7 @@ function foldGltfProducers(
                 arguments: [engine, { value: data, spread: false }],
             };
         });
-    for (const call of folded) dropUnreachedFunctions(program, call);
+    dropUnreachedFunctions(program, folded);
     return folded.length > 0;
 }
 
@@ -3952,7 +4016,7 @@ function foldVideoProducers(
             body.locals.splice(0, body.locals.length);
             body.captures.splice(0, body.captures.length, local.local);
         }
-        dropUnreachedFunctions(program, dropped);
+        dropUnreachedFunctions(program, [dropped]);
         changed = true;
     }
     return changed;
@@ -4062,6 +4126,9 @@ function foldCompressedJson(
                     changed = true;
                     return documentConstant(expression, settled);
                 }
+                // No argument can hold a decoded object before the first
+                // document folds. Earlier calls are revisited on the next pass.
+                if (folded.length === 0) return undefined;
                 const passed = documentPass(checker, entryFile, expression);
                 if (passed === undefined) return undefined;
                 folded.push(expression);
@@ -4072,7 +4139,7 @@ function foldCompressedJson(
         if (changed) recordLocalInitializers(program);
     }
     if (folded.length === 0) return false;
-    for (const awaited of folded) dropUnreachedFunctions(program, awaited);
+    dropUnreachedFunctions(program, folded);
     const readAfter = localReads(program);
     const accessors = definesAccessors(program);
     const dropped = new Map<IrLocal, IrExpression | undefined>();
@@ -4094,8 +4161,10 @@ function foldCompressedJson(
         const kept = fn.captures.filter((local) => !dropped.has(local));
         fn.captures.splice(0, fn.captures.length, ...kept);
     }
-    for (const initializer of dropped.values())
-        if (initializer) dropUnreachedFunctions(program, initializer);
+    dropUnreachedFunctions(
+        program,
+        [...dropped.values()].filter((value) => value !== undefined),
+    );
     return true;
 }
 
@@ -5397,18 +5466,13 @@ function inlinedHelper(
         return false;
     // Straight-line: no return, or one, its last statement's.
     let readsThis = false;
-    let returns = 0;
-    walker(
-        (expression) => {
-            if (expression.kind === "this") readsThis = true;
-        },
-        (statement) => {
-            if (statement.kind === "return") returns++;
-        },
-    ).block(fn.body);
+    walker((expression) => {
+        if (expression.kind === "this") readsThis = true;
+    }).block(fn.body);
     return (
         !readsThis &&
-        (returns === 0 || (returns === 1 && returnedLast(fn) !== undefined)) &&
+        (returnedLast(fn) !== undefined ||
+            !fn.body.statements.some(containsReturn)) &&
         [
             fn.returnType,
             ...fn.parameters.map((parameter) => parameter.local.type),
@@ -5803,7 +5867,10 @@ function dropInlined(
     program: IrProgram,
     inlined: readonly { call: IrExpression; from: IrFunction }[],
 ): void {
-    for (const { call } of inlined) dropUnreachedFunctions(program, call);
+    dropUnreachedFunctions(
+        program,
+        inlined.map(({ call }) => call),
+    );
     for (const { from } of inlined)
         for (const local of from.captures)
             local.captured = program.functions.some(
@@ -6179,12 +6246,22 @@ export function returnedLast(
     fn: IrFunction,
 ): { before: readonly IrStatement[]; returned: IrExpression } | undefined {
     const statements = fn.body.statements;
-    for (const [index, each] of statements.entries())
-        if (each.kind === "return")
-            return index === statements.length - 1 && each.value
-                ? { before: statements.slice(0, index), returned: each.value }
-                : undefined;
-    return undefined;
+    const last = statements.at(-1);
+    if (last?.kind !== "return" || !last.value) return undefined;
+    const before = statements.slice(0, -1);
+    return before.some(containsReturn)
+        ? undefined
+        : { before, returned: last.value };
+}
+
+/** A nested statement can return from this function; a closure cannot. */
+function containsReturn(statement: IrStatement): boolean {
+    return (
+        statement.kind === "return" ||
+        nestedBlocks(statement).some((block) =>
+            block.statements.some(containsReturn),
+        )
+    );
 }
 
 /** A `JSON.parse` result, as the generation value it is. */
@@ -7413,7 +7490,7 @@ function settleLoader(
     const reads = definesAccessors(program);
     const dropped: (IrExpression | IrBlock)[] = [];
     pruneSettledIfs(loader.body, (test) => settledTest(test, reads), dropped);
-    for (const branch of dropped) dropUnreachedFunctions(program, branch);
+    dropUnreachedFunctions(program, dropped);
     const marker = (statement: IrStatement): boolean =>
         statement.kind === "expression" &&
         statement.value.node === loader.entryImport;
@@ -7783,7 +7860,7 @@ function pruneSettledBranches(program: IrProgram): void {
             });
         }
     }
-    for (const branch of dropped) dropUnreachedFunctions(program, branch);
+    dropUnreachedFunctions(program, dropped);
 }
 
 /**
@@ -9219,7 +9296,7 @@ function dropEntryReporter(program: IrProgram, checker: ts.TypeChecker): void {
         )
             continue;
         statements[index] = { kind: "expression", value: promise };
-        dropUnreachedFunctions(program, value);
+        dropUnreachedFunctions(program, [value]);
         return;
     }
 }
@@ -9434,7 +9511,7 @@ function settleEntryWrapper(
             );
         // The handler reported the wrapper's rejection in the browser; the
         // native uncaught-error report stands in, so its functions go.
-        if (value !== settledCall) dropUnreachedFunctions(program, value);
+        if (value !== settledCall) dropUnreachedFunctions(program, [value]);
         return { function: fn, settled };
     }
     return undefined;
@@ -9465,25 +9542,29 @@ export function dropUncalledDeclarations(program: IrProgram): void {
 }
 
 /**
- * Removes the functions `dropped` (an expression or a block the stage took
- * out of the program) referenced that the entry no longer reaches.
+ * Removes functions referenced only by the expressions and blocks a
+ * rewrite dropped. All removals in that pass share the same live roots.
  */
 export function dropUnreachedFunctions(
     program: IrProgram,
-    dropped: IrExpression | IrBlock,
+    dropped: readonly (IrExpression | IrBlock)[],
 ): void {
+    if (dropped.length === 0) return;
+    const handlers: IrFunction[] = [];
+    const walk = walker((expression) => {
+        handlers.push(...referencedFunctions(expression));
+    });
+    for (const value of dropped) {
+        if ("statements" in value) walk.block(value);
+        else walk.expression(value);
+    }
+    if (handlers.length === 0) return;
     // A class's members run through its instances and its class, which no
     // call by name reaches: they stand, with what they reach.
     const kept = reachedFunctions([
         ...programRoots(program),
         ...program.functions.filter((fn) => fn.owner !== undefined),
     ]);
-    const handlers: IrFunction[] = [];
-    const walk = walker((expression) => {
-        handlers.push(...referencedFunctions(expression));
-    });
-    if ("statements" in dropped) walk.block(dropped);
-    else walk.expression(dropped);
     const gone = reachedFunctions(handlers);
     program.functions = program.functions.filter(
         (fn) => kept.has(fn) || !gone.has(fn),
@@ -10347,8 +10428,7 @@ function eraseBrowserHost(
             }
             return undefined;
         });
-    for (const value of dropped.splice(0))
-        dropUnreachedFunctions(program, value);
+    dropUnreachedFunctions(program, dropped.splice(0));
     // An engine operation's surface, wherever the operation is (a
     // statement, an initializer, an argument of a call).
     for (const fn of program.functions)
@@ -10398,8 +10478,7 @@ function eraseBrowserHost(
                 erasing = true;
                 return null;
             });
-        for (const value of dropped.splice(0))
-            dropUnreachedFunctions(program, value);
+        dropUnreachedFunctions(program, dropped.splice(0));
     }
     for (const fn of program.functions) {
         const kept = fn.captures.filter((local) => !gone.has(local));
@@ -10518,6 +10597,7 @@ function withPassedParameters(
     locals: ReadonlySet<IrLocal>,
 ): Set<IrLocal> {
     const held = new Set(locals);
+    if (!held.size) return held;
     const isHeld = (value: IrExpression): boolean => {
         const read = unview(value);
         return read.kind === "local" && held.has(read.local);
@@ -11835,16 +11915,7 @@ export function callbackFunction(
                 ? returnedLast(helper)
                 : undefined;
         const made = last && unview(last.returned);
-        let returns = 0;
-        walker(
-            () => undefined,
-            (statement) => {
-                if (statement.kind === "return") returns++;
-            },
-        ).block(helper.body);
-        return made?.kind === "closure" && returns === 1
-            ? made.function
-            : undefined;
+        return made?.kind === "closure" ? made.function : undefined;
     }
     if (
         value.kind === "local" &&
@@ -11992,7 +12063,13 @@ export function passedFieldCalledFunctions(
     const called = new Map<IrFunction, IrExpression[]>();
     for (const fn of program.functions)
         for (const { local, rest } of fn.parameters) {
-            if (rest || local.reassigned || local.captured) continue;
+            if (
+                rest ||
+                local.reassigned ||
+                local.captured ||
+                !passedRecords.has(local)
+            )
+                continue;
             const isParameter = (expression: IrExpression): boolean => {
                 const read = unview(expression);
                 return read.kind === "local" && read.local === local;

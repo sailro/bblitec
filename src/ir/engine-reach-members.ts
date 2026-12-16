@@ -145,6 +145,7 @@ import {
     argumentChoices,
     type KeyedStore,
     leavesEarly,
+    localReaders,
     makesOwnMeshes,
     MATERIAL_COMPOSITION_STORES,
     MATERIAL_FAMILY_NAMES,
@@ -2987,7 +2988,7 @@ export function listReadsOnly(
     };
     let reads = 0;
     let allowed = 0;
-    for (const fn of state.program.functions)
+    for (const fn of localReaders(state, local))
         walkFunction(
             fn,
             (each) => {
@@ -3397,7 +3398,7 @@ function mapSites(
         const found: IrExpression[] = [];
         let reads = 0;
         let allowed = 0;
-        for (const fn of state.program.functions)
+        for (const fn of localReaders(state, local))
             walkFunction(fn, (each) => {
                 if (each.kind === "local" && each.local === local) reads++;
                 if (mapCall(each, "set")?.local === local) {
@@ -3583,7 +3584,7 @@ function followedEntitiesRead(
         const addsOnly = (local: IrLocal): boolean => {
             let reads = 0;
             let added = 0;
-            for (const fn of state.program.functions)
+            for (const fn of localReaders(state, local))
                 walkFunction(fn, (each) => {
                     if (each.kind === "local" && each.local === local) reads++;
                     const entity = argument(each, 1);

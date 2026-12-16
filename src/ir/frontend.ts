@@ -1,7 +1,10 @@
 import ts from "typescript";
 import { openEvaluationSite } from "./module-evaluation.js";
 import { declarationEvaluatesNothing } from "../compiler/module-namespaces.js";
-import { dynamicImportSpecifier } from "../typescript-module-specifiers.js";
+import {
+    dynamicImportSpecifier,
+    isImportMetaUrlSyntax,
+} from "../typescript-module-specifiers.js";
 import type { NativeHostUi, PageLoaderProgram } from "../compiler/types.js";
 import {
     PAGE_ENTRY_IMPORT_MISPLACED,
@@ -16,7 +19,6 @@ import {
 import { isStaticMember } from "../compiler/class-members.js";
 import { bindingReferences } from "../compiler/binding-references.js";
 import { nativeModuleUrl } from "../compiler/deployment.js";
-import { isImportMetaUrlSyntax } from "../compiler/module-relative-assets.js";
 import {
     IrRefusal,
     refusalUnit,

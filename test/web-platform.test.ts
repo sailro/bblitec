@@ -113,6 +113,8 @@ test("the web platform seam runs fetch, image decoding and timers over the nativ
         timeout: 60000,
         env: {
             ...process.env,
+            // A timer-only realm must keep wall time even during a renderer capture.
+            BBLITE_FRAME_DELTA_MS: "20",
             PATH: `${join(nativeFixtureVcpkgRoot, "bin")};${process.env.PATH ?? ""}`,
         },
     });

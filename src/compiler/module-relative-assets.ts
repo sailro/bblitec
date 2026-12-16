@@ -17,17 +17,6 @@ import {
 /** A helper's pathname rewrites, in order: each `[from, to]` of a `pathname.replace`. */
 export type ModuleUrlPathReplacements = readonly (readonly [string, string])[];
 
-/** Whether an expression, seen through no wrapper, is `import.meta.url`. */
-export function isImportMetaUrlSyntax(expression: ts.Expression): boolean {
-    return (
-        ts.isPropertyAccessExpression(expression) &&
-        expression.name.text === "url" &&
-        ts.isMetaProperty(expression.expression) &&
-        expression.expression.keywordToken === ts.SyntaxKind.ImportKeyword &&
-        expression.expression.name.text === "meta"
-    );
-}
-
 /** A module-relative asset helper's pathname rewrites, or undefined for another function. */
 export function moduleRelativeAssetHelper(
     checker: ts.TypeChecker,

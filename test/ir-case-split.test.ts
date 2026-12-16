@@ -3,6 +3,8 @@ import test from "node:test";
 import { engineCallName, objectField, unview } from "../src/ir/engine.js";
 import type { IrExpression, IrFunction } from "../src/ir/model.js";
 import { walkFunction } from "../src/ir/walk.js";
+import { selectedMaterial } from "../src/ir/engine-reach-materials.js";
+import type { Reached } from "../src/ir/engine-reach-state.js";
 import { engineProgram, staged } from "./ir-fixture.js";
 
 const VERTEX = `struct VertexOutput { @builtin(position) position: vec4<f32>, };
@@ -1072,6 +1074,36 @@ main().catch(console.error);
             dump,
         );
     }
+});
+
+test("shader choices combine overlapping variants but never hide an unknown or slotted material", () => {
+    const shader = (name: string): Reached => ({
+        kind: "material",
+        value: { kind: "material", cpp: "", sceneShaderVariant: name },
+    });
+    const first = selectedMaterial([shader("z"), shader("a")]);
+    const second = selectedMaterial([shader("b"), shader("z")]);
+    const selected = selectedMaterial([first, second, shader("a")]);
+    assert.ok(selected?.kind === "material");
+    assert.deepEqual(selected.value.possibleSceneShaderVariants, [
+        "a",
+        "b",
+        "z",
+    ]);
+    const single = selectedMaterial([shader("z"), shader("z"), shader("z")]);
+    assert.ok(single?.kind === "material");
+    assert.equal(single.value.sceneShaderVariant, "z");
+    assert.equal(selectedMaterial([first, undefined, second]), undefined);
+    const slotted: Reached = {
+        kind: "material",
+        value: {
+            kind: "material",
+            cpp: "",
+            sceneShaderVariant: "x",
+            sceneMaterialSlot: 0,
+        },
+    };
+    assert.equal(selectedMaterial([first, slotted, second]), undefined);
 });
 
 test("records multi-variant ShaderMaterial assignment onto an unknown-profile mesh with runtime layout check", () => {
