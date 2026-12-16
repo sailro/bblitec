@@ -162,8 +162,7 @@ writeJsonRecord(
         target: backend === "sdl_gpu" ? "vulkan" : "reflection",
     }),
 );
-for (const scene of selected)
-    refreshBuildStamp(resolve(scene.output), { generatedInputsChanged: true });
+for (const scene of selected) refreshBuildStamp(resolve(scene.output));
 process.env.BBLITE_ANDROID_INPUTS_PREPARED = "1";
 // Reconcile the complete dependency set once; parallel builders only read it.
 const generatedDirectories = join(output, "generation-directories.txt");

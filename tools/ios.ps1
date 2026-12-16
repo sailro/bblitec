@@ -64,7 +64,7 @@ try {
     }
     $generated = Join-Path $root $resolved.output
     Invoke-Checked 'node' @('--input-type=module', '-e',
-        'import { refreshBuildStamp } from "./dist/src/generation-stamp.js"; refreshBuildStamp(process.argv[1], { generatedInputsChanged: true });', $generated)
+        'import { refreshBuildStamp } from "./dist/src/generation-stamp.js"; refreshBuildStamp(process.argv[1]);', $generated)
     $features = (Get-Content "$generated/manifest.json" -Raw | ConvertFrom-Json).features
     if ($SweepGeneratedDirectoriesFile) {
         $features = @(Get-Content $SweepGeneratedDirectoriesFile | ForEach-Object {
