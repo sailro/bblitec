@@ -359,6 +359,42 @@ int main() try {
         expectNear(raw->GetScrollWidth(), raw->GetClientWidth(),
                    "short mixed text does not overflow a grid track");
     }
+    {
+        // A subgrid shares internal gutter differences with the parent tracks. A sibling
+        // in the first parent row can set its height independently of the subgrid.
+        Engine engine;
+        const auto make = [&](UiElementHandle parent, const char* style) {
+            const auto child = ui_create_element(engine, "div");
+            ui_set_attribute(engine, child, "style", style);
+            ui_append_child(engine, parent, child);
+            return child;
+        };
+        const auto grid = ui_create_element(engine, "div");
+        ui_set_attribute(
+            engine, grid, "style",
+            "display:grid;width:280px;grid-template-columns:130px 130px;row-gap:12px;");
+        ui_append_to_root(engine, grid);
+        const auto group = make(grid, "display:grid;grid-template-rows:subgrid;"
+                                      "grid-row:1 / span 3;grid-column:1;");
+        make(group, "grid-row:1;height:52px;");
+        const auto middle = make(group, "grid-row:2;height:36px;");
+        const auto last = make(group, "grid-row:3;height:45px;");
+        make(grid, "grid-column:2;grid-row:1;height:56px;");
+        pal::UiRmlRuntime runtime(engine, window, 640, 480);
+        const auto raw = [&](auto h) { return runtime.projected_elements.at(h.value).element; };
+        const auto check = [&](float second, float third, float height) {
+            pal::update_ui_rml_runtime(runtime, 640, 480);
+            const float top = raw(grid)->GetAbsoluteOffset().y;
+            expectNear(raw(middle)->GetAbsoluteOffset().y - top, second, "subgrid middle row");
+            expectNear(raw(last)->GetAbsoluteOffset().y - top, third, "subgrid last row");
+            expectNear(raw(grid)->GetBox().GetSize().y, height, "intrinsic parent height");
+        };
+        check(68, 116, 161);
+        ui_set_style_property(engine, group, "row-gap", "8px");
+        check(66, 110, 155);
+        ui_set_style_property(engine, group, "row-gap", "17px");
+        check(70.5f, 123.5f, 168.5f);
+    }
     SDL_DestroyWindow(window);
     SDL_Quit();
 } catch (const std::exception& error) {

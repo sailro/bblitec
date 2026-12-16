@@ -4,7 +4,7 @@ adjoining block margin collapse, fractional inset sizing, collapsible CSS white 
 line leading, fractional text widths, inline kerning and line boxes, legacy -webkit-line-clamp, aspect-ratio, layout/paint
 containment, flex defaults/order/first-baseline/fractional centering/overflow alignment/intrinsic sizing/automatic
 minimums, and native CSS grid formatting (explicit and auto-flow placement,
-named template areas, spanning growth limits, intrinsic/relative/auto-repeat tracks and percentage
+named template areas, subgrid gutter contributions, spanning growth limits, intrinsic/relative/auto-repeat tracks and percentage
 row heights). See also closed upstream issue
 https://github.com/mikke89/RmlUi/issues/1005.
 
@@ -807,7 +807,7 @@ index f508cf4..ca92c0b 100644
  
  } // namespace Rml
 diff --git a/Source/Core/Layout/FlexFormattingContext.cpp b/Source/Core/Layout/FlexFormattingContext.cpp
-index 68ec692a1..3e31469a0 100644
+index 68ec692a1..7b18822b5 100644
 --- a/Source/Core/Layout/FlexFormattingContext.cpp
 +++ b/Source/Core/Layout/FlexFormattingContext.cpp
 @@ -1,17 +1,94 @@
@@ -873,25 +873,25 @@ index 68ec692a1..3e31469a0 100644
 +	return IsSubgridTrackList(element->GetProperty<String>("grid-template-rows"));
 +}
 +
++// A subgrid shares each internal gutter difference equally between the adjacent tracks.
++// Add these edges to intrinsic contributions and remove them when inheriting the tracks.
++struct SubgridEdges {
++	float start, end, half_gap_difference;
++
++	float ForSpan(size_t begin, size_t end_exclusive, size_t count) const
++	{
++		return (begin == 0 ? start : half_gap_difference) + (end_exclusive == count ? end : half_gap_difference);
++	}
++};
++
 +static Vector<GridTrack> BuildInheritedSubgridTracks(const Vector<float>& parent_sizes, float parent_gap, float own_gap, float start_edge, float end_edge)
 +{
 +	Vector<GridTrack> tracks;
 +	tracks.reserve(parent_sizes.size());
-+	const float gap_delta = parent_sizes.size() > 1 ? (parent_gap - own_gap) : 0.f;
++	const SubgridEdges edges{start_edge, end_edge, (own_gap - parent_gap) * 0.5f};
 +	for (size_t i = 0; i < parent_sizes.size(); ++i)
 +	{
-+		float s = parent_sizes[i];
-+		if (parent_sizes.size() > 1)
-+		{
-+			if (i == 0 || i + 1 == parent_sizes.size())
-+				s += gap_delta * 0.5f;
-+			else
-+				s += gap_delta;
-+		}
-+		if (i == 0)
-+			s -= start_edge;
-+		if (i + 1 == parent_sizes.size())
-+			s -= end_edge;
++		const float s = parent_sizes[i] - edges.ForSpan(i, i + 1, parent_sizes.size());
 +		GridTrack t;
 +		t.kind = GridTrack::Kind::Fixed;
 +		t.automatic_minimum = false;
@@ -1630,7 +1630,7 @@ index 68ec692a1..3e31469a0 100644
  				}
  				else
  				{
-@@ -716,33 +1185,133 @@ void FlexFormattingContext::Format(Vector2f& flex_resulting_content_size, Vector
+@@ -716,33 +1185,132 @@ void FlexFormattingContext::Format(Vector2f& flex_resulting_content_size, Vector
  		{
  			RMLUI_ASSERT(std::none_of(line.items.begin(), line.items.end(), [&](const auto& item) { return CanSkipHypotheticalCrossSize(item); }));
  
@@ -1688,8 +1688,9 @@ index 68ec692a1..3e31469a0 100644
 +					}
 +					const String sub_flow = StringUtilities::StripWhitespace(item.element->GetProperty<String>("grid-auto-flow"));
 +					const auto sub_bounds = PlaceGridItems(sub_placements, std::max(1, sub_areas.columns), sub_rows, sub_flow == "column");
-+					const float sub_top_edge = item.cross.sum_edges_a;
-+					const float sub_bottom_edge = item.cross.sum_edges - item.cross.sum_edges_a;
++					const float sub_gap = item.element->GetLocalProperty(PropertyId::RowGap)
++						? ResolveValue(item.element->GetComputedValues().row_gap(), 0.f) : cross_gap_size;
++					const SubgridEdges edges{item.cross.sum_edges_a, item.cross.sum_edges - item.cross.sum_edges_a, (sub_gap - cross_gap_size) * 0.5f};
 +					for (size_t ci = 0; ci < sub_children.size(); ++ci) {
 +						Element* sub_child = sub_children[ci];
 +						const int r_begin = Math::Clamp(sub_placements[ci].row.begin + sub_bounds.row_origin, 0, sub_rows - 1);
@@ -1711,9 +1712,7 @@ index 68ec692a1..3e31469a0 100644
 +							}
 +						}
 +						const float child_edges = sub_box.GetSizeAcross(BoxDirection::Vertical, BoxArea::Margin, BoxArea::Padding);
-+						float total_h = child_h + child_edges;
-+						if (r_begin == 0) total_h += sub_top_edge;
-+						if (r_begin + r_span == sub_rows) total_h += sub_bottom_edge;
++						const float total_h = child_h + child_edges + edges.ForSpan(r_begin, r_begin + r_span, sub_rows);
 +						contributions.push_back({item.grid_row + size_t(r_begin), size_t(r_span), total_h, total_h});
 +					}
 +					if (item.cross.min_size > 0.f)
@@ -1774,7 +1773,7 @@ index 68ec692a1..3e31469a0 100644
  				remaining_space -= add_space_to_line;
  				container.lines[i].cross_size += static_cast<float>(add_space_to_line);
  			}
-@@ -750,7 +1319,7 @@ void FlexFormattingContext::Format(Vector2f& flex_resulting_content_size, Vector
+@@ -750,7 +1318,7 @@ void FlexFormattingContext::Format(Vector2f& flex_resulting_content_size, Vector
  	}
  
  	// Determine the used cross size of items.
@@ -1783,7 +1782,7 @@ index 68ec692a1..3e31469a0 100644
  	{
  		for (FlexItem& item : line.items)
  		{
-@@ -805,14 +1374,20 @@ void FlexFormattingContext::Format(Vector2f& flex_resulting_content_size, Vector
+@@ -805,14 +1373,20 @@ void FlexFormattingContext::Format(Vector2f& flex_resulting_content_size, Vector
  					// Do nothing, cross offset set above with this behavior.
  					break;
  				case AlignSelf::FlexEnd: item.cross_offset = item.cross.margin_a + remaining_space; break;
@@ -1806,7 +1805,7 @@ index 68ec692a1..3e31469a0 100644
  
  					const float baseline_edge_distance = (wrap_reverse ? item.used_cross_size - item.cross_baseline_top : item.cross_baseline_top);
  					if (baseline_edge_distance > max_baseline_edge_distance)
-@@ -854,15 +1429,21 @@ void FlexFormattingContext::Format(Vector2f& flex_resulting_content_size, Vector
+@@ -854,15 +1428,21 @@ void FlexFormattingContext::Format(Vector2f& flex_resulting_content_size, Vector
  		}
  	}
  
@@ -1830,7 +1829,7 @@ index 68ec692a1..3e31469a0 100644
  		const float remaining_free_space = used_cross_size - accumulated_lines_cross_size;
  		const int num_lines = int(container.lines.size());
  
-@@ -888,6 +1469,13 @@ void FlexFormattingContext::Format(Vector2f& flex_resulting_content_size, Vector
+@@ -888,6 +1468,13 @@ void FlexFormattingContext::Format(Vector2f& flex_resulting_content_size, Vector
  				//-fallthrough
  			case AlignContent::FlexStart: container.lines.back().cross_spacing_b = remaining_free_space; break;
  			case AlignContent::FlexEnd: container.lines.front().cross_spacing_a = remaining_free_space; break;
@@ -1844,7 +1843,7 @@ index 68ec692a1..3e31469a0 100644
  			case AlignContent::Center:
  				container.lines.front().cross_spacing_a = 0.5f * remaining_free_space;
  				container.lines.back().cross_spacing_b = 0.5f * remaining_free_space;
-@@ -932,7 +1520,42 @@ void FlexFormattingContext::Format(Vector2f& flex_resulting_content_size, Vector
+@@ -932,7 +1519,42 @@ void FlexFormattingContext::Format(Vector2f& flex_resulting_content_size, Vector
  			else
  				line.cross_offset = cursor + line.cross_spacing_a;
  
@@ -1888,7 +1887,7 @@ index 68ec692a1..3e31469a0 100644
  		}
  	}
  
-@@ -943,30 +1566,67 @@ void FlexFormattingContext::Format(Vector2f& flex_resulting_content_size, Vector
+@@ -943,30 +1565,67 @@ void FlexFormattingContext::Format(Vector2f& flex_resulting_content_size, Vector
  	bool baseline_set = false;
  
  	// -- Format items --
@@ -1963,7 +1962,7 @@ index 68ec692a1..3e31469a0 100644
  			flex_visible_overflow_size = Math::Max(flex_visible_overflow_size, overflow_size);
  
  			// Return the margin size of the direct flex items, so that we can scroll over to them with their full margin visible.
-@@ -974,9 +1634,51 @@ void FlexFormattingContext::Format(Vector2f& flex_resulting_content_size, Vector
+@@ -974,9 +1633,51 @@ void FlexFormattingContext::Format(Vector2f& flex_resulting_content_size, Vector
  				Vector2f{item.box.GetEdge(BoxArea::Margin, BoxEdge::Right), item.box.GetEdge(BoxArea::Margin, BoxEdge::Bottom)};
  			const Vector2f item_scrollable_content_size = item_offset + item.box.GetSize(BoxArea::Border) + margin_bottom_right;
  			flex_scrollable_content_size = Math::Max(flex_scrollable_content_size, item_scrollable_content_size);
