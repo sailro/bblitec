@@ -90,6 +90,10 @@ inline void read_modifier_keys(PlatformModifierKeys& keys, const js::JsonValue& 
                 "A WheelEvent deltaMode other than DOM_DELTA_PIXEL is not represented.");
     }
     if (kind == OwnedDomEvent::Kind::Pointer) {
+        // The script binding retains the event objects when reading the dictionary.
+        // A plain JSON payload cannot carry their identities.
+        if (!options.get("coalescedEvents").is_undefined())
+            throw js::NamedError("TypeError", "Expected a sequence of PointerEvents.");
         event.pointer_id = js::to_int32(number("pointerId"));
         event.pointer_type = init_text(options, "pointerType");
         event.is_primary = options.get("isPrimary").truthy();

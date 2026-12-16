@@ -333,6 +333,38 @@ if (child.dispatchEvent(change) || !change.defaultPrevented || log !== "CKP")
 if (!child.dispatchEvent(new Event("change")) || log !== "CKPLK")
     throw new Error("Unexpected bubbling or cancellation");
 const pointer = new PointerEvent("pointerdown", { bubbles:true, pointerId: 7, clientX: 24 });
+const motion = new PointerEvent("pointermove", { clientX: 57 });
+if (motion.getCoalescedEvents().length || pointer.getCoalescedEvents().length)
+    throw new Error("Constructed pointer events have no device samples");
+child.addEventListener("pointermove", e => {
+    if (typeof e.getCoalescedEvents !== "function" || e.getCoalescedEvents().length)
+        throw new Error("Dispatch added a device sample to a constructed event");
+});
+child.dispatchEvent(motion);
+const group = [motion, pointer, motion];
+let sequenceReads = "";
+const grouped = new PointerEvent("pointermove", {
+    get clientX() { sequenceReads += "x"; return 18; },
+    get coalescedEvents() { sequenceReads += "s"; return group; },
+    get pointerId() { sequenceReads += "i"; return 8; },
+});
+if (sequenceReads !== "xsi") throw new Error("Incorrect event dictionary read order");
+group.length = 0;
+const samples = grouped.getCoalescedEvents();
+if (samples.length !== 3 || samples[0] !== motion || samples[1] !== pointer ||
+    samples[2] !== motion || samples === grouped.getCoalescedEvents())
+    throw new Error("Explicit samples must preserve order and identity");
+samples.length = 0;
+if (grouped.getCoalescedEvents().length !== 3)
+    throw new Error("The returned list aliases the event's snapshot");
+const invalid = new MouseEvent("mousemove");
+let refused = false;
+try {
+    new PointerEvent("pointermove", { coalescedEvents: [invalid as PointerEvent] });
+} catch (error) {
+    refused = (error as Error).name === "TypeError";
+}
+if (!refused) throw new Error("Expected rejection of a non-pointer sample");
 child.addEventListener("pointerdown", e => {
     if (e.pointerId === 7 && e.clientX === 24) log += "D";
     e.stopPropagation();
@@ -2233,6 +2265,72 @@ int main() {
 }
 `,
             { expectedOutput: "0 1;1 0" },
+        );
+    },
+);
+
+test(
+    "a delivered pointer move retains its sample independently of the dispatch",
+    { skip: !native },
+    () => {
+        const convert = eventRecordCpp(
+            "pointer",
+            {
+                members: ["clientX", "target"],
+                methods: ["getCoalescedEvents"],
+                methodCalls: new Set(),
+                async: false,
+                touchMembers: [],
+            },
+            "listener",
+            (message) => assert.fail(message),
+        );
+        runGeneratedProgram(
+            native!,
+            "ir-browser/pointer-samples",
+            `
+#include <bblite/runtime.hpp>
+#include <bblite/ir_runtime.hpp>
+#include <bblite/pal_dom_events.hpp>
+
+int main() {
+    using namespace bbl::ir;
+    const bbl::js::RealmScope realm;
+    bbl::Engine engine;
+    Value retained;
+    const auto window = bbl::DomEventTarget::window();
+    bbl::DomEventListeners<bbl::PlatformMouseEvent> listeners;
+    const auto samples = [](const Value& record) {
+        return call_event_value_method(record, "getCoalescedEvents");
+    };
+    for (const char* type : {"pointerdown", "pointermove", "pointerup"}) {
+        listeners.add(window, type, 1, [&](const auto& event) {
+            const auto record = ${convert}(event);
+            std::printf("%.0f;", length_of(samples(record)));
+            if (event.dom->type == "pointermove")
+                retained = record;
+        });
+        auto event = bbl::dom_event(
+            bbl::PlatformMouseEvent{.buttons = 1, .client_x = 57, .client_y = 68}, type, {window});
+        event.dom->time_stamp = 32;
+        listeners.dispatch(event, [](auto& callback, const auto& payload) { callback(payload); }, &engine);
+    }
+    const auto first = samples(retained), second = samples(retained);
+    if (length_of(first) != 1 || first == second)
+        return 1;
+    const auto point = element(first, 0.0);
+    if (point == retained || !(point == element(second, 0.0)) ||
+        !(get(point, "target") == get(retained, "target")) ||
+        !(get(point, "currentTarget") == Value(bbl::js::Null{})) ||
+        !(get(point, "clientX") == Value(57.0)) || !(get(point, "clientY") == Value(68.0)) ||
+        !(get(point, "buttons") == Value(1.0)) || !(get(point, "timeStamp") == Value(32.0)) ||
+        !truthy(get(point, "isTrusted")) || truthy(get(point, "bubbles")) ||
+        truthy(get(point, "cancelable")) || truthy(get(point, "composed")) ||
+        length_of(samples(point)) != 0)
+        return 2;
+}
+`,
+            { expectedOutput: "0;1;0;" },
         );
     },
 );

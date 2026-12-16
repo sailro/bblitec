@@ -7861,7 +7861,7 @@ export const IR_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
         (call, spelling) => {
             plainArguments(call, spelling, 0, 0);
             return {
-                cpp: `bbl::ir::Value(bbl::js::Array<bbl::ir::Value>{${receiver(call, spelling, "value")}})`,
+                cpp: `bbl::ir::call_event_value_method(${receiver(call, spelling, "value")}, "getCoalescedEvents")`,
                 held: "value",
             };
         },

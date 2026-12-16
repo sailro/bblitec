@@ -460,21 +460,67 @@ export function isRecordEventFamily(
     return Object.hasOwn(RECORD_EVENTS, family);
 }
 
-/** A created event and a listener's record expose the same native payload fields. */
-export function constructedEventFieldsCpp(name: string): string {
-    if (name === "Event") return "[](const auto&, const auto&) {}";
-    const keyboard = name === "KeyboardEvent";
-    const entries = keyboard ? KEYBOARD_EVENT_MEMBERS : MOUSE_EVENT_MEMBERS;
-    const fields = [...entries]
+// SDL dispatches individual samples. Only a trusted move contains a
+// sample. The sample itself has an empty list; constructors read their init.
+const emptySamplesCpp =
+    "bbl::ir::Value(bbl::ir::Function(bbl::js::make_closure(std::tuple<>{}, [](auto&, bbl::ir::Value, bbl::js::Array<bbl::ir::Value>) { return bbl::ir::make_array({}); })))";
+
+function pointerSamplesCpp(): string {
+    const fields = [
+        ["type", "bbl::ir::Value(event.dom->type)"],
+        ["timeStamp", "bbl::ir::Value(event.dom->time_stamp)"],
+        ["isTrusted", "bbl::ir::Value(true)"],
+        ["target", "std::get<1>(env)"],
+        ["currentTarget", "bbl::ir::Value(bbl::js::Null{})"],
+        ["relatedTarget", "bbl::ir::Value(bbl::js::Null{})"],
+        ["defaultPrevented", "bbl::ir::Value(false)"],
+        ["bubbles", "bbl::ir::Value(false)"],
+        ["cancelable", "bbl::ir::Value(false)"],
+        ["composed", "bbl::ir::Value(false)"],
+        ["getCoalescedEvents", emptySamplesCpp],
+        ...eventPayloadFields("PointerEvent"),
+    ] as const;
+    const names = fields.map(([name]) => stringLiteral(name));
+    const values = fields.map(([, value]) => value);
+    // Copy the payload and target, not a pointer to the dispatch. Most passed-on
+    // events never inspect their samples. Materialize the object at first use
+    // and share it across calls, but return a fresh array on each call.
+    return `[&]() -> bbl::ir::Value {
+        if (event.payload_kind != bbl::DomInputEventKind::Pointer) return {};
+        if (!event.dom || !event.dom->trusted || event.dom->type != "pointermove") return ${emptySamplesCpp};
+        auto saved = std::make_tuple(event, bbl::ir::box_engine(${domEventTargetCpp("event", "target")}), bbl::ir::Value{});
+        return bbl::ir::Value(bbl::ir::Function(bbl::js::make_closure(std::move(saved),
+            [](auto& env, bbl::ir::Value, bbl::js::Array<bbl::ir::Value>) {
+                auto& sample = std::get<2>(env);
+                if (bbl::ir::is_nullish(sample)) {
+                    const auto& event = std::get<0>(env);
+                    static const auto& sample_shape = bbl::ir::Shape::literal({${names.join(", ")}});
+                    sample = bbl::ir::make_object(sample_shape, {${values.join(", ")}});
+                }
+                return bbl::ir::make_array({sample});
+            })));
+    }()`;
+}
+
+function eventPayloadFields(name: string) {
+    const entries =
+        name === "KeyboardEvent" ? KEYBOARD_EVENT_MEMBERS : MOUSE_EVENT_MEMBERS;
+    return [...entries]
         .filter(
             ([key, member]) =>
                 (member.payload !== "pointer" || name === "PointerEvent") &&
                 (!key.startsWith("delta") || name === "WheelEvent"),
         )
-        .map(
-            ([key, member]) =>
-                `put(${stringLiteral(key)}, ${recordFieldCpp(member)});`,
-        );
+        .map(([key, member]) => [key, recordFieldCpp(member)] as const);
+}
+
+/** A created event and a listener's record expose the same native payload fields. */
+export function constructedEventFieldsCpp(name: string): string {
+    if (name === "Event") return "[](const auto&, const auto&) {}";
+    const keyboard = name === "KeyboardEvent";
+    const fields = eventPayloadFields(name).map(
+        ([key, value]) => `put(${stringLiteral(key)}, ${value});`,
+    );
     if (name === "WheelEvent")
         fields.push('put("deltaMode", bbl::ir::Value(0.0));');
     return `[](const bbl::OwnedDomEvent& owned, const auto& put) { const auto& event = ${keyboard ? "*owned.keyboard()" : "owned.mouse()"}; ${fields.join(" ")} }`;
@@ -553,6 +599,12 @@ export function eventRecordCpp(
         );
         return false;
     });
+    const valueMethod = (method: string) => {
+        if (family === "pointer" && method === "getCoalescedEvents")
+            return pointerSamplesCpp();
+        if (method === "composedPath")
+            return `bbl::ir::event_value_method(event, +[](${event}& dispatched) { return bbl::ir::event_composed_path_value(dispatched); })`;
+    };
     const fields = [
         ...members.map((name) => {
             // Its target, the native DOM target boxed: what an element
@@ -569,10 +621,8 @@ export function eventRecordCpp(
                 return "bbl::ir::Value(event.dom ? event.dom->time_stamp : 0.0)";
             if (name === "deltaMode") return "bbl::ir::Value(0.0)";
             if (name === "data") return "bbl::ir::Value(bbl::js::Null{})";
-            if (name === "getCoalescedEvents")
-                return "bbl::ir::Value(bbl::ir::Function(bbl::js::make_closure(std::tuple<>{}, [](auto&, bbl::ir::Value, bbl::js::Array<bbl::ir::Value>) -> bbl::ir::Value { return bbl::ir::make_array({}); })))";
-            if (name === "composedPath")
-                return `bbl::ir::event_value_method(event, +[](${event}& dispatched) { return bbl::ir::event_composed_path_value(dispatched); })`;
+            const valueMethodCpp = valueMethod(name);
+            if (valueMethodCpp) return valueMethodCpp;
             if (family === "gamepad" && name === "gamepad")
                 return "bbl::ir::gamepad_value(*engine, event.gamepad)";
             if (
@@ -600,10 +650,8 @@ export function eventRecordCpp(
         ...use.methods
             .filter((method) => !use.members.includes(method))
             .map((method) => {
-                if (method === "getCoalescedEvents")
-                    return "bbl::ir::Value(bbl::ir::Function(bbl::js::make_closure(std::tuple<>{}, [](auto&, bbl::ir::Value, bbl::js::Array<bbl::ir::Value>) -> bbl::ir::Value { return bbl::ir::make_array({}); })))";
-                if (method === "composedPath")
-                    return `bbl::ir::event_value_method(event, +[](${event}& dispatched) { return bbl::ir::event_composed_path_value(dispatched); })`;
+                const value = valueMethod(method);
+                if (value) return value;
                 const native = DOM_EVENT_METHODS.get(method);
                 return native
                     ? `bbl::ir::event_method(event, +[](${event}& dispatched) { dispatched.${native}(); })`

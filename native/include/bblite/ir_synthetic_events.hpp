@@ -46,12 +46,24 @@ inline const Class event_class{
 
 // The PAL reads just the members of this event's init dictionary. Do not spread
 // or stringify the object: unrelated getters and cyclic properties are legal.
-inline js::JsonValue event_options(Value init, Value& related_target) {
+inline js::JsonValue event_options(Value init, Value& related_target, Array<Value>& samples) {
     if (is_nullish(init))
         return {};
     return js::JsonValue::from_record_view(
-        [init = std::move(init), &related_target](std::string_view key) {
+        [init = std::move(init), &related_target, &samples](std::string_view key) {
             const auto value = get(init, key);
+            if (key == "coalescedEvents" && !value.is<Undefined>()) {
+                // Web IDL copies the sequence, not its PointerEvent objects.
+                if (is_nullish(value) || type_of(value) != "object")
+                    throw js::NamedError("TypeError", "Expected a sequence of PointerEvents.");
+                Iteration entries(value);
+                while (auto entry = entries.next()) {
+                    if (owned_event(*entry).event().payload_kind != DomInputEventKind::Pointer)
+                        throw js::NamedError("TypeError", "Expected a PointerEvent.");
+                    samples.push_back(*entry);
+                }
+                return js::JsonValue{};
+            }
             if (key == "relatedTarget" && !is_nullish(value)) {
                 related_target = value;
                 return js::JsonValue::from_native(
@@ -72,7 +84,8 @@ template <class Fields>
                                          DomInputEventKind kind, bool keyboard, Fields fields) {
     // Retain the original JS identity before dispatch binds an owning document.
     Value related_target(Null{});
-    const auto options = detail::event_options(init, related_target);
+    Array<Value> samples;
+    const auto options = detail::event_options(init, related_target, samples);
     const auto event = keyboard ? synthetic_keyboard_event_from_options(std::move(type), options)
                                 : synthetic_event_from_options(std::move(type), kind, options);
     const auto out = detail::make_builtin(detail::event_class, HostObject(event));
@@ -89,6 +102,12 @@ template <class Fields>
     put("composed", Value(event.dom->composed));
     if (event.event().has_mouse_payload())
         put("relatedTarget", std::move(related_target));
+    if (kind == DomInputEventKind::Pointer)
+        put("getCoalescedEvents",
+            Value(Function(js::make_closure(
+                std::move(samples), [](const Array<Value>& points, Value, Array<Value>) {
+                    return Value(Array<Value>(points.begin(), points.end()));
+                }))));
     fields(event, put);
     return out;
 }
