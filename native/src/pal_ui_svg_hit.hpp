@@ -36,6 +36,7 @@ struct UiSvgHitShape {
     bool pointer = false;
     UiSvgPolylines outline;
     bool fill = false;
+    enum class RectJoin { None, Miter, Bevel } rect_join = RectJoin::None;
     double stroke_width = 0;
     std::vector<UiSvgGlyphCell> cells;
     // Its ui_svg_hit_bounds, kept when the markup is built: hit tests reject outside them first.
@@ -173,6 +174,17 @@ inline bool ui_svg_hits(const UiSvgHitShape& shape, UiSvgPoint point) {
         if (point.x < left - slack || point.x > left + width + slack || point.y < top - slack ||
             point.y > top + height + slack)
             return false;
+        // A segment distance test rounds the ends. At a sharp rectangle corner
+        // the stroke instead extends to the miter or stops at the bevel.
+        if (shape.rect_join != UiSvgHitShape::RectJoin::None && shape.stroke_width > 0) {
+            const double dx = std::max(left - point.x, point.x - (left + width));
+            const double dy = std::max(top - point.y, point.y - (top + height));
+            if (dx > 0 && dy > 0) {
+                const double distance =
+                    shape.rect_join == UiSvgHitShape::RectJoin::Miter ? std::max(dx, dy) : dx + dy;
+                return distance <= shape.stroke_width / 2;
+            }
+        }
     }
     if (shape.fill && svg_hit_detail::inside(shape.outline, point))
         return true;
@@ -224,7 +236,8 @@ inline std::optional<std::array<double, 4>> ui_svg_hit_bounds(const UiSvgHitShap
  * points or path data outside what flattens.
  */
 inline std::optional<UiSvgPolylines>
-ui_svg_shape_outline(const UiElementRecord& record,
+ui_svg_shape_outline(const UiElementRecord& record, std::string_view join,
+                     UiSvgHitShape::RectJoin& rect_join,
                      const std::function<double(std::string_view)>& number) {
     using std::numbers::pi;
     const auto& tag = record.tag;
@@ -243,9 +256,14 @@ ui_svg_shape_outline(const UiElementRecord& record,
         double ry = record.attributes.contains("ry") ? number("ry") : rx;
         rx = std::clamp(rx, 0.0, width / 2);
         ry = std::clamp(ry, 0.0, height / 2);
-        if (rx == 0 || ry == 0)
+        if (rx == 0 || ry == 0) {
+            if (join.empty() || join == "miter")
+                rect_join = UiSvgHitShape::RectJoin::Miter;
+            else if (join == "bevel")
+                rect_join = UiSvgHitShape::RectJoin::Bevel;
             return UiSvgPolylines{
                 {{x, y}, {x + width, y}, {x + width, y + height}, {x, y + height}, {x, y}}};
+        }
         std::vector<UiSvgPoint> line;
         const auto corner = [&](double cx, double cy, double from) {
             const auto arc = svg_hit_detail::ellipse(cx, cy, rx, ry, from, from + pi / 2, 16);

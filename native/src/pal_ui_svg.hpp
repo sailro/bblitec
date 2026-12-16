@@ -677,10 +677,13 @@ inline UiSvgMarkup ui_svg_markup(const Engine& engine, UiElementHandle root_hand
             hit.target = handle;
             const auto [mode, enabled] = takes_pointer(handle, child, parent_pointer);
             hit.pointer = enabled;
-            auto outline = ui_svg_shape_outline(child, [&](std::string_view name) {
-                const auto found = child.attributes.find(std::string(name));
-                return found == child.attributes.end() ? 0.0 : ui_svg_pixels(found->second, name);
-            });
+            const auto join = tag == "rect" ? ui_svg_paint_keyword(values[4]) : std::string{};
+            auto outline =
+                ui_svg_shape_outline(child, join, hit.rect_join, [&](std::string_view name) {
+                    const auto found = child.attributes.find(std::string(name));
+                    return found == child.attributes.end() ? 0.0
+                                                           : ui_svg_pixels(found->second, name);
+                });
             if (!outline && hit.pointer)
                 throw std::runtime_error("A retained SVG <" + tag +
                                          "> taking the pointer needs geometry its hit test "

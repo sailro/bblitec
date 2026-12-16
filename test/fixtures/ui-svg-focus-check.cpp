@@ -102,6 +102,19 @@ static void check_svg_viewport(bbl::Engine& engine, bbl::pal::UiRmlRuntime& runt
     check(64, 4, 32, 32);
     ui_remove_attribute(engine, root, "preserveAspectRatio");
     check(70, 40, 20, 20);
+    ui_set_style_property(engine, mark, "pointer-events", "stroke");
+    ui_set_attribute(engine, mark, "stroke-width", "6");
+    const auto hit = [&](float dx, float dy) {
+        pal::update_ui_rml_runtime(runtime, 320, 240);
+        return runtime.svg_hit(root, {110 + dx, 75 + dy}) == mark;
+    };
+    assert(hit(2.5f, 2.5f) && !hit(3.5f, 2.5f));
+    ui_set_attribute(engine, mark, "stroke-linejoin", "round");
+    assert(!hit(2.5f, 2.5f) && hit(2, 2));
+    ui_set_attribute(engine, mark, "stroke-linejoin", "bevel");
+    assert(!hit(2, 2) && hit(1.5f, 1.5f));
+    ui_set_attribute(engine, mark, "rx", "8");
+    assert(!hit(1.5f, 1.5f));
     ui_remove(engine, root);
 }
 
