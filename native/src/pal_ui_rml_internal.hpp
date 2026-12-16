@@ -647,6 +647,8 @@ class UiFilterInstancer final : public Rml::FilterInstancer {
 
 public:
     explicit UiFilterInstancer(Rml::FilterInstancer& source);
+    bool ResolveAnimationFilter(Rml::Element& element, const Rml::FilterDeclaration& source,
+                                Rml::FilterDeclaration& resolved) const override;
     Rml::SharedPtr<Rml::Filter> InstanceFilter(const Rml::String& name,
                                                const Rml::PropertyDictionary& properties) override;
 };

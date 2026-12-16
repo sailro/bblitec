@@ -1,4 +1,5 @@
 #include "pal_ui_rml_internal.hpp"
+#include <RmlUi/Core/StyleSheetTypes.h>
 #include <numeric>
 
 namespace bbl {
@@ -676,7 +677,8 @@ class UiResolvedFilter final : public Rml::Filter {
     Rml::FilterInstancer& original;
     std::string name, arguments;
 
-    Rml::SharedPtr<Rml::Filter> resolve(Rml::Element& element) const {
+public:
+    Rml::PropertyDictionary resolve_properties(Rml::Element& element) const {
         // This bounded filter surface uses scalar arithmetic and CSS pixels.
         // Other units need their own typed admission rather than a zero viewport.
         std::string value = js::string_lower(arguments);
@@ -734,7 +736,12 @@ class UiResolvedFilter final : public Rml::Filter {
             !specification.ParsePropertyDeclaration(properties, "filter", value))
             throw std::runtime_error("Unsupported retained UI filter arguments: " + name);
         specification.SetPropertyDefaults(properties);
-        auto filter = original.InstanceFilter(name, properties);
+        return properties;
+    }
+
+private:
+    Rml::SharedPtr<Rml::Filter> resolve(Rml::Element& element) const {
+        auto filter = original.InstanceFilter(name, resolve_properties(element));
         if (!filter)
             throw std::runtime_error("Unsupported retained UI filter arguments: " + name);
         return filter;
@@ -797,6 +804,21 @@ UiFilterInstancer::UiFilterInstancer(Rml::FilterInstancer& source) : original(so
         definition.AddParser("bbl-filter-amount", unit);
     }
     arguments = definition.AddParser("string").GetId();
+}
+
+bool UiFilterInstancer::ResolveAnimationFilter(Rml::Element& element,
+                                               const Rml::FilterDeclaration& source,
+                                               Rml::FilterDeclaration& resolved) const {
+    // The pinned shadow instancer exposes the color, offsets and blur separately. Interpolating
+    // the deferred shorthand itself would swap the entire shadow at the halfway point.
+    if (source.type != "drop-shadow")
+        return false;
+    const auto* value = source.properties.GetProperty(arguments);
+    if (!value)
+        throw std::runtime_error("Missing retained UI filter arguments.");
+    const UiResolvedFilter filter(original, source.type, value->Get<Rml::String>());
+    resolved = {source.type, &original, filter.resolve_properties(element)};
+    return true;
 }
 
 Rml::SharedPtr<Rml::Filter>

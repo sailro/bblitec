@@ -270,6 +270,11 @@ int main() try {
         at(1800);
         filters = at(1825);
         assert(filters.size() == 1 && filters[0].kind == UiFilterKind::DropShadow);
+        assert(std::abs(filters[0].offset_x - .5f) < .001f &&
+               std::abs(filters[0].offset_y - 1.f) < .001f &&
+               std::abs(filters[0].sigma - .75f) < .001f);
+        assert(std::abs(filters[0].color[3] - .25f) < .005f &&
+               filters[0].color[0] == filters[0].color[3]);
         filters = at(1900);
         assert(filters.size() == 1 && filters[0].offset_x == 2 && filters[0].offset_y == 4 &&
                filters[0].sigma == 3 && filters[0].color[0] == 1);
@@ -285,6 +290,56 @@ int main() try {
         at(2000);
         filters = at(2010);
         assert(filters.size() == 2 && color(filters[0], "grayscale", 0) && filters[1].sigma == 0);
+        at(2100);
+        ui_set_style_property(engine, child, "filter", "none");
+        at(2100);
+        at(2200);
+        ui_set_style_property(engine, child, "filter", "drop-shadow(3px 4px 6px blue)");
+        at(2200);
+        filters = at(2210);
+        assert(filters.size() == 1 && filters[0].sigma == 0 && filters[0].offset_x < 0);
+    }
+    {
+        // An extra shadow fades in and out without changing the persistent shadow. Its
+        // omitted color follows the element, not the other element sharing the same keys.
+        Engine engine;
+        const auto sheet = ui_create_element(engine, "style");
+        ui_append_to_root(engine, sheet);
+        ui_set_style_keyframes(
+            engine, sheet,
+            "@keyframes shade{0%,100%{filter:drop-shadow(1px 2px 3px black);}"
+            "50%{filter:drop-shadow(1px 2px 3px black) drop-shadow(-8px 0 4px);}}");
+        ui_add_class_style(
+            engine, sheet, "shade",
+            "width:40px;height:30px;background:white;animation:shade 400ms linear infinite;");
+        fixture_time = 2300;
+        for (const char* color : {"red", "blue"}) {
+            const auto panel = ui_create_element(engine, "div");
+            ui_set_attribute(engine, panel, "class", "shade");
+            ui_set_style_property(engine, panel, "color", color);
+            ui_append_to_root(engine, panel);
+        }
+        UiRmlRuntime runtime(engine, window, 640, 480);
+        update_ui_rml_runtime(runtime, 640, 480);
+        for (int step = 1; step <= 9; ++step) {
+            fixture_time = 2300 + step * 50;
+            update_ui_rml_runtime(runtime, 640, 480);
+            const auto& frame = record_ui_rml_frame(runtime, 640, 480);
+            assert(frame.composites.size() == 2);
+            const float amount = 1.f - std::abs(step % 8 - 4) / 4.f;
+            for (std::size_t i = 0; i < frame.composites.size(); ++i) {
+                const auto& shadows = frame.composites[i].filters;
+                assert(!shadows.empty() && shadows[0].sigma == 3 && shadows[0].color[3] == 1);
+                if (amount == 0 && shadows.size() == 1)
+                    continue;
+                assert(shadows.size() == 2);
+                const auto& shadow = shadows[1];
+                assert(std::abs(shadow.sigma - amount * 4) < .001f);
+                assert(std::abs(shadow.offset_x + amount * 8) < .001f);
+                assert(std::abs(shadow.color[3] - amount) < .005f);
+                assert(shadow.color[i * 2] == shadow.color[3] && shadow.color[2 - i * 2] == 0);
+            }
+        }
     }
     {
         // Resolving an unchanged variable filter on a class change must not start

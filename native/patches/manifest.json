@@ -95,7 +95,7 @@
     {
       "library": "rmlui",
       "file": "native/patches/rmlui/0008-animations-and-transitions.patch",
-      "purpose": "CSS animations, transitions, easing functions, shorthand/duration/delay longhands, inline transitions, filter list equality, transform key ownership and box-shadow/colour interpolation",
+      "purpose": "CSS animations, transitions, easing functions, shorthand/duration/delay longhands, inline transitions, typed filter interpolation and list equality, transform key ownership and box-shadow/colour interpolation",
       "upstream": { "state": "unsubmitted" },
       "variants": ["all"]
     },
