@@ -102,7 +102,7 @@
     {
       "library": "rmlui",
       "file": "native/patches/rmlui/0009-inline-svg-rasterizer.patch",
-      "purpose": "Optional inline SVG rasterization callback for device-space coverage of small shapes",
+      "purpose": "Optional inline SVG rasterization callback with CSS pixel density and device-space coverage of small shapes",
       "upstream": { "state": "unsubmitted" },
       "variants": ["all"]
     },

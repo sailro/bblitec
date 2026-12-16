@@ -1808,6 +1808,15 @@ void UiRmlRuntime::sync_client_rects(bool all_elements,
             next_box = {origin.x / origin.w, origin.y / origin.w, content_size.x, content_size.y,
                         x.x / origin.w,      x.y / origin.w,      y.x / origin.w, y.y / origin.w};
         }
+        // A viewBox already scales to the zoomed content size. Without one,
+        // one SVG user unit is a CSS pixel at the element's effective zoom.
+        if (record.svg_namespace && !projected_elements[index].svg_view_box) {
+            const float zoom = element->GetComputedValues().zoom();
+            next_box.a *= zoom;
+            next_box.b *= zoom;
+            next_box.c *= zoom;
+            next_box.d *= zoom;
+        }
         if (next_rect != record.client_rect || next_box != record.content_box) {
             record.client_rect = next_rect;
             record.content_box = next_box;

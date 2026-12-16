@@ -115,6 +115,26 @@ static void check_svg_viewport(bbl::Engine& engine, bbl::pal::UiRmlRuntime& runt
     assert(!hit(2, 2) && hit(1.5f, 1.5f));
     ui_set_attribute(engine, mark, "rx", "8");
     assert(!hit(1.5f, 1.5f));
+    ui_set_style_property(engine, mark, "pointer-events", "fill");
+    ui_remove_attribute(engine, mark, "rx");
+    // Without a viewBox, user units are CSS pixels even when the element's CSS
+    // dimensions override its intrinsic dimensions.
+    ui_remove_attribute(engine, root, "viewBox");
+    ui_set_attribute(engine, root, "width", "100");
+    ui_set_attribute(engine, root, "height", "100");
+    check(50, 60, 20, 20);
+    ui_set_attribute(engine, mark, "x", "10");
+    ui_set_attribute(engine, mark, "y", "10");
+    check(10, 10, 20, 20);
+    // Keep the 160 by 100 texture size fixed: only the user-unit scale changes.
+    ui_set_style_property(engine, root, "zoom", "2");
+    ui_set_style_property(engine, root, "width", "80px");
+    ui_set_style_property(engine, root, "height", "50px");
+    ui_set_style_property(engine, root, "left", "10px");
+    ui_set_style_property(engine, root, "top", "7.5px");
+    check(20, 20, 40, 40);
+    ui_set_attribute(engine, root, "viewBox", "0 0 100 100");
+    check(40, 10, 20, 20);
     ui_remove(engine, root);
 }
 

@@ -80,11 +80,12 @@ inline bool draw(lunasvg::Bitmap& bitmap, const lunasvg::Element& shape,
 
 /** LunaSVG already applied the viewBox at the intrinsic size. Map that viewport to
  * the layout size without stretching the image or mutating the shared document. */
-inline lunasvg::Matrix viewport_matrix(lunasvg::Document& document, int width, int height) {
+inline lunasvg::Matrix viewport_matrix(lunasvg::Document& document, int width, int height,
+                                       float density) {
     const auto root = document.documentElement();
     const auto view = ui_svg_view_box(root.getAttribute("viewBox"));
     if (!view)
-        return {width / document.width(), 0, 0, height / document.height(), 0, 0};
+        return {density, 0, 0, density, 0, 0};
     const auto& aspect = root.getAttribute("preserveAspectRatio");
     const auto source = ui_svg_viewport(view, document.width(), document.height(), 1, aspect);
     const auto target = ui_svg_viewport(view, width, height, 1, aspect);
@@ -99,10 +100,10 @@ inline lunasvg::Matrix viewport_matrix(lunasvg::Document& document, int width, i
 
 /** Preserve document order. Only simple, independently composited fills can
  * be drawn layer by layer. Leave other documents entirely to LunaSVG. */
-inline lunasvg::Bitmap render(lunasvg::Document& document, int width, int height) {
+inline lunasvg::Bitmap render(lunasvg::Document& document, int width, int height, float density) {
     if (!(document.width() > 0 && document.height() > 0))
         return {};
-    const auto scale = viewport_matrix(document, width, height);
+    const auto scale = viewport_matrix(document, width, height, density);
     lunasvg::Bitmap bitmap(width, height);
     if (bitmap.isNull())
         return {};
