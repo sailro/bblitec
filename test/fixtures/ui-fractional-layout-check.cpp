@@ -188,6 +188,54 @@ int main() {
         ui_set_style_property(engine, row, "left", "400px");
         check(400, 232, 40);
     }
+    {
+        Engine engine;
+        // A button centers its formatted lines, including text below an inline wrapper.
+        // Chromium truncates half the spare height to 1/64 px before painting.
+        const auto button = ui_create_element(engine, "button");
+        ui_set_attribute(engine, button, "style",
+                         "position:absolute;top:10px;width:120px;padding:3px 4px 4px;border:0;"
+                         "font-size:11px;line-height:1.15;white-space:pre;");
+        const auto span = ui_create_element(engine, "span");
+        ui_set_text(engine, span, "Label");
+        ui_append_child(engine, button, span);
+        const auto badge = ui_create_element(engine, "span");
+        ui_set_attribute(engine, badge, "style", "position:absolute;width:3px;height:7px;");
+        ui_append_child(engine, button, badge);
+        ui_append_to_root(engine, button);
+        pal::UiRmlRuntime runtime(engine, window, 640, 480);
+        const auto element = [&](UiElementHandle handle) {
+            return runtime.projected_elements.at(handle.value).element;
+        };
+        const auto top = [](Rml::Element* node) {
+            return node->GetAbsoluteOffset(Rml::BoxArea::Border).y;
+        };
+        const float initial = top(element(span)->GetChild(0));
+        const float badge_top = top(element(badge));
+        ui_set_style_property(engine, button, "height", "22px");
+        pal::update_ui_rml_runtime(runtime, 640, 480);
+        assert(top(element(span)->GetChild(0)) == initial + 1.171875f);
+        assert(top(element(badge)) == badge_top + 1.171875f);
+        // An out-of-flow marker still follows the centered static position with no label.
+        ui_set_style_property(engine, span, "display", "none");
+        pal::update_ui_rml_runtime(runtime, 640, 480);
+        assert(top(element(badge)) == 20.5f);
+        ui_set_style_property(engine, span, "display", "inline");
+        ui_set_style_property(engine, badge, "top", "2.5px");
+        ui_set_style_property(engine, button, "height", "18px");
+        pal::update_ui_rml_runtime(runtime, 640, 480);
+        assert(top(element(span)->GetChild(0)) == initial);
+        assert(top(element(badge)) == 12.5f);
+        // Clipping does not turn a button's line baseline into its bottom edge.
+        ui_set_style_property(engine, button, "height", "30px");
+        ui_set_style_property(engine, button, "position", "static");
+        pal::update_ui_rml_runtime(runtime, 640, 480);
+        const float baseline = element(button)->GetBaseline();
+        assert(baseline > 0);
+        ui_set_style_property(engine, button, "overflow", "hidden");
+        pal::update_ui_rml_runtime(runtime, 640, 480);
+        assert(element(button)->GetBaseline() == baseline);
+    }
     SDL_DestroyWindow(window);
     SDL_Quit();
 }

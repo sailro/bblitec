@@ -29,82 +29,12 @@
 
 namespace bbl::pal {
 // RmlUi otherwise treats HTML buttons as generic elements. Reuse its form
-// control behavior for disabled focus, input activation and pseudo-classes,
-// and vertically center block/inline-block content when the button is taller
-// than its formatted children (e.g. stretched in a flex row, matching Chromium).
+// control behavior for disabled focus, input activation and pseudo-classes.
 class UiButtonElement : public Rml::ElementFormControl {
 public:
     explicit UiButtonElement(const Rml::String& tag) : ElementFormControl(tag) {}
     Rml::String GetValue() const override { return GetAttribute<Rml::String>("value", ""); }
     void SetValue(const Rml::String& value) override { SetAttribute("value", value); }
-
-protected:
-    void OnLayout() override {
-        ElementFormControl::OnLayout();
-        const auto display = GetDisplay();
-        if (display != Rml::Style::Display::InlineBlock && display != Rml::Style::Display::Block)
-            return;
-        const auto content_top = GetBox().GetPosition(Rml::BoxArea::Content).y;
-        const auto content_height = GetBox().GetSize(Rml::BoxArea::Content).y;
-        float min_top = 0.f, max_bottom = 0.f;
-        bool has_flow = false;
-        const auto include = [&](float top, float bottom) {
-            if (!has_flow) {
-                min_top = top;
-                max_bottom = bottom;
-                has_flow = true;
-            } else {
-                min_top = std::min(min_top, top);
-                max_bottom = std::max(max_bottom, bottom);
-            }
-        };
-        for (int index = 0; index < GetNumChildren(); ++index) {
-            auto* child = GetChild(index);
-            const auto pos = child->GetPosition();
-            if (pos == Rml::Style::Position::Absolute || pos == Rml::Style::Position::Fixed)
-                continue;
-            if (child->GetOffsetParent() != this)
-                continue;
-            const auto offset = child->GetRelativeOffset(Rml::BoxArea::Border);
-            if (auto* text = rmlui_dynamic_cast<Rml::ElementText*>(child)) {
-                const auto face = text->GetFontFaceHandle();
-                const float line_height = text->GetLineHeight();
-                float baseline_offset = line_height;
-                if (face) {
-                    const auto& metrics = Rml::GetFontEngineInterface()->GetFontMetrics(face);
-                    baseline_offset =
-                        (line_height - metrics.ascent - metrics.descent) * .5f + metrics.ascent;
-                }
-                for (const auto& line : text->GetLines()) {
-                    const float top = offset.y + line.position.y - baseline_offset;
-                    include(top, top + line_height);
-                }
-            } else {
-                const auto& box = child->GetBox();
-                include(offset.y - box.GetEdge(Rml::BoxArea::Margin, Rml::BoxEdge::Top),
-                        offset.y + box.GetSize(Rml::BoxArea::Border).y +
-                            box.GetEdge(Rml::BoxArea::Margin, Rml::BoxEdge::Bottom));
-            }
-        }
-        if (!has_flow)
-            return;
-        const float used = max_bottom - min_top;
-        if (content_height <= used + .5f)
-            return;
-        const float shift = std::floor((content_top + (content_height - used) * .5f) - min_top);
-        if (shift <= 0.f)
-            return;
-        for (int index = 0; index < GetNumChildren(); ++index) {
-            auto* child = GetChild(index);
-            const auto pos = child->GetPosition();
-            if (pos == Rml::Style::Position::Absolute || pos == Rml::Style::Position::Fixed)
-                continue;
-            if (child->GetOffsetParent() != this)
-                continue;
-            child->SetOffset(
-                child->GetRelativeOffset(Rml::BoxArea::Border) + Rml::Vector2f{0.f, shift}, this);
-        }
-    }
 };
 
 // HTML's first <summary> child of <details> carries an inline disclosure marker
