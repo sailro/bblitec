@@ -149,6 +149,7 @@ void queue_pointer(Uint32 type, float x = 20, Uint8 button = SDL_BUTTON_LEFT) {
         event.button.windowID = SDL_GetWindowID(window);
         event.button.button = button;
         event.button.down = type == SDL_EVENT_MOUSE_BUTTON_DOWN;
+        event.button.clicks = 1;
         event.button.x = x;
         event.button.y = 30;
     }
@@ -268,6 +269,13 @@ template <typename Driver> void exercise(int index) {
     assert((wheels == std::vector<double>{-100, 100, -100, 100}));
     state.frame_options.test_pass = false;
     // Replayed mouse packets survive touch-emulation filtering on every driver.
+    // Mouse activation carries a click count; pointer and boundary events do not.
+    std::vector<std::pair<std::string, double>> replay_details;
+    for (const auto* type : {"pointerdown", "mousedown", "pointerup", "mouseup", "click"})
+        on_dom_pointer(engine, DomEventTarget::canvas(), type, 89,
+                       [&, type](const PlatformMouseEvent& event) {
+                           replay_details.emplace_back(type, event.detail);
+                       });
     replay_source = "UiClick@20:30";
     state.input_replay = PlatformInputReplay{};
     engine.input_replay_next_frame = 0;
@@ -279,6 +287,10 @@ template <typename Driver> void exercise(int index) {
     ++state.frame;
     assert(driver.prepare() == FramePreparation::ready);
     assert(downs == 3 && clicks == 2);
+    assert((
+        replay_details ==
+        std::vector<std::pair<std::string, double>>{
+            {"pointerdown", 0}, {"mousedown", 1}, {"pointerup", 0}, {"mouseup", 1}, {"click", 1}}));
     state.frame_options.test_pass = false;
     replay_source.clear();
     state.input_replay = PlatformInputReplay{};
@@ -337,9 +349,11 @@ template <typename Driver> void exercise(int index) {
     engine.mouse_down_callbacks.add(2, [&](const PlatformMouseEvent& event) {
         assert(std::abs(event.client_x - engine.canvas_client_width / 2) < 0.001 &&
                std::abs(event.client_y - engine.canvas_client_height / 2) < 0.001);
+        assert(event.detail == 1);
         pointers.push_back("down " + std::to_string(static_cast<int>(event.button)));
     });
     engine.mouse_up_callbacks.add(2, [&](const PlatformMouseEvent& event) {
+        assert(event.detail == 1);
         pointers.push_back("up " + std::to_string(static_cast<int>(event.button)));
     });
     engine.mouse_move_callbacks.remove(1);
@@ -381,7 +395,10 @@ template <typename Driver> void exercise(int index) {
                 engine.pointer_lock_requested = false;
         });
     on_dom_pointer(engine, DomEventTarget::canvas(), "contextmenu", 90,
-                   [](const PlatformMouseEvent& event) { event.prevent_default(); });
+                   [](const PlatformMouseEvent& event) {
+                       assert(event.detail == 0);
+                       event.prevent_default();
+                   });
     consume_ui = true;
     for (const auto type : {SDL_EVENT_MOUSE_BUTTON_DOWN, SDL_EVENT_MOUSE_BUTTON_UP}) {
         queue_pointer(type, 20, SDL_BUTTON_RIGHT);

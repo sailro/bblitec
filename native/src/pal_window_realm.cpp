@@ -1114,10 +1114,7 @@ void dispatch_canvas_input(const WindowPointerEvent& packet) {
         dispatch_platform_mouse_move(*engine, mouse);
     } else if (event.type == SDL_EVENT_MOUSE_BUTTON_DOWN ||
                event.type == SDL_EVENT_MOUSE_BUTTON_UP) {
-        const PlatformMouseEvent mouse{.button = static_cast<double>(event.button.button - 1),
-                                       .buttons = dom_mouse_buttons(packet.buttons),
-                                       .client_x = event.button.x,
-                                       .client_y = event.button.y};
+        const auto mouse = platform_mouse_button(event.button, packet.buttons, 1.0);
         dispatch_platform_mouse_button(*engine, mouse, event.type == SDL_EVENT_MOUSE_BUTTON_DOWN);
     } else if (event.type == SDL_EVENT_MOUSE_WHEEL) {
         dispatch_platform_wheel_event(*engine, dom_wheel_delta(event.wheel, DomWheelAxis::y),

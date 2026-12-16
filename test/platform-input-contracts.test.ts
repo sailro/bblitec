@@ -334,6 +334,9 @@ int main() {
     {
         const auto events = drain_events();
         assert(events.size() == 17);
+        for (const auto& event : events)
+            if (event.type == SDL_EVENT_MOUSE_BUTTON_DOWN || event.type == SDL_EVENT_MOUSE_BUTTON_UP)
+                assert(event.button.clicks == 1);
         assert(events[0].type == SDL_EVENT_MOUSE_MOTION && events[0].motion.xrel == 100.f);
         assert(events[1].type == SDL_EVENT_MOUSE_MOTION && events[1].motion.x == 10.f &&
                events[1].motion.y == 20.f);

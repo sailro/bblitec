@@ -718,6 +718,8 @@ private:
         event.button.reserved = engine.input_replay_modifiers;
         event.button.button = button;
         event.button.down = down;
+        // A tape button is a single mouse press, not a keyboard activation (detail zero).
+        event.button.clicks = 1;
         event.button.x = x;
         event.button.y = y;
         queue(event);
@@ -1110,6 +1112,15 @@ inline double dom_mouse_buttons(SDL_MouseButtonFlags pressed) {
            ((pressed & SDL_BUTTON_X2MASK) != 0 ? 16.0 : 0.0);
 }
 
+inline PlatformMouseEvent platform_mouse_button(const SDL_MouseButtonEvent& button,
+                                                SDL_MouseButtonFlags pressed, double scale) {
+    return {.button = static_cast<double>(button.button - 1),
+            .buttons = dom_mouse_buttons(pressed),
+            .client_x = button.x * scale,
+            .client_y = button.y * scale,
+            .detail = static_cast<double>(button.clicks)};
+}
+
 /**
  * Preserve physical button state across SDL relative-mode motion packets.
  *
@@ -1402,12 +1413,8 @@ inline void handle_platform_event(const SDL_Event& event, Engine& engine, bool i
     if (event.type == SDL_EVENT_MOUSE_BUTTON_DOWN || event.type == SDL_EVENT_MOUSE_BUTTON_UP) {
         update_tracked_mouse_button(event.button);
         const SDL_MouseButtonFlags pressed = tracked_mouse_buttons();
-        const PlatformMouseEvent mouse_event{
-            .button = static_cast<double>(event.button.button - 1),
-            .buttons = dom_mouse_buttons(pressed),
-            .client_x = event.button.x * engine.canvas_window_to_client_scale,
-            .client_y = event.button.y * engine.canvas_window_to_client_scale,
-        };
+        const auto mouse_event =
+            platform_mouse_button(event.button, pressed, engine.canvas_window_to_client_scale);
         if (runtime_trace_enabled()) {
             std::cerr << "[bblite trace] input mouse-button state="
                       << (event.type == SDL_EVENT_MOUSE_BUTTON_DOWN ? "down" : "up")
@@ -1644,26 +1651,23 @@ inline std::shared_ptr<DomEventBatch> prepare_dom_platform_input(Engine& engine,
                event.type == SDL_EVENT_MOUSE_BUTTON_UP || event.type == SDL_EVENT_MOUSE_WHEEL) {
         const bool move = event.type == SDL_EVENT_MOUSE_MOTION,
                    wheel = event.type == SDL_EVENT_MOUSE_WHEEL;
+        const auto scale = engine.canvas_window_to_client_scale;
         if (!move && !wheel)
             update_tracked_mouse_button(event.button);
-        PlatformMouseEvent pointer{
-            .button = move || wheel ? -1.0 : static_cast<double>(event.button.button - 1),
-            .buttons = dom_mouse_buttons(tracked_mouse_buttons()),
-            .client_x = (move    ? event.motion.x
-                         : wheel ? event.wheel.mouse_x
-                                 : event.button.x) *
-                        engine.canvas_window_to_client_scale,
-            .client_y = (move    ? event.motion.y
-                         : wheel ? event.wheel.mouse_y
-                                 : event.button.y) *
-                        engine.canvas_window_to_client_scale,
-            .movement_x = move ? static_cast<double>(event.motion.xrel) : 0,
-            .movement_y = move ? static_cast<double>(event.motion.yrel) : 0,
-            .delta_x = wheel ? dom_wheel_delta(event.wheel, DomWheelAxis::x) : 0,
-            .delta_y = wheel ? dom_wheel_delta(event.wheel, DomWheelAxis::y) : 0,
-            .detail = move || wheel ? 0.0 : static_cast<double>(event.button.clicks),
-            .pressure = tracked_mouse_buttons() == 0 ? 0.0 : 0.5,
-        };
+        const auto pressed = tracked_mouse_buttons();
+        auto pointer = move || wheel
+            ? PlatformMouseEvent{
+                  .button = -1,
+                  .buttons = dom_mouse_buttons(pressed),
+                  .client_x = (move ? event.motion.x : event.wheel.mouse_x) * scale,
+                  .client_y = (move ? event.motion.y : event.wheel.mouse_y) * scale,
+                  .movement_x = move ? static_cast<double>(event.motion.xrel) : 0,
+                  .movement_y = move ? static_cast<double>(event.motion.yrel) : 0,
+                  .delta_x = wheel ? dom_wheel_delta(event.wheel, DomWheelAxis::x) : 0,
+                  .delta_y = wheel ? dom_wheel_delta(event.wheel, DomWheelAxis::y) : 0,
+              }
+            : platform_mouse_button(event.button, pressed, scale);
+        pointer.pressure = pressed == 0 ? 0.0 : 0.5;
         if (move && engine.pointer_lock_canvas)
             trace_pointer_motion(engine, event.motion, pointer);
         set_dom_pointer_context(engine.canvas_window_to_client_scale, pointer, event);
@@ -1682,8 +1686,10 @@ inline std::shared_ptr<DomEventBatch> prepare_dom_platform_input(Engine& engine,
         if (event.type == SDL_EVENT_MOUSE_BUTTON_UP && event.button.button == SDL_BUTTON_LEFT &&
             event.button.clicks == 2)
             batch->add(dom_event(pointer, "dblclick", path), true);
-        if (event.type == SDL_EVENT_MOUSE_BUTTON_UP && event.button.button == SDL_BUTTON_RIGHT)
+        if (event.type == SDL_EVENT_MOUSE_BUTTON_UP && event.button.button == SDL_BUTTON_RIGHT) {
+            pointer.detail = 0;
             batch->add(dom_event(pointer, "contextmenu", path), true);
+        }
     } else if (event.type == SDL_EVENT_WINDOW_MOUSE_LEAVE) {
         batch = dom_pointer_input(engine, DomPointerAction::Leave, PlatformMouseEvent{}, {});
     } else if (event.type == SDL_EVENT_WINDOW_FOCUS_LOST ||
