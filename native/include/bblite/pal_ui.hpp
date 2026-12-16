@@ -141,7 +141,7 @@ UiClientRect ui_get_client_rect(Engine& engine, UiElementHandle element);
 /** The element's content box as `ui_get_client_rect` measures its border box, in CSS pixels. */
 UiContentBox ui_get_content_box(Engine& engine, UiElementHandle element);
 /**
- * `getScreenCTM()` of an SVG element: its root's user space (viewBox, xMidYMid meet) in viewport
+ * `getScreenCTM()` of an SVG element: its root's user space (viewBox, preserveAspectRatio) in viewport
  * CSS pixels; none for an element outside the document.
  */
 js::Nullable<js::DomMatrixHandle> ui_svg_screen_ctm(Engine& engine, UiElementHandle element);

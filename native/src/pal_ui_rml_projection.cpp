@@ -1877,7 +1877,8 @@ pal::UiSvgViewport UiRmlRuntime::svg_viewport(UiElementHandle root, Rml::Vector2
     origin = element->GetAbsoluteOffset(Rml::BoxArea::Content);
     const auto size = element->GetBox().GetSize(Rml::BoxArea::Content);
     return pal::ui_svg_viewport(projected.svg_view_box, size.x, size.y,
-                                Rml::ElementUtilities::GetDensityIndependentPixelRatio(element));
+                                Rml::ElementUtilities::GetDensityIndependentPixelRatio(element),
+                                pal::ui_svg_aspect_ratio(ui_element(engine, root)));
 }
 
 std::optional<UiElementHandle> UiRmlRuntime::svg_hit(UiElementHandle root,

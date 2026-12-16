@@ -53,6 +53,58 @@ static void check_svg_coverage(bbl::Engine& engine, bbl::pal::UiRmlRuntime& runt
     sample(3, 9, 17, 0);
 }
 
+// The painted shape, its client rectangle and the pointer target share one viewport.
+static void check_svg_viewport(bbl::Engine& engine, bbl::pal::UiRmlRuntime& runtime) {
+    using namespace bbl;
+    const auto root = ui_create_svg_element(engine, "svg");
+    const auto mark = ui_create_svg_element(engine, "rect");
+    ui_set_attribute(engine, root, "viewBox", "10 20 100 100");
+    ui_set_attribute(engine, root, "style",
+                     "position:absolute;left:20px;top:15px;width:160px;height:100px;");
+    ui_set_attribute(engine, mark, "x", "50");
+    ui_set_attribute(engine, mark, "y", "60");
+    ui_set_attribute(engine, mark, "width", "20");
+    ui_set_attribute(engine, mark, "height", "20");
+    ui_set_attribute(engine, mark, "fill", "red");
+    ui_set_style_property(engine, mark, "pointer-events", "fill");
+    ui_append_child(engine, root, mark);
+    ui_append_to_root(engine, root);
+    const auto check = [&](int x, int y, int width, int height) {
+        pal::update_ui_rml_runtime(runtime, 320, 240);
+        runtime.sync_client_rects(true, nullptr);
+        const auto matrix = ui_svg_screen_ctm(engine, root);
+        assert(matrix && std::abs((*matrix)->a * 20 - width) < .001 &&
+               std::abs((*matrix)->d * 20 - height) < .001);
+        const auto bounds = ui_get_client_rect(engine, mark);
+        assert(std::abs(bounds.left - 20 - x) < .001 && std::abs(bounds.top - 15 - y) < .001);
+        assert(std::abs(bounds.bounding_width - width) < .001 &&
+               std::abs(bounds.bounding_height - height) < .001);
+        const auto& frame = pal::record_ui_rml_frame(runtime, 320, 240);
+        const auto texture = std::ranges::find_if(frame.textures, [](const auto& t) {
+            return t.width == 160 && t.height == 100 && t.rgba;
+        });
+        assert(texture != frame.textures.end());
+        for (int j = 0; j < 100; ++j) {
+            for (int i = 0; i < 160; ++i) {
+                const bool inside = i >= x && i < x + width && j >= y && j < y + height;
+                assert((texture->rgba->at((j * 160 + i) * 4 + 3) > 127) == inside);
+                if (j == y + height / 2 || i == x + width / 2)
+                    assert((runtime.svg_hit(root, {20.5f + i, 15.5f + j}) == mark) == inside);
+            }
+        }
+    };
+    check(70, 40, 20, 20);
+    ui_set_attribute(engine, root, "preserveAspectRatio", "none");
+    check(64, 40, 32, 20);
+    ui_set_attribute(engine, root, "preserveAspectRatio", "xMinYMin meet");
+    check(40, 40, 20, 20);
+    ui_set_attribute(engine, root, "preserveAspectRatio", "xMaxYMax slice");
+    check(64, 4, 32, 32);
+    ui_remove_attribute(engine, root, "preserveAspectRatio");
+    check(70, 40, 20, 20);
+    ui_remove(engine, root);
+}
+
 int run() {
     using namespace bbl;
     assert(SDL_Init(SDL_INIT_VIDEO));
@@ -284,6 +336,7 @@ int run() {
         assert(!ui_svg_screen_ctm(engine, ui_create_svg_element(engine, "svg")));
 
         check_svg_coverage(engine, runtime);
+        check_svg_viewport(engine, runtime);
 
         // A stylesheet's text-shadow:none reaches SVG text as font-effect:none.
         const auto label = ui_create_svg_element(engine, "text");

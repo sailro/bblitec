@@ -100,36 +100,65 @@ inline std::optional<std::vector<double>> numbers(std::string_view text) {
 } // namespace svg_hit_detail
 
 /** A root's viewBox (min-x, min-y, width, height); nullopt without a usable one. */
-inline std::optional<std::array<double, 4>> ui_svg_view_box(const UiElementRecord& root) {
-    const auto box = root.attributes.find("viewBox");
-    if (box == root.attributes.end())
-        return std::nullopt;
-    const auto values = svg_hit_detail::numbers(box->second);
+inline std::optional<std::array<double, 4>> ui_svg_view_box(std::string_view text) {
+    const auto values = svg_hit_detail::numbers(text);
     if (!values || values->size() != 4 || (*values)[2] <= 0 || (*values)[3] <= 0)
         return std::nullopt;
     return std::array<double, 4>{(*values)[0], (*values)[1], (*values)[2], (*values)[3]};
 }
 
-/**
- * The root's user space in its content box: a viewBox scales uniformly and centres (SVG 1.1 §7.7,
- * the default xMidYMid meet); without one a user unit is a CSS pixel, `unit` box pixels.
- */
+inline std::optional<std::array<double, 4>> ui_svg_view_box(const UiElementRecord& root) {
+    const auto box = root.attributes.find("viewBox");
+    return box == root.attributes.end() ? std::nullopt : ui_svg_view_box(box->second);
+}
+
+inline std::string_view ui_svg_aspect_ratio(const UiElementRecord& root) {
+    const auto ratio = root.attributes.find("preserveAspectRatio");
+    return ratio == root.attributes.end() ? std::string_view{} : std::string_view(ratio->second);
+}
+
+/** Map root user coordinates to the viewport for painting, screen matrices and pointer hits. */
 struct UiSvgViewport {
-    double scale = 1;
-    double x = 0;
-    double y = 0;
-    UiSvgPoint to_box(UiSvgPoint user) const { return {user.x * scale + x, user.y * scale + y}; }
-    UiSvgPoint to_user(UiSvgPoint box) const { return {(box.x - x) / scale, (box.y - y) / scale}; }
+    double scale_x = 1, scale_y = 1;
+    double x = 0, y = 0;
+    UiSvgPoint to_box(UiSvgPoint user) const {
+        return {user.x * scale_x + x, user.y * scale_y + y};
+    }
+    UiSvgPoint to_user(UiSvgPoint box) const {
+        return {(box.x - x) / scale_x, (box.y - y) / scale_y};
+    }
 };
 
 inline UiSvgViewport ui_svg_viewport(const std::optional<std::array<double, 4>>& view_box,
-                                     double width, double height, double unit) {
+                                     double width, double height, double unit,
+                                     std::string_view aspect) {
     if (!view_box)
-        return {unit, 0, 0};
-    const auto& view = *view_box;
-    const double scale = std::min(width / view[2], height / view[3]);
-    return {scale, (width - view[2] * scale) / 2 - view[0] * scale,
-            (height - view[3] * scale) / 2 - view[1] * scale};
+        return {unit, unit};
+    const auto& [left, top, w, h] = *view_box;
+    const double sx = width / w, sy = height / h;
+    aspect = detail::trim_css_token(aspect);
+    if (aspect == "none")
+        return {sx, sy, -left * sx, -top * sy};
+    if (aspect.empty())
+        aspect = "xMidYMid";
+    const auto alignment = [](std::string_view value) -> double {
+        if (value == "Min")
+            return 0;
+        if (value == "Mid")
+            return .5;
+        if (value == "Max")
+            return 1;
+        throw std::runtime_error("Unsupported retained SVG alignment.");
+    };
+    if (aspect.size() < 8 || aspect[0] != 'x' || aspect[4] != 'Y' ||
+        (aspect.size() > 8 && aspect.find_first_of(" \t\r\n", 8) != 8))
+        throw std::runtime_error("Unsupported retained SVG preserveAspectRatio.");
+    const auto mode = detail::trim_css_token(aspect.substr(8));
+    if (!mode.empty() && mode != "meet" && mode != "slice")
+        throw std::runtime_error("Unsupported retained SVG scaling mode.");
+    const double scale = mode == "slice" ? std::max(sx, sy) : std::min(sx, sy);
+    return {scale, scale, (width - w * scale) * alignment(aspect.substr(1, 3)) - left * scale,
+            (height - h * scale) * alignment(aspect.substr(5, 3)) - top * scale};
 }
 
 /** Whether `point` hits the shape: its fill, its stroke band or one of its glyph cells. */

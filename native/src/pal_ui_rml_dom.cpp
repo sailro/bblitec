@@ -527,11 +527,12 @@ js::Nullable<js::DomMatrixHandle> ui_svg_screen_ctm(Engine& engine, UiElementHan
         return std::nullopt;
     // A shape draws in its root's user space: SVG children carry no transform.
     const UiContentBox box = ui_get_content_box(engine, *root);
-    const auto viewport = pal::ui_svg_viewport(pal::ui_svg_view_box(ui_element(engine, *root)),
-                                               box.width, box.height, 1.0);
+    const auto& record = ui_element(engine, *root);
+    const auto viewport = pal::ui_svg_viewport(pal::ui_svg_view_box(record), box.width, box.height,
+                                               1.0, pal::ui_svg_aspect_ratio(record));
     return js::make_ref<js::DomMatrix>(
-        js::DomMatrix{box.a * viewport.scale, box.b * viewport.scale, box.c * viewport.scale,
-                      box.d * viewport.scale, box.left + box.a * viewport.x + box.c * viewport.y,
+        js::DomMatrix{box.a * viewport.scale_x, box.b * viewport.scale_x, box.c * viewport.scale_y,
+                      box.d * viewport.scale_y, box.left + box.a * viewport.x + box.c * viewport.y,
                       box.top + box.b * viewport.x + box.d * viewport.y});
 }
 

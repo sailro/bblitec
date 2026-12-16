@@ -78,9 +78,35 @@ inline bool draw(lunasvg::Bitmap& bitmap, const lunasvg::Element& shape,
     return true;
 }
 
+/** LunaSVG already applied the viewBox at the intrinsic size. Map that viewport to
+ * the layout size without stretching the image or mutating the shared document. */
+inline lunasvg::Matrix viewport_matrix(lunasvg::Document& document, int width, int height) {
+    const auto root = document.documentElement();
+    const auto view = ui_svg_view_box(root.getAttribute("viewBox"));
+    if (!view)
+        return {width / document.width(), 0, 0, height / document.height(), 0, 0};
+    const auto& aspect = root.getAttribute("preserveAspectRatio");
+    const auto source = ui_svg_viewport(view, document.width(), document.height(), 1, aspect);
+    const auto target = ui_svg_viewport(view, width, height, 1, aspect);
+    const double sx = target.scale_x / source.scale_x, sy = target.scale_y / source.scale_y;
+    return {static_cast<float>(sx),
+            0,
+            0,
+            static_cast<float>(sy),
+            static_cast<float>(target.x - source.x * sx),
+            static_cast<float>(target.y - source.y * sy)};
+}
+
 /** Preserve document order. Only simple, independently composited fills can
  * be drawn layer by layer. Leave other documents entirely to LunaSVG. */
 inline lunasvg::Bitmap render(lunasvg::Document& document, int width, int height) {
+    if (!(document.width() > 0 && document.height() > 0))
+        return {};
+    const auto scale = viewport_matrix(document, width, height);
+    lunasvg::Bitmap bitmap(width, height);
+    if (bitmap.isNull())
+        return {};
+    bitmap.clear(0);
     if (document.querySelectorAll("circle,path[transform],g[transform] path").empty() ||
         document.querySelectorAll("svg").size() != 1 ||
         document.querySelectorAll("*").size() !=
@@ -88,14 +114,11 @@ inline lunasvg::Bitmap render(lunasvg::Document& document, int width, int height
         !document
              .querySelectorAll(
                  "[stroke]:not([stroke=none]),[fill-rule],[opacity],[fill-opacity],[clip-path],[mask],[filter],[style],[display],[visibility]")
-             .empty())
-        return document.renderToBitmap(width, height);
+             .empty()) {
+        document.render(bitmap, scale);
+        return bitmap;
+    }
 
-    const lunasvg::Matrix scale(width / document.width(), 0, 0, height / document.height(), 0, 0);
-    lunasvg::Bitmap bitmap(width, height);
-    if (bitmap.isNull())
-        return {};
-    bitmap.clear(0);
     for (const auto& shape : document.querySelectorAll("circle,path,rect")) {
         auto owner = shape;
         while (!owner.isNull() && !owner.hasAttribute("fill"))
