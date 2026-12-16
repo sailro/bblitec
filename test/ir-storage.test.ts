@@ -30,6 +30,33 @@ function checked(source: string) {
     };
 }
 
+test("Object.assign returns its target and copies references, not source identity", () => {
+    const { program, checker, sourceFile } = createCompilerProgram(
+        `
+const nested={n:1};
+const target={};
+const source={child:nested};
+const result=Object.assign(target,source);
+result.child;
+`,
+        resolve("assign.ts"),
+    );
+    const ir = lowerProgram(program, checker, sourceFile);
+    const storage = analyzeStorage(ir, checker);
+    const sites = (value: IrExpression) =>
+        storage.layouts(value).map((layout) => layout.site.getText(sourceFile));
+    const reads: IrExpression[] = [];
+    walkFunction(ir.entry, (value) => {
+        if (value.kind === "property" && value.name === "child")
+            reads.push(value);
+    });
+    assert.equal(reads.length, 1);
+    const read = reads[0]!;
+    assert.ok(read.kind === "property");
+    assert.deepEqual(sites(read.object), ["{}"]);
+    assert.deepEqual(sites(read), ["{n:1}"]);
+});
+
 test("layouts flow through parameters, fields, array elements and callbacks", () => {
     const fileName = resolve("ir-storage.ts");
     const { program, checker, sourceFile } = createCompilerProgram(
@@ -40,7 +67,9 @@ const b = { x: 2, y: 3 };
 read(a); read(b);
 const holder = { at: a };
 holder.at;
-[a].map((each: Point) => each.x);
+const points: Point[] = [a];
+points.map((each: Point) => each.x);
+points.push(b);
 `,
         fileName,
     );
@@ -73,7 +102,12 @@ holder.at;
     const ids = (layouts: readonly IrLayout[]): number[] =>
         layouts.map((each) => each.id);
     assert.deepEqual(ids(storage.layouts(at)), [layoutA.id, layoutB.id]);
-    assert.deepEqual(ids(storage.layouts(parameter("each"))), [layoutA.id]);
+    // The callback sees both the element present when it was registered
+    // and the later addition to the same array's flow set.
+    assert.deepEqual(ids(storage.layouts(parameter("each"))), [
+        layoutA.id,
+        layoutB.id,
+    ]);
     assert.deepEqual(ids(storage.layouts(heldReads[0]!)), [layoutA.id]);
     assert.deepEqual(
         ids(
@@ -93,6 +127,98 @@ holder.at;
     assert.deepEqual(representationOf(checker, checker.getNumberType()), {
         kind: "number",
     });
+});
+
+test("wide cyclic flows retain every distinct layout across late and overlapping edges", () => {
+    const calls = Array.from(
+        { length: 97 },
+        (_, i) =>
+            `const p${i} = { x: ${i} }; ${i % 2 ? "left" : "right"}(p${i});`,
+    );
+    const { program, checker, sourceFile } = createCompilerProgram(
+        `interface Point { x: number }
+function left(a: Point): void { if (!a.x) right(a); }
+function right(b: Point): void { if (b.x) left(b); }
+${calls.join("\n")}
+left(p0); right(p1);
+function join(p: Point) { left(p); right(p); left(p); }
+join(p0); join(p32); join(p64); join(p96); join(p0);
+const unrelated = { x: -1 };
+`,
+        resolve("wide-flow.ts"),
+    );
+    const ir = lowerProgram(program, checker, sourceFile);
+    const storage = analyzeStorage(ir, checker);
+    const expected = ir.layouts.filter((layout) =>
+        /^\{ x: \d+ \}$/.test(layout.site.getText(sourceFile)),
+    );
+    assert.equal(expected.length, calls.length);
+    for (const name of ["left", "right"]) {
+        const fn = ir.functions.find((each) => each.name === name)!;
+        assert.deepEqual(
+            storage.layouts(fn.parameters[0]!.local).map((layout) => layout.id),
+            expected.map((layout) => layout.id),
+        );
+    }
+});
+
+test("overlapping wide mixed groups escape every allocation, including a new last word", () => {
+    const calls = Array.from(
+        { length: 75 },
+        (_, i) =>
+            `const p${i} = { x: ${i} };
+${i < 63 ? `first(p${i});` : ""}
+${i < 45 ? `subset(p${i});` : ""}
+last(p${i});`,
+    );
+    const { program, checker, sourceFile } = createCompilerProgram(
+        `function first(a: unknown): void {}
+function subset(b: unknown): void {}
+function last(c: unknown): void {}
+const marker = async () => 1;
+first(marker); subset(marker); last(marker);
+${calls.join("\n")}`,
+        resolve("wide-mixed.ts"),
+    );
+    const ir = lowerProgram(program, checker, sourceFile);
+    const objects = analyzeStorage(ir, checker)
+        .report()
+        .filter((line) => line.startsWith("allocation\tobject literal"));
+    assert.equal(objects.length, calls.length);
+    for (const line of objects)
+        assert.match(line, /\theld with values of another kind$/);
+});
+
+test("mixed fields and tuple slots escape all members, including values after the conflict", () => {
+    const { program, checker, sourceFile } = createCompilerProgram(
+        `interface Entry { cell: unknown }
+function accept(row: Entry) { return row.cell; }
+function pair(row: [unknown, number]) { return row[0]; }
+const a = { x: 1 }, b = { x: 2 }, c = { x: 3 };
+accept({ cell: a }); accept({ cell: b }); accept({ cell: [1] }); accept({ cell: c });
+const d = { x: 4 }, e = { x: 5 }, f = { x: 6 };
+pair([d, 0]); pair([e, 1]); pair([[1], 2]); pair([f, 3]);`,
+        resolve("mixed-slots.ts"),
+    );
+    const ir = lowerProgram(program, checker, sourceFile);
+    const report = analyzeStorage(ir, checker).report();
+    for (const slot of ["field cell", "tuple slot 0"]) {
+        const mixed = report.filter((line) =>
+            line.endsWith(`\t${slot} holds values of several kinds`),
+        );
+        assert.equal(
+            mixed.filter((line) =>
+                line.startsWith("allocation\tobject literal"),
+            ).length,
+            3,
+            slot,
+        );
+        assert.equal(
+            mixed.filter((line) => line.startsWith("allocation\tarray")).length,
+            1,
+            slot,
+        );
+    }
 });
 
 test("a union of primitives is a native variant; an untagged mix is dynamic; a nullable object keeps its absence", () => {
@@ -241,6 +367,32 @@ console.log(visit(4, at), either(shown), either((i) => i), shown, factorial(3));
     assert.notEqual(parameter("either"), "closure");
 });
 
+test("a function reference may take a group of other callbacks but not its own group", () => {
+    for (const recursive of [true, false]) {
+        const { program, checker, sourceFile } = createCompilerProgram(
+            `type Items = ${recursive ? "Step[]" : "Array<() => number>"};
+type Step = (values: Items) => number;
+const first: Step = (values) => values.length;
+const second: Step = (values) => values.length + 1;
+function run(op: Step, items: Items): number { return op(items) + op(items); }
+console.log(run(first, [${recursive ? "first, second" : "() => 3, () => 4"}]),
+            run(second, [${recursive ? "second, first" : "() => 5, () => 6"}]));`,
+            resolve("callback-groups.ts"),
+        );
+        const ir = lowerProgram(program, checker, sourceFile);
+        const storage = analyzeStorage(ir, checker);
+        const run = ir.functions.find((fn) => fn.name === "run")!;
+        assert.deepEqual(
+            run.parameters.map(
+                ({ local }) => storage.representation(local).kind,
+            ),
+            recursive
+                ? ["dynamic", "dynamic"]
+                : ["function-ref", "typed-array"],
+        );
+    }
+});
+
 test("reports why storage holds each value dynamically", () => {
     const fileName = resolve("ir-storage.ts");
     const { program, checker, sourceFile } = createCompilerProgram(
@@ -320,6 +472,82 @@ console.log(touch(state), state.buf[0], kept?.length, len);
     assert.equal(localRep("state").kind, "struct");
     assert.equal(storage.instances(ir.classes[0]!).kind, "struct");
     assert.equal(localRep("len").kind, "number");
+});
+
+function checkReturnKinds(
+    source: string,
+    expected: Record<string, "dynamic" | "number" | "handle">,
+) {
+    const { program, checker, sourceFile } = createCompilerProgram(
+        source,
+        resolve("ir-storage-returns.ts"),
+    );
+    const ir = lowerProgram(program, checker, sourceFile);
+    const storage = analyzeStorage(ir, checker);
+    for (const [name, kind] of Object.entries(expected)) {
+        const fn = ir.functions.find((item) => item.name === name);
+        assert.ok(fn, name);
+        const rep = storage.representation(fn);
+        assert.equal(rep.kind, "function");
+        assert.equal(rep.result.kind, kind, name);
+    }
+}
+
+test("recursive return summaries distinguish unchecked and numeric cycles", () => {
+    checkReturnKinds(
+        `
+function sample(data: Float32Array, i: number) {
+    let current = 1;
+    function first(n: number): number {
+        if (n > 0) return second(n - 1);
+        return current;
+    }
+    function second(n: number): number { return first(n); }
+    function safe(n: number): number {
+        return n > 0 ? again(n - 1) : 1;
+    }
+    function again(n: number): number { return safe(n); }
+    const before = first(1);
+    current = data[i];
+    console.log(before, second(1), safe(1), again(2));
+}
+sample(new Float32Array([3]), 1);
+`,
+        {
+            second: "dynamic",
+            first: "dynamic",
+            safe: "number",
+            again: "number",
+        },
+    );
+});
+
+test("handle return summaries follow captured locals and named and computed field writes", () => {
+    checkReturnKinds(
+        `
+function sample(pool: HTMLElement[], index: number, key: "left" | "right") {
+    const start: HTMLElement = document.createElement("span");
+    let current = start;
+    const state = { plain: start, left: start, right: start, stable: start };
+    function local() { return current; }
+    function named() { return state.plain; }
+    function keyed() { return state.left; }
+    function stable() { return state.stable; }
+    const before = local();
+    current = pool[index];
+    state.plain = pool[index];
+    state[key] = pool[index];
+    console.log(before, local(), named(), keyed(), stable());
+}
+sample([], 1, "left");
+`,
+        {
+            local: "dynamic",
+            named: "dynamic",
+            keyed: "dynamic",
+            stable: "handle",
+        },
+    );
 });
 
 test("unchecked element reads from native closure arrays preserve optional absence", () => {

@@ -224,9 +224,22 @@ export interface ArraySite {
  * call rules that read what the set holds.
  */
 export class FlowNode {
-    readonly values = new Set<Allocation>();
-    readonly targets = new Set<FlowNode>();
-    readonly rules: ((value: Allocation) => void)[] = [];
+    /** Insertion order is observable in group selection and diagnostics. */
+    readonly values: Allocation[] = [];
+    /** Membership index for wide sets, keyed by this flow analysis's allocation IDs. */
+    membership?: number[];
+    /** Last allocation checked against this monotonically growing index. */
+    lastAllocationId = -1;
+    targets?: Set<FlowNode>;
+    rules?: ((value: Allocation) => void)[];
+
+    /** Prove containment for indexed sets only; small sets use the ordinary walk. */
+    coveredBy(bits: readonly number[] | undefined): boolean {
+        if (!bits || !this.membership) return false;
+        for (let i = 0; i < this.membership.length; ++i)
+            if ((this.membership[i] ?? 0) & ~(bits[i] ?? 0)) return false;
+        return true;
+    }
 }
 
 export const isLayout = (value: Allocation): value is IrLayout =>
@@ -711,18 +724,17 @@ export function storesValue(assign: {
     );
 }
 
-/**
- * How a value of `type` is held: a primitive kind, an object, an array of
- * a held element, a function, or `dynamic` where the type mixes kinds a
- * native value cannot hold together (`string | number`, `unknown`,
- * `any`, a nullable primitive), or holds only `null` or `undefined`.
- */
-/** Memoized `representationOf(checker, type, bakedVideos)` per checker (pure function of `ts.Type`). */
+class RepresentationCache {
+    readonly held = new WeakMap<ts.Type, IrRepresentation>();
+    readonly active = new Set<ts.Type>();
+}
+
 const representationCache = new WeakMap<
     ts.TypeChecker,
-    [WeakMap<ts.Type, IrRepresentation>, WeakMap<ts.Type, IrRepresentation>]
+    [RepresentationCache, RepresentationCache]
 >();
 
+/** How a checked type is held, before the allocation analysis narrows it. */
 export function representationOf(
     checker: ts.TypeChecker,
     type: ts.Type,
@@ -732,14 +744,29 @@ export function representationOf(
     if (!pair)
         representationCache.set(
             checker,
-            (pair = [new WeakMap(), new WeakMap()]),
+            (pair = [new RepresentationCache(), new RepresentationCache()]),
         );
-    const cache = pair[bakedVideos ? 1 : 0];
-    const cached = cache.get(type);
+    const { held, active } = pair[bakedVideos ? 1 : 0];
+    const cached = held.get(type);
     if (cached) return cached;
-    const computed = computeRepresentationOf(checker, type, bakedVideos);
-    cache.set(type, computed);
-    return computed;
+    if (active.has(type)) {
+        // A recursive array or call signature has no finite value type.
+        // Box the whole cycle, independent of which member was asked first.
+        const cycle = [...active];
+        const boxed = { kind: "dynamic" } as const;
+        for (const member of cycle.slice(cycle.indexOf(type)))
+            held.set(member, boxed);
+        return boxed;
+    }
+    active.add(type);
+    try {
+        const computed = computeRepresentationOf(checker, type, bakedVideos);
+        const result = held.get(type) ?? computed;
+        held.set(type, result);
+        return result;
+    } finally {
+        active.delete(type);
+    }
 }
 
 function computeRepresentationOf(
@@ -856,7 +883,7 @@ function computeRepresentationOf(
 /**
  * The native handle a value of a type is: an engine object's, a DOM
  * platform object's (`DOM_PLATFORM_HANDLES`), a Web Audio object's
- * (`domAudioHandleKind`; media elements and streams not yet), or a DOM node's retained UI
+ * (`domAudioHandleKind`; except media elements), or a DOM node's retained UI
  * element (`isUiElementHandleType`). An element's class list, style
  * declaration and dataset are its element's handle too: their operations
  * take the element.
@@ -909,7 +936,9 @@ function computeNativeHandleKind(
         audio === "audio-context" ||
         audio === "audio-node" ||
         audio === "audio-param" ||
-        audio === "audio-buffer"
+        audio === "audio-buffer" ||
+        audio === "media-stream" ||
+        audio === "media-stream-track"
     )
         return audio;
     return isUiElementHandleType(type.symbol) ||

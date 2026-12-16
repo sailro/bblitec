@@ -17,6 +17,7 @@ import {
     type IrLayout,
     type IrLocal,
     type IrPlace,
+    type IrPrivateName,
     type IrProgram,
     type IrStatement,
     type IrStored,
@@ -495,6 +496,9 @@ function lenientNumberReads(
     return operands;
 }
 
+/** Values, local bindings and private names have their own storage places. */
+type FlowKey = IrExpression | IrLocal | IrPrivateName;
+
 /** The solved inclusion-based flow graph and whole-program pre-scans. */
 export interface StorageFlowResult {
     readonly awaitedOnly: ReadonlySet<IrFunction>;
@@ -502,7 +506,7 @@ export interface StorageFlowResult {
     readonly entryLoops: ReadonlyMap<IrLocal, IrExpression>;
     readonly tested: ReadonlySet<object>;
     readonly numericOperands: ReadonlySet<IrExpression>;
-    readonly nodes: ReadonlyMap<object, FlowNode>;
+    readonly nodes: ReadonlyMap<FlowKey, FlowNode>;
     readonly fields: ReadonlyMap<string, FlowNode>;
     readonly returns: ReadonlyMap<IrFunction, FlowNode>;
     readonly receivers: ReadonlyMap<IrFunction, FlowNode>;
@@ -553,14 +557,15 @@ export function buildStorageFlow(
     const numericOperands = lenientNumberReads(program, checker);
     /** The values a map entry's index 1 reads, by its loop's iterable (`entryLoops`). */
     const entryValues = new Map<IrExpression, FlowNode>();
-    const nodes = new Map<object, FlowNode>();
+    const nodes = new Map<FlowKey, FlowNode>();
     const fields = new Map<string, FlowNode>();
     const returns = new Map<IrFunction, FlowNode>();
     const receivers = new Map<IrFunction, FlowNode>();
     const sites = new Map<ts.Node, ArraySite>();
-    const pending: [FlowNode, Allocation][] = [];
+    const pending: FlowNode[] = [];
+    const pendingValues: Allocation[] = [];
 
-    const node = (key: object): FlowNode => {
+    const node = (key: FlowKey): FlowNode => {
         return memo(nodes, key, () => new FlowNode());
     };
     const field = (layout: IrLayout, name: string): FlowNode => {
@@ -689,18 +694,56 @@ export function buildStorageFlow(
         rule(on, (allocation) => {
             if (isLayout(allocation)) reshape(allocation, why);
         });
-    const add = (into: FlowNode, value: Allocation): void => {
-        if (into.values.has(value)) return;
-        into.values.add(value);
-        pending.push([into, value]);
+    // Only allocations in wide sets need IDs. Most nodes hold zero or
+    // one value, but a wide node can receive the same value over many edges.
+    const ids = new Map<Allocation, number>();
+    const allocationId = (value: Allocation): number => {
+        let id = ids.get(value);
+        if (id === undefined) ids.set(value, (id = ids.size));
+        return id;
+    };
+    const mark = (bits: number[], id: number): boolean => {
+        const word = id >>> 5;
+        const mask = 1 << (id & 31);
+        const before = bits[word] ?? 0;
+        if (before & mask) return false;
+        bits[word] = before | mask;
+        return true;
+    };
+    const add = (into: FlowNode, value: Allocation, id?: number): void => {
+        if (into.membership) {
+            // The work stack often sends the same allocation down several
+            // converging paths in a row. Its bit stays set after the first.
+            const key = id ?? allocationId(value);
+            if (into.lastAllocationId === key) return;
+            into.lastAllocationId = key;
+            if (!mark(into.membership, key)) return;
+        } else {
+            if (into.values.includes(value)) return;
+            if (into.values.length === 32) {
+                const bits: number[] = [];
+                for (const held of into.values) mark(bits, allocationId(held));
+                mark(bits, id ?? allocationId(value));
+                into.membership = bits;
+            }
+        }
+        into.values.push(value);
+        // A later edge or rule replays all existing values when installed.
+        // Until the first consumer, there is nothing to propagate.
+        if (!into.targets && !into.rules) return;
+        pending.push(into);
+        pendingValues.push(value);
     };
     const flow = (from: FlowNode, into: FlowNode): void => {
-        if (from === into || from.targets.has(into)) return;
-        from.targets.add(into);
+        if (from === into || from.targets?.has(into)) return;
+        (from.targets ??= new Set<FlowNode>()).add(into);
+        // A later edge often joins nodes already holding the same set.
+        // Keep the edge for future growth, but skip a redundant replay.
+        if (from.coveredBy(into.membership)) return;
         for (const value of from.values) add(into, value);
     };
     const rule = (on: FlowNode, fire: (value: Allocation) => void): void => {
-        on.rules.push(fire);
+        (on.rules ??= []).push(fire);
         for (const value of [...on.values]) fire(value);
     };
     const typedSites = new Map<ts.Node, TypedSite>();
@@ -904,6 +947,7 @@ export function buildStorageFlow(
                             const slot = field(allocation, name);
                             flow(into, slot);
                             flow(slot, into);
+                            storeInto(slot, stored);
                         }
                     else
                         reshape(
@@ -1577,6 +1621,21 @@ export function buildStorageFlow(
                 }
                 return;
             }
+            case "Object.assign": {
+                // The result aliases the target, not its sources. Only the
+                // values of the sources' own properties flow into it.
+                const [target, ...sources] = args;
+                if (!target) return;
+                rule(target, (allocation) => {
+                    // A callable with attached properties stays a dynamic
+                    // object, not a closed call target.
+                    if (!isLayout(allocation)) return;
+                    add(result, allocation);
+                    for (const source of sources)
+                        copyFields(source, allocation, []);
+                });
+                return;
+            }
             case "Object.freeze":
                 if (args[0]) flow(args[0], result);
                 return;
@@ -1852,12 +1911,14 @@ export function buildStorageFlow(
                 );
         block(fn.body, fn);
     }
-    // To the fixed point: each allocation a node gains fires its rules and
-    // reaches its targets once.
-    for (let next = pending.pop(); next; next = pending.pop()) {
-        const [at, value] = next;
-        for (const target of at.targets) add(target, value);
-        for (const fire of at.rules) fire(value);
+    // Drain the work stack to a fixed point, visiting targets in insertion order.
+    for (let at = pending.pop(); at; at = pending.pop()) {
+        const value = pendingValues.pop()!;
+        if (at.targets) {
+            const id = ids.get(value);
+            for (const target of at.targets) add(target, value, id);
+        }
+        if (at.rules) for (const fire of at.rules) fire(value);
     }
 
     // A function's layouts are those its calls return.
