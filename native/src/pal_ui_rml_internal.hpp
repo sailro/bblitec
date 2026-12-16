@@ -312,23 +312,6 @@ inline void note_attribute_order(UiElementRecord& record, const std::string& nam
         record.attribute_order.push_back(name);
 }
 
-inline void mark_ui_changed(Engine& engine, bool style_changed = false) {
-    ++engine.ui_revision;
-    if (style_changed)
-        ++engine.ui_style_revision;
-}
-
-/** Use only when the mutation affects exactly these records. The Window can then
- * publish them without copying unrelated nodes, including retained detached trees. */
-inline void mark_ui_records_changed(Engine& engine, std::initializer_list<UiElementHandle> handles,
-                                    bool style_changed = false) {
-    mark_ui_changed(engine, style_changed);
-    ++engine.ui_record_revision;
-    for (const auto handle : handles)
-        if (handle.value != invalid_handle)
-            ui_element(engine, handle).record_revision = engine.ui_record_revision;
-}
-
 inline void mark_ui_changed(Engine& engine, const UiElementRecord& record) {
     mark_ui_changed(engine, record.tag == "style");
 }

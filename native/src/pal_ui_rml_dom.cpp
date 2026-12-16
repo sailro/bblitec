@@ -700,7 +700,7 @@ void ui_set_checked(Engine& engine, UiElementHandle element, bool checked) {
     if (record.checked == checked)
         return;
     record.checked = checked;
-    mark_ui_changed(engine, record);
+    mark_ui_records_changed(engine, {element});
 }
 
 bool ui_get_selected(Engine& engine, UiElementHandle element) {
@@ -720,14 +720,14 @@ void ui_set_selected(Engine& engine, UiElementHandle element, bool selected) {
             auto& option = ui_element(engine, sibling);
             if (sibling != element && option.tag == "option" && ui_get_selected(engine, sibling)) {
                 option.selected = false;
-                mark_ui_changed(engine, option);
+                mark_ui_records_changed(engine, {sibling});
             }
         }
     }
     if (record.selected == selected)
         return;
     record.selected = selected;
-    mark_ui_changed(engine, record);
+    mark_ui_records_changed(engine, {element});
 }
 
 void normalize_select_selection(Engine& engine, UiElementHandle parent, UiElementHandle preferred) {
@@ -2105,6 +2105,7 @@ void ui_replace_children(Engine& engine, UiElementHandle parent) {
         if (!style_changed && ui_subtree_has_style(engine, child))
             style_changed = true;
         ui_element(engine, child).parent = {};
+        mark_ui_records_changed(engine, {child});
     }
     if (!replaces_markup && record.children.empty() && record.text.empty() &&
         record.inner_rml.empty()) {
@@ -2113,9 +2114,7 @@ void ui_replace_children(Engine& engine, UiElementHandle parent) {
     record.children.clear();
     record.text.clear();
     record.inner_rml.clear();
-    if (style_changed && record.tag != "style")
-        ++engine.ui_style_revision;
-    mark_ui_changed(engine, record);
+    mark_ui_records_changed(engine, {parent}, style_changed || record.tag == "style");
 }
 
 UiElementHandle ui_remove_child(Engine& engine, UiElementHandle parent, UiElementHandle child) {

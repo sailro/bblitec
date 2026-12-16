@@ -591,6 +591,50 @@ int main() {
         assert(ui_element(display, replacement).event_callbacks.empty());
         assert(!ui_element(display, replacement).attributes.contains("class"));
 
+        // The listener index travels with a record delta, even without element writes.
+        const auto before_input = source.ui_revision;
+        const auto input_records = source.ui_record_revision;
+        on_dom_pointer(source, DomEventTarget::node(replacement.value), "pointerdown", 901,
+                       [](const PlatformMouseEvent&) {});
+        assert(source.ui_only_records_changed_since(before_input, input_records));
+        auto input_update = snapshot_document(source, std::nullopt, 0, input_records);
+        assert(input_update->elements.empty());
+        apply_document(display, std::move(*input_update), {});
+        assert(dom_input(display).pointer_elements.contains(replacement.value));
+        assert(dom_input(display).event_types.contains("pointerdown"));
+
+        // Clearing children changes the parent and each direct child, not unrelated slots.
+        const auto before_clear = source.ui_revision;
+        const auto clear_records = source.ui_record_revision;
+        ui_replace_children(source, first);
+        assert(source.ui_only_records_changed_since(before_clear, clear_records));
+        auto cleared = snapshot_document(source, std::nullopt, 0, clear_records);
+        assert(cleared->elements.size() == 3);
+        ui_append_child(source, second, replacement);
+        apply_document(display, std::move(*cleared), {});
+        assert(ui_element(display, first).children.empty());
+        assert(ui_element(display, label).parent.value == invalid_handle);
+        assert(ui_element(display, replacement).parent.value == invalid_handle);
+
+        const auto check = ui_create_element(source, "input");
+        const auto select = ui_create_element(source, "select");
+        const auto a = ui_create_element(source, "option");
+        const auto b = ui_create_element(source, "option");
+        ui_append_child(source, select, a);
+        ui_append_child(source, select, b);
+        assert(ui_get_selected(source, a));
+        apply_document(display, std::move(*snapshot_document(source)), {});
+        const auto before_controls = source.ui_revision;
+        const auto control_records = source.ui_record_revision;
+        ui_set_checked(source, check, true);
+        ui_set_selected(source, b, true);
+        assert(source.ui_only_records_changed_since(before_controls, control_records));
+        auto controls = snapshot_document(source, std::nullopt, 0, control_records);
+        assert(controls->elements.size() == 4);
+        apply_document(display, std::move(*controls), {});
+        assert(ui_get_checked(display, check));
+        assert(!ui_get_selected(display, a) && ui_get_selected(display, b));
+
         const auto revision = source.ui_revision;
         const auto records = source.ui_record_revision;
         const auto body = ui_document_root(source, UiDocumentPart::Body);

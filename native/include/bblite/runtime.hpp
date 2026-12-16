@@ -23,6 +23,7 @@
 #include <cstring>
 #include <deque>
 #include <functional>
+#include <initializer_list>
 #include <list>
 #include <map>
 #include <limits>
@@ -6748,6 +6749,23 @@ engine_object_identity(const TransformNodeHandle& node) noexcept {
 /** A reused slot takes the next generation, so the pair names one object. */
 [[nodiscard]] constexpr std::uint64_t engine_object_identity(UiElementHandle element) noexcept {
     return (std::uint64_t{element.generation} << 32) | element.value;
+}
+
+inline void mark_ui_changed(Engine& engine, bool style_changed = false) {
+    ++engine.ui_revision;
+    if (style_changed)
+        ++engine.ui_style_revision;
+}
+
+/** Use only when the mutation affects exactly these records. The Window can then
+ * publish them without copying unrelated nodes, including retained detached trees. */
+inline void mark_ui_records_changed(Engine& engine, std::initializer_list<UiElementHandle> handles,
+                                    bool style_changed = false) {
+    mark_ui_changed(engine, style_changed);
+    ++engine.ui_record_revision;
+    for (const auto handle : handles)
+        if (handle.value != invalid_handle)
+            handle_at(engine.ui_elements, handle).record_revision = engine.ui_record_revision;
 }
 
 /** Reconstructs the live generational handle for a UI element slot, or an invalid handle if absent/retired. */

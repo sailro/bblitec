@@ -320,7 +320,8 @@ inline DomInput& listen_dom_pointer(Engine& engine, DomEventTarget target,
     if (new_type || new_element) {
         ++input.revision;
 #if BBLITE_HAS_UI
-        ++engine.ui_revision;
+        // The Window sends the hit-test index separately; no element record changed.
+        mark_ui_records_changed(engine, {});
 #endif
     }
     return input;
