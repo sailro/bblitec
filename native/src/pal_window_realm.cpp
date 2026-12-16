@@ -1624,10 +1624,13 @@ void publish_window_document(DocumentPublication mode) {
 /** Finish any measured layout after the animation callbacks and their microtasks.
  * The fixed clock also advances CSS animations to the frame's capture time. */
 void render_window_document() {
-    auto& host = *current_document().host;
+    auto& doc = current_document();
+    auto& host = *doc.host;
     if (EventLoop::current().fixed_animation_time())
         publish_window_document(DocumentPublication::render);
-    else if (host.layout_awaits_render)
+    // A canvas can start publishing before the engine selects a fixed clock.
+    // Waiting for the periodic document tick would lose its first capture frames.
+    else if (host.layout_awaits_render || (host.capture_frame_count && !doc.canvases.empty()))
         publish_window_document(DocumentPublication::await_display);
     else
         return;

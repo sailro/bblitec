@@ -131,8 +131,10 @@ struct ScreenshotPresenter final : WindowPresenter {
     bool can_present() override { return true; }
     bool present(std::span<const WindowCanvasFrame> frames, const UiRenderFrame& ui,
                  const std::string& capture) override {
-        if (engine_capture && !frames.empty())
-            saw_canvas = true;
+        if (engine_capture && !frames.empty() && !saw_canvas.exchange(true)) {
+            assert(frames.front().frame.sequence == 1);
+            assert(!ui.draws.empty());
+        }
         if (!checked_cleanup && !checkpoint_frames.empty()) {
             for (const auto& checkpoint :
                  window_screenshot_checkpoints(checkpoint_frames, read_frame_options(), 6)) {
