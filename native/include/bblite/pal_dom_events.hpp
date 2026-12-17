@@ -243,6 +243,12 @@ struct PlatformGamepadEvent : PlatformEventFlags {
     GamepadHandle gamepad{};
 };
 
+/** A native scrollbar shares its owner's DOM path, not its click behavior. */
+struct DomPointerHit {
+    std::vector<DomEventTarget> path;
+    bool scrollbar = false;
+};
+
 struct DomInput {
     DomEventListeners<PlatformMouseEvent> pointer;
     DomEventListeners<PlatformKeyboardEvent> keyboard;
@@ -260,7 +266,10 @@ struct DomInput {
     std::uint64_t revision = 0;
     std::function<void(const PlatformMouseEvent&)> pointer_sink;
     std::function<void(std::shared_ptr<DomEventBatch>)> batch_sink;
-    std::function<std::vector<DomEventTarget>(double, double)> hit_path;
+    std::function<DomPointerHit(double, double)> hit_test;
+    [[nodiscard]] std::vector<DomEventTarget> hit_path(double x, double y) const {
+        return hit_test(x, y).path;
+    }
     /**
      * `document.elementFromPoint`: the topmost represented element at a viewport point in CSS
      * pixels, the canvas where the page lays nothing over it, the Document where the page lays
@@ -272,6 +281,7 @@ struct DomInput {
     std::function<void()> end_withheld_press;
     std::vector<DomEventTarget> hover_path;
     std::vector<DomEventTarget> pressed_path;
+    std::optional<DomEventTarget> scrollbar_press;
     std::shared_ptr<DomPointerCaptures> pointer_captures = std::make_shared<DomPointerCaptures>();
     /** The pointer capture target override per pointer: where prepared input is targeted. */
     std::map<double, DomEventTarget> capture_overrides;
@@ -1119,18 +1129,33 @@ inline bool dom_activates(const DomInput& input, DomEventTarget target) {
  * capture ends; boundary events then reach the pointer's position. */
 inline std::shared_ptr<DomEventBatch> dom_pointer_input(Engine& engine, DomPointerAction action,
                                                         PlatformMouseEvent payload,
-                                                        std::vector<DomEventTarget> path) {
+                                                        std::vector<DomEventTarget> path,
+                                                        bool scrollbar = false) {
     auto batch = std::make_shared<DomEventBatch>();
     auto& input = dom_input(engine);
+    // Native scrollbar drags consume motion. Release reaches the press owner
+    // even outside the bar, without arming click or applying pointer capture.
+    if (input.scrollbar_press && action == DomPointerAction::Move)
+        return batch;
+    const bool scrollbar_release =
+        input.scrollbar_press && action == DomPointerAction::Up && payload.button == 0;
+    if (action == DomPointerAction::Cancel)
+        input.scrollbar_press.reset();
     // The click count `payload.detail` carries is mousedown's, mouseup's and
     // click's alone; pointer, capture and boundary events read 0.
     const double clicks = std::exchange(payload.detail, 0.0);
     if (action == DomPointerAction::Leave)
         path.clear();
     auto target = path;
-    if (action != DomPointerAction::Wheel && action != DomPointerAction::Leave)
-        if (auto captured = dom_process_pointer_capture(engine, *batch, payload))
+    if (scrollbar_release) {
+        target = dom_capture_path(engine, *input.scrollbar_press);
+        input.scrollbar_press.reset();
+    } else if (action != DomPointerAction::Wheel && action != DomPointerAction::Leave) {
+        if (auto captured = dom_process_pointer_capture(engine, *batch, payload)) {
             target = std::move(*captured);
+            scrollbar = false;
+        }
+    }
     const bool captured_leave =
         action == DomPointerAction::Leave && input.capture_overrides.contains(payload.pointer_id);
     if (action != DomPointerAction::Wheel && action != DomPointerAction::Cancel &&
@@ -1142,7 +1167,7 @@ inline std::shared_ptr<DomEventBatch> dom_pointer_input(Engine& engine, DomPoint
         return batch;
     const auto counted = [&] {
         auto event = payload;
-        event.detail = clicks;
+        event.detail = scrollbar_release ? 0 : clicks;
         return event;
     };
     const auto add = [&](std::string type, bool controls_default = false) {
@@ -1161,8 +1186,15 @@ inline std::shared_ptr<DomEventBatch> dom_pointer_input(Engine& engine, DomPoint
                                                : 1 << static_cast<int>(payload.button);
         add(static_cast<int>(payload.buttons) == mask ? "pointerdown" : "pointermove", true);
         add("mousedown", true);
-        if (payload.button == 0)
-            input.pressed_path = target;
+        if (payload.button == 0) {
+            input.scrollbar_press.reset();
+            if (scrollbar) {
+                input.scrollbar_press = target.front();
+                input.pressed_path.clear();
+            } else {
+                input.pressed_path = target;
+            }
+        }
         break;
     }
     case DomPointerAction::Up: {
@@ -1179,12 +1211,13 @@ inline std::shared_ptr<DomEventBatch> dom_pointer_input(Engine& engine, DomPoint
                 if (std::find(input.pressed_path.begin(), input.pressed_path.end(),
                               target[index]) == input.pressed_path.end())
                     continue;
-                if (dom_activates(input, target[index]))
-                    batch->add(dom_event(counted(), "click",
-                                         std::vector<DomEventTarget>(
-                                             target.begin() + static_cast<std::ptrdiff_t>(index),
-                                             target.end())),
-                               true);
+                if (dom_activates(input, target[index])) {
+                    target.erase(target.begin(),
+                                 target.begin() + static_cast<std::ptrdiff_t>(index));
+                    batch->add(dom_event(counted(), "click", target), true);
+                    if (clicks == 2)
+                        batch->add(dom_event(counted(), "dblclick", std::move(target)), true);
+                }
                 break;
             }
             input.pressed_path.clear();
@@ -1229,7 +1262,7 @@ inline std::shared_ptr<DomEventBatch> dom_touch_input(Engine& engine, DomPointer
         const auto& input = *engine.dom_input;
         if (auto captured = dom_process_pointer_capture(engine, *batch, pointer))
             path = std::move(*captured);
-        else if (input.hit_path) {
+        else if (input.hit_test) {
             path = input.hit_path(pointer.client_x, pointer.client_y);
             contact.target_hit = !path.empty();
         }
@@ -1344,7 +1377,7 @@ inline void append_dom_touch_tap(Engine& engine, DomEventBatch& batch,
     payload.button = 0;
     payload.buttons = 0;
     auto path = contact.target_hit ? contact.target_path
-                : input.hit_path   ? input.hit_path(payload.client_x, payload.client_y)
+                : input.hit_test   ? input.hit_path(payload.client_x, payload.client_y)
                                    : contact.path;
     if (path.empty())
         path = contact.path;

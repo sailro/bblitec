@@ -76,6 +76,8 @@ void UiEventListener::ProcessEvent(Rml::Event& event) {
                   << " tag=" << ui_element(engine, element).tag << '\n';
     }
     if (event_type == "click") {
+        if (ui_scrollbar_hit(event.GetTargetElement()))
+            return;
         bool first_listener = true;
         for (auto* cursor = event.GetTargetElement(); cursor && cursor != event.GetCurrentElement();
              cursor = cursor->GetParentNode()) {

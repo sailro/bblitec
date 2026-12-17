@@ -403,16 +403,16 @@ UiRmlRuntime::UiRmlRuntime(Engine& engine, SDL_Window* window, std::uint32_t wid
         sync_client_rects(true);
 #if BBLITE_HAS_DOM_INPUT
         auto& input = dom_input(engine);
-        input.hit_path = [this](double x, double y) {
+        input.hit_test = [this](double x, double y) -> DomPointerHit {
             if (this->engine.pointer_locked && this->engine.pointer_lock_canvas) {
                 auto* element =
                     handle_at(projected_elements, *this->engine.pointer_lock_canvas).element;
                 if (!element)
                     throw std::logic_error("Pointer lock canvas has no retained element.");
-                return event_path(element);
+                return {event_path(element)};
             }
             if (this->engine.pointer_locked)
-                return dom_canvas_path();
+                return {dom_canvas_path()};
             auto* hit = context->GetElementAtPoint(Rml::Vector2f{
                 static_cast<float>(x) * density_ratio, static_cast<float>(y) * density_ratio});
             auto path = event_path(hit);
@@ -420,7 +420,7 @@ UiRmlRuntime::UiRmlRuntime(Engine& engine, SDL_Window* window, std::uint32_t wid
                 (!hit || hit == document || hit == document_body ||
                  hit == context->GetRootElement()))
                 path.insert(path.begin(), DomEventTarget::canvas());
-            return path;
+            return {std::move(path), ui_scrollbar_hit(hit)};
         };
         input.element_at = [this](double x, double y) -> std::optional<DomEventTarget> {
             const Rml::Vector2f point{static_cast<float>(x) * density_ratio,
@@ -555,7 +555,7 @@ UiRmlRuntime::UiRmlRuntime(Engine& engine, SDL_Window* window, std::uint32_t wid
 UiRmlRuntime::~UiRmlRuntime() {
     engine.ui_lays_out_page = false;
     if (engine.dom_input) {
-        engine.dom_input->hit_path = {};
+        engine.dom_input->hit_test = {};
         engine.dom_input->element_at = {};
         engine.dom_input->focus_path = {};
         engine.dom_input->can_activate = {};

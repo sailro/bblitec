@@ -499,6 +499,76 @@ int main() {
         runtime.context->ProcessMouseButtonUp(0, 0);
         assert(runtime.projected_elements.at(child.value).element == pressed);
         assert(!pressed->IsPseudoClassSet("active"));
+
+        // A scrollbar press targets its owner but must not activate it. A press
+        // starting on content still uses the common ancestor on release.
+        const auto port = ui_create_element(engine, "div");
+        const auto inner = ui_create_element(engine, "div");
+        ui_set_attribute(engine, port, "style",
+                         "position:absolute;left:0;top:0;width:150px;height:160px;"
+                         "overflow-y:scroll;pointer-events:auto;z-index:10;");
+        ui_set_attribute(engine, inner, "style", "width:80px;height:320px;pointer-events:auto;");
+        ui_append_child(engine, port, inner);
+        ui_append_to_root(engine, port);
+        std::string events;
+        int port_activations = 0;
+        ui_on_click(engine, port, [&] { ++port_activations; });
+        const auto owner = DomEventTarget::node(port.value);
+        for (const auto* name :
+             {"pointerdown", "mousedown", "pointerup", "mouseup", "click", "dblclick"})
+            on_dom_pointer(engine, owner, name, 904, [&, name](const PlatformMouseEvent& e) {
+                events += name;
+                events += e.dom->target == owner ? "@" : ":";
+                events += std::to_string(static_cast<int>(e.detail)) + " ";
+            });
+        runtime.context->SetDefaultScrollBehavior(Rml::ScrollBehavior::Instant, 1);
+        update_ui_rml_runtime(runtime, 320, 240);
+        const auto pointer = [&](bool down, bool bar, int count) {
+            press = {};
+            press.button.button = SDL_BUTTON_LEFT;
+            press.type = down ? SDL_EVENT_MOUSE_BUTTON_DOWN : SDL_EVENT_MOUSE_BUTTON_UP;
+            press.button.down = down;
+            press.button.clicks = static_cast<Uint8>(count);
+            press.button.x = bar ? 142 : 60;
+            press.button.y = bar ? 154 : 40;
+            assert(!send());
+        };
+        pointer(true, true, 1);
+        pointer(false, true, 1);
+        assert(events == "pointerdown@0 mousedown@1 pointerup@0 mouseup@0 ");
+        assert(port_activations == 0 &&
+               runtime.projected_elements.at(port.value).element->GetScrollTop() == 40);
+        events.clear();
+        pointer(true, true, 2);
+        on_dom_pointer(engine, owner, "pointermove", 905,
+                       [&](const PlatformMouseEvent&) { events += "move "; });
+        press = {};
+        press.type = SDL_EVENT_MOUSE_MOTION;
+        press.motion.x = 60;
+        press.motion.y = 40;
+        assert(!send());
+        pointer(false, false, 2);
+        assert(events == "pointerdown@0 mousedown@2 pointerup@0 mouseup@0 ");
+        events.clear();
+        pointer(true, false, 1);
+        pointer(false, true, 1);
+        assert(events == "pointerdown:0 mousedown:1 pointerup@0 mouseup@1 click@1 ");
+        events.clear();
+        pointer(true, false, 2);
+        pointer(false, false, 2);
+        assert(events == "pointerdown:0 mousedown:2 pointerup:0 mouseup:2 click:2 dblclick:2 ");
+        events.clear();
+        dispatch_platform_mouse_button(
+            engine,
+            PlatformMouseEvent{
+                .button = 0, .buttons = 1, .client_x = 142, .client_y = 154, .detail = 1},
+            true);
+        dispatch_platform_mouse_button(
+            engine,
+            PlatformMouseEvent{
+                .button = 0, .buttons = 0, .client_x = 142, .client_y = 154, .detail = 1},
+            false);
+        assert(events == "pointerdown@0 mousedown@1 pointerup@0 mouseup@0 ");
     }
     {
         // Recreate the projection after an element was removed between displays.

@@ -237,17 +237,20 @@ inline bool dispatch_platform_keyboard_event(Engine& engine, std::string_view co
 
 inline bool canvas_contains_client_point(const Engine& engine, const PlatformMouseEvent& event);
 
+inline DomPointerHit platform_pointer_hit(const Engine& engine, const PlatformMouseEvent& event) {
+    if (const auto& test = engine.dom_input->hit_test)
+        return test(event.client_x, event.client_y);
+    if (canvas_contains_client_point(engine, event))
+        return {dom_canvas_path()};
+    return {{DomEventTarget::document(), DomEventTarget::window()}};
+}
+
 inline bool dispatch_dom_platform_pointer(Engine& engine, DomPointerAction action,
                                           const PlatformMouseEvent& event) {
     if (!engine.dom_input)
         return false;
-    const auto& input = *engine.dom_input;
-    auto path =
-        input.hit_path ? input.hit_path(event.client_x, event.client_y)
-        : canvas_contains_client_point(engine, event)
-            ? dom_canvas_path()
-            : std::vector<DomEventTarget>{DomEventTarget::document(), DomEventTarget::window()};
-    const auto batch = dom_pointer_input(engine, action, event, std::move(path));
+    auto hit = platform_pointer_hit(engine, event);
+    const auto batch = dom_pointer_input(engine, action, event, std::move(hit.path), hit.scrollbar);
     dispatch_dom_batch(engine, batch);
     if (!batch->ready())
         throw std::logic_error("Direct pointer dispatch cannot defer callbacks.");
@@ -1312,7 +1315,7 @@ inline std::shared_ptr<DomEventBatch> dom_drag_input(Engine& engine, const SDL_E
     const auto move_to = [&](float x, float y) {
         input.drag_x = x * engine.canvas_window_to_client_scale;
         input.drag_y = y * engine.canvas_window_to_client_scale;
-        auto path = input.hit_path ? input.hit_path(input.drag_x, input.drag_y) : dom_canvas_path();
+        auto path = input.hit_test ? input.hit_path(input.drag_x, input.drag_y) : dom_canvas_path();
         if (path.empty())
             throw std::logic_error("A file drag requires a DOM target path.");
         if (!input.drag_path.empty() && path.front() == input.drag_path.front())
@@ -1574,7 +1577,7 @@ inline std::shared_ptr<DomEventBatch> prepare_dom_platform_input(Engine& engine,
         pointer.pressure = released ? 0 : event.tfinger.pressure;
         set_dom_pointer_context(engine.canvas_window_to_client_scale, pointer, event);
         if (down) {
-            contact.path = input.hit_path ? input.hit_path(pointer.client_x, pointer.client_y)
+            contact.path = input.hit_test ? input.hit_path(pointer.client_x, pointer.client_y)
                                           : dom_canvas_path();
             contact.start_x = pointer.client_x;
             contact.start_y = pointer.client_y;
@@ -1671,24 +1674,17 @@ inline std::shared_ptr<DomEventBatch> prepare_dom_platform_input(Engine& engine,
         if (move && engine.pointer_lock_canvas)
             trace_pointer_motion(engine, event.motion, pointer);
         set_dom_pointer_context(engine.canvas_window_to_client_scale, pointer, event);
-        auto path =
-            input.hit_path ? input.hit_path(pointer.client_x, pointer.client_y)
-            : canvas_contains_client_point(engine, pointer)
-                ? dom_canvas_path()
-                : std::vector<DomEventTarget>{DomEventTarget::document(), DomEventTarget::window()};
+        auto hit = platform_pointer_hit(engine, pointer);
         batch =
             dom_pointer_input(engine,
                               move                                        ? DomPointerAction::Move
                               : wheel                                     ? DomPointerAction::Wheel
                               : event.type == SDL_EVENT_MOUSE_BUTTON_DOWN ? DomPointerAction::Down
                                                                           : DomPointerAction::Up,
-                              pointer, path);
-        if (event.type == SDL_EVENT_MOUSE_BUTTON_UP && event.button.button == SDL_BUTTON_LEFT &&
-            event.button.clicks == 2)
-            batch->add(dom_event(pointer, "dblclick", path), true);
+                              pointer, hit.path, hit.scrollbar);
         if (event.type == SDL_EVENT_MOUSE_BUTTON_UP && event.button.button == SDL_BUTTON_RIGHT) {
             pointer.detail = 0;
-            batch->add(dom_event(pointer, "contextmenu", path), true);
+            batch->add(dom_event(pointer, "contextmenu", hit.path), true);
         }
     } else if (event.type == SDL_EVENT_WINDOW_MOUSE_LEAVE) {
         batch = dom_pointer_input(engine, DomPointerAction::Leave, PlatformMouseEvent{}, {});
