@@ -4555,8 +4555,7 @@ const authoredInputs: readonly SceneInput[] = [
             nativeEnvironment: {
                 BBLITE_SCREENSHOT_FRAME: "160",
             },
-            // MEASURED 0.291/0.291 on both backends (0.000/0.000 canvas-only):
-            // the `#controls` bar's font/checkbox metrics; the canvases match exactly.
+            // The controls bar is measured separately from the converged canvas.
             maxFullMad: 0.35,
             maxForegroundMad: 0.35,
             canvasThresholds: { maxFullMad: 0.001, maxForegroundMad: 0.001 },
@@ -5894,9 +5893,7 @@ const authoredInputs: readonly SceneInput[] = [
         parity: {
             referenceFrame: 180,
             // Not qualified: the canvas itself differs at the
-            // reference frame (docs/status.md row). The gates sit just above
-            // that published measurement (0.976 / 0.730, canvas-only 3.405 /
-            // 3.157), so they catch a regression.
+            // reference frame (docs/status.md row). Gate the HUD and canvas separately.
             maxFullMad: 1.0,
             maxForegroundMad: 0.75,
             canvasThresholds: { maxFullMad: 3.45, maxForegroundMad: 3.2 },
