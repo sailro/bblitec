@@ -578,7 +578,8 @@ void ui_set_scroll_offset(Engine& engine, UiElementHandle element, bool left, do
     request_ui_scroll(engine, element, UiScrollOffset{left, std::isfinite(value) ? value : 0.0});
 }
 
-std::string ui_computed_style(Engine& engine, UiElementHandle element, std::string_view property) {
+static const UiComputedStyle& measure_ui_style(Engine& engine, UiElementHandle element,
+                                               std::string_view property) {
     if (pal::ui_svg_shape(ui_element(engine, element)))
         throw std::runtime_error("SVG shape computed styles require SVG DOM layout.");
     UiElementRecord& record = ui_element(engine, element);
@@ -606,12 +607,16 @@ std::string ui_computed_style(Engine& engine, UiElementHandle element, std::stri
     // Window reads flush layout, adopting the display's computed styles.
     if (engine.ui_measure_element)
         static_cast<void>(engine.ui_measure_element(engine, element));
-    const auto& style = ui_element(engine, element).computed_style;
+    return ui_element(engine, element).computed_style;
+}
+
+std::string ui_computed_style(Engine& engine, UiElementHandle element, std::string_view property) {
+    const auto& style = measure_ui_style(engine, element, property);
     if (property == "display")
         return style.display;
     if (property == "opacity")
         return style.opacity;
-    if (transform)
+    if (property == "transform")
         return style.transform;
     if (property == "visibility")
         return style.visibility;
@@ -2624,6 +2629,13 @@ bool ui_element_prefers_visible_focus(Engine& engine, UiElementHandle element) {
 void ui_focus(Engine& engine, UiElementHandle element, std::optional<bool> visible) {
     if (!ui_focusable(engine, element))
         return;
+    // A Window must reject a hidden target before changing focus or dispatching events.
+    // The next display update can be too late: the caller may already have revealed it.
+    if (engine.ui_measure_element) {
+        const auto holder = ui_svg_root(engine, element).value_or(element);
+        if (!measure_ui_style(engine, holder, "visibility").visible_in_tree)
+            return;
+    }
     const bool focus_visible = visible.has_value()
                                    ? *visible
                                    : (engine.ui_focus_modality_keyboard ||

@@ -395,6 +395,8 @@ struct UiContentBox {
 
 /** The computed style values an element's last layout serialized; empty when not rendered. */
 struct UiComputedStyle {
+    /** Focus eligibility needs the whole display chain, not just this element's CSS display. */
+    bool visible_in_tree = false;
     std::string display;
     std::string opacity;
     std::string transform;

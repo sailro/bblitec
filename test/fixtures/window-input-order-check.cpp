@@ -133,6 +133,52 @@ std::shared_ptr<WindowPresenter> create_window_sdl_gpu_presenter(SDL_Window*) {
     return std::make_shared<InputOrderPresenter>();
 }
 
+static void check_focus_visibility(Engine& engine, UiElementHandle button) {
+    // A focus request uses the style at the call. Revealing the target
+    // later must not revive the request or fire transient focus events.
+    const auto sheet = ui_create_element(engine, "style");
+    ui_append_to_root(engine, sheet);
+    ui_add_class_style(engine, sheet, "concealed", "visibility:hidden;");
+    ui_add_class_style(engine, sheet, "absent", "display:none;");
+    const auto host = ui_create_element(engine, "div");
+    ui_set_attribute(engine, host, "style", "position:absolute;left:300px;top:200px;");
+    ui_set_class(engine, host, "concealed", true);
+    ui_append_to_root(engine, host);
+    const auto item = ui_create_element(engine, "button");
+    ui_append_child(engine, host, item);
+    int focuses = 0, blurs = 0;
+    on_dom_pointer(engine, DomEventTarget::node(button.value), "blur", 916,
+                   [&](const PlatformMouseEvent&) { ++blurs; });
+    on_dom_pointer(engine, DomEventTarget::node(item.value), "focus", 915,
+                   [&](const PlatformMouseEvent&) { ++focuses; });
+    ui_focus(engine, item, true);
+    assert(ui_active_element(engine) == button && focuses == 0 && blurs == 0 &&
+           !engine.ui_focus_visible);
+    ui_set_class(engine, host, "concealed", false);
+    assert(ui_active_element(engine) == button && focuses == 0);
+    ui_focus(engine, item);
+    assert(ui_active_element(engine) == item && focuses == 1);
+    ui_focus(engine, button, false);
+    ui_set_class(engine, host, "concealed", true);
+    ui_set_style_property(engine, item, "visibility", "visible");
+    ui_focus(engine, item);
+    assert(ui_active_element(engine) == item && focuses == 2);
+    ui_focus(engine, button, false);
+    ui_set_class(engine, host, "absent", true);
+    ui_focus(engine, item);
+    assert(ui_active_element(engine) == button && focuses == 2);
+    ui_set_class(engine, host, "absent", false);
+    ui_set_attribute(engine, item, "style",
+                     "visibility:visible;opacity:0;width:0;height:0;padding:0;border:none;");
+    ui_focus(engine, item);
+    assert(ui_active_element(engine) == item && focuses == 3 && blurs == 3);
+    off_dom_pointer(engine, DomEventTarget::node(item.value), "focus", 915);
+    ui_focus(engine, button, false);
+    off_dom_pointer(engine, DomEventTarget::node(button.value), "blur", 916);
+    ui_remove(engine, host);
+    ui_remove(engine, sheet);
+}
+
 static void check_scroll_writes(Engine& engine) {
     const auto scroller = ui_create_element(engine, "div");
     ui_set_attribute(engine, scroller, "style",
@@ -912,6 +958,7 @@ int main() {
             visibility_changes.push_back(hidden);
         });
         ui_focus(engine, button, false);
+        check_focus_visibility(engine, button);
         on_dom_keyboard(
             engine, DomEventTarget::window(), "keydown", 905,
             [button](const PlatformKeyboardEvent& key) {

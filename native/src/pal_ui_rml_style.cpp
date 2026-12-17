@@ -181,6 +181,7 @@ UiComputedStyle ui_serialized_computed_style(Rml::Element& element,
                                                                "inline-grid"};
     const auto& computed = element.GetComputedValues();
     UiComputedStyle style;
+    style.visible_in_tree = element.IsVisible(true);
     style.display = displays.at(static_cast<std::size_t>(computed.display()));
     style.opacity = pal::detail::css_serialized_number(computed.group_opacity());
     if (transform)
