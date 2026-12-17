@@ -98,8 +98,13 @@ fn mainFragment(input: FragmentInput) -> @location(0) vec4<f32> {
         return sum;
     }
     if (mode == 4u) {
-        let uv = input.uv - effect.parameters.zw / vec2<f32>(textureDimensions(sourceTexture));
-        return effect.color * sampleSource(uv).a;
+        // Linear sampling clamps at the layer edge. Weight the footprint inside
+        // the layer so the missing texels of a fractional shadow are transparent.
+        let size = vec2<f32>(textureDimensions(sourceTexture));
+        let point = input.uv * size - effect.parameters.zw;
+        let coverage = clamp(min(point, size - point) + vec2<f32>(0.5), vec2<f32>(0.0), vec2<f32>(1.0));
+        let alpha = textureSampleLevel(sourceTexture, sourceSampler, point / size, 0.0).a;
+        return effect.color * (alpha * coverage.x * coverage.y);
     }
     if (mode == 5u) {
         let shadow = textureSampleLevel(shadowTexture, shadowSampler, input.uv, 0.0);
