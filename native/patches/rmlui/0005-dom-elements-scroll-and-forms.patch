@@ -1,7 +1,7 @@
 DOM elements, focused button activation, canceled and detached press cleanup, scroll ranges and inset invalidation, hidden boxes and form controls: fragment roots,
 generated-box ownership, containing block, column layout and relative-selector invalidation, container queries, independent overscroll axes,
 stable scrollbar-gutter, stacking-context isolation, containment clipping and local paint origins, scroll retention and separate paint transforms, fractional inset positioning and static-position and shrink-to-fit invalidation,
-clip-path, half-open box edges and rounded border hit testing, inline style-attribute updates and transitions,
+clip-path, projected overflow clips and rounded box hit testing, inline style-attribute updates and transitions,
 animation update scheduling, CSS zoom ratio propagation, object-fit and
 pixel-snapped images with CSS sampling, horizontal range layout with Home/End keys, single-line input and textarea
 leading metrics, and search fields with Chromium's cancel button part.
@@ -49,7 +49,7 @@ index bf73811..e373769 100644
  	// Internal callback for when an element is detached or removed from the hierarchy.
  	void OnElementDetach(Element* element);
 diff --git a/Include/RmlUi/Core/Element.h b/Include/RmlUi/Core/Element.h
-index 4fbbbed..0c6c60c 100644
+index 4fbbbed..2a78de4 100644
 --- a/Include/RmlUi/Core/Element.h
 +++ b/Include/RmlUi/Core/Element.h
 @@ -27,6 +27,8 @@ class ElementDefinition;
@@ -169,7 +169,15 @@ index 4fbbbed..0c6c60c 100644
  	void Update(float dp_ratio, Vector2f vp_dimensions);
  	void Render();
  
-@@ -677,6 +713,7 @@ private:
+@@ -663,6 +699,7 @@ private:
+ 
+ 	void DirtyAbsoluteOffset();
+ 	void DirtyAbsoluteOffsetRecursive();
++	bool HitTestBox(Vector2f point, BoxArea area, float right_inset, int index = 0);
+ 	void UpdateAbsoluteOffsetAndRenderBoxData();
+ 	void UpdateOffset();
+ 	void SetBaseline(float baseline);
+@@ -677,6 +714,7 @@ private:
  
  	void DirtyTransformState(bool perspective_dirty, bool transform_dirty);
  	void UpdateTransformState();
@@ -177,7 +185,7 @@ index 4fbbbed..0c6c60c 100644
  
  	void OnDpRatioChangeRecursive();
  	void DirtyFontFaceRecursive();
-@@ -698,6 +735,8 @@ private:
+@@ -698,6 +736,8 @@ private:
  
  	/// Removes all transitions that are no longer part of the element's 'transition' property.
  	void HandleTransitionProperty();
@@ -186,7 +194,7 @@ index 4fbbbed..0c6c60c 100644
  
  	/// Starts new animations and removes animations no longer part of the element's 'animation' property.
  	void HandleAnimationProperty();
-@@ -709,6 +748,7 @@ private:
+@@ -709,6 +749,7 @@ private:
  	bool local_stacking_context;
  	bool local_stacking_context_forced;
  	bool stacking_context_dirty;
@@ -194,7 +202,7 @@ index 4fbbbed..0c6c60c 100644
  	bool computed_values_are_default_initialized;
  
  	bool visible; // True if the element is visible and active.
-@@ -724,15 +764,24 @@ private:
+@@ -724,15 +765,24 @@ private:
  	bool dirty_transition : 1;
  	bool dirty_transform : 1;
  	bool dirty_perspective : 1;
@@ -219,7 +227,7 @@ index 4fbbbed..0c6c60c 100644
  
  	// The optional, unique ID of this object.
  	String id;
-@@ -785,9 +834,21 @@ private:
+@@ -785,9 +835,21 @@ private:
  	ElementAnimationList animations;
  
  	ElementMeta* meta;
@@ -282,10 +290,10 @@ index 7a668cf..323f67a 100644
  	};
  
 diff --git a/Include/RmlUi/Core/ElementUtilities.h b/Include/RmlUi/Core/ElementUtilities.h
-index 29eb922..e170135 100644
+index 29eb922..f941f1d 100644
 --- a/Include/RmlUi/Core/ElementUtilities.h
 +++ b/Include/RmlUi/Core/ElementUtilities.h
-@@ -46,16 +46,16 @@ public:
+@@ -46,16 +46,19 @@ public:
  	/// @param[in] class_name Class name to search for.
  	static void GetElementsByClassName(ElementList& elements, Element* root_element, const String& class_name);
  
@@ -302,10 +310,13 @@ index 29eb922..e170135 100644
  	/// @return The string width, in pixels.
 -	static int GetStringWidth(Element* element, StringView string, Character prior_character = Character::Null);
 +	static float GetStringWidth(Element* element, StringView string, Character prior_character = Character::Null);
++
++	/// Test a window point against each overflow clip in its own layout coordinates.
++	static bool IsPointWithinClips(Element* element, Vector2f window_point);
  
  	/// Generates the clipping region for an element.
  	/// @param[in] element The element to generate the clipping region for.
-@@ -103,6 +103,15 @@ public:
+@@ -103,6 +106,15 @@ public:
  	/// @return True if the transform could be submitted to the render interface.
  	static bool ApplyTransform(Element& element);
  
@@ -322,7 +333,7 @@ index 29eb922..e170135 100644
  	/// Attributes such as 'data-' are used to create the views and controllers.
  	/// @return True if a data view or controller was constructed.
 diff --git a/Source/Core/Context.cpp b/Source/Core/Context.cpp
-index 31e798a..2899504 100644
+index 31e798a..50bbf43 100644
 --- a/Source/Core/Context.cpp
 +++ b/Source/Core/Context.cpp
 @@ -12,6 +12,7 @@
@@ -499,7 +510,7 @@ index 31e798a..2899504 100644
  		active_chain.erase(it_active);
  
  		if (active == element)
-@@ -1440,10 +1485,11 @@ Element* Context::GetElementAtPoint(Vector2f point, const Element* ignore_elemen
+@@ -1440,23 +1485,15 @@ Element* Context::GetElementAtPoint(Vector2f point, const Element* ignore_elemen
  	}
  
  	// Ignore elements whose pointer events are disabled.
@@ -511,18 +522,24 @@ index 31e798a..2899504 100644
 +	const Vector2f window_point = point;
  	bool projection_result = element->Project(point);
  
- 	// Check if the point is actually within this element.
-@@ -1454,6 +1500,8 @@ Element* Context::GetElementAtPoint(Vector2f point, const Element* ignore_elemen
- 		Rectanglei clip_region;
- 		if (ElementUtilities::GetClippingRegion(element, clip_region))
- 			within_element = clip_region.Contains(Vector2i(point));
-+		// Points a clip-path of the element or an ancestor excludes do not hit it.
-+		within_element = within_element && ElementEffects::ClipPathHits(element, window_point);
- 	}
+-	// Check if the point is actually within this element.
+-	bool within_element = (projection_result && element->IsPointWithinElement(point));
+-	if (within_element)
+-	{
+-		// The element may have been clipped out of view if it overflows an ancestor, so check its clipping region.
+-		Rectanglei clip_region;
+-		if (ElementUtilities::GetClippingRegion(element, clip_region))
+-			within_element = clip_region.Contains(Vector2i(point));
+-	}
+-
+-	if (within_element)
++	if (projection_result && element->IsPointWithinElement(point) && ElementUtilities::IsPointWithinClips(element, window_point) &&
++		ElementEffects::ClipPathHits(element, window_point))
+ 		return element;
  
- 	if (within_element)
+ 	return nullptr;
 diff --git a/Source/Core/Element.cpp b/Source/Core/Element.cpp
-index f4b656aca..4c9b6ca03 100644
+index f4b656aca..ce05394da 100644
 --- a/Source/Core/Element.cpp
 +++ b/Source/Core/Element.cpp
 @@ -26,10 +26,13 @@
@@ -696,43 +713,82 @@ index f4b656aca..4c9b6ca03 100644
  }
  
  int Element::GetNumBoxes()
-@@ -556,10 +611,32 @@ bool Element::IsPointWithinElement(const Vector2f point)
+@@ -545,39 +600,72 @@ bool Element::IsReplaced()
+ 	return GetIntrinsicDimensions(unused_dimensions, unused_ratio);
+ }
  
- 		const Vector2f box_position = position + box_offset;
- 		const Vector2f box_dimensions = box.GetSize(BoxArea::Border);
+-bool Element::IsPointWithinElement(const Vector2f point)
++// Only positive axis-aligned 2D transforms map a pixel to a rectangle with the same leading edges.
++static Vector2f HitScale(const Matrix4f& matrix)
+ {
+-	const Vector2f position = GetAbsoluteOffset(BoxArea::Border);
++	const Vector4f x = matrix.GetColumn(0);
++	const Vector4f y = matrix.GetColumn(1);
++	const Vector4f z = matrix.GetColumn(2);
++	const Vector4f origin = matrix.GetColumn(3);
++	if (x.x > 0 && y.y > 0 && x == Vector4f(x.x, 0, 0, 0) && y == Vector4f(0, y.y, 0, 0) &&
++		z == Vector4f(0, 0, 1, 0) && origin.z == 0 && origin.w == 1)
++		return {x.x, y.y};
++	return {};
++}
+ 
+-	for (int i = 0; i < GetNumBoxes(); ++i)
++bool Element::HitTestBox(Vector2f point, BoxArea area, float right_inset, int index)
++{
++	Vector2f offset;
++	const Box& box = GetBox(index, offset);
++	const Vector2f position = GetAbsoluteOffset(BoxArea::Border) + offset;
++	const Vector2f start = position + box.GetPosition(area);
++	const Vector2f size = box.GetSize(area);
++	if (size.x <= right_inset || size.y <= 0 || point.x >= start.x + size.x - right_inset || point.y >= start.y + size.y)
++		return false;
++
++	// Chromium tests intersection with one window pixel, including fractional leading edges.
++	const Vector2f delta = start - point;
++	if (delta.x > 0 || delta.y > 0)
+ 	{
+-		Vector2f box_offset;
+-		const Box& box = GetBox(i, box_offset);
++		const auto* matrix = GetTransformMatrix();
++		const Vector2f scale = matrix ? HitScale(*matrix) : Vector2f(1);
++		if (scale.x == 0 || delta.x * scale.x >= 1 || delta.y * scale.y >= 1)
++			return false;
++	}
+ 
+-		const Vector2f box_position = position + box_offset;
+-		const Vector2f box_dimensions = box.GetSize(BoxArea::Border);
 -		if (point.x >= box_position.x && point.x <= (box_position.x + box_dimensions.x) && point.y >= box_position.y &&
 -			point.y <= (box_position.y + box_dimensions.y))
-+		if (point.x >= box_position.x && point.x < (box_position.x + box_dimensions.x) && point.y >= box_position.y &&
-+			point.y < (box_position.y + box_dimensions.y))
++	const auto render_box = GetRenderBox(area, index);
++	const auto radii = render_box.GetBorderRadius();
++	if (radii == CornerSizes{})
++		return true;
++	const auto metrics = GeometryBackgroundBorder::ComputeBorderMetrics(position, render_box.GetBorderWidths(), size, radii);
++	for (size_t corner = 0; corner < metrics.inner_radii.size(); ++corner)
++	{
++		const Vector2f radius = metrics.inner_radii[corner];
++		const Vector2f relative = point - metrics.positions_circle_center[corner];
++		const Vector2f outward = metrics.positions_inner[corner] - metrics.positions_circle_center[corner];
++		if (radius.x > 0 && radius.y > 0 && relative.x * outward.x > 0 && relative.y * outward.y > 0)
  		{
 -			return true;
-+			// Test the border edge, not the transparent corners of its bounding box.
-+			const auto radii = GetRenderBox(BoxArea::Border, i).GetBorderRadius();
-+			if (radii == CornerSizes{})
-+				return true;
-+			const auto metrics = GeometryBackgroundBorder::ComputeBorderMetrics(box_position, {}, box_dimensions, radii);
-+			bool inside = true;
-+			for (size_t corner = 0; corner < metrics.outer_radii.size(); ++corner)
-+			{
-+				const Vector2f radius = metrics.outer_radii[corner];
-+				const Vector2f delta = point - metrics.positions_circle_center[corner];
-+				const Vector2f outward = metrics.positions_outer[corner] - metrics.positions_circle_center[corner];
-+				if (radius.x > 0 && radius.y > 0 && delta.x * outward.x > 0 && delta.y * outward.y > 0)
-+				{
-+					const Vector2f unit = delta / radius;
-+					if (unit.DotProduct(unit) > 1.f)
-+					{
-+						inside = false;
-+						break;
-+					}
-+				}
-+			}
-+			if (inside)
-+				return true;
++			const Vector2f unit = relative / radius;
++			if (unit.DotProduct(unit) > 1.f)
++				return false;
  		}
  	}
++	return true;
++}
  
-@@ -568,16 +645,7 @@ bool Element::IsPointWithinElement(const Vector2f point)
++bool Element::IsPointWithinElement(const Vector2f point)
++{
++	for (int i = 0; i < GetNumBoxes(); ++i)
++	{
++		if (HitTestBox(point, BoxArea::Border, 0.f, i))
++			return true;
++	}
+ 	return false;
+ }
  
  bool Element::IsVisible(bool include_ancestors) const
  {
@@ -750,7 +806,7 @@ index f4b656aca..4c9b6ca03 100644
  }
  
  float Element::GetZIndex() const
-@@ -756,11 +824,49 @@ float Element::GetLineHeight()
+@@ -756,16 +844,64 @@ float Element::GetLineHeight()
  	return meta->computed_values.line_height().value;
  }
  
@@ -800,7 +856,22 @@ index f4b656aca..4c9b6ca03 100644
  bool Element::Project(Vector2f& point) const noexcept
  {
  	if (!transform_state || !transform_state->GetTransform())
-@@ -831,6 +937,11 @@ bool Element::ArePseudoClassesSet(const StringList& pseudo_classes) const
+ 		return true;
+ 
++	// Divide directly for axis-aligned transforms. Multiplying by the rounded
++	// reciprocal can move an exact far-edge hit just inside a half-open box.
++	const Matrix4f* matrix = transform_state->GetTransform();
++	const Vector2f scale = HitScale(*matrix);
++	if (scale.x > 0)
++	{
++		point = (point - Vector2f(matrix->GetRow(0)[3], matrix->GetRow(1)[3])) / scale;
++		return true;
++	}
++
+ 	// The input point is in window coordinates. Need to find the projection of the point onto the current element plane,
+ 	// taking into account the full transform applied to the element.
+ 
+@@ -831,6 +967,11 @@ bool Element::ArePseudoClassesSet(const StringList& pseudo_classes) const
  	return true;
  }
  
@@ -812,7 +883,7 @@ index f4b656aca..4c9b6ca03 100644
  StringList Element::GetActivePseudoClasses() const
  {
  	const PseudoClassMap& pseudo_classes = meta->style.GetActivePseudoClasses();
-@@ -1155,7 +1266,8 @@ void Element::GetInnerRML(String& content) const
+@@ -1155,7 +1296,8 @@ void Element::GetInnerRML(String& content) const
  {
  	for (int i = 0; i < GetNumChildren(); i++)
  	{
@@ -822,7 +893,7 @@ index f4b656aca..4c9b6ca03 100644
  	}
  }
  
-@@ -1181,6 +1293,8 @@ void Element::SetInnerRML(const String& rml)
+@@ -1181,6 +1323,8 @@ void Element::SetInnerRML(const String& rml)
  bool Element::Focus(bool focus_visible)
  {
  	// Are we allowed focus?
@@ -831,7 +902,7 @@ index f4b656aca..4c9b6ca03 100644
  	Style::Focus focus_property = meta->computed_values.focus();
  	if (focus_property == Style::Focus::None)
  		return false;
-@@ -1286,8 +1400,9 @@ void Element::ScrollIntoView(const ScrollIntoViewOptions options)
+@@ -1286,8 +1430,9 @@ void Element::ScrollIntoView(const ScrollIntoViewOptions options)
  	{
  		using Style::Overflow;
  		const ComputedValues& computed = scroll_parent->GetComputedValues();
@@ -843,7 +914,7 @@ index f4b656aca..4c9b6ca03 100644
  
  		const Vector2f parent_scroll_size = {scroll_parent->GetScrollWidth(), scroll_parent->GetScrollHeight()};
  		const Vector2f parent_client_size = {scroll_parent->GetClientWidth(), scroll_parent->GetClientHeight()};
-@@ -1546,7 +1661,7 @@ static Element* QuerySelectorMatchRecursive(const StyleSheetNodeListRaw& nodes,
+@@ -1546,7 +1691,7 @@ static Element* QuerySelectorMatchRecursive(const StyleSheetNodeListRaw& nodes,
  	for (int i = 0; i < num_children; i++)
  	{
  		Element* child = element->GetChild(i);
@@ -852,7 +923,7 @@ index f4b656aca..4c9b6ca03 100644
  			continue;
  
  		for (const StyleSheetNode* node : nodes)
-@@ -1570,7 +1685,7 @@ static void QuerySelectorAllMatchRecursive(ElementList& matching_elements, const
+@@ -1570,7 +1715,7 @@ static void QuerySelectorAllMatchRecursive(ElementList& matching_elements, const
  	for (int i = 0; i < num_children; i++)
  	{
  		Element* child = element->GetChild(i);
@@ -861,7 +932,7 @@ index f4b656aca..4c9b6ca03 100644
  			continue;
  
  		for (const StyleSheetNode* node : nodes)
-@@ -1694,6 +1809,30 @@ void Element::OnUpdate() {}
+@@ -1694,6 +1839,30 @@ void Element::OnUpdate() {}
  
  void Element::OnRender() {}
  
@@ -892,7 +963,7 @@ index f4b656aca..4c9b6ca03 100644
  void Element::OnResize() {}
  
  void Element::OnLayout() {}
-@@ -1755,23 +1894,52 @@ void Element::OnAttributeChange(const ElementAttributes& changed_attributes)
+@@ -1755,23 +1924,52 @@ void Element::OnAttributeChange(const ElementAttributes& changed_attributes)
  		}
  		else if (attribute == "style")
  		{
@@ -953,7 +1024,7 @@ index f4b656aca..4c9b6ca03 100644
  		}
  		else if (attribute == "lang")
  		{
-@@ -1809,6 +1977,11 @@ void Element::OnAttributeChange(const ElementAttributes& changed_attributes)
+@@ -1809,6 +2007,11 @@ void Element::OnAttributeChange(const ElementAttributes& changed_attributes)
  void Element::OnPropertyChange(const PropertyIdSet& changed_properties)
  {
  	RMLUI_ZoneScoped;
@@ -965,7 +1036,7 @@ index f4b656aca..4c9b6ca03 100644
  	const bool top_right_bottom_left_changed = (           //
  		changed_properties.Contains(PropertyId::Top) ||    //
  		changed_properties.Contains(PropertyId::Right) ||  //
-@@ -1816,8 +1989,23 @@ void Element::OnPropertyChange(const PropertyIdSet& changed_properties)
+@@ -1816,8 +2019,23 @@ void Element::OnPropertyChange(const PropertyIdSet& changed_properties)
  		changed_properties.Contains(PropertyId::Left)      //
  	);
  
@@ -991,7 +1062,7 @@ index f4b656aca..4c9b6ca03 100644
  	{
  		// Force a relayout if any of the changed properties require it.
  		const PropertyIdSet changed_properties_forcing_layout =
-@@ -1829,18 +2017,22 @@ void Element::OnPropertyChange(const PropertyIdSet& changed_properties)
+@@ -1829,18 +2047,22 @@ void Element::OnPropertyChange(const PropertyIdSet& changed_properties)
  		}
  		else if (top_right_bottom_left_changed)
  		{
@@ -1023,7 +1094,7 @@ index f4b656aca..4c9b6ca03 100644
  				DirtyLayout();
  		}
  	}
-@@ -1848,8 +2040,20 @@ void Element::OnPropertyChange(const PropertyIdSet& changed_properties)
+@@ -1848,8 +2070,20 @@ void Element::OnPropertyChange(const PropertyIdSet& changed_properties)
  	// Update the position.
  	if (top_right_bottom_left_changed)
  	{
@@ -1044,7 +1115,7 @@ index f4b656aca..4c9b6ca03 100644
  	}
  
  	// Update the visibility.
-@@ -1884,16 +2088,23 @@ void Element::OnPropertyChange(const PropertyIdSet& changed_properties)
+@@ -1884,16 +2118,23 @@ void Element::OnPropertyChange(const PropertyIdSet& changed_properties)
  		changed_properties.Contains(PropertyId::TransformOriginY) || changed_properties.Contains(PropertyId::TransformOriginZ);
  
  	// Update the z-index and stacking context.
@@ -1071,7 +1142,7 @@ index f4b656aca..4c9b6ca03 100644
  		{
  			z_index = new_z_index;
  
-@@ -1904,6 +2115,7 @@ void Element::OnPropertyChange(const PropertyIdSet& changed_properties)
+@@ -1904,6 +2145,7 @@ void Element::OnPropertyChange(const PropertyIdSet& changed_properties)
  				// If we are no longer acting as a local stacking context, then we clear the list and are all set. Otherwise, we need to rebuild our
  				// local stacking context.
  				stacking_context.clear();
@@ -1079,7 +1150,7 @@ index f4b656aca..4c9b6ca03 100644
  				stacking_context_dirty = local_stacking_context;
  			}
  
-@@ -1913,18 +2125,31 @@ void Element::OnPropertyChange(const PropertyIdSet& changed_properties)
+@@ -1913,18 +2155,31 @@ void Element::OnPropertyChange(const PropertyIdSet& changed_properties)
  		}
  	}
  
@@ -1121,7 +1192,7 @@ index f4b656aca..4c9b6ca03 100644
  		changed_properties.Contains(PropertyId::BorderTopWidth) ||    //
  		changed_properties.Contains(PropertyId::BorderRightWidth) ||  //
  		changed_properties.Contains(PropertyId::BorderBottomWidth) || //
-@@ -1933,10 +2158,16 @@ void Element::OnPropertyChange(const PropertyIdSet& changed_properties)
+@@ -1933,10 +2188,16 @@ void Element::OnPropertyChange(const PropertyIdSet& changed_properties)
  		changed_properties.Contains(PropertyId::BorderRightColor) ||  //
  		changed_properties.Contains(PropertyId::BorderBottomColor) || //
  		changed_properties.Contains(PropertyId::BorderLeftColor) ||   //
@@ -1141,7 +1212,7 @@ index f4b656aca..4c9b6ca03 100644
  
  	// Dirty the effects if they've changed.
  	if (border_radius_changed || filter_or_mask_changed || changed_properties.Contains(PropertyId::Decorator))
-@@ -1958,14 +2189,31 @@ void Element::OnPropertyChange(const PropertyIdSet& changed_properties)
+@@ -1958,14 +2219,31 @@ void Element::OnPropertyChange(const PropertyIdSet& changed_properties)
  		meta->effects.DirtyEffectsData();
  	}
  
@@ -1174,7 +1245,7 @@ index f4b656aca..4c9b6ca03 100644
  	{
  		dirty_animation = true;
  	}
-@@ -1984,8 +2232,13 @@ void Element::OnChildRemove(Element* /*child*/) {}
+@@ -1984,8 +2262,13 @@ void Element::OnChildRemove(Element* /*child*/) {}
  
  void Element::DirtyLayout()
  {
@@ -1190,7 +1261,7 @@ index f4b656aca..4c9b6ca03 100644
  }
  
  bool Element::IsLayoutDirty()
-@@ -1995,23 +2248,22 @@ bool Element::IsLayoutDirty()
+@@ -1995,23 +2278,22 @@ bool Element::IsLayoutDirty()
  	return false;
  }
  
@@ -1228,7 +1299,7 @@ index f4b656aca..4c9b6ca03 100644
  }
  
  void Element::ProcessDefaultAction(Event& event)
-@@ -2137,6 +2389,10 @@ void Element::SetOwnerDocument(ElementDocument* document, bool force_set)
+@@ -2137,6 +2419,10 @@ void Element::SetOwnerDocument(ElementDocument* document, bool force_set)
  	// If this element is a document, then never change owner_document, except if forced.
  	if (owner_document != this || force_set)
  	{
@@ -1239,7 +1310,7 @@ index f4b656aca..4c9b6ca03 100644
  		owner_document = document;
  		for (ElementPtr& child : children)
  			child->SetOwnerDocument(document, false);
-@@ -2179,7 +2435,10 @@ void Element::SetParent(Element* _parent)
+@@ -2179,7 +2465,10 @@ void Element::SetParent(Element* _parent)
  	// Assumes we are already detached from the hierarchy or we are detaching now.
  	RMLUI_ASSERT(!parent || !_parent);
  
@@ -1250,7 +1321,7 @@ index f4b656aca..4c9b6ca03 100644
  
  	if (parent)
  	{
-@@ -2252,12 +2511,12 @@ void Element::UpdateOffset()
+@@ -2252,12 +2541,12 @@ void Element::UpdateOffset()
  		if (offset_parent != nullptr)
  		{
  			const Box& parent_box = offset_parent->GetBox();
@@ -1265,7 +1336,7 @@ index f4b656aca..4c9b6ca03 100644
  
  			// If the element is anchored right, then the position is set first so the element's right-most edge
  			// (including margins) will render up against the containing box's right-most content edge, and then
-@@ -2265,7 +2524,7 @@ void Element::UpdateOffset()
+@@ -2265,7 +2554,7 @@ void Element::UpdateOffset()
  			else if (computed.right().type != Right::Auto)
  			{
  				relative_offset_base.x = containing_block.x + parent_box.GetEdge(BoxArea::Border, BoxEdge::Left) -
@@ -1274,7 +1345,7 @@ index f4b656aca..4c9b6ca03 100644
  						GetBox().GetEdge(BoxArea::Margin, BoxEdge::Right));
  			}
  
-@@ -2273,7 +2532,7 @@ void Element::UpdateOffset()
+@@ -2273,7 +2562,7 @@ void Element::UpdateOffset()
  			if (computed.top().type != Top::Auto)
  			{
  				relative_offset_base.y = parent_box.GetEdge(BoxArea::Border, BoxEdge::Top) +
@@ -1283,7 +1354,7 @@ index f4b656aca..4c9b6ca03 100644
  			}
  
  			// If the element is anchored bottom, then the position is set first so the element's right-most edge
-@@ -2282,7 +2541,7 @@ void Element::UpdateOffset()
+@@ -2282,7 +2571,7 @@ void Element::UpdateOffset()
  			else if (computed.bottom().type != Bottom::Auto)
  			{
  				relative_offset_base.y = containing_block.y + parent_box.GetEdge(BoxArea::Border, BoxEdge::Top) -
@@ -1292,7 +1363,7 @@ index f4b656aca..4c9b6ca03 100644
  						GetBox().GetEdge(BoxArea::Margin, BoxEdge::Bottom));
  			}
  		}
-@@ -2295,16 +2554,16 @@ void Element::UpdateOffset()
+@@ -2295,16 +2584,16 @@ void Element::UpdateOffset()
  			Vector2f containing_block = parent_box.GetSize();
  
  			if (computed.left().type != Left::Auto)
@@ -1313,7 +1384,7 @@ index f4b656aca..4c9b6ca03 100644
  			else
  				relative_offset_position.y = 0;
  		}
-@@ -2368,9 +2627,16 @@ void Element::BuildLocalStackingContext()
+@@ -2368,9 +2657,16 @@ void Element::BuildLocalStackingContext()
  	AddChildrenToStackingContext(stacking_children);
  	std::stable_sort(stacking_children.begin(), stacking_children.end());
  
@@ -1331,7 +1402,7 @@ index f4b656aca..4c9b6ca03 100644
  
  	// If the stacking context changed, any previously hidden elements may not have had their transforms updated. Ensure they will be updated now.
  	if (transform_state)
-@@ -2382,11 +2648,27 @@ void Element::BuildLocalStackingContext()
+@@ -2382,11 +2678,27 @@ void Element::BuildLocalStackingContext()
  
  void Element::AddChildrenToStackingContext(Vector<StackingContextChild>& stacking_children)
  {
@@ -1361,7 +1432,7 @@ index f4b656aca..4c9b6ca03 100644
  		children[i]->AddToStackingContext(stacking_children, is_flex_container, is_non_dom_element);
  	}
  }
-@@ -2395,7 +2677,7 @@ void Element::AddToStackingContext(Vector<StackingContextChild>& stacking_childr
+@@ -2395,7 +2707,7 @@ void Element::AddToStackingContext(Vector<StackingContextChild>& stacking_childr
  {
  	using Style::Display;
  
@@ -1370,7 +1441,7 @@ index f4b656aca..4c9b6ca03 100644
  		return;
  
  	const Display display = GetDisplay();
-@@ -2446,12 +2728,14 @@ void Element::AddToStackingContext(Vector<StackingContextChild>& stacking_childr
+@@ -2446,12 +2758,14 @@ void Element::AddToStackingContext(Vector<StackingContextChild>& stacking_childr
  		case Display::FlowRoot:
  		case Display::Table:
  		case Display::Flex:
@@ -1385,7 +1456,7 @@ index f4b656aca..4c9b6ca03 100644
  		case Display::InlineFlex:
  		case Display::InlineTable:
  			order = RenderOrder::Inline;
-@@ -2507,6 +2791,30 @@ Element* Element::ClosestStackingContextContainer()
+@@ -2507,6 +2821,30 @@ Element* Element::ClosestStackingContextContainer()
  
  void Element::DirtyDefinition(DirtyNodes dirty_nodes)
  {
@@ -1416,7 +1487,7 @@ index f4b656aca..4c9b6ca03 100644
  	switch (dirty_nodes)
  	{
  	case DirtyNodes::Self: dirty_definition = true; break;
-@@ -2628,8 +2936,10 @@ ElementAnimationList::iterator Element::StartAnimation(PropertyId property_id, c
+@@ -2628,8 +2966,10 @@ ElementAnimationList::iterator Element::StartAnimation(PropertyId property_id, c
  	if (value.definition)
  	{
  		ElementAnimationOrigin origin = (initiated_by_animation_property ? ElementAnimationOrigin::Animation : ElementAnimationOrigin::User);
@@ -1428,7 +1499,7 @@ index f4b656aca..4c9b6ca03 100644
  	}
  
  	if (!it->IsInitalized())
-@@ -2668,13 +2978,27 @@ bool Element::AddAnimationKeyTime(PropertyId property_id, const Property* target
+@@ -2668,13 +3008,27 @@ bool Element::AddAnimationKeyTime(PropertyId property_id, const Property* target
  
  bool Element::StartTransition(const Transition& transition, const Property& start_value, const Property& target_value)
  {
@@ -1457,7 +1528,7 @@ index f4b656aca..4c9b6ca03 100644
  
  	if (it == animations.end())
  	{
-@@ -2691,17 +3015,60 @@ bool Element::StartTransition(const Transition& transition, const Property& star
+@@ -2691,17 +3045,60 @@ bool Element::StartTransition(const Transition& transition, const Property& star
  		// Replace old transition
  		*it = ElementAnimation{transition.id, ElementAnimationOrigin::Transition, start_value, *this, start_time, 0.0f, 1, false};
  	}
@@ -1519,7 +1590,7 @@ index f4b656aca..4c9b6ca03 100644
  void Element::HandleTransitionProperty()
  {
  	if (dirty_transition)
-@@ -2742,7 +3109,7 @@ void Element::HandleTransitionProperty()
+@@ -2742,7 +3139,7 @@ void Element::HandleTransitionProperty()
  
  		// We can decide what to do with canceled transitions here.
  		for (auto it = it_remove; it != animations.end(); ++it)
@@ -1528,7 +1599,7 @@ index f4b656aca..4c9b6ca03 100644
  
  		animations.erase(it_remove, animations.end());
  	}
-@@ -2756,6 +3123,12 @@ void Element::HandleAnimationProperty()
+@@ -2756,6 +3153,12 @@ void Element::HandleAnimationProperty()
  	{
  		dirty_animation = false;
  
@@ -1541,7 +1612,7 @@ index f4b656aca..4c9b6ca03 100644
  		const AnimationList* animation_list = meta->computed_values.animation();
  		bool element_has_animations = ((animation_list && !animation_list->empty()) || !animations.empty());
  		const StyleSheet* stylesheet = nullptr;
-@@ -2782,8 +3155,11 @@ void Element::HandleAnimationProperty()
+@@ -2782,8 +3185,11 @@ void Element::HandleAnimationProperty()
  			if (animation_list)
  			{
  				Property property_storage;
@@ -1554,7 +1625,7 @@ index f4b656aca..4c9b6ca03 100644
  					const Keyframes* keyframes_ptr = stylesheet->GetKeyframes(animation.name);
  					if (keyframes_ptr && keyframes_ptr->blocks.size() >= 1 && !animation.paused)
  					{
-@@ -2813,14 +3189,16 @@ void Element::HandleAnimationProperty()
+@@ -2813,14 +3219,16 @@ void Element::HandleAnimationProperty()
  						for (PropertyId id : property_ids)
  						{
  							const Property* property = ResolveProperty(id, (has_from_key ? blocks.front().properties.GetProperty(id) : nullptr), 0);
@@ -1573,7 +1644,7 @@ index f4b656aca..4c9b6ca03 100644
  							for (const auto& [id, unresolved_property] : blocks[i].properties.GetProperties())
  							{
  								const Property* property = ResolveProperty(id, &unresolved_property, i);
-@@ -2829,7 +3207,7 @@ void Element::HandleAnimationProperty()
+@@ -2829,7 +3237,7 @@ void Element::HandleAnimationProperty()
  						}
  
  						// If the last key defines end conditions for a given property, use those values, else, use this element's current values.
@@ -1582,7 +1653,7 @@ index f4b656aca..4c9b6ca03 100644
  						for (PropertyId id : property_ids)
  						{
  							const Property* property =
-@@ -2852,19 +3230,31 @@ void Element::AdvanceAnimations()
+@@ -2852,19 +3260,31 @@ void Element::AdvanceAnimations()
  		for (auto& animation : animations)
  		{
  			Property property = animation.UpdateAndGetProperty(time, *this);
@@ -1617,7 +1688,7 @@ index f4b656aca..4c9b6ca03 100644
  		for (auto it = it_completed; it != animations.end(); ++it)
  		{
  			const String& property_name = StyleSheetSpecification::GetPropertyName(it->GetPropertyId());
-@@ -2876,7 +3266,7 @@ void Element::AdvanceAnimations()
+@@ -2876,7 +3296,7 @@ void Element::AdvanceAnimations()
  			// Remove completed transition- and animation-initiated properties.
  			// Should behave like in HandleTransitionProperty() and HandleAnimationProperty() respectively.
  			if (it->GetOrigin() != ElementAnimationOrigin::User)
@@ -1626,7 +1697,7 @@ index f4b656aca..4c9b6ca03 100644
  		}
  
  		// Need to erase elements before submitting event, as iterators might be invalidated when calling external code.
-@@ -2893,6 +3283,50 @@ void Element::DirtyTransformState(bool perspective_dirty, bool transform_dirty)
+@@ -2893,6 +3313,50 @@ void Element::DirtyTransformState(bool perspective_dirty, bool transform_dirty)
  	dirty_transform |= transform_dirty;
  }
  
@@ -1677,7 +1748,7 @@ index f4b656aca..4c9b6ca03 100644
  void Element::UpdateTransformState()
  {
  	if (!dirty_perspective && !dirty_transform)
-@@ -2959,6 +3393,7 @@ void Element::UpdateTransformState()
+@@ -2959,6 +3423,7 @@ void Element::UpdateTransformState()
  		// We want to find the accumulated transform given all our ancestors. It is assumed here that the parent transform is already updated,
  		// so that we only need to consider our local transform and combine it with our parent's transform and perspective matrices.
  		bool had_transform = (transform_state && transform_state->GetTransform());
@@ -1685,7 +1756,7 @@ index f4b656aca..4c9b6ca03 100644
  
  		bool have_transform = false;
  		Matrix4f transform = Matrix4f::Identity();
-@@ -3000,6 +3435,20 @@ void Element::UpdateTransformState()
+@@ -3000,6 +3465,20 @@ void Element::UpdateTransformState()
  			// believe the motivation is. Then we would need to subtract the absolute zero-offsets during geometry submit whenever we have transforms.
  		}
  
@@ -1706,7 +1777,7 @@ index f4b656aca..4c9b6ca03 100644
  		Element* stacking_parent = parent ? parent->ClosestStackingContextContainer() : nullptr;
  		if (stacking_parent && stacking_parent->transform_state)
  		{
-@@ -3011,26 +3460,38 @@ void Element::UpdateTransformState()
+@@ -3011,26 +3490,38 @@ void Element::UpdateTransformState()
  			if (auto parent_perspective = parent_state.GetLocalPerspective())
  			{
  				transform = *parent_perspective * transform;
@@ -1747,7 +1818,7 @@ index f4b656aca..4c9b6ca03 100644
  		perspective_or_transform_changed |= (had_transform != have_transform);
  	}
  
-@@ -3041,8 +3502,8 @@ void Element::UpdateTransformState()
+@@ -3041,8 +3532,8 @@ void Element::UpdateTransformState()
  			stacking_child->DirtyTransformState(false, true);
  	}
  
@@ -1758,7 +1829,7 @@ index f4b656aca..4c9b6ca03 100644
  	{
  		transform_state.reset();
  	}
-@@ -3063,6 +3524,8 @@ void Element::OnStyleSheetChangeRecursive()
+@@ -3063,6 +3554,8 @@ void Element::OnStyleSheetChangeRecursive()
  void Element::OnDpRatioChangeRecursive()
  {
  	meta->effects.DirtyEffects();
@@ -1914,7 +1985,7 @@ index 42e3ffc56..71d1d13d2 100644
  }
  
 diff --git a/Source/Core/ElementUtilities.cpp b/Source/Core/ElementUtilities.cpp
-index c146399..3699f68 100644
+index c146399..c545036 100644
 --- a/Source/Core/ElementUtilities.cpp
 +++ b/Source/Core/ElementUtilities.cpp
 @@ -8,16 +8,21 @@
@@ -1983,10 +2054,12 @@ index c146399..3699f68 100644
  {
  	const auto& computed = element->GetComputedValues();
  	const TextShapingContext text_shaping_context{computed.language(), computed.direction(), computed.font_kerning(), computed.letter_spacing()};
-@@ -115,6 +124,106 @@ int ElementUtilities::GetStringWidth(Element* element, StringView string, Charac
+@@ -115,75 +124,131 @@ int ElementUtilities::GetStringWidth(Element* element, StringView string, Charac
  	return GetFontEngineInterface()->GetStringWidth(font_face_handle, string, text_shaping_context, prior_character);
  }
  
+-bool ElementUtilities::GetClippingRegion(Element* element, Rectanglei& out_clip_region, ClipMaskGeometryList* out_clip_mask_list,
+-	bool force_clip_self)
 +static bool ContainsPaint(const Style::ComputedValues& computed)
 +{
 +	return computed.contain() == Style::Contain::Paint || computed.contain() == Style::Contain::LayoutPaint;
@@ -2087,10 +2160,25 @@ index c146399..3699f68 100644
 +	return position;
 +}
 +
- bool ElementUtilities::GetClippingRegion(Element* element, Rectanglei& out_clip_region, ClipMaskGeometryList* out_clip_mask_list,
- 	bool force_clip_self)
++template <typename Visitor>
++static bool VisitClips(Element* element, bool force_clip_self, Visitor visit)
  {
-@@ -137,7 +246,8 @@ bool ElementUtilities::GetClippingRegion(Element* element, Rectanglei& out_clip_
+ 	using Style::Clip;
+ 	Clip target_element_clip = element->GetComputedValues().clip();
+-	if (target_element_clip == Clip::Type::None && !force_clip_self)
+-		return false;
+-
+ 	int num_ignored_clips = target_element_clip.GetNumber();
+ 
+-	// Search through the element's ancestors, finding all elements that clip their overflow and have overflow to clip.
+-	// For each that we find, we combine their clipping region with the existing clipping region, and so build up a
+-	// complete clipping region for the element.
+ 	Element* clipping_element = (force_clip_self ? element : element->GetOffsetParent());
+ 
+-	Rectanglef clip_region = Rectanglef::MakeInvalid();
+-
+ 	while (clipping_element)
+ 	{
  		const bool force_clip_current_element = (force_clip_self && clipping_element == element);
  		const ComputedValues& clip_computed = clipping_element->GetComputedValues();
  		const bool clip_enabled = (clip_computed.overflow_x() != Style::Overflow::Visible || clip_computed.overflow_y() != Style::Overflow::Visible);
@@ -2100,56 +2188,127 @@ index c146399..3699f68 100644
  		const bool clip_none = (clip_computed.clip() == Clip::Type::None);
  		const int clip_number = clip_computed.clip().GetNumber();
  
-@@ -145,17 +255,19 @@ bool ElementUtilities::GetClippingRegion(Element* element, Rectanglei& out_clip_
+-		// Merge the existing clip region with the current clip region, unless we are ignoring clip regions.
  		if (((clip_always || clip_enabled) && num_ignored_clips == 0) || force_clip_current_element)
  		{
  			const BoxArea clip_area = (force_clip_current_element ? BoxArea::Border : clipping_element->GetClipArea());
-+			const float right_inset = (force_clip_current_element ? 0.f : clipping_element->GetClipAreaRightInset());
- 			const bool has_clipping_content =
+-			const bool has_clipping_content =
 -				(clip_always || force_clip_current_element || clipping_element->GetClientWidth() < clipping_element->GetScrollWidth() - 0.5f ||
-+				(clip_always || force_clip_current_element || right_inset > 0.f ||
-+					clipping_element->GetClientWidth() < clipping_element->GetScrollWidth() - 0.5f ||
- 					clipping_element->GetClientHeight() < clipping_element->GetScrollHeight() - 0.5f);
- 			bool disable_scissor_clipping = false;
- 
- 			if (out_clip_mask_list)
- 			{
- 				const TransformState* transform_state = clipping_element->GetTransformState();
+-					clipping_element->GetClientHeight() < clipping_element->GetScrollHeight() - 0.5f);
+-			bool disable_scissor_clipping = false;
+-
+-			if (out_clip_mask_list)
+-			{
+-				const TransformState* transform_state = clipping_element->GetTransformState();
 -				const Matrix4f* transform = (transform_state ? transform_state->GetTransform() : nullptr);
 -				const bool has_border_radius = (clip_computed.border_top_left_radius() > 0.f || clip_computed.border_top_right_radius() > 0.f ||
 -					clip_computed.border_bottom_right_radius() > 0.f || clip_computed.border_bottom_left_radius() > 0.f);
-+				const Matrix4f* transform = (transform_state ? transform_state->GetPaintTransform() : nullptr);
-+				const bool has_border_radius = (clip_computed.border_top_left_radius().value != Vector2f(0) || clip_computed.border_top_right_radius().value != Vector2f(0) ||
-+					clip_computed.border_bottom_right_radius().value != Vector2f(0) || clip_computed.border_bottom_left_radius().value != Vector2f(0));
- 
- 				// If the element has border-radius we always use a clip mask, since we can't easily predict if content is located on the curved
- 				// region to be clipped. If the element has a transform we only use a clip mask when the content clips.
-@@ -163,7 +275,7 @@ bool ElementUtilities::GetClippingRegion(Element* element, Rectanglei& out_clip_
- 				{
- 					Geometry* clip_geometry = clipping_element->GetElementBackgroundBorder()->GetClipGeometry(clipping_element, clip_area);
- 					const ClipMaskOperation clip_operation = (out_clip_mask_list->empty() ? ClipMaskOperation::Set : ClipMaskOperation::Intersect);
+-
+-				// If the element has border-radius we always use a clip mask, since we can't easily predict if content is located on the curved
+-				// region to be clipped. If the element has a transform we only use a clip mask when the content clips.
+-				if (has_border_radius || (transform && has_clipping_content))
+-				{
+-					Geometry* clip_geometry = clipping_element->GetElementBackgroundBorder()->GetClipGeometry(clipping_element, clip_area);
+-					const ClipMaskOperation clip_operation = (out_clip_mask_list->empty() ? ClipMaskOperation::Set : ClipMaskOperation::Intersect);
 -					const Vector2f absolute_offset = clipping_element->GetAbsoluteOffset(BoxArea::Border).Round();
-+					const Vector2f absolute_offset = GetPaintOffset(*clipping_element, BoxArea::Border).Round();
- 					if (*clip_geometry)
- 						out_clip_mask_list->push_back(ClipMaskGeometry{clip_operation, clip_geometry, absolute_offset, transform});
- 				}
-@@ -178,8 +290,11 @@ bool ElementUtilities::GetClippingRegion(Element* element, Rectanglei& out_clip_
- 			if (has_clipping_content && !disable_scissor_clipping)
- 			{
- 				// Shrink the scissor region to the element's client area.
+-					if (*clip_geometry)
+-						out_clip_mask_list->push_back(ClipMaskGeometry{clip_operation, clip_geometry, absolute_offset, transform});
+-				}
+-
+-				// If we only have border-radius then we add this element to the scissor region as well as the clip mask. This may help with e.g.
+-				// culling text render calls. However, when we have a transform, the element cannot be added to the scissor region since its geometry
+-				// may be projected entirely elsewhere.
+-				if (transform)
+-					disable_scissor_clipping = true;
+-			}
+-
+-			if (has_clipping_content && !disable_scissor_clipping)
+-			{
+-				// Shrink the scissor region to the element's client area.
 -				Vector2f element_offset = clipping_element->GetAbsoluteOffset(clip_area).Round();
-+				// Hit testing requests only the layout clip, without paint masks.
-+				const Vector2f offset = out_clip_mask_list ? GetPaintOffset(*clipping_element, clip_area) : clipping_element->GetAbsoluteOffset(clip_area);
-+				const Vector2f element_offset = offset.Round();
- 				Vector2f element_size = clipping_element->GetRenderBox(clip_area).GetFillSize();
-+				element_size.x = Math::Max(element_size.x - right_inset, 0.f);
- 				Rectanglef element_region = Rectanglef::FromPositionSize(element_offset, element_size);
+-				Vector2f element_size = clipping_element->GetRenderBox(clip_area).GetFillSize();
+-				Rectanglef element_region = Rectanglef::FromPositionSize(element_offset, element_size);
+-
+-				clip_region = element_region.IntersectIfValid(clip_region);
+-			}
++			const float right_inset = (force_clip_current_element ? 0.f : clipping_element->GetClipAreaRightInset());
++			if (!visit(clipping_element, clip_area, right_inset, clip_always || force_clip_current_element))
++				return false;
+ 		}
  
- 				clip_region = element_region.IntersectIfValid(clip_region);
-@@ -201,6 +316,22 @@ bool ElementUtilities::GetClippingRegion(Element* element, Rectanglei& out_clip_
+ 		// If this region is meant to clip and we're skipping regions, update the counter.
+@@ -201,6 +266,90 @@ bool ElementUtilities::GetClippingRegion(Element* element, Rectanglei& out_clip_
  		clipping_element = clipping_element->GetOffsetParent();
  	}
  
++	return true;
++}
++
++bool ElementUtilities::IsPointWithinClips(Element* element, Vector2f window_point)
++{
++	// A descendant's inverse transform does not map a point into its ancestors' clip rectangles.
++	if (element->GetComputedValues().clip() == Style::Clip::Type::None)
++		return true;
++	return VisitClips(element, false, [window_point](Element* owner, BoxArea area, float right_inset, bool) {
++		Vector2f point = window_point;
++		return owner->Project(point) && owner->HitTestBox(point, area, right_inset);
++	});
++}
++
++bool ElementUtilities::GetClippingRegion(Element* element, Rectanglei& out_clip_region, ClipMaskGeometryList* out_clip_mask_list,
++	bool force_clip_self)
++{
++	if (!force_clip_self && element->GetComputedValues().clip() == Style::Clip::Type::None)
++		return false;
++
++	Rectanglef clip_region = Rectanglef::MakeInvalid();
++	VisitClips(element, force_clip_self, [&](Element* clipping_element, BoxArea clip_area, float right_inset, bool always) {
++		const bool has_clipping_content =
++			(always || right_inset > 0.f ||
++				clipping_element->GetClientWidth() < clipping_element->GetScrollWidth() - 0.5f ||
++				clipping_element->GetClientHeight() < clipping_element->GetScrollHeight() - 0.5f);
++		bool disable_scissor_clipping = false;
++
++		if (out_clip_mask_list)
++		{
++			const ComputedValues& clip_computed = clipping_element->GetComputedValues();
++			const TransformState* transform_state = clipping_element->GetTransformState();
++			const Matrix4f* transform = (transform_state ? transform_state->GetPaintTransform() : nullptr);
++			const bool has_border_radius = (clip_computed.border_top_left_radius().value != Vector2f(0) || clip_computed.border_top_right_radius().value != Vector2f(0) ||
++				clip_computed.border_bottom_right_radius().value != Vector2f(0) || clip_computed.border_bottom_left_radius().value != Vector2f(0));
++
++			// If the element has border-radius we always use a clip mask, since we can't easily predict if content is located on the curved
++			// region to be clipped. If the element has a transform we only use a clip mask when the content clips.
++			if (has_border_radius || (transform && has_clipping_content))
++			{
++				Geometry* clip_geometry = clipping_element->GetElementBackgroundBorder()->GetClipGeometry(clipping_element, clip_area);
++				const ClipMaskOperation clip_operation = (out_clip_mask_list->empty() ? ClipMaskOperation::Set : ClipMaskOperation::Intersect);
++				const Vector2f absolute_offset = GetPaintOffset(*clipping_element, BoxArea::Border).Round();
++				if (*clip_geometry)
++					out_clip_mask_list->push_back(ClipMaskGeometry{clip_operation, clip_geometry, absolute_offset, transform});
++			}
++
++			// If we only have border-radius then we add this element to the scissor region as well as the clip mask. This may help with e.g.
++			// culling text render calls. However, when we have a transform, the element cannot be added to the scissor region since its geometry
++			// may be projected entirely elsewhere.
++			if (transform)
++				disable_scissor_clipping = true;
++		}
++
++		if (has_clipping_content && !disable_scissor_clipping)
++		{
++			// Shrink the scissor region to the element's client area.
++			const Vector2f offset = out_clip_mask_list ? GetPaintOffset(*clipping_element, clip_area) : clipping_element->GetAbsoluteOffset(clip_area);
++			const Vector2f element_offset = offset.Round();
++			Vector2f element_size = clipping_element->GetRenderBox(clip_area).GetFillSize();
++			element_size.x = Math::Max(element_size.x - right_inset, 0.f);
++			Rectanglef element_region = Rectanglef::FromPositionSize(element_offset, element_size);
++
++			clip_region = element_region.IntersectIfValid(clip_region);
++		}
++		return true;
++	});
++
 +	// clip-path clips its element and every descendant (CSS Masking 1 §5). The owner of an open filter or mask
 +	// layer and its ancestors clip the layer's composite instead, since filters apply before clipping.
 +	if (out_clip_mask_list)
@@ -2169,7 +2328,7 @@ index c146399..3699f68 100644
  	if (clip_region.Valid())
  	{
  		Math::SnapToPixelGrid(clip_region);
-@@ -364,6 +495,45 @@ bool ElementUtilities::PositionElement(Element* element, Vector2f offset, Positi
+@@ -364,6 +513,45 @@ bool ElementUtilities::PositionElement(Element* element, Vector2f offset, Positi
  	return true;
  }
  
@@ -2215,7 +2374,7 @@ index c146399..3699f68 100644
  bool ElementUtilities::ApplyTransform(Element& element)
  {
  	Context* context = element.GetContext();
-@@ -374,7 +544,7 @@ bool ElementUtilities::ApplyTransform(Element& element)
+@@ -374,7 +562,7 @@ bool ElementUtilities::ApplyTransform(Element& element)
  
  	const Matrix4f* new_transform = nullptr;
  	if (const TransformState* state = element.GetTransformState())

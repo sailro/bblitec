@@ -191,6 +191,43 @@ int main() try {
                   Rml::Style::OverscrollBehavior::Auto,
               "shorthand removal restores both axes");
 
+        // The target, its transformed clip and the outer scrollport use different coordinates.
+        const auto viewport =
+            add("position:absolute;left:40px;top:270px;width:120px;height:80px;overflow:hidden;");
+        const auto clip =
+            add("position:absolute;left:-200px;top:10px;width:100px;height:50px;overflow:hidden;"
+                "transform-origin:0 0;transform:translateX(220px) scale(0.5);",
+                viewport);
+        const auto target =
+            add("position:absolute;left:180px;top:0;width:140px;height:60px;pointer-events:auto;"
+                "transform:translateX(-200px);",
+                clip);
+        add("position:absolute;left:180px;top:0;width:20px;height:20px;", viewport);
+        update();
+        const auto hits = [&](float x, float y) {
+            return runtime.context->GetElementAtPoint({x, y}) == raw(target);
+        };
+        check(hits(65, 285), "visible child inside transformed and outer clips");
+        check(!hits(55, 285) && !hits(112, 285), "transformed clip excludes both sides");
+        raw(viewport)->SetScrollLeft(40);
+        update();
+        check(!hits(35, 285) && hits(45, 285), "outer clip after scrolling transformed child");
+        ui_set_style_property(engine, clip, "border-radius", "16px");
+        update();
+        check(!hits(69, 281) && hits(65, 285), "rounded clip after projection");
+        ui_set_style_property(engine, clip, "border-radius", "0");
+        ui_set_style_property(engine, clip, "transform", "translateX(220px) scale(1.25)");
+        update();
+        check(hits(144, 285) && !hits(145, 285), "scaled clip excludes its exact far edge");
+        raw(viewport)->SetScrollLeft(0);
+        ui_set_style_property(engine, clip, "overflow", "visible");
+        ui_set_style_property(engine, clip, "transform", "translateX(220px) scale(0.5)");
+        ui_set_style_property(engine, target, "transform", "translateX(-200px) scale(0.75)");
+        update();
+        check(!hits(57, 285) && hits(58, 285), "pixel overlaps fractional near edge");
+        ui_remove(engine, viewport);
+        update();
+
         // Enabling an internal scrollbar must not override its owner's inherited visibility.
         const auto behind = add("position:absolute;left:300px;top:270px;width:120px;height:120px;"
                                 "pointer-events:auto;");
