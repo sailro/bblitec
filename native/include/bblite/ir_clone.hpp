@@ -272,7 +272,7 @@ template <class Send> auto with_message_transfers(const Value& transfer, Send se
             }
 #endif
             if (!resource) {
-                if (is_nullish(*entry) || (type_of(*entry) != "object" && !entry->is<Function>()))
+                if (!is_object_like(*entry))
                     throw js::NamedError("TypeError", "A transfer list entry is not an object.");
                 throw js::make_dom_exception("This object is not transferable.", "DataCloneError");
             }
@@ -306,7 +306,7 @@ template <class Send> auto with_message_transfers(const Value& transfer, Send se
 [[nodiscard]] inline Value structured_clone(Value value, const Value& options) {
     if (is_nullish(options))
         return structured_clone(value);
-    if (type_of(options) != "object" && !options.is<Function>())
+    if (!is_object_like(options))
         throw js::NamedError("TypeError", "Structured clone options must be an object.");
     const auto transfer = get(options, "transfer");
     return with_message_transfers(

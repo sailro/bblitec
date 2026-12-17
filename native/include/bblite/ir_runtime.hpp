@@ -1633,6 +1633,12 @@ template <typename T> [[nodiscard]] bool truthy_optional(const std::optional<T>&
     return held && *held == other;
 }
 
+/** Web IDL object arguments include functions, but never null. */
+[[nodiscard]] inline bool is_object_like(const Value& value) {
+    return value.is<ObjectRef>() || value.is<Array<Value>>() || value.is<EngineObject>() ||
+           value.is<Function>();
+}
+
 /** `typeof`. */
 [[nodiscard]] inline std::string type_of(const Value& value) {
     if (value.is<Null>() || value.is<ObjectRef>() || value.is<Array<Value>>())

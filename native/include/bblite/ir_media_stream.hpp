@@ -29,7 +29,7 @@ inline pal::MediaStreamHandle capture_stream(const Value& rate) {
 inline Value construct_media_recorder(const pal::MediaStreamHandle&, const Value& options) {
     std::string type;
     if (!is_nullish(options)) {
-        if (type_of(options) != "object" && !options.is<Function>())
+        if (!is_object_like(options))
             throw js::NamedError("TypeError", "Expected MediaRecorderOptions.");
         const auto mode = get(options, "audioBitrateMode");
         if (!mode.is<Undefined>()) {

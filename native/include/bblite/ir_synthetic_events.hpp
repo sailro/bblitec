@@ -135,7 +135,7 @@ template <typename Dispatch>
  * the Event's live flags and the original detail, including cyclic objects. */
 [[nodiscard]] inline bool dispatch_custom_event(Engine& engine, DomEventTarget target,
                                                 std::string type, const Value& init) {
-    if (!is_nullish(init) && type_of(init) != "object" && !init.is<Function>())
+    if (!is_nullish(init) && !is_object_like(init))
         throw js::NamedError("TypeError", "CustomEvent requires an event init dictionary.");
     PlatformCustomEvent custom;
     const auto record =
