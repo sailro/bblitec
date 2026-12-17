@@ -2044,19 +2044,47 @@ bool UiRmlRuntime::sync_outlines(bool styles_changed) {
             projected.outline = take_css_declaration(style, "--bbl-outline");
             projected.outline_offset = take_css_declaration(style, "--bbl-outline-offset");
         }
-        const auto& outline = projected.outline;
-        if (outline.empty() && !projected.outline_ring)
+        const auto& record = engine.ui_elements[index];
+        const auto declaration = [&](const char* name,
+                                     const std::string& fallback) -> std::string_view {
+            const auto it = record.style_properties.find(name);
+            if (it != record.style_properties.end() && !it->second.empty())
+                return split_css_important(it->second).first;
+            return fallback;
+        };
+        const auto outline = declaration("--bbl-outline", projected.outline);
+        // The surface canvas has host chrome; inline SVG shapes share a focus holder.
+        const bool automatic = outline.empty() && engine.ui_focus_visible &&
+                               engine.ui_focused_element.value == index && record.tag != "canvas" &&
+                               !record.svg_namespace &&
+                               ui_is_focus_target(engine, engine.ui_focused_element);
+        if (!automatic && outline.empty() && !projected.outline_ring)
             continue;
-        const double width = std::strtod(outline.c_str(), nullptr);
-        std::string_view line_style = "solid";
-        auto styled = outline.find(" solid ");
-        if (styled == std::string::npos) {
-            line_style = "dashed";
-            styled = outline.find(" dashed ");
+        const float ring_ratio = Rml::ElementUtilities::GetDensityIndependentPixelRatio(parent);
+        double width = 0;
+        double extent = 0;
+        std::string stroke;
+        if (automatic) {
+            // The light outer band contrasts with dark surfaces. The dark stroke
+            // straddles the border edge. The combined width is at least three device pixels.
+            const double unit = std::max(3., std::floor(3. * ring_ratio)) / 3.;
+            width = std::round(2 * unit) / ring_ratio;
+            extent = unit / ring_ratio;
+            stroke =
+                "solid #101010;box-shadow:0 0 0 " + std::to_string(std::ceil(unit)) + "px #fff";
+        } else {
+            auto styled = outline.find(" solid ");
+            if (styled == std::string_view::npos)
+                styled = outline.find(" dashed ");
+            if (styled != std::string_view::npos) {
+                width = std::strtod(std::string(outline).c_str(), nullptr);
+                extent = width;
+                stroke = outline.substr(styled + 1);
+            }
         }
         // Only the generated ring belongs to this origin. Nested elements
         // retain their own outlines when the ancestor's selector changes.
-        if (width <= 0.0 || styled == std::string::npos) {
+        if (width <= 0.0) {
             if (auto state = std::move(projected.outline_ring)) {
                 if (auto* ring = state->element.get())
                     parent->RemoveChild(ring);
@@ -2080,10 +2108,11 @@ bool UiRmlRuntime::sync_outlines(bool styles_changed) {
         const auto& computed = parent->GetComputedValues();
         if (computed.position() == Rml::Style::Position::Static)
             changed |= state.position.set_string(*parent, "position", "relative");
-        const double offset = std::strtod(projected.outline_offset.c_str(), nullptr);
-        const double extent = width + offset;
-        // The ring's CSS pixels carry its parent's zoom.
-        const float ring_ratio = Rml::ElementUtilities::GetDensityIndependentPixelRatio(parent);
+        const auto offset = declaration("--bbl-outline-offset", projected.outline_offset);
+        if (!offset.empty())
+            extent += std::strtod(std::string(offset).c_str(), nullptr);
+        else if (automatic && ui_is_link(record))
+            extent += std::max(1.f, std::floor(ring_ratio)) / ring_ratio;
         const auto inset = [&](const char* side, double border) {
             return std::string(side) + ":" + std::to_string(-extent - border / ring_ratio) + "dp;";
         };
@@ -2093,8 +2122,7 @@ bool UiRmlRuntime::sync_outlines(bool styles_changed) {
             inset("right", computed.border_right_width()) +
             inset("bottom", computed.border_bottom_width()) +
             inset("left", computed.border_left_width()) + "border:" + std::to_string(width) +
-            "dp " + std::string(line_style) + " " + outline.substr(styled + line_style.size() + 2) +
-            ";";
+            "dp " + stroke + ";";
         if (ring_created || state.style != ring_style) {
             ring->SetAttribute("style", ring_style);
             state.style = ring_style;

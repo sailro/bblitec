@@ -1,7 +1,7 @@
 DOM elements, focused button activation, canceled and detached press cleanup, scroll ranges and inset invalidation, hidden boxes and form controls: fragment roots,
 generated-box ownership, containing block, column layout and relative-selector invalidation, inherited language matching, container queries, independent overscroll axes,
 scrollbar buttons, paging and thumb travel, stable scrollbar-gutter, stacking-context isolation, containment clipping and uniform paint reduction, scale-relative paint origins, scroll and resize paint retention and separate paint transforms, batched local client-box projection, fractional inset positioning and static-position and shrink-to-fit invalidation,
-clip-path, projected overflow clips and rounded box hit testing, outline clip ownership, decorator fill ownership, inline style-attribute updates and transitions,
+clip-path, projected overflow clips and rounded box hit testing, outline clip ownership, decorator fill ownership, select option ownership, cached transform-layer hints, inline style-attribute updates and transitions,
 animation update scheduling, CSS zoom ratio propagation, object-fit and
 pixel-snapped images with CSS sampling, range layout, keyboard paging and step alignment, font-relative single-line input, fallback baselines and fractional textarea
 leading metrics, and search fields with Chromium's cancel button part.
@@ -294,7 +294,7 @@ index 7a668cf..323f67a 100644
  	};
  
 diff --git a/Include/RmlUi/Core/ElementUtilities.h b/Include/RmlUi/Core/ElementUtilities.h
-index 29eb922..c8e736e 100644
+index 29eb922..68a59cd 100644
 --- a/Include/RmlUi/Core/ElementUtilities.h
 +++ b/Include/RmlUi/Core/ElementUtilities.h
 @@ -46,16 +46,19 @@ public:
@@ -320,7 +320,7 @@ index 29eb922..c8e736e 100644
  
  	/// Generates the clipping region for an element.
  	/// @param[in] element The element to generate the clipping region for.
-@@ -103,6 +106,28 @@ public:
+@@ -103,6 +106,30 @@ public:
  	/// @return True if the transform could be submitted to the render interface.
  	static bool ApplyTransform(Element& element);
  
@@ -338,7 +338,9 @@ index 29eb922..c8e736e 100644
 +	static bool MatchesLanguage(StringView language, StringView range);
 +
 +	/// Whether the element requests a separate transform layer with will-change.
-+	static bool IsTransformLayer(Element& element);
++	static bool IsTransformLayer(const Element& element);
++	/// Resolve the hint only when the declaration changes.
++	static bool ResolveTransformLayer(Element& element);
 +	static bool IsEffectLayer(Element& element);
 +	/// Whether a will-change hint establishes a containing block for positioned descendants.
 +	static bool WillEstablishContainingBlock(Element& element, bool fixed);
@@ -570,7 +572,7 @@ index 31e798a..50bbf43 100644
  
  	return nullptr;
 diff --git a/Source/Core/Element.cpp b/Source/Core/Element.cpp
-index f4b656aca..cf1feb8c3 100644
+index f4b656aca..bfa0d3beb 100644
 --- a/Source/Core/Element.cpp
 +++ b/Source/Core/Element.cpp
 @@ -26,10 +26,13 @@
@@ -1334,7 +1336,7 @@ index f4b656aca..cf1feb8c3 100644
 +	const PropertyId will_change = StyleSheetSpecification::GetPropertyId("will-change");
 +	if (will_change != PropertyId::Invalid && changed_properties.Contains(will_change))
 +	{
-+		transform_layer = ElementUtilities::IsTransformLayer(*this);
++		transform_layer = ElementUtilities::ResolveTransformLayer(*this);
 +		effect_hint = ElementUtilities::IsEffectLayer(*this);
 +		DirtyTransformState(false, true);
 +	}
@@ -2138,7 +2140,7 @@ index 42e3ffc56..71d1d13d2 100644
  }
  
 diff --git a/Source/Core/ElementUtilities.cpp b/Source/Core/ElementUtilities.cpp
-index c146399..43401be 100644
+index c146399..8a6787a 100644
 --- a/Source/Core/ElementUtilities.cpp
 +++ b/Source/Core/ElementUtilities.cpp
 @@ -8,16 +8,21 @@
@@ -2487,7 +2489,7 @@ index c146399..43401be 100644
  	if (clip_region.Valid())
  	{
  		Math::SnapToPixelGrid(clip_region);
-@@ -364,6 +519,54 @@ bool ElementUtilities::PositionElement(Element* element, Vector2f offset, Positi
+@@ -364,6 +519,59 @@ bool ElementUtilities::PositionElement(Element* element, Vector2f offset, Positi
  	return true;
  }
  
@@ -2518,7 +2520,12 @@ index c146399..43401be 100644
 +		StringUtilities::StringCompareCaseInsensitive(StringView(language.begin(), language.begin() + length), range);
 +}
 +
-+bool ElementUtilities::IsTransformLayer(Element& element)
++bool ElementUtilities::IsTransformLayer(const Element& element)
++{
++	return element.transform_layer;
++}
++
++bool ElementUtilities::ResolveTransformLayer(Element& element)
 +{
 +	return WillChange(element, IsTransformLayerHint);
 +}
@@ -2542,7 +2549,7 @@ index c146399..43401be 100644
  bool ElementUtilities::ApplyTransform(Element& element)
  {
  	Context* context = element.GetContext();
-@@ -374,7 +577,7 @@ bool ElementUtilities::ApplyTransform(Element& element)
+@@ -374,7 +582,7 @@ bool ElementUtilities::ApplyTransform(Element& element)
  
  	const Matrix4f* new_transform = nullptr;
  	if (const TransformState* state = element.GetTransformState())
@@ -2564,6 +2571,28 @@ index 3550269..d86131a 100644
  		else if (new_type_name == "radio")
  			type = MakeUnique<InputTypeRadio>(this);
  		else if (new_type_name == "checkbox")
+diff --git a/Source/Core/Elements/ElementFormControlSelect.cpp b/Source/Core/Elements/ElementFormControlSelect.cpp
+index c26abe469..05cde555f 100644
+--- a/Source/Core/Elements/ElementFormControlSelect.cpp
++++ b/Source/Core/Elements/ElementFormControlSelect.cpp
+@@ -138,9 +138,15 @@ void ElementFormControlSelect::OnChildRemove(Element* child)
+ 
+ void ElementFormControlSelect::MoveChildren()
+ {
+-	// Move any child elements into the widget (except for the three functional elements).
+-	while (Element* raw_child = GetFirstChild())
++	// Generated boxes belong to the control. Only authored children enter the option list.
++	for (int i = 0; i < GetNumChildren();)
+ 	{
++		Element* raw_child = GetChild(i);
++		if (raw_child->GetPseudoElement() != Element::PseudoElement::None)
++		{
++			++i;
++			continue;
++		}
+ 		ElementPtr child = RemoveChild(raw_child);
+ 		widget->AddOption(std::move(child), -1);
+ 	}
 diff --git a/Source/Core/Elements/ElementImage.cpp b/Source/Core/Elements/ElementImage.cpp
 index 90b754f99..056aaf7ef 100644
 --- a/Source/Core/Elements/ElementImage.cpp

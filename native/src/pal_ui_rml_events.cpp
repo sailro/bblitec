@@ -346,9 +346,7 @@ void UiRmlRuntime::sync_native_focus() {
             if (pressing) {
                 // A plain container can hold RmlUi focus, but a press on it
                 // only focuses a focusable ancestor, or blurs the old field.
-                const auto& record = ui_element(engine, target);
-                if (!ui_tab_order(record) && !ui_is_content_editable(engine, target) &&
-                    (record.tag == "a" ? !ui_is_link(record) : ui_tab_index(engine, target) < 0))
+                if (!ui_is_focus_target(engine, target))
                     continue;
                 // Pressing the already focused element preserves its indication.
                 if (target == ui_active_element(engine))

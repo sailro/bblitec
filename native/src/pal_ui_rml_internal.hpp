@@ -393,6 +393,7 @@ bool ui_activates_label(const Engine& engine, const UiElementRecord& record);
 bool ui_needs_click_listener(const Engine& engine, const UiElementRecord& record);
 bool dispatch_ui_click(Engine& engine, UiElementHandle element, bool trusted, bool dispatch_dom);
 bool ui_focusable(Engine& engine, UiElementHandle element);
+bool ui_is_focus_target(Engine& engine, UiElementHandle element);
 std::vector<UiElementHandle> ui_svg_tree(const Engine& engine, UiElementHandle root);
 std::optional<UiElementHandle> ui_svg_next_tab_stop(Engine& engine, UiElementHandle root,
                                                     std::optional<UiElementHandle> from,

@@ -203,6 +203,85 @@ int main() {
         assert(raw->GetScrollLeft() == 20);
         check_ring(true);
     }
+    // Chromium paints a dark keyboard stroke and a light outer band.
+    // Zoom changes the pixel width but never reduces it below three pixels.
+    for (const std::string tag : {"button", "input", "textarea", "a", "div", "select"}) {
+        Engine engine;
+        const auto target = ui_create_element(engine, tag);
+        if (tag == "a")
+            ui_set_attribute(engine, target, "href", "#");
+        if (tag == "div")
+            ui_set_tab_index(engine, target, -1);
+
+        ui_set_attribute(engine, target, "style",
+                         "position:absolute;left:40px;top:40px;width:144px;height:50px;"
+                         "box-sizing:border-box;padding:0;border:none;border-radius:5px;"
+                         "background-color:#579f60;");
+        ui_append_to_root(engine, target);
+        pal::UiRmlRuntime runtime(engine, window, 640, 480);
+        const auto check = [&](unsigned unit, unsigned width = 0) {
+            pal::update_ui_rml_runtime(runtime, 640, 480);
+            const auto& frame = pal::record_ui_rml_frame(runtime, 640, 480);
+            const auto& projected = runtime.projected_elements.at(target.value);
+            assert(bool(projected.outline_ring) == (unit != 0));
+            if (!unit)
+                return;
+            const auto* ring = projected.outline_ring->element.get();
+            assert(ring && ring->GetParentNode() == projected.element);
+            if (tag == "a")
+                width += 2 * unit;
+            const auto found = std::ranges::find_if(
+                frame.textures, [&](const auto& t) { return t.width == width && t.rgba; });
+            assert(found != frame.textures.end());
+            const auto& image = *found;
+            const auto start = 4 * image.width * (image.height / 2);
+            const auto pixel = [&](unsigned x, unsigned ch) {
+                return image.rgba->at(start + x * 4 + ch);
+            };
+
+            for (unsigned x = 0; x < 3 * unit; ++x) {
+                assert(pixel(x, 3) == 255);
+                for (unsigned channel = 0; channel < 3; ++channel)
+                    assert(pixel(x, channel) == (x < unit ? 255 : 16));
+            }
+            assert(pixel(3 * unit, 3) == 0);
+        };
+        ui_focus(engine, target, false);
+        check(0);
+        ui_focus(engine, target, true);
+        check(1, 148);
+        ui_set_style_property(engine, target, "--bbl-outline", "none");
+        check(0);
+        ui_remove_style_property(engine, target, "--bbl-outline");
+        check(1, 148);
+        ui_set_style_property(engine, target, "zoom", "0.5");
+        check(1, 76);
+        ui_set_style_property(engine, target, "zoom", "1.3");
+        check(1, 191);
+        ui_set_style_property(engine, target, "zoom", "2");
+        check(2, 296);
+        ui_set_style_property(engine, target, "zoom", "1");
+        const auto sheet = ui_create_element(engine, "style");
+        ui_append_to_root(engine, sheet);
+        ui_add_class_style(engine, sheet, "quiet", "--bbl-outline:none;");
+        ui_set_class(engine, target, "quiet", true);
+        check(0);
+        ui_set_class(engine, target, "quiet", false);
+        check(1, 148);
+        if (tag == "select") {
+            auto* control = rmlui_dynamic_cast<Rml::ElementFormControlSelect*>(
+                runtime.projected_elements.at(target.value).element);
+            assert(control && control->GetNumOptions() == 0);
+            const auto option = ui_create_element(engine, "option");
+            ui_set_text(engine, option, "Choice");
+            ui_append_child(engine, target, option);
+            check(1, 148);
+            assert(control->GetNumOptions() == 1 &&
+                   control->GetOption(0) == runtime.projected_elements.at(option.value).element);
+        }
+        ui_blur(engine, target);
+        check(0);
+    }
     SDL_DestroyWindow(window);
     SDL_Quit();
 }

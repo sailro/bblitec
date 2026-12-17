@@ -2496,6 +2496,12 @@ void ui_set_link_navigation(Engine& engine, void (*navigate)(const std::string& 
     engine.ui_link_navigation = navigate;
 }
 
+bool ui_is_focus_target(Engine& engine, UiElementHandle element) {
+    const auto& record = ui_element(engine, element);
+    return ui_tab_order(record) || ui_is_content_editable(engine, element) ||
+           (record.tag == "a" ? ui_is_link(record) : ui_tab_index(engine, element) >= 0);
+}
+
 bool ui_focusable(Engine& engine, UiElementHandle element) {
     if (element.value >= engine.ui_elements.size())
         return false;
