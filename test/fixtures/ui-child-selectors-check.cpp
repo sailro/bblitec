@@ -1,13 +1,6 @@
 #include "pal_ui_rml.cpp"
+#include "ui-headless-fixture.hpp"
 #include <cassert>
-
-namespace bbl::pal {
-std::string asset_path(std::string_view) {
-    throw std::runtime_error("Unexpected fixture asset read");
-}
-std::string environment_variable(const char*) { return {}; }
-double performance_milliseconds() { return 0; }
-} // namespace bbl::pal
 
 int main() {
     using namespace bbl;
