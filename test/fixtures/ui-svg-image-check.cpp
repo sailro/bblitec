@@ -94,6 +94,53 @@ int main() try {
               "a retained image draws the candidate its runtime href selects");
         check(solid(paint_at(frame, 110, 34), 0, 0, 1),
               "a retained line inherits its root's stroke");
+        check(solid(paint_at(frame, 172, 12), 1, 0, 0), "retained image source");
+        check(solid(paint_at(frame, 182, 12), 0, 0, 1), "first shadow comes from image alpha");
+        check(solid(paint_at(frame, 182, 22), 0, 1, 0), "second shadow includes the first");
+        check(paint_at(frame, 192, 22).alpha < .02f, "shadow clipping");
+        check(solid(paint_at(frame, 162, 3), 0, 1, 0),
+              "an offscreen shape can cast a visible shadow");
+        check(solid(paint_at(frame, 172, 28), 1, 0, 0), "unfiltered sibling is drawn");
+        check(paint_at(frame, 182, 28).alpha < .02f, "a sibling contributes no shadow");
+        check(solid(paint_at(frame, 174, 22), 1, 0, 0), "later sibling covers an earlier shadow");
+        const auto image = ui_get_element_by_id(engine, "effect-source");
+        ui_set_attribute(engine, image, "opacity", "0.5");
+        ui_set_style_property(engine, image, "filter", "drop-shadow(2px 0 #0000ff)");
+        pal::update_ui_rml_runtime(runtime, 320, 240);
+        const auto overlap = paint_at(pal::record_ui_rml_frame(runtime, 320, 240), 173, 12);
+        check(std::abs(overlap.alpha - .5f) < .01f && overlap.blue == 0,
+              "opacity follows source and shadow composition");
+        ui_remove_attribute(engine, image, "opacity");
+        ui_set_style_property(engine, image, "filter", "drop-shadow(8px 0 1px rgba(0,0,255,0.5))");
+        pal::update_ui_rml_runtime(runtime, 320, 240);
+        const auto& blurred = pal::record_ui_rml_frame(runtime, 320, 240);
+        const auto middle = paint_at(blurred, 180, 12), edge = paint_at(blurred, 184, 12);
+        check(middle.alpha > .43f && middle.alpha < .51f && middle.blue == middle.alpha &&
+                  edge.alpha > .08f && edge.alpha < .24f,
+              "blur and fractional alpha");
+        check(paint_at(blurred, 182, 22).alpha < .02f, "old second shadow removed");
+        ui_set_style_property(engine, image, "filter", "none");
+        pal::update_ui_rml_runtime(runtime, 320, 240);
+        const auto& cleared = pal::record_ui_rml_frame(runtime, 320, 240);
+        check(solid(paint_at(cleared, 172, 12), 1, 0, 0) && paint_at(cleared, 180, 12).alpha < .02f,
+              "filter removal retains source");
+        ui_remove_style_property(engine, image, "filter");
+        pal::update_ui_rml_runtime(runtime, 320, 240);
+        const auto& restored = pal::record_ui_rml_frame(runtime, 320, 240);
+        check(solid(paint_at(restored, 182, 22), 0, 1, 0),
+              "removing the inline declaration restores the cascade");
+
+        // Both boxes allocate a 32x32 texture. The viewBox still centers in the
+        // fractional viewport, so a change smaller than a texel moves the edge.
+        const auto viewport = ui_element(engine, image).parent;
+        ui_set_style_property(engine, image, "filter", "none");
+        const auto edge_alpha = [&](const char* height) {
+            ui_set_style_property(engine, viewport, "height", height);
+            pal::update_ui_rml_runtime(runtime, 320, 240);
+            return paint_at(pal::record_ui_rml_frame(runtime, 320, 240), 171, 16).alpha;
+        };
+        check(edge_alpha("32px") < .02f, "integral viewport edge");
+        check(std::abs(edge_alpha("32.375px") - .1875f) < .04f, "fractional viewport edge");
     }
     SDL_DestroyWindow(window);
     SDL_Quit();

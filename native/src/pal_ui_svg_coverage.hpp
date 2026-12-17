@@ -1,7 +1,9 @@
 #pragma once
 
-#include "pal_ui_svg_hit.hpp"
+#include "pal_ui_svg.hpp"
+#include "pal_ui_backdrop.hpp"
 #include <bblite/pal_canvas_pixels.hpp>
+#include <bblite/pal_offscreen.hpp>
 #include <lunasvg/lunasvg.h>
 
 namespace bbl::pal::svg_coverage {
@@ -80,7 +82,7 @@ inline bool draw(lunasvg::Bitmap& bitmap, const lunasvg::Element& shape,
 
 /** LunaSVG already applied the viewBox at the intrinsic size. Map that viewport to
  * the layout size without stretching the image or mutating the shared document. */
-inline lunasvg::Matrix viewport_matrix(lunasvg::Document& document, int width, int height,
+inline lunasvg::Matrix viewport_matrix(lunasvg::Document& document, double width, double height,
                                        float density) {
     const auto root = document.documentElement();
     const auto view = ui_svg_view_box(root.getAttribute("viewBox"));
@@ -100,10 +102,8 @@ inline lunasvg::Matrix viewport_matrix(lunasvg::Document& document, int width, i
 
 /** Preserve document order. Only simple, independently composited fills can
  * be drawn layer by layer. Leave other documents entirely to LunaSVG. */
-inline lunasvg::Bitmap render(lunasvg::Document& document, int width, int height, float density) {
-    if (!(document.width() > 0 && document.height() > 0))
-        return {};
-    const auto scale = viewport_matrix(document, width, height, density);
+inline lunasvg::Bitmap render(lunasvg::Document& document, int width, int height,
+                              const lunasvg::Matrix& scale) {
     lunasvg::Bitmap bitmap(width, height);
     if (bitmap.isNull())
         return {};
@@ -131,4 +131,177 @@ inline lunasvg::Bitmap render(lunasvg::Document& document, int width, int height
     return bitmap;
 }
 
+// Blur the previous filter result’s alpha, treating samples outside the layer as transparent.
+inline void shadow_alpha(std::vector<float>& alpha, int width, int height, float sigma,
+                         bool horizontal) {
+    if (sigma < .1f)
+        return;
+    const auto kernel = make_ui_blur_kernel(sigma);
+    if (kernel.taps[0] == 255)
+        return;
+    std::vector<float> output(alpha.size());
+    const int stride = horizontal ? 1 : width;
+    const int length = horizontal ? width : height;
+    for (int y = 0; y < height; ++y) {
+        for (int x = 0; x < width; ++x) {
+            const int pos = horizontal ? x : y;
+            const auto i = std::size_t(y) * width + x;
+            float sum = alpha[i] * kernel.taps[0];
+            for (int k = 1; k <= kernel.radius; ++k) {
+                if (float(k) * kernel.reduction >= float(length))
+                    break;
+                const int offset = k * int(kernel.reduction);
+                if (pos >= offset)
+                    sum += alpha[i - std::size_t(stride) * offset] * kernel.taps[k];
+                if (pos + offset < length)
+                    sum += alpha[i + std::size_t(stride) * offset] * kernel.taps[k];
+            }
+            output[i] = sum / 255.f;
+        }
+    }
+    alpha.swap(output);
+}
+
+struct RasterShadow {
+    float dx, dy, sigma_x, sigma_y;
+    std::array<std::uint8_t, 4> bgra;
+};
+
+inline void apply_shadow(lunasvg::Bitmap& shape, const RasterShadow& effect) {
+    const int w = shape.width(), h = shape.height();
+    const double dx = effect.dx, dy = effect.dy;
+    if (std::abs(dx) >= w || std::abs(dy) >= h)
+        return;
+    std::vector<float> alpha(std::size_t(w) * h);
+    for (int y = 0; y < h; ++y) {
+        const auto* row = shape.data() + std::size_t(y) * shape.stride();
+        for (int x = 0; x < w; ++x)
+            alpha[std::size_t(y) * w + x] = row[x * 4 + 3] / 255.f;
+    }
+    shadow_alpha(alpha, w, h, effect.sigma_x, true);
+    shadow_alpha(alpha, w, h, effect.sigma_y, false);
+    const auto sample = [&](int x, int y) {
+        return x >= 0 && x < w && y >= 0 && y < h ? alpha[std::size_t(y) * w + x] : 0.f;
+    };
+    const int x0 = int(std::floor(-dx)), y0 = int(std::floor(-dy));
+    const double fx = -dx - x0, fy = -dy - y0;
+    const auto& bgra = effect.bgra;
+    for (int y = 0; y < h; ++y) {
+        auto* pixel = shape.data() + std::size_t(y) * shape.stride();
+        for (int x = 0; x < w; ++x, pixel += 4) {
+            const int u = x + x0, v = y + y0;
+            const double coverage = std::lerp(
+                std::lerp(double(sample(u, v)), double(sample(u + 1, v)), fx),
+                std::lerp(double(sample(u, v + 1)), double(sample(u + 1, v + 1)), fx), fy);
+            const double amount = coverage * (1. - pixel[3] / 255.);
+            for (int c = 0; c < 4; ++c)
+                pixel[c] =
+                    std::uint8_t(std::clamp(std::lround(pixel[c] + amount * bgra[c]), 0l, 255l));
+        }
+    }
+}
+
+inline lunasvg::Bitmap filtered(lunasvg::Document& document, int width, int height,
+                                const lunasvg::Matrix& scale, const UiSvgFilters& filters) {
+    const auto root = document.documentElement();
+    const auto groups = root.children();
+    if (groups.size() != filters.size())
+        throw std::runtime_error("SVG filter layers do not match the retained paint order.");
+    const auto matrix = scale * root.getGlobalMatrix();
+    lunasvg::Bitmap bitmap(width, height);
+    if (bitmap.isNull())
+        return {};
+    bitmap.clear(0);
+    for (std::size_t i = 0; i < groups.size(); ++i) {
+        auto group = groups[i].toElement();
+        const auto items = group.children();
+        if (items.empty())
+            continue;
+        const auto first = items.front().toElement();
+        const bool image = first.hasAttribute("href");
+        if (!image && filters[i].shadows.empty()) {
+            group.render(bitmap, matrix);
+            continue;
+        }
+        const auto transform = matrix * first.getLocalMatrix();
+        // Filter the source before clipping to the viewport. A small shape in a
+        // large SVG only needs its own ink and the accumulated filter margins.
+        auto bounds = group.getBoundingBox();
+        bounds.transform(matrix);
+        if (!std::isfinite(bounds.x + bounds.y + bounds.w + bounds.h))
+            throw std::runtime_error("Non-finite SVG filter bounds.");
+        if (bounds.w <= 0 || bounds.h <= 0 || filters[i].opacity == 0)
+            continue;
+        std::vector<RasterShadow> shadows;
+        float pad_x = 0, pad_y = 0;
+        for (const auto& effect : filters[i].shadows) {
+            if (!effect.bgra[3])
+                continue;
+            const auto& shadow = shadows.emplace_back(
+                RasterShadow{transform.a * effect.dx + transform.c * effect.dy,
+                             transform.b * effect.dx + transform.d * effect.dy,
+                             std::hypot(transform.a, transform.c) * effect.sigma,
+                             std::hypot(transform.b, transform.d) * effect.sigma, effect.bgra});
+            pad_x += std::ceil(std::abs(shadow.dx) + 3 * shadow.sigma_x);
+            pad_y += std::ceil(std::abs(shadow.dy) + 3 * shadow.sigma_y);
+        }
+        if (!(pad_x <= maximum_native_extent && pad_y <= maximum_native_extent))
+            throw std::runtime_error("SVG shadow exceeds the native surface limit.");
+        const auto axis = [](float pos, float extent, float pad, int limit) {
+            const auto edge = [&](float p) {
+                return static_cast<int>(std::clamp(p, -pad, float(limit) + pad));
+            };
+            return std::pair{edge(std::floor(pos) - pad), edge(std::ceil(pos + extent) + pad)};
+        };
+        const auto [left, right] = axis(bounds.x, bounds.w, pad_x, width);
+        const auto [top, bottom] = axis(bounds.y, bounds.h, pad_y, height);
+        if (left >= width || top >= height || right <= 0 || bottom <= 0)
+            continue;
+        const int w = right - left, h = bottom - top;
+        if (w > int(maximum_native_extent) || h > int(maximum_native_extent))
+            throw std::runtime_error("SVG filter layer exceeds the native surface limit.");
+        const auto local = lunasvg::Matrix(1, 0, 0, 1, float(-left), float(-top)) * matrix;
+        lunasvg::Bitmap layer(w, h);
+        if (layer.isNull())
+            return {};
+        layer.clear(0);
+        // LunaSVG point-samples bitmaps. Integrate the premultiplied source before
+        // filtering. Use finer coverage for small images and bound scratch storage.
+        int levels = 0;
+        while (image && levels < 4 && (std::max(w, h) << levels) < 128)
+            ++levels;
+        if (levels) {
+            const int side = 1 << levels;
+            lunasvg::Bitmap fine(w * side, h * side);
+            if (fine.isNull())
+                return {};
+            fine.clear(0);
+            group.render(fine, lunasvg::Matrix(float(side), 0, 0, float(side), 0, 0) * local);
+            const image_sampling::Level input{
+                fine.width(),
+                fine.height(),
+                {fine.data(), std::size_t(fine.stride()) * fine.height()}};
+            std::vector<std::uint8_t> pixels;
+            input.mip(levels, pixels);
+            std::copy(pixels.begin(), pixels.end(), layer.data());
+        } else
+            group.render(layer, local);
+        for (const auto& shadow : shadows)
+            apply_shadow(layer, shadow);
+        const float opacity = filters[i].opacity;
+        const int start = std::max(0, left);
+        for (int y = std::max(0, top); y < std::min(height, bottom); ++y) {
+            const auto* src =
+                layer.data() + std::size_t(y - top) * layer.stride() + (start - left) * 4;
+            auto* dst = bitmap.data() + std::size_t(y) * bitmap.stride() + start * 4;
+            for (int x = start; x < std::min(width, right); ++x, src += 4, dst += 4) {
+                const float keep = 1.f - opacity * src[3] / 255.f;
+                for (int c = 0; c < 4; ++c)
+                    dst[c] = std::uint8_t(
+                        std::clamp(std::lround(opacity * src[c] + keep * dst[c]), 0l, 255l));
+            }
+        }
+    }
+    return bitmap;
+}
 } // namespace bbl::pal::svg_coverage

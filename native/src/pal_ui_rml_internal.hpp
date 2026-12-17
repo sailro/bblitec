@@ -619,6 +619,7 @@ std::span<const std::string_view> ui_time_longhands(std::string_view shorthand);
 bool is_ui_motion_property(std::string_view name);
 std::string rml_css_time_longhand_resets(std::string_view source);
 std::string rml_css_filter_arguments(std::string value);
+UiSvgShadows resolve_svg_shadows(Rml::Element& element, const std::string& value);
 std::string rml_css_colors(std::string value);
 std::string rml_css_resolve_variable_colors(std::string value);
 std::string rml_css_density_units(std::string value);
@@ -1234,7 +1235,8 @@ private:
 class UiSvgRootElement final : public Rml::ElementSVG {
 public:
     using Rml::ElementSVG::ElementSVG;
-    Rasterizer GetRasterizer() const override;
+    Rasterizer GetRasterizer(Rml::Vector2f viewport) const override;
+    std::shared_ptr<const UiSvgFilters> filters;
     std::function<std::optional<UiElementHandle>(Rml::Vector2f)> hit;
     bool own_events = true;
     // The child the last hit test found, which an event at that point targets.

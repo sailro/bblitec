@@ -819,8 +819,17 @@ Rml::TextureHandle UiRenderRecorder::LoadTexture(Rml::Vector2i& texture_dimensio
 }
 
 #if BBLITE_UI_INLINE_SVG
-UiSvgRootElement::Rasterizer UiSvgRootElement::GetRasterizer() const {
-    return svg_coverage::render;
+UiSvgRootElement::Rasterizer UiSvgRootElement::GetRasterizer(Rml::Vector2f viewport) const {
+    // The texture callback outlives the element. Keep its exact layout dimensions,
+    // not the integer dimensions of the backing bitmap, for viewBox alignment.
+    return [effects = filters, viewport](lunasvg::Document& document, int width, int height,
+                                         float density) {
+        if (!(document.width() > 0 && document.height() > 0))
+            return lunasvg::Bitmap{};
+        const auto scale = svg_coverage::viewport_matrix(document, viewport.x, viewport.y, density);
+        return effects ? svg_coverage::filtered(document, width, height, scale, *effects)
+                       : svg_coverage::render(document, width, height, scale);
+    };
 }
 
 /**

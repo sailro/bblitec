@@ -821,6 +821,41 @@ bool UiFilterInstancer::ResolveAnimationFilter(Rml::Element& element,
     return true;
 }
 
+// Retained SVG children have no Rml element of their own. Resolve the same
+// pinned filter declarations, leaving lengths in SVG user units for rasterization.
+UiSvgShadows resolve_svg_shadows(Rml::Element& element, const std::string& value) {
+    Rml::PropertyDictionary properties;
+    if (!Rml::StyleSheetSpecification::ParsePropertyDeclaration(properties, "filter", value))
+        throw std::runtime_error("Invalid SVG filter declaration.");
+    const auto* declaration = properties.GetProperty(Rml::PropertyId::Filter);
+    const auto filters = declaration ? declaration->Get<Rml::FiltersPtr>() : nullptr;
+    if (!filters || filters->list.empty())
+        throw std::runtime_error("Expected a list of retained SVG drop shadows.");
+    UiSvgShadows shadows;
+    for (const auto& source : filters->list) {
+        Rml::FilterDeclaration filter{};
+        if (source.type != "drop-shadow" || !source.instancer ||
+            !source.instancer->ResolveAnimationFilter(element, source, filter))
+            throw std::runtime_error("Unsupported retained SVG filter: " + source.type);
+        const auto property = [&](const char* key) -> const Rml::Property& {
+            const auto* def = filter.instancer->GetPropertySpecification().GetProperty(key);
+            const auto* prop = def ? filter.properties.GetProperty(def->GetId()) : nullptr;
+            if (!prop)
+                throw std::runtime_error("Incomplete SVG drop shadow.");
+            return *prop;
+        };
+        const auto color = property("color").Get<Rml::Colourb>().ToPremultiplied();
+        const auto sigma = property("sigma").Get<float>();
+        if (sigma < 0.f)
+            throw std::runtime_error("SVG drop-shadow blur cannot be negative.");
+        shadows.push_back({property("offset-x").Get<float>(),
+                           property("offset-y").Get<float>(),
+                           sigma,
+                           {color.blue, color.green, color.red, color.alpha}});
+    }
+    return shadows;
+}
+
 Rml::SharedPtr<Rml::Filter>
 UiFilterInstancer::InstanceFilter(const Rml::String& name,
                                   const Rml::PropertyDictionary& properties) {

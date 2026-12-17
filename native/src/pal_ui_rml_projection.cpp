@@ -1117,6 +1117,9 @@ void UiRmlRuntime::sync_svg_element(UiElementHandle handle, Rml::Element& raw,
         return;
     }
     UiSvgContext context;
+    context.shadows = [&raw](const std::string& filters) {
+        return resolve_svg_shadows(raw, filters);
+    };
     context.color = "rgba(" + std::to_string(color.red) + "," + std::to_string(color.green) + "," +
                     std::to_string(color.blue) + "," + std::to_string(color.alpha / 255.0) + ")";
     // The SVG's user units are CSS pixels: the computed size carries the density ratio.
@@ -1155,6 +1158,15 @@ void UiRmlRuntime::sync_svg_element(UiElementHandle handle, Rml::Element& raw,
         raw.RemoveAttribute("data-bbl-current-color");
         raw.RemoveProperty("image-color");
     }
+#if BBLITE_UI_INLINE_SVG
+    auto* svg = dynamic_cast<UiSvgRootElement*>(&raw);
+    if (svg && (svg->filters ? *svg->filters != markup.filters : !markup.filters.empty())) {
+        svg->filters = markup.filters.empty()
+                           ? nullptr
+                           : std::make_shared<const UiSvgFilters>(std::move(markup.filters));
+        attributes_changed = true;
+    }
+#endif
     if (attributes_changed || drawing.svg_markup != markup.source) {
         raw.SetInnerRML(inline_svg_images(markup.source));
         drawing.svg_markup = std::move(markup.source);
@@ -1168,7 +1180,7 @@ void UiRmlRuntime::sync_svg_element(UiElementHandle handle, Rml::Element& raw,
     drawing.svg_hits = std::move(markup.hits);
     drawing.svg_view_box = markup.view_box;
 #if BBLITE_UI_INLINE_SVG
-    if (auto* svg = dynamic_cast<UiSvgRootElement*>(&raw)) {
+    if (svg) {
         svg->own_events = markup.takes_pointer;
         svg->hit = children_take_pointer
                        ? std::function<std::optional<UiElementHandle>(Rml::Vector2f)>(

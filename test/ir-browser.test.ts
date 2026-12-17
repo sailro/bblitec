@@ -316,6 +316,19 @@ for (let i = 0; i < keys.length; i++) {
     const snapshot = list[keys[i]];
     if (snapshot.length !== i + 1 || snapshot[i] !== tail) throw new Error("child collections");
 }
+const style = document.createElement("style");
+style.textContent = ".filtered image { filter: drop-shadow(10px 0 #0000ff) drop-shadow(0 10px #00ff00); }" +
+    ".outside { filter: drop-shadow(6px 0 #00ff00); }";
+document.head.appendChild(style);
+const filtered = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+filtered.setAttribute("class", "filtered");
+filtered.setAttribute("style", "position:absolute;left:160px;top:0;width:32px;height:32px");
+filtered.setAttribute("viewBox", "0 0 32 32");
+filtered.innerHTML = '<image id="effect-source" href="assets/red.png" x="10" y="10" width="6" height="6"/>' +
+    '<rect x="10" y="26" width="6" height="5" fill="#ff0000"/>' +
+    '<rect x="13" y="21" width="3" height="3" fill="#ff0000"/>' +
+    '<rect class="outside" x="-5" y="2" width="4" height="4" fill="#ff0000"/>';
+document.body.appendChild(filtered);
 globalThis.close();`,
         { fileName: join(dir, "entry.ts") },
     );
