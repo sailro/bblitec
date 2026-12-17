@@ -260,6 +260,44 @@ int main() try {
         ui_remove(engine, overlay);
         ui_remove(engine, behind);
 
+        // A thin scrollbar still has line buttons. Paging advances seven
+        // eighths of the scrollport, and the thumb runs between the buttons.
+        for (const bool vertical : {false, true}) {
+            const auto view = add(
+                vertical
+                    ? "position:absolute;left:0;top:0;width:48px;height:160px;overflow-y:scroll;scrollbar-width:thin;pointer-events:auto;z-index:10;"
+                    : "position:absolute;left:0;top:0;width:160px;height:48px;overflow-x:scroll;scrollbar-width:thin;pointer-events:auto;z-index:10;");
+            add(vertical ? "width:20px;height:320px;" : "width:320px;height:20px;", view);
+            update();
+            const auto move = [&](int pos) {
+                runtime.context->ProcessMouseMove(vertical ? 43 : pos, vertical ? pos : 43, 0);
+                update();
+            };
+            const auto position = [&]() {
+                return vertical ? raw(view)->GetScrollTop() : raw(view)->GetScrollLeft();
+            };
+            const auto press = [&](int pos, float expected) {
+                move(pos);
+                runtime.context->ProcessMouseButtonDown(0, 0);
+                update();
+                expectNear(position(), expected, "scroll button or track distance");
+                runtime.context->ProcessMouseButtonUp(0, 0);
+                update();
+                expectNear(position(), expected, "scroll release must not repeat the press");
+            };
+            press(155, 40);
+            press(5, 0);
+            move(16);
+            runtime.context->ProcessMouseButtonDown(0, 0);
+            move(26);
+            runtime.context->ProcessMouseButtonUp(0, 0);
+            expectNear(position(), 24, "thumb displacement on the thin track");
+            press(5, 0);
+            press(112, 140);
+            ui_remove(engine, view);
+            update();
+        }
+
         const auto cards = add("position:absolute;left:480px;top:120px;width:140px;height:340px;"
                                "overflow:auto;padding-top:2px;scroll-padding-top:2px;"
                                "scroll-snap-type:y proximity;pointer-events:auto;");
