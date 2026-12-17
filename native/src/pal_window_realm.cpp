@@ -215,8 +215,7 @@ struct DocumentSnapshot {
 struct LayoutElement {
     UiClientRect rectangle;
     UiContentBox content_box;
-    /** Computed style, for an element the realm requested it of. */
-    UiComputedStyle style;
+    std::uint32_t style = 0;
     [[nodiscard]] bool operator==(const LayoutElement&) const = default;
 };
 
@@ -225,6 +224,9 @@ struct LayoutElement {
 struct LayoutElements {
     std::vector<std::uint32_t> slots;
     std::vector<LayoutElement> values;
+    // Most measured boxes have no computed-style subscription. Share the empty
+    // style at index zero; published snapshots still own all requested values.
+    std::vector<UiComputedStyle> styles;
     [[nodiscard]] std::size_t size() const { return slots.size(); }
     [[nodiscard]] const LayoutElement& operator[](std::size_t index) const {
         return values[slots[index]];
@@ -234,16 +236,23 @@ struct LayoutElements {
         slots.assign(records.size(), 0);
         values.clear();
         values.emplace_back();
+        styles.clear();
+        styles.emplace_back();
         const auto count = connected ? connected->size() : records.size();
         for (std::size_t i = 0; i < count; ++i) {
             const auto index = connected ? (*connected)[i] : i;
             const auto& record = records[index];
+            std::uint32_t style = 0;
+            if (record.computed_style != styles.front()) {
+                style = static_cast<std::uint32_t>(styles.size());
+                styles.push_back(record.computed_style);
+            }
             const auto& empty = values.front();
-            if (record.client_rect == empty.rectangle && record.content_box == empty.content_box &&
-                record.computed_style == empty.style)
+            if (!style && record.client_rect == empty.rectangle &&
+                record.content_box == empty.content_box)
                 continue;
             slots[index] = static_cast<std::uint32_t>(values.size());
-            values.push_back({record.client_rect, record.content_box, record.computed_style});
+            values.push_back({record.client_rect, record.content_box, style});
         }
     }
     [[nodiscard]] bool operator==(const LayoutElements&) const = default;
@@ -1508,7 +1517,10 @@ void apply_host_layout(WindowDocument& doc, const std::shared_ptr<const LayoutSn
         auto& record = doc.engine.ui_elements[index];
         record.client_rect = laid.rectangle;
         record.content_box = laid.content_box;
-        record.computed_style = laid.style;
+        if (!laid.style && previous && index < previous->elements.size() &&
+            !previous->elements[index].style)
+            continue;
+        record.computed_style = layout->elements.styles[laid.style];
         for (auto* lengths : {&record.computed_style.padding, &record.computed_style.border_width})
             for (double& length : *lengths)
                 length /= layout->pixel_ratio;

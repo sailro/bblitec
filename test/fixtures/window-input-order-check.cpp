@@ -205,7 +205,12 @@ static void check_host_metrics(UiElementHandle canvas) {
     latest->input = {PointerPrecision::Coarse, false};
     auto displayed = doc.engine.ui_elements;
     displayed[canvas.value].client_rect = {150, 50, 160, 90};
+    auto& style = displayed[canvas.value].computed_style;
+    style.padding[0] = 14;
+    style.border_width[3] = 4;
+    style.custom_properties.emplace_back("--tone", "bright");
     latest->elements.capture(displayed);
+    style.custom_properties.clear();
     std::uint64_t requested = 0;
     {
         // The host is awaiting this input transaction. With no pending
@@ -225,6 +230,10 @@ static void check_host_metrics(UiElementHandle canvas) {
            unchanged.width == previous_box.width && unchanged.height == previous_box.height);
     update_window_document();
     assert(doc.layout == latest);
+    const auto& applied_style = ui_element(doc.engine, canvas).computed_style;
+    assert(applied_style.padding[0] == 7 && applied_style.border_width[3] == 2);
+    assert(applied_style.custom_properties.size() == 1 &&
+           applied_style.custom_properties.front().second == "bright");
     const auto updated = ui_element(doc.engine, canvas).client_rect;
     assert(updated.left == 150 && updated.top == 50 && updated.width == 160 &&
            updated.height == 90);
@@ -235,6 +244,7 @@ static void check_host_metrics(UiElementHandle canvas) {
     }
     update_window_document();
 
+    assert(ui_element(doc.engine, canvas).computed_style == UiComputedStyle{});
     const auto published_canvas_revision = doc.published_canvas_revision;
     for (int stroke = 0; stroke < 54; ++stroke) {
         ui_canvas_begin_path(doc.engine, canvas);
