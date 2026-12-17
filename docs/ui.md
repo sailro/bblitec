@@ -109,7 +109,7 @@ before implementing: a source refusal does not mean RmlUi lacks the feature.
 - `mask-image` and `-webkit-mask-image` support a single URL as an alpha mask for the background colour, or `none`. They do not mask descendants.
 - `image-rendering: pixelated` and `crisp-edges` select nearest sampling for images, backgrounds and canvases.
 - Wheel scrolling supports `scroll-snap-type` with `proximity`, single-value `scroll-snap-align` and `scroll-padding`. Mandatory snapping refuses.
-- Whole raster backgrounds with `will-change: transform` use a reduced texture level selected by painted size.
+- Whole raster backgrounds with `will-change: transform` use a reduced texture level selected by painted size. Inline SVGs uniformly reduced inside a `will-change: transform` layer sample transparent pixels beyond their edges.
 - Hints only: `touch-action`, `user-select`; only `-webkit-user-drag: none` and `-webkit-touch-callout: none` admitted.
 - `element.animate` is a no-op. Retained UI is unavailable under standalone effect/frame-graph drivers.
 - Backdrop filters read the current layer: filters, masks, group opacity, multiply and isolated blending groups bound the read. Backdrop blur samples beyond the border box where Chromium mirrors.

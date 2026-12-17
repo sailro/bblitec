@@ -185,6 +185,50 @@ static void check_svg_viewport(bbl::Engine& engine, bbl::pal::UiRmlRuntime& runt
     assert(draw != painted.draws.end());
     const auto& corner = painted.vertices.at(painted.indices.at(draw->first_index));
     assert(std::abs(corner.x - 10.f) < .001f && std::abs(corner.y - 10.f) < .001f);
+    // A reduced transform layer filters transparent texels around the SVG.
+    // Its triangle boundaries cover complete device pixels rather than
+    // applying a second edge mask to the same bilinear sample.
+    ui_set_style_property(engine, host, "will-change", "transform");
+    ui_set_style_property(engine, host, "transform", "scale(.75)");
+    ui_set_style_property(engine, tile, "left", "5px");
+    ui_set_style_property(engine, tile, "top", "5px");
+    const auto verify_layer = [&] {
+        pal::update_ui_rml_runtime(runtime, 320, 240);
+        const auto& layer = pal::record_ui_rml_frame(runtime, 320, 240);
+        const auto image = std::ranges::find_if(layer.textures, [](const auto& t) {
+            return t.width == 18 && t.height == 18 && t.rgba;
+        });
+        assert(image != layer.textures.end());
+        const auto painted_tile = std::ranges::find_if(
+            layer.draws, [&](const auto& item) { return item.texture_id == image->id; });
+        assert(painted_tile != layer.draws.end());
+        const auto& a = layer.vertices.at(layer.indices.at(painted_tile->first_index));
+        const auto& b = layer.vertices.at(layer.indices.at(painted_tile->first_index + 5));
+        assert(a.x == 11 && a.y == 11 && b.x == 24 && b.y == 24);
+        const auto alpha = [&](float x) {
+            const auto u = std::lerp(a.u, b.u, (x - a.x) / (b.x - a.x));
+            return pal::UiSnapshotSurface::sample(
+                image->width, image->height, u, .5f, false, [&](int col, int row) {
+                    return pal::UiSnapshotSurface::Pixel{
+                        0, 0, 0, image->rgba->at((row * image->width + col) * 4 + 3) / 255.f};
+                })[3];
+        };
+        assert(std::abs(alpha(11.5f) - 1.f / 6) < .002f &&
+               std::abs(alpha(23.5f) - 5.f / 6) < .002f);
+        return image->id;
+    };
+    const auto id = verify_layer();
+    assert(verify_layer() == id);
+    ui_set_style_property(engine, tile, "will-change", "transform");
+    pal::update_ui_rml_runtime(runtime, 320, 240);
+    const auto& own = pal::record_ui_rml_frame(runtime, 320, 240);
+    assert(std::ranges::none_of(own.textures, [&](const auto& t) { return t.id == id; }));
+    ui_set_style_property(engine, tile, "will-change", "auto");
+    assert(verify_layer() == id);
+    ui_set_style_property(engine, host, "will-change", "auto");
+    pal::update_ui_rml_runtime(runtime, 320, 240);
+    const auto& restored = pal::record_ui_rml_frame(runtime, 320, 240);
+    assert(std::ranges::none_of(restored.textures, [&](const auto& t) { return t.id == id; }));
     ui_remove(engine, host);
 }
 

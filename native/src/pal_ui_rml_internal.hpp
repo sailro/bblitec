@@ -1084,6 +1084,7 @@ public:
 #if BBLITE_UI_INLINE_SVG
     /** The density SVG images rasterize at: the UI context's density-independent pixel ratio. */
     float raster_density = 1.0f;
+    bool sampling_svg_layer = false;
 
     /**
      * An SVG image LunaSVG rasterizes at `raster_density`. RmlUi scales a texture's dimensions
@@ -1136,6 +1137,9 @@ private:
         bool raster_image = false;
         bool transform_layer = false;
         std::vector<UiRenderTexture> filtered_sizes;
+#if BBLITE_UI_INLINE_SVG
+        const UiRenderTexture& svg_layer(std::uint64_t& next_id);
+#endif
 
         const UiRenderTexture& for_quad(const Geometry& geometry, Rml::Vector2f painted_size,
                                         std::uint64_t& next_id);
@@ -1236,6 +1240,7 @@ class UiSvgRootElement final : public Rml::ElementSVG {
 public:
     using Rml::ElementSVG::ElementSVG;
     Rasterizer GetRasterizer(Rml::Vector2f viewport) const override;
+    void OnRender() override;
     std::shared_ptr<const UiSvgFilters> filters;
     std::function<std::optional<UiElementHandle>(Rml::Vector2f)> hit;
     bool own_events = true;

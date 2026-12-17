@@ -454,6 +454,33 @@ void UiRenderRecorder::RenderGeometry(Rml::CompiledGeometryHandle handle, Rml::V
             position.x, position.y, source.colour.red, source.colour.green, source.colour.blue,
             source.colour.alpha, source.tex_coord.x, source.tex_coord.y});
     }
+#if BBLITE_UI_INLINE_SVG
+    bool sample_layer = false;
+    if (sampling_svg_layer && texture_handle && geometry.vertices.size() == 4 &&
+        transform[0][0] > 0 && transform[0][0] < 1 && transform[1][1] == transform[0][0] &&
+        transform[0][1] == 0 && transform[1][0] == 0 && transform.GetRow(3)[0] == 0 &&
+        transform.GetRow(3)[1] == 0 && transform[3][3] == 1) {
+        // A reduced layer sees transparent texels past the SVG. Cover whole
+        // device pixels so MSAA doesn't apply another edge mask. Map the
+        // original quad into the padded texture before clipping interpolates UVs.
+        const auto& image = *reinterpret_cast<const Texture*>(texture_handle);
+        const float dx = max_x - min_x, dy = max_y - min_y;
+        if (dx > 0 && dy > 0 && image.width <= maximum_native_extent - 2 &&
+            image.height <= maximum_native_extent - 2) {
+            sample_layer = true;
+            for (auto& vertex : std::span(frame.vertices).subspan(base_vertex)) {
+                vertex.x = vertex.u == 0 ? std::floor(vertex.x) : std::ceil(vertex.x);
+                vertex.y = vertex.v == 0 ? std::floor(vertex.y) : std::ceil(vertex.y);
+                vertex.u = (1 + (vertex.x - min_x) * image.width / dx) / (image.width + 2);
+                vertex.v = (1 + (vertex.y - min_y) * image.height / dy) / (image.height + 2);
+            }
+            min_x = std::floor(min_x);
+            min_y = std::floor(min_y);
+            max_x = std::ceil(max_x);
+            max_y = std::ceil(max_y);
+        }
+    }
+#endif
     for (const int index : geometry.indices) {
         if (index < 0)
             continue;
@@ -500,6 +527,9 @@ void UiRenderRecorder::RenderGeometry(Rml::CompiledGeometryHandle handle, Rml::V
 #endif
         const bool fractional = min_x != std::round(min_x) || min_y != std::round(min_y);
         const UiRenderTexture& sampled =
+#if BBLITE_UI_INLINE_SVG
+            sample_layer ? texture.svg_layer(next_texture_id) :
+#endif
             draw_nearest && (!texture.nearest || (fractional && !texture.transform_layer))
                 ? texture
                 : texture.for_quad(geometry, {max_x - min_x, max_y - min_y}, next_texture_id);
@@ -819,6 +849,37 @@ Rml::TextureHandle UiRenderRecorder::LoadTexture(Rml::Vector2i& texture_dimensio
 }
 
 #if BBLITE_UI_INLINE_SVG
+void UiSvgRootElement::OnRender() {
+    // A transform hint on an ancestor composites its children from local
+    // texels. The SVG's own viewport and hit-test transform stay unchanged.
+    if (active_ui_runtime && active_ui_runtime->context == GetContext() && GetTransformMatrix() &&
+        !HasAttribute("src") && !GetComputedValues().transform() && !ui_transform_layer(*this)) {
+        for (auto* parent = GetParentNode(); parent; parent = parent->GetParentNode()) {
+            if (ui_transform_layer(*parent)) {
+                UiFlagScope scope(active_ui_runtime->render_interface.sampling_svg_layer);
+                Rml::ElementSVG::OnRender();
+                return;
+            }
+            // An intervening transform rasterizes the child in another space.
+            if (parent->GetComputedValues().transform())
+                break;
+        }
+    }
+    Rml::ElementSVG::OnRender();
+}
+
+const UiRenderTexture& UiRenderRecorder::Texture::svg_layer(std::uint64_t& next_id) {
+    const auto w = width + 2, h = height + 2;
+    if (filtered_sizes.empty()) {
+        auto pixels = std::make_shared<std::vector<std::uint8_t>>(std::size_t(w) * h * 4);
+        for (std::size_t y = 0; y < height; ++y)
+            std::copy_n(rgba->data() + y * width * 4, width * 4,
+                        pixels->data() + ((y + 1) * w + 1) * 4);
+        filtered_sizes.emplace_back(next_id++, w, h, std::move(pixels));
+    }
+    return filtered_sizes.front();
+}
+
 UiSvgRootElement::Rasterizer UiSvgRootElement::GetRasterizer(Rml::Vector2f viewport) const {
     // The texture callback outlives the element. Keep its exact layout dimensions,
     // not the integer dimensions of the backing bitmap, for viewBox alignment.
