@@ -56,8 +56,8 @@ fn fs_texture(input: VertexOutput) -> @location(0) vec4<f32> {
 export function uiFilterFragmentWgsl(): string {
     return `@group(2) @binding(0) var sourceTexture: texture_2d<f32>;
 @group(2) @binding(1) var sourceSampler: sampler;
-@group(2) @binding(2) var shadowTexture: texture_2d<f32>;
-@group(2) @binding(3) var shadowSampler: sampler;
+@group(2) @binding(2) var secondaryTexture: texture_2d<f32>;
+@group(2) @binding(3) var secondarySampler: sampler;
 struct Filter {
     rows: array<vec4<f32>, 4>,
     offset: vec4<f32>,
@@ -106,9 +106,12 @@ fn mainFragment(input: FragmentInput) -> @location(0) vec4<f32> {
         let alpha = textureSampleLevel(sourceTexture, sourceSampler, point / size, 0.0).a;
         return effect.color * (alpha * coverage.x * coverage.y);
     }
-    if (mode == 5u) {
-        let shadow = textureSampleLevel(shadowTexture, shadowSampler, input.uv, 0.0);
-        return source + shadow * (1.0 - source.a);
+    if (mode == 5u || mode == 6u) {
+        let dst = textureSampleLevel(secondaryTexture, secondarySampler, input.uv, 0.0);
+        if (mode == 5u) { return source + dst * (1.0 - source.a); }
+        // Premultiplied difference before the final source-over draw.
+        let overlap = abs(source.rgb * dst.a - dst.rgb * source.a);
+        return vec4<f32>(source.rgb * (1.0 - dst.a) + overlap, source.a);
     }
     return source;
 }

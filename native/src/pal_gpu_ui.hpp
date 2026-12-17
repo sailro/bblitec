@@ -45,7 +45,7 @@ template <class Pipeline>
 inline std::span<const Pipeline>
 ui_composite_passes(const UiLayerComposite& composite, const Pipeline& normal,
                     const UiMultiplyPipelines<Pipeline>& multiply) {
-    if (composite.multiply)
+    if (composite.blend == UiBlendMode::Multiply)
         return multiply;
     return {&normal, 1};
 }

@@ -197,7 +197,7 @@ export class UiStyleLowering {
         readonly string[]
     > = new Map([
         ["break-inside", ["auto", "avoid"]],
-        ["mix-blend-mode", ["normal", "multiply"]],
+        ["mix-blend-mode", ["normal", "multiply", "difference"]],
     ]);
 
     /**

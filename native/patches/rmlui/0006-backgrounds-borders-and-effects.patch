@@ -4,7 +4,7 @@ percentage border radii, border-style (none, hidden, solid, dashed, double),
 raster border-image slices/longhands, sized/origin-clipped/axis-repeating
 decorators, outer box-shadow blur and viewport-band texture scaling,
 clip-path inset()/polygon() rendering, backdrop-filter roots, CSS group
-opacity layers, isolated multiply blending, and rounded premultiplied colour conversion. See also
+opacity layers, isolated multiply and difference blending, and rounded premultiplied colour conversion. See also
 closed upstream PR https://github.com/mikke89/RmlUi/pull/1000 and related
 upstream PR https://github.com/mikke89/RmlUi/pull/962.
 
@@ -78,14 +78,15 @@ index d08f9c8..6df2cf5 100644
  /**
      Provides the data needed to generate a mesh for a given element's box.
 diff --git a/Include/RmlUi/Core/RenderInterface.h b/Include/RmlUi/Core/RenderInterface.h
-index a25347d..c9f74a3 100644
+index a25347d..79dcdd1 100644
 --- a/Include/RmlUi/Core/RenderInterface.h
 +++ b/Include/RmlUi/Core/RenderInterface.h
-@@ -15,6 +15,7 @@ enum class ClipMaskOperation {
+@@ -15,6 +15,8 @@ enum class ClipMaskOperation {
  enum class BlendMode {
  	Blend,   // Normal alpha blending.
  	Replace, // Replace the destination colors from the source.
 +	Multiply, // Multiply the group against the destination, then composite source over.
++	Difference, // Absolute color difference against the destination, then source over.
  };
  
  /**
@@ -996,7 +997,7 @@ index d0ffcaf6a..aecd5bfde 100644
  	StableMap<BackgroundType, Background> backgrounds;
  };
 diff --git a/Source/Core/ElementEffects.cpp b/Source/Core/ElementEffects.cpp
-index bac382b..176974f 100644
+index bac382b..7e560c7 100644
 --- a/Source/Core/ElementEffects.cpp
 +++ b/Source/Core/ElementEffects.cpp
 @@ -1,13 +1,19 @@
@@ -1136,7 +1137,7 @@ index bac382b..176974f 100644
  		}
  		list->clear();
  	}
-@@ -182,27 +272,78 @@ void ElementEffects::ReleaseEffects()
+@@ -182,27 +272,86 @@ void ElementEffects::ReleaseEffects()
  	backdrop_filters.clear();
  }
  
@@ -1212,16 +1213,24 @@ index bac382b..176974f 100644
 +	// CSS opacity applies to the element and its contents as a group: they paint into one layer, composited at it.
 +	const float group_opacity = element->GetComputedValues().group_opacity();
 +	const bool opacity_layer = group_opacity < 1.f;
-+	const bool multiply = element->local_stacking_context && element->GetComputedValues().mix_blend_mode() == Style::MixBlendMode::Multiply;
-+	const BlendMode blend = multiply ? BlendMode::Multiply : BlendMode::Blend;
++	BlendMode blend = BlendMode::Blend;
++	if (element->local_stacking_context)
++	{
++		switch (element->GetComputedValues().mix_blend_mode())
++		{
++		case Style::MixBlendMode::Multiply: blend = BlendMode::Multiply; break;
++		case Style::MixBlendMode::Difference: blend = BlendMode::Difference; break;
++		case Style::MixBlendMode::Normal: break;
++		}
++	}
 +	// The document already paints into the root target. Other stacking contexts
 +	// isolate their blending children, sharing any existing filter or opacity layer.
-+	const bool group_layer = opacity_layer || multiply || (element->has_blending_child && !element->local_stacking_context_forced);
++	const bool group_layer = opacity_layer || blend != BlendMode::Blend || (element->has_blending_child && !element->local_stacking_context_forced);
 +	if (filters.empty() && backdrop_filters.empty() && mask_images.empty() && !group_layer)
  		return;
  
  	RenderManager* render_manager = element->GetRenderManager();
-@@ -221,9 +362,34 @@ void ElementEffects::RenderEffects(RenderStage render_stage)
+@@ -221,9 +370,34 @@ void ElementEffects::RenderEffects(RenderStage render_stage)
  		Rectanglef filter_region = Rectanglef::MakeInvalid();
  		ElementUtilities::GetBoundingBox(filter_region, element, force_clip_to_self_border_box ? BoxArea::Border : BoxArea::Auto);
  
@@ -1257,7 +1266,7 @@ index bac382b..176974f 100644
  			for (const auto& filter : filters)
  				filter.filter->ExtendInkOverflow(element, filter_region);
  		}
-@@ -248,9 +414,10 @@ void ElementEffects::RenderEffects(RenderStage render_stage)
+@@ -248,9 +422,10 @@ void ElementEffects::RenderEffects(RenderStage render_stage)
  	{
  		const LayerHandle backdrop_source_layer = render_manager->GetTopLayer();
  
@@ -1269,7 +1278,7 @@ index bac382b..176974f 100644
  		}
  
  		if (!backdrop_filters.empty())
-@@ -278,10 +445,25 @@ void ElementEffects::RenderEffects(RenderStage render_stage)
+@@ -278,10 +453,25 @@ void ElementEffects::RenderEffects(RenderStage render_stage)
  			render_manager->CompositeLayers(backdrop_temp_layer, backdrop_destination_layer, BlendMode::Blend, {});
  			render_manager->PopLayer();
  			render_manager->SetScissorRegion(initial_scissor_region);
@@ -1295,7 +1304,7 @@ index bac382b..176974f 100644
  		if (!filters.empty() || !mask_images.empty())
  		{
  			ApplyClippingRegion(PropertyId::Filter);
-@@ -298,23 +480,88 @@ void ElementEffects::RenderEffects(RenderStage render_stage)
+@@ -298,23 +488,88 @@ void ElementEffects::RenderEffects(RenderStage render_stage)
  				render_manager->PushLayer();
  
  				for (int i = (int)mask_images.size() - 1; i >= 0; i--)

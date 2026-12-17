@@ -523,7 +523,7 @@ inline void render_sprite_ui_dawn_frame(DawnDevice& state, WGPUCommandEncoder en
                                         ui.backdrop, frame, operation.index);
             } else {
                 const auto& composite = frame.composites[operation.index];
-                if (composite.multiply && !ui.multiply_pipelines.back()) {
+                if (composite.blend == UiBlendMode::Multiply && !ui.multiply_pipelines.back()) {
                     const DawnShaderModule module{create_sprite_ui_dawn_module(state.device)};
                     for (std::size_t i = 0; i < ui.multiply_pipelines.size(); ++i) {
                         ui.multiply_pipelines[i] = create_sprite_ui_dawn_pipeline(

@@ -38,13 +38,18 @@ int main() try {
                              }) == 1);
         ui_set_style_property(engine, parent, "backdrop-filter", "none");
 
-        const auto check = [&](std::array<int, 4> expected, bool multiply = true, int x = 32) {
+        using pal::UiBlendMode;
+        const auto check = [&](std::array<int, 4> expected,
+                               UiBlendMode blend = UiBlendMode::Multiply, int x = 32) {
             pal::update_ui_rml_runtime(runtime, 128, 128);
             recorder.begin_frame(128, 128, {0, 0, 128, 128});
             runtime.context->Render();
             auto& frame = recorder.frame;
             assert(std::count_if(frame.composites.begin(), frame.composites.end(),
-                                 [](const auto& c) { return c.multiply; }) == int(multiply));
+                                 [](const auto& c) { return c.blend != UiBlendMode::Normal; }) ==
+                   int(blend != UiBlendMode::Normal));
+            for (const auto& composite : frame.composites)
+                assert(composite.blend == UiBlendMode::Normal || composite.blend == blend);
             frame.operations.insert(frame.operations.begin(),
                                     {pal::UiRenderOperation::Kind::ResetLayer, 0, 0});
             const auto pixels = pal::snapshot_ui_layer(frame, {}, 0, 0, 0, 128, 128);
@@ -71,9 +76,9 @@ int main() try {
         ui_set_style_property(engine, foreground, "opacity", ".5");
         check({76, 80, 76, 192});
         ui_set_style_property(engine, foreground, "clip-path", "polygon(0 0, 100% 0, 0 100%)");
-        check({76, 80, 76, 192}, true, 10);
-        check({32, 64, 96, 128}, true, 52);
-        check({54, 72, 86, 160}, true, 31);
+        check({76, 80, 76, 192}, UiBlendMode::Multiply, 10);
+        check({32, 64, 96, 128}, UiBlendMode::Multiply, 52);
+        check({54, 72, 86, 160}, UiBlendMode::Multiply, 31);
         // The diagonal is clipped on the multisampled source, not a second
         // time at the single-sample destination.
         const auto& clipped = recorder.frame.composites.back();
@@ -84,9 +89,23 @@ int main() try {
             assert((v.x == 0 || v.x == 64) && (v.y == 0 || v.y == 64));
         }
         ui_set_style_property(engine, foreground, "mix-blend-mode", "normal");
-        check({112, 96, 80, 192}, false, 10);
+        check({112, 96, 80, 192}, UiBlendMode::Normal, 10);
         ui_set_style_property(engine, foreground, "mix-blend-mode", "multiply");
-        check({76, 80, 76, 192}, true, 10);
+        check({76, 80, 76, 192}, UiBlendMode::Multiply, 10);
+        ui_set_style_property(engine, foreground, "mix-blend-mode", "difference");
+        check({96, 64, 96, 192}, UiBlendMode::Difference, 10);
+        check({32, 64, 96, 128}, UiBlendMode::Difference, 52);
+        check({64, 64, 96, 160}, UiBlendMode::Difference, 31);
+        assert(pal::ui_frame_reads_target(recorder.frame));
+        ui_set_style_property(engine, foreground, "clip-path", "none");
+        ui_set_style_property(engine, foreground, "opacity", "1");
+        ui_set_style_property(engine, parent, "background-color", "#4080c0");
+        check({128, 0, 128, 255}, UiBlendMode::Difference);
+        ui_set_style_property(engine, foreground, "filter", "brightness(.5)");
+        check({32, 64, 160, 255}, UiBlendMode::Difference);
+        ui_set_style_property(engine, group, "isolation", "isolate");
+        check({96, 64, 32, 255}, UiBlendMode::Difference);
+        assert(!pal::ui_frame_reads_target(recorder.frame));
         ui_set_style_property(engine, foreground, "mix-blend-mode", "screen");
         try {
             pal::update_ui_rml_runtime(runtime, 128, 128);

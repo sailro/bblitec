@@ -118,10 +118,9 @@ inline void render_ui_composite_sdl_gpu(
             return resources.target(device, command, root, format, frame, layer_id);
         },
         [](UiFilterSdlResources::Workspace& workspace) -> auto& { return workspace; },
-        [&](SDL_GPUTexture* source, UiFilterTargets<UiFilterSdlResources::Texture>& textures,
-            const auto& composite, UiFilterCopyOrigin origin) {
-            auto* snapshot = textures.get(UiFilterSurface::Snapshot)
-                                 .ensure(device, composite.width, composite.height, format);
+        [&](SDL_GPUTexture* source, UiFilterSdlResources::Texture& texture, const auto& composite,
+            UiFilterCopyOrigin origin) {
+            auto* snapshot = texture.ensure(device, composite.width, composite.height, format);
             SdlCopyPass copy{SDL_BeginGPUCopyPass(command)};
             const SDL_GPUTextureLocation from{source, 0, 0, origin.x, origin.y, 0};
             const SDL_GPUTextureLocation to{snapshot, 0, 0, 0, 0, 0};

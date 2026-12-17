@@ -46,7 +46,7 @@ struct UiFilterDawnResources {
     struct Pass {
         WGPUBuffer buffer = nullptr;
         WGPUBindGroup uniform_group = nullptr, texture_group = nullptr;
-        WGPUTextureView source = nullptr, shadow = nullptr;
+        WGPUTextureView source = nullptr, secondary = nullptr;
         WGPUSampler sampler = nullptr;
         void release() {
             if (uniform_group)
@@ -184,17 +184,16 @@ inline void render_ui_composite_dawn(WGPUDevice device, WGPUQueue queue, WGPUCom
                                     frame, layer_id);
         },
         [](UiFilterDawnResources::Workspace& workspace) -> auto& { return workspace.textures; },
-        [&](UiDawnTexture source, UiFilterTargets<UiFilterDawnResources::Texture>& textures,
-            const auto& composite, UiFilterCopyOrigin origin) {
-            textures.get(UiFilterSurface::Snapshot)
-                .ensure(device, ui_texture_layout, sampler, composite.width, composite.height,
-                        format);
+        [&](UiDawnTexture source, UiFilterDawnResources::Texture& texture, const auto& composite,
+            UiFilterCopyOrigin origin) {
+            texture.ensure(device, ui_texture_layout, sampler, composite.width, composite.height,
+                           format);
             WGPUTexelCopyTextureInfo from{};
             from.texture = source.texture;
             from.aspect = WGPUTextureAspect_All;
             from.origin = {origin.x, origin.y, 0};
             WGPUTexelCopyTextureInfo to{};
-            to.texture = textures.get(UiFilterSurface::Snapshot).value.texture;
+            to.texture = texture.value.texture;
             to.aspect = WGPUTextureAspect_All;
             const WGPUExtent3D extent{composite.width, composite.height, 1};
             wgpuCommandEncoderCopyTextureToTexture(encoder, &from, &to, &extent);
@@ -231,9 +230,10 @@ inline void render_ui_composite_dawn(WGPUDevice device, WGPUQueue queue, WGPUCom
                 DawnGpuDevice{queue}.write_buffer(resources_pass.buffer, 0, &draw.uniforms,
                                                   sizeof(draw.uniforms));
                 const auto source_view = textures.get(draw.input).value.view;
-                const auto shadow_view = textures.get(draw.secondary).value.view;
+                const auto secondary_view = textures.get(draw.secondary).value.view;
                 if (!resources_pass.texture_group || resources_pass.source != source_view ||
-                    resources_pass.shadow != shadow_view || resources_pass.sampler != sampler) {
+                    resources_pass.secondary != secondary_view ||
+                    resources_pass.sampler != sampler) {
                     if (resources_pass.texture_group)
                         wgpuBindGroupRelease(resources_pass.texture_group);
                     std::array<WGPUBindGroupEntry, 4> entries{};
@@ -243,7 +243,7 @@ inline void render_ui_composite_dawn(WGPUDevice device, WGPUQueue queue, WGPUCom
                     }
                     entries[0].textureView = source_view;
                     entries[1].sampler = sampler;
-                    entries[2].textureView = shadow_view;
+                    entries[2].textureView = secondary_view;
                     entries[3].sampler = sampler;
                     WGPUBindGroupDescriptor descriptor = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
                     descriptor.layout = resources.texture_layout;
@@ -252,7 +252,7 @@ inline void render_ui_composite_dawn(WGPUDevice device, WGPUQueue queue, WGPUCom
                     resources_pass.texture_group = require_dawn_resource(
                         wgpuDeviceCreateBindGroup(device, &descriptor), "UI filter texture group");
                     resources_pass.source = source_view;
-                    resources_pass.shadow = shadow_view;
+                    resources_pass.secondary = secondary_view;
                     resources_pass.sampler = sampler;
                 }
                 WGPURenderPassColorAttachment attachment = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;

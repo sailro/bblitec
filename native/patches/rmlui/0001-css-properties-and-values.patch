@@ -1,4 +1,4 @@
-CSS property definitions, identifiers, units, value parsers and computed-value
+CSS property definitions, mix-blend-mode keywords, identifiers, units, value parsers and computed-value
 storage: intrinsic width keywords, grid, table, columns, containment, aspect-ratio, clip-path, border-style,
 border-image longhands, visibility, object-fit, overflow-wrap, flex order,
 legacy line-clamp, percentage line heights, CSS zoom, sized/repeating decorators, CSS-wide keywords
@@ -625,7 +625,7 @@ index ee72ac9..1bb0cd4 100644
  	static ShorthandId GetShorthandId(const String& shorthand_name);
  	static const String& GetPropertyName(PropertyId id);
 diff --git a/Include/RmlUi/Core/StyleTypes.h b/Include/RmlUi/Core/StyleTypes.h
-index fca4660..cae6c44 100644
+index fca4660..7a645e5 100644
 --- a/Include/RmlUi/Core/StyleTypes.h
 +++ b/Include/RmlUi/Core/StyleTypes.h
 @@ -1,21 +1,60 @@
@@ -705,7 +705,7 @@ index fca4660..cae6c44 100644
 +	enum class BoxOrient : uint8_t { Horizontal, Vertical, InlineAxis, BlockAxis };
  	enum class Position : uint8_t { Static, Relative, Absolute, Fixed };
 +	enum class Isolation : uint8_t { Auto, Isolate };
-+	enum class MixBlendMode : uint8_t { Normal, Multiply };
++	enum class MixBlendMode : uint8_t { Normal, Multiply, Difference };
 +// CSS containment the box applies: layout and paint containment, without the 'style' and 'size' kinds.
 +enum class Contain : uint8_t { None, Layout, Paint, LayoutPaint };
  
@@ -2071,7 +2071,7 @@ index c515677..cb51887 100644
  			if (!start_ptr)
  				start_ptr = ptr;
 diff --git a/Source/Core/StyleSheetSpecification.cpp b/Source/Core/StyleSheetSpecification.cpp
-index b7eda4a..4303907 100644
+index b7eda4a..f7ecaea 100644
 --- a/Source/Core/StyleSheetSpecification.cpp
 +++ b/Source/Core/StyleSheetSpecification.cpp
 @@ -1,6 +1,8 @@
@@ -2376,7 +2376,7 @@ index b7eda4a..4303907 100644
 +			PropertyId::BorderImageRepeat});
 +	RegisterProperty(PropertyId::AspectRatio, "aspect-ratio", "auto", false, true).AddParser("string");
 +	RegisterProperty(PropertyId::ClipPath, "clip-path", "none", false, false).AddParser("string");
-+	RegisterProperty(PropertyId::MixBlendMode, "mix-blend-mode", "normal", false, false).AddParser("keyword", "normal, multiply");
++	RegisterProperty(PropertyId::MixBlendMode, "mix-blend-mode", "normal", false, false).AddParser("keyword", "normal, multiply, difference");
 +	RegisterProperty(PropertyId::Isolation, "isolation", "auto", false, false).AddParser("keyword", "auto, isolate");
 +	RegisterProperty(PropertyId::ContainerType, "container-type", "normal", false, true).AddParser("keyword", "normal, inline-size");
 +	RegisterProperty(PropertyId::JustifyItems, "justify-items", "stretch", false, true).AddParser("keyword", "flex-start, flex-end, center, baseline, stretch, start, end");

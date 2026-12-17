@@ -3,7 +3,7 @@ import test from "node:test";
 import { compileIrSource } from "../src/ir/compile.js";
 import { runRmlUiFixture } from "./native-fixture.js";
 
-test("multiply survives stylesheet and inline lowering; unsupported modes refuse", () => {
+test("multiply and difference survive stylesheet and inline lowering; unsupported modes refuse", () => {
     const sheet = (mode: string, inline = "normal") =>
         compileIrSource(
             `const style = document.createElement("style");
@@ -17,15 +17,21 @@ document.body.appendChild(node);`,
     const { cpp } = sheet("multiply");
     assert.match(cpp, /\.style = "mix-blend-mode:multiply"/);
     assert.match(cpp, /"mix-blend-mode", std::string\("normal"\)/);
+    const difference = sheet("difference", "difference").cpp;
+    assert.match(difference, /\.style = "mix-blend-mode:difference"/);
+    assert.match(difference, /"mix-blend-mode", std::string\("difference"\)/);
     assert.doesNotThrow(() => sheet("normal", "initial"));
     assert.throws(
         () => sheet("normal", "screen"),
-        /expected normal or multiply/,
+        /expected normal or multiply or difference/,
     );
-    assert.throws(() => sheet("screen"), /expected normal or multiply/);
+    assert.throws(
+        () => sheet("screen"),
+        /expected normal or multiply or difference/,
+    );
 });
 
-test("multiply blends filtered groups into the nearest stacking context", (t) =>
+test("multiply and difference blend filtered groups into the nearest stacking context", (t) =>
     runRmlUiFixture(t, "ui-blend"));
 
 test("backdrop masks clip geometry and preserve normalized blur weights", (t) =>

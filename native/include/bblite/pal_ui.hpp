@@ -462,6 +462,8 @@ struct UiFilter {
     float offset_x = 0, offset_y = 0;
 };
 
+enum class UiBlendMode { Normal, Multiply, Difference };
+
 /** Layer composites stay in source order, between recorded geometry draws. */
 struct UiLayerComposite {
     std::uint32_t source = 0, destination = 0;
@@ -469,7 +471,11 @@ struct UiLayerComposite {
     std::int32_t left = 0, top = 0;
     std::uint32_t width = 0, height = 0;
     std::vector<UiFilter> filters;
-    bool multiply = false;
+    UiBlendMode blend = UiBlendMode::Normal;
+
+    bool reads_layer(std::uint32_t layer) const {
+        return source == layer || (destination == layer && blend == UiBlendMode::Difference);
+    }
 };
 
 struct UiRenderOperation {
@@ -543,7 +549,7 @@ inline bool ui_frame_reads_target(const UiRenderFrame& frame) {
     if (!frame.backdrops.empty())
         return true;
     for (const auto& composite : frame.composites)
-        if (composite.source == 0)
+        if (composite.reads_layer(0))
             return true;
     return false;
 }

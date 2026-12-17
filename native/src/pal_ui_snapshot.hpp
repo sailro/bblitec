@@ -215,11 +215,9 @@ struct UiSnapshotSurface {
     }
 };
 
-inline UiSnapshotSurface filter_ui_snapshot(const UiSnapshotSurface& source,
-                                            const UiLayerComposite& composite) {
-    std::array<UiSnapshotSurface, static_cast<std::size_t>(UiFilterSurface::Count)> surfaces;
-    auto& snapshot = surfaces[0];
-    snapshot = {0, 0, composite.width, composite.height};
+inline UiSnapshotSurface resolve_ui_snapshot(const UiSnapshotSurface& source,
+                                             const UiLayerComposite& composite) {
+    UiSnapshotSurface snapshot(0, 0, composite.width, composite.height);
     const int src_left = source.left, src_top = source.top;
     const int src_w = static_cast<int>(source.width), src_h = static_cast<int>(source.height);
     const std::uint32_t src_samples = source.samples;
@@ -247,6 +245,18 @@ inline UiSnapshotSurface filter_ui_snapshot(const UiSnapshotSurface& source,
                           acc[3] * inv_samples};
         }
     }
+    return snapshot;
+}
+
+inline UiSnapshotSurface filter_ui_snapshot(const UiSnapshotSurface& source,
+                                            const UiSnapshotSurface& destination,
+                                            const UiLayerComposite& composite) {
+    using Surface = UiFilterSurface;
+    std::array<UiSnapshotSurface, static_cast<std::size_t>(Surface::Count)> surfaces;
+    surfaces[static_cast<std::size_t>(Surface::Snapshot)] = resolve_ui_snapshot(source, composite);
+    if (composite.blend == UiBlendMode::Difference)
+        surfaces[static_cast<std::size_t>(Surface::Backdrop)] =
+            resolve_ui_snapshot(destination, composite);
     const auto plan = ui_filter_plan(composite);
     for (const auto& pass : plan.draws) {
         const auto& input = surfaces[static_cast<std::size_t>(pass.input)];
@@ -350,6 +360,13 @@ inline UiSnapshotSurface filter_ui_snapshot(const UiSnapshotSurface& source,
                                          v - uniforms.parameters[3] / input.height)[3];
                         for (std::size_t channel = 0; channel < 4; ++channel)
                             color[channel] = uniforms.color[channel] * alpha;
+                    } else if (mode == 6) {
+                        const auto index = static_cast<std::size_t>(y) * output.width + x;
+                        color = input.pixels[index];
+                        const auto& dst = secondary.pixels[index];
+                        for (std::size_t i = 0; i < 3; ++i)
+                            color[i] = color[i] * (1.f - dst[3]) +
+                                       std::abs(color[i] * dst[3] - dst[i] * color[3]);
                     } else if (mode == 5) {
                         color = input.sample(u, v);
                         const auto shadow = secondary.sample(u, v);
@@ -444,8 +461,9 @@ inline std::vector<std::uint8_t> snapshot_ui_layer(const UiRenderFrame& frame,
                                         UiSnapshotSurface(left, top, width, height, 4));
             else if (operation.kind == UiRenderOperation::Kind::Composite) {
                 const auto& composite = frame.composites.at(operation.index);
-                const auto filtered = filter_ui_snapshot(layers.at(composite.source), composite);
                 auto& dst_surface = layers.at(composite.destination);
+                const auto filtered =
+                    filter_ui_snapshot(layers.at(composite.source), dst_surface, composite);
                 // Fast path: full-rect white axis-aligned composite of a 1:1 filtered layer
                 // (used by RmlUi box-shadow generation) avoids 4x MSAA barycentric + bilinear work.
                 bool fast_blit = composite.index_count == 6 && filtered.samples == 1 &&
@@ -487,7 +505,8 @@ inline std::vector<std::uint8_t> snapshot_ui_layer(const UiRenderFrame& frame,
                             auto* cell =
                                 d_row + static_cast<std::size_t>(x - dst_surface.left) * ds;
                             for (std::uint32_t k = 0; k < ds; ++k)
-                                UiSnapshotSurface::composite_pixel(cell[k], s, composite.multiply);
+                                UiSnapshotSurface::composite_pixel(
+                                    cell[k], s, composite.blend == UiBlendMode::Multiply);
                         }
                     }
                 } else {
@@ -495,7 +514,7 @@ inline std::vector<std::uint8_t> snapshot_ui_layer(const UiRenderFrame& frame,
                         frame, composite.first_index, composite.index_count, composite.left,
                         composite.top, composite.width, composite.height,
                         [&](float u, float v) { return filtered.sample(u, v); }, false,
-                        composite.multiply);
+                        composite.blend == UiBlendMode::Multiply);
                 }
             } else
                 throw std::runtime_error(

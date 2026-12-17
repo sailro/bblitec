@@ -563,7 +563,7 @@ inline void render_sprite_ui_sdl_gpu_frame(
                                            frame, operation.index);
             } else {
                 const auto& composite = frame.composites[operation.index];
-                if (composite.multiply && !ui.multiply_pipelines.back()) {
+                if (composite.blend == UiBlendMode::Multiply && !ui.multiply_pipelines.back()) {
                     const auto vertex =
                         create_sprite_ui_sdl_gpu_shader(device, SpriteUiSdlShader::vertex);
                     const auto texture = create_sprite_ui_sdl_gpu_shader(

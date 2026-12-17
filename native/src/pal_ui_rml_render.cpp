@@ -208,12 +208,25 @@ void UiRenderRecorder::PopLayer() {
     layers.pop_back();
 }
 
+static UiBlendMode ui_blend_mode(Rml::BlendMode blend) {
+    switch (blend) {
+    case Rml::BlendMode::Blend:
+        return UiBlendMode::Normal;
+    case Rml::BlendMode::Multiply:
+        return UiBlendMode::Multiply;
+    case Rml::BlendMode::Difference:
+        return UiBlendMode::Difference;
+    default:
+        throw std::runtime_error("Unsupported retained UI layer composition.");
+    }
+}
+
 void UiRenderRecorder::CompositeLayers(Rml::LayerHandle source, Rml::LayerHandle destination,
                                        Rml::BlendMode blend,
                                        Rml::Span<const Rml::CompiledFilterHandle> handles) {
-    const bool multiply = blend == Rml::BlendMode::Multiply;
-    if ((!multiply && blend != Rml::BlendMode::Blend) || source == destination ||
-        source > frame.layer_count || destination > frame.layer_count)
+    const auto mode = ui_blend_mode(blend);
+    const bool normal = mode == UiBlendMode::Normal;
+    if (source == destination || source > frame.layer_count || destination > frame.layer_count)
         throw std::runtime_error("Unsupported retained UI layer composition.");
     std::vector<UiFilter> filters;
     // Layer pixels are already in device space. A retained filter can be
@@ -229,7 +242,7 @@ void UiRenderRecorder::CompositeLayers(Rml::LayerHandle source, Rml::LayerHandle
     }
     // Retain the established one-layer backdrop blur path byte-for-byte.
     // A filtered element or a nested backdrop uses the general compositor.
-    if (!multiply && layers.size() == 1 && source == 0 && destination == layers.back().id &&
+    if (normal && layers.size() == 1 && source == 0 && destination == layers.back().id &&
         layers.back().checkpoint.draws == frame.draws.size() && !filters.empty() &&
         std::all_of(filters.begin(), filters.end(),
                     [](const auto& filter) { return filter.kind == UiFilterKind::Blur; })) {
@@ -262,7 +275,7 @@ void UiRenderRecorder::CompositeLayers(Rml::LayerHandle source, Rml::LayerHandle
         const bool reads_group =
             std::any_of(frame.composites.begin() + static_cast<std::ptrdiff_t>(start.composites),
                         frame.composites.end(), [&](const UiLayerComposite& composite) {
-                            return composite.source == source;
+                            return composite.reads_layer(static_cast<std::uint32_t>(source));
                         });
         if ((alpha || filters.empty()) && !reads_group) {
             // Clip non-spatial groups on their multisampled draws. Clipping again
@@ -296,7 +309,7 @@ void UiRenderRecorder::CompositeLayers(Rml::LayerHandle source, Rml::LayerHandle
                                    bounds->top >= output.Top() &&
                                    bounds->left + bounds->width <= output.Right() &&
                                    bounds->top + bounds->height <= output.Bottom();
-            if (alpha && !multiply && contained && direct_draws &&
+            if (alpha && normal && contained && direct_draws &&
                 !ui_paint_overlaps(frame, start.draws)) {
                 for (std::size_t i = start.vertices; i < frame.vertices.size(); ++i) {
                     auto& vertex = frame.vertices[i];
@@ -322,7 +335,7 @@ void UiRenderRecorder::CompositeLayers(Rml::LayerHandle source, Rml::LayerHandle
         }
     }
     const auto before_draw = static_cast<std::uint32_t>(frame.draws.size());
-    if (!multiply && layers.size() == 1 && layers.back().backdrop && source == layers.back().id &&
+    if (normal && layers.size() == 1 && layers.back().backdrop && source == layers.back().id &&
         destination == 0 && filters.empty()) {
         const auto layer = *layers.back().backdrop;
         layers.back().backdrop.reset();
@@ -359,7 +372,7 @@ void UiRenderRecorder::CompositeLayers(Rml::LayerHandle source, Rml::LayerHandle
     composite.width = static_cast<std::uint32_t>(output.Width());
     composite.height = static_cast<std::uint32_t>(output.Height());
     composite.filters = std::move(filters);
-    composite.multiply = multiply;
+    composite.blend = mode;
     composite.first_index = static_cast<std::uint32_t>(frame.indices.size());
     for (const auto& triangle : mask)
         for (const auto& point : triangle) {
