@@ -2149,6 +2149,7 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
             std::optional<double> input_time;
             std::uint64_t sampled_input = 0;
             bool ui_mutated_since_present = true;
+            bool presentation_pending = true;
             bool ui_has_visible_anim = false;
             double ui_next_update_due_ms = 0.0;
             double last_present_ms = 0.0;
@@ -2289,6 +2290,11 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                 focus->keyboard = display.ui_focus_modality_keyboard;
                 services->post_input(std::move(focus));
             };
+            // Checked with the services mutex held, before sleeping on its wake signal.
+            const auto display_request_pending = [&] {
+                return services->completed < services->requested || services->message_box ||
+                       !services->window_requests.empty();
+            };
             // Waits until the realm has handled every document input packet
             // posted so far. Source callbacks can synchronously request layout:
             // serve those requests while waiting, without spending a
@@ -2299,8 +2305,7 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                     std::unique_lock lock(services->mutex);
                     services->wake.wait(lock, [&] {
                         return services->input_handled == services->input_posted || finished ||
-                               services->completed < services->requested || services->message_box ||
-                               !services->window_requests.empty();
+                               display_request_pending();
                     });
                     if (services->input_handled == services->input_posted || finished)
                         return;
@@ -2332,6 +2337,10 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                     if (!poll_sdl_event(&event))
                         break;
                     polled_any_event = true;
+                    if (event.type == SDL_EVENT_WINDOW_EXPOSED || is_window_resize_event(event) ||
+                        event.type == SDL_EVENT_WINDOW_RESTORED ||
+                        event.type == SDL_EVENT_WINDOW_SHOWN)
+                        presentation_pending = true;
                     if (is_emulated_pointer_event(event))
                         continue;
                     if (event.type == SDL_EVENT_QUIT ||
@@ -2634,7 +2643,8 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                     std::size_t presenting = 0;
                     for (const auto& [index, canvas] : services->canvases) {
                         if (!canvas->surface->presenting()) {
-                            latest.erase(index);
+                            if (latest.erase(index))
+                                presentation_pending = true;
                             continue;
                         }
                         ++presenting;
@@ -2701,17 +2711,21 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                     if (update_layout() && ui_has_visible_anim)
                         ui_mutated_since_present = true;
                 }
-                // A slow Window callback can outlive the display heartbeat. Keep
-                // presenting the last complete UI while still servicing layout
-                // reads, canvas producers and input. Never reuse it across a resize.
+                // A slow callback can outlive the display heartbeat. Its layout changes
+                // stay dirty until the completed UI can replace the one on screen.
+                // New canvas frames can still use that UI, but never across a resize.
                 const bool hold_ui = services->layout_awaits_render;
                 const bool have_ui =
                     ui_recorded_valid && recorded_width == width && recorded_height == height;
+                // A consumed canvas update or an exposure still needs a successful
+                // presentation, even if the presenter was not ready on that turn.
+                if (canvas_updated || !canvases_ready || !have_ui)
+                    presentation_pending = true;
                 const bool skip_redundant_present =
                     (hold_ui && !have_ui) ||
                     (!fixed_clock && frame_options.frame_budget() == 0 && !capture &&
-                     presented > 0 && !frames.empty() && !frozen && !canvas_updated &&
-                     !ui_mutated_since_present);
+                     !frames.empty() && !frozen && !presentation_pending &&
+                     (hold_ui || !ui_mutated_since_present));
                 bool did_present = false;
                 bool overlapped_tick = false;
                 double record_ms = 0, present_ms = 0;
@@ -2758,19 +2772,19 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                                                            : frame_options.screenshot_path;
                     const auto& visible = canvas_capture ? *canvas_capture : recorded;
                     const auto views = window_canvas_views(visible, frames);
-                    if (interactive_live_canvas && !capture && batched_repaints && repaint_batch &&
+                    // Overlap only a real pending heartbeat with submission. An
+                    // idle clock or a retry is not another animation frame.
+                    if (interactive_live_canvas && !capture && next_repaint && repaint_batch &&
                         repaint_batch->ready()) {
-                        const auto tick_time =
-                            compositor_clock.available()
-                                ? compositor_clock.take_latest().value_or(EventLoop::Clock::now())
-                                : EventLoop::Clock::now();
-                        repaint_batch = services->animation_frames->tick(tick_time);
+                        repaint_batch = services->animation_frames->tick(*next_repaint);
                         next_repaint.reset();
                         overlapped_tick = true;
                     }
                     const double present_started = cpu_profile ? monotonic_milliseconds() : 0;
                     did_present =
                         presenter->present(frames, views ? *views : visible, screenshot_path);
+                    presentation_pending =
+                        !did_present || !canvases_ready || canvas_capture.has_value();
                     if (did_present) {
                         if (!hold_ui)
                             ui_mutated_since_present = false;
@@ -2844,7 +2858,16 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                                                   presented >= frame_options.frame_budget())
                         running = false;
                 }
-                if (compositor_clock.available()) {
+                if (hold_ui && have_ui && skip_redundant_present && next_repaint && repaint_batch &&
+                    !repaint_batch->ready()) {
+                    // A heartbeat is already pending. Wake for synchronous layout instead
+                    // of making each read in the unfinished callback wait for another tick.
+                    std::unique_lock lock(services->mutex);
+                    services->wake.wait_for(lock, std::chrono::milliseconds(1), [&] {
+                        return finished || !services->layout_awaits_render ||
+                               display_request_pending() || services->hit_point.has_value();
+                    });
+                } else if (compositor_clock.available()) {
                     if (!did_present || !next_repaint)
                         compositor_clock.wait_for(std::chrono::milliseconds(1));
                 } else {

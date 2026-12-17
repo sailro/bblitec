@@ -116,8 +116,9 @@ buffer; SDL delays draw encoding until final writes exist. Resize recreates targ
 - `close` finishes the active callback and microtasks; `terminate` stops at compiled cancellation points only.
 - Window pacing: compositor-clock heartbeat on Windows (mailbox, FIFO fallback), presentation completion elsewhere.
   A three-image mailbox keeps the latest frame; captures use readback. Layout reads are synchronous. Repeated reads in
-  one document input dispatch sample CSS animations at the same time. If the Window misses a heartbeat, presentation
-  reuses the last completed UI at the same size until its animation callbacks and microtasks finish.
+  one document input dispatch sample CSS animations at the same time. While a callback holds an unfinished layout,
+  new canvas frames use the last completed UI at the same size. Interactive presentation skips unchanged frames;
+  exposure, resize, capture and failed submissions still require a presentation. Retries do not create repaint ticks.
 - Fixed capture clock (`BBLITE_FRAME_DELTA_MS`): an engine realm's clock holds at zero until the engine's first
   rendered frame; animation frames, timers and `performance.now()` read it. Each repaint presents only its completed
   animation frame, after the Window updated the document and its CSS animations at that frame's time. A frame waits
