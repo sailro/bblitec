@@ -79,6 +79,14 @@ extern "C" void wgpuRenderPassEncoderDrawIndexed(WGPURenderPassEncoder, uint32_t
 
 namespace bbl::upstream {
 enum class RenderStage { skybox, opaque, transparent, ground };
+struct StageDrawList {
+    std::array<int, 1> commands{};
+    operator int() const { return commands[0]; }
+};
+struct RenderDrawLists {
+    StageDrawList opaque, transparent;
+};
+inline constexpr RenderDrawLists scene_lists{{{1}}, {{2}}};
 enum class PinnedBackgroundArmKind { ground, hdr_skybox };
 // Image processing belongs to the generated shader contract, outside this attachment test.
 double inverse_image_processed_channel(double value, double, double, bool) { return value; }
@@ -129,10 +137,6 @@ void record_sprite_pass(SDL_GPUCommandBuffer*, SDL_GPURenderPass*, Engine&, int 
 void record_dawn_sprite_pass(WGPURenderPassEncoder, Engine&, int pass) {
     draws.push_back(std::to_string(pass));
 }
-struct StageDrawList {
-    std::array<int, 1> commands;
-    operator int() const { return commands[0]; }
-};
 struct BorrowedDrawList {
     int command;
     operator int() const { return command; }
@@ -163,8 +167,9 @@ void draw_transparent_bucket(Order& order, const List& meshes, DrawMeshes&& draw
 template <class View> struct TransparentOrder {
     std::vector<TransparentDraw> draws;
     TransparentOrder(const auto&, const View&) {}
-    void add_meshes(const StageDrawList&, const auto&) {
-        draws.push_back({0, TransparentDrawKind::mesh});
+    void add_meshes(const upstream::StageDrawList& list, const auto&) {
+        if (list)
+            draws.push_back({0, TransparentDrawKind::mesh});
     }
     void add_billboards(const auto&, const std::vector<FixtureBillboardPass>& passes) {
         assert(passes.size() == 1);
@@ -195,9 +200,7 @@ struct Stages {
         std::vector<upstream::RenderStage> stages{
             upstream::RenderStage::skybox, upstream::RenderStage::opaque,
             upstream::RenderStage::transparent, upstream::RenderStage::ground};
-        struct {
-            StageDrawList opaque{{1}}, transparent{{2}};
-        } draw_lists;
+        upstream::RenderDrawLists draw_lists = upstream::scene_lists;
     } render_plan;
     static void draw_render_list(int list) {
         draws.push_back(list == 1 ? "opaque" : "transparent");
@@ -273,18 +276,19 @@ struct Graph {
     struct {
         struct {
             bool scene_stages = true;
+            bool split_linear_opaque = false;
             RenderTextureRef depth{};
         } render;
     } task;
-    struct Lists {
-        StageDrawList opaque{{1}}, transparent{{2}};
-    } draw_lists;
     int draw_matrix = 0, task_matrix = 0, task_view = 0, task_camera_record = 0, task_aspect = 0;
     int* task_camera = &task_camera_record;
     struct Matrices {
         int* view;
     } draw_pass_matrices{&task_view}, task_pass_matrices{&task_view};
-    static void draw_list(int list) { draws.push_back(list == 1 ? "opaque" : "transparent"); }
+    static void draw_list(int list) {
+        if (list)
+            draws.push_back(list == 1 ? "opaque" : "transparent");
+    }
     static void draw_task_billboards(BillboardDepthMode mode) { Stages::draw_billboards(mode); }
 };
 struct SdlGraph : Graph {
@@ -318,7 +322,7 @@ struct SdlGraph : Graph {
     static SDL_GPUSampleCount target_sample_count(const auto&, const auto& record) {
         return record.samples;
     }
-    std::vector<int> task_draw_lists{1};
+    std::vector<upstream::RenderDrawLists> task_draw_lists{upstream::scene_lists};
     MeshHandle handle{0};
     static void draw_task_background(SDL_GPURenderPass*, MeshHandle, int, const int*,
                                      BackgroundKind kind) {
@@ -357,7 +361,8 @@ struct SdlGraph : Graph {
         assert(profile.depth ==
                (task_depth_pointer ? state.depth_format : SDL_GPU_TEXTUREFORMAT_INVALID));
         assert(profile.samples == target_record.samples);
-        graph_mesh_stages(std::get<last - 5>(parameters), std::get<last - 3>(parameters),
+        graph_mesh_stages(std::get<upstream::RenderDrawLists>(parameters),
+                          std::get<last - 5>(parameters), std::get<last - 3>(parameters),
                           std::get<last - 2>(parameters), std::get<last - 1>(parameters));
     }
 #include "SdlGraphStages.hpp"
@@ -405,7 +410,7 @@ struct DawnGraph : Graph {
     const void* task_externals = nullptr;
     MeshHandle handle{0};
     struct {
-        Lists draw_lists;
+        upstream::RenderDrawLists draw_lists = upstream::scene_lists;
         WGPUBindGroup pinned_frame_group = nullptr;
         int view_projection = 0;
     } render_task;
@@ -553,6 +558,20 @@ int main() {
                     assert(draws == expected);
                 }
         }
+    {
+        SdlGraph sdl_graph;
+        DawnGraph dawn_graph;
+        sdl_graph.task.render.split_linear_opaque = dawn_graph.task.render.split_linear_opaque =
+            true;
+        sdl_graph.task.render.scene_stages = dawn_graph.task.render.scene_stages = false;
+        dawn_graph.task_pass = &dawn_pass;
+        draws.clear();
+        dawn_graph.graph();
+        assert((draws == std::vector<std::string>{"opaque", "end"}));
+        draws.clear();
+        sdl_graph.graph();
+        assert((draws == std::vector<std::string>{"opaque"}));
+    }
     for (bool mismatched_color : {false, true}) {
         SdlGraph graph;
         graph.task_depth_pointer = true;

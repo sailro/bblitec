@@ -90,7 +90,7 @@ test("scene attachments preserve MSAA and sprite contexts retain target, load an
             );
             writeFileSync(
                 join(output, `${backend}GraphStages.hpp`),
-                `void graph_mesh_stages(bool draw_scene_billboard_stages, FixturePassBreaks* pass_breaks, std::optional<std::function<SDL_GPURenderPass*()>> resume_pass, const void* externals) {
+                `void graph_mesh_stages(const upstream::RenderDrawLists& draw_lists, bool draw_scene_billboard_stages, FixturePassBreaks* pass_breaks, std::optional<std::function<SDL_GPURenderPass*()>> resume_pass, const void* externals) {
                 ${encode.slice(meshStart, meshEnd)}
             } void graph_stages() { ${encode.slice(graphStart, graphEnd)} }`,
             );
@@ -109,12 +109,14 @@ test("scene attachments preserve MSAA and sprite contexts retain target, load an
             assert.ok(graphStart >= 0 && graphEnd > graphStart);
             writeFileSync(
                 join(output, `${backend}GraphStages.hpp`),
-                `void graph() { ${encode.slice(graphStart, graphEnd)} }`,
+                // One iteration of the task loop: an opaque-only pass continues early.
+                `void graph() { do { ${encode.slice(graphStart, graphEnd)} } while (false); }`,
             );
         }
         if (backend === "Sdl") {
-            const start = encode.indexOf(
+            const start = encode.lastIndexOf(
                 "SDL_GPUColorTargetInfo color_info{};",
+                encode.indexOf("color_info.texture = multisampled"),
             );
             const end = encode.indexOf(
                 "SDL_GPUDepthStencilTargetInfo depth_info{};",

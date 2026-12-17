@@ -146,11 +146,13 @@ struct DawnState {
     std::map<int, WGPURenderPipeline> blit_pipelines;
     std::map<int, Pipeline> pipelines;
     WGPURenderPipeline depth_copy_pipeline = nullptr, image_processing_pipeline = nullptr,
+                       image_processing_single_pipeline = nullptr,
                        transmission_grab_pipeline = nullptr;
     WGPUShaderModule depth_copy_module = nullptr, depth_only_module = nullptr,
                      blit_fragment_module = nullptr, blit_vertex_module = nullptr,
-                     image_processing_module = nullptr, transmission_grab_module = nullptr,
-                     pbr_module = nullptr, vertex_module = nullptr;
+                     image_processing_module = nullptr, image_processing_single_module = nullptr,
+                     transmission_grab_module = nullptr, pbr_module = nullptr,
+                     vertex_module = nullptr;
     WGPUBindGroup image_processing_group = nullptr, pinned_geometry_frame_group = nullptr,
                   pinned_frame_group = nullptr;
     WGPUBuffer image_processing_params = nullptr, pinned_geometry_scene_uniforms = nullptr,
@@ -192,6 +194,9 @@ int main() {
         {
             DawnState state;
             state.default_sampler = make<WGPUSampler>();
+            state.image_processing_single_module = make<WGPUShaderModule>();
+            state.image_processing_single_pipeline =
+                make<WGPURenderPipeline>({state.image_processing_single_module});
             const auto layout =
                 state.layouts.group(state.device, {DawnLayoutFamily::diagnostic, 0, 2},
                                     [] { return std::vector<WGPUBindGroupLayoutEntry>{}; });
