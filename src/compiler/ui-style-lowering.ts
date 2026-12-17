@@ -224,7 +224,6 @@ export class UiStyleLowering {
         ["text-overflow", ["clip", "ellipsis"]],
         ["font-style", ["normal", "italic"]],
         ["scrollbar-gutter", ["auto", "stable"]],
-        ["container-type", ["normal", "inline-size"]],
         ["overscroll-behavior-x", ["auto", "contain", "none"]],
         ["overscroll-behavior-y", ["auto", "contain", "none"]],
         ["appearance", ["auto", "none"]],
@@ -292,16 +291,18 @@ export class UiStyleLowering {
         );
     })();
 
-    /**
-     * A zoom RmlUi folds into each element's density ratio: a nonnegative
-     * number or percentage, literal or through a custom property.
-     */
-    private static readonly UI_ZOOM = (() => {
-        const amount = `${uiCssMagnitude}%?`;
+    /** A literal or a custom property with an optional fallback of the same kind. */
+    private static literalOrVariable(pattern: string): RegExp {
         return new RegExp(
-            String.raw`^(?:(${amount})|var\(--[a-z0-9_-]+(?:\s*,\s*(${amount}))?\))$`,
+            String.raw`^(?:(${pattern})|var\(--[a-z0-9_-]+(?:\s*,\s*(${pattern}))?\))$`,
         );
-    })();
+    }
+
+    private static readonly UI_ZOOM = UiStyleLowering.literalOrVariable(
+        `${uiCssMagnitude}%?`,
+    );
+    private static readonly UI_CONTAINER_TYPE =
+        UiStyleLowering.literalOrVariable("normal|inline-size");
 
     /** font-feature-settings naming only the numeral variants font-variant-numeric covers. */
     private static readonly UI_NUMERAL_FEATURES = (() => {
@@ -565,6 +566,16 @@ export class UiStyleLowering {
             }
             // RmlUi's cascade resolves the CSS-wide keywords (patch 0066).
             const keyword = cssWideKeyword(literalValue);
+            if (
+                property === "container-type" &&
+                !keyword &&
+                !UiStyleLowering.UI_CONTAINER_TYPE.test(literalValue)
+            )
+                this.uiStyleRefusal(
+                    site,
+                    property,
+                    "only normal and inline-size, literal or through a custom property, are represented",
+                );
             if (
                 !keyword &&
                 property === "columns" &&

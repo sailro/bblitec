@@ -299,6 +299,7 @@ export function auditsUiStyleValue(nativeProperty: string): boolean {
             "transition-duration",
             "grid-area",
             "grid-template-areas",
+            "container-type",
             "columns",
             "column-rule",
             "break-inside",
