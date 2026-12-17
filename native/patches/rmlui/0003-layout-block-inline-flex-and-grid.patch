@@ -4,7 +4,7 @@ adjoining block margin collapse, positioned scroll extents and scrollbar retries
 line leading, fractional text widths, inline kerning and line boxes, legacy -webkit-line-clamp, aspect-ratio, layout/paint
 containment, static flex positions, flex defaults/order/first-baseline/fractional centering/overflow alignment/intrinsic sizing/automatic
 minimums, and native CSS grid formatting (explicit and auto-flow placement,
-named template areas, subgrid gutter contributions, spanning growth limits, intrinsic/relative/auto-repeat tracks and percentage
+named template areas, subgrid gutter contributions, spanning growth limits, fractional track remainders, intrinsic/relative/auto-repeat tracks and percentage
 row heights). See also closed upstream issue
 https://github.com/mikke89/RmlUi/issues/1005.
 
@@ -2701,13 +2701,14 @@ index 0000000..94b2015
 +} // namespace Rml
 diff --git a/Source/Core/Layout/GridTrackSizing.h b/Source/Core/Layout/GridTrackSizing.h
 new file mode 100644
-index 0000000..1b1e78a
+index 0000000..fae7160
 --- /dev/null
 +++ b/Source/Core/Layout/GridTrackSizing.h
-@@ -0,0 +1,460 @@
+@@ -0,0 +1,473 @@
 +#pragma once
 +
 +#include "../../../Include/RmlUi/Core/Types.h"
++#include "../../../Include/RmlUi/Core/Math.h"
 +#include "../../../Include/RmlUi/Core/Element.h"
 +#include "../../../Include/RmlUi/Core/Property.h"
 +#include "../PropertyParserNumber.h"
@@ -3092,6 +3093,20 @@ index 0000000..1b1e78a
 +	}
 +}
 +
++// Carry sub-unit remainders between flexible tracks in source order.
++// Tracks frozen at their minimum do not participate in this division.
++inline void ExpandFlexibleGridTracks(Vector<GridTrack>& tracks, float fraction_size)
++{
++	float remainder = 0.f;
++	for (auto& track : tracks) if (!track.collapsed && track.kind == GridTrack::Kind::Flexible) {
++		const float share = track.fraction * fraction_size;
++		if (share <= track.size) continue;
++		const float exact = share + remainder;
++		track.size = std::max(track.size, Math::ToLayoutUnit(exact));
++		remainder = exact - track.size;
++	}
++}
++
 +inline float ResolveGridTracks(Vector<GridTrack>& tracks, float available, float gap, bool stretch_auto)
 +{
 +	// CSS Grid 11.4-11.8 for non-spanning fixed/auto/flexible tracks.
@@ -3135,8 +3150,7 @@ index 0000000..1b1e78a
 +			if (!changed) break;
 +		}
 +	}
-+	for (auto& track : tracks) if (!track.collapsed && track.kind == GridTrack::Kind::Flexible)
-+		track.size = std::max(track.size, track.fraction * fraction_size);
++	ExpandFlexibleGridTracks(tracks, fraction_size);
 +
 +	if (stretch_auto && available >= 0.f) {
 +		const size_t count = size_t(std::count_if(tracks.begin(), tracks.end(), [](const auto& track) { return !track.collapsed && track.kind == GridTrack::Kind::Auto && !track.fixed_maximum; }));
@@ -3160,8 +3174,7 @@ index 0000000..1b1e78a
 +		}
 +		fraction = std::max(fraction, ResolveGridTracks(spanned, item.maximum, gap, false));
 +	}
-+	for (auto& track : tracks) if (!track.collapsed && track.kind == GridTrack::Kind::Flexible)
-+		track.size = std::max(track.size, track.fraction * fraction);
++	ExpandFlexibleGridTracks(tracks, fraction);
 +}
 +
 +} // namespace Rml

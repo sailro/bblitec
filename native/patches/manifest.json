@@ -60,7 +60,7 @@
     {
       "library": "rmlui",
       "file": "native/patches/rmlui/0003-layout-block-inline-flex-and-grid.patch",
-      "purpose": "Block, balanced columns, inline, replaced, flex and grid formatting: intrinsic widths, shrink-to-fit, auto margins, positioned overflow and scrollbar negotiation, fixed containing blocks and will-change hints, adjoining block margins, button flow centering and baselines, fractional box sizing and insets, fractional text widths, inline kerning and line boxes, collapsible white space, containment, aspect-ratio, positioned flex children, flex alignment with fractional centering and overflow, intrinsic sizing and CSS grid layout with subgrid gutter contributions and spanning growth limits",
+      "purpose": "Block, balanced columns, inline, replaced, flex and grid formatting: intrinsic widths, shrink-to-fit, auto margins, positioned overflow and scrollbar negotiation, fixed containing blocks and will-change hints, adjoining block margins, button flow centering and baselines, fractional box sizing and insets, fractional text widths, inline kerning and line boxes, collapsible white space, containment, aspect-ratio, positioned flex children, flex alignment with fractional centering and overflow, intrinsic sizing and CSS grid layout with fractional track remainders, subgrid gutter contributions and spanning growth limits",
       "upstream": { "state": "unsubmitted" },
       "variants": ["all"]
     },

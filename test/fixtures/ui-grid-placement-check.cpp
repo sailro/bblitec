@@ -80,6 +80,28 @@ int main() try {
         expectNear(offset(span).y, 0, "hidden item releases its occupied area");
         assert(raw(span) == identity && runtime.context->GetElementAtPoint({12, 12}) == identity);
 
+        // A fractional share below one layout unit carries into the next
+        // flexible track, not into both cell widths as a half-unit.
+        const auto split =
+            make("display:grid;position:absolute;width:100.015625px;height:60.015625px;"
+                 "grid-template-columns:repeat(2,minmax(0,1fr));"
+                 "grid-template-rows:1fr 1fr;");
+        const auto start_cell = make("grid-column:1;grid-row:1;");
+        const auto end_cell = make("grid-column:2;grid-row:2;");
+        ui_append_child(engine, split, start_cell);
+        ui_append_child(engine, split, end_cell);
+        ui_append_to_root(engine, split);
+        update();
+        const auto cell_size = [&](auto h) {
+            return raw(h)->GetBox().GetSize(Rml::BoxArea::Border);
+        };
+        assert(cell_size(start_cell) == Rml::Vector2f(50, 30));
+        assert(cell_size(end_cell) == Rml::Vector2f(50.015625f, 30.015625f));
+        ui_set_style_property(engine, split, "width", "100.046875px");
+        update();
+        assert(cell_size(start_cell).x == 50.015625f && cell_size(end_cell).x == 50.03125f);
+        ui_remove(engine, split);
+
         // A spanning minimum first fills the growth limit established by
         // single-track content. Only the excess grows both auto rows.
         const auto rows = make("display:grid;align-items:center;width:300px;gap:8px;"
