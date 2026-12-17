@@ -780,6 +780,34 @@ setTimeout(() => globalThis.close(), 0);`,
     runWindowDisplay(t, "window-centered-flex", cpp);
 });
 
+test("forwarded keyboard events expose their flags before deciding the Tab default", (t) => {
+    const { cpp } = compileIrSource(
+        `const log = document.createElement("div");
+log.id = "log";
+const first = document.createElement("button");
+const next = document.createElement("button");
+document.body.append(first, next, log);
+first.focus();
+const seen = new WeakSet<Event>();
+function intercept(e: Event) {
+    if (seen.has(e)) return;
+    if (e.cancelable) e.preventDefault();
+    log.textContent = [e.bubbles, e.cancelable, e.composed, e.defaultPrevented].join(":");
+}
+function listen(target: EventTarget) {
+    for (const name of ["keydown", "pointerdown"])
+        target.addEventListener(name, intercept, { capture: true });
+}
+listen(window);
+window.addEventListener("keyup", () => {
+    log.textContent = log.textContent + (document.activeElement === first ? ":kept" : ":moved");
+    globalThis.close();
+});`,
+        { fileName: "keyboard-flags.ts" },
+    );
+    runWindowDisplay(t, "window-keyboard-flags", cpp);
+});
+
 test("summary clicks toggle details on the Window realm before the listener reads its state", (t) => {
     const { cpp } = compileIrSource(
         `let trace = "";

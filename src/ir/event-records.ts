@@ -95,6 +95,9 @@ export function passedEventUse(family: RecordEventFamily): EventParameterUse {
             "currentTarget",
             "relatedTarget",
             "type",
+            "bubbles",
+            "cancelable",
+            "composed",
             "defaultPrevented",
             "isTrusted",
             "timeStamp",
@@ -615,6 +618,12 @@ export function eventRecordCpp(
                 return `bbl::ir::event_target_value(${domEventTargetCpp("event", "relatedTarget")})`;
             if (name === "type")
                 return "bbl::ir::Value(event.dom ? event.dom->type : std::string{})";
+            if (
+                name === "bubbles" ||
+                name === "cancelable" ||
+                name === "composed"
+            )
+                return `bbl::ir::Value(event.dom && event.dom->${name})`;
             if (name === "isTrusted")
                 return "bbl::ir::Value(event.dom ? event.dom->trusted : true)";
             if (name === "timeStamp")
