@@ -3,7 +3,7 @@ generated-box ownership, containing block, column layout and relative-selector i
 scrollbar buttons, paging and thumb travel, stable scrollbar-gutter, stacking-context isolation, containment clipping and uniform paint reduction, scale-relative paint origins, scroll and resize paint retention and separate paint transforms, batched local client-box projection, fractional inset positioning and static-position and shrink-to-fit invalidation,
 clip-path, projected overflow clips and rounded box hit testing, inline style-attribute updates and transitions,
 animation update scheduling, CSS zoom ratio propagation, object-fit and
-pixel-snapped images with CSS sampling, range layout, keyboard paging and step alignment, fractional single-line input and textarea
+pixel-snapped images with CSS sampling, range layout, keyboard paging and step alignment, font-relative single-line input, fallback baselines and fractional textarea
 leading metrics, and search fields with Chromium's cancel button part.
 
 diff --git a/Include/RmlUi/Core/Context.h b/Include/RmlUi/Core/Context.h
@@ -347,6 +347,20 @@ index 29eb922..c8e736e 100644
  	/// Creates data views and data controllers if a data model applies to the element.
  	/// Attributes such as 'data-' are used to create the views and controllers.
  	/// @return True if a data view or controller was constructed.
+diff --git a/Include/RmlUi/Core/Elements/ElementFormControlInput.h b/Include/RmlUi/Core/Elements/ElementFormControlInput.h
+index 55444971c..d20c88841 100644
+--- a/Include/RmlUi/Core/Elements/ElementFormControlInput.h
++++ b/Include/RmlUi/Core/Elements/ElementFormControlInput.h
+@@ -31,6 +31,9 @@ public:
+ 	/// @return True if the form control is to be submitted, false otherwise.
+ 	bool IsSubmitted() override;
+ 
++	/// Normal-height editors may need a different baseline when the text uses fallback faces.
++	virtual float GetTextBaselineAdjustment(StringView /*text*/) const { return 0.f; }
++
+ 	/// Selects all text.
+ 	/// @note Only applies to text and password input types.
+ 	void Select();
 diff --git a/Source/Core/Context.cpp b/Source/Core/Context.cpp
 index 31e798a..50bbf43 100644
 --- a/Source/Core/Context.cpp
@@ -3223,15 +3237,23 @@ index ae7393ca3..9a5a63a1f 100644
  
  } // namespace Rml
 diff --git a/Source/Core/Elements/WidgetTextInput.cpp b/Source/Core/Elements/WidgetTextInput.cpp
-index 1ff0750..87c8ff1 100644
+index 1ff0750..55afa7e 100644
 --- a/Source/Core/Elements/WidgetTextInput.cpp
 +++ b/Source/Core/Elements/WidgetTextInput.cpp
-@@ -1,4 +1,5 @@
+@@ -1,11 +1,12 @@
  #include "WidgetTextInput.h"
 +#include <cmath>
  #include "../../../Include/RmlUi/Core/ComputedValues.h"
  #include "../../../Include/RmlUi/Core/Context.h"
  #include "../../../Include/RmlUi/Core/Core.h"
+ #include "../../../Include/RmlUi/Core/ElementScroll.h"
+ #include "../../../Include/RmlUi/Core/ElementText.h"
+ #include "../../../Include/RmlUi/Core/ElementUtilities.h"
+-#include "../../../Include/RmlUi/Core/Elements/ElementFormControl.h"
++#include "../../../Include/RmlUi/Core/Elements/ElementFormControlInput.h"
+ #include "../../../Include/RmlUi/Core/Factory.h"
+ #include "../../../Include/RmlUi/Core/FontEngineInterface.h"
+ #include "../../../Include/RmlUi/Core/Input.h"
 @@ -17,6 +18,7 @@
  #include "../../../Include/RmlUi/Core/TextInputHandler.h"
  #include "../Clock.h"
@@ -3275,16 +3297,41 @@ index 1ff0750..87c8ff1 100644
  	text_element->SetText(showing_placeholder ? placeholder : value);
  
  	ForceFormattingOnNextLayout();
-@@ -1256,7 +1272,7 @@ Vector2f WidgetTextInput::FormatText(float height_constraint)
+@@ -1238,6 +1254,19 @@ void WidgetTextInput::FormatElement()
+ 	scroll->FormatScrollbars();
+ }
+ 
++// A single-line editor uses normal spacing for lines no taller than
++// the font size, and when its fixed or percentage box supplies the height.
++static bool UsesNormalInputSpacing(Element* parent, float height)
++{
++	if (parent->GetTagName() != "input")
++		return false;
++	const auto& style = parent->GetComputedValues();
++	const auto box = style.height();
++	const float line = Math::RoundDown(height);
++	return style.line_height().inherit_type == Style::LineHeight::Normal || Math::Round(style.font_size()) >= line ||
++		box.type == box.Percentage || (box.type == box.Length && box.value > line);
++}
++
+ Vector2f WidgetTextInput::FormatText(float height_constraint)
+ {
+ 	Vector2f content_area(0, 0);
+@@ -1256,8 +1285,11 @@ Vector2f WidgetTextInput::FormatText(float height_constraint)
  	// Determine the line-height of the text element.
  	const float line_height = GetLineHeight();
  
 -	const float half_leading = 0.5f * (line_height - (font_metrics.ascent + font_metrics.descent));
+-	const float top_to_baseline = font_metrics.ascent + half_leading;
 +	const float half_leading = std::floor(0.5f * (line_height - (font_metrics.ascent + font_metrics.descent)));
- 	const float top_to_baseline = font_metrics.ascent + half_leading;
++	float top_to_baseline = font_metrics.ascent + half_leading;
++	if (UsesNormalInputSpacing(parent, LayoutDetails::LineHeight(parent)))
++		if (const auto* input = rmlui_dynamic_cast<ElementFormControlInput*>(parent))
++			top_to_baseline += input->GetTextBaselineAdjustment(text_element->GetText());
  
  	// When the selection contains endlines, we expand the selection area by this width.
-@@ -1327,7 +1343,7 @@ Vector2f WidgetTextInput::FormatText(float height_constraint)
+ 	const int endline_font_width = int(0.4f * parent->GetComputedValues().font_size());
+@@ -1327,7 +1359,7 @@ Vector2f WidgetTextInput::FormatText(float height_constraint)
  		// the beginning of this line, then this will be empty).
  		if (!pre_selection.empty())
  		{
@@ -3293,7 +3340,7 @@ index 1ff0750..87c8ff1 100644
  			text_element->AddLine(line_position + Vector2f{GetAlignmentSpecificTextOffset(line), 0}, String(pre_selection));
  			line_position.x += width;
  		}
-@@ -1340,8 +1356,8 @@ Vector2f WidgetTextInput::FormatText(float height_constraint)
+@@ -1340,8 +1372,8 @@ Vector2f WidgetTextInput::FormatText(float height_constraint)
  			// the two neighboring characters from each string and compare the string width with and without kerning, which should be much faster.
  			const Character left_back = StringUtilities::ToCharacter(StringUtilities::SeekBackwardUTF8(left.end() - 1, left.begin()), left.end());
  			const StringView right_front_u8 = StringView(right.begin(), StringUtilities::SeekForwardUTF8(right.begin() + 1, right.end()));
@@ -3304,7 +3351,7 @@ index 1ff0750..87c8ff1 100644
  			return float(width_kerning - width_no_kerning);
  		};
  
-@@ -1351,7 +1367,7 @@ Vector2f WidgetTextInput::FormatText(float height_constraint)
+@@ -1351,7 +1383,7 @@ Vector2f WidgetTextInput::FormatText(float height_constraint)
  		{
  			line_position.x += GetKerningBetween(pre_selection, selection);
  
@@ -3313,7 +3360,7 @@ index 1ff0750..87c8ff1 100644
  			const bool selection_contains_endline = (selection_begin_index + selection_length > line_begin + line.editable_length);
  			const Vector2f selection_size = {float(selection_width + (selection_contains_endline ? endline_font_width : 0)), line_height};
  			const Vector2f aligned_position = line_position + Vector2f{GetAlignmentSpecificTextOffset(line), 0};
-@@ -1380,7 +1396,7 @@ Vector2f WidgetTextInput::FormatText(float height_constraint)
+@@ -1380,7 +1412,7 @@ Vector2f WidgetTextInput::FormatText(float height_constraint)
  		if (!ime_composition.empty())
  		{
  			const bool composition_contains_endline = (ime_composition_end_index > line_begin + line.editable_length);
@@ -3322,7 +3369,7 @@ index 1ff0750..87c8ff1 100644
  			const Vector2f composition_position = {
  				float(ElementUtilities::GetStringWidth(text_element, ime_pre_composition)) + GetAlignmentSpecificTextOffset(line),
  				line_position.y - top_to_baseline + line_height - COMPOSITION_UNDERLINE_WIDTH,
-@@ -1457,7 +1473,7 @@ void WidgetTextInput::UpdateCursorPosition(bool update_ideal_cursor_position)
+@@ -1457,7 +1489,7 @@ void WidgetTextInput::UpdateCursorPosition(bool update_ideal_cursor_position)
  	GetRelativeCursorIndices(cursor_line_index, cursor_character_index);
  
  	const auto& line = lines[cursor_line_index];
@@ -3331,19 +3378,17 @@ index 1ff0750..87c8ff1 100644
  		ElementUtilities::GetStringWidth(text_element, StringView(text_element->GetText(), line.value_offset, cursor_character_index));
  
  	auto AlignmentOffsetForPlaceholder = [this]() {
-@@ -1624,14 +1640,43 @@ void WidgetTextInput::SetKeyboardActive(bool active)
+@@ -1624,14 +1656,41 @@ void WidgetTextInput::SetKeyboardActive(bool active)
  
  float WidgetTextInput::GetLineHeight() const
  {
 -	// This is rounded to improve the navigation experience in a multi-line text field. If it's not rounded then lines
 -	// may move a single pixel for every line, which looks a bit jaggedy when moving up and down.
 -	return Math::Round(parent->GetLineHeight());
-+	// A single-line editor reserves at least the font's normal line box.
-+	// Textarea rows, including their cursor and selection, use the authored height.
 +	const float height = LayoutDetails::LineHeight(parent);
-+	if (parent->GetTagName() == "input")
++	if (UsesNormalInputSpacing(parent, height))
 +		if (const auto face = parent->GetFontFaceHandle())
-+			return Math::Max(height, GetFontEngineInterface()->GetFontMetrics(face).line_spacing);
++			return GetFontEngineInterface()->GetFontMetrics(face).line_spacing;
 +	return height;
  }
  

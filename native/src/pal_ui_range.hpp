@@ -27,15 +27,10 @@ namespace bbl::pal {
 class UiInputElement final : public Rml::ElementFormControlInput {
 public:
     explicit UiInputElement(const Rml::String& tag) : Rml::ElementFormControlInput(tag) {}
-    bool GetIntrinsicDimensions(Rml::Vector2f& dimensions, float& ratio) override {
-        if (GetAttribute<Rml::String>("type", "text") != "range")
-            return Rml::ElementFormControlInput::GetIntrinsicDimensions(dimensions, ratio);
-        const auto* context = GetContext();
-        dimensions = Rml::Vector2f(129.f, 16.f) *
-                     (context ? context->GetDensityIndependentPixelRatio() : 1.f);
-        ratio = -1.f;
-        return true;
-    }
+    bool GetIntrinsicDimensions(Rml::Vector2f& dimensions, float& ratio) override;
+#if defined(_WIN32)
+    float GetTextBaselineAdjustment(Rml::StringView text) const override;
+#endif
 };
 
 // Chromium 152 NativeThemeBase::PaintSliderTrack/PaintSliderThumb over the

@@ -24,6 +24,7 @@
 #include <list>
 #include <map>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <tuple>
 #include <unordered_map>
@@ -108,6 +109,9 @@ private:
         Rml::Style::FontStyle style{};
         Rml::Style::FontWeight weight{};
         ComPtr<IDWriteFontFace> face;
+        // Preserve the actual file face for shaping. DirectWrite's simulated
+        // bold advance applies to native text-field sizing, not glyph paint.
+        ComPtr<IDWriteFontFace> text_metric_face;
         bool color = false;
     };
     struct GlyphTexture {
@@ -681,6 +685,14 @@ public:
         check(factory->CreateFontFace(face_type, 1, &raw, static_cast<UINT32>(index),
                                       DWRITE_FONT_SIMULATIONS_NONE, &source->face),
               "font face creation");
+        if (static_cast<int>(weight) >= 600) {
+            Table os2(source->face.Get(), DWRITE_MAKE_OPENTYPE_TAG('O', 'S', '/', '2'));
+            if (os2.length >= 6 && os2.u16(4) < 600)
+                check(factory->CreateFontFace(face_type, 1, &raw, static_cast<UINT32>(index),
+                                              DWRITE_FONT_SIMULATIONS_BOLD,
+                                              &source->text_metric_face),
+                      "simulated text field font");
+        }
         ComPtr<IDWriteFontFace2> color;
         source->color = SUCCEEDED(source->face.As(&color)) && color->IsColorFont();
         sources.push_back(std::move(source));
@@ -744,6 +756,65 @@ public:
         face.effects.insert_or_assign(result, effects);
         return result;
     }
+    // A normal single-line editor centers the full line, including fallback
+    // faces, inside the primary font's line box. Layout and selection stay put.
+    float text_baseline_adjustment(const Rml::FontFaceHandle& handle, Rml::StringView text) {
+        if (!handle || text.empty() || selection(handle).chain.empty())
+            return 0.f;
+        auto& face = *selection(handle).primary;
+        std::vector<UINT16> mapped;
+        if (!face.source || indices(face, text, mapped))
+            return 0.f;
+        const auto baseline = [](const Rml::FontMetrics& m) {
+            return m.ascent + std::floor(.5f * (m.line_spacing - m.ascent - m.descent));
+        };
+        const float initial = baseline(face.metrics);
+        float above = initial, below = face.metrics.line_spacing - initial;
+        for (const auto& span : coverage_spans(handle, text, mapped)) {
+            if (!span.selected)
+                continue;
+            const auto& metrics = GetFontMetrics(span.selected);
+            const float ascent = baseline(metrics);
+            above = std::max(above, ascent);
+            below = std::max(below, metrics.line_spacing - ascent);
+        }
+        return above - initial - std::floor(.5f * (above + below - face.metrics.line_spacing));
+    }
+
+    // Chromium 152: TextFieldIntrinsicInlineSize (layout_box.cc), layout_text_control.cc
+    // and SimpleFontData's Windows metrics. See native/notices/Chromium.txt.
+    // The column advance excludes letter spacing. Reserve one wider glyph,
+    // then ceil the content width in layout pixels, before adding box edges.
+    std::optional<float> text_input_width(const Rml::FontFaceHandle& handle, int columns,
+                                          float density) const {
+        if (!handle)
+            return std::nullopt;
+        const auto& face = *selection(handle).primary;
+        if (!face.source)
+            return std::nullopt;
+        ComPtr<IDWriteFontFace1> font;
+        const auto& metric_face =
+            face.source->text_metric_face ? face.source->text_metric_face : face.source->face;
+        check(metric_face.As(&font), "text field font metrics");
+        DWRITE_FONT_METRICS1 metrics{};
+        font->GetMetrics(&metrics);
+        const UINT32 characters[] = {'x', '0'};
+        UINT16 indices[2]{};
+        DWRITE_GLYPH_METRICS glyphs[2]{};
+        check(font->GetGlyphIndices(characters, 2, indices), "text field glyph mapping");
+        check(font->GetDesignGlyphMetrics(indices, 2, glyphs), "text field advances");
+        // The font cache keys layout sizes in hundredths of a CSS pixel.
+        const float size = std::floor(face.metrics.size / density * 100.f) / 100.f;
+        const float scale = size / metrics.designUnitsPerEm;
+        const float average = (indices[0] ? glyphs[0].advanceWidth : metrics.xHeight) * scale;
+        const float zero = glyphs[1].advanceWidth * scale;
+        if (indices[1] && average > 1.7f * zero)
+            return std::ceil(columns * zero) * density;
+        const float advance = std::max(average, std::round(average));
+        const float maximum = std::round((metrics.glyphBoxRight - metrics.glyphBoxLeft) * scale);
+        return std::ceil(columns * advance + std::max(0.f, maximum - advance)) * density;
+    }
+
     const Rml::FontMetrics& GetFontMetrics(Rml::FontFaceHandle handle) override {
         return selection(handle).primary->metrics;
     }

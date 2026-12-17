@@ -60,7 +60,7 @@
     {
       "library": "rmlui",
       "file": "native/patches/rmlui/0003-layout-block-inline-flex-and-grid.patch",
-      "purpose": "Block, balanced columns, inline, replaced, flex and grid formatting: intrinsic widths, shrink-to-fit, auto margins, positioned overflow and scrollbar negotiation, fixed containing blocks and will-change hints, adjoining block margins, button flow centering and baselines, fractional box sizing, spacing and insets, fractional text widths, inline kerning and line boxes, collapsible white space, containment, aspect-ratio, positioned flex children, flex alignment with fractional centering and overflow, intrinsic sizing and CSS grid layout with fractional track remainders, subgrid gutter contributions and spanning growth limits",
+      "purpose": "Block, balanced columns, inline, replaced, flex and grid formatting: intrinsic widths, shrink-to-fit, auto margins, positioned overflow and scrollbar negotiation, fixed containing blocks and will-change hints, adjoining block margins, button flow centering and baselines, fractional box sizing, spacing and insets, fractional text widths, inline kerning and layout-unit line boxes, collapsible white space, containment, aspect-ratio, positioned flex children, flex alignment with fractional centering and overflow, intrinsic sizing and CSS grid layout with fractional track remainders, subgrid gutter contributions and spanning growth limits",
       "upstream": { "state": "unsubmitted" },
       "variants": ["all"]
     },
@@ -74,7 +74,7 @@
     {
       "library": "rmlui",
       "file": "native/patches/rmlui/0005-dom-elements-scroll-and-forms.patch",
-      "purpose": "DOM elements, shared paint reduction, scale-relative paint origins and retained geometry through viewport changes for containment, transform hints, scrollers and animated layers, separate paint and input matrices, batched local client-box projection, fractional inset positioning and relative offset reset, containing block and scroll range invalidation, static-position restoration, projected overflow clips and rounded box hit testing, focused button activation, canceled and detached press cleanup, inherited language selectors, scoped :has() and column layout invalidation, display-aware transitions and scrolling (programmatic offsets, overscroll axes, scrollbar-gutter, buttons, paging and thumb travel), container queries, images (object-fit), fractional editor line metrics, range steps and keyboard paging, and form/search controls",
+      "purpose": "DOM elements, shared paint reduction, scale-relative paint origins and retained geometry through viewport changes for containment, transform hints, scrollers and animated layers, separate paint and input matrices, batched local client-box projection, fractional inset positioning and relative offset reset, containing block and scroll range invalidation, static-position restoration, projected overflow clips and rounded box hit testing, focused button activation, canceled and detached press cleanup, inherited language selectors, scoped :has() and column layout invalidation, display-aware transitions and scrolling (programmatic offsets, overscroll axes, scrollbar-gutter, buttons, paging and thumb travel), container queries, images (object-fit), single-line input sizing, fallback glyph baselines and fractional editor lines, range steps and keyboard paging, and form/search controls",
       "upstream": { "state": "unsubmitted" },
       "variants": ["all"]
     },
