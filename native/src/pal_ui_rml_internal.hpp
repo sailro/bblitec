@@ -922,6 +922,7 @@ struct ProjectedUiElement {
     std::uint8_t interaction_states = 0;
     bool click_listener_attached = false;
     bool had_pointer_listeners = false;
+    bool branch_changed = true;
     std::unordered_map<std::string, bool> event_listeners_attached;
 };
 
@@ -1597,7 +1598,7 @@ struct UiRmlRuntime {
 
     void project_select_selection(Rml::Element& raw, UiElementHandle handle);
 
-    void mark_reachable(UiElementHandle handle, std::vector<bool>& reachable) const;
+    bool mark_reachable(UiElementHandle handle, std::vector<bool>& reachable, bool sparse);
 
     bool sync_element(Rml::Element& parent, UiElementHandle handle,
                       bool force_style_recheck = true);
@@ -1620,6 +1621,8 @@ struct UiRmlRuntime {
 
     void sync_svg_element(UiElementHandle handle, Rml::Element& raw, bool attributes_changed,
                           bool unchanged_root = false);
+
+    void record_projected_revisions();
 
     bool sync_text_updates();
 
@@ -1798,6 +1801,7 @@ struct UiRmlRuntime {
     bool inline_touched_intrinsic = false;
     std::uint64_t projected_revision = ~std::uint64_t{0};
     std::uint64_t projected_text_revision = 0;
+    std::uint64_t projected_record_revision = 0;
     std::uint64_t projected_focus_revision = ~std::uint64_t{0};
     UiElementHandle projected_focused{};
     std::uint64_t projected_text_selection_revision = 0;

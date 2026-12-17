@@ -507,6 +507,55 @@ int main() {
         assert(ui_element(engine, box).client_rect.offset_width == 0);
         assert(ui_computed_style(engine, box, "display").empty());
     }
+    {
+        // Several writes can reach the display together. A structural edit must visit changed
+        // descendants in other branches and listener-only changes, without reprojecting siblings.
+        Engine source, display;
+        const auto first = ui_create_element(source, "div");
+        const auto leaf = ui_create_element(source, "div");
+        const auto other = ui_create_element(source, "div");
+        const auto quiet = ui_create_element(source, "div");
+        ui_append_child(source, first, leaf);
+        for (auto root : {first, other, quiet})
+            ui_append_to_root(source, root);
+        ui_set_style_property(source, leaf, "width", "37px");
+        apply_document(display, std::move(*snapshot_document(source)), {});
+        UiRmlRuntime runtime(display, canvas_window, 320, 240);
+        update_ui_rml_runtime(runtime, 320, 240);
+        auto records = source.ui_record_revision;
+        const auto publish = [&] {
+            auto delta = snapshot_document(source, std::nullopt, 0, records);
+            records = source.ui_record_revision;
+            apply_document(display, std::move(*delta), {});
+            update_ui_rml_runtime(runtime, 320, 240);
+        };
+        const auto projected = [&](UiElementHandle h) -> const auto& {
+            return runtime.projected_elements.at(h.value);
+        };
+        assert(ui_element(display, leaf).client_rect.offset_width == 37);
+        auto* retained = projected(leaf).element;
+        const auto item = ui_create_element(source, "div");
+        ui_append_child(source, other, item);
+        ui_set_style_property(source, leaf, "width", "47px");
+        publish();
+        assert(projected(item).element && projected(first).branch_changed);
+        assert(!projected(quiet).branch_changed);
+        assert(ui_element(display, leaf).client_rect.offset_width == 47);
+        on_dom_pointer(source, DomEventTarget::node(quiet.value), "pointerdown", 902,
+                       [](const PlatformMouseEvent&) {});
+        ui_append_child(source, other, leaf);
+        publish();
+        assert(projected(quiet).had_pointer_listeners);
+        assert(projected(leaf).element == retained &&
+               retained->GetParentNode() == projected(other).element);
+        // An unknown display mutation mixed with a sparse delivery requires the full walk.
+        ui_element(display, quiet).attributes["title"] = "changed";
+        ++display.ui_revision;
+        ui_remove(source, item);
+        publish();
+        assert(projected(quiet).attributes.at("title") == "changed");
+        assert(!projected(item).element);
+    }
     SDL_DestroyWindow(canvas_window);
     SDL_Quit();
     {

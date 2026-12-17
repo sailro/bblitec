@@ -876,6 +876,9 @@ void apply_document(Engine& engine, DocumentSnapshot snapshot,
         return;
     }
     if (snapshot.slot_count) {
+        // A sparse delivery is one display revision. Source and display clocks differ:
+        // several realm edits may be delivered together, after local input or a full snapshot.
+        ++engine.ui_record_revision;
         engine.ui_elements.resize(*snapshot.slot_count);
         for (std::size_t i = 0; i < snapshot.indices.size(); ++i)
             engine.ui_elements[snapshot.indices[i]] = std::move(snapshot.elements[i]);
@@ -932,6 +935,7 @@ void apply_document(Engine& engine, DocumentSnapshot snapshot,
     for (std::size_t slot = 0; slot < snapshot.listeners.size(); ++slot) {
         const auto index = snapshot.slot_count ? snapshot.indices[slot] : slot;
         auto& target = engine.ui_elements[index];
+        target.record_revision = engine.ui_record_revision;
         const UiElementHandle element{static_cast<std::uint32_t>(index), target.generation};
         if (target.external_gpu_canvas) {
             target.inner_rml =

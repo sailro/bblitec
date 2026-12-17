@@ -524,17 +524,25 @@ void UiRmlRuntime::project_select_selection(Rml::Element& raw, UiElementHandle h
     select->SetSelection(selected);
 }
 
-void UiRmlRuntime::mark_reachable(UiElementHandle handle, std::vector<bool>& reachable) const {
-    if (handle.value >= reachable.size() || handle_at(reachable, handle)) {
-        return;
-    }
+bool UiRmlRuntime::mark_reachable(UiElementHandle handle, std::vector<bool>& reachable,
+                                  bool sparse) {
+    if (handle.value >= reachable.size() || handle_at(reachable, handle))
+        return true;
     handle_at(reachable, handle) = true;
-    for (const UiElementHandle child : handle_at(engine.ui_elements, handle).markup_children) {
-        mark_reachable(child, reachable);
-    }
-    for (const UiElementHandle child : handle_at(engine.ui_elements, handle).children) {
-        mark_reachable(child, reachable);
-    }
+    auto& projected = handle_at(projected_elements, handle);
+    const auto& record = ui_element(engine, handle);
+    // SVG drawing inputs depend on selector matches beyond the SVG subtree.
+    // The Window sends its pointer listener index separately from the changed records.
+    bool dirty = !sparse || !projected.element ||
+                 record.record_revision > projected_record_revision || record.svg_namespace ||
+                 projected.parent != record.parent ||
+                 projected.had_pointer_listeners != has_pointer_listeners(handle, record);
+    for (const UiElementHandle child : record.markup_children)
+        dirty |= mark_reachable(child, reachable, sparse);
+    for (const UiElementHandle child : record.children)
+        dirty |= mark_reachable(child, reachable, sparse);
+    projected.branch_changed = dirty;
+    return dirty;
 }
 
 bool UiRmlRuntime::sync_element(Rml::Element& parent, UiElementHandle handle,
@@ -748,7 +756,7 @@ bool UiRmlRuntime::update_element(UiElementHandle handle, bool force_style_reche
     UiFlagScope projection_scope(projecting);
     ProjectedUiElement& projected = handle_at(projected_elements, handle);
     UiElementRecord& record = ui_element(engine, handle);
-    if (!projected.element)
+    if (!projected.element || (!force_style_recheck && !projected.branch_changed))
         return false;
     Rml::Element& raw = *projected.element;
     if (record.tag == "input" && (dynamic_cast<UiColorInput*>(&raw) != nullptr) !=
@@ -1176,6 +1184,12 @@ void UiRmlRuntime::sync_svg_element(UiElementHandle handle, Rml::Element& raw,
         drawing.svg_drawing = std::make_unique<UiSvgDrawingInputs>(std::move(inputs));
 }
 
+void UiRmlRuntime::record_projected_revisions() {
+    projected_revision = engine.ui_revision;
+    projected_text_revision = engine.ui_text_revision;
+    projected_record_revision = engine.ui_record_revision;
+}
+
 bool UiRmlRuntime::sync_text_updates() {
     auto& cpu = render_interface.cpu;
     const auto fallback = [&](const char* reason, std::uint32_t node = invalid_handle) {
@@ -1233,8 +1247,7 @@ bool UiRmlRuntime::sync_text_updates() {
         mark_intrinsic_ancestors_dirty(updated_handle);
     }
     last_sync_was_full = false;
-    projected_revision = engine.ui_revision;
-    projected_text_revision = engine.ui_text_revision;
+    record_projected_revisions();
     if (cpu.enabled) {
         ++cpu.sample.text_batches;
         cpu.sample.text_nodes += static_cast<std::uint32_t>(updates.size());
@@ -1398,8 +1411,7 @@ bool UiRmlRuntime::sync_inline_updates() {
     }
 
     last_sync_was_full = false;
-    projected_revision = engine.ui_revision;
-    projected_text_revision = engine.ui_text_revision;
+    record_projected_revisions();
     return true;
 }
 
@@ -1411,11 +1423,16 @@ void UiRmlRuntime::sync_tree() {
         projected_elements.at(roots.head.value).element = document_head;
         projected_elements.at(roots.body.value).element = document_body;
     }
+    // Compute branch dirtiness in the reach walk. A stylesheet pass, initial projection,
+    // or untracked mutation still visits every node.
+    const bool sparse =
+        !private_style_rules_dirty && engine.ui_revision != projected_revision &&
+        engine.ui_only_records_changed_since(projected_revision, projected_record_revision);
     std::vector<bool> reachable(engine.ui_elements.size(), false);
     for (const UiElementHandle handle : engine.ui_root_children) {
         if (handle.value < engine.ui_elements.size() &&
             handle_at(engine.ui_elements, handle).attached_to_root) {
-            mark_reachable(handle, reachable);
+            mark_reachable(handle, reachable, sparse);
         }
     }
     // The picker never outlives the projected control which owns its value.
@@ -1608,8 +1625,7 @@ void UiRmlRuntime::sync_tree() {
             event_targets.emplace(element, DomEventTarget::node(index));
     }
     projected_root_children = engine.ui_root_children;
-    projected_revision = engine.ui_revision;
-    projected_text_revision = engine.ui_text_revision;
+    record_projected_revisions();
 }
 
 bool UiRmlRuntime::sync_hover_private_styles(const std::vector<std::uint32_t>& changed_indices) {
