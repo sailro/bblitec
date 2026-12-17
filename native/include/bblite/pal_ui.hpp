@@ -430,6 +430,8 @@ struct UiRenderVertex {
     float v = 0.0f;
 };
 
+inline constexpr std::string_view ui_canvas_prefix = "bbl-canvas://";
+
 struct UiRenderTexture {
     std::uint64_t id = 0;
     std::uint32_t width = 0;

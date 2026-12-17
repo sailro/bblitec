@@ -945,7 +945,7 @@ void apply_document(Engine& engine, DocumentSnapshot snapshot,
         const UiElementHandle element{static_cast<std::uint32_t>(index), target.generation};
         if (target.external_gpu_canvas) {
             target.inner_rml =
-                "<img src=\"bbl-canvas://" + std::to_string(index) +
+                "<img src=\"" + std::string(ui_canvas_prefix) + std::to_string(index) +
                 "\" style=\"width:100%;height:100%;display:block;pointer-events:none;\"/>";
         }
         if (snapshot.listeners[slot].click)

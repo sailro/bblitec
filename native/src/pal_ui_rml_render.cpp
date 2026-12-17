@@ -562,11 +562,6 @@ void UiRenderRecorder::RenderGeometry(Rml::CompiledGeometryHandle handle, Rml::V
         Texture& texture = *reinterpret_cast<Texture*>(texture_handle);
         if (texture.nearest)
             draw_nearest = true;
-#if BBLITE_WORKERS
-        if (texture.external_canvas != invalid_handle &&
-            nearest_external_canvases.contains(texture.external_canvas))
-            draw_nearest = true;
-#endif
         const bool fractional = min_x != std::round(min_x) || min_y != std::round(min_y);
         const UiRenderTexture& sampled =
 #if BBLITE_UI_INLINE_SVG
@@ -669,10 +664,22 @@ static void tint_mask(std::span<Rml::byte> pixels, const std::array<int, 4>& tin
 
 Rml::TextureHandle UiRenderRecorder::LoadTexture(Rml::Vector2i& texture_dimensions,
                                                  const Rml::String& source) {
+#if BBLITE_WORKERS || BBLITE_HAS_IMAGE_DECODER || BBLITE_UI_INLINE_SVG
+    // Sampling prefixes decorate the texture key, including live canvas images.
+    std::string_view key = source;
+    constexpr std::string_view layer_prefix = ui_layer_prefix;
+    const bool transform_layer = key.starts_with(layer_prefix);
+    if (transform_layer)
+        key.remove_prefix(layer_prefix.size());
+    constexpr std::string_view nearest_prefix = ui_nearest_prefix;
+    const auto nearest_pos = key.find(nearest_prefix);
+    const bool nearest_texture = nearest_pos != std::string_view::npos;
+    if (nearest_texture)
+        key.remove_prefix(nearest_pos + nearest_prefix.size());
+#endif
 #if BBLITE_WORKERS
-    constexpr std::string_view prefix = "bbl-canvas://";
-    if (source.starts_with(prefix)) {
-        const auto suffix = std::string_view(source).substr(prefix.size());
+    if (key.starts_with(ui_canvas_prefix)) {
+        const auto suffix = key.substr(ui_canvas_prefix.size());
         std::uint32_t index = 0;
         const auto parsed = std::from_chars(suffix.data(), suffix.data() + suffix.size(), index);
         if (parsed.ec != std::errc{} || parsed.ptr != suffix.data() + suffix.size() ||
@@ -683,24 +690,14 @@ Rml::TextureHandle UiRenderRecorder::LoadTexture(Rml::Vector2i& texture_dimensio
         texture->id = next_texture_id++;
         texture->width = texture->height = 1;
         texture->external_canvas = index;
+        texture->nearest = nearest_texture;
         texture_dimensions = {1, 1};
         return reinterpret_cast<Rml::TextureHandle>(texture.release());
     }
 #endif
 #if BBLITE_HAS_IMAGE_DECODER || BBLITE_UI_INLINE_SVG
     std::optional<std::array<int, 4>> mask_tint;
-    bool nearest_texture = false;
-    Rml::String resolved_source = source;
-    constexpr std::string_view layer_prefix = ui_layer_prefix;
-    const bool transform_layer = resolved_source.starts_with(layer_prefix);
-    if (transform_layer)
-        resolved_source.erase(0, layer_prefix.size());
-    constexpr std::string_view nearest_prefix = ui_nearest_prefix;
-    if (const std::size_t nearest_pos = resolved_source.find(nearest_prefix);
-        nearest_pos != Rml::String::npos) {
-        nearest_texture = true;
-        resolved_source = resolved_source.substr(nearest_pos + nearest_prefix.size());
-    }
+    Rml::String resolved_source(key);
 #if BBLITE_HAS_IMAGE_DECODER
     const auto raster_texture = [&](const std::vector<Rml::byte>& pixels) {
         const auto handle = GenerateTexture(pixels, texture_dimensions);
@@ -1314,19 +1311,6 @@ const UiRenderFrame& record_ui_rml_frame(UiRmlRuntime& runtime, std::uint32_t wi
     if (runtime.render_interface.letterboxed())
         runtime.render_interface.paint_letterbox(runtime.canvas_background());
     runtime.render_interface.occlude_until_painted(runtime.engine_canvas_occluders(width, height));
-#if BBLITE_WORKERS
-    std::unordered_set<std::uint32_t> nearest_canvases;
-    for (std::size_t index = 0;
-         index < runtime.projected_elements.size() && index < runtime.engine.ui_elements.size();
-         ++index) {
-        if (!runtime.engine.ui_elements[index].external_gpu_canvas)
-            continue;
-        if (auto* element = runtime.projected_elements[index].element;
-            element && ui_nearest_image_sampling(*element))
-            nearest_canvases.insert(static_cast<std::uint32_t>(index));
-    }
-    runtime.render_interface.set_nearest_external_canvases(std::move(nearest_canvases));
-#endif
     runtime.canvas_render_ms = 0;
     runtime.context->Render();
     const double canvases_finished = started + runtime.canvas_render_ms;

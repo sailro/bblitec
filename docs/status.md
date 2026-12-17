@@ -309,7 +309,7 @@ include Bullet/Havok solver differences ([contract](fidelity.md#physics-contract
 | 364 | <img src="images/scenes/scene364.png" alt="Scene 364 rendering" width="160"> | pixel‑perfect | pixel‑perfect | glTF Export Negative World Matrix |
 | 365 | <img src="images/scenes/scene365.png" alt="Scene 365 rendering" width="160"> | pixel‑perfect | pixel‑perfect | glTF Export Negative World Matrix (Right-Handed) |
 | 366 | <img src="images/scenes/scene366.png" alt="Scene 366 rendering" width="160"> | 0.000/0.000 | 0.000/0.000 | PBR Soft Transparent Shadows |
-| 367 | <img src="images/scenes/scene367.png" alt="Scene 367 rendering" width="160"> | 0.291/0.291 | 0.291/0.291 | SSAO + TAA; jittered geometry depth/normal, `enableSsaoTaa`, half-resolution pixelated canvas. UI residual; canvas-only: pixel-perfect on both backends. |
+| 367 | <img src="images/scenes/scene367.png" alt="Scene 367 rendering" width="160"> | 0.290/0.290 | 0.290/0.290 | SSAO + TAA; jittered geometry depth/normal, `enableSsaoTaa`, half-resolution pixelated canvas. UI residual; canvas-only: pixel-perfect on both backends. |
 | 368 | <img src="images/scenes/scene368.png" alt="Scene 368 rendering" width="160"> | 0.000/0.000 | 0.000/0.000 | Standard and Node Soft Transparent Shadows |
 | 369 | <img src="images/scenes/scene369.png" alt="Scene 369 rendering" width="160"> | 0.006/0.006 | pixel‑perfect | Screen-Space Reflections |
 | 370 | <img src="images/scenes/scene370.png" alt="Scene 370 rendering" width="160"> | 0.006/0.006 | pixel‑perfect | Screen-Space Reflections (Right-Handed) |

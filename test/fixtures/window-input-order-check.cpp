@@ -691,6 +691,34 @@ int main() {
         assert(ui_computed_style(engine, box, "display").empty());
     }
     {
+        // Pixelated sampling must not turn a live GPU canvas into a file-backed image.
+        Engine source, display;
+        dom_input(display).canvas_background = false;
+        const auto canvas = ui_create_element(source, "canvas");
+        ui_element(source, canvas).external_gpu_canvas = true;
+        ui_set_attribute(source, canvas, "style",
+                         "width:160px;height:120px;display:block;image-rendering:pixelated;");
+        ui_append_to_root(source, canvas);
+        apply_document(display, std::move(*snapshot_document(source)), {});
+        UiRmlRuntime runtime(display, canvas_window, 320, 240);
+        const auto check_sampling = [&](bool nearest) {
+            update_ui_rml_runtime(runtime, 320, 240);
+            const auto& frame = record_ui_rml_frame(runtime, 320, 240);
+            const auto texture =
+                std::find_if(frame.textures.begin(), frame.textures.end(), [&](const auto& entry) {
+                    return entry.external_canvas == canvas.value;
+                });
+            assert(texture != frame.textures.end());
+            assert(std::any_of(frame.draws.begin(), frame.draws.end(), [&](const auto& draw) {
+                return draw.texture_id == texture->id && draw.nearest_sampling == nearest;
+            }));
+        };
+        check_sampling(true);
+        ui_set_style_property(source, canvas, "image-rendering", "auto");
+        apply_document(display, std::move(*snapshot_document(source)), {});
+        check_sampling(false);
+    }
+    {
         // Several writes can reach the display together. A structural edit must visit changed
         // descendants in other branches and listener-only changes, without reprojecting siblings.
         Engine source, display;

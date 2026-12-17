@@ -51,7 +51,7 @@ void UiSystemInterface::JoinPath(Rml::String& translated_path, const Rml::String
     if (ascii_istarts_with(path, "blob:") || ascii_istarts_with(path, "data:") ||
         ascii_istarts_with(path, "http://") || ascii_istarts_with(path, "https://") ||
         ascii_istarts_with(path, "bbl-mask://") || ascii_istarts_with(path, ui_nearest_prefix) ||
-        ascii_istarts_with(path, ui_layer_prefix) || ascii_istarts_with(path, "bbl-canvas://")) {
+        ascii_istarts_with(path, ui_layer_prefix) || ascii_istarts_with(path, ui_canvas_prefix)) {
         translated_path = path;
         return;
     }
