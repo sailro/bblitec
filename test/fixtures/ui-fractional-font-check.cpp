@@ -305,6 +305,13 @@ void check_transform_origin(Rml::Context& layout, Recorder& recorder) {
     layout.Update();
     layout.Render();
     assert(std::abs(recorder.image_center.y - 44.f) < .001f);
+    tile->RemoveProperty("transform");
+    tile->SetProperty("top", "10.375px");
+    parent->SetProperty("transform", "scale(.5)");
+    parent->SetProperty("transform-origin", "0 0");
+    layout.Update();
+    layout.Render();
+    assert(std::abs(recorder.image_center.y - 7.5f) < .001f);
     document->Close();
     layout.Update();
     assert(Rml::ReleaseTexture("tile.png"));

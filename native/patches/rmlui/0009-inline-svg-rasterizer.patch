@@ -1,4 +1,4 @@
-Pass an inline SVG element’s fractional viewport, CSS pixel density and optional rasterizer to its deferred texture callback.
+Pass an inline SVG element’s scale-relative paint origin, fractional viewport, CSS pixel density and optional rasterizer to its deferred texture callback.
 
 diff --git a/Include/RmlUi/SVG/ElementSVG.h b/Include/RmlUi/SVG/ElementSVG.h
 --- a/Include/RmlUi/SVG/ElementSVG.h
@@ -35,6 +35,15 @@ diff --git a/Include/RmlUi/SVG/ElementSVG.h b/Include/RmlUi/SVG/ElementSVG.h
 diff --git a/Source/SVG/ElementSVG.cpp b/Source/SVG/ElementSVG.cpp
 --- a/Source/SVG/ElementSVG.cpp
 +++ b/Source/SVG/ElementSVG.cpp
+@@ -43,7 +43,7 @@ void ElementSVG::OnRender()
+ {
+ 	EnsureSourceLoaded();
+ 	if (handle)
+-		handle->geometry.Render(GetAbsoluteOffset(BoxArea::Content), handle->texture);
++		handle->geometry.Render(ElementUtilities::GetPaintOffset(*this, BoxArea::Content), handle->texture);
+ }
+ 
+ void ElementSVG::OnResize()
 @@ -106,9 +106,12 @@ void ElementSVG::SetInnerRML(const String& content)
  
  void ElementSVG::EnsureSourceLoaded()

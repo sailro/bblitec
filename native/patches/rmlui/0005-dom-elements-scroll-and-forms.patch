@@ -1,6 +1,6 @@
 DOM elements, focused button activation, canceled and detached press cleanup, scroll ranges and inset invalidation, hidden boxes and form controls: fragment roots,
 generated-box ownership, containing block, column layout and relative-selector invalidation, container queries, independent overscroll axes,
-stable scrollbar-gutter, stacking-context isolation, containment clipping and local paint origins, scroll and resize paint retention and separate paint transforms, fractional inset positioning and static-position and shrink-to-fit invalidation,
+stable scrollbar-gutter, stacking-context isolation, containment clipping and scale-relative paint origins, scroll and resize paint retention and separate paint transforms, fractional inset positioning and static-position and shrink-to-fit invalidation,
 clip-path, projected overflow clips and rounded box hit testing, inline style-attribute updates and transitions,
 animation update scheduling, CSS zoom ratio propagation, object-fit and
 pixel-snapped images with CSS sampling, horizontal range layout with Home/End keys, single-line input and textarea
@@ -1989,7 +1989,7 @@ index 42e3ffc56..71d1d13d2 100644
  }
  
 diff --git a/Source/Core/ElementUtilities.cpp b/Source/Core/ElementUtilities.cpp
-index c146399..d325a10 100644
+index c146399..1a1da63 100644
 --- a/Source/Core/ElementUtilities.cpp
 +++ b/Source/Core/ElementUtilities.cpp
 @@ -8,16 +8,21 @@
@@ -2058,7 +2058,7 @@ index c146399..d325a10 100644
  {
  	const auto& computed = element->GetComputedValues();
  	const TextShapingContext text_shaping_context{computed.language(), computed.direction(), computed.font_kerning(), computed.letter_spacing()};
-@@ -115,75 +124,133 @@ int ElementUtilities::GetStringWidth(Element* element, StringView string, Charac
+@@ -115,75 +124,134 @@ int ElementUtilities::GetStringWidth(Element* element, StringView string, Charac
  	return GetFontEngineInterface()->GetStringWidth(font_face_handle, string, text_shaping_context, prior_character);
  }
  
@@ -2120,7 +2120,8 @@ index c146399..d325a10 100644
 +			return position;
 +		const auto* state = parent->GetTransformState();
 +		const bool local_origin = ContainsPaint(parent->GetComputedValues()) || parent->transform_layer ||
-+			(state && state->HasLocalPaintOrigin());
++			(state && (state->HasLocalPaintOrigin() ||
++				(state->HasLocalPaintSize() && parent->paint_layer != Element::PaintLayer::Scaling)));
 +		if (!local_origin)
 +		{
 +			if (parent->paint_layer == Element::PaintLayer::None)
@@ -2243,7 +2244,7 @@ index c146399..d325a10 100644
  		}
  
  		// If this region is meant to clip and we're skipping regions, update the counter.
-@@ -201,6 +268,90 @@ bool ElementUtilities::GetClippingRegion(Element* element, Rectanglei& out_clip_
+@@ -201,6 +269,90 @@ bool ElementUtilities::GetClippingRegion(Element* element, Rectanglei& out_clip_
  		clipping_element = clipping_element->GetOffsetParent();
  	}
  
@@ -2334,7 +2335,7 @@ index c146399..d325a10 100644
  	if (clip_region.Valid())
  	{
  		Math::SnapToPixelGrid(clip_region);
-@@ -364,6 +515,47 @@ bool ElementUtilities::PositionElement(Element* element, Vector2f offset, Positi
+@@ -364,6 +516,47 @@ bool ElementUtilities::PositionElement(Element* element, Vector2f offset, Positi
  	return true;
  }
  
@@ -2382,7 +2383,7 @@ index c146399..d325a10 100644
  bool ElementUtilities::ApplyTransform(Element& element)
  {
  	Context* context = element.GetContext();
-@@ -374,7 +566,7 @@ bool ElementUtilities::ApplyTransform(Element& element)
+@@ -374,7 +567,7 @@ bool ElementUtilities::ApplyTransform(Element& element)
  
  	const Matrix4f* new_transform = nullptr;
  	if (const TransformState* state = element.GetTransformState())

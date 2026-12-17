@@ -157,6 +157,35 @@ static void check_svg_viewport(bbl::Engine& engine, bbl::pal::UiRmlRuntime& runt
     ui_set_attribute(engine, root, "viewBox", "0 0 100 100");
     check(40, 10, 20, 20);
     ui_remove(engine, root);
+
+    // Scaling snaps the ancestor's paint origin independently from the SVG
+    // inside it. The DOM rectangle and screen matrix keep both fractions.
+    const auto host = ui_create_element(engine, "div");
+    ui_set_attribute(engine, host, "style",
+                     "position:absolute;left:8.375px;top:8.375px;width:40px;height:40px;"
+                     "transform-origin:0 0;transform:scale(.5)");
+    const auto tile = ui_create_svg_element(engine, "svg");
+    ui_set_attribute(
+        engine, tile, "style",
+        "position:absolute;display:block;left:4.375px;top:4.375px;width:16px;height:16px;");
+    ui_set_attribute(engine, tile, "viewBox", "0 0 16 16");
+    ui_set_inner_html(engine, tile, "<rect width='16' height='16' fill='#000'/>");
+    ui_append_child(engine, host, tile);
+    ui_append_to_root(engine, host);
+    pal::update_ui_rml_runtime(runtime, 320, 240);
+    runtime.sync_client_rects(true, nullptr);
+    const auto ctm = ui_svg_screen_ctm(engine, tile);
+    assert(ctm && std::abs((*ctm)->e - 10.5625) < .001);
+    const auto& painted = pal::record_ui_rml_frame(runtime, 320, 240);
+    const auto texture = std::ranges::find_if(
+        painted.textures, [](const auto& t) { return t.width == 16 && t.height == 16 && t.rgba; });
+    assert(texture != painted.textures.end());
+    const auto draw = std::ranges::find_if(
+        painted.draws, [&](const auto& item) { return item.texture_id == texture->id; });
+    assert(draw != painted.draws.end());
+    const auto& corner = painted.vertices.at(painted.indices.at(draw->first_index));
+    assert(std::abs(corner.x - 10.f) < .001f && std::abs(corner.y - 10.f) < .001f);
+    ui_remove(engine, host);
 }
 
 int run() {
