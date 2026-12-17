@@ -748,6 +748,38 @@ function runWindowDisplay(t: TestContext, name: string, cpp: string): void {
     });
 }
 
+test("centered flex rules preserve authored display and inherited line boxes", (t) => {
+    const { cpp } = compileIrSource(
+        `const sheet = document.createElement("style");
+sheet.textContent = ".action { display:flex; align-items:center; justify-content:center; height:36px;" +
+    "height:auto; padding:0; border:none; font:700 20px/1.1 Consolas; }" +
+    ".copy { display:grid; gap:4px; } .note { font:400 12px/1 Consolas; }";
+document.body.appendChild(sheet);
+const item = document.createElement("button");
+item.className = "action";
+const copy = document.createElement("span");
+copy.className = "copy";
+const title = document.createElement("span");
+title.textContent = "Title";
+const note = document.createElement("span");
+note.className = "note";
+note.textContent = "Note";
+copy.append(title, note);
+item.appendChild(copy);
+const badge = document.createElement("span");
+badge.style.cssText = "display:inline-flex;height:40px;align-items:center;justify-content:center;";
+badge.textContent = "Label";
+const log = document.createElement("div");
+log.id = "log";
+document.body.append(item, badge, log);
+log.textContent = title.offsetHeight + ":" + note.offsetHeight + ":" + copy.offsetHeight +
+    ":" + item.offsetHeight + ":" + getComputedStyle(badge).display;
+setTimeout(() => globalThis.close(), 0);`,
+        { fileName: "centered-flex.ts" },
+    );
+    runWindowDisplay(t, "window-centered-flex", cpp);
+});
+
 test("summary clicks toggle details on the Window realm before the listener reads its state", (t) => {
     const { cpp } = compileIrSource(
         `let trace = "";

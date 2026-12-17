@@ -1558,32 +1558,6 @@ export class UiStyleLowering {
                 lowered += ";--bbl-absolute-inline:1;";
             }
         }
-        if (
-            /\bdisplay\s*:\s*(?:inline-)?flex\b/i.test(lowered) &&
-            /\balign-items\s*:\s*center\b/i.test(lowered) &&
-            /\bjustify-content\s*:\s*center\b/i.test(lowered) &&
-            !/\bline-height\s*:/i.test(lowered)
-        ) {
-            const height = lowered.match(
-                /(?:^|;)\s*height\s*:\s*([0-9]+(?:\.[0-9]*)?px)/i,
-            )?.[1];
-            if (height) {
-                if (/\bdisplay\s*:\s*inline-flex\b/i.test(lowered)) {
-                    // RmlUi does not synthesize the browser's anonymous flex
-                    // item for direct text. An inline centred badge needs no
-                    // flex distribution beyond that text, so an inline block
-                    // with the equivalent line box preserves its layout.
-                    lowered = lowered.replace(
-                        /\bdisplay\s*:\s*inline-flex\b/gi,
-                        "display:inline-block",
-                    );
-                }
-                // RmlUi does not construct an anonymous flex item for a
-                // direct text node. A centred fixed-height browser button
-                // therefore needs the equivalent line box explicitly.
-                lowered += `;line-height:${height};text-align:center;`;
-            }
-        }
         if (authoredDisplay) lowered += ";--bbl-authored-display:1;";
         const nativeDeclarations: string[] = [];
         UiStyleLowering.forEachUiStyleDeclaration(lowered, (declaration) => {
