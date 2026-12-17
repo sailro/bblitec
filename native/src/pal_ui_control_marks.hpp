@@ -14,6 +14,7 @@
 #include <cmath>
 
 namespace bbl::pal {
+inline constexpr float ui_disclosure_side_em = .66f;
 
 // Retained native controls own their state. These marks supply only the
 // browser-default check and disclosure glyphs that RmlUi does not paint.
@@ -44,7 +45,7 @@ class UiControlMarkDecorator final : public Rml::Decorator {
         const auto& metrics = Rml::GetFontEngineInterface()->GetFontMetrics(face);
         const float baseline =
             (element.GetLineHeight() - metrics.ascent - metrics.descent) * .5f + metrics.ascent;
-        const float side = font_size * .66f, height = side * std::sqrt(3.f) * .5f;
+        const float side = font_size * ui_disclosure_side_em, height = side * std::sqrt(3.f) * .5f;
         const float top = std::floor(baseline - side);
         const int width = static_cast<int>(std::ceil(side)) + 1,
                   rows = static_cast<int>(std::ceil(baseline - top)) + 1;

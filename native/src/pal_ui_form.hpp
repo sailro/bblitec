@@ -2,6 +2,7 @@
 #include <bblite/pal_image_sampling.hpp>
 #include <bblite/pal_system_fonts.hpp>
 #include "pal_file_io.hpp"
+#include "pal_ui_control_marks.hpp"
 #include "pal_ui_control_scheme.hpp"
 #include "pal_ui_coverage.hpp"
 #include "pal_ui_search_cancel.hpp"
@@ -16,6 +17,7 @@
 #include <RmlUi/Core/FontMetrics.h>
 #include <RmlUi/Core/Decorator.h>
 #include <RmlUi/Core/Geometry.h>
+#include <RmlUi/Core/Math.h>
 #include <RmlUi/Core/RenderManager.h>
 #include <ft2build.h>
 #include FT_FREETYPE_H
@@ -43,6 +45,15 @@ public:
 class UiSummaryElement final : public Rml::Element {
     Rml::Element* marker = nullptr;
 
+    void size_marker() {
+        // Chromium resolves the symbol and gap separately. Only the symbol
+        // scales with CSS zoom; the gap uses the unzoomed font size.
+        const auto& style = GetComputedValues();
+        const float side = Rml::Math::ToLayoutUnit(style.font_size() * ui_disclosure_side_em);
+        const float gap = Rml::Math::ToLayoutUnit(style.font_size() / style.zoom() * .4f);
+        marker->SetProperty(Rml::PropertyId::Width, Rml::Property(side + gap, Rml::Unit::PX));
+    }
+
     bool is_primary_summary() const {
         auto* parent = GetParentNode();
         if (!parent || parent->GetTagName() != "details")
@@ -59,6 +70,13 @@ public:
     explicit UiSummaryElement(const Rml::String& tag) : Rml::Element(tag) {}
 
 protected:
+    void OnPropertyChange(const Rml::PropertyIdSet& changed) override {
+        Rml::Element::OnPropertyChange(changed);
+        if (marker && (changed.Contains(Rml::PropertyId::FontSize) ||
+                       changed.Contains(Rml::PropertyId::Zoom)))
+            size_marker();
+    }
+
     void OnUpdate() override {
         Rml::Element::OnUpdate();
         if (is_primary_summary()) {
@@ -68,13 +86,13 @@ protected:
                 if (created) {
                     created->SetPseudoElement(Rml::Element::PseudoElement::Internal);
                     created->SetProperty("display", "inline-block");
-                    created->SetProperty("width", "1.06em");
                     created->SetProperty("height", "0");
                     created->SetProperty("vertical-align", "baseline");
                     created->SetProperty("pointer-events", "none");
                     created->SetProperty("focus", "none");
                     marker = GetNumChildren() > 0 ? InsertBefore(std::move(created), GetChild(0))
                                                   : AppendChild(std::move(created));
+                    size_marker();
                 }
             } else if (GetNumChildren() > 0 && GetChild(0) != marker) {
                 auto owned = RemoveChild(marker);

@@ -196,9 +196,14 @@ int main() try {
                     return child->GetRelativeOffset(Rml::BoxArea::Border).x;
             throw std::runtime_error("Missing summary text child");
         };
-        require(std::abs(summary_text_x(element(summary)) - 12.72f) < 1e-3f, "summary text inset");
-        require(std::abs(summary_text_x(element(padded_summary)) - 20.72f) < 1e-3f,
-                "padded summary text inset");
+        require(summary_text_x(element(summary)) == 12.703125f, "summary text inset");
+        require(summary_text_x(element(padded_summary)) == 20.703125f, "padded summary text inset");
+        for (const auto& [zoom, inset] :
+             {std::pair{"1.25", 14.6875f}, {"0.875", 11.71875f}, {"1", 12.703125f}}) {
+            ui_set_style_property(engine, details, "zoom", zoom);
+            update_ui_rml_runtime(runtime, 640, 480);
+            require(summary_text_x(element(summary)) == inset, "zoomed summary text inset");
+        }
         const float one_line = element(pre_trailing)->GetBox().GetSize(Rml::BoxArea::Content).y;
         const float two_lines = element(pre_two)->GetBox().GetSize(Rml::BoxArea::Content).y;
         const float three_lines = element(pre_blank)->GetBox().GetSize(Rml::BoxArea::Content).y;

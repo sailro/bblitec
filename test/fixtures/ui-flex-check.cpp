@@ -197,7 +197,37 @@ int main() {
         overflow("column", "right", 0, 8);
         ui_set_style_property(engine, lead, "margin-top", "auto");
         overflow("column", "center", -2.5f, 5.5f);
+        // A negative odd layout unit is divided toward zero, also in reverse flow.
+        ui_set_style_property(engine, tight, "height", "10.02px");
+        overflow("column", "center", -2.484375f, 5.515625f);
+        overflow("column-reverse", "center", 5.515625f, -2.484375f);
         ui_remove(engine, tight);
+
+        // Each center discards half a layout unit independently. Combining them
+        // before division would put the leading edge on the next painted pixel.
+        const auto center_parent =
+            make("position:absolute;display:flex;width:100px;justify-content:center;");
+        ui_set_attribute(engine, tight, "style",
+                         "display:flex;flex:none;width:120px;max-width:87.46px;gap:1px;"
+                         "justify-content:center;");
+        ui_append_child(engine, center_parent, tight);
+        ui_append_to_root(engine, center_parent);
+        overflow("row", "center", 36.21875f, 44.21875f);
+        assert(element(tight)->GetBox().GetSize().x == 87.453125f);
+        assert(element(lead)->GetAbsoluteOffset(Rml::BoxArea::Border).x -
+                   element(center_parent)->GetAbsoluteOffset(Rml::BoxArea::Content).x ==
+               42.484375f);
+        overflow("row-reverse", "center", 44.21875f, 36.21875f);
+        // The same layout-unit division applies to a centered grid area in both axes.
+        ui_set_attribute(
+            engine, center_parent, "style",
+            "position:absolute;display:grid;place-items:center;width:100px;height:100px;");
+        ui_set_style_property(engine, tight, "height", "7.02px");
+        update();
+        const auto centered = element(tight)->GetAbsoluteOffset(Rml::BoxArea::Border) -
+                              element(center_parent)->GetAbsoluteOffset(Rml::BoxArea::Content);
+        assert(centered == Rml::Vector2f(6.265625f, 46.484375f));
+        ui_remove(engine, center_parent);
 
         const auto column =
             make("position:fixed;top:10px;right:18px;display:flex;flex-direction:column;"
