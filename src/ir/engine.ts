@@ -3030,26 +3030,23 @@ export function pathMember(
 }
 
 /** The intrinsics creating an element of a tag. */
-const CREATE_ELEMENT: readonly string[] = [
-    "document.createElement",
-    "Document.prototype.createElement",
-];
+const CREATION_TAG_ARGUMENT: ReadonlyMap<string, number> = new Map([
+    ["document.createElement", 0],
+    ["Document.prototype.createElement", 0],
+    ["document.createElementNS", 1],
+    ["Document.prototype.createElementNS", 1],
+]);
 
-/**
- * An element creation (`document.createElement(tag)`): its tag, in lower
- * case, where generation knows it; undefined for another value.
- */
+/** The tag argument of an element creation, in lower case when generation knows it. */
 export function elementCreation(
     expression: IrExpression,
 ): { readonly tag: string | undefined } | undefined {
     const call = unview(expression);
-    if (
-        call.kind !== "call" ||
-        call.callee.kind !== "intrinsic" ||
-        !CREATE_ELEMENT.includes(call.callee.name)
-    )
+    if (call.kind !== "call" || call.callee.kind !== "intrinsic")
         return undefined;
-    const [tag] = call.arguments;
+    const index = CREATION_TAG_ARGUMENT.get(call.callee.name);
+    if (index === undefined) return undefined;
+    const tag = call.arguments[index];
     const known = tag && !tag.spread ? generationValue(tag.value) : undefined;
     return { tag: typeof known === "string" ? known.toLowerCase() : undefined };
 }

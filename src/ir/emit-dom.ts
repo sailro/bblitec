@@ -1,6 +1,7 @@
 import ts from "typescript";
 import { validateFileAccept } from "../compiler/browser-file.js";
 import {
+    isUiChildCollection,
     UI_DISABLED_TAGS,
     UI_FORM_VALUE_TAGS,
     UI_IDL_ATTRIBUTES,
@@ -64,6 +65,7 @@ import {
     holdsOnly,
     isNullable,
     presentMembers,
+    stringLiteralValues,
 } from "../compiler/type-facts.js";
 import { isUiElementHandleType } from "../compiler/data-types/dom-handles.js";
 import { elementInterfaceTag } from "../compiler/dom-targets.js";
@@ -264,6 +266,16 @@ function elementTypeTags(type: ts.Type): ReadonlySet<string> | undefined {
     return tags.length > 0 && tags.every((tag) => tag !== undefined)
         ? new Set(tags)
         : undefined;
+}
+
+/** The child collection names an indexed DOM read may select. */
+export function childCollectionKeys(
+    type: ts.Type,
+): readonly string[] | undefined {
+    const keys = stringLiteralValues(type);
+    if (!keys) return undefined;
+    const names = [...keys];
+    return names.every(isUiChildCollection) ? names : undefined;
 }
 
 /** The one tag an element type names (`elementTypeTags`); undefined otherwise. */
@@ -502,9 +514,9 @@ export function uiElementRead(
             cpp: `bbl::ui_child_count(${engine}, ${object.cpp}, true)`,
             primitive: "number",
         };
-    if (name === "children")
+    if (isUiChildCollection(name))
         return {
-            cpp: `bbl::ir::engine_array(bbl::ui_element_children(${engine}, ${object.cpp}))`,
+            cpp: `bbl::ir::engine_array(bbl::ui_element_children(${engine}, ${object.cpp}, ${name === "children"}))`,
             value: true,
         };
     if (name === "scrollTop" || name === "scrollLeft")

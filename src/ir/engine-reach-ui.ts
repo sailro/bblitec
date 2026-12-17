@@ -34,9 +34,14 @@ import { holdsOnly } from "../compiler/type-facts.js";
 import {
     createsFormControls,
     parseAuthoredMarkup,
+    svgCreationFeatures,
+    SVG_NAMESPACE,
     type UiAuthoredMarkupNode,
 } from "../compiler/ui-authored-markup.js";
-import { WINDOW_DOCUMENT_ENGINE_CPP } from "../compiler/ui-operations.js";
+import {
+    isUiChildCollection,
+    WINDOW_DOCUMENT_ENGINE_CPP,
+} from "../compiler/ui-operations.js";
 import {
     lowerUiStaticMarkup,
     uiMarkupChunks,
@@ -59,10 +64,14 @@ import {
     type EngineOperation,
     type SpelledField,
 } from "../engine-operations.js";
-import { parseHtmlFragments } from "../host-page-parser.js";
+import {
+    parseHtmlFragments,
+    parseHtmlFragment,
+    type HtmlFragmentNode,
+} from "../host-page-parser.js";
 import { loweredLibraryUrlSources } from "../lowered-library-operations.js";
 import { uiSelectorId } from "../ui-selector.js";
-import { domViewOf, elementTypeTag } from "./emit-dom.js";
+import { childCollectionKeys, domViewOf, elementTypeTag } from "./emit-dom.js";
 import {
     functionCppName,
     STORE_SPELLING_KIND,
@@ -459,11 +468,13 @@ function reachInnerMarkup(
     program: IrProgram,
     {
         checker,
+        elementTag,
         storeSpellings,
         lowering,
         location,
     }: {
         readonly checker: ts.TypeChecker;
+        readonly elementTag: (object: IrExpression) => string | undefined;
         readonly storeSpellings: PathSpellings<IrExpression, StoreSpelling>;
         readonly lowering: (
             store: IrExpression,
@@ -572,11 +583,25 @@ function reachInnerMarkup(
             ] as const;
         }),
     );
+    // Parse SVG fragments in their receiver's namespace. In an HTML template,
+    // a bare <image> would become an HTML <img> and lose its SVG semantics.
+    const svgStores = new Set(
+        stores.filter((store) => {
+            return (
+                store.target.kind === "property" &&
+                elementTag(store.target.object) === "svg"
+            );
+        }),
+    );
+    const fragment = (store: (typeof stores)[number], html: string) =>
+        svgStores.has(store) ? "<svg>" + html + "</svg>" : html;
     // One browser session parses every known markup.
     parseHtmlFragments([
-        ...[...markups.values()].flatMap((each) => each ?? []),
+        ...[...markups].flatMap(([store, each]) =>
+            (each ?? []).map((html) => fragment(store, html)),
+        ),
         ...[...adjacentMarkups.values()].flatMap((each) => each ?? []),
-        ...[...flats.values()].map((flat) => flat.source),
+        ...[...flats].map(([store, flat]) => fragment(store, flat.source)),
     ]);
     const ownerOf = (object: IrExpression): IrLocal | undefined => {
         const read = unview(object);
@@ -586,7 +611,7 @@ function reachInnerMarkup(
             ? read.local
             : undefined;
     };
-    // The owners whose markup creates form controls: retained elements,
+    // The owners whose markup creates retained elements,
     // which a run-time query walks.
     const authored = new Set<IrLocal>();
     // The elements whose markup is lowered, not retained.
@@ -611,11 +636,24 @@ function reachInnerMarkup(
         const owner = ownerOf(store.target.object);
         if (owner) directInnerHtmlOwners.add(owner);
     }
+    // A child collection needs the actual nodes, including text, not the
+    // renderer-only markup used for unobserved static content.
+    const collectionOwners = new Set<IrLocal>();
     let needsRetainedTree = false;
     if (location.realm) {
         for (const fn of program.functions) {
             if (needsRetainedTree) break;
             walkFunction(fn, (expression) => {
+                if (
+                    (expression.kind === "property" &&
+                        isUiChildCollection(expression.name)) ||
+                    (expression.kind === "element" &&
+                        childCollectionKeys(expression.index.type))
+                ) {
+                    const owner = ownerOf(expression.object);
+                    if (owner && directInnerHtmlOwners.has(owner))
+                        collectionOwners.add(owner);
+                }
                 if (
                     needsRetainedTree ||
                     expression.kind !== "call" ||
@@ -633,15 +671,40 @@ function reachInnerMarkup(
     }
     const reachRuntimeInnerHtmlFeatures = (
         store: IrExpression & { kind: "assign" },
+        svg: boolean,
     ): void => {
-        if (store.target.kind !== "property") return;
         const ctx = lowering(store, 0);
-        const receiverTag =
-            createdElementTag(store.target.object) ??
-            elementTypeTag(
-                checker.getNonNullableType(store.target.object.type),
-            );
-        let hasSvg = receiverTag === "svg";
+        const visit = (nodes: readonly HtmlFragmentNode[]): void => {
+            for (const node of nodes) {
+                if (!node.tag) continue;
+                if (node.namespace === SVG_NAMESPACE) {
+                    for (const feature of svgCreationFeatures(node.tag))
+                        ctx.reachFeature(feature);
+                    const href =
+                        node.tag === "image"
+                            ? node.attributes?.href
+                            : undefined;
+                    if (
+                        href &&
+                        !href.startsWith("data:") &&
+                        uiMarkupChunks(href).every(
+                            (chunk) => typeof chunk === "string",
+                        )
+                    )
+                        ctx.registerImageSource(href);
+                }
+                if (node.children) visit(node.children);
+            }
+        };
+        const sources = markups.get(store);
+        if (sources) {
+            for (const source of sources)
+                visit(parseHtmlFragment(fragment(store, source)));
+            return;
+        }
+        const flat = flats.get(store);
+        if (flat) visit(parseHtmlFragment(fragment(store, flat.source)));
+        let hasSvg = svg;
         let hasSvgImage = false;
         const scanText = (text: string): void => {
             if (
@@ -659,7 +722,6 @@ function reachInnerMarkup(
                 for (const s of expr.strings) scanText(s);
             }
         }).expression(store.value);
-        for (const html of markups.get(store) ?? []) scanText(html);
         if (hasSvg) ctx.reachFeature("ui:inline-svg");
         if (hasSvgImage) ctx.reachFeature("ui:svg-image");
     };
@@ -682,8 +744,9 @@ function reachInnerMarkup(
                     });
                     return;
                 }
+                const svg = svgStores.has(store);
                 const spellRuntime = () => {
-                    reachRuntimeInnerHtmlFeatures(store);
+                    reachRuntimeInnerHtmlFeatures(store, svg);
                     storeSpellings.set(store, {
                         kind: STORE_SPELLING_KIND.runtimeInnerHtml,
                     });
@@ -691,6 +754,8 @@ function reachInnerMarkup(
                 };
                 if (
                     needsRetainedTree ||
+                    svg ||
+                    (owner && collectionOwners.has(owner)) ||
                     (location.realm && !flat && knownMarkup === undefined)
                 ) {
                     spellRuntime();
@@ -1513,10 +1578,13 @@ export function reachUiPostPasses(state: ReachState): {
     // creates one (`buildFieldElementTags`), which its text's stores name.
     const fieldTags = buildFieldElementTags(state.program);
     const heldCreations = new Set<IrExpression>();
-    /** The tag of the element a field read holds (`buildFieldElementTags`). */
-    const heldFieldTag = (object: IrExpression): string | undefined => {
+    const elementTag = (object: IrExpression): string | undefined => {
         const read = unview(object);
-        return read.kind === "property" ? fieldTags.get(read.name) : undefined;
+        return (
+            createdElementTag(read) ??
+            (read.kind === "property" ? fieldTags.get(read.name) : undefined) ??
+            elementTypeTag(state.checker.getNonNullableType(object.type))
+        );
     };
     for (const fn of state.program.functions)
         walkFunction(
@@ -1780,13 +1848,7 @@ export function reachUiPostPasses(state: ReachState): {
                     if (
                         (expression.target.name !== "textContent" &&
                             expression.target.name !== "innerText") ||
-                        (createdElementTag(expression.target.object) ??
-                            heldFieldTag(expression.target.object) ??
-                            elementTypeTag(
-                                state.checker.getNonNullableType(
-                                    expression.target.object.type,
-                                ),
-                            )) !== "style"
+                        elementTag(expression.target.object) !== "style"
                     )
                         return;
                     const sheet =
@@ -1915,6 +1977,7 @@ export function reachUiPostPasses(state: ReachState): {
             }
         });
     reachInnerMarkup(state.program, {
+        elementTag,
         checker: state.checker,
         storeSpellings: state.storeSpellings,
         location: {

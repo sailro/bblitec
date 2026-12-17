@@ -13,7 +13,11 @@ import {
     materialRecordProperties,
     materialSourceStoreCpp,
 } from "./assignments.js";
-import { UI_REFLECTED_ATTRIBUTES, uiInputModeCpp } from "./ui-operations.js";
+import {
+    UI_CHILD_COLLECTIONS,
+    UI_REFLECTED_ATTRIBUTES,
+    uiInputModeCpp,
+} from "./ui-operations.js";
 
 /** The generated C++20 detail header carrying dynamic property dispatchers. */
 export const ENGINE_PROPERTY_DISPATCH_PATH =
@@ -730,18 +734,11 @@ const UI_ELEMENT_PROPERTIES: readonly DynamicPropertyEntry[] = [
         has: "always",
     },
     {
-        keys: ["children", "childNodes"],
+        keys: UI_CHILD_COLLECTIONS,
         getBody: [
-            'const bool elements_only = (key == "children");',
-            "Array<Value> out;",
-            "if (const auto* rec = handle_find(ui_engine.ui_elements, ui)) {",
-            "    for (const UiElementHandle child : rec->children) {",
-            "        if (const auto* child_rec = handle_find(ui_engine.ui_elements, child);",
-            '            child_rec && (!elements_only || child_rec->tag != "#text"))',
-            "            out.push_back(box_engine(child));",
-            "    }",
-            "}",
-            "return Value(std::move(out));",
+            "if (!handle_find(ui_engine.ui_elements, ui))",
+            "    return Value(Array<Value>{});",
+            'return engine_array(ui_element_children(ui_engine, ui, key == "children"));',
         ],
         has: "always",
     },

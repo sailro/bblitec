@@ -239,7 +239,7 @@ import {
     STORED_ENGINE_CPP,
     STORED_ENGINE_HANDLE_CPP,
 } from "./engine-dispatch.js";
-import { domViewOf } from "./emit-dom.js";
+import { childCollectionKeys, domViewOf } from "./emit-dom.js";
 import {
     nativeUiStyleProperty,
     uiGetStylePropertyCpp,
@@ -3743,12 +3743,14 @@ class ProgramEmitter {
         expression: IrExpression & { kind: "element" },
         scope: Scope,
     ): Spelled | undefined {
-        if (
-            !this.engineTypeOf(expression.object) ||
-            this.expressionHasEffects(expression.object)
-        )
+        const handle = this.engineTypeOf(expression.object);
+        if (!handle || this.expressionHasEffects(expression.object))
             return undefined;
-        const names = possibleValues(expression.index);
+        let names = possibleValues(expression.index);
+        // An indexed list can supply a bounded collection key without a single
+        // known index. Test the actual key, including a missing array entry.
+        if (!names && handle === "ui-element")
+            names = childCollectionKeys(expression.index.type);
         if (
             !names ||
             names.length === 0 ||

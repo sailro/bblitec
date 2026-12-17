@@ -375,12 +375,15 @@ double ui_child_count(Engine& engine, UiElementHandle node, bool elements_only) 
     }));
 }
 
-js::Array<UiElementHandle> ui_element_children(Engine& engine, UiElementHandle node) {
+js::Array<UiElementHandle> ui_element_children(Engine& engine, UiElementHandle node,
+                                               bool elements_only) {
     js::Array<UiElementHandle> elements;
     if (ui_element(engine, node).tag == "#text")
         return elements;
+    if (!elements_only)
+        static_cast<void>(ui_first_child_node(engine, node));
     for (const UiElementHandle child : ui_traversable(engine, node).children)
-        if (ui_element(engine, child).tag != "#text")
+        if (!elements_only || ui_element(engine, child).tag != "#text")
             elements.push_back(child);
     return elements;
 }

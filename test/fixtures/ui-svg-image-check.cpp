@@ -3,33 +3,12 @@
 #undef main
 #include "pal_ui_rml.cpp"
 #include <cassert>
-#include <fstream>
-#include <iterator>
+#include "ui-headless-fixture.hpp"
+#include "webgpu-subset/fixture-files.hpp"
 
 namespace bbl {
 std::string asset_path(const std::string& path) { return "artifacts/ui-svg-image/" + path; }
 } // namespace bbl
-namespace bbl::pal {
-std::vector<std::uint8_t> read_binary_file(const std::string& path) {
-    std::ifstream file(path, std::ios::binary);
-    if (!file)
-        throw std::runtime_error("Missing fixture asset " + path);
-    return {std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
-}
-std::string environment_variable(const char*) { return {}; }
-double performance_milliseconds() { return 0; }
-Engine& window_document_engine() {
-    static Engine engine;
-    return engine;
-}
-int run_window_application(WorkerEntry initialize, EngineOptions) {
-    const js::RealmScope scope;
-    EventLoop loop;
-    WorkerRealm realm(loop);
-    loop.run([&] { initialize(realm); });
-    return 0;
-}
-} // namespace bbl::pal
 
 namespace {
 void check(bool condition, const char* message) {

@@ -120,8 +120,9 @@ enum class UiTreeRead {
     NextNode
 };
 double ui_child_count(Engine& engine, UiElementHandle node, bool elements_only);
-/** `element.children` now: its element children in order, a fresh array. */
-js::Array<UiElementHandle> ui_element_children(Engine& engine, UiElementHandle node);
+/** The current children in order; childNodes also materializes the text nodes. */
+js::Array<UiElementHandle> ui_element_children(Engine& engine, UiElementHandle node,
+                                               bool elements_only = true);
 js::Nullable<UiElementHandle> ui_tree_element(Engine& engine, UiElementHandle node,
                                               UiTreeRead read);
 std::string ui_text_content(Engine& engine, UiElementHandle node);

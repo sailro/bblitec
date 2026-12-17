@@ -5,6 +5,16 @@ import { stringLiteral } from "../cpp-literals.js";
  * created element's tag follows and the native call each DOM operation is.
  */
 
+/** The DOM child collections, as a snapshot in tree order. */
+export const UI_CHILD_COLLECTIONS: readonly string[] = [
+    "children",
+    "childNodes",
+];
+
+export function isUiChildCollection(name: string): boolean {
+    return UI_CHILD_COLLECTIONS.includes(name);
+}
+
 /** Tags the retained projection creates for itself, which a program may not. */
 const UI_IMPLEMENTATION_TAGS: ReadonlySet<string> = new Set([
     "bbl-grid-children",

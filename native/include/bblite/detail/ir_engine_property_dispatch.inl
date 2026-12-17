@@ -638,16 +638,9 @@ ui_element_get(Engine& engine, UiElementHandle ui, std::string_view key) {
         return parent.value != invalid_handle ? box_engine(parent) : Value(Null{});
     }
     if (key == "children" || key == "childNodes") {
-        const bool elements_only = (key == "children");
-        Array<Value> out;
-        if (const auto* rec = handle_find(ui_engine.ui_elements, ui)) {
-            for (const UiElementHandle child : rec->children) {
-                if (const auto* child_rec = handle_find(ui_engine.ui_elements, child);
-                    child_rec && (!elements_only || child_rec->tag != "#text"))
-                    out.push_back(box_engine(child));
-            }
-        }
-        return Value(std::move(out));
+        if (!handle_find(ui_engine.ui_elements, ui))
+            return Value(Array<Value>{});
+        return engine_array(ui_element_children(ui_engine, ui, key == "children"));
     }
     if (key == "firstChild" || key == "lastChild" || key == "firstElementChild" || key == "lastElementChild") {
         const bool elements_only = (key == "firstElementChild" || key == "lastElementChild");

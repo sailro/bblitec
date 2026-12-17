@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import test, { type TestContext } from "node:test";
+import { PNG } from "pngjs";
 import { reachedImageCodecs } from "../src/image-codecs.js";
 import { compileIrSource, IrRefusals } from "../src/ir/compile.js";
 import { eventRecordCpp } from "../src/ir/event-records.js";
@@ -258,6 +259,80 @@ row.insertAdjacentElement("afterend", deep);`,
         flags: HEADLESS_REALM_FLAGS,
     });
     runRmlUiFixture(t, "ui-clone-node");
+});
+
+test("SVG fragments retain child nodes and package every image alternative", (t) => {
+    const dir = resolve("artifacts/ui-svg-image");
+    mkdirSync(join(dir, "assets"), { recursive: true });
+    for (const [name, color] of [
+        ["red", 0xff0000ff],
+        ["green", 0x00ff00ff],
+        ["sand", 0xdfbe61ff],
+        ["leaf", 0x00ff00ff],
+    ] as const) {
+        const image = new PNG({ width: 2, height: 2 });
+        for (let i = 0; i < 4; i++) image.data.writeUInt32BE(color, i * 4);
+        writeFileSync(
+            join(dir, "assets", name + ".png"),
+            PNG.sync.write(image),
+        );
+    }
+    const { cpp, manifest } = compileIrSource(
+        `const host = document.createElement('div');
+host.style.cssText='position:absolute;left:0;top:0;width:40px;height:40px';
+host.innerHTML='<svg viewBox="0 0 40 40" width="40" height="40">' +
+    '<image href="assets/red.png" x="10" y="5" width="20" height="10" preserveAspectRatio="none"/>' +
+    '<image href="assets/green.png" x="10" y="20" width="20" height="10"/>' +
+    '<rect x="0" y="32" width="5" height="5" fill="#0000ff"/></svg>';
+document.body.appendChild(host);
+const retained = document.createElement("div");
+retained.style.cssText="position:absolute;left:100px;top:0;width:40px;height:40px";
+const icon: Element = document.createElementNS("http://www.w3.org/2000/svg","svg");
+icon.setAttribute("viewBox", "0 0 40 40");
+icon.setAttribute("width", "40");
+icon.setAttribute("height", "40");
+icon.setAttribute("stroke", "#0000ff");
+icon.setAttribute("stroke-width", "4");
+const source = performance.now() < 0 ? "assets/sand.png" : "assets/leaf.png";
+icon.innerHTML = \`<image href="\${source}" x="10" y="5" width="20" height="10" preserveAspectRatio="none"/>\` +
+    '<line x1="0" y1="34" x2="40" y2="34"/>';
+retained.appendChild(icon);
+document.body.appendChild(retained);
+if (icon.childNodes.length !== 2 || (icon.lastChild as Element).getAttribute("y2") !== "34") throw new Error("children");
+const list = document.createElement("div");
+list.innerHTML = "before<span>inside</span>";
+if (list.childNodes.length !== 2 || list.children.length !== 1 ||
+    list.childNodes[1] !== list.children[0]) throw new Error("markup collections");
+const other = document.createElement("div");
+other.innerHTML = "before<span>inside</span>";
+const choice = performance.now() < 0 ? "children" : "childNodes";
+if (other[choice].length !== 2) throw new Error("computed collection");
+list.textContent = "prefix";
+if (list.childNodes.length !== 1 || list.children.length !== 0) throw new Error("text node");
+const tail = document.createElement("span");
+list.appendChild(tail);
+const keys: ("children" | "childNodes")[] = ["children", "childNodes"];
+for (let i = 0; i < keys.length; i++) {
+    const snapshot = list[keys[i]];
+    if (snapshot.length !== i + 1 || snapshot[i] !== tail) throw new Error("child collections");
+}
+globalThis.close();`,
+        { fileName: join(dir, "entry.ts") },
+    );
+    assert.ok(manifest.features.includes("ui:svg-image"));
+    assert.deepEqual(manifest.assets.map((asset) => asset.output).sort(), [
+        "assets/green.png",
+        "assets/leaf.png",
+        "assets/red.png",
+        "assets/sand.png",
+    ]);
+    assert.match(cpp, /ui_set_inner_html\(/);
+    runWindowUi(t, "ui-svg-image", cpp, {
+        BBLITE_HAS_DOM_INPUT: 1,
+        BBLITE_OFFSCREEN_SURFACES: 1,
+        BBLITE_UI_INLINE_SVG: 1,
+        BBLITE_UI_SVG_IMAGES: 1,
+    });
 });
 
 test("retained markup preserves query identity and isolates replacement listeners", (t) => {
