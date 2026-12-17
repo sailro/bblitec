@@ -231,6 +231,8 @@ int main() {
                            auto& loop = EventLoop::current();
                            std::this_thread::sleep_for(std::chrono::milliseconds(2));
                            entry_time = loop.now();
+                           // An engine in another realm does not own this Window's clock.
+                           assert(!loop.awaiting_engine_clock());
                            loop.set_timeout([&loop] { timer_time = loop.now(); }, 25);
                            request_frame(realm);
                        },

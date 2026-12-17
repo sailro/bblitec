@@ -119,9 +119,10 @@ buffer; SDL delays draw encoding until final writes exist. Resize recreates targ
   one document input dispatch sample CSS animations at the same time. While a callback holds an unfinished layout,
   new canvas frames use the last completed UI at the same size. Interactive presentation skips unchanged frames;
   exposure, resize, capture and failed submissions still require a presentation. Retries do not create repaint ticks.
-- Fixed capture clock (`BBLITE_FRAME_DELTA_MS`): an engine realm's clock holds at zero until the engine's first
-  rendered frame; animation frames, timers and `performance.now()` read it. Each repaint presents only its completed
-  animation frame, after the Window updated the document and its CSS animations at that frame's time. A frame waits
+- Fixed capture clock (`BBLITE_FRAME_DELTA_MS`): a Window preparing its own engine reads `performance.now()` at zero
+  while timers and animation frames run on wall time. At startup the engine realm holds all three at zero until
+  its first rendered frame. Each repaint presents only its completed animation frame, after the Window updated the
+  document and its CSS animations at that frame's time. A frame waits
   for that update only when it changed the document or RmlUi's next update (animations, transitions, caret blink,
   scrolling, animated gradient text) is due by then. Realms without a capture clock use wall time for timers and
   `performance.now()`. Wall-clock intervals retain their original cadence and coalesce missed ticks.

@@ -728,7 +728,11 @@ function engineProgram(
                     return `void initialize([[maybe_unused]] bbl::pal::WorkerRealm& realm) {\n${entry}\n}\n`;
                 return lowered.facts.realm
                     ? windowApplicationMainCpp({
-                          body: realmBody(lowered.reach.hostUi, entry),
+                          body: realmBody(
+                              lowered.reach.hostUi,
+                              entry,
+                              lowered.facts.engineLocal !== undefined,
+                          ),
                           waitForCanvasReady: lowered.facts.canvasReadyGate,
                           windowOptions: engineOptionsCpp(
                               stringLiteral(window.title),
@@ -771,8 +775,14 @@ ${entry}
  * page's, and its primary canvas under each id the program looks it up
  * by), the document brought up to date, then the entry.
  */
-function realmBody(document: readonly string[], entry: string): string {
+function realmBody(
+    document: readonly string[],
+    entry: string,
+    hasEngine: boolean,
+): string {
     return [
+        // The renderer feature belongs to the whole binary, including worker modules.
+        ...(hasEngine ? ["        realm.loop().await_engine_clock();"] : []),
         "        static_cast<void>(bbl::ir::install_engine_object_reads(bbl::pal::window_document_engine()));",
         ...document.map((line) => `        ${line}`),
         ...(document.length > 0

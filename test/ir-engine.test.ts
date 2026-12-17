@@ -3450,6 +3450,7 @@ main().catch(console.error);
         cpp,
         [
             "bbl::pal::window_defer_capture_until_canvas_ready();",
+            "realm.loop().await_engine_clock();",
             'static_cast<void>(bbl::ui_primary_canvas(bbl::pal::window_document_engine(), "renderCanvas"));',
             "bbl::pal::update_window_document();",
             "bbl::ir::start_entry(&bbl_program::entry);",
@@ -18021,6 +18022,7 @@ main().catch(console.error);
             /#include <bblite\/ir_worker\.hpp>/,
         ])
             assert.match(application, pattern);
+        assert.doesNotMatch(application, /await_engine_clock/);
         // A transferred canvas has no local constructor to pull in the setter's header.
         assert.doesNotMatch(application, /#include <bblite\/ir_canvas\.hpp>/);
         assert.match(module[1], /bbl::ir::set_offscreen_dimension\(/);

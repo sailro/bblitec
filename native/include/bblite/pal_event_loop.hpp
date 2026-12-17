@@ -207,6 +207,14 @@ public:
         if (fixed_clock_ == FixedClock::held)
             fixed_clock_ = FixedClock::stepping;
     }
+    /** A capture Window reads performance.now() at the engine epoch during setup.
+     * Timers and RAF still run on wall time until the engine selects its clock. */
+    void await_engine_clock() {
+        require_owner();
+        if (!fixed_frame_delta_)
+            fixed_clock_ = FixedClock::awaiting_engine;
+    }
+    bool awaiting_engine_clock() const { return fixed_clock_ == FixedClock::awaiting_engine; }
     /** The fixed clock's time; none while the realm runs on the wall clock. */
     std::optional<double> fixed_animation_time() const {
         return fixed_frame_delta_ ? std::optional<double>(fixed_frame_time_) : std::nullopt;
@@ -982,10 +990,11 @@ private:
     double fixed_frame_time_ = 0;
     std::uint64_t fixed_frame_index_ = 0;
     /**
-     * A fixed clock is held at zero until released, keeps its first
-     * animation frame at zero, then steps once per animation frame.
+     * Before the engine selects a delta, awaiting_engine only identifies the
+     * realm whose performance clock can use the capture epoch. Once selected,
+     * the clock stays at zero while held or through its first frame, then steps.
      */
-    enum class FixedClock { held, first_frame, stepping };
+    enum class FixedClock { awaiting_engine, held, first_frame, stepping };
     FixedClock fixed_clock_ = FixedClock::first_frame;
     Task rendering_update_;
     std::deque<Task> microtasks_;

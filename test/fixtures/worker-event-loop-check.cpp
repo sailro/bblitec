@@ -200,10 +200,16 @@ void held_fixed_animation_clock() {
         loop.request_animation_frame(frame);
     };
     loop.post([&] {
+        require(!loop.awaiting_engine_clock(), "An ordinary worker must retain wall time");
+        loop.await_engine_clock();
+        require(loop.awaiting_engine_clock() && !loop.fixed_animation_time(),
+                "Setup must hold only the performance epoch");
         loop.use_fixed_animation_time(10, /*held=*/true);
         loop.set_timeout([&] { order.push_back(stamp("timeout", loop.now())); }, 10);
-        loop.on_rendering_update(
-            [&] { order.push_back(stamp("render", loop.fixed_animation_time().value_or(-1))); });
+        loop.on_rendering_update([&] {
+            require(!loop.awaiting_engine_clock(), "Engine startup did not select the frame clock");
+            order.push_back(stamp("render", loop.fixed_animation_time().value_or(-1)));
+        });
         loop.request_animation_frame(frame);
     });
     while (loop.poll()) {

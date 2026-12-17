@@ -418,10 +418,10 @@ double performance_origin_milliseconds() {
 double performance_milliseconds() {
     require_runtime_execution("a clock read");
 #if BBLITE_WORKERS
-    // A capture clock belongs to its rendering realm. Other workers still
-    // service wall-clock timers and never step the thread-local frame clock.
+    // A Window preparing its own engine shares the capture epoch before
+    // startEngine selects the frame clock. Other realms still use wall time.
     const auto* loop = EventLoop::current_if_any();
-    if (loop) {
+    if (loop && !loop->awaiting_engine_clock()) {
         if (const auto time = loop->fixed_animation_time())
             return *time;
     } else
