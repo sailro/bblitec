@@ -7,7 +7,7 @@ before implementing: a source refusal does not mean RmlUi lacks the feature.
 
 ## Host pages
 
-- TypeScript owns live controls; HTML describes static chrome.
+- TypeScript owns live controls; HTML describes static chrome. A root `lang` initializes a reached document without activating UI on its own.
 - Chromium parses `page.html`: markup, attributes, and `<style>` sheets form the host, and its single module script names the entry. `/` serves the public directory then the site root as Vite does ([CLI flags](development.md#core-workflow)).
 - Page URLs (markup, sheets, `img` `src`, script/module `src`) resolve against the page regardless of query or fragment. Unserved document URLs under the entry directory package as module assets at the public root; others are deployment assets.
 - `<select>` holds only options (inter-option whitespace drops; other text refuses). Collapsible whitespace follows CSS (none between blocks/flex/grid items, one space between inline boxes, none ending a line; trailing `pre-wrap` spaces hang).

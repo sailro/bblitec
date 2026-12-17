@@ -2019,7 +2019,8 @@ export function reachUiPostPasses(state: ReachState): {
      */
     const page = state.options.hostPage;
     const hostPage = (): { lines: string[]; surface: boolean } => {
-        if (page?.hostUi && !state.facts.realm && !state.facts.engine)
+        const requiresDocument = page?.hostUi && !page.hostUi.languageOnly;
+        if (requiresDocument && !state.facts.realm && !state.facts.engine)
             refuse(
                 state.sourceFile,
                 "A host page's markup in a program without an engine or a document realm is not lowered by the IR pipeline yet.",
@@ -2029,7 +2030,7 @@ export function reachUiPostPasses(state: ReachState): {
         const engine = state.facts.realm
             ? WINDOW_DOCUMENT_ENGINE_CPP
             : STORED_ENGINE_CPP;
-        if (page?.hostUi) reachFeature(state, "ui:rml", state.sourceFile);
+        if (requiresDocument) reachFeature(state, "ui:rml", state.sourceFile);
         // A presentation host presents its primary canvas.
         if (state.facts.presentationHost)
             for (const feature of [

@@ -57,6 +57,8 @@ export function* nativeHostUiElements(
  * the markup of the HTML page that loads it.
  */
 export interface NativeHostUi {
+    /** The root language alone does not require a document to be created. */
+    languageOnly?: true;
     /** A viewport meta's `viewport-fit=cover`: the layout spans the window's unsafe edges. */
     viewportFitCover?: true;
     /** A page's `<html>` and `<body>` attributes. */

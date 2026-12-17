@@ -994,7 +994,12 @@ function reachOnce(
             builder.programId = variants[0]?.programId ?? 0;
         }
     }
-    const hostUiLines = [...hostPageMarkup.lines];
+    // Intrinsic calls can reach the document after the host markup pass.
+    const hostUiLines =
+        state.options.hostPage?.hostUi?.languageOnly &&
+        !state.features.has("ui:rml")
+            ? []
+            : [...hostPageMarkup.lines];
     if (
         state.facts.realm &&
         state.options.mirrorPublicDir &&

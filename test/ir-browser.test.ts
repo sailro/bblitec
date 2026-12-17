@@ -3,6 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import test, { type TestContext } from "node:test";
 import { PNG } from "pngjs";
+import { hostPageCompileOptions, readHostPage } from "../src/host-page.js";
 import { reachedImageCodecs } from "../src/image-codecs.js";
 import { compileIrSource, IrRefusals } from "../src/ir/compile.js";
 import { eventRecordCpp } from "../src/ir/event-records.js";
@@ -2149,8 +2150,27 @@ document.head.appendChild(sheet);`,
 });
 
 test("language selectors follow the closest declared language in CSS and DOM queries", (t) => {
+    const directory = resolve("artifacts/ir-browser");
+    mkdirSync(directory, { recursive: true });
+    const root = mkdtempSync(join(directory, "language-"));
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+    const path = join(root, "index.html");
+    writeFileSync(
+        path,
+        `<!doctype html><html lang="fR-CA"><body>
+<script type="module" src="./entry.ts"></script>
+</body></html>`,
+    );
+    writeFileSync(join(root, "entry.ts"), "");
+    const options = hostPageCompileOptions(readHostPage({ path }));
+    const standalone = compileIrSource("console.log(1);", options);
+    assert.ok(!standalone.manifest.features.includes("ui:rml"));
+    assert.doesNotMatch(standalone.cpp, /ui_set_attribute/);
+
     const { cpp } = compileIrSource(
-        `const style = document.createElement("style");
+        `if (document.documentElement.lang !== "fR-CA")
+    throw new Error("Missing host language");
+const style = document.createElement("style");
 style.textContent = \`
 :root { --ink: #123456; }
 :root:lang(fr) { --ink: #654321; }
@@ -2159,7 +2179,6 @@ style.textContent = \`
 .block:lang("fr-CA") { height: 30px; }
 .block:is(:lang(es), :lang(pt)) { width: 60px; }\`;
 document.head.appendChild(style);
-document.documentElement.lang = "fR-CA";
 const group = document.createElement("div");
 group.id = "group";
 const child = document.createElement("div");
@@ -2170,7 +2189,7 @@ document.body.appendChild(group);
 if (!child.matches(":lang(fr)") || !child.matches(":lang(fr-ca)"))
     throw new Error("Missing inherited language");
 globalThis.close();`,
-        { fileName: "language.ts" },
+        options,
     );
     runWindowUi(t, "ui-language", cpp);
 });
