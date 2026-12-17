@@ -356,7 +356,11 @@ public:
         auto& data = *reinterpret_cast<Data*>(handle);
         const auto size = element->GetBox().GetSize(Rml::BoxArea::Content);
         const auto color = element->GetComputedValues().color().ToPremultiplied();
-        const float density = Rml::ElementUtilities::GetDensityIndependentPixelRatio(element);
+        // Native scrollbar arrows follow display density; the select chevron
+        // belongs to the zoomed form control.
+        const float density = solid
+                                  ? element->GetContext()->GetDensityIndependentPixelRatio()
+                                  : Rml::ElementUtilities::GetDensityIndependentPixelRatio(element);
         if (!solid) {
             // The texture snaps to the pixel grid around the box's center.
             const int width = static_cast<int>(std::ceil(chevron_width * density)),

@@ -299,6 +299,13 @@ int main() try {
                    "block children use the reserved content width");
         check(scrollbar() && !scrollbar()->IsVisible(),
               "empty stable gutter has no scrollbar painting or hit target");
+        ui_set_style_property(engine, gutter, "zoom", "1.3");
+        update();
+        expectNear(raw_gutter->GetClientWidth(), 120, "CSS zoom preserves a thin stable gutter");
+        expectNear(raw(gutter_content)->GetBox().GetSize().x, 120,
+                   "the reserved track consumes ten pixels after zoom");
+        ui_remove_style_property(engine, gutter, "zoom");
+        update();
         ui_set_style_property(engine, gutter_content, "height", "200px");
         update();
         expectNear(raw_gutter->GetClientWidth(), 90, "overflow preserves stable content width");

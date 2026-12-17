@@ -229,6 +229,28 @@ int main() {
         assert(centered == Rml::Vector2f(6.265625f, 46.484375f));
         ui_remove(engine, center_parent);
 
+        // Padding, signed margins and gaps take effect in layout units before
+        // repeated placement. The last item exposes accumulated rounding.
+        const auto strip = make("position:absolute;display:flex;width:400px;padding:6px;gap:10px;");
+        for (int i = 0; i < 4; ++i)
+            ui_append_child(engine, strip, make("width:24px;height:20px;margin:1.23px;"));
+        ui_append_to_root(engine, strip);
+        const auto last_offset = [&]() {
+            update();
+            auto* parent = element(strip);
+            return parent->GetChild(3)->GetAbsoluteOffset(Rml::BoxArea::Border) -
+                   parent->GetAbsoluteOffset(Rml::BoxArea::Border);
+        };
+        assert(last_offset() == Rml::Vector2f(116.53125f, 7.21875f));
+        ui_set_style_property(engine, strip, "zoom", "1.3");
+        ui_set_style_property(engine, strip, "gap", "2.29px");
+        ui_set_style_property(engine, strip, "padding", "3.27px");
+        assert(last_offset() == Rml::Vector2f(117.875f, 5.84375f));
+        for (auto item : ui_element(engine, strip).children)
+            ui_set_style_property(engine, item, "margin", "-1.23px");
+        assert(last_offset() == Rml::Vector2f(95.5625f, 2.65625f));
+        ui_remove(engine, strip);
+
         const auto column =
             make("position:fixed;top:10px;right:18px;display:flex;flex-direction:column;"
                  "align-items:center;padding:14px 20px;box-sizing:border-box;");
