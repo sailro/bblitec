@@ -416,7 +416,7 @@ UiRmlRuntime::UiRmlRuntime(Engine& engine, SDL_Window* window, std::uint32_t wid
             auto* hit = context->GetElementAtPoint(Rml::Vector2f{
                 static_cast<float>(x) * density_ratio, static_cast<float>(y) * density_ratio});
             auto path = event_path(hit);
-            if (this->engine.dom_input->canvas_background &&
+            if (ui_scene_overlay(this->engine) &&
                 (!hit || hit == document || hit == document_body ||
                  hit == context->GetRootElement()))
                 path.insert(path.begin(), DomEventTarget::canvas());
@@ -430,7 +430,7 @@ UiRmlRuntime::UiRmlRuntime(Engine& engine, SDL_Window* window, std::uint32_t wid
                 return std::nullopt;
             // A Window page needs no synthetic override. Use the same stacking
             // order, transformed bounds and clipping as actual pointer input.
-            if (!this->engine.dom_input->canvas_background)
+            if (!ui_scene_overlay(this->engine))
                 return event_path(context->GetElementAtPoint(point)).front();
             // Pure-read CSS hit test lifting the root document's synthetic
             // `pointer-events:none` without mutating document style or running
@@ -700,6 +700,10 @@ void update_ui_rml_runtime(UiRmlRuntime& runtime, std::uint32_t width, std::uint
     double checkpoint = cpu.now();
     if (cpu.enabled)
         ++cpu.sample.updates;
+#if BBLITE_HAS_DOM_INPUT
+    // Include the last animation tick: the update can settle a moving hit target.
+    const bool animated = !defer_scroll_dispatch && runtime.context->HasVisibleActiveAnimations();
+#endif
     runtime.sync_native_focus();
     runtime.dispatch_ended_transitions();
     UiFlagScope projection_scope(runtime.projecting);
@@ -914,7 +918,8 @@ void update_ui_rml_runtime(UiRmlRuntime& runtime, std::uint32_t width, std::uint
                                   runtime.last_metrics_changed;
     cpu.split(cpu.sample.outlines, checkpoint);
 #if BBLITE_HAS_DOM_INPUT
-    if (!defer_scroll_dispatch)
+    if (!defer_scroll_dispatch && (runtime.last_update_mutated || layout_changed || animated ||
+                                   runtime.context->HasVisibleActiveAnimations()))
         refresh_dom_mouse_hover(runtime.engine);
 #endif
 }

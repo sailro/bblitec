@@ -758,7 +758,8 @@ public:
     }
     // A normal single-line editor centers the full line, including fallback
     // faces, inside the primary font's line box. Layout and selection stay put.
-    float text_baseline_adjustment(const Rml::FontFaceHandle& handle, Rml::StringView text) {
+    float text_baseline_adjustment(const Rml::FontFaceHandle& handle,
+                                   Rml::StringView text) override {
         if (!handle || text.empty() || selection(handle).chain.empty())
             return 0.f;
         auto& face = *selection(handle).primary;
@@ -786,7 +787,7 @@ public:
     // The column advance excludes letter spacing. Reserve one wider glyph,
     // then ceil the content width in layout pixels, before adding box edges.
     std::optional<float> text_input_width(const Rml::FontFaceHandle& handle, int columns,
-                                          float density) const {
+                                          float density) const override {
         if (!handle)
             return std::nullopt;
         const auto& face = *selection(handle).primary;

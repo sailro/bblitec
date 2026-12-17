@@ -78,11 +78,11 @@ std::string UiRmlRuntime::projected_element_attribute(const UiElementRecord& rec
     if (record.svg_namespace && (name == "fill" || name == "stroke"))
         return ui_svg_paint(value);
 #if BBLITE_HAS_BROWSER_FILE && BBLITE_HAS_IMAGE_DECODER
-    if (name == "src" && record.tag == "img" && value.starts_with("blob:")) {
+    if (name == "src" && ui_object_url_image(record, value)) {
         if (!record.image_request || !record.image_request->bitmap)
             return {};
         auto& images = render_interface.blob_images;
-        std::erase_if(images, [](const auto& entry) { return entry.second.expired(); });
+        retire_expired_bitmaps(images);
         images[value] = record.image_request->bitmap;
     }
 #endif
@@ -1921,7 +1921,8 @@ void UiRmlRuntime::sync_client_rects(bool all_elements,
     bool any_updated = false;
     const auto& transforms = background_styles.transform_changes();
     if ((dirty_roots && !dirty_roots->empty()) || !transforms.empty()) {
-        std::vector<std::uint8_t> visited(limit, 0);
+        auto& visited = metric_visit_scratch;
+        visited.assign(limit, 0);
         const auto visit = [&](const auto& self, std::uint32_t index) -> void {
             if (index >= limit || visited[index])
                 return;

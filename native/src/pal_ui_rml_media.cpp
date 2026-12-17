@@ -82,7 +82,7 @@ std::shared_ptr<UiImageRequest> image_request(Engine& engine, UiElementHandle el
             try {
 #if BBLITE_HAS_IMAGE_DECODER
 #if BBLITE_HAS_BROWSER_FILE
-                if (request->source.starts_with("blob:")) {
+                if (js::is_object_url(request->source)) {
                     // A loaded image survives revocation. A new request must still resolve
                     // the URL in its own realm, never through an earlier image's pixels.
                     const auto bytes =

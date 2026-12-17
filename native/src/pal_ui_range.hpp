@@ -28,9 +28,7 @@ class UiInputElement final : public Rml::ElementFormControlInput {
 public:
     explicit UiInputElement(const Rml::String& tag) : Rml::ElementFormControlInput(tag) {}
     bool GetIntrinsicDimensions(Rml::Vector2f& dimensions, float& ratio) override;
-#if defined(_WIN32)
     float GetTextBaselineAdjustment(Rml::StringView text) const override;
-#endif
 };
 
 // Chromium 152 NativeThemeBase::PaintSliderTrack/PaintSliderThumb over the

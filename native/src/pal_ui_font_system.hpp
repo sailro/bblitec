@@ -20,6 +20,12 @@ namespace bbl::pal {
 class UiFontCascade {
 public:
     virtual ~UiFontCascade() = default;
+    virtual std::optional<float> text_input_width(const Rml::FontFaceHandle&, int, float) const {
+        return std::nullopt;
+    }
+    virtual float text_baseline_adjustment(const Rml::FontFaceHandle&, Rml::StringView) {
+        return 0.f;
+    }
     virtual Rml::FontFaceHandle resolve_cascade(const std::vector<Rml::FontFaceHandle>& chain) = 0;
 };
 
@@ -27,6 +33,7 @@ public:
 class SystemUiFontEngine final : public Rml::FontEngineInterface {
     using FaceKey = std::tuple<std::string, Rml::Style::FontStyle, Rml::Style::FontWeight>;
     Rml::FontEngineInterface& renderer_;
+    UiFontCascade* cascade_;
     std::string default_family_;
     std::map<FaceKey, Rml::Style::FontWeight> processed_;
     std::map<std::string, std::vector<std::string>> families_;
@@ -103,7 +110,10 @@ private:
 
 public:
     SystemUiFontEngine(Rml::FontEngineInterface& renderer, std::string default_family)
-        : renderer_(renderer), default_family_(Rml::StringUtilities::ToLower(default_family)) {}
+        : renderer_(renderer), cascade_(dynamic_cast<UiFontCascade*>(&renderer)),
+          default_family_(Rml::StringUtilities::ToLower(default_family)) {}
+
+    UiFontCascade* cascade() const { return cascade_; }
 
     void Shutdown() override {
         processed_.clear();
@@ -177,7 +187,7 @@ public:
             throw std::runtime_error(
                 "The retained UI font size must be finite and between 0 and 16384 pixels.");
         const auto& names = families(family);
-        auto* cascade = names.size() > 1 ? dynamic_cast<UiFontCascade*>(&renderer_) : nullptr;
+        auto* cascade = names.size() > 1 ? cascade_ : nullptr;
         std::vector<Rml::FontFaceHandle> chain;
         for (const auto& name : names) {
             if (name.empty())

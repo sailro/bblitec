@@ -442,7 +442,8 @@ UiElementHandle ui_clone_node(Engine& engine, UiElementHandle node, bool deep) {
         record.style_keyframes = source.style_keyframes;
     }
 #if BBLITE_WORKERS && BBLITE_HAS_BROWSER_FILE
-    if (source.tag == "img" && ui_get_attribute(engine, clone, "src").starts_with("blob:"))
+    if (const auto src = source.attributes.find("src");
+        src != source.attributes.end() && ui_object_url_image(source, src->second))
         static_cast<void>(image_request(engine, clone, true));
 #endif
     if (deep)
@@ -562,6 +563,12 @@ double ui_scroll_offset(Engine& engine, UiElementHandle element, bool left) {
     return left ? rect.scroll_left : rect.scroll_top;
 }
 
+// Only the Window owns a synchronous display bridge. A page canvas
+// adopts its layout on the next projection, independently of overlay mode.
+static bool ui_resolves_layout_at_write(const Engine& engine) {
+    return engine.ui_measure_element != nullptr;
+}
+
 static void request_ui_scroll(Engine& engine, UiElementHandle element, UiScrollRequest request) {
     if (!ui_is_connected(engine, element))
         return;
@@ -569,7 +576,7 @@ static void request_ui_scroll(Engine& engine, UiElementHandle element, UiScrollR
     engine.ui_scroll_requests.emplace_back(element, request);
     // A Window resolves the scroll range against layout at the write, even for zero.
     // Later style changes must not affect its clamping or initial transition state.
-    if (engine.ui_measure_element)
+    if (ui_resolves_layout_at_write(engine))
         static_cast<void>(engine.ui_measure_element(engine, element));
 }
 
@@ -837,7 +844,7 @@ void ui_set_text(Engine& engine, UiElementHandle element, std::string text) {
         ui_replace_children(engine, element);
     record.text = std::move(text);
     record.inner_rml.clear();
-    mark_ui_records_changed(engine, {element}, record.tag == "style");
+    mark_ui_record_changed(engine, element);
     if (text_only)
         record.text_revision = ++engine.ui_text_revision;
     // Replacing a connected script's children prepares it.
@@ -854,7 +861,7 @@ void ui_set_inner_rml(Engine& engine, UiElementHandle element, std::string marku
         ui_replace_children(engine, element);
     record.inner_rml = std::move(markup);
     record.text.clear();
-    mark_ui_records_changed(engine, {element}, record.tag == "style");
+    mark_ui_record_changed(engine, element);
 }
 
 namespace {
@@ -948,7 +955,7 @@ void ui_set_inner_html(Engine& engine, UiElementHandle element, std::string_view
             ui_replace_children(engine, element);
         record.inner_rml.clear();
         record.text.clear();
-        mark_ui_records_changed(engine, {element}, record.tag == "style");
+        mark_ui_record_changed(engine, element);
     }
     if (html.empty())
         return;
@@ -1712,7 +1719,7 @@ void ui_remove_attribute(Engine& engine, UiElementHandle element, std::string_vi
     }
 #endif
     if (changed)
-        mark_ui_records_changed(engine, {element}, record.tag == "style");
+        mark_ui_record_changed(engine, element);
 }
 
 void ui_set_boolean_attribute(Engine& engine, UiElementHandle element, std::string name,
@@ -2139,7 +2146,7 @@ void ui_replace_children(Engine& engine, UiElementHandle parent) {
     record.children.clear();
     record.text.clear();
     record.inner_rml.clear();
-    mark_ui_records_changed(engine, {parent}, style_changed || record.tag == "style");
+    mark_ui_record_changed(engine, parent, style_changed);
 }
 
 UiElementHandle ui_remove_child(Engine& engine, UiElementHandle parent, UiElementHandle child) {
@@ -2637,7 +2644,7 @@ void ui_focus(Engine& engine, UiElementHandle element, std::optional<bool> visib
         return;
     // A Window must reject a hidden target before changing focus or dispatching events.
     // The next display update can be too late: the caller may already have revealed it.
-    if (engine.ui_measure_element) {
+    if (ui_resolves_layout_at_write(engine)) {
         const auto holder = ui_svg_root(engine, element).value_or(element);
         if (!measure_ui_style(engine, holder, "visibility").visible_in_tree)
             return;

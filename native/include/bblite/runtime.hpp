@@ -6763,6 +6763,13 @@ inline void mark_ui_changed(Engine& engine, bool style_changed = false) {
         ++engine.ui_style_revision;
 }
 
+/** Native input, selection, resize and disclosure can edit a display record before
+ * the realm sees its event. Republish these even with an unchanged source revision. */
+inline bool ui_display_edits_record(const UiElementRecord& record) {
+    return record.tag == "input" || record.tag == "textarea" || record.tag == "option" ||
+           record.tag == "select" || record.tag == "details";
+}
+
 /** Use only when the mutation affects exactly these records. The Window can then
  * publish them without copying unrelated nodes, including retained detached trees. */
 inline void mark_ui_records_changed(Engine& engine, std::initializer_list<UiElementHandle> handles,

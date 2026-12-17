@@ -136,6 +136,12 @@ void UiEventListener::dispatch_form_event(Engine& engine, UiElementHandle elemen
     dispatch_ui_listeners(ui_element(engine, element), name, PlatformMouseEvent{});
 }
 
+static UiFontCascade* input_fonts() {
+    return active_ui_runtime && active_ui_runtime->system_fonts
+               ? active_ui_runtime->system_fonts->cascade()
+               : nullptr;
+}
+
 bool UiInputElement::GetIntrinsicDimensions(Rml::Vector2f& dimensions, float& ratio) {
     const auto type = GetAttribute<Rml::String>("type", "text");
     const auto* context = GetContext();
@@ -147,25 +153,20 @@ bool UiInputElement::GetIntrinsicDimensions(Rml::Vector2f& dimensions, float& ra
     }
     if (!Rml::ElementFormControlInput::GetIntrinsicDimensions(dimensions, ratio))
         return false;
-#if defined(_WIN32)
-    if (ascii_iequals(type, "text") && active_ui_runtime && active_ui_runtime->platform_fonts) {
+    if (const auto* fonts = input_fonts(); fonts && ascii_iequals(type, "text")) {
         const int size = GetAttribute<int>("size", 20);
-        if (const auto width = active_ui_runtime->platform_fonts->text_input_width(
-                GetFontFaceHandle(), size > 0 ? size : 20, density))
+        if (const auto width =
+                fonts->text_input_width(GetFontFaceHandle(), size > 0 ? size : 20, density))
             dimensions.x = *width;
     }
-#endif
     return true;
 }
 
-#if defined(_WIN32)
 float UiInputElement::GetTextBaselineAdjustment(Rml::StringView text) const {
-    if (active_ui_runtime && active_ui_runtime->platform_fonts)
-        return active_ui_runtime->platform_fonts->text_baseline_adjustment(GetFontFaceHandle(),
-                                                                           text);
+    if (auto* fonts = input_fonts())
+        return fonts->text_baseline_adjustment(GetFontFaceHandle(), text);
     return 0.f;
 }
-#endif
 
 UiTextInputProperties ui_text_input_properties(const Rml::Element& control) {
     const auto lower = [](Rml::String value) {

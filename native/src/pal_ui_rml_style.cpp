@@ -1413,7 +1413,7 @@ void UiRmlRuntime::sync_style_sheet(bool viewport_changed) {
         "head{display:none;}body{display:block;height:100%;}\n";
     // Only the synthetic overlay passes through to a background scene. A Window
     // has real canvas elements, so ordinary boxes participate in CSS hit testing.
-    const bool overlay = !engine.dom_input || engine.dom_input->canvas_background;
+    const bool overlay = ui_scene_overlay(engine);
     if (overlay)
         user_agent += ui_overlay_pointer_css;
     user_agent = project_css(std::move(user_agent));
@@ -1970,8 +1970,8 @@ std::string UiRmlRuntime::resolved_style_attribute(UiElementHandle handle,
 
     // Only the pass-through overlay needs to opt listeners back in. In a page a
     // listener must not override pointer-events inherited from an ancestor.
-    if ((!engine.dom_input || engine.dom_input->canvas_background) &&
-        !source_declares_pointer_events && !record.style_properties.contains("pointer-events") &&
+    if (ui_scene_overlay(engine) && !source_declares_pointer_events &&
+        !record.style_properties.contains("pointer-events") &&
         (has_pointer_listeners(handle, record) || ui_activates_link(record) ||
          ui_activates_label(engine, record))) {
         if (last_css_declaration(style, "pointer-events").empty())

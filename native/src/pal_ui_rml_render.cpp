@@ -681,7 +681,7 @@ Rml::TextureHandle UiRenderRecorder::LoadTexture(Rml::Vector2i& texture_dimensio
     };
 #endif
 #if BBLITE_HAS_BROWSER_FILE && BBLITE_HAS_IMAGE_DECODER
-    if (resolved_source.starts_with("blob:")) {
+    if (js::is_object_url(resolved_source)) {
         const auto it = blob_images.find(resolved_source);
         if (it == blob_images.end())
             return {};

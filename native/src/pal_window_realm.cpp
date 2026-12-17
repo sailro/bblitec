@@ -799,11 +799,8 @@ snapshot_document(const Engine& engine, std::optional<std::uint64_t> text_since 
         snapshot->slot_count = engine.ui_elements.size();
         for (std::uint32_t index = 0; index < engine.ui_elements.size(); ++index) {
             const auto& record = engine.ui_elements[index];
-            // Native input, selection, resize and disclosure actions can also edit
-            // these records on the display before the realm sees the event.
             if (record.record_revision > *records_since || record.retired ||
-                record.tag == "input" || record.tag == "textarea" || record.tag == "option" ||
-                record.tag == "select" || record.tag == "details")
+                ui_display_edits_record(record))
                 snapshot->indices.push_back(index);
         }
     }
@@ -818,7 +815,7 @@ snapshot_document(const Engine& engine, std::optional<std::uint64_t> text_since 
 #if BBLITE_HAS_BROWSER_FILE
         // Only immutable pixels cross to the display, never the realm's mutable
         // request or URL registry. Pending and revoked URLs have nothing to paint.
-        if (const auto& image = source.image_request; image && image->source.starts_with("blob:")) {
+        if (const auto& image = source.image_request; image && js::is_object_url(image->source)) {
             if (image->bitmap) {
                 native.image_request = std::make_shared<UiImageRequest>();
                 native.image_request->bitmap = image->bitmap;

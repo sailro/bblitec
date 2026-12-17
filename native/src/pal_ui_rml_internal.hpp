@@ -302,6 +302,10 @@ inline void replace_all(std::string& text, std::string_view needle, std::string_
 std::string inline_svg_images(std::string markup);
 
 #if BBLITE_HAS_IMAGE_DECODER
+inline void retire_expired_bitmaps(decltype(Engine::ui_canvas_bitmaps)& images) {
+    std::erase_if(images, [](const auto& entry) { return entry.second.expired(); });
+}
+
 /** Packaged images share premultiplied pixels only while a draw retains them. */
 template <class Read>
 std::shared_ptr<const UiElementRecord::CanvasBitmap>
@@ -312,7 +316,7 @@ ui_image_bitmap(Engine& engine, const std::string& source, Read read) {
             return bitmap;
     auto bitmap = pal::canvas_bitmap(pal::decode_image(read()));
     // A data URL can carry an entire image in its key. Retire expired keys on a miss.
-    std::erase_if(images, [](const auto& entry) { return entry.second.expired(); });
+    retire_expired_bitmaps(images);
     images.insert_or_assign(source, bitmap);
     return bitmap;
 }
@@ -328,6 +332,22 @@ inline void note_attribute_order(UiElementRecord& record, const std::string& nam
         record.attribute_order.end())
         record.attribute_order.push_back(name);
 }
+
+inline void mark_ui_record_changed(Engine& engine, UiElementHandle handle,
+                                   bool style_changed = false) {
+    mark_ui_records_changed(engine, {handle},
+                            style_changed || ui_element(engine, handle).tag == "style");
+}
+
+inline bool ui_scene_overlay(const Engine& engine) {
+    return !engine.dom_input || engine.dom_input->canvas_background;
+}
+
+#if BBLITE_HAS_BROWSER_FILE
+inline bool ui_object_url_image(const UiElementRecord& record, std::string_view source) {
+    return record.tag == "img" && js::is_object_url(source);
+}
+#endif
 
 inline void mark_ui_changed(Engine& engine, const UiElementRecord& record) {
     mark_ui_changed(engine, record.tag == "style");
@@ -1971,6 +1991,7 @@ struct UiRmlRuntime {
     double canvas_render_ms = 0;
     bool canvas_layout_changed = false;
     std::vector<std::uint32_t> tracked_metric_indices;
+    std::vector<std::uint8_t> metric_visit_scratch;
     bool last_metrics_changed = true;
     bool last_update_mutated = true;
 };
