@@ -289,6 +289,40 @@ int main() try {
         update();
         expectNear(raw_gutter->GetClientWidth(), 100,
                    "visible overflow ignores gutter reservation");
+        // Positioned descendants extend the padding box on both axes unless
+        // a nearer scroll container clips them. A viewport-fixed child never does.
+        for (const char* display : {"block", "flex", "grid"}) {
+            const auto view = add(
+                "position:absolute;left:300px;top:200px;width:120px;height:76px;overflow:hidden;");
+            ui_set_style_property(engine, view, "display", display);
+            const auto wrapper =
+                add("position:relative;width:70px;height:36px;margin:6px 0 0 7px;", view);
+            const auto child =
+                add("position:absolute;left:160px;top:400px;width:24px;height:26px;", wrapper);
+            const auto range = [&](float width, float height) {
+                update();
+                expectNear(raw(view)->GetScrollWidth(), width, "positioned width");
+                expectNear(raw(view)->GetScrollHeight(), height, "positioned height");
+            };
+            range(191, 432);
+            ui_set_style_property(engine, wrapper, "overflow", "hidden");
+            range(120, 76);
+            ui_set_style_property(engine, wrapper, "overflow", "visible");
+            ui_set_style_property(engine, child, "position", "fixed");
+            range(120, 76);
+            ui_set_style_property(engine, child, "position", "absolute");
+            // A visible wrapper propagates both axes even if the child is
+            // wholly before its left edge. A direct, unreachable box does not.
+            ui_set_style_property(engine, child, "left", "-31px");
+            range(120, 432);
+            ui_append_child(engine, view, child);
+            range(120, 76);
+            ui_set_style_property(engine, child, "left", "-23px");
+            range(120, 426);
+            ui_set_style_property(engine, child, "height", "0px");
+            range(120, 76);
+            ui_remove(engine, view);
+        }
     }
     SDL_DestroyWindow(window);
     SDL_Quit();

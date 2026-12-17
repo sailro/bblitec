@@ -1,6 +1,6 @@
 Block, balanced columns, inline, replaced, flex and grid layout formatting: intrinsic widths, auto margins and
 shrink-to-fit sizing (with cyclic percentage limits and replaced intrinsic contributions),
-adjoining block margin collapse, fixed containing blocks and will-change hints, button flow centering, fractional inset sizing, collapsible CSS white space, font-derived
+adjoining block margin collapse, positioned scroll extents and scrollbar retries, fixed containing blocks and will-change hints, button flow centering, fractional inset sizing, collapsible CSS white space, font-derived
 line leading, fractional text widths, inline kerning and line boxes, legacy -webkit-line-clamp, aspect-ratio, layout/paint
 containment, static flex positions, flex defaults/order/first-baseline/fractional centering/overflow alignment/intrinsic sizing/automatic
 minimums, and native CSS grid formatting (explicit and auto-flow placement,
@@ -9,7 +9,7 @@ row heights). See also closed upstream issue
 https://github.com/mikke89/RmlUi/issues/1005.
 
 diff --git a/Source/Core/Layout/BlockContainer.cpp b/Source/Core/Layout/BlockContainer.cpp
-index 03233d0..297cb8b 100644
+index 03233d0..b55d864 100644
 --- a/Source/Core/Layout/BlockContainer.cpp
 +++ b/Source/Core/Layout/BlockContainer.cpp
 @@ -1,12 +1,17 @@
@@ -105,14 +105,23 @@ index 03233d0..297cb8b 100644
  
  		if (!parent_block_container)
  		{
-@@ -69,13 +120,15 @@ bool BlockContainer::Close(BlockContainer* parent_block_container)
+@@ -53,6 +104,8 @@ bool BlockContainer::Close(BlockContainer* parent_block_container)
+ 	Vector2f content_box = Math::Max(inner_content_size, space_box);
+ 	content_box.y = Math::Max(content_box.y, box_cursor);
  
- 	// Now that we have been sized, we can proceed with formatting and placing positioned elements that this container
- 	// acts as a containing block for.
 +	if (const float shift = ButtonContentShift(); shift > 0.f)
 +		OffsetFlow(element, shift);
- 	ClosePositionedElements();
+ 	if (!SubmitBox(content_box, inner_content_margin_size, box, max_height))
+ 		return false;
  
+@@ -67,15 +120,11 @@ bool BlockContainer::Close(BlockContainer* parent_block_container)
+ 			return false;
+ 	}
+ 
+-	// Now that we have been sized, we can proceed with formatting and placing positioned elements that this container
+-	// acts as a containing block for.
+-	ClosePositionedElements();
+-
  	// Find the element baseline which is the distance from the margin bottom of the element to its baseline.
  	float element_baseline = 0;
  
@@ -123,7 +132,7 @@ index 03233d0..297cb8b 100644
  	{
  		float baseline = 0;
  		bool found_baseline = GetBaselineOfLastLine(baseline);
-@@ -87,6 +140,8 @@ bool BlockContainer::Close(BlockContainer* parent_block_container)
+@@ -87,6 +136,8 @@ bool BlockContainer::Close(BlockContainer* parent_block_container)
  			const float bottom_position =
  				position.y + box.GetSizeAcross(BoxDirection::Vertical, BoxArea::Border) + box.GetEdge(BoxArea::Margin, BoxEdge::Bottom);
  			element_baseline = bottom_position - baseline;
@@ -132,7 +141,7 @@ index 03233d0..297cb8b 100644
  		}
  	}
  
-@@ -126,7 +181,7 @@ BlockContainer* BlockContainer::OpenBlockBox(Element* child_element, const Box&
+@@ -126,7 +177,7 @@ BlockContainer* BlockContainer::OpenBlockBox(Element* child_element, const Box&
  	auto child_container_ptr = MakeUnique<BlockContainer>(this, space, child_element, child_box, min_height, max_height);
  	BlockContainer* child_container = child_container_ptr.get();
  
@@ -141,7 +150,7 @@ index 03233d0..297cb8b 100644
  	child_element->SetOffset(child_container->position - position, element);
  
  	child_container->ResetScrollbars(child_box);
-@@ -150,8 +205,13 @@ LayoutBox* BlockContainer::AddBlockLevelBox(UniquePtr<LayoutBox> block_level_box
+@@ -150,8 +201,13 @@ LayoutBox* BlockContainer::AddBlockLevelBox(UniquePtr<LayoutBox> block_level_box
  
  	// Clear any floats to avoid overlapping them. In CSS, it is allowed to instead shrink the box and place it next to
  	// any floats, but we keep it simple here for now and just clear them.
@@ -156,7 +165,7 @@ index 03233d0..297cb8b 100644
  	child_element->SetOffset(child_position - position, element);
  
  	if (child_element->GetPosition() == Style::Position::Relative)
-@@ -161,7 +221,7 @@ LayoutBox* BlockContainer::AddBlockLevelBox(UniquePtr<LayoutBox> block_level_box
+@@ -161,7 +217,7 @@ LayoutBox* BlockContainer::AddBlockLevelBox(UniquePtr<LayoutBox> block_level_box
  	child_boxes.push_back(std::move(block_level_box_ptr));
  
  	if (!EncloseChildBox(block_level_box, child_position, child_box.GetSize(BoxArea::Border),
@@ -165,7 +174,7 @@ index 03233d0..297cb8b 100644
  		return nullptr;
  
  	return block_level_box;
-@@ -197,7 +257,7 @@ void BlockContainer::CloseInlineElement(InlineBoxHandle handle)
+@@ -197,7 +253,7 @@ void BlockContainer::CloseInlineElement(InlineBoxHandle handle)
  
  void BlockContainer::AddBreak()
  {
@@ -174,7 +183,7 @@ index 03233d0..297cb8b 100644
  
  	// Check for an inline box as our last child; if so, we can simply end its line and bail.
  	if (InlineContainer* inline_container = GetOpenInlineContainer())
-@@ -210,6 +270,103 @@ void BlockContainer::AddBreak()
+@@ -210,6 +266,103 @@ void BlockContainer::AddBreak()
  	box_cursor += line_height;
  }
  
@@ -278,7 +287,7 @@ index 03233d0..297cb8b 100644
  void BlockContainer::AddFloatElement(Element* element, Vector2f visible_overflow_size)
  {
  	if (InlineContainer* inline_container = GetOpenInlineContainer())
-@@ -276,49 +433,76 @@ Vector2f BlockContainer::NextBoxPosition() const
+@@ -276,49 +429,76 @@ Vector2f BlockContainer::NextBoxPosition() const
  	return box_position;
  }
  
@@ -387,7 +396,7 @@ index 03233d0..297cb8b 100644
  }
  
  void BlockContainer::PlaceQueuedFloats(float vertical_position)
-@@ -332,8 +516,16 @@ void BlockContainer::PlaceQueuedFloats(float vertical_position)
+@@ -332,8 +512,16 @@ void BlockContainer::PlaceQueuedFloats(float vertical_position)
  	}
  }
  
@@ -404,7 +413,7 @@ index 03233d0..297cb8b 100644
  	auto& computed = element->GetComputedValues();
  
  	float content_width = 0.0f;
-@@ -368,7 +560,7 @@ float BlockContainer::GetShrinkToFitWidth() const
+@@ -368,7 +556,7 @@ float BlockContainer::GetShrinkToFitWidth() const
  	}
  
  	float min_width, max_width;
@@ -413,7 +422,7 @@ index 03233d0..297cb8b 100644
  	content_width = Math::Clamp(content_width, min_width, max_width);
  
  	return content_width;
-@@ -417,6 +609,9 @@ void BlockContainer::ResetContents()
+@@ -417,6 +605,9 @@ void BlockContainer::ResetContents()
  	box_cursor = 0;
  	interrupted_line_box.reset();
  
@@ -423,7 +432,7 @@ index 03233d0..297cb8b 100644
  	inner_content_size = {};
  	inner_content_margin_size = {};
  }
-@@ -470,8 +665,13 @@ InlineContainer* BlockContainer::EnsureOpenInlineContainer()
+@@ -470,8 +661,13 @@ InlineContainer* BlockContainer::EnsureOpenInlineContainer()
  
  const LayoutBox* BlockContainer::GetOpenLayoutBox() const
  {
@@ -439,7 +448,7 @@ index 03233d0..297cb8b 100644
  	return nullptr;
  }
  
-@@ -527,13 +727,29 @@ void BlockContainer::PlaceFloat(Element* element, float vertical_position, Vecto
+@@ -527,13 +723,29 @@ void BlockContainer::PlaceFloat(Element* element, float vertical_position, Vecto
  	element->SetOffset(border_position - position, GetElement());
  }
  
@@ -561,7 +570,7 @@ index 5fa38c3..203ae70 100644
  	// This is extended as child block boxes are closed, or from external formatting contexts.
  	Vector2f inner_content_size;
 diff --git a/Source/Core/Layout/BlockFormattingContext.cpp b/Source/Core/Layout/BlockFormattingContext.cpp
-index 526da4b..11b1f77 100644
+index 526da4b..6104c3d 100644
 --- a/Source/Core/Layout/BlockFormattingContext.cpp
 +++ b/Source/Core/Layout/BlockFormattingContext.cpp
 @@ -8,6 +8,7 @@
@@ -624,7 +633,15 @@ index 526da4b..11b1f77 100644
  		}
  
  		if (all_children_formatted && container->Close(nullptr))
-@@ -142,6 +158,7 @@ bool BlockFormattingContext::FormatBlockBox(BlockContainer* parent_container, El
+@@ -127,6 +143,7 @@ UniquePtr<LayoutBox> BlockFormattingContext::Format(ContainerBox* parent_contain
+ 			break;
+ 
+ 		// Otherwise, restart formatting now that one or both scrollbars have been enabled.
++		container->GetBox() = box;
+ 		container->ResetContents();
+ 	}
+ 
+@@ -142,6 +159,7 @@ bool BlockFormattingContext::FormatBlockBox(BlockContainer* parent_container, El
  	LayoutDetails::BuildBox(box, containing_block, element);
  	float min_height, max_height;
  	LayoutDetails::GetDefiniteMinMaxHeight(min_height, max_height, element->GetComputedValues(), box, containing_block.y);
@@ -633,11 +650,12 @@ index 526da4b..11b1f77 100644
  	BlockContainer* container = parent_container->OpenBlockBox(element, box, min_height, max_height);
  	if (!container)
 diff --git a/Source/Core/Layout/ContainerBox.cpp b/Source/Core/Layout/ContainerBox.cpp
-index db670ef..f3fb560 100644
+index db670ef..dcad765 100644
 --- a/Source/Core/Layout/ContainerBox.cpp
 +++ b/Source/Core/Layout/ContainerBox.cpp
-@@ -1,8 +1,10 @@
+@@ -1,8 +1,11 @@
  #include "ContainerBox.h"
++#include "../ElementMeta.h"
  #include "../../../Include/RmlUi/Core/ComputedValues.h"
  #include "../../../Include/RmlUi/Core/Element.h"
 +#include "../../../Include/RmlUi/Core/ElementDocument.h"
@@ -647,7 +665,7 @@ index db670ef..f3fb560 100644
  #include "FlexFormattingContext.h"
  #include "FormattingContext.h"
  #include "LayoutDetails.h"
-@@ -21,14 +23,21 @@ void ContainerBox::ResetScrollbars(const Box& box)
+@@ -21,14 +24,21 @@ void ContainerBox::ResetScrollbars(const Box& box)
  
  	if (overflow_y == Style::Overflow::Scroll)
  		element->GetElementScroll()->EnableScrollbar(ElementScroll::VERTICAL, box.GetSizeAcross(BoxDirection::Horizontal, BoxArea::Padding));
@@ -671,14 +689,18 @@ index db670ef..f3fb560 100644
  }
  
  void ContainerBox::AddRelativeElement(Element* element)
-@@ -43,6 +52,48 @@ bool ContainerBox::IsScrollContainer() const
+@@ -43,16 +53,92 @@ bool ContainerBox::IsScrollContainer() const
  	return LayoutDetails::IsScrollContainer(overflow_x, overflow_y);
  }
  
+-void ContainerBox::ClosePositionedElements()
 +// A positioned flex child uses its static position on each axis without a definite
 +// inset. Align the margin box as the only item, after its size has been resolved.
 +static Vector2f FlexStaticPosition(Element& parent, Element& child)
-+{
+ {
+-	// Any relatively positioned elements that we act as containing block for may need to be have their positions
+-	// updated to reflect changes to the size of this block box. Update relative offsets before handling absolute
+-	// elements, as this may affect the resolved static position of the absolute elements.
 +	using namespace Style;
 +	const auto& style = parent.GetComputedValues();
 +	const auto& item = child.GetComputedValues();
@@ -687,7 +709,8 @@ index db670ef..f3fb560 100644
 +	const bool reverse = direction == FlexDirection::RowReverse || direction == FlexDirection::ColumnReverse;
 +	const bool flip = style.flex_wrap() == FlexWrap::WrapReverse;
 +	const Box& box = parent.GetBox();
-+	const Vector2f free = box.GetSize() - child.GetBox().GetSize(BoxArea::Margin);
++	const Vector2f scrollbars = box.GetSize(BoxArea::Padding) - Vector2f(parent.GetClientWidth(), parent.GetClientHeight());
++	const Vector2f free = box.GetSize() - scrollbars - child.GetBox().GetSize(BoxArea::Margin);
 +	const float main = row ? free.x : free.y;
 +	const float cross = row ? free.y : free.x;
 +	float main_offset = reverse ? main : 0.f;
@@ -717,10 +740,25 @@ index db670ef..f3fb560 100644
 +	return box.GetPosition() + (row ? Vector2f{main_offset, cross_offset} : Vector2f{cross_offset, main_offset});
 +}
 +
- void ContainerBox::ClosePositionedElements()
- {
- 	// Any relatively positioned elements that we act as containing block for may need to be have their positions
-@@ -53,6 +104,27 @@ void ContainerBox::ClosePositionedElements()
++Vector2f ContainerBox::ClosePositionedElements()
++{
++	Vector2f overflow;
++	const Vector2f content_origin = element ? element->GetBox().GetPosition() : Vector2f();
++	const Vector2f scroll_origin = element ? element->GetBox().GetPosition(BoxArea::Padding) : Vector2f();
++	const auto enclose = [&](Element* child) {
++		const Vector2f visible = Math::Max(child->GetBox().GetSize(BoxArea::Border), child->meta->positioned_overflow);
++		const Vector2f end = child->GetRelativeOffset(BoxArea::Border) + visible;
++		// Only a scroll container discards unreachable overflow. An unclipped
++		// ancestor propagates both axes, including its own visible border.
++		if (visible.x > 0.f && visible.y > 0.f && (!IsScrollContainer() || (end.x > scroll_origin.x && end.y > scroll_origin.y)))
++			overflow = Math::Max(overflow, end - content_origin);
++	};
++	// Resolve relative offsets first: the static position of an absolute child can depend on them.
+ 	for (Element* child : relative_elements)
++	{
+ 		child->UpdateOffset();
++		enclose(child);
++	}
  
  	relative_elements.clear();
  
@@ -740,15 +778,15 @@ index db670ef..f3fb560 100644
 +	if (is_synthetic_measure)
 +	{
 +		absolute_elements.clear();
-+		return;
++		return {};
 +	}
-+	const Vector2f cb_size = element ? element->GetBox().GetSize(BoxArea::Padding)
++	const Vector2f cb_size = element ? Vector2f(element->GetClientWidth(), element->GetClientHeight())
 +	                                 : (GetIfBox() ? GetIfBox()->GetSize(BoxArea::Padding) : Vector2f{-1.f, -1.f});
 +
  	while (!absolute_elements.empty())
  	{
  		// New absolute elements may be added to this box during formatting below. To avoid invalidated iterators and
-@@ -76,8 +148,34 @@ void ContainerBox::ClosePositionedElements()
+@@ -76,8 +162,34 @@ void ContainerBox::ClosePositionedElements()
  			// Now simply add the result to the stored static position to get the static position in our local space.
  			Vector2f offset = relative_position + static_position;
  
@@ -756,17 +794,17 @@ index db670ef..f3fb560 100644
 -			FormattingContext::FormatIndependent(this, absolute_element, nullptr, FormattingContextType::Block);
 +			ElementDocument* doc = absolute_element->GetOwnerDocument();
 +			const uint64_t epoch = doc ? doc->GetFullLayoutEpoch() : 0;
-+			const bool can_reuse = !is_synthetic_measure && doc && !absolute_element->subtree_layout_dirty &&
++			const bool can_reuse = doc && !absolute_element->subtree_layout_dirty &&
 +				!absolute_element->has_fixed_descendant && absolute_element->has_cached_abs_layout &&
 +				absolute_element->cached_abs_epoch == epoch && absolute_element->cached_abs_cb_element == element &&
 +				absolute_element->cached_abs_cb_size == cb_size;
 +			if (!can_reuse)
 +			{
 +				// Lay out the element.
-+				if (!is_synthetic_measure)
-+					absolute_element->has_fixed_descendant = false;
-+				FormattingContext::FormatIndependent(this, absolute_element, nullptr, FormattingContextType::Block);
-+				if (!is_synthetic_measure && doc)
++				absolute_element->has_fixed_descendant = false;
++				auto layout = FormattingContext::FormatIndependent(this, absolute_element, nullptr, FormattingContextType::Block);
++				absolute_element->meta->positioned_overflow = layout->GetVisibleOverflowSize();
++				if (doc)
 +				{
 +					absolute_element->subtree_layout_dirty = false;
 +					absolute_element->has_cached_abs_layout = true;
@@ -785,10 +823,17 @@ index db670ef..f3fb560 100644
  
  			// Now that the element's box has been built, we can offset the position we determined was appropriate for
  			// it by the element's margin. This is necessary because the coordinate system for the box begins at the
-@@ -91,6 +189,33 @@ void ContainerBox::ClosePositionedElements()
- 	}
- }
+@@ -87,7 +199,37 @@ void ContainerBox::ClosePositionedElements()
  
+ 			// Set the offset of the element; the element itself will take care of any RCSS-defined positional offsets.
+ 			absolute_element->SetOffset(offset, element);
++			if (!absolute_element->offset_fixed)
++				enclose(absolute_element);
++		}
++	}
++	return overflow;
++}
++
 +void ContainerBox::OffsetFlow(Element* parent, float shift)
 +{
 +	for (int i = 0; i < parent->GetNumChildren(); ++i)
@@ -806,20 +851,17 @@ index db670ef..f3fb560 100644
 +			if (it != entries.end() && it->second.static_position_offset_parent == element)
 +				it->second.static_position.y += shift;
 +			continue;
-+		}
+ 		}
 +
 +		if (child->GetOffsetParent() == element)
 +			child->SetOffset(child->relative_offset_base + Vector2f(0, shift), element);
 +		// Nested inline fragments have the same offset parent as the surrounding run.
 +		if (child->GetDisplay() == Style::Display::Inline)
 +			OffsetFlow(child, shift);
-+	}
-+}
-+
- void ContainerBox::SetElementBaseline(float element_baseline)
- {
- 	element->SetBaseline(element_baseline);
-@@ -109,11 +234,17 @@ ContainerBox::ContainerBox(Type type, Element* element, ContainerBox* parent_con
+ 	}
+ }
+ 
+@@ -109,11 +251,17 @@ ContainerBox::ContainerBox(Type type, Element* element, ContainerBox* parent_con
  		const auto& computed = element->GetComputedValues();
  		overflow_x = computed.overflow_x();
  		overflow_y = computed.overflow_y();
@@ -839,7 +881,80 @@ index db670ef..f3fb560 100644
  Vector2f ContainerBox::GetScrollableOverflowContentSize(Vector2f visible_overflow_size, Vector2f scrollable_content_size,
  	Vector2f padding_bottom_right) const
  {
-@@ -248,11 +379,12 @@ FlexContainer::FlexContainer(Element* element, ContainerBox* parent_container) :
+@@ -146,18 +294,19 @@ bool ContainerBox::CatchOverflow(const Vector2f visible_overflow_size, const Vec
+ 	available_space += padding_bottom_right;
+ 
+ 	ElementScroll* element_scroll = element->GetElementScroll();
+-	bool scrollbar_size_changed = false;
++	available_space.x -= element_scroll->GetScrollbarSize(ElementScroll::VERTICAL);
++	available_space.y -= element_scroll->GetScrollbarSize(ElementScroll::HORIZONTAL);
+ 
+-	// @performance If we have auto-height sizing and the horizontal scrollbar is enabled, then we can in principle
+-	// simply add the scrollbar size to the height instead of formatting the element all over again.
+ 	if (overflow_x == Style::Overflow::Auto && overflow_content_size.x > available_space.x + 0.5f)
+ 	{
+ 		if (element_scroll->GetScrollbarSize(ElementScroll::HORIZONTAL) == 0.f)
+ 		{
+ 			element_scroll->EnableScrollbar(ElementScroll::HORIZONTAL, padding_width);
+ 			const float new_size = element_scroll->GetScrollbarSize(ElementScroll::HORIZONTAL);
+-			scrollbar_size_changed = (new_size != 0.f);
+-			available_space.y -= new_size;
++			// Reflow before testing the other axis: grid tracks and percentages
++			// may shrink to fit the new client rectangle.
++			if (new_size != 0.f)
++				return false;
+ 		}
+ 	}
+ 
+@@ -168,14 +317,14 @@ bool ContainerBox::CatchOverflow(const Vector2f visible_overflow_size, const Vec
+ 		{
+ 			element_scroll->EnableScrollbar(ElementScroll::VERTICAL, padding_width);
+ 			const float new_size = element_scroll->GetScrollbarSize(ElementScroll::VERTICAL);
+-			scrollbar_size_changed |= (new_size != 0.f);
++			return new_size == 0.f;
+ 		}
+ 	}
+ 
+-	return !scrollbar_size_changed;
++	return true;
+ }
+ 
+-bool ContainerBox::SubmitBox(const Vector2f visible_overflow_size, const Vector2f scrollable_content_size, const Box& box, const float max_height)
++bool ContainerBox::SubmitBox(Vector2f visible_overflow_size, const Vector2f scrollable_content_size, const Box& box, const float max_height)
+ {
+ 	Vector2f propagate_visible_overflow_size;
+ 
+@@ -190,6 +339,11 @@ bool ContainerBox::SubmitBox(const Vector2f visible_overflow_size, const Vector2
+ 		// padding box should be caught here. Otherwise, our overflow should be included in the overflow calculations of
+ 		// our nearest scroll container ancestor.
+ 
++		// Positioned children need a definite containing block, but their final overflow
++		// participates in scrollbar negotiation before we publish the scroll range.
++		element->SetBox(box);
++		visible_overflow_size = Math::Max(visible_overflow_size, ClosePositionedElements());
++
+ 		// If our content is larger than our padding box, we can add scrollbars if we're set to auto-scrollbars. If
+ 		// we're set to always use scrollbars, then the scrollbars have already been enabled.
+ 		if (!CatchOverflow(visible_overflow_size, scrollable_content_size, box, max_height))
+@@ -205,8 +359,6 @@ bool ContainerBox::SubmitBox(const Vector2f visible_overflow_size, const Vector2
+ 			is_scroll_container ? element->GetElementScroll()->GetScrollbarSize(ElementScroll::HORIZONTAL) : 0.f,
+ 		};
+ 
+-		element->SetBox(box);
+-
+ 		// Scrollable overflow is the set of things extending our padding area, for which scrolling could be provided.
+ 		const Vector2f scrollable_overflow_size = Math::Max(padding_size - scrollbar_size,
+ 			padding_top_left + GetScrollableOverflowContentSize(visible_overflow_size, scrollable_content_size, padding_bottom_right));
+@@ -233,6 +385,8 @@ bool ContainerBox::SubmitBox(const Vector2f visible_overflow_size, const Vector2
+ 		}
+ 	}
+ 
++	if (element)
++		element->meta->positioned_overflow = propagate_visible_overflow_size;
+ 	SetVisibleOverflowSize(propagate_visible_overflow_size);
+ 
+ 	return true;
+@@ -248,24 +402,42 @@ FlexContainer::FlexContainer(Element* element, ContainerBox* parent_container) :
  	RMLUI_ASSERT(element);
  }
  
@@ -847,14 +962,14 @@ index db670ef..f3fb560 100644
 +bool FlexContainer::Close(const Vector2f visible_overflow_size, const Vector2f scrollable_content_size, const Box& in_box, float element_baseline)
  {
 -	if (!SubmitBox(visible_overflow_size, scrollable_content_size, box, -1.f))
++	box = in_box;
 +	if (!SubmitBox(visible_overflow_size, scrollable_content_size, in_box, -1.f))
  		return false;
  
-+	box = in_box;
- 	ClosePositionedElements();
- 
+-	ClosePositionedElements();
+-
  	SubmitElementLayout();
-@@ -260,12 +392,31 @@ bool FlexContainer::Close(const Vector2f visible_overflow_size, const Vector2f s
+ 	SetElementBaseline(element_baseline);
  	return true;
  }
  
@@ -886,7 +1001,15 @@ index db670ef..f3fb560 100644
  	// Infer shrink-to-fit width from the intrinsic width of the element.
  	return FlexFormattingContext::GetMaxContentSize(element).x;
  }
-@@ -296,12 +447,9 @@ void TableWrapper::Close(const Vector2f visible_overflow_size, const Box& box, f
+@@ -288,20 +460,15 @@ void TableWrapper::Close(const Vector2f visible_overflow_size, const Box& box, f
+ 	RMLUI_ASSERT(result);
+ 	(void)result;
+ 
+-	ClosePositionedElements();
+-
+ 	SubmitElementLayout();
+ 	SetElementBaseline(element_baseline);
+ }
  
  float TableWrapper::GetShrinkToFitWidth() const
  {
@@ -903,7 +1026,7 @@ index db670ef..f3fb560 100644
  
  String TableWrapper::DebugDumpTree(int depth) const
 diff --git a/Source/Core/Layout/ContainerBox.h b/Source/Core/Layout/ContainerBox.h
-index f508cf4..a499213 100644
+index f508cf4..0ae8fcc 100644
 --- a/Source/Core/Layout/ContainerBox.h
 +++ b/Source/Core/Layout/ContainerBox.h
 @@ -32,12 +32,13 @@ public:
@@ -922,16 +1045,20 @@ index f508cf4..a499213 100644
  
  protected:
  	ContainerBox(Type type, Element* element, ContainerBox* parent_container);
-@@ -53,6 +54,9 @@ protected:
- 	/// Formats, sizes, and positions all absolute elements whose containing block is this, and offsets relative elements.
- 	void ClosePositionedElements();
+@@ -50,8 +51,11 @@ protected:
+ 	/// @returns True if no overflow occurred, false if it did.
+ 	bool SubmitBox(Vector2f visible_overflow_size, Vector2f scrollable_content_size, const Box& box, float max_height);
  
+-	/// Formats, sizes, and positions all absolute elements whose containing block is this, and offsets relative elements.
+-	void ClosePositionedElements();
++	/// Resolve positioned descendants and return their visible extent relative to the content origin.
++	Vector2f ClosePositionedElements();
++
 +	// Translate the already formatted flow without reapplying relative insets.
 +	void OffsetFlow(Element* parent, float shift);
-+
+ 
  	// Set the element's baseline (proxy for private access to Element).
  	void SetElementBaseline(float element_baseline);
- 	// Calls Element::OnLayout (proxy for private access to Element).
 @@ -77,7 +81,7 @@ private:
  
  	Style::Overflow overflow_x = Style::Overflow::Visible;
@@ -3256,7 +3383,7 @@ index a98cf01..95430fc 100644
  	virtual float GetShrinkToFitWidth() const;
  
 diff --git a/Source/Core/Layout/LayoutDetails.cpp b/Source/Core/Layout/LayoutDetails.cpp
-index c39dbbf..41e67ec 100644
+index c39dbbf..db3ce80 100644
 --- a/Source/Core/Layout/LayoutDetails.cpp
 +++ b/Source/Core/Layout/LayoutDetails.cpp
 @@ -5,13 +5,133 @@
@@ -3634,7 +3761,35 @@ index c39dbbf..41e67ec 100644
  			container = container->GetParent();
  	}
  
-@@ -197,7 +478,7 @@ void LayoutDetails::BuildBoxSizeAndMargins(Box& box, Vector2f min_size, Vector2f
+@@ -173,20 +454,14 @@ ContainingBlock LayoutDetails::GetContainingBlock(ContainerBox* parent_container
+ 
+ 	Vector2f containing_block = box->GetSize(area);
+ 
+-	if (position == Position::Static || position == Position::Relative)
++	// Occupied scrollbars reduce the containing block for both flow and positioned descendants.
++	if (Element* element = container->GetElement())
+ 	{
+-		// For static elements we subtract the scrollbar size so that elements normally don't overlap their parent's
+-		// scrollbars. In CSS, this would also be done for absolutely positioned elements, we might want to copy that
+-		// behavior in the future. If so, we would also need to change the element offset behavior, and ideally also
+-		// make positioned boxes contribute to the scrollable area.
+-		if (Element* element = container->GetElement())
+-		{
+-			ElementScroll* element_scroll = element->GetElementScroll();
+-			if (containing_block.x >= 0.f)
+-				containing_block.x = Math::Max(containing_block.x - element_scroll->GetScrollbarSize(ElementScroll::VERTICAL), 0.f);
+-			if (containing_block.y >= 0.f)
+-				containing_block.y = Math::Max(containing_block.y - element_scroll->GetScrollbarSize(ElementScroll::HORIZONTAL), 0.f);
+-		}
++		ElementScroll* element_scroll = element->GetElementScroll();
++		if (containing_block.x >= 0.f)
++			containing_block.x = Math::Max(containing_block.x - element_scroll->GetScrollbarSize(ElementScroll::VERTICAL), 0.f);
++		if (containing_block.y >= 0.f)
++			containing_block.y = Math::Max(containing_block.y - element_scroll->GetScrollbarSize(ElementScroll::HORIZONTAL), 0.f);
+ 	}
+ 
+ 	return {container, containing_block};
+@@ -197,7 +472,7 @@ void LayoutDetails::BuildBoxSizeAndMargins(Box& box, Vector2f min_size, Vector2f
  {
  	const ComputedValues& computed = element->GetComputedValues();
  
@@ -3643,7 +3798,7 @@ index c39dbbf..41e67ec 100644
  	{
  		// For inline elements, their calculations are straightforward. No worrying about auto margins and dimensions, etc.
  		// Evaluate the margins. Any declared as 'auto' will resolve to 0.
-@@ -210,11 +491,17 @@ void LayoutDetails::BuildBoxSizeAndMargins(Box& box, Vector2f min_size, Vector2f
+@@ -210,11 +485,17 @@ void LayoutDetails::BuildBoxSizeAndMargins(Box& box, Vector2f min_size, Vector2f
  	{
  		// The element is block, so we need to run the box through the ringer to potentially evaluate auto margins and dimensions.
  		BuildBoxWidth(box, computed, min_size.x, max_size.x, containing_block, element, replaced_element);
@@ -3662,7 +3817,7 @@ index c39dbbf..41e67ec 100644
  {
  	RMLUI_ASSERT(element);
  
-@@ -223,7 +510,7 @@ float LayoutDetails::GetShrinkToFitWidth(Element* element, Vector2f containing_b
+@@ -223,7 +504,7 @@ float LayoutDetails::GetShrinkToFitWidth(Element* element, Vector2f containing_b
  	// maximum constraint.
  	Box box;
  	float min_height, max_height;
@@ -3671,7 +3826,7 @@ index c39dbbf..41e67ec 100644
  	LayoutDetails::GetDefiniteMinMaxHeight(min_height, max_height, element->GetComputedValues(), box, containing_block.y);
  
  	if (box.GetSize().x >= 0.f)
-@@ -231,42 +518,91 @@ float LayoutDetails::GetShrinkToFitWidth(Element* element, Vector2f containing_b
+@@ -231,42 +512,91 @@ float LayoutDetails::GetShrinkToFitWidth(Element* element, Vector2f containing_b
  		return box.GetSize().x;
  	}
  
@@ -3708,10 +3863,7 @@ index c39dbbf..41e67ec 100644
 -	float shrink_to_fit_width = layout_box->GetShrinkToFitWidth();
 -	if (containing_block.x >= 0)
 +	else
- 	{
--		const float available_width =
--			Math::Max(0.f, containing_block.x - box.GetSizeAcross(BoxDirection::Horizontal, BoxArea::Margin, BoxArea::Padding));
--		shrink_to_fit_width = Math::Min(shrink_to_fit_width, available_width);
++	{
 +		// Use a large size for the box content width, so that it is practically unconstrained. This makes the formatting
 +		// procedure act as if under a maximum content constraint. Children with percentage sizing values may be scaled
 +		// based on this width (such as 'width' or 'margin'), if so, the layout is considered undefined like in CSS 2.
@@ -3728,7 +3880,10 @@ index c39dbbf..41e67ec 100644
 +		shrink_to_fit_width = layout_box->GetShrinkToFitWidth();
 +	}
 +	if (!intrinsic_width && containing_block.x >= 0)
-+	{
+ 	{
+-		const float available_width =
+-			Math::Max(0.f, containing_block.x - box.GetSizeAcross(BoxDirection::Horizontal, BoxArea::Margin, BoxArea::Padding));
+-		shrink_to_fit_width = Math::Min(shrink_to_fit_width, available_width);
 +		// CSS 2.1 section 10.3.7: shrink-to-fit width is
 +		// min(max(preferred minimum width, available width), preferred width),
 +		// where 'left' and 'right' take part in an absolutely positioned element's available width.
@@ -3785,7 +3940,7 @@ index c39dbbf..41e67ec 100644
  ComputedAxisSize LayoutDetails::BuildComputedVerticalSize(const ComputedValues& computed)
  {
  	return ComputedAxisSize{computed.height(), computed.min_height(), computed.max_height(), computed.padding_top(), computed.padding_bottom(),
-@@ -383,7 +719,7 @@ Vector2f LayoutDetails::CalculateSizeForReplacedElement(const Vector2f specified
+@@ -383,7 +713,7 @@ Vector2f LayoutDetails::CalculateSizeForReplacedElement(const Vector2f specified
  }
  
  void LayoutDetails::BuildBoxWidth(Box& box, const ComputedValues& computed, float min_width, float max_width, Vector2f containing_block,
@@ -3794,7 +3949,7 @@ index c39dbbf..41e67ec 100644
  {
  	RMLUI_ZoneScoped;
  
-@@ -416,7 +752,7 @@ void LayoutDetails::BuildBoxWidth(Box& box, const ComputedValues& computed, floa
+@@ -416,7 +746,7 @@ void LayoutDetails::BuildBoxWidth(Box& box, const ComputedValues& computed, floa
  	auto GetInsetWidth = [&] {
  		// For absolutely positioned elements (and only those), the 'left' and 'right' values are part of the box's width constraint.
  		if (absolutely_positioned)
@@ -3803,7 +3958,7 @@ index c39dbbf..41e67ec 100644
  		return 0.f;
  	};
  
-@@ -425,9 +761,12 @@ void LayoutDetails::BuildBoxWidth(Box& box, const ComputedValues& computed, floa
+@@ -425,9 +755,12 @@ void LayoutDetails::BuildBoxWidth(Box& box, const ComputedValues& computed, floa
  	{
  		// Apply the shrink-to-fit algorithm here to find the width of the element.
  		// See CSS 2.1 section 10.3.7 for when this should be applied.
@@ -3818,7 +3973,7 @@ index c39dbbf..41e67ec 100644
  
  		if (!shrink_to_fit)
  		{
-@@ -435,40 +774,28 @@ void LayoutDetails::BuildBoxWidth(Box& box, const ComputedValues& computed, floa
+@@ -435,40 +768,28 @@ void LayoutDetails::BuildBoxWidth(Box& box, const ComputedValues& computed, floa
  			content_area.x = containing_block.x - (GetInsetWidth() + box.GetSizeAcross(BoxDirection::Horizontal, BoxArea::Margin, BoxArea::Padding));
  			content_area.x = Math::Max(0.0f, content_area.x);
  		}
@@ -3873,7 +4028,7 @@ index c39dbbf..41e67ec 100644
  }
  
  void LayoutDetails::BuildBoxHeight(Box& box, const ComputedValues& computed, float min_height, float max_height, float containing_block_height)
-@@ -504,7 +831,7 @@ void LayoutDetails::BuildBoxHeight(Box& box, const ComputedValues& computed, flo
+@@ -504,7 +825,7 @@ void LayoutDetails::BuildBoxHeight(Box& box, const ComputedValues& computed, flo
  	auto GetInsetHeight = [&] {
  		// For absolutely positioned elements (and only those), the 'top' and 'bottom' values are part of the box's height constraint.
  		if (absolutely_positioned)

@@ -1125,6 +1125,37 @@ test("writes an element's text and the string attributes it reflects through the
         assert.match(cpp, pattern);
 });
 
+test("positioned overflow reaches Window scroll extents and clamps offsets after inset changes", (t) => {
+    const { cpp, manifest } = compileIrSource(
+        `const box = document.createElement("div");
+box.style.cssText = "position:absolute;left:0;top:0;width:40px;height:20px;overflow:hidden";
+const inner = document.createElement("div");
+inner.style.cssText = "width:10px;height:50px";
+box.appendChild(inner);
+const fit = document.createElement("div");
+fit.style.cssText = "position:absolute;left:100px;top:0;width:40px;height:30px";
+const viewport = document.createElement("div");
+viewport.style.cssText = "position:absolute;left:150px;top:0;width:120px;height:76px;overflow:hidden";
+const tile = document.createElement("div");
+tile.style.cssText = "position:absolute;left:160px;top:400px;width:24px;height:26px";
+viewport.append(tile);
+document.body.append(box, fit, viewport);
+box.id = "box";
+fit.id = "fit";
+tile.id = "tile";
+viewport.id = "viewport";
+void [box.scrollWidth, box.scrollHeight, fit.scrollHeight, viewport.scrollWidth, viewport.scrollHeight];
+viewport.scrollLeft = 500;
+viewport.scrollTop = 500;
+globalThis.close();`,
+        { fileName: "dom-scroll-extent.ts" },
+    );
+    for (const field of ["scroll_width", "scroll_height"])
+        assert.ok(cpp.includes(`.unzoomed().${field}`));
+    assert.ok(!manifest.features.includes("input:dom"));
+    runWindowUi(t, "dom-scroll-extent", cpp);
+});
+
 test("optional element scrolling reaches the document without enabling input", () => {
     const body = `function scroll(node: HTMLElement | null) { node?.scrollIntoView?.({ block: "end" }); }
 scroll(null);`;
