@@ -232,6 +232,41 @@ int main() try {
         expect_near(static_cast<float>(rotated.bounding_height), 14.f);
     }
     {
+        // A child can precede its transformed ancestor in the measurement walk.
+        // Siblings share the current transform, never the previous layout's.
+        Engine engine;
+        const auto first = ui_create_element(engine, "div");
+        const auto parent = ui_create_element(engine, "div");
+        const auto last = ui_create_element(engine, "div");
+        ui_set_attribute(engine, parent, "style",
+                         "position:absolute;left:100px;top:200px;width:160px;height:80px;"
+                         "transform-origin:0 0;transform:scale(.5)");
+        for (auto child : {first, last}) {
+            ui_set_attribute(engine, child, "style",
+                             "position:absolute;top:10px;width:32px;height:16px;");
+            ui_append_child(engine, parent, child);
+        }
+        ui_set_style_property(engine, first, "left", "20px");
+        ui_set_style_property(engine, last, "left", "80px");
+        ui_append_to_root(engine, parent);
+        pal::UiRmlRuntime runtime(engine, window, 1280, 720);
+        const auto check = [&](double scale) {
+            pal::update_ui_rml_runtime(runtime, 1280, 720);
+            const auto a = ui_get_client_rect(engine, first);
+            const auto b = ui_get_client_rect(engine, last);
+            assert(a.left == 100 + 20 * scale && b.left == 100 + 80 * scale);
+            assert(a.top == 200 + 10 * scale && b.top == a.top);
+            assert(a.bounding_width == 32 * scale && b.bounding_width == a.bounding_width);
+        };
+        check(.5);
+        ui_set_style_property(engine, parent, "transform", "scale(.75)");
+        check(.75);
+        ui_set_style_property(engine, parent, "transform", "none");
+        check(1);
+        ui_set_style_property(engine, parent, "transform", "scale(.5)");
+        check(.5);
+    }
+    {
         Engine engine;
         const auto wrapper = ui_create_element(engine, "div");
         ui_set_attribute(engine, wrapper, "style",

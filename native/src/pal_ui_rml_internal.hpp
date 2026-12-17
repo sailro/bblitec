@@ -1760,7 +1760,8 @@ struct UiRmlRuntime {
      * An SVG child's bounding box: its drawn geometry's bounds (a text's, its textPath's glyphs)
      * in its root's content box. SVG graphics have no client box.
      */
-    void svg_client_rect(UiElementHandle handle, UiElementRecord& record) const;
+    void svg_client_rect(UiElementHandle handle, UiElementRecord& record,
+                         Rml::UnorderedSet<Rml::Element*>& resolved) const;
 
     void refresh_svg_elements();
 

@@ -1764,8 +1764,9 @@ bool UiRmlRuntime::sync_container_queries() {
 }
 
 // Project the four corners, keeping offset, client and scroll dimensions in layout space.
-static UiClientRect project_client_rect(UiClientRect rect, Rml::Element& element) {
-    const auto* transform = element.EnsureTransformMatrix();
+static UiClientRect project_client_rect(UiClientRect rect, Rml::Element& element,
+                                        Rml::UnorderedSet<Rml::Element*>& resolved) {
+    const auto* transform = element.EnsureTransformMatrix(&resolved);
     if (!transform)
         return rect;
     Rml::Vector2f start{float(rect.left), float(rect.top)};
@@ -1803,6 +1804,7 @@ static UiClientRect project_client_rect(UiClientRect rect, Rml::Element& element
 void UiRmlRuntime::sync_client_rects(bool all_elements,
                                      const std::vector<UiElementHandle>* dirty_roots) {
     const std::size_t limit = std::min(projected_elements.size(), engine.ui_elements.size());
+    Rml::UnorderedSet<Rml::Element*> resolved;
     const auto update_one = [&](std::uint32_t index, bool force_rect) -> bool {
         UiElementRecord& record = engine.ui_elements[index];
         if (record.retired)
@@ -1832,7 +1834,7 @@ void UiRmlRuntime::sync_client_rects(bool all_elements,
             record.client_rect = {};
             record.content_box = {};
             if (pal::ui_svg_shape(record))
-                svg_client_rect(UiElementHandle{index, record.generation}, record);
+                svg_client_rect(UiElementHandle{index, record.generation}, record, resolved);
             return updated || record.client_rect != prev_rect || record.content_box != prev_box;
         }
         if (element->GetComputedValues().display() == Rml::Style::Display::None) {
@@ -1851,7 +1853,7 @@ void UiRmlRuntime::sync_client_rects(bool all_elements,
              offset_width, offset_height, element->GetScrollLeft(), element->GetScrollTop(),
              element->GetComputedValues().zoom(), element->GetScrollWidth(),
              element->GetScrollHeight()},
-            *element);
+            *element, resolved);
         const auto* transform = element->GetTransformMatrix();
         const Rml::Vector2f content = element->GetAbsoluteOffset(Rml::BoxArea::Content);
         const Rml::Vector2f content_size = element->GetBox().GetSize(Rml::BoxArea::Content);
@@ -1963,7 +1965,8 @@ std::optional<UiElementHandle> UiRmlRuntime::svg_hit(UiElementHandle root,
  * An SVG child's bounding box: its drawn geometry's bounds (a text's, its textPath's glyphs)
  * in its root's content box. SVG graphics have no client box.
  */
-void UiRmlRuntime::svg_client_rect(UiElementHandle handle, UiElementRecord& record) const {
+void UiRmlRuntime::svg_client_rect(UiElementHandle handle, UiElementRecord& record,
+                                   Rml::UnorderedSet<Rml::Element*>& resolved) const {
     const auto root = svg_root_of(handle);
     if (!root)
         return;
@@ -1988,8 +1991,9 @@ void UiRmlRuntime::svg_client_rect(UiElementHandle handle, UiElementRecord& reco
     }
     if (left > right)
         return;
-    record.client_rect = project_client_rect({left, top, 0, 0, right - left, bottom - top, 0, 0, 1},
-                                             *handle_at(projected_elements, *root).element);
+    record.client_rect =
+        project_client_rect({left, top, 0, 0, right - left, bottom - top, 0, 0, 1},
+                            *handle_at(projected_elements, *root).element, resolved);
 }
 
 void UiRmlRuntime::refresh_svg_elements() {
