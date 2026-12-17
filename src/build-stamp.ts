@@ -206,6 +206,7 @@ export function executableDeployedShaderSuffixes(
 /** One directory a build deploys beside its executable. */
 interface DeployedPayload {
     label: "shaders" | "assets";
+    stamp: string;
     source: string;
     deployed: string;
     /** Whether the build deploys this source file (a `/`-separated relative path). */
@@ -231,6 +232,7 @@ export function deployedPayloads(
     return [
         {
             label: "shaders",
+            stamp: resolve(buildDirectory, "bblite-shaders-deployed.stamp"),
             source: resolve(generatedDirectory, "upstream/shaders"),
             deployed: resolve(executableDirectory, "shaders"),
             deploys: (path) =>
@@ -241,6 +243,13 @@ export function deployedPayloads(
         },
         {
             label: "assets",
+            stamp: resolve(
+                buildDirectory,
+                resolve(executableDirectory) ===
+                    resolve(buildDirectory, "Release")
+                    ? ".bblite_assets-Release.stamp"
+                    : ".bblite_assets.stamp",
+            ),
             source: resolve(generatedDirectory, "assets"),
             deployed: resolve(executableDirectory, "assets"),
             deploys: () => true,
@@ -337,18 +346,10 @@ export function payloadOrphans(
  * invalidate that stamp. Only compare bytes for files touched since sync.
  */
 export function invalidateStaleDeployment(
-    buildDirectory: string,
     payload: DeployedPayload,
     expected = expectedPayload(payload),
 ): void {
-    const stamp = resolve(
-        buildDirectory,
-        payload.label === "shaders"
-            ? "bblite-shaders-deployed.stamp"
-            : payload.deployed === resolve(buildDirectory, "Release/assets")
-              ? ".bblite_assets-Release.stamp"
-              : ".bblite_assets.stamp",
-    );
+    const { stamp } = payload;
     const marker = statSync(stamp, { throwIfNoEntry: false });
     if (!marker) return;
     for (const name of expected) {

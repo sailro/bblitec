@@ -1474,7 +1474,7 @@ function prepareDeployment(scene: (typeof scenes)[number]): void {
         for (const path of payloadOrphans(payload, files, expected)) {
             rmSync(resolve(payload.deployed, path), { force: true });
         }
-        invalidateStaleDeployment(build, payload, expected);
+        invalidateStaleDeployment(payload, expected);
     }
 }
 

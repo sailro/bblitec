@@ -38,7 +38,6 @@
 //     `generated/` has always been undone by the next compile; the output
 //     digest keeps that contract, since a rewritten or missing output is a
 //     miss.
-import { createHash } from "node:crypto";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { dirname, isAbsolute, relative, resolve } from "node:path";
 import { createRequire } from "node:module";
@@ -66,6 +65,7 @@ import {
 import { artifactDirectory } from "./tooling/artifacts.js";
 import { arrayOf, isRecord, isString } from "./json-fields.js";
 import { compilerDistSource } from "./repository-root.js";
+import { repositoryRelativePath } from "./upstream-source.js";
 import type { HostPageProgram } from "./compiler/types.js";
 
 const requireModule = createRequire(import.meta.url);
@@ -242,13 +242,10 @@ export function compilerFingerprint(
     const record = generationStampPath("compiler/closure", repositoryRoot);
     const digest = (files: string[]): string =>
         hashEntries(
-            files.map((file) => {
-                const path = relative(root, file).replaceAll("\\", "/");
-                const sha = createHash("sha256")
-                    .update(readFileSync(file))
-                    .digest("hex");
-                return `${path}\t${sha}`;
-            }),
+            files.map(
+                (file) =>
+                    `${repositoryRelativePath(root, file)}\t${contentDigest(file)}`,
+            ),
         );
     try {
         const previous: unknown = JSON.parse(readFileSync(record, "utf8"));
@@ -274,7 +271,7 @@ export function compilerFingerprint(
     if (!files) return contentFingerprint([root]);
     const fingerprint = digest(files);
     writeJsonRecord(record, {
-        files: files.map((file) => relative(root, file).replaceAll("\\", "/")),
+        files: files.map((file) => repositoryRelativePath(root, file)),
         digest: fingerprint,
     });
     return fingerprint;
@@ -460,9 +457,7 @@ export function packagingFingerprint(
             return value;
         },
     );
-    return supported
-        ? createHash("sha256").update(text).digest("hex")
-        : undefined;
+    return supported ? hashEntries([text]) : undefined;
 }
 
 /** A source edit can change the application C++ without changing any packaging input. */

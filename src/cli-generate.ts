@@ -751,12 +751,10 @@ export async function generate(
         refreshBuildStamp(outputPath, { repositoryRoot });
     };
     const projection = reuse && packagingProjection(result);
-    if (reuse && projection) {
-        const packaging = reuse(projection);
-        if (packaging) {
-            writeApplication();
-            return { packaging };
-        }
+    const reused = projection && reuse(projection);
+    if (reused) {
+        writeApplication();
+        return { packaging: reused };
     }
 
     // The frozen node-particle bake is a Chromium run that nothing between

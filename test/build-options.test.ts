@@ -882,7 +882,7 @@ test("deployment repairs missing or changed copies and adds older assets", (t) =
         runCaptured(cmake, ["--build", build], "deploy fixture");
     const deploy = () => {
         for (const payload of deployedPayloads(build, root))
-            invalidateStaleDeployment(build, payload);
+            invalidateStaleDeployment(payload);
         return buildOnly();
     };
     buildOnly();

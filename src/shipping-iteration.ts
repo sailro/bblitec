@@ -117,7 +117,7 @@ export async function buildShippingTree(
         await run("configure", args);
     if (state.dependencies !== undefined)
         for (const payload of deployedPayloads(directory, scene.output))
-            invalidateStaleDeployment(directory, payload);
+            invalidateStaleDeployment(payload);
     await run("build", [
         "--build",
         directory,
