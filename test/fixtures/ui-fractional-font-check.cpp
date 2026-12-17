@@ -311,14 +311,18 @@ void check_transform_origin(Rml::Context& layout, Recorder& recorder) {
 }
 
 void check_layer_origin(Rml::Context& layout, Recorder& recorder, Clock& clock) {
-    auto* document = layout.LoadDocumentFromMemory(R"(<rml><head><style>
+    auto* document = layout.CreateDocument();
+    assert(document);
+    const Rml::String sheet = R"(
+        body { --ink:#222; --family:fixture; --size:14px; --zoom:1; zoom:var(--zoom); }
         @keyframes glow { from { opacity:.9; } to { opacity:.99; } }
         .panel { position:absolute; width:100px; height:80px; transform:scale(.8); transition:transform 240ms ease; animation:glow 2s linear infinite alternate; }
         .panel.open { transform:scale(1); }
-        .row { position:absolute; top:10.375px; width:90px; height:60px; background-color:#080; }
-        .label { font-family:fixture; font-size:14px; line-height:20px; }
-    </style></head><body><div class="panel" id="panel"></div></body></rml>)");
-    assert(document);
+        .row { position:absolute; top:10.375px; width:90px; height:60px; background-color:#080; color:var(--ink); }
+        .label { font:normal var(--size)/20px var(--family); }
+    )";
+    document->SetStyleSheetContainer(Rml::Factory::InstanceStyleSheetString(sheet));
+    document->SetInnerRML("<div class='panel' id='panel'></div>");
     const auto row =
         "<div class='row' id='row'><div class='label' id='label'>A</div>"
         "<img src='tile.png' style='position:absolute;top:30px;width:12px;height:10px;'/></div>";
@@ -346,17 +350,57 @@ void check_layer_origin(Rml::Context& layout, Recorder& recorder, Clock& clock) 
     assert(document->GetElementById("row")->GetAbsoluteOffset(Rml::BoxArea::Border).y == 10.75f);
     assert(recorder.glyph_top == glyph && recorder.image_top == 40 &&
            recorder.background_top == 10);
+    // A regenerated sheet may use different viewport units elsewhere while this
+    // layer's inherited colors, zoom and font shorthand resolve to the same values.
+    layout.SetDimensions({639, 240});
+    document->SetStyleSheetContainer(
+        Rml::Factory::InstanceStyleSheetString(sheet + ".unused { width:32px; }"));
+    paint(2);
+    assert(recorder.glyph_top == glyph && recorder.image_top == 40 &&
+           recorder.background_top == 10);
     // Repainting the text and image does not move the untouched background.
     document->GetElementById("label")->SetProperty("color", "#123456");
     paint(1);
     assert(recorder.glyph_top == glyph + 1 && recorder.image_top == 41 &&
            recorder.background_top == 10);
+    // Changing only the layer's position preserves each item's last raster origin.
+    panel->SetProperty("top", ".125px");
+    paint(1);
+    assert(recorder.glyph_top == glyph + 1 && recorder.image_top == 41 &&
+           recorder.background_top == 10);
+    panel->SetProperty("top", ".375px");
+    paint(1);
     // A reattached subtree cannot reuse the previous layer's background origin.
     auto detached = panel->RemoveChild(panel->GetChild(0));
     panel->AppendChild(std::move(detached));
     paint(1);
     assert(recorder.glyph_top == glyph + 1 && recorder.image_top == 41 &&
            recorder.background_top == 11);
+    document->SetStyleSheetContainer(
+        Rml::Factory::InstanceStyleSheetString(sheet + "body { --size:16px; --ink:#443322; }"));
+    paint(2);
+    assert(document->GetElementById("label")->GetComputedValues().font_size() == 16);
+    assert(document->GetElementById("row")->GetComputedValues().color().red == 68);
+    // A non-scaling effect retains the fractional paint origin until the layer ends.
+    panel->SetClassNames("");
+    panel->SetProperty("position", "absolute");
+    panel->SetProperty("will-change", "opacity");
+    panel->SetInnerRML(row);
+    paint(2);
+    assert(recorder.image_top == 41 && recorder.background_top == 11);
+    panel->SetProperty("top", ".625px");
+    paint(2);
+    assert(recorder.image_top == 42 && recorder.background_top == 12);
+    panel->SetProperty("will-change", "auto");
+    paint(2);
+    assert(recorder.image_top == 41 && recorder.background_top == 11);
+    panel->SetProperty("will-change", "opacity");
+    paint(2);
+    assert(recorder.image_top == 41 && recorder.background_top == 11);
+    panel->SetProperty("top", ".375px");
+    paint(2);
+    assert(recorder.image_top == 40 && recorder.background_top == 10);
+    layout.SetDimensions({640, 240});
     document->Close();
     layout.Update();
     assert(Rml::ReleaseTexture("tile.png"));
