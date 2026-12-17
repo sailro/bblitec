@@ -392,7 +392,7 @@ UiRmlRuntime::UiRmlRuntime(Engine& engine, SDL_Window* window, std::uint32_t wid
         if (update_gradient_text())
             context->Update();
         static_cast<void>(sync_hover_states());
-        if (sync_svg_current_colors()) {
+        if (sync_svg_computed_styles()) {
             context->Update();
         }
         update_intrinsic_widths();
@@ -863,7 +863,7 @@ void update_ui_rml_runtime(UiRmlRuntime& runtime, std::uint32_t width, std::uint
         runtime.invalidate_gradient_text();
     }
     if (ui_dirty && !pure_text_localized) {
-        if (runtime.sync_svg_current_colors())
+        if (runtime.sync_svg_computed_styles())
             post_decorations_changed = true;
         if (runtime.refresh_gradient_text())
             post_decorations_changed = true;

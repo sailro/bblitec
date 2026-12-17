@@ -1043,6 +1043,29 @@ std::optional<UiSvgFont> UiRmlRuntime::svg_font(const std::string& family, int w
 #endif
 }
 
+static bool svg_parent_ignores_pointer(Rml::Element& raw) {
+    const auto* parent = raw.GetParentNode();
+    return parent &&
+           parent->GetComputedValues().pointer_events() == Rml::Style::PointerEvents::None;
+}
+
+static UiSvgTextStyle svg_text_style(Rml::Element& raw) {
+    const auto& computed = raw.GetComputedValues();
+    UiSvgTextStyle style;
+    // The SVG's user units are CSS pixels: the computed size carries the density ratio.
+    style.font_family = computed.font_family();
+    style.font_size =
+        computed.font_size() / Rml::ElementUtilities::GetDensityIndependentPixelRatio(&raw);
+    style.font_weight = static_cast<int>(computed.font_weight());
+    style.italic = computed.font_style() == Rml::Style::FontStyle::Italic;
+    style.text_transform =
+        computed.text_transform() == Rml::Style::TextTransform::Uppercase    ? "uppercase"
+        : computed.text_transform() == Rml::Style::TextTransform::Lowercase  ? "lowercase"
+        : computed.text_transform() == Rml::Style::TextTransform::Capitalize ? "capitalize"
+                                                                             : "none";
+    return style;
+}
+
 void UiRmlRuntime::sync_svg_element(UiElementHandle handle, Rml::Element& raw,
                                     bool attributes_changed, bool unchanged_root) {
     const auto& root = ui_element(engine, handle);
@@ -1054,14 +1077,12 @@ void UiRmlRuntime::sync_svg_element(UiElementHandle handle, Rml::Element& raw,
     auto previous = std::move(drawing.svg_drawing);
     const auto& computed = raw.GetComputedValues();
     const auto color = computed.color();
-    const auto* parent = raw.GetParentNode();
-    UiSvgDrawingInputs inputs{color,
-                              parent && parent->GetComputedValues().pointer_events() ==
-                                            Rml::Style::PointerEvents::None,
-                              {},
-                              {}};
+    UiSvgDrawing next;
+    auto& inputs = next.inputs;
+    inputs.color = color;
+    inputs.parent_ignores_pointer = svg_parent_ignores_pointer(raw);
     bool reusable = unchanged_root && previous && drawing.child_order == root.children;
-    bool vector_only = true;
+    bool has_image = false;
     const auto collect = [&](UiElementHandle node) -> const auto& {
         if (engine.dom_input && engine.dom_input->pointer_elements.contains(node.value))
             inputs.pointer_targets.push_back(node);
@@ -1084,9 +1105,9 @@ void UiRmlRuntime::sync_svg_element(UiElementHandle handle, Rml::Element& raw,
         // path can tell when it must rebuild this root's markup and hit regions.
         const auto& record = ui_element(engine, node);
         auto& projected = handle_at(projected_elements, node);
-        // Text and images depend on font or resource state outside this tree.
-        if (record.tag == "text" || record.tag == "textPath" || record.tag == "image")
-            vector_only = false;
+        has_image = has_image || record.tag == "image";
+        if (!inputs.text && (record.tag == "text" || record.tag == "textPath"))
+            inputs.text = svg_text_style(raw);
         if (!ui_svg_shape(record) || !record.inner_rml.empty() || !record.event_callbacks.empty() ||
             !record.click_callbacks.empty() || projected.attributes != record.attributes ||
             projected.style_properties != record.style_properties ||
@@ -1118,7 +1139,14 @@ void UiRmlRuntime::sync_svg_element(UiElementHandle handle, Rml::Element& raw,
     };
     for (const auto child : root.children)
         sync_shape(sync_shape, child);
-    if (reusable && vector_only && *previous == inputs) {
+    // The filter resolver accepts absolute lengths and currentColor, already
+    // tracked by the matched declarations, shape records and root color.
+    const auto same_face = [&](const UiSvgDrawing::Face& face) {
+        const auto font = svg_font(face.family, face.weight, inputs.text->italic);
+        return font && font->family == face.resolved;
+    };
+    if (reusable && !has_image && previous->inputs == inputs &&
+        std::ranges::all_of(previous->faces, same_face)) {
         drawing.svg_drawing = std::move(previous);
         return;
     }
@@ -1140,19 +1168,13 @@ void UiRmlRuntime::sync_svg_element(UiElementHandle handle, Rml::Element& raw,
     };
     context.color = "rgba(" + std::to_string(color.red) + "," + std::to_string(color.green) + "," +
                     std::to_string(color.blue) + "," + std::to_string(color.alpha / 255.0) + ")";
-    // The SVG's user units are CSS pixels: the computed size carries the density ratio.
-    context.font_family = computed.font_family();
-    context.font_size =
-        computed.font_size() / Rml::ElementUtilities::GetDensityIndependentPixelRatio(&raw);
-    context.font_weight = static_cast<int>(computed.font_weight());
-    context.italic = computed.font_style() == Rml::Style::FontStyle::Italic;
-    context.text_transform =
-        computed.text_transform() == Rml::Style::TextTransform::Uppercase    ? "uppercase"
-        : computed.text_transform() == Rml::Style::TextTransform::Lowercase  ? "lowercase"
-        : computed.text_transform() == Rml::Style::TextTransform::Capitalize ? "capitalize"
-                                                                             : "none";
-    context.fonts = [this](const std::string& family, int weight, bool italic) {
-        return svg_font(family, weight, italic);
+    if (inputs.text)
+        context.text = *inputs.text;
+    context.fonts = [&](const std::string& family, int weight, bool italic) {
+        auto font = svg_font(family, weight, italic);
+        if (font && !has_image)
+            next.faces.push_back({family, weight, font->family});
+        return font;
     };
     // pointer-events inherits: the root's parent gives the value the root does not declare.
     if (inputs.parent_ignores_pointer)
@@ -1210,8 +1232,9 @@ void UiRmlRuntime::sync_svg_element(UiElementHandle handle, Rml::Element& raw,
                                           children_take_pointer && !markup.takes_pointer
                                               ? std::optional<Rml::String>{"auto"}
                                               : std::nullopt);
-    if (vector_only)
-        drawing.svg_drawing = std::make_unique<UiSvgDrawingInputs>(std::move(inputs));
+    // Image roots also need post-layout style reconciliation, but never
+    // reuse their markup: the resource can change independently of the DOM.
+    drawing.svg_drawing = std::make_unique<UiSvgDrawing>(std::move(next));
 }
 
 void UiRmlRuntime::record_projected_revisions() {
@@ -2018,11 +2041,25 @@ void UiRmlRuntime::check_percentage_svg_viewports() const {
     }
 }
 
-bool UiRmlRuntime::sync_svg_current_colors() {
+bool UiRmlRuntime::sync_svg_computed_styles() {
     check_percentage_svg_viewports();
     bool changed = false;
     // A shape edit or focus rule can change the paint without changing the root list.
     for (Rml::Element* element : svg_elements) {
+        // Initial projection precedes attachment. After layout, inherited
+        // typography can change glyph cells, and color can change mixed paints
+        // and drop shadows even when the plugin's XML stays the same.
+        if (const auto found = event_targets.find(element); found != event_targets.end()) {
+            const auto index = found->second.element;
+            const auto& drawing = projected_elements.at(index).svg_drawing;
+            if (drawing &&
+                (drawing->inputs.color != element->GetComputedValues().color() ||
+                 drawing->inputs.parent_ignores_pointer != svg_parent_ignores_pointer(*element) ||
+                 (drawing->inputs.text && *drawing->inputs.text != svg_text_style(*element)))) {
+                sync_svg_element(ui_element_handle_at(engine, index), *element, false);
+                changed = true;
+            }
+        }
         if (!element->HasAttribute("data-bbl-current-color"))
             continue;
         const Rml::Style::ComputedValues& computed = element->GetComputedValues();

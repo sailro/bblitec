@@ -139,10 +139,10 @@ inline void ui_validate_svg_attribute(const UiElementRecord& record, std::string
     const auto one_of = [name](std::initializer_list<std::string_view> names) {
         return std::find(names.begin(), names.end(), name) != names.end();
     };
-    const bool common =
-        one_of({"id", "class", "fill", "stroke", "stroke-width", "stroke-linecap",
-                "stroke-linejoin", "stroke-opacity", "fill-opacity", "paint-order", "opacity",
-                "transform", "fill-rule", "clip-rule", "stroke-dasharray", "stroke-dashoffset"});
+    const bool common = one_of({"id", "class", "fill", "stroke", "stroke-width", "stroke-linecap",
+                                "stroke-linejoin", "stroke-opacity", "fill-opacity", "paint-order",
+                                "opacity", "transform", "fill-rule", "clip-rule",
+                                "stroke-dasharray", "stroke-dashoffset", "pointer-events"});
     const bool root = record.tag == "svg" && one_of({"viewBox", "width", "height", "xmlns", "style",
                                                      "hidden", "preserveAspectRatio"});
     const bool path = record.tag == "path" && name == "d";
@@ -245,14 +245,20 @@ struct UiSvgFont {
 /** The face a CSS family list resolves to at a weight and style; nullopt when none loads. */
 using UiSvgFonts = std::function<std::optional<UiSvgFont>(const std::string&, int, bool)>;
 
-/** What a created SVG takes from its HTML element: color for currentColor, the font. */
-struct UiSvgContext {
-    std::string color;
+/** Inherited text inputs in SVG user units. */
+struct UiSvgTextStyle {
     std::string font_family;
     double font_size = 16;
     int font_weight = 400;
     bool italic = false;
     std::string text_transform = "none";
+    bool operator==(const UiSvgTextStyle&) const = default;
+};
+
+/** What a created SVG takes from its HTML element: color for currentColor, the font. */
+struct UiSvgContext {
+    std::string color;
+    UiSvgTextStyle text;
     // The root's pointer-events, declared or inherited from its HTML parent.
     std::string pointer_events = "auto";
     UiSvgFonts fonts;
@@ -370,10 +376,10 @@ inline UiSvgMarkup ui_svg_markup(const Engine& engine, UiElementHandle root_hand
                                    : property == "stroke" ? "none"
                                                           : "");
     }
-    const Typography root_typography =
-        typography_of(root_handle, root,
-                      {std::to_string(context.font_size), context.font_family,
-                       std::to_string(context.font_weight), "0", context.text_transform, "start"});
+    const Typography root_typography = typography_of(
+        root_handle, root,
+        {std::to_string(context.text.font_size), context.text.font_family,
+         std::to_string(context.text.font_weight), "0", context.text.text_transform, "start"});
     // Each drawn element: its paints, its XML given the presentation attributes, its geometry.
     struct Drawn {
         Presentation values;
@@ -420,7 +426,7 @@ inline UiSvgMarkup ui_svg_markup(const Engine& engine, UiElementHandle root_hand
                                 : weight == "normal"
                                     ? 400
                                     : static_cast<int>(ui_svg_pixels(typography[2], "font-weight")),
-                                context.italic)
+                                context.text.italic)
                 : std::nullopt;
         if (!font)
             throw std::runtime_error("Retained SVG text requires a loaded font face for '" +

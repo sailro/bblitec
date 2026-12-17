@@ -904,14 +904,26 @@ struct UiOutlineRing {
     std::array<Rml::Vector2f, 4> radii{};
 };
 
-/** Inputs outside the projected shape records that determine a vector drawing.
+/** Inputs outside the projected shape records that determine a drawing.
  * Match the rules on each pass: an ancestor or sibling can change the cascade. */
 struct UiSvgDrawingInputs {
     Rml::Colourb color;
     bool parent_ignores_pointer = false;
     std::vector<UiElementHandle> pointer_targets;
     std::vector<std::tuple<UiElementHandle, std::size_t, std::uint32_t, std::string>> rules;
+    std::optional<UiSvgTextStyle> text;
     bool operator==(const UiSvgDrawingInputs&) const = default;
+};
+
+/** Retain resolved values, never font callbacks or pointers into the cascade. */
+struct UiSvgDrawing {
+    UiSvgDrawingInputs inputs;
+    struct Face {
+        std::string family;
+        int weight;
+        std::string resolved;
+    };
+    std::vector<Face> faces;
 };
 
 struct ProjectedUiElement {
@@ -919,7 +931,7 @@ struct ProjectedUiElement {
     std::string text;
     std::string inner_rml;
     std::string svg_markup;
-    std::unique_ptr<UiSvgDrawingInputs> svg_drawing;
+    std::unique_ptr<UiSvgDrawing> svg_drawing;
     // A created SVG root's drawn geometry and viewBox, and its pointer-events while only children
     // take it.
     std::vector<UiSvgHitShape> svg_hits;
@@ -1775,7 +1787,7 @@ struct UiRmlRuntime {
      */
     void check_percentage_svg_viewports() const;
 
-    bool sync_svg_current_colors();
+    bool sync_svg_computed_styles();
 
     Engine& engine;
     SDL_Window* window = nullptr;

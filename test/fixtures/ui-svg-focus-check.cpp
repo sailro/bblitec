@@ -232,6 +232,97 @@ static void check_svg_viewport(bbl::Engine& engine, bbl::pal::UiRmlRuntime& runt
     ui_remove(engine, host);
 }
 
+static void check_svg_text_inputs(bbl::Engine& engine, bbl::pal::UiRmlRuntime& runtime) {
+    using namespace bbl;
+    const auto host = ui_create_element(engine, "div");
+    const auto sibling = ui_create_element(engine, "div");
+    const auto svg = ui_create_svg_element(engine, "svg");
+    const auto label = ui_create_svg_element(engine, "text");
+    ui_set_attribute(engine, host, "style",
+                     "position:absolute;left:120px;top:15px;font-size:12px;");
+    ui_set_attribute(engine, svg, "width", "140");
+    ui_set_attribute(engine, svg, "height", "50");
+    ui_set_attribute(engine, label, "y", "25");
+    ui_set_attribute(engine, label, "pointer-events", "all");
+    ui_set_text(engine, label, "abc");
+    ui_append_child(engine, svg, label);
+    const auto mark = ui_create_svg_element(engine, "rect");
+    ui_set_attribute(engine, mark, "width", "6");
+    ui_set_attribute(engine, mark, "height", "6");
+    ui_set_style_property(engine, mark, "filter", "drop-shadow(2px 0)");
+    ui_append_child(engine, svg, mark);
+    ui_append_child(engine, host, svg);
+    ui_append_to_root(engine, host);
+    ui_append_to_root(engine, sibling);
+    const auto update = [&]() -> const auto& {
+        pal::update_ui_rml_runtime(runtime, 320, 240);
+        return runtime.projected_elements.at(svg.value);
+    };
+    const auto& first = update();
+    const auto advance = first.svg_hits.at(0).cells.at(0).advance;
+    assert(advance > 0 && first.svg_markup.find("abc") != std::string::npos);
+    const auto& last = first.svg_hits.at(0).cells.back();
+    const pal::UiSvgPoint edge{1.5 * (last.origin.x + last.advance), 25};
+    assert(!pal::ui_svg_hits(first.svg_hits.at(0), edge));
+    ui_set_style_property(engine, host, "font-size", "24px");
+    const auto& larger = update();
+    assert(std::abs(larger.svg_hits.at(0).cells.at(0).advance - 2 * advance) < 0.001);
+    assert(pal::ui_svg_hits(larger.svg_hits.at(0), edge));
+    const auto* drawing = larger.svg_drawing.get();
+    ui_set_attribute(engine, sibling, "title", "changed");
+    assert(update().svg_drawing.get() == drawing && drawing);
+    // Shadow tint is outside the XML passed to the SVG plugin.
+    const auto source = larger.svg_markup;
+    ui_set_style_property(engine, host, "color", "#123456");
+    const auto& recolored = update();
+    assert(recolored.svg_markup == source);
+    auto* raw = dynamic_cast<pal::UiSvgRootElement*>(recolored.element);
+    assert(raw && raw->filters);
+    assert((raw->filters->back().shadows.at(0).bgra ==
+            std::array<std::uint8_t, 4>{0x56, 0x34, 0x12, 255}));
+    ui_set_style_property(engine, host, "text-transform", "uppercase");
+    assert(update().svg_markup.find("ABC") != std::string::npos);
+    ui_set_text(engine, label, "next");
+    assert(update().svg_markup.find("NEXT") != std::string::npos);
+    const auto alternate = ui_create_element(engine, "div");
+    ui_set_attribute(engine, alternate, "style", "font-size:12px;");
+    ui_append_to_root(engine, alternate);
+    ui_append_child(engine, alternate, svg);
+    const auto& moved = update();
+    assert(moved.svg_markup.find("next") != std::string::npos);
+    assert(moved.svg_hits.at(0).cells.size() == 4);
+    ui_set_style_property(engine, label, "pointer-events", "none");
+    assert(!update().svg_hits.at(0).pointer);
+    assert(ui_remove_style_property(engine, label, "pointer-events") == "none");
+    assert(update().svg_hits.at(0).pointer);
+    ui_remove_attribute(engine, label, "pointer-events");
+    ui_set_style_property(engine, alternate, "pointer-events", "none");
+    assert(!update().svg_hits.at(0).pointer);
+    ui_set_style_property(engine, alternate, "pointer-events", "auto");
+    assert(update().svg_hits.at(0).pointer);
+    ui_remove(engine, label);
+    const auto replacement = ui_create_svg_element(engine, "text");
+    ui_set_text(engine, replacement, "next");
+    ui_append_child(engine, svg, replacement);
+    assert(update().svg_hits.back().target == replacement);
+    // An image sibling disables markup reuse, not text style reconciliation.
+    const auto image = ui_create_svg_element(engine, "image");
+    ui_set_attribute(engine, image, "width", "1");
+    ui_set_attribute(engine, image, "height", "1");
+    ui_set_attribute(
+        engine, image, "href",
+        "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=");
+    ui_append_child(engine, svg, image);
+    const auto& mixed = update();
+    const auto mixed_advance = mixed.svg_hits.at(1).cells.at(0).advance;
+    ui_set_style_property(engine, alternate, "font-size", "18px");
+    assert(std::abs(update().svg_hits.at(1).cells.at(0).advance - 1.5 * mixed_advance) < 0.001);
+    ui_remove(engine, alternate);
+    ui_remove(engine, host);
+    ui_remove(engine, sibling);
+    pal::update_ui_rml_runtime(runtime, 320, 240);
+}
+
 int run() {
     using namespace bbl;
     assert(SDL_Init(SDL_INIT_VIDEO));
@@ -465,6 +556,7 @@ int run() {
         check_svg_coverage(engine, runtime);
         check_svg_mask(engine, runtime);
         check_svg_viewport(engine, runtime);
+        check_svg_text_inputs(engine, runtime);
 
         // A stylesheet's text-shadow:none reaches SVG text as font-effect:none.
         const auto label = ui_create_svg_element(engine, "text");
