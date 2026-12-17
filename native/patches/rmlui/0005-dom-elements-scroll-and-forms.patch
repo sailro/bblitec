@@ -1,6 +1,6 @@
 DOM elements, focused button activation, canceled and detached press cleanup, scroll ranges and inset invalidation, hidden boxes and form controls: fragment roots,
 generated-box ownership, containing block, column layout and relative-selector invalidation, container queries, independent overscroll axes,
-stable scrollbar-gutter, stacking-context isolation, containment clipping and scale-relative paint origins, scroll and resize paint retention and separate paint transforms, fractional inset positioning and static-position and shrink-to-fit invalidation,
+stable scrollbar-gutter, stacking-context isolation, containment clipping and scale-relative paint origins, scroll and resize paint retention and separate paint transforms, local client-box projection, fractional inset positioning and static-position and shrink-to-fit invalidation,
 clip-path, projected overflow clips and rounded box hit testing, inline style-attribute updates and transitions,
 animation update scheduling, CSS zoom ratio propagation, object-fit and
 pixel-snapped images with CSS sampling, horizontal range layout with Home/End keys, single-line input and textarea
@@ -49,7 +49,7 @@ index bf73811..e373769 100644
  	// Internal callback for when an element is detached or removed from the hierarchy.
  	void OnElementDetach(Element* element);
 diff --git a/Include/RmlUi/Core/Element.h b/Include/RmlUi/Core/Element.h
-index 4fbbbed..2873839 100644
+index 4fbbbed..297291d 100644
 --- a/Include/RmlUi/Core/Element.h
 +++ b/Include/RmlUi/Core/Element.h
 @@ -27,6 +27,8 @@ class ElementDefinition;
@@ -146,7 +146,7 @@ index 4fbbbed..2873839 100644
  	/// Checks if the provided element is a descendant of the current element.
  	/// @param[in] element The element to test with.
  	/// @return True if the provided element is a descendant of this element, false otherwise.
-@@ -571,9 +602,13 @@ public:
+@@ -571,9 +602,15 @@ public:
  	/// Returns the element's scrollbar functionality.
  	ElementScroll* GetElementScroll() const;
  	/// Returns the element's nearest scroll container for any non-zero axis in the scroll delta, if any. Defaults to both axes.
@@ -158,10 +158,12 @@ index 4fbbbed..2873839 100644
 +	const Matrix4f* GetTransformMatrix() const noexcept;
 +	/// Updates this element's and its stacking ancestors' transform state if needed, then returns the accumulated transform matrix.
 +	const Matrix4f* EnsureTransformMatrix();
++	/// Map a layout box through positive axis-aligned transforms, after EnsureTransformMatrix.
++	bool ProjectLayoutBounds(Vector2f& start, Vector2f& end);
  	/// Returns the data model of this element.
  	DataModel* GetDataModel() const;
  	//@}
-@@ -591,6 +626,7 @@ public:
+@@ -591,6 +628,7 @@ public:
  	const ComputedValues& GetComputedValues() const;
  
  protected:
@@ -169,7 +171,7 @@ index 4fbbbed..2873839 100644
  	void Update(float dp_ratio, Vector2f vp_dimensions);
  	void Render();
  
-@@ -663,6 +699,7 @@ private:
+@@ -663,6 +701,7 @@ private:
  
  	void DirtyAbsoluteOffset();
  	void DirtyAbsoluteOffsetRecursive();
@@ -177,7 +179,7 @@ index 4fbbbed..2873839 100644
  	void UpdateAbsoluteOffsetAndRenderBoxData();
  	void UpdateOffset();
  	void SetBaseline(float baseline);
-@@ -677,6 +714,7 @@ private:
+@@ -677,6 +716,7 @@ private:
  
  	void DirtyTransformState(bool perspective_dirty, bool transform_dirty);
  	void UpdateTransformState();
@@ -185,7 +187,7 @@ index 4fbbbed..2873839 100644
  
  	void OnDpRatioChangeRecursive();
  	void DirtyFontFaceRecursive();
-@@ -698,6 +736,8 @@ private:
+@@ -698,6 +738,8 @@ private:
  
  	/// Removes all transitions that are no longer part of the element's 'transition' property.
  	void HandleTransitionProperty();
@@ -194,7 +196,7 @@ index 4fbbbed..2873839 100644
  
  	/// Starts new animations and removes animations no longer part of the element's 'animation' property.
  	void HandleAnimationProperty();
-@@ -709,6 +749,7 @@ private:
+@@ -709,6 +751,7 @@ private:
  	bool local_stacking_context;
  	bool local_stacking_context_forced;
  	bool stacking_context_dirty;
@@ -202,7 +204,7 @@ index 4fbbbed..2873839 100644
  	bool computed_values_are_default_initialized;
  
  	bool visible; // True if the element is visible and active.
-@@ -724,15 +765,23 @@ private:
+@@ -724,15 +767,23 @@ private:
  	bool dirty_transition : 1;
  	bool dirty_transform : 1;
  	bool dirty_perspective : 1;
@@ -226,7 +228,7 @@ index 4fbbbed..2873839 100644
  
  	// The optional, unique ID of this object.
  	String id;
-@@ -785,9 +834,21 @@ private:
+@@ -785,9 +836,21 @@ private:
  	ElementAnimationList animations;
  
  	ElementMeta* meta;
@@ -538,7 +540,7 @@ index 31e798a..50bbf43 100644
  
  	return nullptr;
 diff --git a/Source/Core/Element.cpp b/Source/Core/Element.cpp
-index f4b656aca..b2e8082d1 100644
+index f4b656aca..d029eafc3 100644
 --- a/Source/Core/Element.cpp
 +++ b/Source/Core/Element.cpp
 @@ -26,10 +26,13 @@
@@ -805,7 +807,7 @@ index f4b656aca..b2e8082d1 100644
  }
  
  float Element::GetZIndex() const
-@@ -756,16 +844,63 @@ float Element::GetLineHeight()
+@@ -756,16 +844,95 @@ float Element::GetLineHeight()
  	return meta->computed_values.line_height().value;
  }
  
@@ -851,6 +853,38 @@ index f4b656aca..b2e8082d1 100644
 +	return GetTransformMatrix();
 +}
 +
++bool Element::ProjectLayoutBounds(Vector2f& start, Vector2f& end)
++{
++	// Project in each transformed box's own space. Folding a distant border
++	// origin into the accumulated matrix rounds its translation too early.
++	Vector2f a = start, b = end, previous, translation;
++	bool transformed = false;
++	for (Element* node = this; node; node = node->parent ? node->parent->ClosestStackingContextContainer() : nullptr)
++	{
++		const auto* state = node->transform_state.get();
++		if (node != this && state && state->GetLocalPerspective())
++			return false;
++		if (!state || !state->GetTransform())
++			break;
++		if (!node->GetComputedValues().transform())
++			continue;
++		if (state->layout_scale.x == 0)
++			return false;
++		const Vector2f pos = node->GetAbsoluteOffset(BoxArea::Border);
++		const Vector2f offset = (previous - pos) + translation;
++		a = (a + offset) * state->layout_scale;
++		b = (b + offset) * state->layout_scale;
++		previous = pos;
++		translation = state->layout_translation;
++		transformed = true;
++	}
++	if (!transformed)
++		return false;
++	start = a + (previous + translation);
++	end = b + (previous + translation);
++	return true;
++}
++
  bool Element::Project(Vector2f& point) const noexcept
  {
  	if (!transform_state || !transform_state->GetTransform())
@@ -869,7 +903,7 @@ index f4b656aca..b2e8082d1 100644
  	// The input point is in window coordinates. Need to find the projection of the point onto the current element plane,
  	// taking into account the full transform applied to the element.
  
-@@ -831,6 +966,11 @@ bool Element::ArePseudoClassesSet(const StringList& pseudo_classes) const
+@@ -831,6 +998,11 @@ bool Element::ArePseudoClassesSet(const StringList& pseudo_classes) const
  	return true;
  }
  
@@ -881,7 +915,7 @@ index f4b656aca..b2e8082d1 100644
  StringList Element::GetActivePseudoClasses() const
  {
  	const PseudoClassMap& pseudo_classes = meta->style.GetActivePseudoClasses();
-@@ -1155,7 +1295,8 @@ void Element::GetInnerRML(String& content) const
+@@ -1155,7 +1327,8 @@ void Element::GetInnerRML(String& content) const
  {
  	for (int i = 0; i < GetNumChildren(); i++)
  	{
@@ -891,7 +925,7 @@ index f4b656aca..b2e8082d1 100644
  	}
  }
  
-@@ -1181,6 +1322,8 @@ void Element::SetInnerRML(const String& rml)
+@@ -1181,6 +1354,8 @@ void Element::SetInnerRML(const String& rml)
  bool Element::Focus(bool focus_visible)
  {
  	// Are we allowed focus?
@@ -900,7 +934,7 @@ index f4b656aca..b2e8082d1 100644
  	Style::Focus focus_property = meta->computed_values.focus();
  	if (focus_property == Style::Focus::None)
  		return false;
-@@ -1286,8 +1429,9 @@ void Element::ScrollIntoView(const ScrollIntoViewOptions options)
+@@ -1286,8 +1461,9 @@ void Element::ScrollIntoView(const ScrollIntoViewOptions options)
  	{
  		using Style::Overflow;
  		const ComputedValues& computed = scroll_parent->GetComputedValues();
@@ -912,7 +946,7 @@ index f4b656aca..b2e8082d1 100644
  
  		const Vector2f parent_scroll_size = {scroll_parent->GetScrollWidth(), scroll_parent->GetScrollHeight()};
  		const Vector2f parent_client_size = {scroll_parent->GetClientWidth(), scroll_parent->GetClientHeight()};
-@@ -1546,7 +1690,7 @@ static Element* QuerySelectorMatchRecursive(const StyleSheetNodeListRaw& nodes,
+@@ -1546,7 +1722,7 @@ static Element* QuerySelectorMatchRecursive(const StyleSheetNodeListRaw& nodes,
  	for (int i = 0; i < num_children; i++)
  	{
  		Element* child = element->GetChild(i);
@@ -921,7 +955,7 @@ index f4b656aca..b2e8082d1 100644
  			continue;
  
  		for (const StyleSheetNode* node : nodes)
-@@ -1570,7 +1714,7 @@ static void QuerySelectorAllMatchRecursive(ElementList& matching_elements, const
+@@ -1570,7 +1746,7 @@ static void QuerySelectorAllMatchRecursive(ElementList& matching_elements, const
  	for (int i = 0; i < num_children; i++)
  	{
  		Element* child = element->GetChild(i);
@@ -930,7 +964,7 @@ index f4b656aca..b2e8082d1 100644
  			continue;
  
  		for (const StyleSheetNode* node : nodes)
-@@ -1694,6 +1838,30 @@ void Element::OnUpdate() {}
+@@ -1694,6 +1870,30 @@ void Element::OnUpdate() {}
  
  void Element::OnRender() {}
  
@@ -961,7 +995,7 @@ index f4b656aca..b2e8082d1 100644
  void Element::OnResize() {}
  
  void Element::OnLayout() {}
-@@ -1755,23 +1923,52 @@ void Element::OnAttributeChange(const ElementAttributes& changed_attributes)
+@@ -1755,23 +1955,52 @@ void Element::OnAttributeChange(const ElementAttributes& changed_attributes)
  		}
  		else if (attribute == "style")
  		{
@@ -1022,7 +1056,7 @@ index f4b656aca..b2e8082d1 100644
  		}
  		else if (attribute == "lang")
  		{
-@@ -1809,6 +2006,11 @@ void Element::OnAttributeChange(const ElementAttributes& changed_attributes)
+@@ -1809,6 +2038,11 @@ void Element::OnAttributeChange(const ElementAttributes& changed_attributes)
  void Element::OnPropertyChange(const PropertyIdSet& changed_properties)
  {
  	RMLUI_ZoneScoped;
@@ -1034,7 +1068,7 @@ index f4b656aca..b2e8082d1 100644
  	const bool top_right_bottom_left_changed = (           //
  		changed_properties.Contains(PropertyId::Top) ||    //
  		changed_properties.Contains(PropertyId::Right) ||  //
-@@ -1816,8 +2018,23 @@ void Element::OnPropertyChange(const PropertyIdSet& changed_properties)
+@@ -1816,8 +2050,23 @@ void Element::OnPropertyChange(const PropertyIdSet& changed_properties)
  		changed_properties.Contains(PropertyId::Left)      //
  	);
  
@@ -1060,7 +1094,7 @@ index f4b656aca..b2e8082d1 100644
  	{
  		// Force a relayout if any of the changed properties require it.
  		const PropertyIdSet changed_properties_forcing_layout =
-@@ -1829,18 +2046,22 @@ void Element::OnPropertyChange(const PropertyIdSet& changed_properties)
+@@ -1829,18 +2078,22 @@ void Element::OnPropertyChange(const PropertyIdSet& changed_properties)
  		}
  		else if (top_right_bottom_left_changed)
  		{
@@ -1092,7 +1126,7 @@ index f4b656aca..b2e8082d1 100644
  				DirtyLayout();
  		}
  	}
-@@ -1848,8 +2069,21 @@ void Element::OnPropertyChange(const PropertyIdSet& changed_properties)
+@@ -1848,8 +2101,21 @@ void Element::OnPropertyChange(const PropertyIdSet& changed_properties)
  	// Update the position.
  	if (top_right_bottom_left_changed)
  	{
@@ -1114,7 +1148,7 @@ index f4b656aca..b2e8082d1 100644
  	}
  
  	// Update the visibility.
-@@ -1884,16 +2118,23 @@ void Element::OnPropertyChange(const PropertyIdSet& changed_properties)
+@@ -1884,16 +2150,23 @@ void Element::OnPropertyChange(const PropertyIdSet& changed_properties)
  		changed_properties.Contains(PropertyId::TransformOriginY) || changed_properties.Contains(PropertyId::TransformOriginZ);
  
  	// Update the z-index and stacking context.
@@ -1141,7 +1175,7 @@ index f4b656aca..b2e8082d1 100644
  		{
  			z_index = new_z_index;
  
-@@ -1904,6 +2145,7 @@ void Element::OnPropertyChange(const PropertyIdSet& changed_properties)
+@@ -1904,6 +2177,7 @@ void Element::OnPropertyChange(const PropertyIdSet& changed_properties)
  				// If we are no longer acting as a local stacking context, then we clear the list and are all set. Otherwise, we need to rebuild our
  				// local stacking context.
  				stacking_context.clear();
@@ -1149,7 +1183,7 @@ index f4b656aca..b2e8082d1 100644
  				stacking_context_dirty = local_stacking_context;
  			}
  
-@@ -1913,18 +2155,31 @@ void Element::OnPropertyChange(const PropertyIdSet& changed_properties)
+@@ -1913,18 +2187,31 @@ void Element::OnPropertyChange(const PropertyIdSet& changed_properties)
  		}
  	}
  
@@ -1191,7 +1225,7 @@ index f4b656aca..b2e8082d1 100644
  		changed_properties.Contains(PropertyId::BorderTopWidth) ||    //
  		changed_properties.Contains(PropertyId::BorderRightWidth) ||  //
  		changed_properties.Contains(PropertyId::BorderBottomWidth) || //
-@@ -1933,10 +2188,20 @@ void Element::OnPropertyChange(const PropertyIdSet& changed_properties)
+@@ -1933,10 +2220,20 @@ void Element::OnPropertyChange(const PropertyIdSet& changed_properties)
  		changed_properties.Contains(PropertyId::BorderRightColor) ||  //
  		changed_properties.Contains(PropertyId::BorderBottomColor) || //
  		changed_properties.Contains(PropertyId::BorderLeftColor) ||   //
@@ -1214,7 +1248,7 @@ index f4b656aca..b2e8082d1 100644
  
  	// Dirty the effects if they've changed.
  	if (border_radius_changed || filter_or_mask_changed || changed_properties.Contains(PropertyId::Decorator))
-@@ -1958,14 +2223,33 @@ void Element::OnPropertyChange(const PropertyIdSet& changed_properties)
+@@ -1958,14 +2255,33 @@ void Element::OnPropertyChange(const PropertyIdSet& changed_properties)
  		meta->effects.DirtyEffectsData();
  	}
  
@@ -1232,17 +1266,17 @@ index f4b656aca..b2e8082d1 100644
 -	if (transform_changed)
 +	if (transform_changed || changed_properties.Contains(PropertyId::Filter) || changed_properties.Contains(PropertyId::BackdropFilter) ||
 +		changed_properties.Contains(PropertyId::Opacity))
-+		DirtyTransformState(false, true);
-+
+ 		DirtyTransformState(false, true);
+ 
 +	// Resolve the hint on style changes, not for each ancestor of every painted glyph or image.
 +	const PropertyId will_change = StyleSheetSpecification::GetPropertyId("will-change");
 +	if (will_change != PropertyId::Invalid && changed_properties.Contains(will_change))
 +	{
 +		transform_layer = ElementUtilities::IsTransformLayer(*this);
 +		effect_hint = ElementUtilities::IsEffectLayer(*this);
- 		DirtyTransformState(false, true);
++		DirtyTransformState(false, true);
 +	}
- 
++
  	// Check for `animation' changes
 -	if (changed_properties.Contains(PropertyId::Animation))
 +	if (changed_properties.Contains(PropertyId::Animation) || changed_properties.Contains(PropertyId::AnimationDelay) ||
@@ -1250,7 +1284,7 @@ index f4b656aca..b2e8082d1 100644
  	{
  		dirty_animation = true;
  	}
-@@ -1984,8 +2268,14 @@ void Element::OnChildRemove(Element* /*child*/) {}
+@@ -1984,8 +2300,14 @@ void Element::OnChildRemove(Element* /*child*/) {}
  
  void Element::DirtyLayout()
  {
@@ -1267,7 +1301,7 @@ index f4b656aca..b2e8082d1 100644
  }
  
  bool Element::IsLayoutDirty()
-@@ -1995,23 +2285,22 @@ bool Element::IsLayoutDirty()
+@@ -1995,23 +2317,22 @@ bool Element::IsLayoutDirty()
  	return false;
  }
  
@@ -1305,7 +1339,7 @@ index f4b656aca..b2e8082d1 100644
  }
  
  void Element::ProcessDefaultAction(Event& event)
-@@ -2137,6 +2426,9 @@ void Element::SetOwnerDocument(ElementDocument* document, bool force_set)
+@@ -2137,6 +2458,9 @@ void Element::SetOwnerDocument(ElementDocument* document, bool force_set)
  	// If this element is a document, then never change owner_document, except if forced.
  	if (owner_document != this || force_set)
  	{
@@ -1315,7 +1349,7 @@ index f4b656aca..b2e8082d1 100644
  		owner_document = document;
  		for (ElementPtr& child : children)
  			child->SetOwnerDocument(document, false);
-@@ -2179,7 +2471,10 @@ void Element::SetParent(Element* _parent)
+@@ -2179,7 +2503,10 @@ void Element::SetParent(Element* _parent)
  	// Assumes we are already detached from the hierarchy or we are detaching now.
  	RMLUI_ASSERT(!parent || !_parent);
  
@@ -1326,7 +1360,16 @@ index f4b656aca..b2e8082d1 100644
  
  	if (parent)
  	{
-@@ -2252,12 +2547,12 @@ void Element::UpdateOffset()
+@@ -2246,18 +2573,21 @@ void Element::UpdateOffset()
+ 	using namespace Style;
+ 	const auto& computed = meta->computed_values;
+ 	Position position_property = computed.position();
++	// Relative insets are added to the flow position. An absolute or fixed
++	// box instead resolves its insets directly into the base offset.
++	relative_offset_position = {};
+ 
+ 	if (position_property == Position::Absolute || position_property == Position::Fixed)
+ 	{
  		if (offset_parent != nullptr)
  		{
  			const Box& parent_box = offset_parent->GetBox();
@@ -1341,7 +1384,7 @@ index f4b656aca..b2e8082d1 100644
  
  			// If the element is anchored right, then the position is set first so the element's right-most edge
  			// (including margins) will render up against the containing box's right-most content edge, and then
-@@ -2265,7 +2560,7 @@ void Element::UpdateOffset()
+@@ -2265,7 +2595,7 @@ void Element::UpdateOffset()
  			else if (computed.right().type != Right::Auto)
  			{
  				relative_offset_base.x = containing_block.x + parent_box.GetEdge(BoxArea::Border, BoxEdge::Left) -
@@ -1350,7 +1393,7 @@ index f4b656aca..b2e8082d1 100644
  						GetBox().GetEdge(BoxArea::Margin, BoxEdge::Right));
  			}
  
-@@ -2273,7 +2568,7 @@ void Element::UpdateOffset()
+@@ -2273,7 +2603,7 @@ void Element::UpdateOffset()
  			if (computed.top().type != Top::Auto)
  			{
  				relative_offset_base.y = parent_box.GetEdge(BoxArea::Border, BoxEdge::Top) +
@@ -1359,7 +1402,7 @@ index f4b656aca..b2e8082d1 100644
  			}
  
  			// If the element is anchored bottom, then the position is set first so the element's right-most edge
-@@ -2282,7 +2577,7 @@ void Element::UpdateOffset()
+@@ -2282,7 +2612,7 @@ void Element::UpdateOffset()
  			else if (computed.bottom().type != Bottom::Auto)
  			{
  				relative_offset_base.y = containing_block.y + parent_box.GetEdge(BoxArea::Border, BoxEdge::Top) -
@@ -1368,7 +1411,7 @@ index f4b656aca..b2e8082d1 100644
  						GetBox().GetEdge(BoxArea::Margin, BoxEdge::Bottom));
  			}
  		}
-@@ -2295,16 +2590,16 @@ void Element::UpdateOffset()
+@@ -2295,25 +2625,16 @@ void Element::UpdateOffset()
  			Vector2f containing_block = parent_box.GetSize();
  
  			if (computed.left().type != Left::Auto)
@@ -1376,20 +1419,29 @@ index f4b656aca..b2e8082d1 100644
 +				relative_offset_position.x = LayoutDetails::ResolveInset(computed.left(), containing_block.x);
  			else if (computed.right().type != Right::Auto)
 -				relative_offset_position.x = -1 * ResolveValue(computed.right(), containing_block.x);
+-			else
+-				relative_offset_position.x = 0;
 +				relative_offset_position.x = -1 * LayoutDetails::ResolveInset(computed.right(), containing_block.x);
- 			else
- 				relative_offset_position.x = 0;
  
  			if (computed.top().type != Top::Auto)
 -				relative_offset_position.y = ResolveValue(computed.top(), containing_block.y);
 +				relative_offset_position.y = LayoutDetails::ResolveInset(computed.top(), containing_block.y);
  			else if (computed.bottom().type != Bottom::Auto)
 -				relative_offset_position.y = -1 * ResolveValue(computed.bottom(), containing_block.y);
+-			else
+-				relative_offset_position.y = 0;
 +				relative_offset_position.y = -1 * LayoutDetails::ResolveInset(computed.bottom(), containing_block.y);
- 			else
- 				relative_offset_position.y = 0;
  		}
-@@ -2368,9 +2663,16 @@ void Element::BuildLocalStackingContext()
+ 	}
+-	else
+-	{
+-		relative_offset_position.x = 0;
+-		relative_offset_position.y = 0;
+-	}
+ }
+ 
+ void Element::SetBaseline(float in_baseline)
+@@ -2368,9 +2689,16 @@ void Element::BuildLocalStackingContext()
  	AddChildrenToStackingContext(stacking_children);
  	std::stable_sort(stacking_children.begin(), stacking_children.end());
  
@@ -1407,7 +1459,7 @@ index f4b656aca..b2e8082d1 100644
  
  	// If the stacking context changed, any previously hidden elements may not have had their transforms updated. Ensure they will be updated now.
  	if (transform_state)
-@@ -2382,11 +2684,27 @@ void Element::BuildLocalStackingContext()
+@@ -2382,11 +2710,27 @@ void Element::BuildLocalStackingContext()
  
  void Element::AddChildrenToStackingContext(Vector<StackingContextChild>& stacking_children)
  {
@@ -1437,7 +1489,7 @@ index f4b656aca..b2e8082d1 100644
  		children[i]->AddToStackingContext(stacking_children, is_flex_container, is_non_dom_element);
  	}
  }
-@@ -2395,7 +2713,7 @@ void Element::AddToStackingContext(Vector<StackingContextChild>& stacking_childr
+@@ -2395,7 +2739,7 @@ void Element::AddToStackingContext(Vector<StackingContextChild>& stacking_childr
  {
  	using Style::Display;
  
@@ -1446,7 +1498,7 @@ index f4b656aca..b2e8082d1 100644
  		return;
  
  	const Display display = GetDisplay();
-@@ -2446,12 +2764,14 @@ void Element::AddToStackingContext(Vector<StackingContextChild>& stacking_childr
+@@ -2446,12 +2790,14 @@ void Element::AddToStackingContext(Vector<StackingContextChild>& stacking_childr
  		case Display::FlowRoot:
  		case Display::Table:
  		case Display::Flex:
@@ -1461,7 +1513,7 @@ index f4b656aca..b2e8082d1 100644
  		case Display::InlineFlex:
  		case Display::InlineTable:
  			order = RenderOrder::Inline;
-@@ -2507,6 +2827,30 @@ Element* Element::ClosestStackingContextContainer()
+@@ -2507,6 +2853,30 @@ Element* Element::ClosestStackingContextContainer()
  
  void Element::DirtyDefinition(DirtyNodes dirty_nodes)
  {
@@ -1492,7 +1544,7 @@ index f4b656aca..b2e8082d1 100644
  	switch (dirty_nodes)
  	{
  	case DirtyNodes::Self: dirty_definition = true; break;
-@@ -2628,8 +2972,10 @@ ElementAnimationList::iterator Element::StartAnimation(PropertyId property_id, c
+@@ -2628,8 +2998,10 @@ ElementAnimationList::iterator Element::StartAnimation(PropertyId property_id, c
  	if (value.definition)
  	{
  		ElementAnimationOrigin origin = (initiated_by_animation_property ? ElementAnimationOrigin::Animation : ElementAnimationOrigin::User);
@@ -1504,7 +1556,7 @@ index f4b656aca..b2e8082d1 100644
  	}
  
  	if (!it->IsInitalized())
-@@ -2668,13 +3014,27 @@ bool Element::AddAnimationKeyTime(PropertyId property_id, const Property* target
+@@ -2668,13 +3040,27 @@ bool Element::AddAnimationKeyTime(PropertyId property_id, const Property* target
  
  bool Element::StartTransition(const Transition& transition, const Property& start_value, const Property& target_value)
  {
@@ -1533,7 +1585,7 @@ index f4b656aca..b2e8082d1 100644
  
  	if (it == animations.end())
  	{
-@@ -2691,17 +3051,60 @@ bool Element::StartTransition(const Transition& transition, const Property& star
+@@ -2691,17 +3077,60 @@ bool Element::StartTransition(const Transition& transition, const Property& star
  		// Replace old transition
  		*it = ElementAnimation{transition.id, ElementAnimationOrigin::Transition, start_value, *this, start_time, 0.0f, 1, false};
  	}
@@ -1595,7 +1647,7 @@ index f4b656aca..b2e8082d1 100644
  void Element::HandleTransitionProperty()
  {
  	if (dirty_transition)
-@@ -2742,7 +3145,7 @@ void Element::HandleTransitionProperty()
+@@ -2742,7 +3171,7 @@ void Element::HandleTransitionProperty()
  
  		// We can decide what to do with canceled transitions here.
  		for (auto it = it_remove; it != animations.end(); ++it)
@@ -1604,7 +1656,7 @@ index f4b656aca..b2e8082d1 100644
  
  		animations.erase(it_remove, animations.end());
  	}
-@@ -2756,6 +3159,12 @@ void Element::HandleAnimationProperty()
+@@ -2756,6 +3185,12 @@ void Element::HandleAnimationProperty()
  	{
  		dirty_animation = false;
  
@@ -1617,7 +1669,7 @@ index f4b656aca..b2e8082d1 100644
  		const AnimationList* animation_list = meta->computed_values.animation();
  		bool element_has_animations = ((animation_list && !animation_list->empty()) || !animations.empty());
  		const StyleSheet* stylesheet = nullptr;
-@@ -2782,8 +3191,11 @@ void Element::HandleAnimationProperty()
+@@ -2782,8 +3217,11 @@ void Element::HandleAnimationProperty()
  			if (animation_list)
  			{
  				Property property_storage;
@@ -1630,7 +1682,7 @@ index f4b656aca..b2e8082d1 100644
  					const Keyframes* keyframes_ptr = stylesheet->GetKeyframes(animation.name);
  					if (keyframes_ptr && keyframes_ptr->blocks.size() >= 1 && !animation.paused)
  					{
-@@ -2813,14 +3225,16 @@ void Element::HandleAnimationProperty()
+@@ -2813,14 +3251,16 @@ void Element::HandleAnimationProperty()
  						for (PropertyId id : property_ids)
  						{
  							const Property* property = ResolveProperty(id, (has_from_key ? blocks.front().properties.GetProperty(id) : nullptr), 0);
@@ -1649,7 +1701,7 @@ index f4b656aca..b2e8082d1 100644
  							for (const auto& [id, unresolved_property] : blocks[i].properties.GetProperties())
  							{
  								const Property* property = ResolveProperty(id, &unresolved_property, i);
-@@ -2829,7 +3243,7 @@ void Element::HandleAnimationProperty()
+@@ -2829,7 +3269,7 @@ void Element::HandleAnimationProperty()
  						}
  
  						// If the last key defines end conditions for a given property, use those values, else, use this element's current values.
@@ -1658,7 +1710,7 @@ index f4b656aca..b2e8082d1 100644
  						for (PropertyId id : property_ids)
  						{
  							const Property* property =
-@@ -2852,19 +3266,31 @@ void Element::AdvanceAnimations()
+@@ -2852,19 +3292,31 @@ void Element::AdvanceAnimations()
  		for (auto& animation : animations)
  		{
  			Property property = animation.UpdateAndGetProperty(time, *this);
@@ -1693,7 +1745,7 @@ index f4b656aca..b2e8082d1 100644
  		for (auto it = it_completed; it != animations.end(); ++it)
  		{
  			const String& property_name = StyleSheetSpecification::GetPropertyName(it->GetPropertyId());
-@@ -2876,7 +3302,7 @@ void Element::AdvanceAnimations()
+@@ -2876,7 +3328,7 @@ void Element::AdvanceAnimations()
  			// Remove completed transition- and animation-initiated properties.
  			// Should behave like in HandleTransitionProperty() and HandleAnimationProperty() respectively.
  			if (it->GetOrigin() != ElementAnimationOrigin::User)
@@ -1702,7 +1754,7 @@ index f4b656aca..b2e8082d1 100644
  		}
  
  		// Need to erase elements before submitting event, as iterators might be invalidated when calling external code.
-@@ -2893,6 +3319,47 @@ void Element::DirtyTransformState(bool perspective_dirty, bool transform_dirty)
+@@ -2893,6 +3345,47 @@ void Element::DirtyTransformState(bool perspective_dirty, bool transform_dirty)
  	dirty_transform |= transform_dirty;
  }
  
@@ -1750,7 +1802,7 @@ index f4b656aca..b2e8082d1 100644
  void Element::UpdateTransformState()
  {
  	if (!dirty_perspective && !dirty_transform)
-@@ -2959,6 +3426,7 @@ void Element::UpdateTransformState()
+@@ -2959,9 +3452,11 @@ void Element::UpdateTransformState()
  		// We want to find the accumulated transform given all our ancestors. It is assumed here that the parent transform is already updated,
  		// so that we only need to consider our local transform and combine it with our parent's transform and perspective matrices.
  		bool had_transform = (transform_state && transform_state->GetTransform());
@@ -1758,7 +1810,40 @@ index f4b656aca..b2e8082d1 100644
  
  		bool have_transform = false;
  		Matrix4f transform = Matrix4f::Identity();
-@@ -3000,6 +3468,20 @@ void Element::UpdateTransformState()
++		Vector2f layout_scale, layout_translation;
+ 
+ 		if (TransformPtr transform_ptr = computed.transform())
+ 		{
+@@ -2977,20 +3472,15 @@ void Element::UpdateTransformState()
+ 
+ 			if (have_transform)
+ 			{
+-				// Compute the transform origin
+-				Vector3f transform_origin(pos.x + size.x * 0.5f, pos.y + size.y * 0.5f, 0);
++				const auto resolve_origin = [](const auto& value, float extent) {
++					return value.type == Style::TransformOrigin::Percentage ? value.value * extent * 0.01f : value.value;
++				};
++				const Vector2f origin(resolve_origin(computed.transform_origin_x(), size.x), resolve_origin(computed.transform_origin_y(), size.y));
++				const Vector3f transform_origin(pos.x + origin.x, pos.y + origin.y, computed.transform_origin_z());
+ 
+-				if (computed.transform_origin_x().type == Style::TransformOrigin::Percentage)
+-					transform_origin.x = pos.x + computed.transform_origin_x().value * size.x * 0.01f;
+-				else
+-					transform_origin.x = pos.x + computed.transform_origin_x().value;
+-
+-				if (computed.transform_origin_y().type == Style::TransformOrigin::Percentage)
+-					transform_origin.y = pos.y + computed.transform_origin_y().value * size.y * 0.01f;
+-				else
+-					transform_origin.y = pos.y + computed.transform_origin_y().value;
+-
+-				transform_origin.z = computed.transform_origin_z();
++				layout_scale = HitScale(transform);
++				const Vector4f offset = transform.GetColumn(3);
++				layout_translation = origin + Vector2f(offset.x, offset.y) - origin * layout_scale;
+ 
+ 				// Make the transformation apply relative to the transform origin
+ 				transform = Matrix4f::Translate(transform_origin) * transform * Matrix4f::Translate(-transform_origin);
+@@ -3000,6 +3490,20 @@ void Element::UpdateTransformState()
  			// believe the motivation is. Then we would need to subtract the absolute zero-offsets during geometry submit whenever we have transforms.
  		}
  
@@ -1779,7 +1864,7 @@ index f4b656aca..b2e8082d1 100644
  		Element* stacking_parent = parent ? parent->ClosestStackingContextContainer() : nullptr;
  		if (stacking_parent && stacking_parent->transform_state)
  		{
-@@ -3011,26 +3493,40 @@ void Element::UpdateTransformState()
+@@ -3011,26 +3515,42 @@ void Element::UpdateTransformState()
  			if (auto parent_perspective = parent_state.GetLocalPerspective())
  			{
  				transform = *parent_perspective * transform;
@@ -1807,6 +1892,8 @@ index f4b656aca..b2e8082d1 100644
  				transform_state = MakeUnique<TransformState>();
  
 -			perspective_or_transform_changed |= transform_state->SetTransform(&transform);
++			transform_state->layout_scale = layout_scale;
++			transform_state->layout_translation = layout_translation;
 +			perspective_or_transform_changed |= transform_state->SetTransform(&transform, local_paint_origin);
 +			perspective_or_transform_changed |= transform_state->SetPaintTransform(paint_transform, local_size);
  		}
@@ -1822,7 +1909,7 @@ index f4b656aca..b2e8082d1 100644
  		perspective_or_transform_changed |= (had_transform != have_transform);
  	}
  
-@@ -3041,8 +3537,8 @@ void Element::UpdateTransformState()
+@@ -3041,8 +3561,8 @@ void Element::UpdateTransformState()
  			stacking_child->DirtyTransformState(false, true);
  	}
  
@@ -1833,7 +1920,7 @@ index f4b656aca..b2e8082d1 100644
  	{
  		transform_state.reset();
  	}
-@@ -3063,6 +3559,8 @@ void Element::OnStyleSheetChangeRecursive()
+@@ -3063,6 +3583,8 @@ void Element::OnStyleSheetChangeRecursive()
  void Element::OnDpRatioChangeRecursive()
  {
  	meta->effects.DirtyEffects();
@@ -3109,7 +3196,7 @@ index 94693f343..dacca97d7 100644
  {
  	bool is_changed = (have_perspective != (bool)in_perspective);
 diff --git a/Source/Core/TransformState.h b/Source/Core/TransformState.h
-index 96d186108..064d3db71 100644
+index 96d186108..b68592a08 100644
 --- a/Source/Core/TransformState.h
 +++ b/Source/Core/TransformState.h
 @@ -1,5 +1,7 @@
@@ -3141,7 +3228,7 @@ index 96d186108..064d3db71 100644
  	bool have_perspective = false;
  	mutable bool have_inverse_transform = false;
  	mutable bool dirty_inverse_transform = false;
-@@ -33,6 +40,14 @@ private:
+@@ -33,6 +40,18 @@ private:
  
  	// The inverse of the transform matrix for projecting points from screen space to the current element's space, such as used for picking elements.
  	mutable Matrix4f inverse_transform;
@@ -3153,6 +3240,10 @@ index 96d186108..064d3db71 100644
 +private:
 +	Matrix4f paint_transform = Matrix4f::Identity();
 +	bool snap_size = false;
++
++public:
++	// Own transform, relative to the border. A zero scale requires full matrix projection.
++	Vector2f layout_scale, layout_translation;
  };
  
  } // namespace Rml

@@ -1746,9 +1746,20 @@ bool UiRmlRuntime::sync_container_queries() {
 }
 
 // Project the four corners, keeping offset, client and scroll dimensions in layout space.
-static UiClientRect project_client_rect(UiClientRect rect, const Rml::Matrix4f* transform) {
+static UiClientRect project_client_rect(UiClientRect rect, Rml::Element& element) {
+    const auto* transform = element.EnsureTransformMatrix();
     if (!transform)
         return rect;
+    Rml::Vector2f start{float(rect.left), float(rect.top)};
+    Rml::Vector2f end{float(rect.left + rect.offset_width), float(rect.top + rect.offset_height)};
+    if (element.ProjectLayoutBounds(start, end) && std::isfinite(start.x) &&
+        std::isfinite(start.y) && std::isfinite(end.x) && std::isfinite(end.y)) {
+        rect.left = start.x;
+        rect.top = start.y;
+        rect.bounding_width = end.x - start.x;
+        rect.bounding_height = end.y - start.y;
+        return rect;
+    }
     double left = INFINITY, top = INFINITY, right = -INFINITY, bottom = -INFINITY;
     for (double x : {rect.left, rect.left + rect.offset_width})
         for (double y : {rect.top, rect.top + rect.offset_height}) {
@@ -1817,13 +1828,13 @@ void UiRmlRuntime::sync_client_rects(bool all_elements,
         const Rml::Vector2f offset = element->GetAbsoluteOffset(Rml::BoxArea::Border);
         const float offset_width = element->GetOffsetWidth();
         const float offset_height = element->GetOffsetHeight();
-        const auto* transform = element->EnsureTransformMatrix();
         const UiClientRect next_rect = project_client_rect(
             {offset.x, offset.y, element->GetClientWidth(), element->GetClientHeight(),
              offset_width, offset_height, element->GetScrollLeft(), element->GetScrollTop(),
              element->GetComputedValues().zoom(), element->GetScrollWidth(),
              element->GetScrollHeight()},
-            transform);
+            *element);
+        const auto* transform = element->GetTransformMatrix();
         const Rml::Vector2f content = element->GetAbsoluteOffset(Rml::BoxArea::Content);
         const Rml::Vector2f content_size = element->GetBox().GetSize(Rml::BoxArea::Content);
         UiContentBox next_box{content.x, content.y, content_size.x, content_size.y};
@@ -1959,9 +1970,8 @@ void UiRmlRuntime::svg_client_rect(UiElementHandle handle, UiElementRecord& reco
     }
     if (left > right)
         return;
-    record.client_rect =
-        project_client_rect({left, top, 0, 0, right - left, bottom - top, 0, 0, 1},
-                            handle_at(projected_elements, *root).element->EnsureTransformMatrix());
+    record.client_rect = project_client_rect({left, top, 0, 0, right - left, bottom - top, 0, 0, 1},
+                                             *handle_at(projected_elements, *root).element);
 }
 
 void UiRmlRuntime::refresh_svg_elements() {

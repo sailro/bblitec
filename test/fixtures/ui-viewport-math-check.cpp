@@ -166,6 +166,44 @@ int main() try {
         pal::update_ui_rml_runtime(runtime, 1280, 720);
         const auto shifted = ui_get_client_rect(engine, inset);
         assert(shifted.left == 180.5234375 && shifted.top == 120.59375);
+        // An old relative inset must not be added to a new out-of-flow position.
+        for (const char* position : {"absolute", "fixed"}) {
+            ui_set_attribute(engine, inset, "style",
+                             std::string("position:") + position +
+                                 ";left:4px;top:8px;width:24px;height:10px;");
+            pal::update_ui_rml_runtime(runtime, 1280, 720);
+            const auto placed = ui_get_client_rect(engine, inset);
+            assert(placed.left == 202 && placed.top == 124);
+            ui_set_attribute(engine, inset, "style",
+                             "position:relative;right:33.3%;bottom:-1.2px;width:24px;height:10px;");
+            pal::update_ui_rml_runtime(runtime, 1280, 720);
+            const auto restored = ui_get_client_rect(engine, inset);
+            assert(restored.left == shifted.left && restored.top == shifted.top);
+        }
+        // A transformed client rectangle is rounded in each local coordinate
+        // space. Combining the ancestor translation first shifts the right edge.
+        ui_set_attribute(
+            engine, anchor, "style",
+            "position:absolute;left:89.375px;top:89.375px;"
+            "width:101.375px;height:101.375px;transform-origin:0 0;transform:scale(.66)");
+        ui_set_attribute(engine, inset, "style",
+                         "position:absolute;left:-40.875px;top:-40.875px;"
+                         "width:223.984375px;height:223.984375px");
+        pal::update_ui_rml_runtime(runtime, 1280, 720);
+        const auto local = ui_get_client_rect(engine, inset);
+        assert(local.left == 62.397499084472656 && local.bounding_width == 147.8297119140625);
+        assert(local.top == local.left && local.bounding_height == local.bounding_width);
+        assert(local.offset_width == 223.984375);
+        ui_set_style_property(engine, anchor, "transform-origin", "50% 50%");
+        ui_set_attribute(engine, inset, "style",
+                         "position:absolute;left:-129.546875px;top:-129.546875px;"
+                         "width:3.953125px;height:3.953125px");
+        pal::update_ui_rml_runtime(runtime, 1280, 720);
+        const auto centered = ui_get_client_rect(engine, inset);
+        assert(centered.left == 21.107810974121094 &&
+               centered.bounding_width == 2.6090621948242188);
+        assert(centered.top == centered.left &&
+               centered.bounding_height == centered.bounding_width);
         ui_remove(engine, anchor);
 
         // Identical inline declarations share projection, but not across viewport changes.
