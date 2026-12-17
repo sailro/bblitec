@@ -204,6 +204,23 @@ int main() try {
             update_ui_rml_runtime(runtime, 640, 480);
             require(summary_text_x(element(summary)) == inset, "zoomed summary text inset");
         }
+        // Editors use the same layout units as other line boxes, without
+        // rounding their computed line-height or the total of multiple rows.
+        ui_remove_style_property(engine, input, "height");
+        ui_set_attribute(engine, area, "rows", "3");
+        for (const auto handle : {input, area}) {
+            ui_set_style_property(engine, handle, "font-size", "11px");
+            ui_set_style_property(engine, handle, "line-height", "1.2");
+        }
+        update_ui_rml_runtime(runtime, 640, 480);
+        require(std::abs(element(input)->GetLineHeight() - 13.2f) < .001f, "computed multiplier");
+        require(element(input)->GetBox().GetSize().y == 13.1875f, "fractional input line");
+        require(element(area)->GetBox().GetSize().y == 39.5625f, "fractional textarea rows");
+        for (const auto handle : {input, area})
+            ui_set_style_property(engine, handle, "line-height", "13.2px");
+        update_ui_rml_runtime(runtime, 640, 480);
+        require(element(input)->GetBox().GetSize().y == 13.203125f, "fractional input length");
+        require(element(area)->GetBox().GetSize().y == 39.609375f, "fractional textarea length");
         const float one_line = element(pre_trailing)->GetBox().GetSize(Rml::BoxArea::Content).y;
         const float two_lines = element(pre_two)->GetBox().GetSize(Rml::BoxArea::Content).y;
         const float three_lines = element(pre_blank)->GetBox().GetSize(Rml::BoxArea::Content).y;
