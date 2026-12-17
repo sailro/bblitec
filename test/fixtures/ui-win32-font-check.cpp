@@ -3,7 +3,9 @@
 #include "pal_ui_font_win32.hpp"
 #include "pal_ui_style_properties.hpp"
 #include "pal_ui_font_system.hpp"
+#include <array>
 #include <cassert>
+#include <cmath>
 #include <iostream>
 #include <map>
 
@@ -474,6 +476,32 @@ int main() {
         for (int i = 0; i < 4; ++i)
             assert(recorder.drawn[i].position - recorder.drawn[i + 4].position ==
                    Rml::Vector2f(2, 4));
+        // Odd line spacing at half scale alternates the snapped displacement
+        // of a one-pixel shadow. CSS pixel lengths arrive as dp as well as px.
+        assert(positioned->SetProperty("white-space", "pre"));
+        text->SetText("A\nA");
+        for (const char* effect :
+             {"shadow(0px 1px black)", "shadow(0dp 1dp black)", "glow(0dp 1dp 0dp 1dp black)"}) {
+            assert(text->SetProperty("font-effect", effect));
+            layout->Update();
+            recorder.drawn.clear();
+            layout->Render();
+            assert(text->GetLines().size() == 2 && recorder.drawn.size() == 16);
+            float total = 0;
+            for (std::size_t i = 0; i < 2; ++i) {
+                const float y = std::round(text->GetLines()[i].position.y);
+                const float dy = std::round((y + 1) * .5f) - std::round(y * .5f);
+                total += dy;
+                for (std::size_t j = 0; j < 4; ++j) {
+                    const auto k = 8 * i + j;
+                    assert(recorder.drawn[k].position - recorder.drawn[k + 4].position ==
+                           Rml::Vector2f(0, 2 * dy));
+                }
+            }
+            assert(total == 1);
+        }
+        text->SetText("A");
+        positioned->RemoveProperty("white-space");
         // A valid 1px outline must remain drawable even below half scale.
         assert(text->SetProperty("font-effect", "outline(1px black)"));
         assert(positioned->SetProperty("transform", "scale(0.375)"));
@@ -485,6 +513,39 @@ int main() {
         positioned->RemoveProperty("transform");
         positioned->RemoveProperty("will-change");
         layout->Update();
+        // A 1px shadow blur has sigma 0.5. Check the actual premultiplied
+        // impulse response, independently of platform glyph hinting.
+        assert(text->SetProperty("font-effect", "glow(0px 1px 0px 0px black)"));
+        layout->Update();
+        {
+            const auto* property = text->GetProperty(Rml::PropertyId::FontEffect);
+            assert(property);
+            const auto effects = property->Get<Rml::FontEffectsPtr>();
+            assert(effects && effects->list.size() == 1);
+            Rml::FontGlyph glyph;
+            const Rml::byte ink = 255;
+            glyph.bitmap_data = &ink;
+            glyph.bitmap_dimensions = {1, 1};
+            const auto& blur = *effects->list.front();
+            Rml::Vector2i origin{0, 0}, dimensions{1, 1};
+            assert(blur.GetGlyphMetrics(origin, dimensions, glyph));
+            assert(origin == Rml::Vector2i(-2, -2) && dimensions == Rml::Vector2i(5, 5));
+            std::array<Rml::byte, 100> pixels{};
+            blur.GenerateGlyphTexture(pixels.data(), dimensions, 20, glyph);
+            for (int c = 0; c < 4; ++c) {
+                assert(pixels[48 + c] >= 157 && pixels[48 + c] <= 160);
+                assert(pixels[44 + c] >= 18 && pixels[44 + c] <= 20);
+                assert(pixels[44 + c] == pixels[52 + c]);
+            }
+            dimensions = {16384, 1};
+            bool refused = false;
+            try {
+                blur.GetGlyphMetrics(origin, dimensions, glyph);
+            } catch (const std::runtime_error&) {
+                refused = true;
+            }
+            assert(refused);
+        }
         for (const char* effect : {"shadow(2px 3px #000)", "glow(0px 4px 1px 2px #123456)"}) {
             assert(text->SetProperty("font-effect", effect));
             layout->Update();
