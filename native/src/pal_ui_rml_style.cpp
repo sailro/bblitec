@@ -2070,7 +2070,9 @@ bool UiRmlRuntime::sync_outlines(bool styles_changed) {
         auto* ring = state.element.get();
         const bool ring_created = !ring;
         if (ring_created) {
-            ring = parent->AppendChild(document->CreateElement("bbl-outline"));
+            auto outline_element = document->CreateElement("bbl-outline");
+            outline_element->SetPseudoElement(Rml::Element::PseudoElement::Outline);
+            ring = parent->AppendChild(std::move(outline_element));
             state.element = ring->GetObserverPtr();
             changed = true;
         }

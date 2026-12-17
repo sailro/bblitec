@@ -106,7 +106,7 @@ int main() {
         ui_set_style_property(engine, spinner, "border-radius", "50%");
         ui_set_attribute(engine, spinner, "class", "spinner outlined");
         update();
-        auto* outline = raw->QuerySelector("bbl-outline");
+        auto* outline = runtime.projected_elements.at(spinner.value).outline_ring->element.get();
         assert(outline);
         const auto outline_radii = outline->GetRenderBox(Rml::BoxArea::Border).GetBorderRadius();
         for (const auto radius : outline_radii) {
@@ -116,7 +116,7 @@ int main() {
         // A negative offset draws the ring inside the border edge, its radii shrunk to match.
         ui_set_attribute(engine, spinner, "class", "spinner inset-outlined");
         update();
-        auto* inset_ring = raw->QuerySelector("bbl-outline");
+        auto* inset_ring = runtime.projected_elements.at(spinner.value).outline_ring->element.get();
         assert(inset_ring);
         const auto inset_size = inset_ring->GetBox().GetSize(Rml::BoxArea::Border);
         expect_near(inset_size.x, 88);
@@ -155,6 +155,53 @@ int main() {
         ui_set_style_property(engine, button, "border-radius", "0");
         pal::update_ui_rml_runtime(runtime, 640, 480);
         assert(runtime.context->GetElementAtPoint({151, 22}) == raw);
+    }
+    {
+        // A text field clips its contents, not its outline. The outer
+        // scrollport still clips both. Neither the size nor the position of
+        // the outline depends on the text or the horizontal scroll offset.
+        Engine engine;
+        const auto host = ui_create_element(engine, "div");
+        ui_set_attribute(
+            engine, host, "style",
+            "position:absolute;left:40px;top:40px;width:210px;height:60px;overflow:hidden;");
+        ui_append_to_root(engine, host);
+        const auto field = ui_create_element(engine, "input");
+        ui_set_attribute(engine, field, "type", "text");
+        ui_set_attribute(
+            engine, field, "style",
+            "display:block;width:195px;height:32px;margin:12px 0 0 10px;"
+            "box-sizing:border-box;padding:3px 2px 4px;border:none;border-bottom:2px solid;"
+            "font:17px/1 Consolas;--bbl-outline:2px solid #123456;--bbl-outline-offset:2px;");
+        ui_append_child(engine, host, field);
+        ui_set_form_value(engine, field, "Hello");
+        pal::UiRmlRuntime runtime(engine, window, 640, 480);
+        auto* raw = runtime.projected_elements.at(field.value).element;
+        const auto check_ring = [&](bool clipped) {
+            pal::update_ui_rml_runtime(runtime, 640, 480);
+            const auto& paint = pal::record_ui_rml_frame(runtime, 640, 480);
+            const auto& state = runtime.projected_elements.at(field.value).outline_ring;
+            assert(state && state->element && !raw->QuerySelector("bbl-outline"));
+            auto* ring = state->element.get();
+            assert(ring->GetAbsoluteOffset(Rml::BoxArea::Border) == Rml::Vector2f(46, 48));
+            assert(ring->GetBox().GetSize(Rml::BoxArea::Border) == Rml::Vector2f(203, 40));
+            assert(std::ranges::any_of(paint.draws, [&](const auto& draw) {
+                if (draw.texture_id || !draw.index_count)
+                    return false;
+                const auto& v = paint.vertices.at(paint.indices.at(draw.first_index));
+                return v.red == 18 && v.green == 52 && v.blue == 86 && draw.scissor_y <= 48 &&
+                       draw.scissor_x + draw.scissor_width == (clipped ? 200 : 640);
+            }));
+        };
+        check_ring(false);
+        assert(raw->GetScrollWidth() == raw->GetClientWidth());
+        assert(raw->GetScrollHeight() == raw->GetClientHeight());
+        ui_set_style_property(engine, host, "width", "160px");
+        ui_set_form_value(engine, field, "abcdefghijklmnopqrstuvwxyz0123456789");
+        check_ring(true);
+        raw->SetScrollLeft(20);
+        assert(raw->GetScrollLeft() == 20);
+        check_ring(true);
     }
     SDL_DestroyWindow(window);
     SDL_Quit();

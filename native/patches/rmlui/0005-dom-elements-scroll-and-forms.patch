@@ -1,7 +1,7 @@
 DOM elements, focused button activation, canceled and detached press cleanup, scroll ranges and inset invalidation, hidden boxes and form controls: fragment roots,
 generated-box ownership, containing block, column layout and relative-selector invalidation, inherited language matching, container queries, independent overscroll axes,
 scrollbar buttons, paging and thumb travel, stable scrollbar-gutter, stacking-context isolation, containment clipping and uniform paint reduction, scale-relative paint origins, scroll and resize paint retention and separate paint transforms, batched local client-box projection, fractional inset positioning and static-position and shrink-to-fit invalidation,
-clip-path, projected overflow clips and rounded box hit testing, inline style-attribute updates and transitions,
+clip-path, projected overflow clips and rounded box hit testing, outline clip ownership, inline style-attribute updates and transitions,
 animation update scheduling, CSS zoom ratio propagation, object-fit and
 pixel-snapped images with CSS sampling, range layout, keyboard paging and step alignment, font-relative single-line input, fallback baselines and fractional textarea
 leading metrics, and search fields with Chromium's cancel button part.
@@ -49,7 +49,7 @@ index bf73811..e373769 100644
  	// Internal callback for when an element is detached or removed from the hierarchy.
  	void OnElementDetach(Element* element);
 diff --git a/Include/RmlUi/Core/Element.h b/Include/RmlUi/Core/Element.h
-index 4fbbbed..8a23ab4 100644
+index 4fbbbed..b4b66c7 100644
 --- a/Include/RmlUi/Core/Element.h
 +++ b/Include/RmlUi/Core/Element.h
 @@ -27,6 +27,8 @@ class ElementDefinition;
@@ -67,7 +67,7 @@ index 4fbbbed..8a23ab4 100644
  
 +	// Generated boxes participate in layout while retaining their originating
 +	// element's selector identity. Hosts create them before/after normal children.
-+	enum class PseudoElement { None, Before, After, Internal, Placeholder };
++	enum class PseudoElement { None, Before, After, Internal, Placeholder, Outline };
 +	PseudoElement GetPseudoElement() const { return pseudo_element; }
 +	void SetPseudoElement(PseudoElement value) {
 +		if (pseudo_element == value) return;
@@ -2131,7 +2131,7 @@ index 42e3ffc56..71d1d13d2 100644
  }
  
 diff --git a/Source/Core/ElementUtilities.cpp b/Source/Core/ElementUtilities.cpp
-index c146399..1b470a5 100644
+index c146399..43401be 100644
 --- a/Source/Core/ElementUtilities.cpp
 +++ b/Source/Core/ElementUtilities.cpp
 @@ -8,16 +8,21 @@
@@ -2200,7 +2200,7 @@ index c146399..1b470a5 100644
  {
  	const auto& computed = element->GetComputedValues();
  	const TextShapingContext text_shaping_context{computed.language(), computed.direction(), computed.font_kerning(), computed.letter_spacing()};
-@@ -115,75 +124,134 @@ int ElementUtilities::GetStringWidth(Element* element, StringView string, Charac
+@@ -115,75 +124,137 @@ int ElementUtilities::GetStringWidth(Element* element, StringView string, Charac
  	return GetFontEngineInterface()->GetStringWidth(font_face_handle, string, text_shaping_context, prior_character);
  }
  
@@ -2323,9 +2323,12 @@ index c146399..1b470a5 100644
 -	// For each that we find, we combine their clipping region with the existing clipping region, and so build up a
 -	// complete clipping region for the element.
  	Element* clipping_element = (force_clip_self ? element : element->GetOffsetParent());
- 
--	Rectanglef clip_region = Rectanglef::MakeInvalid();
 -
+-	Rectanglef clip_region = Rectanglef::MakeInvalid();
++	// The owner's own overflow never clips its outline. Outer scrollports still do.
++	if (!force_clip_self && clipping_element && element->GetPseudoElement() == Element::PseudoElement::Outline)
++		clipping_element = clipping_element->GetOffsetParent();
+ 
  	while (clipping_element)
  	{
  		const bool force_clip_current_element = (force_clip_self && clipping_element == element);
@@ -2386,7 +2389,7 @@ index c146399..1b470a5 100644
  		}
  
  		// If this region is meant to clip and we're skipping regions, update the counter.
-@@ -201,6 +269,90 @@ bool ElementUtilities::GetClippingRegion(Element* element, Rectanglei& out_clip_
+@@ -201,6 +272,90 @@ bool ElementUtilities::GetClippingRegion(Element* element, Rectanglei& out_clip_
  		clipping_element = clipping_element->GetOffsetParent();
  	}
  
@@ -2477,7 +2480,7 @@ index c146399..1b470a5 100644
  	if (clip_region.Valid())
  	{
  		Math::SnapToPixelGrid(clip_region);
-@@ -364,6 +516,54 @@ bool ElementUtilities::PositionElement(Element* element, Vector2f offset, Positi
+@@ -364,6 +519,54 @@ bool ElementUtilities::PositionElement(Element* element, Vector2f offset, Positi
  	return true;
  }
  
@@ -2532,7 +2535,7 @@ index c146399..1b470a5 100644
  bool ElementUtilities::ApplyTransform(Element& element)
  {
  	Context* context = element.GetContext();
-@@ -374,7 +574,7 @@ bool ElementUtilities::ApplyTransform(Element& element)
+@@ -374,7 +577,7 @@ bool ElementUtilities::ApplyTransform(Element& element)
  
  	const Matrix4f* new_transform = nullptr;
  	if (const TransformState* state = element.GetTransformState())

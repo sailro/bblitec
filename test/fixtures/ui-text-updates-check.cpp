@@ -139,7 +139,8 @@ int main() {
         assert(raw(flex)->GetChild(0) == flex_wrapper && raw(grid)->GetChild(0) == grid_wrapper);
         assert(plain_text->GetText() == "A much longer plain label");
         assert(raw(plain)->GetBox().GetSize().x > initial_width * 2);
-        assert(raw(outlined)->QuerySelector("bbl-outline"));
+        const auto& ring = runtime.projected_elements.at(outlined.value).outline_ring;
+        assert(ring && ring->element && ring->element->GetParentNode() == raw(outlined));
         static_cast<void>(record_ui_rml_frame(runtime, 640, 480));
         ui_set_style_property(engine, plain, "font-family", "system-ui");
         ui_set_style_property(engine, plain, "font-weight", "600");

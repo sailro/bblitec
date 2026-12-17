@@ -219,7 +219,8 @@ int run() {
               "solid top and double left of double_left");
 
         // A dashed outline draws its ring's border dashed.
-        auto* ring_element = raw(outlined).QuerySelector("bbl-outline");
+        auto* ring_element =
+            runtime.projected_elements.at(outlined.value).outline_ring->element.get();
         check(ring_element, "ring_element");
         const auto& outline = ring_element->GetComputedValues();
         check(

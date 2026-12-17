@@ -506,17 +506,20 @@ int main() try {
         const auto outlined = [&] {
             return !runtime.projected_elements.at(item.value).outline.empty();
         };
+        const auto item_ring = [&] {
+            const auto& ring = runtime.projected_elements.at(item.value).outline_ring;
+            return ring ? ring->element.get() : nullptr;
+        };
         check(!outlined(), "the sibling selector starts inactive");
         ui_set_class(engine, trigger, "selected", true);
         paint(5410);
         check(outlined(), "a sibling selector reaches nested descendants");
-        check(origin(item)->QuerySelector("bbl-outline"), "the item has its own ring");
+        check(item_ring(), "the item has its own ring");
         const auto resolved = runtime.sync_resolved_count;
         ui_set_class(engine, trigger, "selected", false);
         paint(5420);
         check(!outlined(), "removing the class clears the sibling's nested style");
-        check(!origin(item)->QuerySelector("bbl-outline"),
-              "removing the class removes the painted ring");
+        check(!item_ring(), "removing the class removes the painted ring");
         check(origin(item)->GetComputedValues().position() == Rml::Style::Position::Static,
               "position after removal");
         check(resolved <= 4 && runtime.sync_resolved_count <= 4,
@@ -525,7 +528,7 @@ int main() try {
         paint(5460);
         ui_set_attribute(engine, group, "style", "--bbl-outline:2px solid red;");
         paint(5470);
-        auto* child_ring = origin(item)->QuerySelector("bbl-outline");
+        auto* child_ring = item_ring();
         check(child_ring && child_ring->GetComputedValues().border_top_width() == 1,
               "an ancestor does not overwrite the nested ring");
         check(origin(group)->GetNumChildren() == 2, "each origin owns one outline");
@@ -534,8 +537,7 @@ int main() try {
         paint(5480);
         check(origin(group)->GetComputedValues().position() == Rml::Style::Position::Absolute,
               "outline removal preserves the new authored position");
-        check(origin(group)->GetNumChildren() == 1 &&
-                  origin(item)->QuerySelector("bbl-outline") == child_ring,
+        check(origin(group)->GetNumChildren() == 1 && item_ring() == child_ring,
               "zero width removes just the parent ring");
     }
     SDL_DestroyWindow(window);

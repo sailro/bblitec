@@ -1,6 +1,6 @@
 Block, balanced columns, inline, replaced, flex and grid layout formatting: intrinsic widths, auto margins and
 shrink-to-fit sizing (with cyclic percentage limits and replaced intrinsic contributions),
-adjoining block margin collapse, positioned scroll extents and scrollbar retries, fixed containing blocks and will-change hints, button flow centering, CSS layout-unit sizing, spacing and insets, collapsible CSS white space, font-derived
+adjoining block margin collapse, outlines outside scroll flow, positioned scroll extents and scrollbar retries, fixed containing blocks and will-change hints, button flow centering, CSS layout-unit sizing, spacing and insets, collapsible CSS white space, font-derived
 line leading, fractional text widths, inline kerning and layout-unit line boxes, legacy -webkit-line-clamp, aspect-ratio, layout/paint
 containment, static flex positions, flex defaults/order/first-baseline/fractional centering/overflow alignment/intrinsic sizing/automatic
 minimums, and native CSS grid formatting (explicit and auto-flow placement,
@@ -676,7 +676,7 @@ index 526da4b..6104c3d 100644
  	BlockContainer* container = parent_container->OpenBlockBox(element, box, min_height, max_height);
  	if (!container)
 diff --git a/Source/Core/Layout/ContainerBox.cpp b/Source/Core/Layout/ContainerBox.cpp
-index db670ef..dcad765 100644
+index db670ef..ef04d14 100644
 --- a/Source/Core/Layout/ContainerBox.cpp
 +++ b/Source/Core/Layout/ContainerBox.cpp
 @@ -1,8 +1,11 @@
@@ -849,10 +849,14 @@ index db670ef..dcad765 100644
  
  			// Now that the element's box has been built, we can offset the position we determined was appropriate for
  			// it by the element's margin. This is necessary because the coordinate system for the box begins at the
-@@ -87,7 +199,37 @@ void ContainerBox::ClosePositionedElements()
+@@ -86,8 +198,40 @@ void ContainerBox::ClosePositionedElements()
+ 			offset.y += absolute_element->GetBox().GetEdge(BoxArea::Margin, BoxEdge::Top);
  
  			// Set the offset of the element; the element itself will take care of any RCSS-defined positional offsets.
- 			absolute_element->SetOffset(offset, element);
+-			absolute_element->SetOffset(offset, element);
++			// An outline belongs to the box, not the content scrolling inside it.
++			const bool outline = absolute_element->GetPseudoElement() == Element::PseudoElement::Outline;
++			absolute_element->SetOffset(offset, element, outline);
 +			if (!absolute_element->offset_fixed)
 +				enclose(absolute_element);
 +		}
@@ -887,7 +891,7 @@ index db670ef..dcad765 100644
  	}
  }
  
-@@ -109,11 +251,17 @@ ContainerBox::ContainerBox(Type type, Element* element, ContainerBox* parent_con
+@@ -109,11 +253,17 @@ ContainerBox::ContainerBox(Type type, Element* element, ContainerBox* parent_con
  		const auto& computed = element->GetComputedValues();
  		overflow_x = computed.overflow_x();
  		overflow_y = computed.overflow_y();
@@ -907,7 +911,7 @@ index db670ef..dcad765 100644
  Vector2f ContainerBox::GetScrollableOverflowContentSize(Vector2f visible_overflow_size, Vector2f scrollable_content_size,
  	Vector2f padding_bottom_right) const
  {
-@@ -146,18 +294,19 @@ bool ContainerBox::CatchOverflow(const Vector2f visible_overflow_size, const Vec
+@@ -146,18 +296,19 @@ bool ContainerBox::CatchOverflow(const Vector2f visible_overflow_size, const Vec
  	available_space += padding_bottom_right;
  
  	ElementScroll* element_scroll = element->GetElementScroll();
@@ -932,7 +936,7 @@ index db670ef..dcad765 100644
  		}
  	}
  
-@@ -168,14 +317,14 @@ bool ContainerBox::CatchOverflow(const Vector2f visible_overflow_size, const Vec
+@@ -168,14 +319,14 @@ bool ContainerBox::CatchOverflow(const Vector2f visible_overflow_size, const Vec
  		{
  			element_scroll->EnableScrollbar(ElementScroll::VERTICAL, padding_width);
  			const float new_size = element_scroll->GetScrollbarSize(ElementScroll::VERTICAL);
@@ -950,7 +954,7 @@ index db670ef..dcad765 100644
  {
  	Vector2f propagate_visible_overflow_size;
  
-@@ -190,6 +339,11 @@ bool ContainerBox::SubmitBox(const Vector2f visible_overflow_size, const Vector2
+@@ -190,6 +341,11 @@ bool ContainerBox::SubmitBox(const Vector2f visible_overflow_size, const Vector2
  		// padding box should be caught here. Otherwise, our overflow should be included in the overflow calculations of
  		// our nearest scroll container ancestor.
  
@@ -962,7 +966,7 @@ index db670ef..dcad765 100644
  		// If our content is larger than our padding box, we can add scrollbars if we're set to auto-scrollbars. If
  		// we're set to always use scrollbars, then the scrollbars have already been enabled.
  		if (!CatchOverflow(visible_overflow_size, scrollable_content_size, box, max_height))
-@@ -205,8 +359,6 @@ bool ContainerBox::SubmitBox(const Vector2f visible_overflow_size, const Vector2
+@@ -205,8 +361,6 @@ bool ContainerBox::SubmitBox(const Vector2f visible_overflow_size, const Vector2
  			is_scroll_container ? element->GetElementScroll()->GetScrollbarSize(ElementScroll::HORIZONTAL) : 0.f,
  		};
  
@@ -971,7 +975,7 @@ index db670ef..dcad765 100644
  		// Scrollable overflow is the set of things extending our padding area, for which scrolling could be provided.
  		const Vector2f scrollable_overflow_size = Math::Max(padding_size - scrollbar_size,
  			padding_top_left + GetScrollableOverflowContentSize(visible_overflow_size, scrollable_content_size, padding_bottom_right));
-@@ -233,6 +385,8 @@ bool ContainerBox::SubmitBox(const Vector2f visible_overflow_size, const Vector2
+@@ -233,6 +387,8 @@ bool ContainerBox::SubmitBox(const Vector2f visible_overflow_size, const Vector2
  		}
  	}
  
@@ -980,7 +984,7 @@ index db670ef..dcad765 100644
  	SetVisibleOverflowSize(propagate_visible_overflow_size);
  
  	return true;
-@@ -248,24 +402,42 @@ FlexContainer::FlexContainer(Element* element, ContainerBox* parent_container) :
+@@ -248,24 +404,42 @@ FlexContainer::FlexContainer(Element* element, ContainerBox* parent_container) :
  	RMLUI_ASSERT(element);
  }
  
@@ -1027,7 +1031,7 @@ index db670ef..dcad765 100644
  	// Infer shrink-to-fit width from the intrinsic width of the element.
  	return FlexFormattingContext::GetMaxContentSize(element).x;
  }
-@@ -288,20 +460,15 @@ void TableWrapper::Close(const Vector2f visible_overflow_size, const Box& box, f
+@@ -288,20 +462,15 @@ void TableWrapper::Close(const Vector2f visible_overflow_size, const Box& box, f
  	RMLUI_ASSERT(result);
  	(void)result;
  
@@ -4527,7 +4531,7 @@ index 7eed0cd..b633bd3 100644
  	bool is_closed = false;
  
 diff --git a/Source/Core/Layout/ReplacedFormattingContext.cpp b/Source/Core/Layout/ReplacedFormattingContext.cpp
-index ca958e0..72056f5 100644
+index ca958e0..15a8628 100644
 --- a/Source/Core/Layout/ReplacedFormattingContext.cpp
 +++ b/Source/Core/Layout/ReplacedFormattingContext.cpp
 @@ -12,13 +12,13 @@ UniquePtr<LayoutBox> ReplacedFormattingContext::Format(ContainerBox* parent_cont
@@ -4546,7 +4550,25 @@ index ca958e0..72056f5 100644
  		LayoutDetails::BuildBox(box, containing_block, element);
  	}
  
-@@ -43,6 +43,11 @@ void ReplacedBox::Close()
+@@ -31,7 +31,16 @@ UniquePtr<LayoutBox> ReplacedFormattingContext::Format(ContainerBox* parent_cont
+ 	if (element->HasChildNodes())
+ 	{
+ 		RootBox root(box);
+-		BlockFormattingContext::Format(&root, element, &box);
++		// An outline alone must not replace the widget's scrollable text
++		// extent with the result of laying out an empty block.
++		Element* child = element->GetChild(0);
++		if (element->GetNumChildren() == 1 && child->GetPseudoElement() == Element::PseudoElement::Outline)
++		{
++			FormattingContext::FormatIndependent(&root, child, nullptr, FormattingContextType::Block);
++			child->SetOffset(Vector2f(), element, true);
++		}
++		else
++			BlockFormattingContext::Format(&root, element, &box);
+ 	}
+ 
+ 	return replaced_box;
+@@ -43,6 +52,11 @@ void ReplacedBox::Close()
  	element->OnLayout();
  }
  
