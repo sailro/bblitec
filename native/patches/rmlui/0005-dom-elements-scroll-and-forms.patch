@@ -1,6 +1,6 @@
 DOM elements, focused button activation, canceled and detached press cleanup, scroll ranges and inset invalidation, hidden boxes and form controls: fragment roots,
 generated-box ownership, containing block, column layout and relative-selector invalidation, container queries, independent overscroll axes,
-stable scrollbar-gutter, stacking-context isolation, containment clipping and scale-relative paint origins, scroll and resize paint retention and separate paint transforms, local client-box projection, fractional inset positioning and static-position and shrink-to-fit invalidation,
+stable scrollbar-gutter, stacking-context isolation, containment clipping and uniform paint reduction, scale-relative paint origins, scroll and resize paint retention and separate paint transforms, local client-box projection, fractional inset positioning and static-position and shrink-to-fit invalidation,
 clip-path, projected overflow clips and rounded box hit testing, inline style-attribute updates and transitions,
 animation update scheduling, CSS zoom ratio propagation, object-fit and
 pixel-snapped images with CSS sampling, horizontal range layout with Home/End keys, single-line input and textarea
@@ -291,7 +291,7 @@ index 7a668cf..323f67a 100644
  	};
  
 diff --git a/Include/RmlUi/Core/ElementUtilities.h b/Include/RmlUi/Core/ElementUtilities.h
-index 29eb922..f941f1d 100644
+index 29eb922..00dad64 100644
 --- a/Include/RmlUi/Core/ElementUtilities.h
 +++ b/Include/RmlUi/Core/ElementUtilities.h
 @@ -46,16 +46,19 @@ public:
@@ -317,10 +317,20 @@ index 29eb922..f941f1d 100644
  
  	/// Generates the clipping region for an element.
  	/// @param[in] element The element to generate the clipping region for.
-@@ -103,6 +106,15 @@ public:
+@@ -103,6 +106,25 @@ public:
  	/// @return True if the transform could be submitted to the render interface.
  	static bool ApplyTransform(Element& element);
  
++	/// Device raster scale for an axis-aligned uniform reduction, otherwise one.
++	static float GetPaintReduction(const Matrix4f& matrix)
++	{
++		const Vector4f x = matrix.GetColumn(0);
++		const Vector4f y = matrix.GetColumn(1);
++		if (x.x > 0 && x.x < 1 && x == Vector4f(x.x, 0, 0, 0) && y == Vector4f(0, x.x, 0, 0) && matrix[3][3] == 1)
++			return x.x;
++		return 1;
++	}
++
 +	/// Whether the element requests a separate transform layer with will-change.
 +	static bool IsTransformLayer(Element& element);
 +	static bool IsEffectLayer(Element& element);

@@ -74,7 +74,7 @@
     {
       "library": "rmlui",
       "file": "native/patches/rmlui/0005-dom-elements-scroll-and-forms.patch",
-      "purpose": "DOM elements, scale-relative paint origins and retained geometry through viewport changes for containment, transform hints, scrollers and animated layers, separate paint and input matrices, local client-box projection, fractional inset positioning and relative offset reset, containing block and scroll range invalidation, static-position restoration, projected overflow clips and rounded box hit testing, focused button activation, canceled and detached press cleanup, scoped :has() and column layout invalidation, display-aware transitions and scrolling (programmatic offsets, overscroll axes, scrollbar-gutter), container queries, images (object-fit), single-line text metrics and form/search controls",
+      "purpose": "DOM elements, shared paint reduction, scale-relative paint origins and retained geometry through viewport changes for containment, transform hints, scrollers and animated layers, separate paint and input matrices, local client-box projection, fractional inset positioning and relative offset reset, containing block and scroll range invalidation, static-position restoration, projected overflow clips and rounded box hit testing, focused button activation, canceled and detached press cleanup, scoped :has() and column layout invalidation, display-aware transitions and scrolling (programmatic offsets, overscroll axes, scrollbar-gutter), container queries, images (object-fit), single-line text metrics and form/search controls",
       "upstream": { "state": "unsubmitted" },
       "variants": ["all"]
     },

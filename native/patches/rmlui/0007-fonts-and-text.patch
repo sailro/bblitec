@@ -273,7 +273,7 @@ index ea0628a..7e98b8f 100644
  	const FontMetrics& metrics = font_engine_interface->GetFontMetrics(font_face_handle);
  	const RenderBox render_box = element->GetRenderBox(element_data.paint_area);
 diff --git a/Source/Core/ElementText.cpp b/Source/Core/ElementText.cpp
-index fe1dd2e..48e4fa8 100644
+index fe1dd2e..b1b19cf 100644
 --- a/Source/Core/ElementText.cpp
 +++ b/Source/Core/ElementText.cpp
 @@ -11,34 +11,95 @@
@@ -410,7 +410,7 @@ index fe1dd2e..48e4fa8 100644
  		text = _text;
  
  		if (dirty_layout_on_change)
-@@ -123,6 +182,42 @@ const String& ElementText::GetText() const
+@@ -123,6 +182,41 @@ const String& ElementText::GetText() const
  	return text;
  }
  
@@ -423,12 +423,11 @@ index fe1dd2e..48e4fa8 100644
 +
 +	// Paint axis-aligned reductions at device size. A separately composited
 +	// layer instead scales the original bitmap.
-+	const auto x = *matrix * Vector4f(1, 0, 0, 0);
-+	const auto y = *matrix * Vector4f(0, 1, 0, 0);
-+	if (!(x.x > 0 && x.x < 1 && x.x == y.y && x.y == 0 && y.x == 0 && x.z == 0 && y.z == 0 && x.w == 0 && y.w == 0))
++	const float scale = ElementUtilities::GetPaintReduction(*matrix);
++	if (scale == 1)
 +		return {};
 +	const auto base = *matrix * Vector4f(translation.x - origin.x, translation.y - origin.y, 0, 1);
-+	if (base.w != 1 || GetComputedValues().font_size() * x.x < 1)
++	if (GetComputedValues().font_size() * scale < 1)
 +		return {};
 +
 +	Element* host = nullptr;
@@ -446,14 +445,14 @@ index fe1dd2e..48e4fa8 100644
 +	// corrections after scaling can put a half-pixel baseline on the wrong side.
 +	const float top = ElementUtilities::GetPaintOffset(*host, BoxArea::Border).Round().y;
 +	const auto box = *matrix * Vector4f(0, top, 0, 1);
-+	return {x.x, {base.x - Math::RoundDown(base.x), base.y - Math::RoundDown(base.y)}, translation.y - top,
++	return {scale, {base.x - Math::RoundDown(base.x), base.y - Math::RoundDown(base.y)}, translation.y - top,
 +		box.y - Math::RoundDown(base.y)};
 +}
 +
  void ElementText::OnRender()
  {
  	RMLUI_ZoneScoped;
-@@ -133,12 +228,23 @@ void ElementText::OnRender()
+@@ -133,12 +227,23 @@ void ElementText::OnRender()
  
  	RenderManager& render_manager = GetContext()->GetRenderManager();
  
@@ -478,7 +477,7 @@ index fe1dd2e..48e4fa8 100644
  	if (new_version != font_handle_version)
  	{
  		font_handle_version = new_version;
-@@ -171,8 +277,6 @@ void ElementText::OnRender()
+@@ -171,8 +276,6 @@ void ElementText::OnRender()
  		generated_decoration = decoration_property;
  	}
  
@@ -487,7 +486,7 @@ index fe1dd2e..48e4fa8 100644
  	bool render = true;
  
  	// Do a visibility test against the scissor region to avoid unnecessary render calls. Instead of handling
-@@ -204,7 +308,7 @@ void ElementText::OnRender()
+@@ -204,7 +307,7 @@ void ElementText::OnRender()
  	if (render)
  	{
  		for (size_t i = 0; i < geometry.size(); ++i)
@@ -496,7 +495,7 @@ index fe1dd2e..48e4fa8 100644
  	}
  
  	if (decoration)
-@@ -245,6 +349,7 @@ bool ElementText::GenerateLine(String& line, int& line_length, float& line_width
+@@ -245,6 +348,7 @@ bool ElementText::GenerateLine(String& line, int& line_length, float& line_width
  	const TextShapingContext text_shaping_context{computed.language(), computed.direction(), computed.font_kerning(), computed.letter_spacing()};
  	TextTransform text_transform_property = computed.text_transform();
  	WordBreak word_break = computed.word_break();
@@ -504,7 +503,7 @@ index fe1dd2e..48e4fa8 100644
  
  	FontEngineInterface* font_engine_interface = GetFontEngineInterface();
  
-@@ -265,20 +370,41 @@ bool ElementText::GenerateLine(String& line, int& line_length, float& line_width
+@@ -265,20 +369,41 @@ bool ElementText::GenerateLine(String& line, int& line_length, float& line_width
  		// Generate the next token and determine its pixel-length.
  		bool break_line = BuildToken(token, next_token_begin, string_end, line.empty() && trim_whitespace_prefix, collapse_white_space,
  			break_at_endline, text_transform_property, decode_escape_characters);
@@ -551,7 +550,7 @@ index fe1dd2e..48e4fa8 100644
  					const int token_max_size = int(next_token_begin - token_begin);
  					const char* partial_string_end = token_begin + token_max_size;
  
-@@ -353,6 +479,22 @@ void ElementText::AddLine(Vector2f line_position, String line)
+@@ -353,6 +478,22 @@ void ElementText::AddLine(Vector2f line_position, String line)
  	geometry_dirty = true;
  }
  
@@ -574,7 +573,7 @@ index fe1dd2e..48e4fa8 100644
  void ElementText::SuppressAutoLayout()
  {
  	dirty_layout_on_change = false;
-@@ -378,6 +520,7 @@ void ElementText::OnPropertyChange(const PropertyIdSet& changed_properties)
+@@ -378,6 +519,7 @@ void ElementText::OnPropertyChange(const PropertyIdSet& changed_properties)
  
  		if (colour_changed)
  		{
@@ -582,7 +581,7 @@ index fe1dd2e..48e4fa8 100644
  			colour = new_colour;
  		}
  		if (opacity_changed)
-@@ -398,6 +541,7 @@ void ElementText::OnPropertyChange(const PropertyIdSet& changed_properties)
+@@ -398,6 +540,7 @@ void ElementText::OnPropertyChange(const PropertyIdSet& changed_properties)
  		changed_properties.Contains(PropertyId::RmlUi_Direction) || //
  		changed_properties.Contains(PropertyId::TextOverflow))
  	{
@@ -590,7 +589,7 @@ index fe1dd2e..48e4fa8 100644
  		font_face_changed = true;
  		geometry_dirty = true;
  
-@@ -491,14 +635,45 @@ void ElementText::GenerateGeometry(RenderManager& render_manager, const FontFace
+@@ -491,14 +634,45 @@ void ElementText::GenerateGeometry(RenderManager& render_manager, const FontFace
  	TexturedMeshList mesh_list;
  	mesh_list.reserve(geometry.size());
  
@@ -642,7 +641,7 @@ index fe1dd2e..48e4fa8 100644
  	{
  		mesh_list.clear();
  
-@@ -512,23 +687,27 @@ void ElementText::GenerateGeometry(RenderManager& render_manager, const FontFace
+@@ -512,23 +686,27 @@ void ElementText::GenerateGeometry(RenderManager& render_manager, const FontFace
  			StringIteratorU8 view(line.text, line.text.size());
  			--view;
  
@@ -680,7 +679,7 @@ index fe1dd2e..48e4fa8 100644
  	// Apply the new geometry and textures. Reuse the old geometry if the mesh matches, which can be relatively common
  	// where the layout is changed in a way that does not visually affect this element.
  	geometry.resize(mesh_list.size());
-@@ -540,6 +719,7 @@ void ElementText::GenerateGeometry(RenderManager& render_manager, const FontFace
+@@ -540,6 +718,7 @@ void ElementText::GenerateGeometry(RenderManager& render_manager, const FontFace
  		geometry[i].texture = mesh_list[i].texture;
  	}
  
@@ -688,7 +687,7 @@ index fe1dd2e..48e4fa8 100644
  	generated_decoration = Style::TextDecoration::None;
  	geometry_dirty = false;
  }
-@@ -678,6 +858,19 @@ static bool BuildToken(String& token, const char*& token_begin, const char* stri
+@@ -678,6 +857,19 @@ static bool BuildToken(String& token, const char*& token_begin, const char* stri
  		}
  		else
  		{

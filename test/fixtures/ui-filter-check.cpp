@@ -111,6 +111,33 @@ int main() try {
                     order.push_back(10 + operation.index);
             });
         assert((order == std::vector<std::uint32_t>{1, 2, 10, 11}));
+        // The compiled filter survives ancestor transform changes. Its offsets
+        // and standard deviations must follow the painted layer, not translations.
+        for (const float scale : {.5f, .75f, 1.f}) {
+            ui_set_style_property(engine, panel, "transform",
+                                  "scale(" + std::to_string(scale) + ")");
+            update_ui_rml_runtime(runtime, 640, 480);
+            const auto& scaled = record_ui_rml_frame(runtime, 640, 480);
+            assert(scaled.composites.size() == 2);
+            const auto& shadows = scaled.composites[0].filters;
+            assert(shadows.size() == 2);
+            assert(shadows[0].offset_x == 8 * scale && shadows[0].offset_y == 4 * scale);
+            assert(shadows[0].sigma == 3 * scale && shadows[1].offset_x == -4 * scale &&
+                   shadows[1].offset_y == 8 * scale);
+        }
+        ui_set_style_property(engine, panel, "transform", "translate(7px, 11px) scale(.5)");
+        ui_set_style_property(engine, child, "transform", "scale(.5)");
+        ui_set_style_property(engine, child, "backdrop-filter", "blur(6px)");
+        update_ui_rml_runtime(runtime, 640, 480);
+        const auto& reduced = record_ui_rml_frame(runtime, 640, 480);
+        assert(reduced.composites.size() == 4);
+        const auto& blur = reduced.composites[0].filters;
+        assert(blur.size() == 1 && blur[0].sigma == 1.5f);
+        const auto& chain = reduced.composites[2].filters;
+        assert(chain.size() == 2 && chain[0].sigma == .75f);
+        assert(chain[1].offset_x == -1 && chain[1].offset_y == 2);
+        ui_set_style_property(engine, child, "transform", "none");
+        ui_set_style_property(engine, panel, "transform", "none");
         ui_set_style_property(engine, child, "backdrop-filter", "blur(2px)");
         update_ui_rml_runtime(runtime, 640, 480);
         const auto& nested = record_ui_rml_frame(runtime, 640, 480);

@@ -216,8 +216,17 @@ void UiRenderRecorder::CompositeLayers(Rml::LayerHandle source, Rml::LayerHandle
         source > frame.layer_count || destination > frame.layer_count)
         throw std::runtime_error("Unsupported retained UI layer composition.");
     std::vector<UiFilter> filters;
-    for (const auto handle : handles)
-        filters.push_back(*reinterpret_cast<const UiFilter*>(handle));
+    // Layer pixels are already in device space. A retained filter can be
+    // painted under different ancestor transforms, so scale only this draw.
+    const float reduction = Rml::ElementUtilities::GetPaintReduction(transform);
+    for (const auto handle : handles) {
+        auto& filter = filters.emplace_back(*reinterpret_cast<const UiFilter*>(handle));
+        if (filter.kind != UiFilterKind::Color) {
+            filter.sigma *= reduction;
+            filter.offset_x *= reduction;
+            filter.offset_y *= reduction;
+        }
+    }
     // Retain the established one-layer backdrop blur path byte-for-byte.
     // A filtered element or a nested backdrop uses the general compositor.
     if (!multiply && layers.size() == 1 && source == 0 && destination == layers.back().id &&
