@@ -427,6 +427,16 @@ const UiRenderTexture& UiRenderRecorder::Texture::for_quad(const Geometry& geome
         next_id++, w, h, std::make_shared<const std::vector<std::uint8_t>>(std::move(pixels)));
 }
 
+#if BBLITE_UI_INLINE_SVG
+static float svg_layer_scale(const Rml::Matrix4f& transform) {
+    const float scale = transform[0][0];
+    if (scale > 0 && scale == transform[1][1] && transform[0][1] == 0 && transform[1][0] == 0 &&
+        transform.GetRow(3)[0] == 0 && transform.GetRow(3)[1] == 0 && transform[3][3] == 1)
+        return scale;
+    return 1;
+}
+#endif
+
 void UiRenderRecorder::RenderGeometry(Rml::CompiledGeometryHandle handle, Rml::Vector2f translation,
                                       Rml::TextureHandle texture_handle) {
     if (!handle)
@@ -465,10 +475,20 @@ void UiRenderRecorder::RenderGeometry(Rml::CompiledGeometryHandle handle, Rml::V
     }
 #if BBLITE_UI_INLINE_SVG
     bool sample_layer = false;
-    if (sampling_svg_layer && texture_handle && geometry.vertices.size() == 4 &&
-        transform[0][0] > 0 && transform[0][0] < 1 && transform[1][1] == transform[0][0] &&
-        transform[0][1] == 0 && transform[1][0] == 0 && transform.GetRow(3)[0] == 0 &&
-        transform.GetRow(3)[1] == 0 && transform[3][3] == 1) {
+    if (svg_layer == SvgLayer::Enlarged && texture_handle && geometry.vertices.size() == 4) {
+        // The coverage of the edge pixels is already in the device-scale bitmap.
+        // Leave the UVs alone and cover each texel once, including under MSAA.
+        const auto& image = *reinterpret_cast<const Texture*>(texture_handle);
+        min_x = std::floor(min_x);
+        min_y = std::floor(min_y);
+        max_x = min_x + image.width;
+        max_y = min_y + image.height;
+        for (auto& vertex : std::span(frame.vertices).subspan(base_vertex)) {
+            vertex.x = vertex.u == 0 ? min_x : max_x;
+            vertex.y = vertex.v == 0 ? min_y : max_y;
+        }
+    } else if (svg_layer == SvgLayer::Sampled && texture_handle && geometry.vertices.size() == 4 &&
+               svg_layer_scale(transform) < 1) {
         // A reduced layer sees transparent texels past the SVG. Cover whole
         // device pixels so MSAA doesn't apply another edge mask. Map the
         // original quad into the padded texture before clipping interpolates UVs.
@@ -858,15 +878,47 @@ Rml::TextureHandle UiRenderRecorder::LoadTexture(Rml::Vector2i& texture_dimensio
 }
 
 #if BBLITE_UI_INLINE_SVG
+UiSvgRasterPhase UiRenderRecorder::svg_raster_phase(Rml::Element& element) const {
+    const float scale = svg_layer_scale(transform);
+    if (scale <= 1)
+        return {};
+    // Match SVGCache's quad dimensions and Geometry::Render's translation.
+    const auto size = element.GetBox().GetSize(Rml::BoxArea::Content).Round() * scale;
+    if (!(size.x > 0 && size.y > 0 && size.x <= maximum_native_extent - 1 &&
+          size.y <= maximum_native_extent - 1))
+        return {};
+    const auto offset =
+        Rml::ElementUtilities::GetPaintOffset(element, Rml::BoxArea::Content).Round();
+    const auto origin = transform * Rml::Vector4f(offset.x, offset.y, 0, 1);
+    if (!std::isfinite(origin.x) || !std::isfinite(origin.y))
+        return {};
+    return {scale, {origin.x - std::floor(origin.x), origin.y - std::floor(origin.y)}};
+}
+
 void UiSvgRootElement::OnRender() {
+    const auto render = [&](UiSvgRasterPhase phase) {
+        if (phase != raster_phase) {
+            raster_phase = phase;
+            // Invalidate the cached raster as for a viewport resize, not the layout box.
+            Rml::ElementSVG::OnResize();
+        }
+        Rml::ElementSVG::OnRender();
+    };
     // A transform hint on an ancestor composites its children from local
     // texels. The SVG's own viewport and hit-test transform stay unchanged.
     if (active_ui_runtime && active_ui_runtime->context == GetContext() && GetTransformMatrix() &&
         !HasAttribute("src") && !GetComputedValues().transform() && !ui_transform_layer(*this)) {
         for (auto* parent = GetParentNode(); parent; parent = parent->GetParentNode()) {
             if (ui_transform_layer(*parent)) {
-                UiFlagScope scope(active_ui_runtime->render_interface.sampling_svg_layer);
-                Rml::ElementSVG::OnRender();
+                auto& recorder = active_ui_runtime->render_interface;
+                // Filter surfaces and explicit crops already own their raster bounds.
+                const auto phase = filters || HasAttribute("crop-to-content")
+                                       ? UiSvgRasterPhase{}
+                                       : recorder.svg_raster_phase(*this);
+                using Mode = UiRenderRecorder::SvgLayer;
+                UiValueScope scope(recorder.svg_layer,
+                                   phase.scale > 1 ? Mode::Enlarged : Mode::Sampled);
+                render(phase);
                 return;
             }
             // An intervening transform rasterizes the child in another space.
@@ -874,7 +926,7 @@ void UiSvgRootElement::OnRender() {
                 break;
         }
     }
-    Rml::ElementSVG::OnRender();
+    render({});
 }
 
 const UiRenderTexture& UiRenderRecorder::Texture::svg_layer(std::uint64_t& next_id) {
@@ -892,11 +944,29 @@ const UiRenderTexture& UiRenderRecorder::Texture::svg_layer(std::uint64_t& next_
 UiSvgRootElement::Rasterizer UiSvgRootElement::GetRasterizer(Rml::Vector2f viewport) const {
     // The texture callback outlives the element. Keep its exact layout dimensions,
     // not the integer dimensions of the backing bitmap, for viewBox alignment.
-    return [effects = filters, viewport](lunasvg::Document& document, int width, int height,
-                                         float density) {
+    return [effects = filters, viewport, phase = raster_phase](
+               lunasvg::Document& document, int width, int height, float density) {
         if (!(document.width() > 0 && document.height() > 0))
             return lunasvg::Bitmap{};
         const auto scale = svg_coverage::viewport_matrix(document, viewport.x, viewport.y, density);
+        if (phase.scale > 1) {
+            const auto bitmap_scale =
+                lunasvg::Matrix(phase.scale, 0, 0, phase.scale, phase.offset.x, phase.offset.y) *
+                scale;
+            const auto extent = [&](int size, float offset) {
+                return static_cast<int>(std::ceil(offset + phase.scale * size));
+            };
+            auto bitmap = svg_coverage::render(document, extent(width, phase.offset.x),
+                                               extent(height, phase.offset.y), bitmap_scale, true);
+            if (!bitmap.isNull()) {
+                auto bounds = document.boundingBox();
+                bounds.transform(bitmap_scale);
+                svg_coverage::clip_viewport(
+                    bitmap, bounds,
+                    {phase.offset.x, phase.offset.y, phase.scale * width, phase.scale * height});
+            }
+            return bitmap;
+        }
         return effects ? svg_coverage::filtered(document, width, height, scale, *effects)
                        : svg_coverage::render(document, width, height, scale);
     };

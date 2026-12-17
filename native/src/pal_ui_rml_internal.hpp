@@ -604,14 +604,21 @@ private:
     const std::unordered_map<Rml::Element*, DomEventTarget>& event_targets;
 };
 
-class UiFlagScope {
+template <typename T> class UiValueScope {
 public:
-    explicit UiFlagScope(bool& flag) : flag(flag), previous(std::exchange(flag, true)) {}
-    ~UiFlagScope() { flag = previous; }
+    UiValueScope(const UiValueScope&) = delete;
+    UiValueScope& operator=(const UiValueScope&) = delete;
+    explicit UiValueScope(T& value, T next) : value(value), previous(std::exchange(value, next)) {}
+    ~UiValueScope() { value = previous; }
 
 private:
-    bool& flag;
-    bool previous;
+    T& value;
+    T previous;
+};
+
+class UiFlagScope : public UiValueScope<bool> {
+public:
+    explicit UiFlagScope(bool& flag) : UiValueScope(flag, true) {}
 };
 
 /** The platform text input a focused control opens: its keyboard and autocorrection. */
@@ -931,7 +938,6 @@ struct UiSvgDrawingInputs {
     Rml::Colourb color;
     bool parent_ignores_pointer = false;
     std::vector<UiElementHandle> pointer_targets;
-    std::vector<std::tuple<UiElementHandle, std::size_t, std::uint32_t, std::string>> rules;
     std::optional<UiSvgTextStyle> text;
     bool operator==(const UiSvgDrawingInputs&) const = default;
 };
@@ -939,6 +945,8 @@ struct UiSvgDrawingInputs {
 /** Retain resolved values, never font callbacks or pointers into the cascade. */
 struct UiSvgDrawing {
     UiSvgDrawingInputs inputs;
+    bool current_color = false;
+    std::vector<std::tuple<UiElementHandle, std::size_t, std::uint32_t, std::string>> rules;
     struct Face {
         std::string family;
         int weight;
@@ -1037,8 +1045,16 @@ struct UiCpuProfile {
     };
 };
 
-/**
+#if BBLITE_UI_INLINE_SVG
+/** A layer enlargement depends on scale and fractional device origin, not whole-pixel translation. */
+struct UiSvgRasterPhase {
+    float scale = 1;
+    Rml::Vector2f offset{0, 0};
+    bool operator==(const UiSvgRasterPhase&) const = default;
+};
+#endif
 
+/**
  * RmlUi compiles retained geometry here and each PAL renderer consumes the
  * resulting self-contained frame using its own targets, sample count, and
  * compositing rules.
@@ -1138,7 +1154,9 @@ public:
 #if BBLITE_UI_INLINE_SVG
     /** The density SVG images rasterize at: the UI context's density-independent pixel ratio. */
     float raster_density = 1.0f;
-    bool sampling_svg_layer = false;
+    enum class SvgLayer { None, Sampled, Enlarged };
+    SvgLayer svg_layer = SvgLayer::None;
+    UiSvgRasterPhase svg_raster_phase(Rml::Element& element) const;
 
     /**
      * An SVG image LunaSVG rasterizes at `raster_density`. RmlUi scales a texture's dimensions
@@ -1295,6 +1313,7 @@ public:
     using Rml::ElementSVG::ElementSVG;
     Rasterizer GetRasterizer(Rml::Vector2f viewport) const override;
     void OnRender() override;
+    UiSvgRasterPhase raster_phase;
     std::shared_ptr<const UiSvgFilters> filters;
     std::function<std::optional<UiElementHandle>(Rml::Vector2f)> hit;
     bool own_events = true;

@@ -33,14 +33,75 @@ void raster(lunasvg::Bitmap& bitmap, const lunasvg::Box& box, const CanvasRgba& 
     }
 }
 
+inline lunasvg::Bitmap cleared_bitmap(int width, int height) {
+    lunasvg::Bitmap bitmap(width, height);
+    if (!bitmap.isNull())
+        bitmap.clear(0);
+    return bitmap;
+}
+
+inline double rect_coverage(double x, double y) {
+    return std::clamp(std::min({x, y, .5 + (x + y - 1) / std::sqrt(2.)}), 0., 1.);
+}
+
+/** Clip overflow in the partial device pixels along an enlarged viewport.
+ * An edge exactly on the viewport already has coverage from rasterization. */
+inline void clip_viewport(lunasvg::Bitmap& bitmap, const lunasvg::Box& ink,
+                          const lunasvg::Box& viewport) {
+    const int w = bitmap.width(), h = bitmap.height();
+    const float right = viewport.x + viewport.w, bottom = viewport.y + viewport.h;
+    const bool clip_left = viewport.x > 0 && ink.x < viewport.x;
+    const bool clip_top = viewport.y > 0 && ink.y < viewport.y;
+    const bool clip_right = right < w && ink.x + ink.w > right;
+    const bool clip_bottom = bottom < h && ink.y + ink.h > bottom;
+    const auto apply = [&](int x, int y) {
+        const double u = clip_left && x == 0        ? 1. - viewport.x
+                         : clip_right && x == w - 1 ? right - x
+                                                    : 1.;
+        const double v = clip_top && y == 0          ? 1. - viewport.y
+                         : clip_bottom && y == h - 1 ? bottom - y
+                                                     : 1.;
+        auto* pixel = bitmap.data() + static_cast<std::size_t>(y) * bitmap.stride() + x * 4;
+        const double coverage = rect_coverage(u, v);
+        for (int i = 0; i < 4; i++)
+            pixel[i] = static_cast<std::uint8_t>(std::lround(coverage * pixel[i]));
+    };
+    if (clip_top)
+        for (int x = 0; x < w; ++x)
+            apply(x, 0);
+    if (clip_bottom)
+        for (int x = 0; x < w; ++x)
+            apply(x, h - 1);
+    if (clip_left || clip_right)
+        for (int y = int(clip_top); y < h - int(clip_bottom); ++y) {
+            if (clip_left)
+                apply(0, y);
+            if (clip_right)
+                apply(w - 1, y);
+        }
+}
+
 inline bool draw(lunasvg::Bitmap& bitmap, const lunasvg::Element& shape,
-                 const lunasvg::Matrix& scale, const CanvasRgba& color) {
+                 const lunasvg::Matrix& scale, const CanvasRgba& color, bool enlarged) {
     const auto matrix = scale * shape.getGlobalMatrix();
+    const bool axis_aligned = matrix.b == 0 && matrix.c == 0;
     auto box = shape.getBoundingBox();
     box.transform(matrix);
     if (!(box.w > 0 && box.h > 0 && std::isfinite(box.x + box.y + box.w + box.h)))
         return false;
-    if (shape.hasAttribute("r") && box.w <= 1 && box.h <= 1 && matrix.b == 0 && matrix.c == 0) {
+    // Enlarged, square-cornered rect fills use a device-pixel ramp along
+    // both edges and their diagonal bisector. Keep rounded rects in LunaSVG.
+    if (enlarged && axis_aligned && box.w >= 1 && box.h >= 1 && !shape.hasAttribute("d") &&
+        !shape.hasAttribute("r") && shape.hasAttribute("width") && shape.hasAttribute("height") &&
+        !shape.hasAttribute("rx") && !shape.hasAttribute("ry")) {
+        raster(bitmap, box, color, [&](int x, int y) {
+            const double u = std::min<double>(x + 1. - box.x, box.x + box.w - x);
+            const double v = std::min<double>(y + 1. - box.y, box.y + box.h - y);
+            return rect_coverage(u, v);
+        });
+        return true;
+    }
+    if (shape.hasAttribute("r") && box.w <= 1 && box.h <= 1 && axis_aligned) {
         // A subpixel dot has a one-pixel radial coverage ramp, attenuated by
         // its projected diameter. Integrating its area instead makes it fade quadratically.
         const float cx = box.x + box.w * .5f, cy = box.y + box.h * .5f;
@@ -53,7 +114,7 @@ inline bool draw(lunasvg::Bitmap& bitmap, const lunasvg::Element& shape,
 
     // Small transformed compound polygons use four rotated-grid samples per pixel.
     // Keep curves, winding variants and expensive fills in the scanline renderer.
-    if (!shape.hasAttribute("d") || (matrix.b == 0 && matrix.c == 0))
+    if (!shape.hasAttribute("d") || axis_aligned)
         return false;
     const auto& data = shape.getAttribute("d");
     if (data.find_first_of("AaCcSsQqTt") != std::string::npos)
@@ -105,18 +166,21 @@ inline lunasvg::Matrix viewport_matrix(lunasvg::Document& document, double width
 /** Preserve document order. Only simple, independently composited fills can
  * be drawn layer by layer. Leave other documents entirely to LunaSVG. */
 inline lunasvg::Bitmap render(lunasvg::Document& document, int width, int height,
-                              const lunasvg::Matrix& scale) {
-    lunasvg::Bitmap bitmap(width, height);
+                              const lunasvg::Matrix& scale, bool enlarged = false) {
+    auto bitmap = cleared_bitmap(width, height);
     if (bitmap.isNull())
         return {};
-    bitmap.clear(0);
-    if (document.querySelectorAll("circle,path[transform],g[transform] path").empty() ||
-        document.querySelectorAll("svg").size() != 1 ||
-        document.querySelectorAll("*").size() !=
-            document.querySelectorAll("svg,g,circle,path,rect").size() ||
+    // LunaSVG does not expose tag names on Element. Reject unsupported
+    // content with one selector, then keep the shape list in paint order.
+    if ((!enlarged &&
+         document.querySelectorAll("circle,path[transform],g[transform] path").empty()) ||
         !document
              .querySelectorAll(
-                 "[stroke]:not([stroke=none]),[fill-rule],[opacity],[fill-opacity],[clip-path],[mask],[filter],[style],[display],[visibility]")
+                 "*:not(svg):not(g):not(circle):not(path):not(rect),svg svg,"
+                 "[stroke]:not([stroke=none]),[fill-rule],[opacity],[fill-opacity],[clip-path],"
+                 "[mask],[filter],[style],[visibility]")
+             .empty() ||
+        !document.querySelectorAll(enlarged ? "[display]:not([display=block])" : "[display]")
              .empty()) {
         document.render(bitmap, scale);
         return bitmap;
@@ -127,7 +191,7 @@ inline lunasvg::Bitmap render(lunasvg::Document& document, int width, int height
         while (!owner.isNull() && !owner.hasAttribute("fill"))
             owner = owner.parentElement();
         const auto color = parse_canvas_rgba(owner.isNull() ? "#000" : owner.getAttribute("fill"));
-        if (!color || !draw(bitmap, shape, scale, *color))
+        if (!color || !draw(bitmap, shape, scale, *color, enlarged))
             shape.render(bitmap, scale * shape.parentElement().getGlobalMatrix());
     }
     return bitmap;
@@ -272,10 +336,9 @@ inline lunasvg::Bitmap filtered(lunasvg::Document& document, int width, int heig
     if (groups.size() != filters.size())
         throw std::runtime_error("SVG filter layers do not match the retained paint order.");
     const auto matrix = scale * root.getGlobalMatrix();
-    lunasvg::Bitmap bitmap(width, height);
+    auto bitmap = cleared_bitmap(width, height);
     if (bitmap.isNull())
         return {};
-    bitmap.clear(0);
     for (std::size_t i = 0; i < groups.size(); ++i) {
         auto group = groups[i].toElement();
         const auto items = group.children();
@@ -325,10 +388,9 @@ inline lunasvg::Bitmap filtered(lunasvg::Document& document, int width, int heig
         if (w > int(maximum_native_extent) || h > int(maximum_native_extent))
             throw std::runtime_error("SVG filter layer exceeds the native surface limit.");
         const auto local = lunasvg::Matrix(1, 0, 0, 1, float(-left), float(-top)) * matrix;
-        lunasvg::Bitmap layer(w, h);
+        auto layer = cleared_bitmap(w, h);
         if (layer.isNull())
             return {};
-        layer.clear(0);
 #if BBLITE_UI_SVG_IMAGES && BBLITE_HAS_IMAGE_DECODER
         if (filters[i].image) {
             draw_image(layer, first, local * first.getLocalMatrix(), *filters[i].image);
@@ -342,10 +404,9 @@ inline lunasvg::Bitmap filtered(lunasvg::Document& document, int width, int heig
                 ++levels;
             if (levels) {
                 const int side = 1 << levels;
-                lunasvg::Bitmap fine(w * side, h * side);
+                auto fine = cleared_bitmap(w * side, h * side);
                 if (fine.isNull())
                     return {};
-                fine.clear(0);
                 group.render(fine, lunasvg::Matrix(float(side), 0, 0, float(side), 0, 0) * local);
                 const image_sampling::Level input{
                     fine.width(),

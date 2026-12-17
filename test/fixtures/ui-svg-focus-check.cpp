@@ -229,6 +229,58 @@ static void check_svg_viewport(bbl::Engine& engine, bbl::pal::UiRmlRuntime& runt
     pal::update_ui_rml_runtime(runtime, 320, 240);
     const auto& restored = pal::record_ui_rml_frame(runtime, 320, 240);
     assert(std::ranges::none_of(restored.textures, [&](const auto& t) { return t.id == id; }));
+    // Enlarging the layer resolves coverage at the device phase without
+    // changing the DOM transform. Unchanged samples retain their texture.
+    ui_set_style_property(engine, host, "will-change", "transform");
+    ui_set_style_property(engine, host, "transform", "scale(1.25)");
+    ui_set_style_property(engine, tile, "top", "6px");
+    const auto enlarged = [&](unsigned size, float x, float y) {
+        pal::update_ui_rml_runtime(runtime, 320, 240);
+        runtime.sync_client_rects(true, nullptr);
+        const auto& layer = pal::record_ui_rml_frame(runtime, 320, 240);
+        const auto image = std::ranges::find_if(layer.textures, [size](const auto& t) {
+            return t.width == size && t.height == size && t.rgba;
+        });
+        assert(image != layer.textures.end());
+        const auto draw = std::ranges::find_if(
+            layer.draws, [&](const auto& item) { return item.texture_id == image->id; });
+        assert(draw != layer.draws.end());
+        const auto& a = layer.vertices.at(layer.indices.at(draw->first_index));
+        const auto& b = layer.vertices.at(layer.indices.at(draw->first_index + 5));
+        assert(a.x == x && a.y == y && b.x == x + size && b.y == y + size);
+        return *image;
+    };
+    const auto quarter = enlarged(21, 14, 15);
+    const auto screen = ui_svg_screen_ctm(engine, tile);
+    assert(screen && std::abs((*screen)->e - 14.625) < .001 &&
+           std::abs((*screen)->f - 15.875) < .001);
+    const auto alpha = [](const auto& image, unsigned x, unsigned y) {
+        return image.rgba->at((y * image.width + x) * 4 + 3);
+    };
+    assert(alpha(quarter, 0, 4) == 191 && alpha(quarter, 20, 4) == 64);
+    assert(alpha(quarter, 4, 0) == 128 && alpha(quarter, 0, 0) == 128);
+    assert(enlarged(21, 14, 15).id == quarter.id);
+    ui_set_style_property(engine, host, "transform", "scale(1.5)");
+    ui_set_style_property(engine, tile, "top", "5px");
+    const auto half = enlarged(25, 15, 15);
+    assert(half.id != quarter.id && alpha(half, 0, 0) == 128 && alpha(half, 24, 24) == 128);
+    // Internal edges are composited in document order, not interpolated
+    // between adjacent pixels of a stretched 16px texture.
+    ui_set_inner_html(engine, tile,
+                      "<rect width='8' height='16' fill='#f00'/>"
+                      "<rect x='8' width='8' height='16' fill='#00f'/>");
+    const auto split = enlarged(25, 15, 15);
+    const auto seam = (4 * split.width + 12) * 4;
+    assert(split.rgba->at(seam) == 64 && split.rgba->at(seam + 2) == 128 &&
+           split.rgba->at(seam + 3) == 192);
+    ui_set_inner_html(engine, tile, "<rect x='-4' y='-4' width='24' height='24' fill='#000'/>");
+    const auto clipped = enlarged(25, 15, 15);
+    assert(alpha(clipped, 0, 4) == 128 && alpha(clipped, 24, 4) == 128 &&
+           alpha(clipped, 4, 0) == 128 && alpha(clipped, 4, 24) == 128 &&
+           alpha(clipped, 0, 0) == 128 && alpha(clipped, 4, 4) == 255);
+    ui_set_inner_html(engine, tile, "<rect width='16' height='16' fill='#000'/>");
+    ui_set_style_property(engine, host, "transform", "scale(.75)");
+    assert(verify_layer() != id);
     ui_remove(engine, host);
 }
 

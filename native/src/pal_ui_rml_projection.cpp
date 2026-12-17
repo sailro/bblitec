@@ -1049,6 +1049,12 @@ static bool svg_parent_ignores_pointer(Rml::Element& raw) {
            parent->GetComputedValues().pointer_events() == Rml::Style::PointerEvents::None;
 }
 
+static bool svg_shape_changed(const ProjectedUiElement& projected, const UiElementRecord& record) {
+    return projected.attributes != record.attributes ||
+           projected.style_properties != record.style_properties || projected.text != record.text ||
+           projected.child_order != record.children;
+}
+
 static UiSvgTextStyle svg_text_style(Rml::Element& raw) {
     const auto& computed = raw.GetComputedValues();
     UiSvgTextStyle style;
@@ -1083,13 +1089,17 @@ void UiRmlRuntime::sync_svg_element(UiElementHandle handle, Rml::Element& raw,
     inputs.parent_ignores_pointer = svg_parent_ignores_pointer(raw);
     bool reusable = unchanged_root && previous && drawing.child_order == root.children;
     bool has_image = false;
+    // Keep references only for this pass. Copy the matched declarations into
+    // owned strings when replacing the drawing, not when reusing it.
+    std::vector<std::tuple<UiElementHandle, std::size_t, std::uint32_t, std::string_view>>
+        matched_inputs;
     const auto collect = [&](UiElementHandle node) -> const auto& {
         if (engine.dom_input && engine.dom_input->pointer_elements.contains(node.value))
             inputs.pointer_targets.push_back(node);
         auto& rules = matched_rules_cache[node.value];
         const auto match = [&](const UiStyleRule& rule, std::size_t order) {
             rules.emplace_back(&rule, order);
-            inputs.rules.emplace_back(node, order, ui_style_rule_specificity(rule), rule.style);
+            matched_inputs.emplace_back(node, order, ui_style_rule_specificity(rule), rule.style);
         };
         if (node == handle)
             for_each_matching_style_rule(node, match);
@@ -1109,9 +1119,7 @@ void UiRmlRuntime::sync_svg_element(UiElementHandle handle, Rml::Element& raw,
         if (!inputs.text && (record.tag == "text" || record.tag == "textPath"))
             inputs.text = svg_text_style(raw);
         if (!ui_svg_shape(record) || !record.inner_rml.empty() || !record.event_callbacks.empty() ||
-            !record.click_callbacks.empty() || projected.attributes != record.attributes ||
-            projected.style_properties != record.style_properties ||
-            projected.text != record.text || projected.child_order != record.children) {
+            !record.click_callbacks.empty() || svg_shape_changed(projected, record)) {
             reusable = false;
             projected.attributes = record.attributes;
             projected.style_properties = record.style_properties;
@@ -1146,6 +1154,8 @@ void UiRmlRuntime::sync_svg_element(UiElementHandle handle, Rml::Element& raw,
         return font && font->family == face.resolved;
     };
     if (reusable && !has_image && previous->inputs == inputs &&
+        std::equal(matched_inputs.begin(), matched_inputs.end(), previous->rules.begin(),
+                   previous->rules.end()) &&
         std::ranges::all_of(previous->faces, same_face)) {
         drawing.svg_drawing = std::move(previous);
         return;
@@ -1191,6 +1201,7 @@ void UiRmlRuntime::sync_svg_element(UiElementHandle handle, Rml::Element& raw,
             });
         },
         context);
+    next.current_color = markup.current_color;
     if (markup.current_color) {
         if (raw.GetAttribute<Rml::String>("data-bbl-current-color", "") != "true")
             raw.SetAttribute("data-bbl-current-color", "true");
@@ -1234,6 +1245,8 @@ void UiRmlRuntime::sync_svg_element(UiElementHandle handle, Rml::Element& raw,
                                               : std::nullopt);
     // Image roots also need post-layout style reconciliation, but never
     // reuse their markup: the resource can change independently of the DOM.
+    if (!has_image)
+        next.rules.assign(matched_inputs.begin(), matched_inputs.end());
     drawing.svg_drawing = std::make_unique<UiSvgDrawing>(std::move(next));
 }
 
@@ -1339,10 +1352,7 @@ bool UiRmlRuntime::sync_inline_updates() {
         if (!projected.element) {
             if (record.attached_to_root && record.tag != "style")
                 return fail("unprojected-root", &record);
-            if (ui_svg_shape(record) &&
-                (projected.attributes != record.attributes ||
-                 projected.style_properties != record.style_properties ||
-                 projected.child_order != record.children || projected.text != record.text) &&
+            if (ui_svg_shape(record) && svg_shape_changed(projected, record) &&
                 svg_root_of({index, record.generation}))
                 return fail("svg-shape", &record);
             continue;
@@ -2050,18 +2060,19 @@ bool UiRmlRuntime::sync_svg_computed_styles() {
         // Initial projection precedes attachment. After layout, inherited
         // typography can change glyph cells, and color can change mixed paints
         // and drop shadows even when the plugin's XML stays the same.
-        if (const auto found = event_targets.find(element); found != event_targets.end()) {
-            const auto index = found->second.element;
-            const auto& drawing = projected_elements.at(index).svg_drawing;
-            if (drawing &&
-                (drawing->inputs.color != element->GetComputedValues().color() ||
-                 drawing->inputs.parent_ignores_pointer != svg_parent_ignores_pointer(*element) ||
-                 (drawing->inputs.text && *drawing->inputs.text != svg_text_style(*element)))) {
-                sync_svg_element(ui_element_handle_at(engine, index), *element, false);
-                changed = true;
-            }
+        const auto found = event_targets.find(element);
+        const auto* projected =
+            found == event_targets.end() ? nullptr : &projected_elements.at(found->second.element);
+        const auto* drawing = projected ? projected->svg_drawing.get() : nullptr;
+        if (drawing &&
+            (drawing->inputs.color != element->GetComputedValues().color() ||
+             drawing->inputs.parent_ignores_pointer != svg_parent_ignores_pointer(*element) ||
+             (drawing->inputs.text && *drawing->inputs.text != svg_text_style(*element)))) {
+            sync_svg_element(ui_element_handle_at(engine, found->second.element), *element, false);
+            drawing = projected->svg_drawing.get();
+            changed = true;
         }
-        if (!element->HasAttribute("data-bbl-current-color"))
+        if (!(drawing ? drawing->current_color : element->HasAttribute("data-bbl-current-color")))
             continue;
         const Rml::Style::ComputedValues& computed = element->GetComputedValues();
         const Rml::Colourb color = computed.color();
