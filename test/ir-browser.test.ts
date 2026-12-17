@@ -730,6 +730,61 @@ globalThis.close();`,
     });
 });
 
+function runWindowDisplay(t: TestContext, name: string, cpp: string): void {
+    const dir = resolve("artifacts", name);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, "program.hpp"), cpp);
+    emitUpstreamGenerated(dir, ["core", "backend:sdl"]);
+    runRmlUiFixture(t, name, {
+        macros: {
+            BBLITE_WORKERS: 1,
+            BBLITE_OFFSCREEN_SURFACES: 1,
+            BBLITE_HAS_DOM_INPUT: 1,
+            BBLITE_HAS_PBR_RENDERER: 0,
+            BBLITE_HAS_SDL_GPU: 1,
+            BBLITE_HAS_DAWN: 0,
+        },
+        includeDirectories: [join(dir, "upstream/include")],
+    });
+}
+
+test("summary clicks toggle details on the Window realm before the listener reads its state", (t) => {
+    const { cpp } = compileIrSource(
+        `let trace = "";
+const log = document.createElement("div");
+log.id = "log";
+document.body.append(log);
+const details = document.createElement("details");
+details.style.cssText = "position:absolute;left:0px;top:0px;width:400px;margin:0;";
+const summary = document.createElement("summary");
+summary.textContent = "Pose";
+summary.style.cssText = "display:block;height:200px;";
+const value = document.createElement("output");
+value.value = "0.00";
+const status = document.createElement("p");
+status.hidden = true;
+status.textContent = "Unavailable";
+details.append(summary, value, status);
+document.body.append(details);
+let toggles = 0;
+const update = (): void => {
+    toggles++;
+    if (details.open) {
+        value.value = \`\${toggles}.00\`;
+        status.textContent = \`toggle \${toggles}\`;
+        status.hidden = toggles > 1;
+        trace += "o" + value.value + (status.hidden ? "h" : "s");
+    } else trace += "c";
+    log.textContent = trace;
+    if (toggles === 3) setTimeout(() => globalThis.close(), 0);
+};
+details.addEventListener("toggle", update);
+document.addEventListener("toggle", () => { trace += "!"; });`,
+        { fileName: "disclosure.ts" },
+    );
+    runWindowDisplay(t, "window-details-toggle", cpp);
+});
+
 test("observer callbacks see a published Window layout once per change", (t) => {
     const { cpp } = compileIrSource(
         `const root = document.createElement("section");
@@ -753,22 +808,7 @@ setTimeout(() => {
 }, 0);`,
         { fileName: "observer.ts" },
     );
-    const name = "observer-constructor-values";
-    const dir = resolve("artifacts", name);
-    mkdirSync(dir, { recursive: true });
-    writeFileSync(join(dir, "program.hpp"), cpp);
-    emitUpstreamGenerated(dir, ["core", "backend:sdl"]);
-    runRmlUiFixture(t, name, {
-        macros: {
-            BBLITE_WORKERS: 1,
-            BBLITE_OFFSCREEN_SURFACES: 1,
-            BBLITE_HAS_DOM_INPUT: 1,
-            BBLITE_HAS_PBR_RENDERER: 0,
-            BBLITE_HAS_SDL_GPU: 1,
-            BBLITE_HAS_DAWN: 0,
-        },
-        includeDirectories: [join(dir, "upstream/include")],
-    });
+    runWindowDisplay(t, "observer-constructor-values", cpp);
 });
 
 test("computed box sizing and edges use the native style of the element", (t) => {

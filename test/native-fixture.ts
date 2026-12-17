@@ -1719,9 +1719,11 @@ export function runRmlUiFixture(
         join(rml, "Backends/RmlUi_Platform_SDL.cpp"),
     ].map((source) => compile(source, rmlFlags));
     const fixtureSource = `test/fixtures/${name}-check.cpp`;
-    const includesUiRml = /#include\s+"pal_ui_rml\.cpp"/.test(
-        readFileSync(fixtureSource, "utf8"),
-    );
+    // The Window presentation harness includes the UI unit for its callers.
+    const includesUiRml =
+        /#include\s+"(?:pal_ui_rml\.cpp|window-host-fixture\.hpp)"/.test(
+            readFileSync(fixtureSource, "utf8"),
+        );
     const flags = [
         "/DBBLITE_HAS_UI=1",
         `/DBBLITE_HAS_IMAGE_DECODER=${options.imageDecoder ? 1 : 0}`,
