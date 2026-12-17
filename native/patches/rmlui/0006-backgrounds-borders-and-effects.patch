@@ -1,5 +1,5 @@
 Backgrounds, borders, shadows, decorators and compositing effects:
-column rules, border-box background painting and border overlays, local paint offsets and transformed background clipping, elliptical
+decorator-owned background colour, column rules, border-box background painting and border overlays, local paint offsets and transformed background clipping, elliptical
 percentage border radii, border-style (none, hidden, solid, dashed, double),
 raster border-image slices/longhands, sized/origin-clipped/axis-repeating
 decorators, outer box-shadow blur and viewport-band texture scaling,
@@ -667,7 +667,7 @@ index fd1e6949f..d2b673208 100644
  
  DecoratorTiledImageInstancer::DecoratorTiledImageInstancer() : DecoratorTiledInstancer(1)
 diff --git a/Source/Core/ElementBackgroundBorder.cpp b/Source/Core/ElementBackgroundBorder.cpp
-index 409b1d8a7..67a10780f 100644
+index 409b1d8a7..2c5f56d77 100644
 --- a/Source/Core/ElementBackgroundBorder.cpp
 +++ b/Source/Core/ElementBackgroundBorder.cpp
 @@ -9,18 +9,139 @@
@@ -811,7 +811,7 @@ index 409b1d8a7..67a10780f 100644
  				background.second.geometry.Release();
  		}
  
-@@ -30,16 +151,33 @@ void ElementBackgroundBorder::Render(Element* element)
+@@ -30,16 +151,41 @@ void ElementBackgroundBorder::Render(Element* element)
  		border_dirty = false;
  	}
  
@@ -840,6 +840,14 @@ index 409b1d8a7..67a10780f 100644
 +		rules->geometry.Render(ElementUtilities::GetPaintOffset(*element, BoxArea::Content));
 +}
 +
++void ElementBackgroundBorder::SetDecoratorReplacesBackgroundColor(bool enabled)
++{
++	if (decorator_replaces_background_color == enabled)
++		return;
++	decorator_replaces_background_color = enabled;
++	DirtyBackground();
++}
++
 +void ElementBackgroundBorder::SetColumnLayout(int gaps, float width, float gap)
 +{
 +	if (column_gaps == gaps && column_width == width && column_gap == gap)
@@ -851,7 +859,7 @@ index 409b1d8a7..67a10780f 100644
  }
  
  void ElementBackgroundBorder::DirtyBackground()
-@@ -106,18 +244,55 @@ void ElementBackgroundBorder::GenerateGeometry(Element* element)
+@@ -106,18 +252,58 @@ void ElementBackgroundBorder::GenerateGeometry(Element* element)
  		return;
  
  	const ComputedValues& computed = element->GetComputedValues();
@@ -890,6 +898,9 @@ index 409b1d8a7..67a10780f 100644
 +		image.texture = image_texture;
 +	} else EraseBackground(BackgroundType::BorderImage);
  
++	// Mask decorators supply the fill. Keep the actual colour available to the
++	// cascade, including inheritance, transitions and important declarations.
++	const bool replace_fill = computed.has_decorator() && decorator_replaces_background_color;
 +	EraseBackground(BackgroundType::Border);
  	if (has_box_shadow)
  	{
@@ -899,7 +910,7 @@ index 409b1d8a7..67a10780f 100644
  		shadow_background.box_shadow_and_background_border = BoxShadowCache::GetHandle(element, computed);
 -		return;
 +		// Without an intervening image the cached shadow already includes the fill.
-+		if (!computed.has_decorator() || computed.background_color().alpha == 0)
++		if (!computed.has_decorator() || replace_fill || computed.background_color().alpha == 0)
 +		{
 +			EraseBackground(BackgroundType::BackgroundBorder);
 +			return;
@@ -912,7 +923,7 @@ index 409b1d8a7..67a10780f 100644
  
  	const float opacity = computed.opacity();
  	ColourbPremultiplied background_color = computed.background_color().ToPremultiplied(opacity);
-@@ -128,13 +303,33 @@ void ElementBackgroundBorder::GenerateGeometry(Element* element)
+@@ -128,13 +314,34 @@ void ElementBackgroundBorder::GenerateGeometry(Element* element)
  		computed.border_left_color().ToPremultiplied(opacity),
  	};
  
@@ -936,7 +947,8 @@ index 409b1d8a7..67a10780f 100644
 +		// translucent border composites over the element's own background rather than over what lies behind it.
 +		const int clip = element->GetProperty(PropertyId::BackgroundClip)->Get<int>();
 +		const BoxArea background_area = clip == 1 ? BoxArea::Padding : clip == 2 ? BoxArea::Content : BoxArea::Border;
-+		MeshUtilities::GenerateBackground(mesh, element->GetRenderBox(background_area, i), background_color);
++		if (!replace_fill)
++			MeshUtilities::GenerateBackground(mesh, element->GetRenderBox(background_area, i), background_color);
 +		MeshUtilities::GenerateBackgroundBorder(computed.has_decorator() ? border : mesh, element->GetRenderBox(BoxArea::Padding, i), ColourbPremultiplied(0, 0, 0, 0), border_colors.data(),
 +			border_styles.data());
 +	}
@@ -948,19 +960,20 @@ index 409b1d8a7..67a10780f 100644
  
  } // namespace Rml
 diff --git a/Source/Core/ElementBackgroundBorder.h b/Source/Core/ElementBackgroundBorder.h
-index d0ffcaf6a..675d9c5af 100644
+index d0ffcaf6a..aecd5bfde 100644
 --- a/Source/Core/ElementBackgroundBorder.h
 +++ b/Source/Core/ElementBackgroundBorder.h
-@@ -12,6 +12,8 @@ class ElementBackgroundBorder {
+@@ -12,6 +12,9 @@ class ElementBackgroundBorder {
  public:
  	ElementBackgroundBorder();
  	void Render(Element* element);
 +	void RenderOverlay(Element* element);
++	void SetDecoratorReplacesBackgroundColor(bool enabled);
 +	void SetColumnLayout(int gaps, float width, float gap);
  
  	void DirtyBackground();
  	void DirtyBorder();
-@@ -19,7 +21,7 @@ public:
+@@ -19,7 +22,7 @@ public:
  	Geometry* GetClipGeometry(Element* element, BoxArea clip_area);
  
  private:
@@ -969,7 +982,7 @@ index d0ffcaf6a..675d9c5af 100644
  	struct Background {
  		Geometry geometry;
  		Texture texture;
-@@ -32,8 +34,11 @@ private:
+@@ -32,8 +35,12 @@ private:
  
  	void GenerateGeometry(Element* element);
  
@@ -977,6 +990,7 @@ index d0ffcaf6a..675d9c5af 100644
 +	float column_width = 0.f, column_gap = 0.f;
  	bool background_dirty = false;
  	bool border_dirty = false;
++	bool decorator_replaces_background_color = false;
 +	Vector2i background_viewport;
  
  	StableMap<BackgroundType, Background> backgrounds;

@@ -263,7 +263,7 @@ int main() try {
             update();
             auto* box = raw(masked);
             assert(!box->GetComputedValues().has_mask_image());
-            assert(box->GetComputedValues().background_color().alpha == (active ? 0 : 255));
+            assert(box->GetComputedValues().background_color() == Rml::Colourb(red, 0x34, 0x56));
             const auto& paint = pal::record_ui_rml_frame(runtime, 640, 480);
             const auto tinted = std::ranges::any_of(paint.textures, [red](const auto& texture) {
                 if (!texture.rgba)
@@ -277,7 +277,35 @@ int main() try {
                 return false;
             });
             assert(tinted == active);
+            const auto solid = std::ranges::any_of(paint.draws, [&](const auto& draw) {
+                if (draw.texture_id || !draw.index_count)
+                    return false;
+                const auto& v = paint.vertices.at(paint.indices.at(draw.first_index));
+                return v.x >= 300 && v.x <= 332 && v.y >= 200 && v.y <= 232 && v.red == red &&
+                       v.green == 0x34 && v.blue == 0x56 && v.alpha == 255;
+            });
+            assert(solid != active);
         };
+        check_mask(true);
+        assert(!runtime.background_styles.sync_subtrees({raw(masked)}));
+        ui_add_class_style(engine, sheet, "priority", "background-color:#883456 !important;");
+        ui_set_class(engine, masked, "priority", true);
+        check_mask(true, 0x88);
+        ui_set_class(engine, masked, "priority", false);
+        check_mask(true);
+        ui_add_class_style(engine, sheet, "alternate", "background-color:#673456;");
+        ui_set_class(engine, masked, "alternate", true);
+        check_mask(true, 0x67);
+        ui_set_class(engine, masked, "alternate", false);
+        check_mask(true);
+        ui_add_class_style(engine, sheet, "variable", "background-color:var(--tone);");
+        ui_set_style_property(engine, masked, "--tone", "#553456");
+        ui_set_class(engine, masked, "variable", true);
+        check_mask(true, 0x55);
+        ui_set_style_property(engine, masked, "--tone", "#443456");
+        check_mask(true, 0x44);
+        assert(!runtime.background_styles.sync_subtrees({raw(masked)}));
+        ui_set_class(engine, masked, "variable", false);
         check_mask(true);
         assert(raw(masked)->GetProperty("decorator")->ToString().find("contain 50% 50%") !=
                std::string::npos);
@@ -290,6 +318,7 @@ int main() try {
         check_mask(true);
         ui_set_style_property(engine, masked, "background-color", "#773456");
         check_mask(true, 0x77);
+        assert(!runtime.background_styles.sync_subtrees({raw(masked)}));
         assert(ui_remove_style_property(engine, masked, "background-color") == "#773456");
         check_mask(true);
         ui_remove_attribute(engine, masked, "class");

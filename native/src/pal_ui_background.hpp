@@ -364,7 +364,7 @@ inline Rml::String ui_mask_decorator(std::string_view value, Rml::Colourb tint) 
 
 struct UiBackgroundElementState {
     Rml::ObserverPtr<Rml::Element> element;
-    UiScopedStyleProperty image, background_color, transform, opacity, pointer_events, display;
+    UiScopedStyleProperty image, transform, opacity, pointer_events, display;
     Rml::TransformPtr base_transform, source_transform;
     float source_scale = 1;
 };
@@ -498,16 +498,9 @@ private:
             state.element = element.GetObserverPtr();
         }
         std::optional<Rml::String> decorator;
-        std::optional<Rml::String> masked_background_override;
         if (has_mask) {
-            // Resolve the current cascade, not our transparent override or a stale inline tint.
-            if (state.background_color.applied)
-                changed = state.background_color.set(element, Rml::PropertyId::BackgroundColor,
-                                                     std::nullopt) ||
-                          changed;
             const auto tint = element.GetProperty<Rml::Colourb>("background-color");
             decorator = ui_mask_decorator(mask, tint);
-            masked_background_override = "transparent";
         }
         if (!decorator && has_bg_image) {
             const auto size = id_bg_size != Rml::PropertyId::Invalid
@@ -559,9 +552,7 @@ private:
             }
         }
         changed = state.image.set_string(element, "decorator", decorator) || changed;
-        changed = state.background_color.set_string(element, "background-color",
-                                                    masked_background_override) ||
-                  changed;
+        element.SetDecoratorReplacesBackgroundColor(has_mask);
         changed =
             state.opacity.set_string(element, "opacity",
                                      clipped ? std::optional<Rml::String>{"0"} : std::nullopt) ||
