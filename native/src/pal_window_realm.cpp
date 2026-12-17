@@ -2736,6 +2736,10 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                                      recorded_canvas_focused != display.canvas_focused ||
                                      recorded_ui_focus_visible != display.ui_focus_visible ||
                                      recorded_focused_element != display.ui_focused_element);
+                    // A synchronous measurement can expose intermediate boxes.
+                    // Only the completed frame may change the stationary hit.
+                    if (must_record_ui)
+                        refresh_dom_mouse_hover(display);
                     const auto& recorded = must_record_ui ? record_ui_rml_frame(*ui, width, height)
                                                           : cached_ui_rml_frame(*ui);
                     if (must_record_ui) {

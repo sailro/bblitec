@@ -569,6 +569,63 @@ int main() {
                 .button = 0, .buttons = 0, .client_x = 142, .client_y = 154, .detail = 1},
             false);
         assert(events == "pointerdown@0 mousedown@1 pointerup@0 mouseup@0 ");
+
+        // Hiding the box under a stationary mouse crosses a boundary without
+        // another motion event. Repeating layout must not deliver it twice.
+        const auto under = ui_create_element(engine, "div");
+        ui_set_attribute(
+            engine, under, "style",
+            "position:absolute;left:0;top:0;width:150px;height:160px;pointer-events:auto;z-index:11;");
+        ui_append_to_root(engine, under);
+        ui_set_style_property(engine, port, "z-index", "12");
+        std::string crossings;
+        const auto exposed = DomEventTarget::node(under.value);
+        const auto inside = DomEventTarget::node(inner.value);
+        const auto listen = [&](DomEventTarget target, const char* type, DomEventTarget related) {
+            on_dom_pointer(engine, target, type, 906,
+                           [&, type, related](const PlatformMouseEvent& e) {
+                               assert(e.dom->related_target == related);
+                               assert(e.client_x == 60 && e.client_y == 40 && e.detail == 0);
+                               assert(e.movement_x == 0 && e.movement_y == 0);
+                               crossings += type;
+                               crossings += ' ';
+                           });
+        };
+        update_ui_rml_runtime(runtime, 320, 240);
+        pointer(true, false, 1);
+        pointer(false, false, 1);
+        listen(owner, "pointerleave", exposed);
+        listen(owner, "mouseleave", exposed);
+        listen(exposed, "pointerenter", inside);
+        listen(exposed, "mouseenter", inside);
+        on_dom_pointer(engine, DomEventTarget::window(), "mousemove", 907,
+                       [&](const PlatformMouseEvent&) { crossings += "move "; });
+        ui_set_style_property(engine, port, "display", "none");
+        update_ui_rml_runtime(runtime, 320, 240);
+        update_ui_rml_runtime(runtime, 320, 240);
+        assert(crossings == "pointerleave pointerenter mouseleave mouseenter ");
+    }
+    {
+        // A reused slot is not the scrollbar owner that received the press.
+        Engine engine;
+        const auto first = ui_create_element(engine, "div");
+        ui_append_to_root(engine, first);
+        const auto path = dom_ui_path(engine, first);
+        dom_pointer_input(engine, DomPointerAction::Down, PlatformMouseEvent{.buttons = 1}, path,
+                          true)
+            ->dispatch(engine);
+        ui_remove(engine, first);
+        retire_ui_element_record(engine, first);
+        const auto next = ui_create_element(engine, "div");
+        assert(first.value == next.value && first.generation != next.generation);
+        ui_append_to_root(engine, next);
+        int releases = 0;
+        on_dom_pointer(engine, DomEventTarget::node(next.value), "pointerup", 908,
+                       [&](const PlatformMouseEvent&) { ++releases; });
+        dom_pointer_input(engine, DomPointerAction::Up, PlatformMouseEvent{},
+                          dom_ui_path(engine, next))
+            ->dispatch(engine);
+        assert(releases == 0);
     }
     {
         // Recreate the projection after an element was removed between displays.

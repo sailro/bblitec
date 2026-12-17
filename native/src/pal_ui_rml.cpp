@@ -913,6 +913,10 @@ void update_ui_rml_runtime(UiRmlRuntime& runtime, std::uint32_t width, std::uint
                                   canvas_layout_changed || gradient_changed ||
                                   runtime.last_metrics_changed;
     cpu.split(cpu.sample.outlines, checkpoint);
+#if BBLITE_HAS_DOM_INPUT
+    if (!defer_scroll_dispatch)
+        refresh_dom_mouse_hover(runtime.engine);
+#endif
 }
 
 const std::vector<std::uint32_t>& ui_rml_connected_indices(const UiRmlRuntime& runtime) {

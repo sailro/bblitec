@@ -280,8 +280,11 @@ struct DomInput {
     std::function<bool(DomEventTarget)> can_activate;
     std::function<void()> end_withheld_press;
     std::vector<DomEventTarget> hover_path;
+    // The mouse can cross a boundary without moving when a box changes under it.
+    std::optional<PlatformMouseEvent> hover_mouse;
+    UiElementHandle hover_element{};
     std::vector<DomEventTarget> pressed_path;
-    std::optional<DomEventTarget> scrollbar_press;
+    std::optional<UiElementHandle> scrollbar_press;
     std::shared_ptr<DomPointerCaptures> pointer_captures = std::make_shared<DomPointerCaptures>();
     /** The pointer capture target override per pointer: where prepared input is targeted. */
     std::map<double, DomEventTarget> capture_overrides;
@@ -1124,6 +1127,59 @@ inline bool dom_activates(const DomInput& input, DomEventTarget target) {
            (!input.can_activate || input.can_activate(target));
 }
 
+inline UiElementHandle dom_hover_element(const Engine& engine,
+                                         const std::vector<DomEventTarget>& path) {
+    return !path.empty() && path.front().kind == DomEventTargetKind::Element
+               ? ui_element_handle_at(engine, path.front().element)
+               : UiElementHandle{};
+}
+
+inline void remember_dom_mouse(Engine& engine, const PlatformMouseEvent& payload) {
+    auto& input = *engine.dom_input;
+    const auto& path = input.hover_path;
+    if (!input.hit_test || path.empty() || payload.buttons != 0 || engine.pointer_locked) {
+        input.hover_mouse.reset();
+        return;
+    }
+    auto& mouse = input.hover_mouse.emplace(payload);
+    mouse.button = -1;
+    mouse.movement_x = mouse.movement_y = 0;
+    input.hover_element = dom_hover_element(engine, path);
+}
+
+/** Re-hit a stationary mouse against completed layout. No move or activation
+ * is implied. Pointer boundary events precede compatibility mouse events. */
+inline void refresh_dom_mouse_hover(Engine& engine) {
+    if (!engine.dom_input || engine.pointer_locked)
+        return;
+    auto& input = *engine.dom_input;
+    if (!input.hover_mouse || !input.hit_test || input.hover_path.empty())
+        return;
+    const auto& mouse = *input.hover_mouse;
+    if (input.capture_overrides.contains(mouse.pointer_id) || input.scrollbar_press)
+        return;
+    auto path = input.hit_path(mouse.client_x, mouse.client_y);
+    auto& previous = input.hover_path;
+    if (previous.front().kind == DomEventTargetKind::Element) {
+        // Never send an exit to the new occupant of a retired slot.
+        if (input.hover_element != dom_hover_element(engine, previous))
+            previous.clear();
+        else if (!path.empty() && previous.front() == path.front()) {
+            previous = std::move(path);
+            return;
+        } else if (input.hover_element.value != invalid_handle)
+            previous = dom_ui_path(engine, input.hover_element);
+    }
+    if (previous == path)
+        return;
+    auto batch = std::make_shared<DomEventBatch>();
+    for (auto events : {DomBoundaryEvents::Pointer, DomBoundaryEvents::Mouse})
+        append_dom_pointer_boundary(*batch, mouse, previous, path, events);
+    previous = std::move(path);
+    input.hover_element = dom_hover_element(engine, previous);
+    dispatch_dom_batch(engine, batch);
+}
+
 /** Mouse input over `path` (the hit test). A captured pointer's events, its
  * compatibility mouse events and its hover follow the capture target until the
  * capture ends; boundary events then reach the pointer's position. */
@@ -1139,6 +1195,8 @@ inline std::shared_ptr<DomEventBatch> dom_pointer_input(Engine& engine, DomPoint
         return batch;
     const bool scrollbar_release =
         input.scrollbar_press && action == DomPointerAction::Up && payload.button == 0;
+    if (action == DomPointerAction::Cancel || action == DomPointerAction::Leave)
+        input.hover_mouse.reset();
     if (action == DomPointerAction::Cancel)
         input.scrollbar_press.reset();
     // The click count `payload.detail` carries is mousedown's, mouseup's and
@@ -1148,8 +1206,15 @@ inline std::shared_ptr<DomEventBatch> dom_pointer_input(Engine& engine, DomPoint
         path.clear();
     auto target = path;
     if (scrollbar_release) {
-        target = dom_capture_path(engine, *input.scrollbar_press);
+        const auto owner = *input.scrollbar_press;
         input.scrollbar_press.reset();
+        if (owner.value != invalid_handle && owner == ui_element_handle_at(engine, owner.value))
+            target = dom_capture_path(engine, DomEventTarget::node(owner.value));
+        else {
+            // A retired owner cannot transfer the release to a replacement in its slot.
+            input.hover_path.clear();
+            target = {DomEventTarget::document(), DomEventTarget::window()};
+        }
     } else if (action != DomPointerAction::Wheel && action != DomPointerAction::Leave) {
         if (auto captured = dom_process_pointer_capture(engine, *batch, payload)) {
             target = std::move(*captured);
@@ -1189,7 +1254,7 @@ inline std::shared_ptr<DomEventBatch> dom_pointer_input(Engine& engine, DomPoint
         if (payload.button == 0) {
             input.scrollbar_press.reset();
             if (scrollbar) {
-                input.scrollbar_press = target.front();
+                input.scrollbar_press = dom_hover_element(engine, target);
                 input.pressed_path.clear();
             } else {
                 input.pressed_path = target;
@@ -1238,6 +1303,9 @@ inline std::shared_ptr<DomEventBatch> dom_pointer_input(Engine& engine, DomPoint
     case DomPointerAction::Leave:
         break;
     }
+    if (action == DomPointerAction::Move || action == DomPointerAction::Down ||
+        action == DomPointerAction::Up)
+        remember_dom_mouse(engine, payload);
     return batch;
 }
 
@@ -1384,6 +1452,7 @@ inline void append_dom_touch_tap(Engine& engine, DomEventBatch& batch,
     const auto first = batch.events.size();
     append_dom_pointer_boundary(batch, payload, input.hover_path, path, DomBoundaryEvents::Mouse);
     input.hover_path = path;
+    input.hover_mouse.reset();
     batch.add(dom_event(payload, "mousemove", path));
     // A tap is one click: its mousedown, mouseup and click count 1.
     auto released = payload;
