@@ -29,6 +29,7 @@ struct Recorder final : Rml::RenderInterface {
     Rml::TextureHandle image = 0;
     Rml::Matrix4f transform = Rml::Matrix4f::Identity();
     Rml::Vector4f image_center{};
+    float device_glyph_top = 0;
     float glyph_top = 0, image_top = 0, background_top = 0;
     Rml::CompiledGeometryHandle CompileGeometry(Rml::Span<const Rml::Vertex> vertices,
                                                 Rml::Span<const int>) override {
@@ -41,10 +42,15 @@ struct Recorder final : Rml::RenderInterface {
         drawn = texture;
         if (texture && texture == image)
             image_center = transform * Rml::Vector4f{offset.x + 6.f, offset.y + 5.f, 0.f, 1.f};
-        if (texture)
-            (texture == image ? image_top : glyph_top) = offset.y + tops.at(id);
-        else
-            background_top = offset.y + tops.at(id);
+        const float top = offset.y + tops.at(id);
+        if (!texture)
+            background_top = top;
+        else if (texture == image)
+            image_top = top;
+        else {
+            glyph_top = top;
+            device_glyph_top = (transform * Rml::Vector4f{offset.x, top, 0, 1}).y;
+        }
     }
     void ReleaseGeometry(Rml::CompiledGeometryHandle id) override { tops.erase(id); }
     Rml::TextureHandle LoadTexture(Rml::Vector2i& size, const Rml::String&) override {
@@ -229,6 +235,44 @@ void check_scrolled_layer(Rml::Context& layout, Recorder& recorder, Clock& clock
         layout.Update();
         assert(Rml::ReleaseTexture("tile.png"));
     }
+}
+
+void check_scaled_baseline(Rml::Context& layout, Recorder& recorder) {
+    auto* document = layout.CreateDocument();
+    document->SetInnerRML(
+        "<div id='box' style='position:absolute;left:8px;width:58px;height:50px;transform:scale(.375);'>"
+        "<div id='label' style='position:absolute;left:12px;width:30px;font-family:fixture;"
+        "font-size:16px;line-height:20px;'>A</div></div>");
+    document->Show();
+    auto* box = document->GetElementById("box");
+    auto* label = document->GetElementById("label");
+    const auto top = [&](const char* parent_y, const char* text_y) {
+        box->SetProperty("top", parent_y);
+        label->SetProperty("top", text_y);
+        layout.Update();
+        recorder.device_glyph_top = -1;
+        layout.Render();
+        assert(recorder.device_glyph_top >= 0);
+        return recorder.device_glyph_top;
+    };
+    // Parent and line each cross one independent snapping boundary, as in Chromium.
+    const float initial = top("8px", "10px");
+    assert(top("8.375px", "10px") == initial);
+    assert(top("8.5px", "10px") == initial + 1);
+    const float next = top("8px", "10.5px");
+    assert(top("8.5px", "10.5px") == next + 1);
+#if defined(_WIN32)
+    assert(next == initial + 1);
+#endif
+    // A non-binary scale must not turn a fractional origin into a one-pixel jump.
+    label->SetProperty("font-size", "13px");
+    box->SetProperty("transform-origin", "0 0");
+    box->SetProperty("transform", "scale(.9)");
+    const float reference = top("8px", "10px");
+    assert(std::abs(top("8.125px", "10px") - reference) < .001f);
+    assert(std::abs(top("8.5px", "10px") - reference - 1) < .001f);
+    document->Close();
+    layout.Update();
 }
 
 void check_transform_origin(Rml::Context& layout, Recorder& recorder) {
@@ -430,6 +474,7 @@ void check_engine(bool windows) {
     assert(layout);
     check_scrolled_layer(*layout, recorder, system);
     check_transform_origin(*layout, recorder);
+    check_scaled_baseline(*layout, recorder);
     check_layer_origin(*layout, recorder, system);
     check_paint_origin(*layout, recorder);
     auto* document = layout->CreateDocument();
