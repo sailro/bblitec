@@ -1444,9 +1444,11 @@ void UiRmlRuntime::sync_style_sheet(bool viewport_changed) {
         [&selector_attrs](const auto& self, const std::vector<UiSelectorStep>& steps) -> void {
         for (const UiSelectorStep& step : steps) {
             for (const UiSelectorTest& test : step.tests) {
-                if ((test.kind == UiSelectorTestKind::Attribute ||
-                     test.kind == UiSelectorTestKind::Equals) &&
-                    !test.name.empty()) {
+                if (test.kind == UiSelectorTestKind::Lang)
+                    selector_attrs.insert("lang");
+                else if ((test.kind == UiSelectorTestKind::Attribute ||
+                          test.kind == UiSelectorTestKind::Equals) &&
+                         !test.name.empty()) {
                     selector_attrs.insert(js::string_lower(test.name));
                 }
                 for (const auto& alt : test.alternatives)

@@ -413,6 +413,10 @@ struct RetainedUiSelectorTree {
     bool element(Node node) const {
         return valid(node) && node != document && ui_element(engine, node).tag != "#text";
     }
+    static bool matches_language(std::string_view language, const std::string& range) {
+        return Rml::ElementUtilities::MatchesLanguage(
+            Rml::StringView(language.data(), language.data() + language.size()), range);
+    }
     bool matches_tag(Node node, const std::string& name) const {
         const auto& record = ui_element(engine, node);
         return record.svg_namespace ? record.tag == name : ascii_iequals(record.tag, name);

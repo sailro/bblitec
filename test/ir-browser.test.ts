@@ -2132,6 +2132,49 @@ test("looks an element up by id as the element or null, held boxed", () => {
     assert.ok(!page.manifest.features.includes("input:dom"));
 });
 
+test("language ranges refuse unsupported lists and quoted selector syntax", () => {
+    for (const range of ['"fr, es"', '"fr):first-child("', '"*"', "fr, es"]) {
+        const selector = `:lang(${range})`;
+        assert.throws(
+            () =>
+                compileIrSource(
+                    `const sheet = document.createElement("style");
+sheet.textContent = ${JSON.stringify(selector + "{width:1px}")};
+document.head.appendChild(sheet);`,
+                    { fileName: "language.ts" },
+                ),
+            /Retained stylesheet selector/,
+        );
+    }
+});
+
+test("language selectors follow the closest declared language in CSS and DOM queries", (t) => {
+    const { cpp } = compileIrSource(
+        `const style = document.createElement("style");
+style.textContent = \`
+:root { --ink: #123456; }
+:root:lang(fr) { --ink: #654321; }
+.block { color: var(--ink); width: 20px; height: 18px; }
+.block:lang(fr) { width: 40px; }
+.block:lang("fr-CA") { height: 30px; }
+.block:is(:lang(es), :lang(pt)) { width: 60px; }\`;
+document.head.appendChild(style);
+document.documentElement.lang = "fR-CA";
+const group = document.createElement("div");
+group.id = "group";
+const child = document.createElement("div");
+child.id = "sample";
+child.className = "block";
+group.appendChild(child);
+document.body.appendChild(group);
+if (!child.matches(":lang(fr)") || !child.matches(":lang(fr-ca)"))
+    throw new Error("Missing inherited language");
+globalThis.close();`,
+        { fileName: "language.ts" },
+    );
+    runWindowUi(t, "ui-language", cpp);
+});
+
 test("queries the document and elements by literal selectors as retained queries parse them", () => {
     const { cpp } = compileIrSource(
         engineProgram(`    const panel = document.createElement("div");

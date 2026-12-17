@@ -71,26 +71,11 @@ public:
             return tree.root(element);
         case UiSelectorTestKind::Scope:
             return scope ? element == *scope : tree.root(element);
-        case UiSelectorTestKind::Lang: {
-            const auto eq_ascii = [](char a, char b) {
-                const auto low = [](char c) -> char {
-                    return c >= 'A' && c <= 'Z' ? static_cast<char>(c + ('a' - 'A')) : c;
-                };
-                return low(a) == low(b);
-            };
-            for (auto cur = element; tree.valid(cur); cur = tree.parent(cur)) {
-                const auto lang = tree.attribute(cur, "lang");
-                if (!lang || lang->empty())
-                    continue;
-                if (lang->size() < test.value.size())
-                    return false;
-                for (std::size_t i = 0; i < test.value.size(); ++i)
-                    if (!eq_ascii((*lang)[i], test.value[i]))
-                        return false;
-                return lang->size() == test.value.size() || (*lang)[test.value.size()] == '-';
-            }
+        case UiSelectorTestKind::Lang:
+            for (auto cur = element; tree.element(cur); cur = tree.parent(cur))
+                if (const auto language = tree.attribute(cur, "lang"))
+                    return tree.matches_language(*language, test.value);
             return false;
-        }
         case UiSelectorTestKind::NthChild:
         case UiSelectorTestKind::NthLastChild:
         case UiSelectorTestKind::NthOfType:
