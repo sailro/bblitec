@@ -119,7 +119,7 @@ export interface EngineEmission {
         value: EngineOperand,
         site: IrExpression,
         operator?: IrBinaryOperator | IrLogicalOperator,
-    ): string;
+    ): EngineSpelled;
     /**
      * `delete object.<name>` on a view of a handle-held object (a DOM
      * element's dataset entry), as a statement; undefined for another.
@@ -364,7 +364,7 @@ export interface EngineOperand {
 }
 
 /**
- * What an engine operation or read yields: its C++ and its handle kind, if
+ * What an engine operation, read or store yields: its C++ and its handle kind, if
  * it yields a handle; `value` where it yields a dynamic value (a realm
  * engine's start, a promise).
  */

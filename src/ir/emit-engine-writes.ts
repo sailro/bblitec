@@ -170,6 +170,7 @@ import {
     storedTextureOperandCpp,
     type EngineEmissionOptions,
     type EngineOperand,
+    type EngineSpelled,
 } from "./emit-engine-args.js";
 import {
     ENGINE_MEMBER_DISPATCH,
@@ -244,7 +245,7 @@ export function emitEngineWrite(
     value: EngineOperand,
     site: IrExpression,
     operator?: IrBinaryOperator | IrLogicalOperator,
-): string {
+): string | EngineSpelled {
     // What the reach recorded of the store (`storeSpellings`).
     const spelling = options.storeSpellings.get(site);
     const node = site.node;
@@ -1255,7 +1256,11 @@ export function emitEngineWrite(
         (name === ENGINE_MEMBER_DISPATCH.width ||
             name === ENGINE_MEMBER_DISPATCH.height)
     )
-        return `${offscreenCanvasSizeStoreCpp(object.cpp, name, spellDouble(value, name))};`;
+        return offscreenCanvasSizeStoreCpp(
+            object.cpp,
+            name,
+            spellDouble(value, name),
+        );
     // A pointer drag's writable flag, and an edit gizmo part's
     // pointer disposal, which the program replaces with a function.
     if (

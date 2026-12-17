@@ -62,8 +62,10 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
         wholeRead: (site, index) => emitEngineWholeRead(options, site, index),
         nativeParticleStore: (site, value) =>
             emitEngineNativeParticleStore(options, site, value),
-        write: (object, name, value, site, operator) =>
-            emitEngineWrite(options, object, name, value, site, operator),
+        write: (...args) => {
+            const store = emitEngineWrite(options, ...args);
+            return typeof store === "string" ? { cpp: store } : store;
+        },
         vectorComponentRead: (object, vector, component) =>
             emitEngineVectorComponentRead(options, object, vector, component),
         vectorComponentWrite: (

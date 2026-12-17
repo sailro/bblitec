@@ -63,6 +63,7 @@ import {
 import {
     canvasSizeAxis,
     canvasSizeCpp,
+    IR_CANVAS_HEADER,
     offscreenCanvasSizeCpp,
     offscreenCanvasSizeStoreCpp,
 } from "../compiler/canvas.js";
@@ -104,7 +105,6 @@ import {
     nativeArrayConstruction,
     IR_INTRINSIC_HEADERS,
     IR_BODY_HEADERS,
-    IR_CANVAS_HEADER,
     offscreen2DCall,
     intrinsicInterface,
     servedEventMethodCalls,
@@ -3891,6 +3891,11 @@ class ProgramEmitter {
             : undefined;
     }
 
+    private engineCpp(spelled: EngineSpelled): string {
+        if (spelled.bodyHeader) this.bodyHeaders.push(spelled.bodyHeader);
+        return spelled.cpp;
+    }
+
     /**
      * What an engine operation or read yields: its handle, a native field's
      * primitive converted to the form storage holds `expression` in, or a
@@ -3902,21 +3907,21 @@ class ProgramEmitter {
         held: Held,
         node: ts.Node,
     ): Spelled {
-        if (spelled.bodyHeader) this.bodyHeaders.push(spelled.bodyHeader);
+        const cpp = this.engineCpp(spelled);
         const fill = spelled.meshWalkFill
             ? { meshWalkFill: spelled.meshWalkFill }
             : {};
         if (spelled.primitive)
             return {
-                cpp: this.convert(spelled.cpp, spelled.primitive, held, node),
+                cpp: this.convert(cpp, spelled.primitive, held, node),
                 held,
             };
         // No engine spelling yields a primitive that may be absent: a value
         // it yields there is a dynamic one.
         if (!spelled.handle && optionalOf(held))
-            return { cpp: spelled.cpp, held: "value", ...fill };
+            return { cpp, held: "value", ...fill };
         return {
-            cpp: spelled.cpp,
+            cpp,
             held: spelled.handle
                 ? heldHandle(spelled.handle)
                 : spelled.value
@@ -4212,20 +4217,22 @@ class ProgramEmitter {
             scope,
             bindings,
         );
-        const write = this.engine(value.node, scope).write(
-            object,
-            value.target.name,
-            this.engineOperand(
-                value.value,
-                scope,
-                this.expressionHasEffects(value.target.object)
-                    ? undefined
-                    : bindings,
+        const write = this.engineCpp(
+            this.engine(value.node, scope).write(
+                object,
+                value.target.name,
+                this.engineOperand(
+                    value.value,
+                    scope,
+                    this.expressionHasEffects(value.target.object)
+                        ? undefined
+                        : bindings,
+                ),
+                value,
+                value.operator,
             ),
-            value,
-            value.operator,
         );
-        return bindings.length === 0 || write === undefined
+        return bindings.length === 0
             ? write
             : `{ ${bindings.flatMap((binding) => binding.statements).join(" ")} ${write} }`;
     }
@@ -4283,12 +4290,14 @@ class ProgramEmitter {
         const value = this.engineOperand(expression.value, scope);
         if (value.handle) {
             const stored = this.temporary();
-            const write = this.engine(node, scope).write(
-                receiver,
-                target.name,
-                { ...value, cpp: stored },
-                expression,
-                undefined,
+            const write = this.engineCpp(
+                this.engine(node, scope).write(
+                    receiver,
+                    target.name,
+                    { ...value, cpp: stored },
+                    expression,
+                    undefined,
+                ),
             );
             return {
                 cpp: `[&]() { ${capture}auto ${stored} = ${value.cpp}; ${write} return ${this.convert(stored, heldHandle(value.handle), kind, node)}; }()`,
@@ -4318,12 +4327,14 @@ class ProgramEmitter {
                         ? { text: () => stored }
                         : {}),
             };
-            const write = this.engine(node, scope).write(
-                receiver,
-                target.name,
-                operand,
-                expression,
-                undefined,
+            const write = this.engineCpp(
+                this.engine(node, scope).write(
+                    receiver,
+                    target.name,
+                    operand,
+                    expression,
+                    undefined,
+                ),
             );
             return {
                 cpp: `[&]() { ${capture}const auto ${stored} = ${spelled.cpp}; ${write} return ${this.convert(stored, spelled.held, kind, node)}; }()`,
@@ -8884,17 +8895,25 @@ class ProgramEmitter {
         site?: { readonly object: IrExpression; readonly name: string },
     ): string {
         const canvas = site && offscreenMember(site);
-        if (canvas) this.bodyHeaders.push(IR_CANVAS_HEADER);
         if (
             canvas === "OffscreenCanvas" &&
             (name === "width" || name === "height")
         )
-            return `${offscreenCanvasSizeStoreCpp(`bbl::ir::offscreen_canvas(${object})`, name, `bbl::ir::to_number(${value})`)};`;
+            return this.engineCpp(
+                offscreenCanvasSizeStoreCpp(
+                    `bbl::ir::offscreen_canvas(${object})`,
+                    name,
+                    `bbl::ir::to_number(${value})`,
+                ),
+            );
         const stored =
             canvas === "OffscreenCanvasRenderingContext2D"
                 ? offscreen2DStoreCpp(object, name, value)
                 : undefined;
-        if (stored) return `${stored};`;
+        if (stored) {
+            this.bodyHeaders.push(IR_CANVAS_HEADER);
+            return `${stored};`;
+        }
         const field = site && this.fieldSlot(site);
         return field
             ? `bbl::ir::set_field(${object}, ${field}, ${stringLiteral(name)}, ${value}${scope.strictness});`
@@ -9990,16 +10009,18 @@ class ProgramEmitter {
                 const old = this.temporary();
                 const next = this.temporary();
                 const step = expression.operator === "++" ? "+" : "-";
-                const write = this.engine(node, scope).write(
-                    objOperand,
-                    target.name,
-                    {
-                        cpp: next,
+                const write = this.engineCpp(
+                    this.engine(node, scope).write(
+                        objOperand,
+                        target.name,
+                        {
+                            cpp: next,
+                            expression,
+                            asNumber: () => next,
+                        },
                         expression,
-                        asNumber: () => next,
-                    },
-                    expression,
-                    undefined,
+                        undefined,
+                    ),
                 );
                 return {
                     cpp: `[&]() { const auto ${obj} = ${receiver.cpp}; const double ${old} = ${read.cpp}; const double ${next} = ${old} ${step} 1.0; ${write} return ${this.convert(expression.prefix ? next : old, "number", kind, node)}; }()`,
@@ -12904,12 +12925,17 @@ class ProgramEmitter {
         const boundName = evalOnce ? this.temporary() : undefined;
         const boundObject = boundName ? { ...object, cpp: boundName } : object;
         const stores = names.map((name) =>
-            engine.write(
-                boundObject,
-                name,
-                field(name) ??
-                    refuse(node, `Object.assign's ${name} is not read here.`),
-                expression,
+            this.engineCpp(
+                engine.write(
+                    boundObject,
+                    name,
+                    field(name) ??
+                        refuse(
+                            node,
+                            `Object.assign's ${name} is not read here.`,
+                        ),
+                    expression,
+                ),
             ),
         );
         const prelude = boundName

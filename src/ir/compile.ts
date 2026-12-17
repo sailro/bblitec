@@ -496,7 +496,7 @@ function engineOriginated(
                 ? engine(() =>
                       emission.write(object, name, value, site, operator),
                   )
-                : written;
+                : { cpp: written };
         },
         vectorComponentRead: (object, vector, component) =>
             engine(() =>

@@ -138,7 +138,11 @@ import {
     snakeCase,
     stringLiteral as cppStringLiteral,
 } from "../cpp-literals.js";
-import { MEDIA_QUERY, windowViewportSizeCpp } from "../compiler/canvas.js";
+import {
+    IR_CANVAS_HEADER,
+    MEDIA_QUERY,
+    windowViewportSizeCpp,
+} from "../compiler/canvas.js";
 import {
     AUDIO_NODE_FACTORIES,
     AUDIO_PARAM_SCHEDULES,
@@ -5147,7 +5151,6 @@ function offscreen2DReceiver(spelling: IntrinsicSpelling): boolean {
     return spelling.receiverInterface() === OFFSCREEN_2D;
 }
 
-export const IR_CANVAS_HEADER = "ir_canvas.hpp";
 function offscreenRows(): NativeIntrinsicRow[] {
     const row = bodyHeaderRow(IR_CANVAS_HEADER);
     return [

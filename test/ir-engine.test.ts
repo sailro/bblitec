@@ -323,7 +323,7 @@ function spelledStatements(
                 value.target.name,
                 operand(value.value),
                 value,
-            );
+            ).cpp;
         return `${operand(value).cpp};`;
     };
     const main = ir.functions.find((fn) => fn.name === "main");
@@ -17980,8 +17980,14 @@ test("compiles a worker application: each module worker its realm, messages clon
         writeFileSync(
             join(directory, "echo-worker.ts"),
             `const ctx = self as unknown as Worker;
-ctx.addEventListener("message", (ev: MessageEvent<{ type: string; value: number }>) => {
-    if (ev.data.type === "ping") ctx.postMessage({ type: "pong", value: ev.data.value + 1 });
+ctx.addEventListener("message", (ev: MessageEvent<{ type: "ping"; value: number } | { type: "resize"; canvas: OffscreenCanvas; width: number }>) => {
+    const msg = ev.data;
+    if (msg.type === "ping") ctx.postMessage({ type: "pong", value: msg.value + 1 });
+    else {
+        const canvas = msg.canvas;
+        canvas.width = msg.width;
+        canvas.height = 10;
+    }
 });
 `,
         );
@@ -18015,6 +18021,10 @@ main().catch(console.error);
             /#include <bblite\/ir_worker\.hpp>/,
         ])
             assert.match(application, pattern);
+        // A transferred canvas has no local constructor to pull in the setter's header.
+        assert.doesNotMatch(application, /#include <bblite\/ir_canvas\.hpp>/);
+        assert.match(module[1], /bbl::ir::set_offscreen_dimension\(/);
+        assert.match(module[1], /#include <bblite\/ir_canvas\.hpp>/);
         // The module's code in its namespace, its entry the worker's.
         for (const pattern of [
             new RegExp(`namespace ${namespace} \\{`),
