@@ -1142,7 +1142,13 @@ function flatString(
             source += known;
             return true;
         }
-        if (read.kind === "binary" && read.operator === "+")
+        // Only split concatenation. Numeric addition inside a hole must
+        // finish before its result is converted to text.
+        if (
+            read.kind === "binary" &&
+            read.operator === "+" &&
+            holdsOnly(read.type, ["string"])
+        )
             return add(read.left) && add(read.right);
         if (read.kind === "template")
             return read.strings.every((text, index) => {

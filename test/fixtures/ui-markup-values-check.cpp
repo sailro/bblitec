@@ -25,6 +25,9 @@ int run() {
             assert(text_content(*go) == "Go" && go->IsClassSet("cancel"));
             assert(text_content(*cancel) == "Cancel" && cancel->IsClassSet("go"));
         }
+        auto* sums = runtime.document->GetElementById("sums");
+        assert(sums && text_content(*sums) == "15:123:15:13");
+        assert(sums->GetBox().GetSize() == Rml::Vector2f(15, 16));
         const auto empty = ui_create_element(engine, "div");
         const UiSelectorTest span{UiSelectorTestKind::Tag, "span", ""};
         assert(ui_query_markup_all(engine, empty, {{1, "span"}}, span).empty());

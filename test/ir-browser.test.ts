@@ -348,7 +348,7 @@ globalThis.close();`,
     });
 });
 
-test("retained markup preserves query identity and isolates replacement listeners", (t) => {
+test("retained markup preserves query identity, listener isolation and operand grouping", (t) => {
     const { cpp } = compileIrSource(
         `function choices(id: string, reverse: boolean) {
     const panel = document.createElement("div");
@@ -369,6 +369,14 @@ test("retained markup preserves query identity and isolates replacement listener
 }
 choices("forward", false);
 choices("reverse", true);
+function sums(a: number, b: number) {
+    const box = document.createElement("div");
+    box.id = "sums";
+    box.style.cssText = "width:" + (a + b) + "px;height:" + (a + b + 1) + "px";
+    box.innerHTML = "<span>" + (a + b) + ":" + a + b + \`:\${a++ + b}:\${a}</span>\`;
+    document.body.appendChild(box);
+}
+sums(12, 3);
 globalThis.close();`,
         { fileName: "choices.ts" },
     );
