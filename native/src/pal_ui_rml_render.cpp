@@ -1264,15 +1264,16 @@ const UiRenderFrame& record_ui_rml_frame(UiRmlRuntime& runtime, std::uint32_t wi
                 const auto& style = element->GetComputedValues();
                 const auto position = element->GetAbsoluteOffset(Rml::BoxArea::Border);
                 const auto size = element->GetBox().GetSize(Rml::BoxArea::Border);
-                std::cerr << "[bblite ui] " << element->GetTagName() << "#" << element->GetId()
-                          << "." << element->GetClassNames()
-                          << " hidden=" << element->HasAttribute("hidden")
-                          << " display=" << static_cast<int>(style.display())
-                          << " vis=" << static_cast<int>(style.visibility())
-                          << " op=" << style.group_opacity() << " font=" << style.font_family()
-                          << " weight=" << static_cast<int>(style.font_weight())
-                          << " size=" << style.font_size() << " box=" << position.x << ','
-                          << position.y << ',' << size.x << ',' << size.y << '\n';
+                // Write one record per call so frame clock traces cannot split a line.
+                std::fprintf(stderr,
+                             "[bblite ui] %s#%s.%s hidden=%d display=%d vis=%d op=%g font=%s "
+                             "weight=%d size=%g box=%.9g,%.9g,%.9g,%.9g\n",
+                             element->GetTagName().c_str(), element->GetId().c_str(),
+                             element->GetClassNames().c_str(), element->HasAttribute("hidden"),
+                             static_cast<int>(style.display()),
+                             static_cast<int>(style.visibility()), style.group_opacity(),
+                             style.font_family().c_str(), static_cast<int>(style.font_weight()),
+                             style.font_size(), position.x, position.y, size.x, size.y);
             }
         }
     }
