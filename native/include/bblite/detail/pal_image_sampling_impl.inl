@@ -75,22 +75,29 @@ BBLITE_CANVAS_INLINE std::vector<std::uint8_t> sample_nearest(Level source, int 
     return pixels;
 }
 
+BBLITE_CANVAS_INLINE Sampler::Sampler(Level source, float scale) {
+    const float lod = std::max(0.f, std::log2(scale) - .5f);
+    fine = source.mip(static_cast<int>(lod), pixels);
+    blend = lod - std::floor(lod);
+    coarse = blend > 0 ? fine.half(coarse_pixels) : fine;
+}
+
+BBLITE_CANVAS_INLINE float Sampler::sample(float u, float v, int channel) const {
+    float value = fine.sample(u, v, channel);
+    if (blend > 0)
+        value += (coarse.sample(u, v, channel) - value) * blend;
+    return value;
+}
+
 BBLITE_CANVAS_INLINE std::vector<std::uint8_t> filtered(Level source, int width, int height,
                                                         float scale) {
-    const float lod = std::max(0.f, std::log2(scale) - .5f);
-    std::vector<std::uint8_t> pixels;
-    source = source.mip(static_cast<int>(lod), pixels);
-    const float blend = lod - std::floor(lod);
-    std::vector<std::uint8_t> coarse_pixels;
-    const auto coarse = blend > 0 ? source.half(coarse_pixels) : source;
+    const Sampler sampler(source, scale);
     std::vector<std::uint8_t> bytes(static_cast<std::size_t>(width) * height * 4);
     for (int y = 0; y < height; ++y)
         for (int x = 0; x < width; ++x) {
             const float u = (x + .5f) / width, v = (y + .5f) / height;
             for (int channel = 0; channel < 4; ++channel) {
-                float value = source.sample(u, v, channel);
-                if (blend > 0)
-                    value += (coarse.sample(u, v, channel) - value) * blend;
+                const float value = sampler.sample(u, v, channel);
                 bytes[(static_cast<std::size_t>(y) * width + x) * 4 + channel] =
                     static_cast<std::uint8_t>(std::round(value));
             }

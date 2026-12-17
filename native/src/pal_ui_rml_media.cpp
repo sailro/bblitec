@@ -597,13 +597,7 @@ namespace {
 std::shared_ptr<const UiElementRecord::CanvasBitmap>
 canvas_image_bitmap(Engine& engine, const std::string& source) {
 #if BBLITE_HAS_IMAGE_DECODER
-    auto& cached = engine.ui_canvas_bitmaps[source];
-    if (auto bitmap = cached.lock())
-        return bitmap;
-    auto bitmap =
-        pal::canvas_bitmap(pal::decode_image(js::ArrayBuffer(read_image_source_bytes(source))));
-    cached = bitmap;
-    return bitmap;
+    return ui_image_bitmap(engine, source, [&] { return read_image_source_bytes(source); });
 #else
     static_cast<void>(engine);
     static_cast<void>(source);

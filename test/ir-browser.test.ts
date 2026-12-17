@@ -277,6 +277,14 @@ test("SVG fragments retain child nodes and package every image alternative", (t)
             PNG.sync.write(image),
         );
     }
+    const stripes = new PNG({ width: 64, height: 64 });
+    for (let y = 0; y < stripes.height; y++)
+        for (let x = 0; x < stripes.width; x++)
+            stripes.data.writeUInt32BE(
+                Math.floor(x / 4) % 2 ? 0x00ff00ff : 0xff0000ff,
+                4 * (y * stripes.width + x),
+            );
+    writeFileSync(join(dir, "assets", "stripes.png"), PNG.sync.write(stripes));
     const { cpp, manifest } = compileIrSource(
         `const host = document.createElement('div');
 host.style.cssText='position:absolute;left:0;top:0;width:40px;height:40px';
@@ -340,12 +348,15 @@ globalThis.close();`,
         "assets/sand.png",
     ]);
     assert.match(cpp, /ui_set_inner_html\(/);
-    runWindowUi(t, "ui-svg-image", cpp, {
+    const macros = {
+        BBLITE_WORKERS: 1,
         BBLITE_HAS_DOM_INPUT: 1,
         BBLITE_OFFSCREEN_SURFACES: 1,
         BBLITE_UI_INLINE_SVG: 1,
         BBLITE_UI_SVG_IMAGES: 1,
-    });
+    } as const;
+    runWindowUi(t, "ui-svg-image", cpp, macros);
+    runRmlUiFixture(t, "ui-svg-image", { macros, imageDecoder: true });
 });
 
 test("retained markup preserves query identity, listener isolation and operand grouping", (t) => {

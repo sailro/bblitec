@@ -29,6 +29,20 @@ struct Level {
     BBLITE_CANVAS_INLINE float sample(float u, float v, int channel) const;
 };
 
+/** A trilinear sampler borrowing its source and owning any reduced levels. */
+class Sampler {
+public:
+    BBLITE_CANVAS_INLINE Sampler(Level source, float scale);
+    Sampler(const Sampler&) = delete;
+    Sampler& operator=(const Sampler&) = delete;
+    BBLITE_CANVAS_INLINE float sample(float u, float v, int channel) const;
+
+private:
+    std::vector<std::uint8_t> pixels, coarse_pixels;
+    Level fine, coarse;
+    float blend;
+};
+
 BBLITE_CANVAS_INLINE std::vector<std::uint8_t> sample_nearest(Level source, int width, int height);
 BBLITE_CANVAS_INLINE std::vector<std::uint8_t> filtered(Level source, int width, int height,
                                                         float scale);

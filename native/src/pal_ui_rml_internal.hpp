@@ -300,6 +300,23 @@ inline void replace_all(std::string& text, std::string_view needle, std::string_
  * nothing but the markup, so the bytes travel inside it.
  */
 std::string inline_svg_images(std::string markup);
+
+#if BBLITE_HAS_IMAGE_DECODER
+/** Packaged images share premultiplied pixels only while a draw retains them. */
+template <class Read>
+std::shared_ptr<const UiElementRecord::CanvasBitmap>
+ui_image_bitmap(Engine& engine, const std::string& source, Read read) {
+    auto& images = engine.ui_canvas_bitmaps;
+    if (const auto found = images.find(source); found != images.end())
+        if (auto bitmap = found->second.lock())
+            return bitmap;
+    auto bitmap = pal::canvas_bitmap(pal::decode_image(read()));
+    // A data URL can carry an entire image in its key. Retire expired keys on a miss.
+    std::erase_if(images, [](const auto& entry) { return entry.second.expired(); });
+    images.insert_or_assign(source, bitmap);
+    return bitmap;
+}
+#endif
 std::string normalize_html_entities_for_rml(std::string_view markup);
 
 inline UiElementRecord& ui_element(Engine& engine, UiElementHandle handle) {

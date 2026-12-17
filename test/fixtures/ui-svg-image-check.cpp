@@ -141,6 +141,33 @@ int main() try {
         };
         check(edge_alpha("32px") < .02f, "integral viewport edge");
         check(std::abs(edge_alpha("32.375px") - .1875f) < .04f, "fractional viewport edge");
+#if BBLITE_HAS_IMAGE_DECODER
+        ui_set_style_property(engine, viewport, "height", "32px");
+        ui_set_attribute(engine, image, "href", "assets/stripes.png");
+        ui_set_attribute(engine, image, "x", "3.375");
+        ui_set_attribute(engine, image, "y", "2.75");
+        ui_set_attribute(engine, image, "width", "19.375");
+        ui_set_attribute(engine, image, "height", "19.375");
+        pal::update_ui_rml_runtime(runtime, 320, 240);
+        const auto& reduced = pal::record_ui_rml_frame(runtime, 320, 240);
+        // Chromium samples a 64px image of alternating four-pixel stripes
+        // inside this fractional box; the endpoint channels include coverage.
+        constexpr std::array<int, 20> reds{159, 158, 18,  250, 6,  231, 101, 77,  241, 2,
+                                           246, 44,  133, 199, 11, 255, 12,  191, 142, 0};
+        for (std::size_t x = 0; x < reds.size(); ++x) {
+            const auto pixel = paint_at(reduced, 163 + int(x), 10);
+            const int alpha = x == 0 ? 159 : x + 1 == reds.size() ? 191 : 255;
+            check(std::abs(pixel.red * 255 - reds[x]) <= 3 &&
+                      std::abs(pixel.green * 255 - (alpha - reds[x])) <= 3 &&
+                      std::abs(pixel.alpha * 255 - alpha) <= 1,
+                  "filtered SVG texel");
+        }
+        // Replacing a retained image with the same geometry changes the source.
+        ui_set_attribute(engine, image, "href", "assets/green.png");
+        pal::update_ui_rml_runtime(runtime, 320, 240);
+        check(solid(paint_at(pal::record_ui_rml_frame(runtime, 320, 240), 168, 10), 0, 1, 0),
+              "replacement bitmap");
+#endif
     }
     SDL_DestroyWindow(window);
     SDL_Quit();

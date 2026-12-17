@@ -50,6 +50,7 @@ using UiSvgShadows = std::vector<UiSvgDropShadow>;
 struct UiSvgFilterLayer {
     UiSvgShadows shadows;
     float opacity = 1.f;
+    std::shared_ptr<const UiElementRecord::CanvasBitmap> image;
     bool operator==(const UiSvgFilterLayer&) const = default;
 };
 using UiSvgFilters = std::vector<UiSvgFilterLayer>;
@@ -256,6 +257,7 @@ struct UiSvgContext {
     std::string pointer_events = "auto";
     UiSvgFonts fonts;
     std::function<UiSvgShadows(const std::string&)> shadows;
+    std::function<std::shared_ptr<const UiElementRecord::CanvasBitmap>(const std::string&)> image;
 };
 
 /** The text properties an SVG text resolves; all inherit. */
@@ -604,8 +606,13 @@ inline UiSvgMarkup ui_svg_markup(const Engine& engine, UiElementHandle root_hand
                   child.attributes.contains("height")))
                 throw std::runtime_error(
                     "A retained SVG <image> requires an href, width and height.");
-            // The UI PAL inlines a packaged image's bytes where `data-bbl-href` names it.
+            UiSvgFilterLayer layer;
+            if (raster && context.image)
+                layer.image = context.image(child.attributes.at("href"));
+            // Without a native image codec the plugin owns image decoding.
             for (const auto& name : names) {
+                if (layer.image && name == "href")
+                    continue;
                 std::string attr_val = child.attributes.at(name);
                 if (name == "transform" && !parent_transform.empty())
                     attr_val = parent_transform + " " + attr_val;
@@ -631,12 +638,13 @@ inline UiSvgMarkup ui_svg_markup(const Engine& engine, UiElementHandle root_hand
                                          "> taking the pointer needs geometry its hit test "
                                          "flattens (M/L/H/V/A/C/S/Q/T/Z paths, numeric points).");
             hit.outline = std::move(outline).value_or(UiSvgPolylines{});
-            UiSvgFilterLayer layer;
             const auto filters = resolve(handle, child, "filter", "");
             if (!filters.empty() && ui_svg_paint_keyword(filters) != "none") {
                 if (!context.shadows)
                     throw std::runtime_error("Retained SVG filters require a UI context.");
                 layer.shadows = context.shadows(filters);
+            }
+            if (layer.image || !layer.shadows.empty()) {
                 // CSS opacity applies to the filtered result, not its input alpha.
                 if (!values[8].empty()) {
                     layer.opacity =

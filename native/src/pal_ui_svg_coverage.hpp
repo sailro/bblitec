@@ -1,5 +1,7 @@
 #pragma once
 
+#include <bblite/features/has_image_decoder.hpp>
+#include <bblite/features/ui_svg_images.hpp>
 #include "pal_ui_svg.hpp"
 #include "pal_ui_backdrop.hpp"
 #include <bblite/pal_canvas_pixels.hpp>
@@ -201,6 +203,68 @@ inline void apply_shadow(lunasvg::Bitmap& shape, const RasterShadow& effect) {
     }
 }
 
+#if BBLITE_UI_SVG_IMAGES && BBLITE_HAS_IMAGE_DECODER
+/** Sample the premultiplied image at its actual fractional SVG placement. */
+inline void draw_image(lunasvg::Bitmap& target, const lunasvg::Element& image,
+                       const lunasvg::Matrix& transform,
+                       const UiElementRecord::CanvasBitmap& bitmap) {
+    const auto box = image.getBoundingBox();
+    if (!(box.w > 0 && box.h > 0) || transform.a * transform.d == transform.b * transform.c)
+        return;
+    const auto view =
+        ui_svg_viewport(std::array{0., 0., double(bitmap.width), double(bitmap.height)}, box.w,
+                        box.h, 1, image.getAttribute("preserveAspectRatio"));
+    const auto m = transform.inverse();
+    const float x_scale = static_cast<float>(std::hypot(m.a, m.c) / view.scale_x);
+    const float y_scale = static_cast<float>(std::hypot(m.b, m.d) / view.scale_y);
+    if (!(x_scale > 0 && y_scale > 0 && std::isfinite(x_scale) && std::isfinite(y_scale)))
+        throw std::runtime_error("Non-finite SVG image scale.");
+    image_sampling::Level source{bitmap.width, bitmap.height, bitmap.pixels};
+    std::vector<std::uint8_t> decoded;
+    const float width = bitmap.width / x_scale, height = bitmap.height / y_scale;
+    // Reduce to the smallest rounded-up half size still covering both axes.
+    // Residual downscaling uses the same mip filter as other UI images.
+    while ((source.width + 1) / 2 >= width && (source.height + 1) / 2 >= height &&
+           source.width > 1 && source.height > 1) {
+        const int w = (source.width + 1) / 2, h = (source.height + 1) / 2;
+        decoded = image_sampling::filtered(source, w, h, 1.f);
+        source = {w, h, decoded};
+    }
+    const float reduction = std::max(source.width / width, source.height / height);
+    if (!std::isfinite(reduction))
+        throw std::runtime_error("SVG image scale exceeds the sampling range.");
+    const image_sampling::Sampler sampler(source, reduction);
+    // Meet letterboxes the image. Slice clips its overhang to the viewport.
+    const auto coverage = [](double pos, double extent, double start, double span, double step) {
+        const double left = std::max(0., start), right = std::min(extent, start + span);
+        if (step == 0)
+            return double(pos >= left && pos < right);
+        return std::clamp(
+            (std::min(pos + step * .5, right) - std::max(pos - step * .5, left)) / step, 0., 1.);
+    };
+    for (int y = 0; y < target.height(); ++y) {
+        auto* out = target.data() + std::size_t(y) * target.stride();
+        for (int x = 0; x < target.width(); ++x, out += 4) {
+            const double px = m.a * (x + .5) + m.c * (y + .5) + m.e - box.x;
+            const double py = m.b * (x + .5) + m.d * (y + .5) + m.f - box.y;
+            const double alpha = coverage(px, box.w, view.x, view.scale_x * bitmap.width,
+                                          std::abs(m.a) + std::abs(m.c)) *
+                                 coverage(py, box.h, view.y, view.scale_y * bitmap.height,
+                                          std::abs(m.b) + std::abs(m.d));
+            if (!(alpha > 0))
+                continue;
+            const auto src = view.to_user({px, py});
+            const float u = float(std::clamp(src.x / bitmap.width, 0., 1.)),
+                        v = float(std::clamp(src.y / bitmap.height, 0., 1.));
+            for (int c = 0; c < 4; ++c) {
+                const int channel = c == 3 ? 3 : 2 - c;
+                out[c] =
+                    static_cast<std::uint8_t>(std::lround(alpha * sampler.sample(u, v, channel)));
+            }
+        }
+    }
+}
+#endif
 inline lunasvg::Bitmap filtered(lunasvg::Document& document, int width, int height,
                                 const lunasvg::Matrix& scale, const UiSvgFilters& filters) {
     const auto root = document.documentElement();
@@ -218,7 +282,7 @@ inline lunasvg::Bitmap filtered(lunasvg::Document& document, int width, int heig
         if (items.empty())
             continue;
         const auto first = items.front().toElement();
-        const bool image = first.hasAttribute("href");
+        const bool image = filters[i].image || first.hasAttribute("href");
         if (!image && filters[i].shadows.empty()) {
             group.render(bitmap, matrix);
             continue;
@@ -265,27 +329,34 @@ inline lunasvg::Bitmap filtered(lunasvg::Document& document, int width, int heig
         if (layer.isNull())
             return {};
         layer.clear(0);
-        // LunaSVG point-samples bitmaps. Integrate the premultiplied source before
-        // filtering. Use finer coverage for small images and bound scratch storage.
-        int levels = 0;
-        while (image && levels < 4 && (std::max(w, h) << levels) < 128)
-            ++levels;
-        if (levels) {
-            const int side = 1 << levels;
-            lunasvg::Bitmap fine(w * side, h * side);
-            if (fine.isNull())
-                return {};
-            fine.clear(0);
-            group.render(fine, lunasvg::Matrix(float(side), 0, 0, float(side), 0, 0) * local);
-            const image_sampling::Level input{
-                fine.width(),
-                fine.height(),
-                {fine.data(), std::size_t(fine.stride()) * fine.height()}};
-            std::vector<std::uint8_t> pixels;
-            input.mip(levels, pixels);
-            std::copy(pixels.begin(), pixels.end(), layer.data());
+#if BBLITE_UI_SVG_IMAGES && BBLITE_HAS_IMAGE_DECODER
+        if (filters[i].image) {
+            draw_image(layer, first, local * first.getLocalMatrix(), *filters[i].image);
         } else
-            group.render(layer, local);
+#endif
+        {
+            // LunaSVG point-samples bitmaps. Integrate the premultiplied source before
+            // filtering. Use finer coverage for small images and bound scratch storage.
+            int levels = 0;
+            while (image && levels < 4 && (std::max(w, h) << levels) < 128)
+                ++levels;
+            if (levels) {
+                const int side = 1 << levels;
+                lunasvg::Bitmap fine(w * side, h * side);
+                if (fine.isNull())
+                    return {};
+                fine.clear(0);
+                group.render(fine, lunasvg::Matrix(float(side), 0, 0, float(side), 0, 0) * local);
+                const image_sampling::Level input{
+                    fine.width(),
+                    fine.height(),
+                    {fine.data(), std::size_t(fine.stride()) * fine.height()}};
+                std::vector<std::uint8_t> pixels;
+                input.mip(levels, pixels);
+                std::copy(pixels.begin(), pixels.end(), layer.data());
+            } else
+                group.render(layer, local);
+        }
         for (const auto& shadow : shadows)
             apply_shadow(layer, shadow);
         const float opacity = filters[i].opacity;

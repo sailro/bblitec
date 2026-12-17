@@ -10,6 +10,14 @@
 
 namespace bbl {
 
+#if BBLITE_UI_SVG_IMAGES
+static std::vector<std::uint8_t> svg_image_bytes(const std::string& href,
+                                                 const pal::UiSvgImageHref& parsed) {
+    const auto resolved = pal::resolve_ui_packaged_path(href, parsed.path);
+    return pal::read_binary_file(resolved ? *resolved : asset_path(parsed.path));
+}
+#endif
+
 std::string inline_svg_images(std::string markup) {
 #if BBLITE_UI_SVG_IMAGES
     constexpr std::string_view marker = " data-bbl-href=\"";
@@ -26,9 +34,7 @@ std::string inline_svg_images(std::string markup) {
         if (parsed->is_data_url) {
             replacement = " href=\"" + raw_href + "\"";
         } else {
-            const std::string resolved = pal::resolve_ui_packaged_path(raw_href, parsed->path)
-                                             .value_or(asset_path(parsed->path));
-            const std::vector<std::uint8_t> bytes = pal::read_binary_file(resolved);
+            const auto bytes = svg_image_bytes(raw_href, *parsed);
             replacement = std::string(" href=\"data:") + parsed->mime + ";base64," +
                           js::bytes_to_base64(bytes) + "\"";
         }
@@ -1117,6 +1123,18 @@ void UiRmlRuntime::sync_svg_element(UiElementHandle handle, Rml::Element& raw,
         return;
     }
     UiSvgContext context;
+#if BBLITE_UI_SVG_IMAGES && BBLITE_HAS_IMAGE_DECODER
+    context.image = [this](const std::string& href) {
+        return ui_image_bitmap(engine, href, [&] {
+            const auto parsed = ui_parse_svg_image_href(href);
+            if (!parsed)
+                throw std::runtime_error("Invalid retained SVG image URL.");
+            return parsed->is_data_url
+                       ? js::base64_to_bytes(std::string_view(href).substr(href.find(',') + 1))
+                       : svg_image_bytes(href, *parsed);
+        });
+    };
+#endif
     context.shadows = [&raw](const std::string& filters) {
         return resolve_svg_shadows(raw, filters);
     };
