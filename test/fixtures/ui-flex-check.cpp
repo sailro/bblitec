@@ -153,6 +153,15 @@ int main() {
         placed(2, 220);
         painted({0, 1, 2});
 
+        // Failed substitution resets order in both layout and painting.
+        ui_set_style_property(engine, children[2], "order", "var(--rank)");
+        ui_set_style_property(engine, row, "--rank", "-1");
+        placed(2, 0);
+        painted({2, 0, 1});
+        ui_remove_style_property(engine, row, "--rank");
+        placed(2, 220);
+        painted({0, 1, 2});
+
         // Shrink-to-fit flex containers measure their items' cyclic inline percentages as auto,
         // zero or none, then resolve them against the measured width.
         ui_remove(engine, row);

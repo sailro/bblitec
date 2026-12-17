@@ -2,7 +2,7 @@ Retained paint and overflow metadata, CSS stylesheet parsing, selectors and casc
 invalidation, placeholder matching, quoted/nested declarations, !important in stylesheets
 and inline styles, CSS-wide keyword resolution (including revert to the
 user-agent origin), style-attribute replacement/removal, var() substitution
-filtering, generated-box ownership, inline transition triggers, inherited
+filtering, defaulting and invalidation on failed substitution, generated-box ownership, inline transition triggers, inherited
 visibility and CSS zoom propagation, and intrinsic widths, computed paint change detection and manual container-type and order lookup.
 
 diff --git a/Include/RmlUi/Core/StyleSheet.h b/Include/RmlUi/Core/StyleSheet.h
@@ -181,7 +181,7 @@ index 112b6dd..d02435a 100644
  
  struct ElementMetaPool {
 diff --git a/Source/Core/ElementStyle.cpp b/Source/Core/ElementStyle.cpp
-index 412f9ba..052a4a0 100644
+index 412f9ba..2f4146d 100644
 --- a/Source/Core/ElementStyle.cpp
 +++ b/Source/Core/ElementStyle.cpp
 @@ -5,6 +5,7 @@
@@ -257,7 +257,7 @@ index 412f9ba..052a4a0 100644
  }
  
  const Property* ElementStyle::GetLocalShorthand(ShorthandId id, const PropertyDictionary& inline_properties, const ElementDefinition* definition)
-@@ -87,45 +97,59 @@ const Property* ElementStyle::GetLocalShorthand(ShorthandId id, const PropertyDi
+@@ -87,45 +97,64 @@ const Property* ElementStyle::GetLocalShorthand(ShorthandId id, const PropertyDi
  ElementStyle::PropertyElementPair ElementStyle::GetSpecifiedProperty(const PropertySources& sources, PropertyId id)
  {
  	const Property* local_property = GetLocalProperty(id, sources.inline_properties, sources.definition);
@@ -265,6 +265,11 @@ index 412f9ba..052a4a0 100644
 +	if (local_property && local_property->unit != Unit::CSS_WIDE_KEYWORD)
  		return {local_property, sources.element};
  
++	return GetDefaultDeclaration(sources.element, id, local_property != nullptr);
++}
++
++ElementStyle::PropertyElementPair ElementStyle::GetDefaultDeclaration(Element* element, PropertyId id, bool explicit_inherit)
++{
  	const PropertyDefinition* property_definition = StyleSheetSpecification::GetProperty(id);
  	if (!property_definition)
  		return {};
@@ -283,8 +288,8 @@ index 412f9ba..052a4a0 100644
 -		}
 -	}
 +	// An inherited property takes the nearest ancestor's declaration; inherit takes the parent's for any property.
-+	if (property_definition->IsInherited() || local_property)
-+		return GetParentDeclaration(sources.element, id, property_definition->IsInherited());
++	if (property_definition->IsInherited() || explicit_inherit)
++		return GetParentDeclaration(element, id, property_definition->IsInherited());
  
  	// No property available! Return the default value.
  	return {property_definition->GetDefaultValue(), nullptr};
@@ -338,7 +343,7 @@ index 412f9ba..052a4a0 100644
  
  		parent = parent->GetParentNode();
  	}
-@@ -212,6 +236,7 @@ ElementStyle::SubstitutionResult ElementStyle::SubstituteVariableOnce(const Prop
+@@ -212,6 +241,7 @@ ElementStyle::SubstitutionResult ElementStyle::SubstituteVariableOnce(const Prop
  
  	if (!valid_property)
  	{
@@ -346,7 +351,7 @@ index 412f9ba..052a4a0 100644
  		Log::Message(Log::LT_ERROR, "Invalid substitution, variable '%s' not defined. In element: %s", var_name.c_str(),
  			sources.element->GetAddress().c_str());
  		return SubstitutionResult::Error;
-@@ -297,6 +322,7 @@ const Property* ElementStyle::ResolveVariables(const PropertySources& sources, c
+@@ -297,6 +327,7 @@ const Property* ElementStyle::ResolveVariables(const PropertySources& sources, c
  	SmallUnorderedSet<String> cycle_chain;
  	if (!SubstituteVariables(sources, property->Get<String>(), variable_dependencies, cycle_chain, substitution_result))
  		return nullptr;
@@ -354,7 +359,7 @@ index 412f9ba..052a4a0 100644
  
  	const PropertyDefinition* property_definition = StyleSheetSpecification::GetProperty(id);
  	if (!property_definition)
-@@ -333,7 +359,7 @@ const Property* ElementStyle::ResolveVariablesWithShorthandExpansion(const Prope
+@@ -333,7 +364,7 @@ const Property* ElementStyle::ResolveVariablesWithShorthandExpansion(const Prope
  }
  
  void ElementStyle::ExpandVarShorthands(PropertyDictionary& out_substituted_shorthands, const PropertySources& sources,
@@ -363,7 +368,7 @@ index 412f9ba..052a4a0 100644
  {
  	out_substituted_shorthands.Clear();
  	SmallUnorderedSet<String> variable_dependencies;
-@@ -351,8 +377,16 @@ void ElementStyle::ExpandVarShorthands(PropertyDictionary& out_substituted_short
+@@ -351,8 +382,16 @@ void ElementStyle::ExpandVarShorthands(PropertyDictionary& out_substituted_short
  			cycle_chain.clear();
  
  			String substitution_result;
@@ -381,7 +386,7 @@ index 412f9ba..052a4a0 100644
  
  			if (!StyleSheetSpecification::GetPropertySpecification().ParseShorthandDeclaration(out_substituted_shorthands, shorthand_id,
  					substitution_result))
-@@ -385,16 +419,19 @@ void ElementStyle::TransitionPropertyChanges(const PropertySources& sources, Pro
+@@ -385,16 +424,19 @@ void ElementStyle::TransitionPropertyChanges(const PropertySources& sources, Pro
  	if (!sources.definition || !new_definition || changed_properties.Empty())
  		return;
  
@@ -411,7 +416,7 @@ index 412f9ba..052a4a0 100644
  
  	SmallUnorderedSet<String> variable_dependencies;
  
-@@ -403,8 +440,6 @@ void ElementStyle::TransitionPropertyChanges(const PropertySources& sources, Pro
+@@ -403,8 +445,6 @@ void ElementStyle::TransitionPropertyChanges(const PropertySources& sources, Pro
  	std::optional<PropertyDictionary> substituted_shorthands_old;
  	std::optional<PropertyDictionary> substituted_shorthands_new;
  
@@ -420,7 +425,7 @@ index 412f9ba..052a4a0 100644
  	auto add_transition = [&](const Transition& transition) {
  		const Property* start_value = GetSpecifiedProperty(sources, transition.id).property;
  		start_value = ResolveVariablesWithShorthandExpansion(sources, transition.id, start_value, substituted_shorthands_old, variable_dependencies,
-@@ -421,28 +456,107 @@ void ElementStyle::TransitionPropertyChanges(const PropertySources& sources, Pro
+@@ -421,28 +461,107 @@ void ElementStyle::TransitionPropertyChanges(const PropertySources& sources, Pro
  		return transition_added;
  	};
  
@@ -544,7 +549,7 @@ index 412f9ba..052a4a0 100644
  	}
  }
  
-@@ -493,7 +607,11 @@ void ElementStyle::UpdateDefinition()
+@@ -493,7 +612,11 @@ void ElementStyle::UpdateDefinition()
  			{
  				const Property* p0 = definition->GetProperty(id);
  				const Property* p1 = new_definition->GetProperty(id);
@@ -557,7 +562,7 @@ index 412f9ba..052a4a0 100644
  					changed_properties.Erase(id);
  			}
  
-@@ -502,6 +620,7 @@ void ElementStyle::UpdateDefinition()
+@@ -502,6 +625,7 @@ void ElementStyle::UpdateDefinition()
  		}
  
  		definition = new_definition;
@@ -565,7 +570,7 @@ index 412f9ba..052a4a0 100644
  
  		DirtyProperties(changed_properties);
  		dirty_variables.insert(std::make_move_iterator(changed_variables.begin()), std::make_move_iterator(changed_variables.end()));
-@@ -611,7 +730,13 @@ bool ElementStyle::SetProperty(PropertyId id, const Property& property)
+@@ -611,7 +735,13 @@ bool ElementStyle::SetProperty(PropertyId id, const Property& property)
  	if (!new_property.definition)
  		return false;
  
@@ -579,7 +584,7 @@ index 412f9ba..052a4a0 100644
  	DirtyProperty(id);
  
  	return true;
-@@ -619,13 +744,19 @@ bool ElementStyle::SetProperty(PropertyId id, const Property& property)
+@@ -619,13 +749,19 @@ bool ElementStyle::SetProperty(PropertyId id, const Property& property)
  
  void ElementStyle::SetCustomProperty(const String& name, const Property& property)
  {
@@ -599,7 +604,7 @@ index 412f9ba..052a4a0 100644
  	dirty_var_shorthands.insert(id);
  }
  
-@@ -635,19 +766,28 @@ void ElementStyle::RemoveProperty(PropertyId id)
+@@ -635,29 +771,45 @@ void ElementStyle::RemoveProperty(PropertyId id)
  	inline_properties.RemoveProperty(id);
  
  	if (inline_properties.GetNumProperties() != size_before)
@@ -628,7 +633,30 @@ index 412f9ba..052a4a0 100644
  }
  
  const Property* ElementStyle::GetProperty(PropertyId id) const
-@@ -679,7 +819,14 @@ const Property* ElementStyle::GetCustomProperty(const String& name) const
+ {
+-	const PropertyElementPair result = GetSpecifiedProperty(GetPropertySources(), id);
+-	if (!result.element)
+-		return result.property;
+-
+-	SmallUnorderedSet<String> variable_dependencies;
+-	return result.element->GetStyle()->ResolveVariables(id, result.property, variable_dependencies, element_style_data->returned_property_storage);
++	auto result = GetSpecifiedProperty(GetPropertySources(), id);
++	while (result.element)
++	{
++		SmallUnorderedSet<String> variable_dependencies;
++		if (const Property* value = result.element->GetStyle()->ResolveVariables(id, result.property, variable_dependencies,
++				element_style_data->returned_property_storage))
++			return value;
++
++		// Invalid at computed-value time behaves like unset, not an earlier
++		// declaration. Continue from the declaring element for inherited values.
++		result = GetDefaultDeclaration(result.element, id, false);
++	}
++	return result.property;
+ }
+ 
+ const Property* ElementStyle::GetCustomProperty(const String& name) const
+@@ -679,7 +831,14 @@ const Property* ElementStyle::GetCustomProperty(const String& name) const
  
  const Property* ElementStyle::GetLocalProperty(PropertyId id) const
  {
@@ -644,7 +672,7 @@ index 412f9ba..052a4a0 100644
  }
  
  const Property* ElementStyle::GetLocalPropertyWithResolvedVariables(PropertyId id) const
-@@ -689,7 +836,23 @@ const Property* ElementStyle::GetLocalPropertyWithResolvedVariables(PropertyId i
+@@ -689,7 +848,23 @@ const Property* ElementStyle::GetLocalPropertyWithResolvedVariables(PropertyId i
  		return nullptr;
  
  	SmallUnorderedSet<String> variable_dependencies;
@@ -669,7 +697,7 @@ index 412f9ba..052a4a0 100644
  }
  
  const Property* ElementStyle::GetLocalCustomProperty(const String& name) const
-@@ -714,25 +877,24 @@ static float ComputeLength(NumericValue value, Element* element)
+@@ -714,25 +889,24 @@ static float ComputeLength(NumericValue value, Element* element)
  	float dp_ratio = 1.0f;
  	Vector2f vp_dimensions(1.0f);
  
@@ -701,7 +729,7 @@ index 412f9ba..052a4a0 100644
  		break;
  	default: break;
  	}
-@@ -803,7 +965,24 @@ float ElementStyle::ResolveRelativeLength(NumericValue value, RelativeTarget rel
+@@ -803,7 +977,24 @@ float ElementStyle::ResolveRelativeLength(NumericValue value, RelativeTarget rel
  
  void ElementStyle::DirtyInheritedProperties()
  {
@@ -727,7 +755,7 @@ index 412f9ba..052a4a0 100644
  }
  
  void ElementStyle::DirtyPropertiesWithUnits(Units units)
-@@ -813,8 +992,10 @@ void ElementStyle::DirtyPropertiesWithUnits(Units units)
+@@ -813,8 +1004,10 @@ void ElementStyle::DirtyPropertiesWithUnits(Units units)
  	{
  		auto name_property_pair = *it;
  		PropertyId id = name_property_pair.first;
@@ -740,7 +768,7 @@ index 412f9ba..052a4a0 100644
  			DirtyProperty(id);
  	}
  }
-@@ -838,10 +1019,59 @@ const Property* ElementStyle::ResolveKeyFrameProperty(PropertyId id, const Prope
+@@ -838,10 +1031,59 @@ const Property* ElementStyle::ResolveKeyFrameProperty(PropertyId id, const Prope
  	std::optional<PropertyDictionary>& block_substituted_shorthands, SmallUnorderedSet<String>& variable_dependencies, Property& property_storage)
  {
  	variable_dependencies.clear();
@@ -800,7 +828,7 @@ index 412f9ba..052a4a0 100644
  PlainPropertiesIterator ElementStyle::Iterate() const
  {
  	return PlainPropertiesIterator{
-@@ -870,6 +1100,22 @@ void ElementStyle::DirtyProperty(PropertyId id)
+@@ -870,6 +1112,22 @@ void ElementStyle::DirtyProperty(PropertyId id)
  	dirty_properties.Insert(id);
  }
  
@@ -823,7 +851,7 @@ index 412f9ba..052a4a0 100644
  PropertyIdSet ElementStyle::ComputeValues(Style::ComputedValues& values, const Style::ComputedValues* parent_values,
  	const Style::ComputedValues* document_values, bool values_are_default_initialized, float dp_ratio, Vector2f vp_dimensions)
  {
-@@ -878,11 +1124,59 @@ PropertyIdSet ElementStyle::ComputeValues(Style::ComputedValues& values, const S
+@@ -878,11 +1136,59 @@ PropertyIdSet ElementStyle::ComputeValues(Style::ComputedValues& values, const S
  
  	RMLUI_ZoneScopedC(0xFF7F50);
  
@@ -884,7 +912,7 @@ index 412f9ba..052a4a0 100644
  	}
  
  	// Generally, this is how it works:
-@@ -892,7 +1186,17 @@ PropertyIdSet ElementStyle::ComputeValues(Style::ComputedValues& values, const S
+@@ -892,7 +1198,17 @@ PropertyIdSet ElementStyle::ComputeValues(Style::ComputedValues& values, const S
  	//   4. Dirty properties in children that are inherited
  
  	Property property_storage;
@@ -902,7 +930,7 @@ index 412f9ba..052a4a0 100644
  	const Style::LineHeight line_height_before = values.line_height();
  
  	// The next flag is just a small optimization, if the element was just created we don't need to copy all the default values.
-@@ -909,22 +1213,72 @@ PropertyIdSet ElementStyle::ComputeValues(Style::ComputedValues& values, const S
+@@ -909,22 +1225,72 @@ PropertyIdSet ElementStyle::ComputeValues(Style::ComputedValues& values, const S
  		values.CopyInherited(*parent_values);
  	else if (!values_are_default_initialized)
  		values.CopyInherited(DefaultComputedValues());
@@ -977,7 +1005,7 @@ index 412f9ba..052a4a0 100644
  
  		if (font_size_before != values.font_size())
  		{
-@@ -938,25 +1292,29 @@ PropertyIdSet ElementStyle::ComputeValues(Style::ComputedValues& values, const S
+@@ -938,25 +1304,29 @@ PropertyIdSet ElementStyle::ComputeValues(Style::ComputedValues& values, const S
  	}
  
  	const float font_size = values.font_size();
@@ -1011,7 +1039,7 @@ index 412f9ba..052a4a0 100644
  			else
  				values.line_height(parent_values->line_height());
  		}
-@@ -971,12 +1329,47 @@ PropertyIdSet ElementStyle::ComputeValues(Style::ComputedValues& values, const S
+@@ -971,25 +1341,108 @@ PropertyIdSet ElementStyle::ComputeValues(Style::ComputedValues& values, const S
  
  	bool dirty_font_face_handle = false;
  
@@ -1024,10 +1052,12 @@ index 412f9ba..052a4a0 100644
  		auto id_property_pair = *it;
  		const PropertyId id = id_property_pair.first;
 -		const Property* property = ResolveVariables(id, &id_property_pair.second, variable_dependencies, property_storage);
+-		if (!property)
 +		const Property* property = &id_property_pair.second;
 +		// A local CSS-wide keyword is inherit or the declaration the cascade gives in its place, if any.
 +		if (property->unit == Unit::CSS_WIDE_KEYWORD && !(property = declared(id)))
-+			continue;
+ 			continue;
+-
 +		// A property that does not inherit takes its parent's computed value for inherit: the declaration giving the
 +		// parent its value, computed in the declaring element's context, or the value itself for one that reads the
 +		// element's other properties.
@@ -1057,10 +1087,16 @@ index 412f9ba..052a4a0 100644
 +		else
 +			property = ResolveVariables(id, property, variable_dependencies, property_storage);
 +		record_observed(variable_dependencies);
- 		if (!property)
- 			continue;
++		// An invalid substitution can remove a previously computed value.
++		// Notify layout and selector dependents even when there is no replacement.
+ 		for (const String& variable_name : variable_dependencies)
+ 		{
+ 			if (dirty_variables.count(variable_name) != 0)
+ 				dirty_properties.Insert(id);
+ 		}
++		if (!property)
++			continue;
  
-@@ -989,7 +1382,54 @@ PropertyIdSet ElementStyle::ComputeValues(Style::ComputedValues& values, const S
  		if (dirty_em_properties && property->unit == Unit::EM)
  			dirty_properties.Insert(id);
  
@@ -1116,7 +1152,7 @@ index 412f9ba..052a4a0 100644
  	}
  
  	// The font-face handle is nulled when local font properties are set. In that case we need to retrieve a new handle.
-@@ -997,7 +1437,40 @@ PropertyIdSet ElementStyle::ComputeValues(Style::ComputedValues& values, const S
+@@ -997,7 +1450,40 @@ PropertyIdSet ElementStyle::ComputeValues(Style::ComputedValues& values, const S
  	{
  		RMLUI_ZoneScopedN("FontFaceHandle");
  		values.font_face_handle(
@@ -1158,7 +1194,7 @@ index 412f9ba..052a4a0 100644
  	}
  
  	// Next, pass inheritable dirty properties onto our children
-@@ -1008,15 +1481,45 @@ PropertyIdSet ElementStyle::ComputeValues(Style::ComputedValues& values, const S
+@@ -1008,17 +1494,47 @@ PropertyIdSet ElementStyle::ComputeValues(Style::ComputedValues& values, const S
  	if (dirty_properties.Contains(PropertyId::TextOverflow))
  		dirty_inherited_properties.Insert(PropertyId::TextOverflow);
  
@@ -1181,9 +1217,9 @@ index 412f9ba..052a4a0 100644
 +			if (dirty_inherit_declarations)
 +				child_style->dirty_properties |= dirty_properties & child_style->inherit_declarations;
 +			child_style->dirty_variables.insert(dirty_variables.begin(), dirty_variables.end());
-+		}
-+	}
-+
+ 		}
+ 	}
+ 
 +	// A new stylesheet can resolve its variables to exactly the same computed
 +	// values. After inheritance, notify the renderer only of actual differences.
 +	if (!values_are_default_initialized)
@@ -1200,16 +1236,18 @@ index 412f9ba..052a4a0 100644
 +			if (style_before == values.font_style()) dirty_properties.Erase(PropertyId::FontStyle);
 +			if (kerning_before == values.font_kerning()) dirty_properties.Erase(PropertyId::FontKerning);
 +			if (font_size_before == values.font_size()) dirty_properties.Erase(PropertyId::FontSize);
- 		}
++		}
 +		if (zoom_before == values.zoom()) dirty_properties.Erase(PropertyId::Zoom);
 +		const auto line = values.line_height();
 +		if (line.value == line_height_before.value && line.inherit_type == line_height_before.inherit_type &&
 +			line.inherit_value == line_height_before.inherit_value)
 +			dirty_properties.Erase(PropertyId::LineHeight);
- 	}
- 
++	}
++
  	PropertyIdSet result(std::move(dirty_properties));
-@@ -1052,6 +1555,13 @@ void ElementStyle::ComputeValue(Style::ComputedValues& values, float dp_ratio, V
+ 	dirty_properties.Clear();
+ 	dirty_variables.clear();
+@@ -1052,6 +1568,13 @@ void ElementStyle::ComputeValue(Style::ComputedValues& values, float dp_ratio, V
  {
  	using namespace Style;
  
@@ -1223,7 +1261,7 @@ index 412f9ba..052a4a0 100644
  	// clang-format off
  	switch (id)
  	{
-@@ -1096,6 +1606,19 @@ void ElementStyle::ComputeValue(Style::ComputedValues& values, float dp_ratio, V
+@@ -1096,6 +1619,19 @@ void ElementStyle::ComputeValue(Style::ComputedValues& values, float dp_ratio, V
  		values.border_left_width(ComputeBorderWidth(ComputeLength(p->GetNumericValue(), font_size, document_font_size, dp_ratio, vp_dimensions)));
  		break;
  
@@ -1243,7 +1281,7 @@ index 412f9ba..052a4a0 100644
  	case PropertyId::BorderTopColor:
  		values.border_top_color(p->Get<Colourb>());
  		break;
-@@ -1110,21 +1633,31 @@ void ElementStyle::ComputeValue(Style::ComputedValues& values, float dp_ratio, V
+@@ -1110,21 +1646,31 @@ void ElementStyle::ComputeValue(Style::ComputedValues& values, float dp_ratio, V
  		break;
  
  	case PropertyId::BorderTopLeftRadius:
@@ -1281,7 +1319,7 @@ index 412f9ba..052a4a0 100644
  	case PropertyId::Position:
  		values.position((Position)p->Get<int>());
  		break;
-@@ -1157,6 +1690,7 @@ void ElementStyle::ComputeValue(Style::ComputedValues& values, float dp_ratio, V
+@@ -1157,6 +1703,7 @@ void ElementStyle::ComputeValue(Style::ComputedValues& values, float dp_ratio, V
  		break;
  
  	case PropertyId::Width:
@@ -1289,7 +1327,7 @@ index 412f9ba..052a4a0 100644
  		values.width(ComputeLengthPercentageAuto(p, font_size, document_font_size, dp_ratio, vp_dimensions));
  		break;
  	case PropertyId::MinWidth:
-@@ -1208,9 +1742,13 @@ void ElementStyle::ComputeValue(Style::ComputedValues& values, float dp_ratio, V
+@@ -1208,9 +1755,13 @@ void ElementStyle::ComputeValue(Style::ComputedValues& values, float dp_ratio, V
  	case PropertyId::ImageColor:
  		values.image_color(p->Get<Colourb>());
  		break;
@@ -1304,7 +1342,7 @@ index 412f9ba..052a4a0 100644
  
  	case PropertyId::FontFamily:
  		// Fetched from element's properties.
-@@ -1249,6 +1787,8 @@ void ElementStyle::ComputeValue(Style::ComputedValues& values, float dp_ratio, V
+@@ -1249,6 +1800,8 @@ void ElementStyle::ComputeValue(Style::ComputedValues& values, float dp_ratio, V
  	case PropertyId::WhiteSpace:
  		values.white_space((WhiteSpace)p->Get<int>());
  		break;
@@ -1313,7 +1351,7 @@ index 412f9ba..052a4a0 100644
  	case PropertyId::WordBreak:
  		values.word_break((WordBreak)p->Get<int>());
  		break;
-@@ -1272,8 +1812,13 @@ void ElementStyle::ComputeValue(Style::ComputedValues& values, float dp_ratio, V
+@@ -1272,8 +1825,13 @@ void ElementStyle::ComputeValue(Style::ComputedValues& values, float dp_ratio, V
  	case PropertyId::ScrollbarMargin:
  		values.scrollbar_margin(ComputeLength(p->GetNumericValue(), font_size, document_font_size, dp_ratio, vp_dimensions));
  		break;
@@ -1329,7 +1367,7 @@ index 412f9ba..052a4a0 100644
  		break;
  	case PropertyId::PointerEvents:
  		values.pointer_events((PointerEvents)p->Get<int>());
-@@ -1337,6 +1882,10 @@ void ElementStyle::ComputeValue(Style::ComputedValues& values, float dp_ratio, V
+@@ -1337,6 +1895,10 @@ void ElementStyle::ComputeValue(Style::ComputedValues& values, float dp_ratio, V
  	case PropertyId::Cursor:
  	case PropertyId::Transition:
  	case PropertyId::Animation:
@@ -1340,7 +1378,7 @@ index 412f9ba..052a4a0 100644
  	case PropertyId::AlignContent:
  	case PropertyId::AlignItems:
  	case PropertyId::AlignSelf:
-@@ -1345,6 +1894,21 @@ void ElementStyle::ComputeValue(Style::ComputedValues& values, float dp_ratio, V
+@@ -1345,6 +1907,21 @@ void ElementStyle::ComputeValue(Style::ComputedValues& values, float dp_ratio, V
  	case PropertyId::FlexShrink:
  	case PropertyId::FlexWrap:
  	case PropertyId::JustifyContent:
@@ -1362,7 +1400,7 @@ index 412f9ba..052a4a0 100644
  		break;
  	// Navigation properties. Must be manually retrieved with 'GetProperty()'.
  	case PropertyId::NavUp:
-@@ -1355,6 +1919,28 @@ void ElementStyle::ComputeValue(Style::ComputedValues& values, float dp_ratio, V
+@@ -1355,6 +1932,28 @@ void ElementStyle::ComputeValue(Style::ComputedValues& values, float dp_ratio, V
  	// Unhandled properties. Must be manually retrieved with 'GetProperty()'.
  	case PropertyId::FillImage:
  	case PropertyId::CaretColor:
@@ -1392,7 +1430,7 @@ index 412f9ba..052a4a0 100644
  	// Invalid properties
  	case PropertyId::Invalid:
 diff --git a/Source/Core/ElementStyle.h b/Source/Core/ElementStyle.h
-index 7c6429f..636a441 100644
+index 7c6429f..9f7087a 100644
 --- a/Source/Core/ElementStyle.h
 +++ b/Source/Core/ElementStyle.h
 @@ -65,6 +65,9 @@ public:
@@ -1432,8 +1470,11 @@ index 7c6429f..636a441 100644
  
  	void ComputeValue(Style::ComputedValues& values, float dp_ratio, Vector2f vp_dimensions, float font_size, float document_font_size,
  		bool& dirty_font_face_handle, PropertyId id, const Property* p);
-@@ -198,6 +212,8 @@ private:
+@@ -196,8 +210,11 @@ private:
+ 
+ 	// Specified property: The property value before being computed. Includes the cascade, excludes variable substitution.
  	static PropertyElementPair GetSpecifiedProperty(const PropertySources& sources, PropertyId id);
++	static PropertyElementPair GetDefaultDeclaration(Element* element, PropertyId id, bool explicit_inherit);
  	static PropertyElementPair GetSpecifiedCustomProperty(const PropertySources& sources, const String& name);
  	static PropertyElementPair GetSpecifiedShorthand(const PropertySources& sources, ShorthandId id);
 +	// The declaration giving the parent of `element` its value of `id`, an ancestor's for an inherited property.
@@ -1441,7 +1482,7 @@ index 7c6429f..636a441 100644
  
  	enum class SubstitutionResult { Substituted, NoVariablesFound, Error };
  	static SubstitutionResult SubstituteVariableOnce(const PropertySources& sources, const String& value,
-@@ -211,9 +227,16 @@ private:
+@@ -211,9 +228,16 @@ private:
  		std::optional<PropertyDictionary>& substituted_shorthands, SmallUnorderedSet<String>& variable_dependencies, Property& property_storage);
  
  	static void ExpandVarShorthands(PropertyDictionary& out_substituted_shorthands, const PropertySources& sources,
@@ -1459,7 +1500,7 @@ index 7c6429f..636a441 100644
  
  	// Element these properties belong to
  	Element* element;
-@@ -231,8 +254,17 @@ private:
+@@ -231,8 +255,17 @@ private:
  	PropertyDictionary expanded_shorthands;
  
  	PropertyIdSet dirty_properties;

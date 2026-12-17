@@ -149,10 +149,43 @@ int main() try {
                "container type reset exposes the outer container");
         expect(static_cast<float>(ui_get_client_rect(engine, grandchild).width), 80,
                "synchronous DOM measurement sees the settled query result");
+        for (const auto* value : {"inherit", "initial", "unset", "revert", "var(--missing)",
+                                  "var(--kind, inline-size)"}) {
+            ui_set_style_property(engine, inner, "container-type", value);
+            update();
+            const auto token = std::string_view(value);
+            const bool contained = token == "inherit" || token == "var(--kind, inline-size)";
+            expect(raw(grandchild)->GetClientWidth(), contained ? 40 : 80, value);
+        }
+        ui_set_style_property(engine, inner, "container-type", "var(--kind)");
+        ui_set_style_property(engine, inner, "--kind", "inline-size");
+        update();
+        expect(raw(grandchild)->GetClientWidth(), 40, "a local variable establishes containment");
+        ui_remove_style_property(engine, inner, "--kind");
+        update();
+        expect(raw(grandchild)->GetClientWidth(), 80,
+               "a removed variable restores the initial type");
         ui_set_style_property(engine, inner, "container-type", "inline-size");
         update();
         expect(raw(grandchild)->GetClientWidth(), 40,
                "container type restoration selects the nearest ancestor");
+        // Unresolved inherited declarations continue at the declaring element's parent.
+        ui_set_style_property(engine, outer, "color", "#123456");
+        ui_set_style_property(engine, inner, "color", "var(--missing)");
+        ui_set_style_property(engine, grandchild, "color", "var(--missing)");
+        update();
+        const auto* inherited = raw(grandchild)->GetProperty(Rml::PropertyId::Color);
+        check(inherited && inherited->Get<Rml::Colourb>() == Rml::Colourb(18, 52, 86),
+              "unresolved inherited declarations use the nearest valid ancestor");
+        ui_set_style_property(engine, inner, "width", "var(--width)");
+        ui_set_style_property(engine, inner, "--width", "380px");
+        update();
+        expect(raw(inner)->GetClientWidth(), 380, "custom property sets the container width");
+        ui_remove_style_property(engine, inner, "--width");
+        update();
+        expect(raw(inner)->GetClientWidth(), 320, "invalid substitution restores auto width");
+        expect(raw(grandchild)->GetClientWidth(), 80, "lost width changes the query match");
+        ui_set_style_property(engine, inner, "width", "380px");
         ui_set_style_property(engine, inner, "display", "inline");
         update();
         expect(raw(grandchild)->GetClientWidth(), 80,
