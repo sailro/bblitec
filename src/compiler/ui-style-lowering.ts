@@ -1147,7 +1147,8 @@ export class UiStyleLowering {
     }
 
     private lowerUiTextShadow(value: string): string | undefined {
-        // `none` removes an inherited shadow, as RmlUi's empty effect list does.
+        const keyword = cssWideKeyword(value);
+        if (keyword !== undefined) return keyword;
         if (value.trim().toLowerCase() === "none") return "none";
         const shadows = splitUiSelectorList(value);
 

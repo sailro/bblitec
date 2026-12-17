@@ -63,6 +63,8 @@ inline constexpr std::string_view ui_user_agent_css =
     // :where keeps the attribute test from outranking an author class.
     "a:where([href]){color:#0000ee;text-decoration:underline;cursor:pointer;}\n"
     "a:where([href]):where(:bbl-dark-scheme){color:#9e9eff;}\n"
+    // Controls reset inherited text shadows unless the author opts back in.
+    "button,input,select,textarea{font-effect:none;}\n"
     // Chromium's form-control font (docs/ui.md): the generic sans face two
     // points under the 16px default, resetting line-height to normal so the
     // face's integer line spacing applies instead of the document root's policy.

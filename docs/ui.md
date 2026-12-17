@@ -90,6 +90,7 @@ before implementing: a source refusal does not mean RmlUi lacks the feature.
 - DirectWrite on Windows; FreeType with CoreText (macOS/iOS), Fontconfig (Linux), or Android discovery. DirectWrite applies contrast separately to foreground and hard-shadow colors. RmlUi filters use the original glyph mask.
 - Color glyphs: CoreText on iOS, Android's text renderer. Android bundles Noto Sans Symbols 2.
 - On Windows, missing glyph clusters try the next available DirectWrite face in CSS family order before the platform fallback.
+- `button`, `input`, `select` and `textarea` reset `text-shadow` to `none` by default. Author rules can restore inheritance.
 - Uniform, axis-aligned reductions rasterize text at device size. Text shadows snap to each line’s baseline independently and retain fractional blur lengths. A `will-change: transform` layer scales the original glyphs. Layout uses the unscaled advances.
 - Sizes stay fractional (FreeType quantizes to 1/64 px); sizes > 16384 px refuse.
 - Font selection, kerning, line-height rounding, and rasterization can differ from Chromium.

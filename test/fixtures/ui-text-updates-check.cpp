@@ -293,6 +293,43 @@ int main() {
             assert(runtime.projected_elements.at(label.value).text_wrapped);
         }
     }
+    {
+        Engine engine;
+        const auto parent = ui_create_element(engine, "div");
+        ui_set_attribute(engine, parent, "style", "font-effect:shadow(0px 2px black);");
+        ui_append_to_root(engine, parent);
+        const auto child = [&](const char* tag, UiElementHandle owner) {
+            const auto handle = ui_create_element(engine, tag);
+            ui_append_child(engine, owner, handle);
+            return handle;
+        };
+        const auto label = child("label", parent);
+        const auto button = child("button", parent);
+        const auto caption = child("span", button);
+        ui_set_text(engine, caption, "Apply");
+        const auto input = child("input", parent);
+        const auto select = child("select", parent);
+        const auto area = child("textarea", parent);
+        UiRmlRuntime runtime(engine, window, 640, 480);
+        const auto shadow = [&](UiElementHandle handle) {
+            return runtime.projected_elements.at(handle.value)
+                .element->GetComputedValues()
+                .has_font_effect();
+        };
+        update_ui_rml_runtime(runtime, 640, 480);
+        assert(shadow(parent) && shadow(label));
+        assert(!shadow(button) && !shadow(caption) && !shadow(input) && !shadow(select) &&
+               !shadow(area));
+        for (const auto* value :
+             {"inherit", "initial", "unset", "revert", "shadow(1px 0px red)", "none"}) {
+            ui_set_style_property(engine, button, "font-effect", value);
+            update_ui_rml_runtime(runtime, 640, 480);
+            const auto keyword = std::string_view(value);
+            const bool expected =
+                keyword == "inherit" || keyword == "unset" || keyword.starts_with("shadow(");
+            assert(shadow(button) == expected && shadow(caption) == expected);
+        }
+    }
     check_hidden_hud(window);
     SDL_DestroyWindow(window);
     SDL_Quit();
