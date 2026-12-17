@@ -2,25 +2,10 @@
 #include "../../artifacts/ui-variable-math/program.hpp"
 #undef main
 #include "pal_ui_rml.cpp"
+#include "ui-headless-fixture.hpp"
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
-
-namespace {
-double fixture_time = 1000;
-}
-
-namespace bbl::pal {
-std::string asset_path(std::string_view) {
-    throw std::runtime_error("Unexpected fixture asset read");
-}
-std::string environment_variable(const char*) { return {}; }
-double performance_milliseconds() { return fixture_time; }
-Engine& window_document_engine() {
-    static Engine document;
-    return document;
-}
-} // namespace bbl::pal
-#include "realm-application-fixture.hpp"
 
 int main() try {
     using namespace bbl;
@@ -43,8 +28,10 @@ int main() try {
         auto& engine = pal::window_document_engine();
         check(generated_main() == 0, "program");
         pal::UiRmlRuntime runtime(engine, window, 640, 480);
+        double fixture_time = 1000;
         const auto at = [&](double milliseconds) {
             fixture_time = milliseconds;
+            pal::set_ui_rml_time(runtime, milliseconds);
             pal::update_ui_rml_runtime(runtime, 640, 480);
         };
         const auto element = [&](const char* id) {
@@ -89,6 +76,24 @@ int main() try {
         ui_set_style_property(engine, ui_get_element_by_id(engine, "bar"), "--n", "5");
         at(1100);
         check(width("bar", 50), "a changed custom property recomputes");
+        const auto padding = [&] {
+            return element("inset")->GetBox().GetEdge(Rml::BoxArea::Padding, Rml::BoxEdge::Left);
+        };
+        check(padding() == 7, "a variable sets the padding shorthand");
+        ui_remove_style_property(engine, ui_get_element_by_id(engine, "inset"), "--gap");
+        at(1150);
+        check(padding() == 0, "an unresolved shorthand clears its previous padding");
+        // Substitution hides the viewport units behind both a nested expression
+        // and a shorthand. Neither can retain the previous viewport's pixels.
+        for (int w : {639, 638, 641, 800, 640}) {
+            const int h = w - 160;
+            pal::update_ui_rml_runtime(runtime, w, h);
+            const auto& box = element("viewport")->GetBox();
+            check(width("viewport", std::min(300.f, .4f * w)), "inherited viewport width");
+            check(std::abs(box.GetSize().y - h * .2f) < .1f, "inherited viewport height");
+            check(std::abs(box.GetEdge(Rml::BoxArea::Margin, Rml::BoxEdge::Left) - w * .08f) < .1f,
+                  "viewport margin shorthand");
+        }
         // The native math is the grammar: a unit it cannot resolve refuses once substituted.
         const auto refuses = [&](const char* name, const char* value) {
             const auto probe = ui_create_element(engine, "div");
