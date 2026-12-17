@@ -87,7 +87,7 @@ before implementing: a source refusal does not mean RmlUi lacks the feature.
 
 ## Fonts
 
-- DirectWrite on Windows (text effects via RmlUi kernels); FreeType with CoreText (macOS/iOS), Fontconfig (Linux), or Android discovery.
+- DirectWrite on Windows; FreeType with CoreText (macOS/iOS), Fontconfig (Linux), or Android discovery. DirectWrite applies contrast separately to foreground and hard-shadow colors. RmlUi filters use the original glyph mask.
 - Color glyphs: CoreText on iOS, Android's text renderer. Android bundles Noto Sans Symbols 2.
 - On Windows, missing glyph clusters try the next available DirectWrite face in CSS family order before the platform fallback.
 - Uniform, axis-aligned reductions rasterize text and effects at device size. A `will-change: transform` layer scales the original glyphs. Layout uses the unscaled advances.

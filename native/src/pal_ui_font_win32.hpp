@@ -110,11 +110,16 @@ private:
         ComPtr<IDWriteFontFace> face;
         bool color = false;
     };
-    struct Glyph {
-        Rml::Vector2f origin, dimensions;
-        std::vector<Rml::byte> coverage;
+    struct GlyphTexture {
         std::shared_ptr<Rml::CallbackTextureSource> texture;
         Rml::Vector2f uv0{0, 0}, uv1{1, 1};
+    };
+    struct Glyph {
+        Rml::Vector2f origin, dimensions;
+        // Filters consume the original DirectWrite mask. Apply contrast only
+        // when packing a texture for a particular paint colour.
+        std::vector<Rml::byte> coverage;
+        std::map<unsigned, GlyphTexture> textures;
     };
     using ShapeKey = std::tuple<std::string, std::string, Rml::Style::Direction,
                                 Rml::Style::FontKerning, std::uint32_t>;
@@ -163,7 +168,7 @@ private:
         SourceFace* source = nullptr;
         Rml::FontMetrics metrics{};
         DWRITE_RENDERING_MODE rendering = DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC;
-        std::map<std::tuple<UINT16, int, unsigned>, Glyph> glyphs;
+        std::map<std::pair<UINT16, int>, Glyph> glyphs;
         std::map<Rml::FontEffectsHandle, Rml::FontEffectList> effects;
         std::map<std::pair<Glyph*, std::size_t>, UiFontEffectRaster> effect_rasters;
         ShapeCacheMap shapes;
@@ -333,7 +338,8 @@ private:
     }
     // Pack only the misses of one shaped run. Retained meshes keep their original UVs
     // and each render manager materializes the same immutable pixels on first use.
-    static void pack_glyphs(const std::vector<Glyph*>& pending) {
+    void pack_glyphs(const std::vector<Glyph*>& pending, unsigned bucket) const {
+        const auto& table = coverage_tables[bucket];
         for (std::size_t first = 0; first < pending.size();) {
             std::size_t end = first + 1;
             int width = int(pending[first]->dimensions.x);
@@ -359,13 +365,14 @@ private:
                 // sampling even under fractional positioning and transforms.
                 for (int y = 0; y < std::min(height, size.y + 1); ++y)
                     for (int x = left ? -1 : 0; x < std::min(width - left, size.x + 1); ++x) {
-                        const auto alpha = glyph.coverage[std::min(y, size.y - 1) * size.x +
-                                                          std::clamp(x, 0, size.x - 1)];
+                        const auto alpha = table[glyph.coverage[std::min(y, size.y - 1) * size.x +
+                                                                std::clamp(x, 0, size.x - 1)]];
                         std::fill_n(pixels.data() + 4 * (std::size_t(y) * width + left + x), 4,
                                     alpha);
                     }
-                glyph.uv0 = {float(left) / width, 0};
-                glyph.uv1 = {float(left + size.x) / width, float(size.y) / height};
+                auto& packed = glyph.textures[bucket];
+                packed.uv0 = {float(left) / width, 0};
+                packed.uv1 = {float(left + size.x) / width, float(size.y) / height};
                 left += size.x + 2;
             }
             auto texture = std::make_shared<Rml::CallbackTextureSource>(
@@ -374,13 +381,13 @@ private:
                     return out.GenerateTexture(pixels, {width, height});
                 });
             for (std::size_t i = first; i < end; ++i)
-                pending[i]->texture = texture;
+                pending[i]->textures.at(bucket).texture = texture;
             first = end;
         }
     }
 
-    Glyph& glyph(Face& face, UINT16 index, int quarter, unsigned green) {
-        const auto key = std::tuple{index, quarter, green >> 5};
+    Glyph& glyph(Face& face, UINT16 index, int quarter) {
+        const auto key = std::pair{index, quarter};
         if (auto found = face.glyphs.find(key); found != face.glyphs.end())
             return found->second;
         const CpuTimer timer(cpu_profile, cpu_sample.glyphs, cpu_sample.glyph_ms);
@@ -411,13 +418,10 @@ private:
             check(analysis->CreateAlphaTexture(DWRITE_TEXTURE_CLEARTYPE_3x1, &rect, mask.data(),
                                                static_cast<UINT32>(mask.size())),
                   "glyph coverage");
-            const auto& table = coverage_tables[green >> 5];
             value.coverage.resize(static_cast<std::size_t>(width) * height);
             for (std::size_t p = 0; p < mask.size() / 3; ++p) {
-                const auto alpha =
-                    table[(static_cast<unsigned>(mask[p * 3]) + mask[p * 3 + 1] + mask[p * 3 + 2]) /
-                          3];
-                value.coverage[p] = alpha;
+                value.coverage[p] = static_cast<std::uint8_t>(
+                    (static_cast<unsigned>(mask[p * 3]) + mask[p * 3 + 1] + mask[p * 3 + 2]) / 3);
             }
         }
         return face.glyphs.emplace(key, std::move(value)).first->second;
@@ -848,30 +852,44 @@ public:
         std::map<Glyph*, std::size_t> groups;
         std::vector<Placement> placements;
         placements.reserve(run->glyphs.size());
-        std::vector<Glyph*> pending;
-        const unsigned green =
-            color.alpha ? static_cast<unsigned>(color.green) * 255 / color.alpha : 0;
+        std::vector<Glyph*> distinct;
         for (std::size_t i = 0; i < run->glyphs.size(); ++i) {
             const float x = position.x + run->positions[i].x;
             const int packed = static_cast<int>(std::floor(x * 4 + .5f)),
                       whole = static_cast<int>(std::floor(packed / 4.f)),
                       quarter = packed - whole * 4;
-            auto& raster = glyph(face, run->glyphs[i], quarter, green);
+            auto& raster = glyph(face, run->glyphs[i], quarter);
             if (raster.coverage.empty())
                 continue;
             const auto [group, first] = groups.try_emplace(&raster, groups.size());
-            if (first && !raster.texture)
-                pending.push_back(&raster);
+            if (first)
+                distinct.push_back(&raster);
             const auto origin = Rml::Vector2f(static_cast<float>(whole),
                                               std::round(position.y + run->positions[i].y)) +
                                 raster.origin;
             placements.push_back({&raster, origin, group->second});
         }
-        pack_glyphs(pending);
+        const unsigned green =
+            color.alpha ? static_cast<unsigned>(color.green) * 255 / color.alpha : 0;
+        const unsigned foreground = green >> 5;
+        std::vector<Glyph*> pending;
+        const auto prepare = [&](unsigned bucket) {
+            pending.clear();
+            for (auto* glyph : distinct)
+                if (!glyph->textures.contains(bucket))
+                    pending.push_back(glyph);
+            pack_glyphs(pending, bucket);
+        };
+        prepare(foreground);
         const auto draw_layer = [&](const Rml::FontEffect* effect) {
+            const unsigned bucket =
+                effect && !effect->HasUniqueTexture() ? effect->GetColour().green >> 5 : foreground;
+            if (bucket != foreground)
+                prepare(bucket);
             const auto start = meshes.size();
             for (const auto& [glyph_ptr, origin, group] : placements) {
                 auto& raster = *glyph_ptr;
+                const auto& packed = raster.textures.at(bucket);
                 if (effect) {
                     const auto key = std::pair{&raster, effect->GetFingerprint()};
                     auto found = face.effect_rasters.find(key);
@@ -886,16 +904,16 @@ public:
                             continue;
                         found = face.effect_rasters.emplace(key, std::move(*value)).first;
                     }
-                    ui_font_effect_mesh(manager, found->second, *raster.texture, origin, *effect,
-                                        opacity, meshes, raster.uv0, raster.uv1);
+                    ui_font_effect_mesh(manager, found->second, *packed.texture, origin, *effect,
+                                        opacity, meshes, packed.uv0, packed.uv1);
                     continue;
                 }
                 if (start + group == meshes.size()) {
                     meshes.emplace_back();
-                    meshes.back().texture = raster.texture->GetTexture(manager);
+                    meshes.back().texture = packed.texture->GetTexture(manager);
                 }
                 Rml::MeshUtilities::GenerateQuad(meshes[start + group].mesh, origin,
-                                                 raster.dimensions, color, raster.uv0, raster.uv1);
+                                                 raster.dimensions, color, packed.uv0, packed.uv1);
             }
         };
         const auto draw_effects = [&](Rml::FontEffect::Layer layer) {

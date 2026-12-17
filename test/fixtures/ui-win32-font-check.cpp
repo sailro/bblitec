@@ -502,21 +502,34 @@ int main() {
             const auto decorated_width =
                 engine.GenerateString(layout->GetRenderManager(), face, effects, "VZ",
                                       {10.25f, 30.75f}, color, 1, context, decorated);
-            assert(engine.take_cpu_sample().generate_fallback == 0);
+            const auto stats = engine.take_cpu_sample();
+            assert(stats.generate_fallback == 0 && stats.glyphs == 0);
             assert(width == decorated_width && decorated.size() > plain.size());
             assert(plain.size() == 2 && decorated.size() == 4);
             assert(plain[0].texture == plain[1].texture);
+            // A shadow's coverage must not depend on the foreground colour.
+            Rml::TexturedMeshList dark, changed;
+            const auto black = Rml::Colourb{0, 0, 0}.ToPremultiplied();
+            engine.GenerateString(layout->GetRenderManager(), face, 0, "VZ", {10.25f, 30.75f},
+                                  black, 1, context, dark);
+            engine.GenerateString(layout->GetRenderManager(), face, effects, "VZ", {10.25f, 30.75f},
+                                  black, 1, context, changed);
+            assert(engine.take_cpu_sample().glyphs == 0);
+            assert(dark.size() == plain.size() && changed.size() == decorated.size());
             for (std::size_t i = 0; i < plain.size(); ++i) {
                 const auto& shadow = decorated[i];
+                assert(shadow.texture == changed[i].texture);
+                assert(shadow.mesh == changed[i].mesh);
+                assert(shadow.texture != plain[i].texture);
                 if (list->list.front()->HasUniqueTexture()) {
-                    assert(shadow.texture != plain[i].texture);
+                    assert(shadow.texture != dark[i].texture);
                     assert(shadow.mesh.vertices[0].tex_coord == Rml::Vector2f(0, 0));
                     assert(shadow.mesh.vertices[2].tex_coord == Rml::Vector2f(1, 1));
                 } else {
-                    assert(shadow.texture == plain[i].texture);
+                    assert(shadow.texture == dark[i].texture);
                     for (std::size_t j = 0; j < 4; ++j)
                         assert(shadow.mesh.vertices[j].tex_coord ==
-                               plain[i].mesh.vertices[j].tex_coord);
+                               dark[i].mesh.vertices[j].tex_coord);
                 }
             }
             // Applying a shadow must leave the foreground glyphs, shaping,
