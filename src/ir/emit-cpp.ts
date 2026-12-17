@@ -67,6 +67,10 @@ import {
     offscreenCanvasSizeStoreCpp,
 } from "../compiler/canvas.js";
 import {
+    offscreen2DReadCpp,
+    offscreen2DStoreCpp,
+} from "../compiler/canvas-2d.js";
+import {
     jsConcat,
     jsNumberPart,
     jsStringLength,
@@ -8620,22 +8624,10 @@ class ProgramEmitter {
                         cpp: `bbl::ir::offscreen_context(${self})`,
                         held: heldHandle("offscreen-canvas"),
                     };
-                if (name === "fillStyle")
-                    return {
-                        cpp: `bbl::ir::offscreen_state(${self}).drawing.fill_style`,
-                        held: "string",
-                    };
-                if (name === "imageSmoothingEnabled")
-                    return {
-                        cpp: `bbl::ir::offscreen_state(${self}).drawing.image_smoothing_enabled`,
-                        held: "boolean",
-                    };
-                if (name === "imageSmoothingQuality")
-                    return {
-                        cpp: `bbl::ir::offscreen_state(${self}).drawing.image_smoothing_quality`,
-                        held: "string",
-                    };
-                refuse(node, `Offscreen 2D ${name} is not supported.`);
+                return (
+                    offscreen2DReadCpp(self, name) ??
+                    refuse(node, `Offscreen 2D ${name} is not supported.`)
+                );
             } else if (name === "width" || name === "height") {
                 return {
                     cpp:
@@ -8898,14 +8890,11 @@ class ProgramEmitter {
             (name === "width" || name === "height")
         )
             return `${offscreenCanvasSizeStoreCpp(`bbl::ir::offscreen_canvas(${object})`, name, `bbl::ir::to_number(${value})`)};`;
-        if (canvas === "OffscreenCanvasRenderingContext2D") {
-            if (name === "fillStyle")
-                return `bbl::ir::offscreen_state(${object}).drawing.fill_style = bbl::ir::to_string(${value});`;
-            if (name === "imageSmoothingEnabled")
-                return `bbl::ir::offscreen_state(${object}).drawing.image_smoothing_enabled = bbl::ir::truthy(${value});`;
-            if (name === "imageSmoothingQuality")
-                return `bbl::pal::set_canvas_image_smoothing_quality(bbl::ir::offscreen_state(${object}), bbl::ir::to_string(${value}));`;
-        }
+        const stored =
+            canvas === "OffscreenCanvasRenderingContext2D"
+                ? offscreen2DStoreCpp(object, name, value)
+                : undefined;
+        if (stored) return `${stored};`;
         const field = site && this.fieldSlot(site);
         return field
             ? `bbl::ir::set_field(${object}, ${field}, ${stringLiteral(name)}, ${value}${scope.strictness});`

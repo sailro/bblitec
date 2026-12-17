@@ -693,6 +693,20 @@ interface NativeIntrinsicRow {
     readonly bodyHeader?: string;
 }
 
+/** A row factory for one body header: `shared` features precede each row's own. */
+function bodyHeaderRow(bodyHeader: string, shared: readonly Feature[] = []) {
+    return (
+        name: string,
+        spell: Speller,
+        features: readonly Feature[] = [],
+    ): NativeIntrinsicRow => ({
+        name,
+        spell,
+        features: [...shared, ...features],
+        bodyHeader,
+    });
+}
+
 const infinity = "std::numeric_limits<double>::infinity()";
 
 /** The console methods programs call, also as function values: each is erased. */
@@ -2425,10 +2439,7 @@ function uiRows(): [string, Speller][] {
                     spelling.refuse(
                         "drawImage takes (image, dx, dy), (image, dx, dy, dw, dh) or (image, sx, sy, sw, sh, dx, dy, dw, dh).",
                     );
-                if (
-                    spelling.receiverInterface() ===
-                    "OffscreenCanvasRenderingContext2D"
-                ) {
+                if (offscreen2DReceiver(spelling)) {
                     if (
                         intrinsicInterface(spelling.argument(0)) !==
                         "ImageBitmap"
@@ -2456,10 +2467,7 @@ function uiRows(): [string, Speller][] {
             "CanvasImageData.prototype.putImageData",
             (call, spelling) => {
                 const [image, dx, dy] = plainArguments(call, spelling, 3, 3);
-                if (
-                    spelling.receiverInterface() ===
-                    "OffscreenCanvasRenderingContext2D"
-                )
+                if (offscreen2DReceiver(spelling))
                     return {
                         cpp: `bbl::ir::offscreen_put_image_data(${receiver(call, spelling, "value")}, ${spelling.convert(image!, "value")}, ${spelling.number(dx!)}, ${spelling.number(dy!)})`,
                         held: "void",
@@ -2473,10 +2481,7 @@ function uiRows(): [string, Speller][] {
         [
             "CanvasImageData.prototype.getImageData",
             (call, spelling) => {
-                if (
-                    spelling.receiverInterface() ===
-                    "OffscreenCanvasRenderingContext2D"
-                ) {
+                if (offscreen2DReceiver(spelling)) {
                     const coords = plainArguments(call, spelling, 4, 4);
                     return {
                         cpp: `bbl::ir::offscreen_image_data(${receiver(call, spelling, "value")}, ${coords.map((arg) => spelling.number(arg)).join(", ")})`,
@@ -2503,10 +2508,7 @@ function uiRows(): [string, Speller][] {
                     ).map((argument, index) =>
                         spelling.convert(argument, method.parameters[index]!),
                     );
-                    if (
-                        spelling.receiverInterface() ===
-                        "OffscreenCanvasRenderingContext2D"
-                    ) {
+                    if (offscreen2DReceiver(spelling)) {
                         const ctx = receiver(call, spelling, "value");
                         if (name === "fillRect")
                             return {
@@ -5122,6 +5124,13 @@ export function intrinsicInterface(
     return type && !others.length ? libraryName(type) : undefined;
 }
 
+const webFileRow = bodyHeaderRow(IR_WEB_FILES_HEADER, [
+    "platform:web-objects",
+    "browser:file",
+]);
+
+const OFFSCREEN_2D = "OffscreenCanvasRenderingContext2D";
+
 /** HTML and offscreen contexts share the Canvas* mixin declarations. */
 export function offscreen2DCall(
     name: string,
@@ -5129,22 +5138,18 @@ export function offscreen2DCall(
 ): boolean {
     return (
         name.startsWith("Canvas") &&
-        intrinsicInterface(receiver) === "OffscreenCanvasRenderingContext2D"
+        intrinsicInterface(receiver) === OFFSCREEN_2D
     );
+}
+
+/** Whether the spelled call's receiver is an offscreen 2D context. */
+function offscreen2DReceiver(spelling: IntrinsicSpelling): boolean {
+    return spelling.receiverInterface() === OFFSCREEN_2D;
 }
 
 export const IR_CANVAS_HEADER = "ir_canvas.hpp";
 function offscreenRows(): NativeIntrinsicRow[] {
-    const row = (
-        name: string,
-        spell: Speller,
-        features: readonly Feature[] = [],
-    ): NativeIntrinsicRow => ({
-        name,
-        spell,
-        features,
-        bodyHeader: IR_CANVAS_HEADER,
-    });
+    const row = bodyHeaderRow(IR_CANVAS_HEADER);
     return [
         row("ImageData", (call, spelling) => {
             const [first, second, third] = plainArguments(call, spelling, 2, 3);
@@ -5228,16 +5233,7 @@ function offscreenRows(): NativeIntrinsicRow[] {
 }
 
 function svgGeometryRows(): NativeIntrinsicRow[] {
-    const row = (
-        name: string,
-        spell: Speller,
-        features: readonly Feature[] = [],
-    ): NativeIntrinsicRow => ({
-        name,
-        spell,
-        features,
-        bodyHeader: "ir_dom_geometry.hpp",
-    });
+    const row = bodyHeaderRow("ir_dom_geometry.hpp");
     return [
         row(
             "SVGGraphicsElement.prototype.getScreenCTM",
@@ -5284,12 +5280,10 @@ function svgGeometryRows(): NativeIntrinsicRow[] {
 }
 
 function indexedDbRows(): NativeIntrinsicRow[] {
-    const row = (name: string, spell: Speller): NativeIntrinsicRow => ({
-        name,
-        spell,
-        bodyHeader: "ir_indexed_db.hpp",
-        features: ["platform:web-objects", "storage:indexeddb"],
-    });
+    const row = bodyHeaderRow("ir_indexed_db.hpp", [
+        "platform:web-objects",
+        "storage:indexeddb",
+    ]);
     const method = (
         name: string,
         helper: string,
@@ -5352,12 +5346,12 @@ function indexedDbRows(): NativeIntrinsicRow[] {
 
 /** Constructed DOM events and their synchronous dispatch share the PAL's owned payload. */
 function syntheticEventRows(): NativeIntrinsicRow[] {
-    const row = (name: string, spell: Speller): NativeIntrinsicRow => ({
-        name,
-        spell,
-        features: ["platform:web-objects", "input:dom", "ui:rml", "data:json"],
-        bodyHeader: "ir_synthetic_events.hpp",
-    });
+    const row = bodyHeaderRow("ir_synthetic_events.hpp", [
+        "platform:web-objects",
+        "input:dom",
+        "ui:rml",
+        "data:json",
+    ]);
     const constructors = {
         Event: "Event",
         KeyboardEvent: "Event",
@@ -6826,14 +6820,8 @@ function objectUrlRows(): NativeIntrinsicRow[] {
                 `${name} outside an application realm is not spelled yet.`,
             );
     };
-    const row = (name: string, spell: Speller): NativeIntrinsicRow => ({
-        name,
-        spell,
-        bodyHeader: IR_WEB_FILES_HEADER,
-        features: ["platform:web-objects", "browser:file"],
-    });
     return [
-        row("URL.createObjectURL", (call, spelling) => {
+        webFileRow("URL.createObjectURL", (call, spelling) => {
             inRealm("URL.createObjectURL", spelling);
             const [blob] = plainArguments(call, spelling, 1, 1);
             return {
@@ -6841,7 +6829,7 @@ function objectUrlRows(): NativeIntrinsicRow[] {
                 held: "string",
             };
         }),
-        row("URL.revokeObjectURL", (call, spelling) => {
+        webFileRow("URL.revokeObjectURL", (call, spelling) => {
             inRealm("URL.revokeObjectURL", spelling);
             const [url] = plainArguments(call, spelling, 1, 1);
             return {
@@ -7228,21 +7216,10 @@ function webStreamRows(): NativeIntrinsicRow[] {
         header: "ir_web_streams.hpp",
         features: ["platform:web-objects", ...extra],
     });
-    const fileRow = (name: string, spell: Speller): NativeIntrinsicRow => ({
-        name,
-        spell,
-        bodyHeader: IR_WEB_FILES_HEADER,
-        features: ["platform:web-objects", "browser:file"],
-    });
-    const compressionRow = (
-        name: string,
-        spell: Speller,
-    ): NativeIntrinsicRow => ({
-        name,
-        spell,
-        bodyHeader: "ir_web_compression.hpp",
-        features: ["platform:web-objects", "platform:compression"],
-    });
+    const compressionRow = bodyHeaderRow("ir_web_compression.hpp", [
+        "platform:web-objects",
+        "platform:compression",
+    ]);
     const inRealm = (name: string, spelling: IntrinsicSpelling): void => {
         if (!spelling.realm())
             spelling.refuse(
@@ -7313,16 +7290,16 @@ function webStreamRows(): NativeIntrinsicRow[] {
             "Blob.prototype.stream",
             method("Blob.stream", "blob_stream", 0),
         ),
-        fileRow("Blob.prototype.text", method("Blob.text", "blob_text", 0)),
-        fileRow(
+        webFileRow("Blob.prototype.text", method("Blob.text", "blob_text", 0)),
+        webFileRow(
             "Blob.prototype.arrayBuffer",
             method("Blob.arrayBuffer", "blob_array_buffer", 0),
         ),
-        fileRow(
+        webFileRow(
             "FileReader",
             construct("FileReader", () => "bbl::ir::make_file_reader()", 0, 0),
         ),
-        fileRow(
+        webFileRow(
             "FileReader.prototype.readAsText",
             method("FileReader.readAsText", "file_reader_read_as_text", 1),
         ),
@@ -8671,10 +8648,7 @@ export const IR_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
     [
         "CanvasImageData.prototype.createImageData",
         (call, spelling) => {
-            if (
-                spelling.receiverInterface() ===
-                "OffscreenCanvasRenderingContext2D"
-            )
+            if (offscreen2DReceiver(spelling))
                 spelling.refuse(
                     "Offscreen 2D createImageData is not supported.",
                 );

@@ -191,6 +191,15 @@ export class UiStyleLowering {
         return `bbl::UiStyleRule{${members.join(", ")}}`;
     }
 
+    /** These keyword pairs also accept CSS-wide values through the cascade. */
+    private static readonly CASCADE_KEYWORDS: ReadonlyMap<
+        string,
+        readonly string[]
+    > = new Map([
+        ["break-inside", ["auto", "avoid"]],
+        ["mix-blend-mode", ["normal", "multiply"]],
+    ]);
+
     /**
      * Accepted presentation keywords. The PAL uses `image-rendering` for image
      * sampling; retained Canvas2D commands carry their own per-blit settings.
@@ -589,12 +598,13 @@ export class UiStyleLowering {
                     property,
                     "expected auto or a column count from 1 to 256",
                 );
-            if (
-                !keyword &&
-                property === "break-inside" &&
-                !["auto", "avoid"].includes(literalValue)
-            )
-                this.uiStyleRefusal(site, property, "expected auto or avoid");
+            const choices = UiStyleLowering.CASCADE_KEYWORDS.get(property);
+            if (!keyword && choices && !choices.includes(literalValue))
+                this.uiStyleRefusal(
+                    site,
+                    property,
+                    `expected ${choices.join(" or ")}`,
+                );
             if (
                 !keyword &&
                 property === "column-rule" &&
@@ -1063,17 +1073,6 @@ export class UiStyleLowering {
                     property,
                     "expected none or equal rows of strings whose named cells form rectangles, within 256 tracks per axis",
                 );
-            if (
-                !keyword &&
-                property === "mix-blend-mode" &&
-                !["normal", "multiply"].includes(literalValue)
-            ) {
-                this.uiStyleRefusal(
-                    site,
-                    property,
-                    "expected normal or multiply",
-                );
-            }
             if (
                 property === "isolation" &&
                 !/^(?:auto|isolate)$/.test(literalValue.trim().toLowerCase())
