@@ -3465,7 +3465,7 @@ namespace detail {
 // property, even if it cannot designate an element. Numeric -0 has
 // already become "0" by ToPropertyKey; the string "-0" is different.
 struct TypedPropertyKey {
-    bool numeric;
+    bool numeric = false;
     std::optional<std::size_t> index;
 };
 
@@ -9769,7 +9769,9 @@ inline std::string& document_title() {
     return box_engine(target);
 }
 [[nodiscard]] inline Value event_target_value(const js::Nullable<DomEventTargetValue>& target) {
-    return target ? event_target_value(*target) : Value(Null{});
+    if (!target)
+        return Value(Null{});
+    return event_target_value(*target);
 }
 
 [[nodiscard]] inline const Value& standalone_document() {

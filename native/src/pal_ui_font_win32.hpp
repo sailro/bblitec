@@ -1021,7 +1021,7 @@ private:
     Rml::FontEngineInterface& fallback;
     ComPtr<IDWriteFactory> factory;
     ComPtr<IDWriteTextAnalyzer> analyzer;
-    std::array<std::array<std::uint8_t, 256>, 8> coverage_tables;
+    std::array<std::array<std::uint8_t, 256>, 8> coverage_tables{};
     std::vector<std::unique_ptr<SourceFace>> sources;
     Rml::FontFaceCache<std::vector<const void*>, Selection> faces;
 };

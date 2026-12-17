@@ -470,7 +470,8 @@ private:
     bool sync_one(Rml::Element& element, bool clipped, bool& changed) {
         const Rml::Property* bg_image_prop =
             id_bg_image != Rml::PropertyId::Invalid ? element.GetProperty(id_bg_image) : nullptr;
-        const bool has_bg_image = bg_image_prop && bg_image_prop->Get<Rml::String>() != "none";
+        Rml::String image = bg_image_prop ? bg_image_prop->Get<Rml::String>() : Rml::String{};
+        const bool has_bg_image = bg_image_prop && image != "none";
         Rml::String mask;
         for (const auto id : {id_mask, id_webkit_mask, id_mask_image}) {
             if (id == Rml::PropertyId::Invalid)
@@ -495,8 +496,6 @@ private:
         if (!(clipped || has_bg_image || has_mask || transformed || shrink_to_fit ||
               states.contains(&element)))
             return false;
-        const Rml::String image =
-            has_bg_image ? bg_image_prop->Get<Rml::String>() : Rml::String{"none"};
         const float scale = has_scale_prop ? element.GetProperty(id_scale)->Get<float>() : 1.0f;
         auto& state = states[&element];
         if (state.element != &element) {
@@ -532,7 +531,7 @@ private:
                 if (plain && clip == 2)
                     throw std::runtime_error("A content-box clip of padding-box gradient "
                                              "layers is not represented.");
-                decorator = plain && under_border ? std::move(tiled) : image;
+                decorator = plain && under_border ? std::move(tiled) : std::move(image);
             } else {
                 if (repeat == "repeat" && size != "auto")
                     throw std::runtime_error("Repeating sized UI backgrounds are not represented.");

@@ -19,8 +19,8 @@ namespace bbl::pal {
 
 namespace image_sampling {
 struct Level {
-    int width;
-    int height;
+    int width = 0;
+    int height = 0;
     std::span<const std::uint8_t> pixels;
 
     BBLITE_CANVAS_INLINE int at(int x, int y, int channel) const;

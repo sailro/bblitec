@@ -15,34 +15,31 @@ template <auto Action> Value event_action(const Value& self, Array<Value>) {
     return {};
 }
 
+inline Value event_path(const Value& self, Array<Value>) {
+    return event_composed_path_value(owned_event(self).event());
+}
+inline Value event_default_prevented(const Value& self, Array<Value>) {
+    return Value(owned_event(self).is_default_prevented());
+}
+inline Value event_phase(const Value& self, Array<Value>) {
+    return Value(owned_event(self).dom->phase);
+}
+template <bool Current> Value event_target(const Value& self, Array<Value>) {
+    return event_target_value(owned_event(self).target(Current));
+}
+
 // Event methods and live properties share the payload with the PAL, even after dispatch.
-inline const Class event_class{
+inline constinit const Class event_class{
     "Event",
     nullptr,
     {{"preventDefault", &event_action<&OwnedDomEvent::prevent_default>},
      {"stopPropagation", &event_action<&OwnedDomEvent::stop_propagation>},
      {"stopImmediatePropagation", &event_action<&OwnedDomEvent::stop_immediate_propagation>},
-     {"composedPath",
-      [](const Value& self, Array<Value>) {
-          return event_composed_path_value(owned_event(self).event());
-      }}},
-    {{"defaultPrevented",
-      [](const Value& self, Array<Value>) {
-          return Value(owned_event(self).is_default_prevented());
-      },
-      nullptr},
-     {"eventPhase",
-      [](const Value& self, Array<Value>) { return Value(owned_event(self).dom->phase); }, nullptr},
-     {"target",
-      [](const Value& self, Array<Value>) {
-          return event_target_value(owned_event(self).target());
-      },
-      nullptr},
-     {"currentTarget",
-      [](const Value& self, Array<Value>) {
-          return event_target_value(owned_event(self).target(true));
-      },
-      nullptr}},
+     {"composedPath", &event_path}},
+    {{"defaultPrevented", &event_default_prevented, nullptr},
+     {"eventPhase", &event_phase, nullptr},
+     {"target", &event_target<false>, nullptr},
+     {"currentTarget", &event_target<true>, nullptr}},
     nullptr,
     {}};
 

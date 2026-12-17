@@ -409,7 +409,7 @@ const UiRenderTexture& UiRenderRecorder::Texture::for_quad(const Geometry& geome
         // Leave the final fractional sampling to the transformed quad.
         w = width;
         h = height;
-        while (w / 2 >= size.x && h / 2 >= size.y && w % 2 == 0 && h % 2 == 0) {
+        while (w % 2 == 0 && h % 2 == 0 && w >= 2 * size.x && h >= 2 * size.y) {
             w /= 2;
             h /= 2;
             ++reductions;
