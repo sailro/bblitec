@@ -1,7 +1,7 @@
 Fonts and text layout/rasterization: fractional CSS font sizes, fractional
 FreeType advances, kerning and letter-spacing through word wrapping,
 selection and geometry, owning FontFaceHandle with bounded caches and
-shared fallback bitmaps (registered in Source/Core/CMakeLists.txt alongside
+bitmap strike selection and shared fallback bitmaps (registered in Source/Core/CMakeLists.txt alongside
 Android/Apple Boost::charconv linkage), emergency overflow-wrap, collapsible
 white-space handling, legacy line-clamp ellipsis, subpixel text raster
 retained origin tracking and paint-matrix rasterization, device-scale glyphs, local baselines and effects for axis-aligned reductions, and search-field text clipping. See also closed upstream
@@ -1134,7 +1134,7 @@ index b251029..7b14283 100644
  	/// Adds a new face to the family.
  	/// @param[in] ft_face The previously loaded FreeType face.
 diff --git a/Source/Core/FontEngineDefault/FontProvider.cpp b/Source/Core/FontEngineDefault/FontProvider.cpp
-index 94f9733..28351b3 100644
+index 94f9733..f44909a 100644
 --- a/Source/Core/FontEngineDefault/FontProvider.cpp
 +++ b/Source/Core/FontEngineDefault/FontProvider.cpp
 @@ -47,7 +47,7 @@ FontProvider& FontProvider::Get()
@@ -1175,7 +1175,7 @@ index 94f9733..28351b3 100644
  	{
 -		auto it_fallback_face = std::find(fallback_font_faces.begin(), fallback_font_faces.end(), face_ptr);
 +		auto it_fallback_face = std::find_if(fallback_font_faces.begin(), fallback_font_faces.end(),
-+			[face_ptr](const FallbackFontFace& entry) { return entry.face == face_ptr; });
++			[candidate = face_ptr](const FallbackFontFace& entry) { return entry.face == candidate; });
  		if (it_fallback_face == fallback_font_faces.end())
  		{
 -			fallback_font_faces.push_back(face_ptr);
@@ -1226,18 +1226,21 @@ index 7b2c139..3e13545 100644
  
  	FontFamilyMap font_families;
 diff --git a/Source/Core/FontEngineDefault/FreeTypeInterface.cpp b/Source/Core/FontEngineDefault/FreeTypeInterface.cpp
-index a46ce1d..3eeb532 100644
+index a46ce1d..3fdae65 100644
 --- a/Source/Core/FontEngineDefault/FreeTypeInterface.cpp
 +++ b/Source/Core/FontEngineDefault/FreeTypeInterface.cpp
-@@ -2,6 +2,7 @@
+@@ -2,9 +2,9 @@
  #include "../../../Include/RmlUi/Core/ComputedValues.h"
  #include "../../../Include/RmlUi/Core/FontMetrics.h"
  #include "../../../Include/RmlUi/Core/Log.h"
 +#include <cmath>
  #include <algorithm>
  #include <ft2build.h>
- #include <limits.h>
-@@ -15,9 +16,9 @@ namespace Rml {
+-#include <limits.h>
+ #include <string.h>
+ #include FT_FREETYPE_H
+ #include FT_MULTIPLE_MASTERS_H
+@@ -15,9 +15,9 @@ namespace Rml {
  static FT_Library ft_library = nullptr;
  
  static bool BuildGlyph(FT_Face ft_face, Character character, FontGlyphMap& glyphs, float bitmap_scaling_factor);
@@ -1249,7 +1252,7 @@ index a46ce1d..3eeb532 100644
  static void BitmapDownscale(byte* bitmap_new, int new_width, int new_height, const byte* bitmap_source, int width, int height, int pitch,
  	ColorFormat color_format);
  
-@@ -174,7 +175,7 @@ void FreeType::GetFaceStyle(FontFaceHandleFreetype in_face, String* font_family,
+@@ -174,7 +174,7 @@ void FreeType::GetFaceStyle(FontFaceHandleFreetype in_face, String* font_family,
  	}
  }
  
@@ -1258,7 +1261,7 @@ index a46ce1d..3eeb532 100644
  {
  	FT_Face ft_face = (FT_Face)face;
  
-@@ -193,7 +194,7 @@ bool FreeType::InitialiseFaceHandle(FontFaceHandleFreetype face, int font_size,
+@@ -193,7 +193,7 @@ bool FreeType::InitialiseFaceHandle(FontFaceHandleFreetype face, int font_size,
  	return true;
  }
  
@@ -1267,7 +1270,7 @@ index a46ce1d..3eeb532 100644
  {
  	FT_Face ft_face = (FT_Face)face;
  
-@@ -211,7 +212,7 @@ bool FreeType::AppendGlyph(FontFaceHandleFreetype face, int font_size, Character
+@@ -211,7 +211,7 @@ bool FreeType::AppendGlyph(FontFaceHandleFreetype face, int font_size, Character
  	return true;
  }
  
@@ -1276,7 +1279,7 @@ index a46ce1d..3eeb532 100644
  {
  	FT_Face ft_face = (FT_Face)face;
  
-@@ -229,12 +230,12 @@ int FreeType::GetKerning(FontFaceHandleFreetype face, int font_size, Character l
+@@ -229,12 +229,12 @@ int FreeType::GetKerning(FontFaceHandleFreetype face, int font_size, Character l
  	FT_Vector ft_kerning;
  
  	FT_Error ft_error = FT_Get_Kerning(ft_face, FT_Get_Char_Index(ft_face, (FT_ULong)lhs), FT_Get_Char_Index(ft_face, (FT_ULong)rhs),
@@ -1291,7 +1294,7 @@ index a46ce1d..3eeb532 100644
  	return kerning;
  }
  
-@@ -245,7 +246,7 @@ bool FreeType::HasKerning(FontFaceHandleFreetype face)
+@@ -245,7 +245,7 @@ bool FreeType::HasKerning(FontFaceHandleFreetype face)
  	return FT_HAS_KERNING(ft_face);
  }
  
@@ -1300,7 +1303,7 @@ index a46ce1d..3eeb532 100644
  {
  	if (load_default_glyphs)
  	{
-@@ -265,7 +266,7 @@ static void BuildGlyphMap(FT_Face ft_face, int size, FontGlyphMap& glyphs, const
+@@ -265,7 +265,7 @@ static void BuildGlyphMap(FT_Face ft_face, int size, FontGlyphMap& glyphs, const
  	if (it == glyphs.end())
  	{
  		FontGlyph glyph;
@@ -1309,7 +1312,7 @@ index a46ce1d..3eeb532 100644
  		glyph.advance = glyph.bitmap_dimensions.x + 2;
  		glyph.bearing = {1, glyph.bitmap_dimensions.y};
  
-@@ -293,7 +294,9 @@ static bool BuildGlyph(FT_Face ft_face, const Character character, FontGlyphMap&
+@@ -293,7 +293,9 @@ static bool BuildGlyph(FT_Face ft_face, const Character character, FontGlyphMap&
  	if (index == 0)
  		return false;
  
@@ -1320,7 +1323,7 @@ index a46ce1d..3eeb532 100644
  	if (error != 0)
  	{
  #ifdef RMLUI_DEBUG
-@@ -333,7 +336,7 @@ static bool BuildGlyph(FT_Face ft_face, const Character character, FontGlyphMap&
+@@ -333,7 +335,7 @@ static bool BuildGlyph(FT_Face ft_face, const Character character, FontGlyphMap&
  
  	glyph.bearing.x = ft_glyph->bitmap_left;
  	glyph.bearing.y = ft_glyph->bitmap_top;
@@ -1329,7 +1332,7 @@ index a46ce1d..3eeb532 100644
  	glyph.bitmap_dimensions.x = ft_glyph->bitmap.width;
  	glyph.bitmap_dimensions.y = ft_glyph->bitmap.rows;
  
-@@ -342,7 +345,7 @@ static bool BuildGlyph(FT_Face ft_face, const Character character, FontGlyphMap&
+@@ -342,7 +344,7 @@ static bool BuildGlyph(FT_Face ft_face, const Character character, FontGlyphMap&
  	if (scale_bitmap)
  	{
  		glyph.bearing = Vector2i(Vector2f(glyph.bearing) * bitmap_scaling_factor);
@@ -1338,7 +1341,7 @@ index a46ce1d..3eeb532 100644
  		glyph.bitmap_dimensions = Vector2i(Vector2f(glyph.bitmap_dimensions) * bitmap_scaling_factor);
  	}
  
-@@ -468,27 +471,31 @@ static void GenerateMetrics(FT_Face ft_face, FontMetrics& metrics, float bitmap_
+@@ -468,33 +470,30 @@ static void GenerateMetrics(FT_Face ft_face, FontMetrics& metrics, float bitmap_
  	metrics.has_ellipsis = (ellipsis_index != 0);
  }
  
@@ -1360,22 +1363,29 @@ index a46ce1d..3eeb532 100644
  	// If setting char size fails, try to select a bitmap strike instead when available.
  	if (error != 0 && FT_HAS_FIXED_SIZES(ft_face))
  	{
- 		constexpr int a_big_number = INT_MAX / 2;
+-		constexpr int a_big_number = INT_MAX / 2;
 -		int heuristic_min = INT_MAX;
-+		float heuristic_min = float(INT_MAX);
++		// Prefer the smallest strike at or above the requested size, otherwise the largest.
  		int index_min = -1;
- 
- 		// Select the bitmap strike with the smallest size *above* font_size, or else the largest size.
+-
+-		// Select the bitmap strike with the smallest size *above* font_size, or else the largest size.
  		for (int i = 0; i < ft_face->num_fixed_sizes; i++)
  		{
 -			const int size_diff = ft_face->available_sizes[i].height - font_size;
 -			const int heuristic = (size_diff < 0 ? a_big_number - size_diff : size_diff);
-+			const float size_diff = ft_face->available_sizes[i].height - font_size;
-+			const float heuristic = (size_diff < 0 ? a_big_number - size_diff : size_diff);
+-
+-			if (heuristic < heuristic_min)
+-			{
++			const int height = ft_face->available_sizes[i].height;
++			const int selected = index_min < 0 ? 0 : ft_face->available_sizes[index_min].height;
++			if (selected < font_size ? height > selected : height >= font_size && height < selected)
+ 				index_min = i;
+-				heuristic_min = heuristic;
+-			}
+ 		}
  
- 			if (heuristic < heuristic_min)
- 			{
-@@ -512,7 +519,7 @@ static bool SetFontSize(FT_Face ft_face, int font_size, float& out_bitmap_scalin
+ 		if (index_min >= 0)
+@@ -512,7 +511,7 @@ static bool SetFontSize(FT_Face ft_face, int font_size, float& out_bitmap_scalin
  
  	if (error != 0)
  	{

@@ -88,7 +88,7 @@
     {
       "library": "rmlui",
       "file": "native/patches/rmlui/0007-fonts-and-text.patch",
-      "purpose": "Fractional font sizes/advances/kerning/letter-spacing, owning bounded font-face caches, retained glyph origins, paint-matrix rasterization, local device-scale baselines and text effects, text wrapping/clamping and core CMake wiring",
+      "purpose": "Fractional font sizes/advances/kerning/letter-spacing, owning bounded font-face caches, bitmap strike selection, retained glyph origins, paint-matrix rasterization, local device-scale baselines and text effects, text wrapping/clamping and core CMake wiring",
       "upstream": { "state": "unsubmitted" },
       "variants": ["all"]
     },
