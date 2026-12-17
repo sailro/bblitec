@@ -3,7 +3,7 @@ invalidation, placeholder matching, quoted/nested declarations, !important in st
 and inline styles, CSS-wide keyword resolution (including revert to the
 user-agent origin), style-attribute replacement/removal, var() substitution
 filtering, generated-box ownership, inline transition triggers, inherited
-visibility and CSS zoom propagation, and computed intrinsic widths and computed paint change detection.
+visibility and CSS zoom propagation, and intrinsic widths, computed paint change detection and manual container-type and order lookup.
 
 diff --git a/Include/RmlUi/Core/StyleSheet.h b/Include/RmlUi/Core/StyleSheet.h
 index 4dc6e32..bdd5379 100644
@@ -181,7 +181,7 @@ index 112b6dd..d02435a 100644
  
  struct ElementMetaPool {
 diff --git a/Source/Core/ElementStyle.cpp b/Source/Core/ElementStyle.cpp
-index 412f9ba..f16f357 100644
+index 412f9ba..052a4a0 100644
 --- a/Source/Core/ElementStyle.cpp
 +++ b/Source/Core/ElementStyle.cpp
 @@ -5,6 +5,7 @@
@@ -1362,7 +1362,7 @@ index 412f9ba..f16f357 100644
  		break;
  	// Navigation properties. Must be manually retrieved with 'GetProperty()'.
  	case PropertyId::NavUp:
-@@ -1355,6 +1919,26 @@ void ElementStyle::ComputeValue(Style::ComputedValues& values, float dp_ratio, V
+@@ -1355,6 +1919,28 @@ void ElementStyle::ComputeValue(Style::ComputedValues& values, float dp_ratio, V
  	// Unhandled properties. Must be manually retrieved with 'GetProperty()'.
  	case PropertyId::FillImage:
  	case PropertyId::CaretColor:
@@ -1379,6 +1379,8 @@ index 412f9ba..f16f357 100644
 +	case PropertyId::ColumnRuleWidth:
 +	case PropertyId::ColumnRuleStyle:
 +	case PropertyId::ColumnRuleColor:
++	case PropertyId::ContainerType:
++	case PropertyId::Order:
 +		break;
 +	// Read by the table formatting context with 'GetProperty()'.
 +	case PropertyId::BorderCollapse:
