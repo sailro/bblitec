@@ -38,6 +38,7 @@ const std::string final_path = "artifacts/window-screenshot-frames/final.png";
 std::string checkpoint_frames;
 bool capture_ui = false;
 bool engine_capture = false;
+bool retained_capture = false;
 std::atomic<bool> saw_canvas = false;
 #if BBLITE_HAS_ENGINE
 bool replayed_after_canvas = false;
@@ -66,6 +67,20 @@ void request_frame(bbl::pal::WorkerRealm& realm) {
         if (collect_clock)
             frame_times.push_back(timestamp);
         request_frame(realm);
+    });
+}
+void draw_until_ready(bbl::pal::WorkerRealm& realm, bbl::UiElementHandle canvas, int remaining) {
+    realm.request_animation_frame([&realm, canvas, remaining](double) {
+        if (remaining > 0) {
+            draw_until_ready(realm, canvas, remaining - 1);
+            return;
+        }
+        auto& engine = bbl::pal::window_document_engine();
+        bbl::ui_set_attribute(engine, canvas, "data-ready", "true");
+        // A synchronous measurement can publish an intermediate layout before paint.
+        static_cast<void>(bbl::pal::window_element_size(canvas));
+        bbl::ui_canvas_set_fill_style(engine, canvas, "#0000ff");
+        bbl::ui_canvas_fill_rect(engine, canvas, 0, 0, 40, 40);
     });
 }
 struct ReadyImage final : bbl::pal::OffscreenImage {};
@@ -147,6 +162,12 @@ struct ScreenshotPresenter final : WindowPresenter {
         }
         if (!capture.empty()) {
             assert(ui.draws.empty() == !capture_ui);
+            if (retained_capture) {
+                assert(frames.empty());
+                assert(std::ranges::any_of(ui.vertices, [](const auto& v) {
+                    return v.red == 0 && v.green == 0 && v.blue == 255 && v.alpha == 255;
+                }));
+            }
             if (reject_first_checkpoint && capture != final_path) {
                 reject_first_checkpoint = false;
                 assert(!std::filesystem::exists(capture + ".build-stamp"));
@@ -302,6 +323,25 @@ int main() {
                engine_options) == 0);
     assert(captures == std::vector<std::string>{final_path});
     assert(final_presentation >= 13);
+    // No GPU frame carries readiness for a retained Canvas2D.
+    captures.clear();
+    retained_capture = true;
+    assert(run_window_application(
+               [](WorkerRealm& realm) {
+                   window_defer_capture_until_canvas_ready();
+                   auto& engine = window_document_engine();
+                   const auto canvas = ui_create_element(engine, "canvas");
+                   ui_set_attribute(engine, canvas, "style", "width:40px;height:40px;");
+                   ui_append_to_root(engine, canvas);
+                   ui_canvas_set_width(engine, canvas, 40);
+                   ui_canvas_set_height(engine, canvas, 40);
+                   ui_canvas_set_fill_style(engine, canvas, "#ff0000");
+                   ui_canvas_fill_rect(engine, canvas, 0, 0, 40, 40);
+                   draw_until_ready(realm, canvas, 12);
+               },
+               engine_options) == 0);
+    assert(captures == std::vector<std::string>{final_path});
+    retained_capture = false;
     captures.clear();
     assert(run_window_application(
                [](WorkerRealm& realm) {

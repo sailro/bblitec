@@ -400,9 +400,10 @@ struct WindowServices final : CanvasProvider {
     const std::uint64_t capture_frame_count;
     std::shared_ptr<std::atomic<bool>> capture_ready =
         std::make_shared<std::atomic<bool>>(!capture_settle());
-    /** When `capture_ready` last became true, and how long the active settles hold it. */
-    std::atomic<double> capture_ready_since = 0;
-    std::atomic<double> capture_settle_milliseconds = 0;
+    /** Last publication before readiness and the settle deadline. Guarded by mutex;
+     * GPU producers only need the source's atomic capture_ready. */
+    std::uint64_t capture_after_revision = 0;
+    double capture_after_ms = 0;
     std::shared_ptr<AnimationFrameSource> animation_frames =
         std::make_shared<AnimationFrameSource>();
     std::shared_ptr<EventLoop::Inbox> inbox = std::make_shared<EventLoop::Inbox>();
@@ -722,10 +723,12 @@ struct WindowDocument {
         for (const auto* settle : settles)
             milliseconds = std::max(milliseconds, settle->milliseconds);
         const bool ready = std::ranges::all_of(held, [](bool value) { return value; });
-        host->capture_settle_milliseconds.store(milliseconds);
-        if (!host->capture_ready->exchange(ready) && ready)
-            host->capture_ready_since.store(monotonic_milliseconds());
         std::lock_guard lock(host->mutex);
+        if (!host->capture_ready->exchange(ready) && ready) {
+            // Even a queued snapshot predates the readiness attribute.
+            host->capture_after_revision = host->requested;
+            host->capture_after_ms = monotonic_milliseconds() + milliseconds;
+        }
         host->capture_failure = std::move(failure);
     }
     Engine engine;
@@ -2626,6 +2629,7 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                 }
                 std::vector<WindowCanvasFrame> frames;
                 bool canvases_ready = false;
+                bool document_ready = false;
                 bool canvas_updated = false;
                 {
                     std::lock_guard lock(services->mutex);
@@ -2663,12 +2667,16 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                         }
                     }
                     canvases_ready = services->completed > 0 && frames.size() == presenting;
+                    document_ready = services->capture_ready->load() &&
+                                     services->completed > services->capture_after_revision &&
+                                     monotonic_milliseconds() >= services->capture_after_ms;
                 }
                 services->wake.notify_all();
+                // A synchronous layout is not a completed paint. In particular a retained
+                // Canvas2D has no GPU frame of its own to carry the readiness marker.
+                const bool hold_ui = services->layout_awaits_render;
                 const bool source_ready =
-                    services->capture_ready->load() &&
-                    monotonic_milliseconds() - services->capture_ready_since.load() >=
-                        services->capture_settle_milliseconds.load() &&
+                    document_ready && !hold_ui &&
                     std::all_of(frames.begin(), frames.end(),
                                 [](const auto& canvas) { return canvas.frame.capture_ready; });
                 // In engine-frame captures the loading document can repaint many times
@@ -2711,7 +2719,6 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                 // A slow callback can outlive the display heartbeat. Its layout changes
                 // stay dirty until the completed UI can replace the one on screen.
                 // New canvas frames can still use that UI, but never across a resize.
-                const bool hold_ui = services->layout_awaits_render;
                 const bool have_ui =
                     ui_recorded_valid && recorded_width == width && recorded_height == height;
                 // A consumed canvas update or an exposure still needs a successful
