@@ -3,7 +3,7 @@ generated-box ownership, containing block, column layout and relative-selector i
 stable scrollbar-gutter, stacking-context isolation, containment clipping and uniform paint reduction, scale-relative paint origins, scroll and resize paint retention and separate paint transforms, batched local client-box projection, fractional inset positioning and static-position and shrink-to-fit invalidation,
 clip-path, projected overflow clips and rounded box hit testing, inline style-attribute updates and transitions,
 animation update scheduling, CSS zoom ratio propagation, object-fit and
-pixel-snapped images with CSS sampling, horizontal range layout with Home/End keys, single-line input and textarea
+pixel-snapped images with CSS sampling, range layout, keyboard paging and step alignment, single-line input and textarea
 leading metrics, and search fields with Chromium's cancel button part.
 
 diff --git a/Include/RmlUi/Core/Context.h b/Include/RmlUi/Core/Context.h
@@ -2669,10 +2669,30 @@ index d92272e..895cb3e 100644
  
  } // namespace Rml
 diff --git a/Source/Core/Elements/InputTypeRange.cpp b/Source/Core/Elements/InputTypeRange.cpp
-index e76ae82..f626719 100644
+index e76ae82..692ae1b 100644
 --- a/Source/Core/Elements/InputTypeRange.cpp
 +++ b/Source/Core/Elements/InputTypeRange.cpp
-@@ -31,6 +31,12 @@ void InputTypeRange::OnResize()
+@@ -1,7 +1,9 @@
+ #include "InputTypeRange.h"
+ #include "../../../Include/RmlUi/Core/ElementUtilities.h"
+ #include "../../../Include/RmlUi/Core/Elements/ElementFormControlInput.h"
++#include "../../../Include/RmlUi/Core/StringUtilities.h"
+ #include "WidgetSlider.h"
++#include <limits>
+ 
+ namespace Rml {
+ 
+@@ -18,7 +20,8 @@ InputTypeRange::~InputTypeRange()
+ 
+ String InputTypeRange::GetValue() const
+ {
+-	return CreateString("%f", widget->GetValue());
++	// Do not append fixed fractional zeros or discard small steps.
++	return CreateString("%.*g", std::numeric_limits<double>::digits10, widget->GetValue());
+ }
+ 
+ void InputTypeRange::OnUpdate()
+@@ -31,6 +34,12 @@ void InputTypeRange::OnResize()
  	widget->FormatElements();
  }
  
@@ -2685,6 +2705,36 @@ index e76ae82..f626719 100644
  bool InputTypeRange::OnAttributeChange(const ElementAttributes& changed_attributes)
  {
  	bool dirty_layout = false;
+@@ -45,19 +54,25 @@ bool InputTypeRange::OnAttributeChange(const ElementAttributes& changed_attribut
+ 
+ 	auto it_step = changed_attributes.find("step");
+ 	if (it_step != changed_attributes.end())
+-		widget->SetStep(it_step->second.Get(1.0f));
++	{
++		const auto& attribute = it_step->second;
++		const bool any = attribute.GetType() == Variant::STRING &&
++			StringUtilities::StringCompareCaseInsensitive(attribute.GetReference<String>(), "any");
++		const double step = attribute.Get(1.0);
++		widget->SetStep(any ? 0.0 : step > 0.0 ? step : 1.0);
++	}
+ 
+ 	auto it_min = changed_attributes.find("min");
+ 	if (it_min != changed_attributes.end())
+-		widget->SetMinValue(it_min->second.Get(0.0f));
++		widget->SetMinValue(it_min->second.Get(0.0));
+ 
+ 	auto it_max = changed_attributes.find("max");
+ 	if (it_max != changed_attributes.end())
+-		widget->SetMaxValue(it_max->second.Get(100.f));
++		widget->SetMaxValue(it_max->second.Get(100.0));
+ 
+ 	auto it_value = changed_attributes.find("value");
+ 	if (it_value != changed_attributes.end())
+-		widget->SetValue(it_value->second.Get(0.0f));
++		widget->SetValue(it_value->second.Get(0.0));
+ 
+ 	return !dirty_layout;
+ }
 diff --git a/Source/Core/Elements/InputTypeRange.h b/Source/Core/Elements/InputTypeRange.h
 index 832eabb..a4a8659 100644
 --- a/Source/Core/Elements/InputTypeRange.h
@@ -2879,10 +2929,70 @@ index 678c0f1..faae5bf 100644
  	parent_element->AddEventListener(EventId::Click, this, true);
  	parent_element->AddEventListener(EventId::Blur, this);
 diff --git a/Source/Core/Elements/WidgetSlider.cpp b/Source/Core/Elements/WidgetSlider.cpp
-index 0a01d4a..791e723 100644
+index 0a01d4a..8d89b88 100644
 --- a/Source/Core/Elements/WidgetSlider.cpp
 +++ b/Source/Core/Elements/WidgetSlider.cpp
-@@ -218,6 +218,7 @@ void WidgetSlider::FormatElements()
+@@ -7,6 +7,8 @@
+ #include "../../../Include/RmlUi/Core/Input.h"
+ #include "../../../Include/RmlUi/Core/Profiling.h"
+ #include "../Clock.h"
++#include <cmath>
++#include <limits>
+ 
+ namespace Rml {
+ 
+@@ -166,21 +168,18 @@ void WidgetSlider::GetDimensions(Vector2f& dimensions) const
+ 	}
+ }
+ 
+-void WidgetSlider::SetValue(float target_value)
++void WidgetSlider::SetValue(double target_value)
+ {
+-	float num_steps = (target_value - min_value) / step;
+-	float new_value = min_value + Math::Round(num_steps) * step;
+-
+-	if (new_value != value)
+-		SetBarPosition(SetValueInternal(new_value));
++	if (target_value != value)
++		SetBarPosition(SetValueInternal(target_value));
+ }
+ 
+-float WidgetSlider::GetValue() const
++double WidgetSlider::GetValue() const
+ {
+ 	return value;
+ }
+ 
+-void WidgetSlider::SetMinValue(float _min_value)
++void WidgetSlider::SetMinValue(double _min_value)
+ {
+ 	if (_min_value != min_value)
+ 	{
+@@ -189,7 +188,7 @@ void WidgetSlider::SetMinValue(float _min_value)
+ 	}
+ }
+ 
+-void WidgetSlider::SetMaxValue(float _max_value)
++void WidgetSlider::SetMaxValue(double _max_value)
+ {
+ 	if (_max_value != max_value)
+ 	{
+@@ -198,12 +197,9 @@ void WidgetSlider::SetMaxValue(float _max_value)
+ 	}
+ }
+ 
+-void WidgetSlider::SetStep(float _step)
++void WidgetSlider::SetStep(double _step)
+ {
+-	// Can't have a zero step!
+-	if (_step == 0)
+-		return;
+-
++	// Zero denotes step="any": no snapping; arrow keys use one percent.
+ 	step = _step;
+ }
+ 
+@@ -218,6 +214,7 @@ void WidgetSlider::FormatElements()
  void WidgetSlider::FormatElements(const Vector2f containing_block, float slider_length)
  {
  	int length_axis = orientation == VERTICAL ? 1 : 0;
@@ -2890,7 +3000,7 @@ index 0a01d4a..791e723 100644
  
  	// Build the box for the containing slider element.
  	Box parent_box;
-@@ -240,6 +241,19 @@ void WidgetSlider::FormatElements(const Vector2f containing_block, float slider_
+@@ -240,6 +237,19 @@ void WidgetSlider::FormatElements(const Vector2f containing_block, float slider_
  	if (orientation == HORIZONTAL && content.y < 0)
  		content.y = parent_box.GetSize().y;
  
@@ -2910,7 +3020,7 @@ index 0a01d4a..791e723 100644
  	// Now we size the arrows.
  	for (int i = 0; i < 2; i++)
  	{
-@@ -284,6 +298,7 @@ void WidgetSlider::FormatElements(const Vector2f containing_block, float slider_
+@@ -284,6 +294,7 @@ void WidgetSlider::FormatElements(const Vector2f containing_block, float slider_
  		offset.x += arrows[0]->GetBox().GetSize(BoxArea::Border).x + arrows[0]->GetBox().GetEdge(BoxArea::Margin, BoxEdge::Right) +
  			track->GetBox().GetEdge(BoxArea::Margin, BoxEdge::Left);
  		offset.y = track->GetBox().GetEdge(BoxArea::Margin, BoxEdge::Top);
@@ -2918,7 +3028,7 @@ index 0a01d4a..791e723 100644
  		track->SetOffset(offset, parent);
  
  		offset.x += track->GetBox().GetSize(BoxArea::Border).x + track->GetBox().GetEdge(BoxArea::Margin, BoxEdge::Right) +
-@@ -452,16 +467,26 @@ void WidgetSlider::ProcessEvent(Event& event)
+@@ -452,16 +463,36 @@ void WidgetSlider::ProcessEvent(Event& event)
  	{
  		const Input::KeyIdentifier key_identifier = (Input::KeyIdentifier)event.GetParameter<int>("key_identifier", 0);
  
@@ -2939,6 +3049,16 @@ index 0a01d4a..791e723 100644
  			SetBarPosition(decrement ? OnLineDecrement() : OnLineIncrement());
  			event.StopPropagation();
  		}
++		else if (input_range && (key_identifier == Input::KI_PRIOR || key_identifier == Input::KI_NEXT))
++		{
++			// A page is a tenth of the range or one step, whichever is larger.
++			const double direction = key_identifier == Input::KI_PRIOR ? 1.0 : -1.0;
++			// A signed half-step rounds toward the higher value on both keys.
++			const double page = step > 0 ? Math::Round(direction * Math::Max(1.0, StepCount() / 10)) * step :
++			                              direction * (max_value - min_value) / 10;
++			SetValue(value + page);
++			event.StopPropagation();
++		}
 +		else if (key_identifier == Input::KI_HOME || key_identifier == Input::KI_END)
 +		{
 +			SetValue(key_identifier == Input::KI_HOME ? min_value : max_value);
@@ -2947,7 +3067,31 @@ index 0a01d4a..791e723 100644
  	}
  	break;
  
-@@ -561,7 +586,8 @@ void WidgetSlider::PositionBar()
+@@ -484,20 +515,17 @@ void WidgetSlider::ProcessEvent(Event& event)
+ 
+ float WidgetSlider::OnBarChange(float bar_position)
+ {
+-	float new_value = min_value + bar_position * (max_value - min_value);
+-	int num_steps = Math::RoundToInteger((new_value - value) / step);
+-
+-	return SetValueInternal(value + num_steps * step);
++	return SetValueInternal(min_value + bar_position * (max_value - min_value));
+ }
+ 
+ float WidgetSlider::OnLineIncrement()
+ {
+-	return SetValueInternal(value + step);
++	return SetValueInternal(value + LineStep());
+ }
+ 
+ float WidgetSlider::OnLineDecrement()
+ {
+-	return SetValueInternal(value - step);
++	return SetValueInternal(value - LineStep());
+ }
+ 
+ float WidgetSlider::AbsolutePositionToBarPosition(float absolute_position) const
+@@ -561,7 +589,8 @@ void WidgetSlider::PositionBar()
  		const float traversable_track_length = track_dimensions.x - bar_dimensions.x - edge_left - edge_right;
  		const Vector2f offset = {
  			track->GetRelativeOffset().x + edge_left + traversable_track_length * bar_position,
@@ -2957,6 +3101,127 @@ index 0a01d4a..791e723 100644
  		};
  		bar->SetOffset(offset.Round(), parent);
  	}
+@@ -582,23 +611,44 @@ void WidgetSlider::ResizeProgress()
+ 	progress->SetBox(progress_box);
+ }
+ 
+-float WidgetSlider::SetValueInternal(float new_value, bool force_submit_change_event)
++double WidgetSlider::StepCount() const
+ {
+-	if (min_value < max_value)
+-	{
+-		value = Math::Clamp(new_value, min_value, max_value);
+-	}
+-	else if (min_value > max_value)
+-	{
+-		value = Math::Clamp(new_value, max_value, min_value);
+-	}
+-	else
++	const double span = max_value - min_value;
++	const double count = span / step;
++	// Decimal bounds and steps can round in opposite directions. Only restore
++	// an integral count within the rounding error of those three inputs.
++	const double nearest = Math::Round(count);
++	const double error = std::numeric_limits<double>::epsilon() * (std::abs(min_value) + std::abs(max_value) + span);
++	return std::abs(nearest * step - span) <= error ? nearest : count;
++}
++
++double WidgetSlider::LineStep() const
++{
++	return step > 0 ? step : (max_value - min_value) / 100;
++}
++
++float WidgetSlider::SetValueInternal(double new_value, bool force_submit_change_event)
++{
++	if (max_value <= min_value)
+ 	{
+ 		value = min_value;
+ 		return 0;
+ 	}
+ 
+-	const bool value_changed = (value != GetParent()->GetAttribute("value", 0.0f));
++	// Snap every edit to the same grid. A maximum between steps is not a valid endpoint.
++	if (step > 0)
++	{
++		const double count = StepCount();
++		const double index = Math::Clamp(Math::Round((new_value - min_value) / step), 0.0, std::floor(count));
++		new_value = index == count && index > 0 ? max_value : min_value + index * step;
++	}
++	new_value = Math::Clamp(new_value, min_value, max_value);
++	const float position = float((new_value - min_value) / (max_value - min_value));
++	if (new_value == value)
++		return position;
++	value = new_value;
++
++	const bool value_changed = (value != GetParent()->GetAttribute("value", 0.0));
+ 
+ 	if (force_submit_change_event || value_changed)
+ 	{
+@@ -610,7 +660,7 @@ float WidgetSlider::SetValueInternal(float new_value, bool force_submit_change_e
+ 	if (value_changed)
+ 		GetParent()->SetAttribute("value", value);
+ 
+-	return (value - min_value) / (max_value - min_value);
++	return position;
+ }
+ 
+ } // namespace Rml
+diff --git a/Source/Core/Elements/WidgetSlider.h b/Source/Core/Elements/WidgetSlider.h
+index ae7393ca3..9a5a63a1f 100644
+--- a/Source/Core/Elements/WidgetSlider.h
++++ b/Source/Core/Elements/WidgetSlider.h
+@@ -39,16 +39,16 @@ public:
+ 	void GetDimensions(Vector2f& dimensions) const;
+ 
+ 	/// Sets a new value on the slider, clamped to the min and max values, and rounded to the nearest increment.
+-	void SetValue(float value);
++	void SetValue(double value);
+ 	/// Returns the current value of the slider.
+-	float GetValue() const;
++	double GetValue() const;
+ 
+ 	/// Sets the minimum value of the slider.
+-	void SetMinValue(float min_value);
++	void SetMinValue(double min_value);
+ 	/// Sets the maximum value of the slider.
+-	void SetMaxValue(float max_value);
++	void SetMaxValue(double max_value);
+ 	/// Sets the slider's value increment.
+-	void SetStep(float step);
++	void SetStep(double step);
+ 
+ 	/// Formats the slider's elements.
+ 	void FormatElements();
+@@ -91,8 +91,12 @@ private:
+ 	void PositionBar();
+ 	void ResizeProgress();
+ 
++	// Number of steps across the range, including a possible partial last step.
++	double StepCount() const;
++	double LineStep() const;
++
+ 	// Clamps the new value, sets it on the slider and returns it as a normalized number from 0 to 1.
+-	float SetValueInternal(float new_value, bool force_submit_change_event = true);
++	float SetValueInternal(double new_value, bool force_submit_change_event = true);
+ 
+ 	ElementFormControl* parent;
+ 
+@@ -116,11 +120,11 @@ private:
+ 	float arrow_timers[2];
+ 	double last_update_time;
+ 
+-	float value;
+-	float min_value;
+-	float max_value;
++	double value;
++	double min_value;
++	double max_value;
+ 
+-	float step;
++	double step;
+ };
+ 
+ } // namespace Rml
 diff --git a/Source/Core/Elements/WidgetTextInput.cpp b/Source/Core/Elements/WidgetTextInput.cpp
 index 1ff0750..fc7f198 100644
 --- a/Source/Core/Elements/WidgetTextInput.cpp
