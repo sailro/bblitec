@@ -1,7 +1,7 @@
 Backgrounds, borders, shadows, decorators and compositing effects:
 decorator-owned background colour, column rules, border-box background painting and border overlays, local paint offsets and transformed background clipping, elliptical
 percentage border radii, border-style (none, hidden, solid, dashed, double),
-raster border-image slices/longhands, sized/origin-clipped/axis-repeating
+raster border-image slices/longhands, contained image alignment, sized/origin-clipped/axis-repeating
 decorators, outer box-shadow blur and viewport-band texture scaling,
 clip-path inset()/polygon() rendering, backdrop-filter roots, CSS group
 opacity layers, isolated multiply and difference blending, and rounded premultiplied colour conversion. See also
@@ -647,6 +647,20 @@ index b35fed49c..521629ba6 100644
  }
  
  DecoratorConicGradientInstancer::DecoratorConicGradientInstancer()
+diff --git a/Source/Core/DecoratorTiled.cpp b/Source/Core/DecoratorTiled.cpp
+index 8c5977163..ab4452c14 100644
+--- a/Source/Core/DecoratorTiled.cpp
++++ b/Source/Core/DecoratorTiled.cpp
+@@ -104,7 +104,8 @@ void DecoratorTiled::Tile::GenerateGeometry(Mesh& mesh, const ComputedValues& co
+ 	{
+ 		Vector2f scale_factor = surface_dimensions / tile_dimensions;
+ 		float min_factor = std::min(scale_factor.x, scale_factor.y);
+-		final_tile_dimensions = tile_dimensions * min_factor;
++		// Percentage alignment uses the contained image's snapped dimensions.
++		final_tile_dimensions = (tile_dimensions * min_factor).Round();
+ 
+ 		offset_and_clip_tile = true;
+ 	}
 diff --git a/Source/Core/DecoratorTiledImage.cpp b/Source/Core/DecoratorTiledImage.cpp
 index fd1e6949f..d2b673208 100644
 --- a/Source/Core/DecoratorTiledImage.cpp

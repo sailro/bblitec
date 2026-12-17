@@ -150,11 +150,13 @@ int main() try {
             assert(element->GetProperty("decorator")->ToString().find("fixture.png") !=
                    std::string::npos);
             assert(clip(element) == padding_box);
+            assert(pal::ui_background_position(*element) == "50% 50%");
         }
         for (auto* element : {raw(initial), raw(unset), raw(reverted)}) {
             assert(element->GetComputedValues().background_color().alpha == 0);
             assert(!element->GetLocalProperty("decorator"));
             assert(clip(element) == 0);
+            assert(pal::ui_background_position(*element) == "0% 0%");
         }
         const auto& frame = pal::record_ui_rml_frame(runtime, 640, 480);
         assert(std::any_of(frame.draws.begin(), frame.draws.end(),
@@ -330,6 +332,25 @@ int main() try {
             ui_set_style_property(engine, masked, name, "none");
             check_mask(false);
         }
+    }
+    {
+        // Centering a contained 5x4 image in 4x4 leaves the spare row above it.
+        Engine engine;
+        const auto tile = ui_create_element(engine, "div");
+        ui_set_attribute(engine, tile, "style",
+                         "position:absolute;left:20px;top:20px;width:4px;height:4px;");
+        ui_set_background(
+            engine, tile,
+            "url(\"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAUAAAAECAYAAABGM/VAAAAAGUlEQVR4AWP8DwQMaICJAQtgYsACmBiwAABGbQQETs+8zgAAAABJRU5ErkJggg==\") center / contain no-repeat");
+        ui_append_to_root(engine, tile);
+        pal::UiRmlRuntime runtime(engine, window, 640, 480);
+        pal::update_ui_rml_runtime(runtime, 640, 480);
+        const auto& paint = pal::record_ui_rml_frame(runtime, 640, 480);
+        const auto image = std::ranges::find_if(
+            paint.draws, [](const auto& draw) { return draw.texture_id != 0; });
+        assert(image != paint.draws.end());
+        const auto& corner = paint.vertices.at(paint.indices.at(image->first_index));
+        assert(corner.x == 20 && corner.y == 21);
     }
     SDL_DestroyWindow(window);
     SDL_Quit();

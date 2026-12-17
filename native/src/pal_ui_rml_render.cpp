@@ -440,11 +440,15 @@ const UiRenderTexture& UiRenderRecorder::Texture::for_quad(const Geometry& geome
         next_id++, w, h, std::make_shared<const std::vector<std::uint8_t>>(std::move(pixels)));
 }
 
+static bool axis_aligned_ui_transform(const Rml::Matrix4f& transform) {
+    return transform[0][1] == 0 && transform[1][0] == 0 && transform.GetRow(3)[0] == 0 &&
+           transform.GetRow(3)[1] == 0 && transform[3][3] == 1;
+}
+
 #if BBLITE_UI_INLINE_SVG
 static float svg_layer_scale(const Rml::Matrix4f& transform) {
     const float scale = transform[0][0];
-    if (scale > 0 && scale == transform[1][1] && transform[0][1] == 0 && transform[1][0] == 0 &&
-        transform.GetRow(3)[0] == 0 && transform.GetRow(3)[1] == 0 && transform[3][3] == 1)
+    if (scale > 0 && scale == transform[1][1] && axis_aligned_ui_transform(transform))
         return scale;
     return 1;
 }
@@ -563,13 +567,17 @@ void UiRenderRecorder::RenderGeometry(Rml::CompiledGeometryHandle handle, Rml::V
         if (texture.nearest)
             draw_nearest = true;
         const bool fractional = min_x != std::round(min_x) || min_y != std::round(min_y);
+        // A rotated or skewed image without its own layer is sampled directly.
+        // Resizing it in local space first would filter the same texels twice.
+        const bool direct = draw_nearest
+                                ? !texture.nearest || (fractional && !texture.transform_layer)
+                                : !texture.transform_layer && !axis_aligned_ui_transform(transform);
         const UiRenderTexture& sampled =
 #if BBLITE_UI_INLINE_SVG
             sample_layer ? texture.svg_layer(next_texture_id) :
 #endif
-            draw_nearest && (!texture.nearest || (fractional && !texture.transform_layer))
-                ? texture
-                : texture.for_quad(geometry, {max_x - min_x, max_y - min_y}, next_texture_id);
+            direct ? texture
+                   : texture.for_quad(geometry, {max_x - min_x, max_y - min_y}, next_texture_id);
         texture_id = sampled.id;
         if (std::none_of(
                 frame.textures.begin(), frame.textures.end(),

@@ -3,6 +3,7 @@
 #include "pal_ui_style_properties.hpp"
 #include <RmlUi/Core/Element.h>
 #include <RmlUi/Core/PropertyDefinition.h>
+#include <RmlUi/Core/PropertySpecification.h>
 #include <RmlUi/Core/StyleSheetSpecification.h>
 #include <RmlUi/Core/Transform.h>
 #include <bblite/js_data.hpp>
@@ -75,8 +76,13 @@ inline Rml::String ui_background_offsets(std::string_view position) {
         tokens.pop_back();
     if (tokens.empty() || tokens.size() > 2)
         throw std::runtime_error("Unrepresented UI background position: " + std::string(position));
-    if (tokens.size() == 1)
+    if (tokens.size() == 1) {
+        // A CSS-wide keyword applies to both axes through the shorthand parser.
+        if (Rml::PropertySpecification::ParseCssWideKeyword(tokens.front()) !=
+            Rml::PropertySpecification::CssWideKeyword::None)
+            return tokens.front();
         tokens.emplace_back("center");
+    }
     if (tokens[0] == "top" || tokens[0] == "bottom" || tokens[1] == "left" || tokens[1] == "right")
         std::swap(tokens[0], tokens[1]);
     const auto offset = [](const std::string& token, std::string_view start,
