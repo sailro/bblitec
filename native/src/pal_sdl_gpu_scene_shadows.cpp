@@ -90,7 +90,8 @@ void run_esm_blur(GpuState& state, SDL_GPUCommandBuffer* command, std::uint32_t 
 #endif
 
 #if BBLITE_HAS_PBR_RENDERER && BBLITE_SHADOW_RECEIVERS
-void update_shadow_generators(GpuState& state, const Scene& scene, Engine& engine) {
+void update_shadow_generators(GpuState& state, const Scene& scene, Engine& engine,
+                              GpuBufferUploadBatch& uploads) {
     if (engine.shadow_generators.empty())
         return;
     for (std::size_t index = 0; index < state.shadow_generators.size(); ++index) {
@@ -183,12 +184,10 @@ void update_shadow_generators(GpuState& state, const Scene& scene, Engine& engin
                 gpu_error("a shadow generator has no rendered map.");
             }
             if (!gpu.info) {
-                gpu.info = upload_buffer(state.device, SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ,
-                                         block.bytes.data(), block.size);
+                gpu.info = uploads.upload(SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ,
+                                          block.bytes.data(), block.size);
             } else if (moved) {
-                // `update_buffer` costs a transfer buffer and a second
-                // command submit, so it runs only when the block moved.
-                update_buffer(state.device, gpu.info, block.bytes.data(), block.size);
+                uploads.update(gpu.info, block.bytes.data(), block.size);
             }
         });
 }

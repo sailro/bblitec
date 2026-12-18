@@ -1779,10 +1779,11 @@ void ensure_pinned_bone_sampler(GpuState& state);
  * why the transcribed skin path needs no separate world matrix either -- so this
  * uploads it unchanged. Where the Dawn backend writes the texture through its
  * queue at resolve time, a copy pass cannot open inside a render pass, so this
- * backend streams every resolved palette before the frame's passes begin, on
- * its own submission the way the per-frame vertex re-uploads already do.
+ * backend stages every resolved palette into the frame's upload batch before
+ * the passes begin.
  */
-void write_pinned_bone_texture(GpuState& state, GpuMesh& mesh, const MeshRecord& record);
+void write_pinned_bone_texture(GpuState& state, GpuMesh& mesh, const MeshRecord& record,
+                               GpuBufferUploadBatch& uploads);
 
 #endif
 
@@ -1961,7 +1962,8 @@ void run_esm_blur(GpuState& state, SDL_GPUCommandBuffer* command, std::uint32_t 
                   bool vertical);
 #endif
 
-void update_shadow_generators(GpuState& state, const Scene& scene, Engine& engine);
+void update_shadow_generators(GpuState& state, const Scene& scene, Engine& engine,
+                              GpuBufferUploadBatch& uploads);
 
 /**
  * A CSM receiver texture as a binding (`getCsmReceiverTexture`): the

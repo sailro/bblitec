@@ -838,7 +838,22 @@ public:
         // The placement alignment a texture copy source keeps on every driver.
         const std::size_t offset = reserve(texels.size(), 512);
         std::memcpy(bytes_.get() + offset, texels.data(), texels.size());
-        texture_uploads_.push_back({texture, offset, x, y, width, height});
+        texture_uploads_.push_back({texture, offset, x, y, width, height, false});
+    }
+
+    /**
+     * Whole 2D base-level texture rewrite (any pixel format, tightly packed rows),
+     * uploaded in the same copy pass as the batch's buffers.
+     */
+    void update_texture_2d(SDL_GPUTexture* texture, const void* data, std::size_t byte_size,
+                           std::uint32_t width, std::uint32_t height, bool cycle = true) {
+        if (!texture || (!data && byte_size))
+            throw std::runtime_error("SDL texture write has no resource or source bytes.");
+        if (byte_size == 0 || width == 0 || height == 0)
+            return;
+        const std::size_t offset = reserve(byte_size, 512);
+        std::memcpy(bytes_.get() + offset, data, byte_size);
+        texture_uploads_.push_back({texture, offset, 0, 0, width, height, cycle});
     }
 
     // The queue's `submit(commandBuffers)` stays visible beside the batch's own.
@@ -902,7 +917,7 @@ public:
                                                     upload.height};
             const SDL_GPUTextureRegion destination{
                 upload.texture, 0, 0, upload.x, upload.y, 0, upload.width, upload.height, 1};
-            SDL_UploadToGPUTexture(copy, &source, &destination, false);
+            SDL_UploadToGPUTexture(copy, &source, &destination, upload.cycle);
         }
         copy.end();
         // Empty once recorded: submitting first submits the staged writes, which may be these.
@@ -915,6 +930,13 @@ public:
     void discard(const SDL_GPUBuffer* buffer) noexcept {
         std::erase_if(uploads_,
                       [buffer](const StagedUpload& upload) { return upload.buffer == buffer; });
+    }
+
+    /** Drops the staged writes to a texture being released: nothing can read them. */
+    void discard(const SDL_GPUTexture* texture) noexcept {
+        std::erase_if(texture_uploads_, [texture](const StagedTextureUpload& upload) {
+            return upload.texture == texture;
+        });
     }
 
 private:
@@ -987,6 +1009,7 @@ private:
         std::uint32_t y = 0;
         std::uint32_t width = 0;
         std::uint32_t height = 0;
+        bool cycle = false;
     };
 
     struct StagedUpload {

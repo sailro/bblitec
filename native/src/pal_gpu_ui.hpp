@@ -192,6 +192,45 @@ private:
     bool destination_drawn_ = false;
 };
 
+/**
+ * Leading prefix of external canvas draws on layer 0 when the remaining UI
+ * draws can be retained in a premultiplied overlay texture: nothing reads layer
+ * 0 (no backdrops, Difference, or Multiply composites into layer 0) and no
+ * external canvas draw or operation precedes the overlay.
+ */
+template <typename Textures>
+std::optional<std::size_t> ui_overlay_prefix_end(const UiRenderFrame& frame,
+                                                 const Textures& owned_textures) {
+    if (ui_frame_reads_target(frame) || frame.composite_first_index >= frame.indices.size())
+        return std::nullopt;
+    if (std::any_of(frame.composites.begin(), frame.composites.end(), [](const auto& composite) {
+            return composite.destination == 0 && composite.blend != UiBlendMode::Normal;
+        }))
+        return std::nullopt;
+    const auto is_external = [&](const UiRenderDraw& draw) {
+        return draw.texture_id && !owned_textures.contains(draw.texture_id);
+    };
+    std::size_t prefix_end = 0;
+    while (prefix_end < frame.draws.size() && frame.draws[prefix_end].layer == 0 &&
+           is_external(frame.draws[prefix_end])) {
+        ++prefix_end;
+    }
+    if (prefix_end == 0 || prefix_end >= frame.draws.size())
+        return std::nullopt;
+    if (std::any_of(frame.draws.begin() + static_cast<std::ptrdiff_t>(prefix_end),
+                    frame.draws.end(), is_external))
+        return std::nullopt;
+    if (std::any_of(frame.operations.begin(), frame.operations.end(),
+                    [&](const UiRenderOperation& op) { return op.before_draw < prefix_end; }))
+        return std::nullopt;
+    return prefix_end;
+}
+
+/** Orthographic projection mapping pixel coordinates [0, width] x [0, height] to clip space. */
+inline std::array<float, 16> ui_ortho_projection(std::uint32_t width, std::uint32_t height) {
+    return {2.0f / width, 0, 0, 0, 0, -2.0f / height, 0, 0, 0, 0, .0001f, 0, -1, 1, 0, 1};
+}
+
 /** Backend-independent target/resolve and clear choice for one run. */
 template <typename Target, typename Color> struct UiRunTargets {
     Target draw{}, resolve{};

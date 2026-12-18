@@ -1931,9 +1931,8 @@ public:
             // A palette is per PLAN ITEM, not per draw, and the same item
             // is drawn by the main lists and again by every task that names
             // it as a caster -- a cascaded generator alone draws each of its
-            // casters once per cascade. Each upload is a transfer buffer, a
-            // copy pass and its own submit, so the sweep streams an item
-            // once and the later sightings of it cost one lookup.
+            // casters once per cascade. The sweep stages each item once into
+            // the frame upload batch and later sightings cost one lookup.
             auto& data = run.data_;
             Engine& engine = data.engine;
             GpuState& state = rows.state;
@@ -1982,7 +1981,8 @@ public:
 #endif
                     if (!skeleton_draw)
                         continue;
-                    write_pinned_bone_texture(state, meshes[draw.item_index], palette_mesh);
+                    write_pinned_bone_texture(state, meshes[draw.item_index], palette_mesh,
+                                              rows.uploads);
                     streamed[draw.item_index] = true;
                 }
             };
@@ -2034,7 +2034,7 @@ public:
                 upload_clustered_lights(rows.state.device, engine, *clustered, scene.camera,
                                         static_cast<double>(outcome.surface_extent.width),
                                         static_cast<double>(outcome.surface_extent.height),
-                                        rows.state.clustered);
+                                        rows.state.clustered, rows.uploads);
             }
 #endif
         }
@@ -2051,8 +2051,8 @@ public:
 #if BBLITE_HAS_BILLBOARDS
             // A build since the last frame (its renderable version) may have
             // changed the systems the scene draws; their passes follow before
-            // any draw reads them. Uploaded here because the upload submits a
-            // command buffer of its own; the draw reads the same view.
+            // any draw reads them. Staged into the frame upload batch so the
+            // draw reads the same view in one submit.
             GpuState& state = rows.state;
             if (state.billboard_renderable_version != run.data_.scene.state->renderable_version)
                 sync_billboard_passes(state.device, run.data_.engine, run.data_.scene,
@@ -2061,7 +2061,7 @@ public:
                                       state.sample_count);
             for (BillboardPass& billboard : state.billboard_passes) {
                 upload_billboard_pass(state.device, run.data_.scene, run.data_.engine, billboard,
-                                      outcome.pass.matrices.view, delta_ms);
+                                      outcome.pass.matrices.view, delta_ms, rows.uploads);
             }
 #endif
         }
@@ -2076,7 +2076,7 @@ public:
             const CameraPassMatrices& matrices = outcome.pass.matrices;
             const CameraRecord* const camera = scene_camera(engine, run.data_.scene);
             for (SplatPass& splat : state.splat_passes) {
-                upload_splat_pass(state.device, engine, splat, camera, matrices.view);
+                upload_splat_pass(engine, splat, camera, matrices.view, rows.uploads);
             }
 #endif
         }
@@ -2278,7 +2278,7 @@ public:
                         graph_scene, engine, geometry_pass_camera(engine, graph_scene),
                         graph_extent.width, graph_extent.height);
 #if BBLITE_SHADOW_RECEIVERS
-                    update_shadow_generators(state, graph_scene, engine);
+                    update_shadow_generators(state, graph_scene, engine, frame_buffer_uploads);
                     if (const std::vector<TaskHandle> moved =
                             take_moved_task_lists(state.shadow_refresh);
                         !moved.empty())
@@ -3655,19 +3655,20 @@ public:
                             // geometry fragment whose gp the shader compile
                             // demoted out of SDL_GPU's four uniform slots --
                             // which happens to either family once scene, lights,
-                            // mesh and material fill them. The upload runs on its
-                            // own command buffer, submitted (and so executed)
-                            // ahead of this frame's, and cycles the buffer so a
-                            // frame still in flight keeps last frame's contents.
+                            // mesh and material fill them. Staged and recorded
+                            // into this frame's command buffer before the pass,
+                            // cycling the buffer so an in-flight frame keeps
+                            // last frame's contents.
                             {
                                 if (!geometry.params) {
-                                    geometry.params = upload_buffer(
-                                        state.device, SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ,
-                                        &geometry_params, sizeof(geometry_params));
+                                    geometry.params = frame_buffer_uploads.upload(
+                                        SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ, &geometry_params,
+                                        sizeof(geometry_params));
                                 } else {
-                                    update_buffer(state.device, geometry.params, &geometry_params,
-                                                  sizeof(geometry_params));
+                                    frame_buffer_uploads.update(geometry.params, &geometry_params,
+                                                                sizeof(geometry_params));
                                 }
+                                frame_buffer_uploads.record(command);
                             }
 #endif
                             task_depth.texture = geometry.depth;

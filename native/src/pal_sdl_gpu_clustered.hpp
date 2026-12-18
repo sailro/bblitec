@@ -109,18 +109,17 @@ inline void create_clustered_textures(SDL_GPUDevice* device,
 inline void upload_clustered_lights(SDL_GPUDevice* device, Engine& engine,
                                     ClusteredLightContainer& container, CameraHandle camera,
                                     double target_width, double target_height,
-                                    ClusteredLightGpu& gpu) {
+                                    ClusteredLightGpu& gpu, GpuBufferUploadBatch& uploads) {
     create_clustered_textures(device, container, gpu);
     sync_clustered_payloads(
         engine, container, gpu.uploaded, camera, target_width, target_height,
         [&](const void* bytes, std::size_t size) {
             if (!gpu.params)
-                gpu.params = upload_buffer(device,
-                                           SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ |
-                                               SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ,
-                                           bytes, size);
+                gpu.params = uploads.upload(SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ |
+                                                SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ,
+                                            bytes, size);
             else
-                update_buffer(device, gpu.params, bytes, size);
+                uploads.update(gpu.params, bytes, size);
         },
         [&](ClusteredTexture slot, const void* bytes, std::size_t size,
             const ClusteredTextureWrite& write) {
@@ -128,9 +127,9 @@ inline void upload_clustered_lights(SDL_GPUDevice* device, Engine& engine,
                                  : slot == ClusteredTexture::cells ? gpu.cells
                                                                    : gpu.indices;
             // SDL reads the region's rows tightly packed, which is the
-            // pitch the pin's own `bytesPerRow` states.
-            upload_2d_texture_into(device, texture, bytes, size, write.width, write.height,
-                                   "clustered payload upload");
+            // pitch the pin's own `bytesPerRow` states. Keep `cycle=false` so
+            // partial region updates preserve unwritten rows.
+            uploads.update_texture_2d(texture, bytes, size, write.width, write.height, false);
         });
 }
 

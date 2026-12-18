@@ -165,22 +165,9 @@ inline void render_ui_composite_sdl_gpu(
             const SDL_GPUBufferBinding vertex_binding{vertices, 0}, index_binding{indices, 0};
             const SDL_GPUTextureSamplerBinding texture{textures.get(plan.result).value, sampler};
             const auto destination_rect = ui_layer_target(frame, composite.destination).rect;
-            const std::array<float, 16> projection{2.0f / destination_rect.width,
-                                                   0,
-                                                   0,
-                                                   0,
-                                                   0,
-                                                   -2.0f / destination_rect.height,
-                                                   0,
-                                                   0,
-                                                   0,
-                                                   0,
-                                                   .0001f,
-                                                   0,
-                                                   -1,
-                                                   1,
-                                                   0,
-                                                   1};
+            const auto projection = ui_ortho_projection(
+                static_cast<std::uint32_t>(destination_rect.width),
+                static_cast<std::uint32_t>(destination_rect.height));
             const std::array<float, 2> translation{0, 0};
             SdlGpuWriteDevice{}.write_vertex_uniform(command, 0, projection.data(),
                                                      sizeof(projection));

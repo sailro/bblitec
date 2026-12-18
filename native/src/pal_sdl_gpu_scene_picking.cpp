@@ -552,8 +552,12 @@ PickingInfo pick_sdl_gpu_scene(GpuState& state, Engine& engine,
 #if BBLITE_HAS_SPLATS
     // Source updateData writes its existing textures immediately;
     // submit those copies before opening the pick command buffer.
-    for (SplatPass& splat : state.splat_passes) {
-        sync_splat_data(state.device, handle_at(engine.splat_meshes, splat.mesh), splat);
+    {
+        GpuBufferUploadBatch splat_uploads(state.device);
+        for (SplatPass& splat : state.splat_passes) {
+            sync_splat_data(handle_at(engine.splat_meshes, splat.mesh), splat, splat_uploads);
+        }
+        splat_uploads.submit();
     }
 #endif
 
@@ -597,7 +601,7 @@ PickingInfo pick_sdl_gpu_scene(GpuState& state, Engine& engine,
 #endif
 #if BBLITE_PBR_VARIANTS > 0 || BBLITE_STANDARD_SKELETON
         if (record.skinned)
-            write_pinned_bone_texture(state, gpu, record);
+            write_pinned_bone_texture(state, gpu, record, pose_uploads);
 #endif
     }
     // Queue uploads before recording the pick so SDL buffer cycling

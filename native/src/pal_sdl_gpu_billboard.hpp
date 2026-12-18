@@ -284,7 +284,7 @@ inline void sync_billboard_passes(SDL_GPUDevice* device, const Engine& engine, c
  */
 inline void upload_billboard_pass(SDL_GPUDevice* device, const Scene& scene, Engine& engine,
                                   BillboardPass& pass, const std::array<float, 16>& view,
-                                  double delta_ms) {
+                                  double delta_ms, GpuBufferUploadBatch& uploads) {
     const BillboardSystemRecord& system = handle_at(engine.billboard_systems, pass.system);
     // The pin advances the clock in `_update`, before and regardless of
     // whether the sorted instance data moved.
@@ -293,6 +293,7 @@ inline void upload_billboard_pass(SDL_GPUDevice* device, const Scene& scene, Eng
     }
     ensure_billboard_instance_capacity(system, pass, [&](std::uint32_t capacity) {
         SDL_GPUBuffer* grown = create_billboard_instances(device, capacity);
+        uploads.discard(pass.instances);
         SDL_ReleaseGPUBuffer(device, pass.instances);
         pass.instances = grown;
     });
@@ -302,17 +303,13 @@ inline void upload_billboard_pass(SDL_GPUDevice* device, const Scene& scene, Eng
         const PixelsTexture& extra = system.custom_textures[index];
         if (pass.extra_versions.at(index) == extra.rgba.version())
             continue;
-        upload_2d_texture_into(device, pass.textures.at(index + 1u).texture, extra.rgba.data(),
-                               extra.rgba.size(), extra.width, extra.height,
-                               "billboard custom texture update");
+        uploads.update_texture_2d(pass.textures.at(index + 1u).texture, extra.rgba.data(),
+                                  extra.rgba.size(), extra.width, extra.height, true);
         pass.extra_versions[index] = extra.rgba.version();
     }
 #endif
     // One gating rule for both backends (`billboard_needs_upload`):
-    // `update_buffer` creates a transfer buffer and submits a command
-    // buffer of its own, so re-uploading an identical buffer every frame
-    // is the one real per-frame cost here -- every other upload in this
-    // renderer is version-gated the same way.
+    // every upload in this renderer is version-gated and staged into the frame batch.
     const Vec3d fo_offset = frame_floating_origin_offset(scene, engine);
     if (!billboard_needs_upload(system, pass.upload_stamp, view, fo_offset)) {
         return;
@@ -321,7 +318,7 @@ inline void upload_billboard_pass(SDL_GPUDevice* device, const Scene& scene, Eng
     // scene's camera.
     upstream::billboard_upload_instances(system, scene_camera(engine, scene) != nullptr, view,
                                          pass.sorted, fo_offset);
-    update_buffer(device, pass.instances, pass.sorted.data(), pass.sorted.size() * sizeof(float));
+    uploads.update(pass.instances, pass.sorted.data(), pass.sorted.size() * sizeof(float));
     stamp_billboard_upload(pass.upload_stamp, system, view, fo_offset);
 }
 

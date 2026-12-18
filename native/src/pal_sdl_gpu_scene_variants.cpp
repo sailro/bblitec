@@ -671,12 +671,14 @@ void ensure_pinned_bone_sampler(GpuState& state) {
     }
 }
 
-void write_pinned_bone_texture(GpuState& state, GpuMesh& mesh, const MeshRecord& record) {
+void write_pinned_bone_texture(GpuState& state, GpuMesh& mesh, const MeshRecord& record,
+                               GpuBufferUploadBatch& uploads) {
     ensure_pinned_bone_sampler(state);
     sync_pinned_bone_palette(
         mesh, record,
         [&](const BonePaletteLayout& palette) {
             if (mesh.pinned_bone_texture) {
+                uploads.discard(mesh.pinned_bone_texture);
                 SDL_ReleaseGPUTexture(state.device, mesh.pinned_bone_texture);
             }
             mesh.pinned_bone_texture =
@@ -684,8 +686,8 @@ void write_pinned_bone_texture(GpuState& state, GpuMesh& mesh, const MeshRecord&
                                      "SDL_CreateGPUTexture pinned bone palette");
         },
         [&](const float* floats, const BonePaletteLayout& palette) {
-            upload_pinned_float_texture(state, mesh.pinned_bone_texture, floats, palette.width,
-                                        palette.height, palette.bytes);
+            uploads.update_texture_2d(mesh.pinned_bone_texture, floats, palette.bytes,
+                                      palette.width, palette.height, true);
         });
 }
 #endif

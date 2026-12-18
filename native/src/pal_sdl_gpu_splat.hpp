@@ -263,14 +263,15 @@ create_splat_pass(SDL_GPUDevice* device,
 /** Reuse the pin's existing textures when updateData commits equal-size rows.
  * Picking calls this without sorting: the pin publishes texture writes at
  * updateData, but its next frame owns the new depth order. */
-inline void sync_splat_data(SDL_GPUDevice* device, const SplatMeshRecord& record, SplatPass& pass) {
+inline void sync_splat_data(const SplatMeshRecord& record, SplatPass& pass,
+                            GpuBufferUploadBatch& uploads) {
     if (pass.data_version == record.data_version)
         return;
     const auto payloads = upstream::splat_texture_payloads(record);
     for (std::size_t slot = 0; slot < payloads.size(); ++slot) {
-        upload_2d_texture_into(device, pass.textures[slot].texture, payloads[slot]->data(),
-                               payloads[slot]->size() * sizeof(float), record.texture_width,
-                               record.texture_height, "splat data update");
+        uploads.update_texture_2d(pass.textures[slot].texture, payloads[slot]->data(),
+                                  payloads[slot]->size() * sizeof(float), record.texture_width,
+                                  record.texture_height, true);
     }
     // updateData resets this snapshot; let the unchanged pinned epsilon
     // decide whether the next frame's camera/world kernel requires a sort.
@@ -283,13 +284,13 @@ inline void sync_splat_data(SDL_GPUDevice* device, const SplatMeshRecord& record
  * epsilon, then upload the order. The UBO is pushed at record time on this
  * backend, so only the order lands here.
  */
-inline void upload_splat_pass(SDL_GPUDevice* device, const Engine& engine, SplatPass& pass,
-                              const CameraRecord* camera, const std::array<float, 16>& view) {
+inline void upload_splat_pass(const Engine& engine, SplatPass& pass, const CameraRecord* camera,
+                              const std::array<float, 16>& view, GpuBufferUploadBatch& uploads) {
     // The renderable's own update returns before its work without a camera.
     if (upstream::splat_update_returns(camera))
         return;
     const SplatMeshRecord& record = handle_at(engine.splat_meshes, pass.mesh);
-    sync_splat_data(device, record, pass);
+    sync_splat_data(record, pass, uploads);
 
     // Composed once here for both the sort gate and the draw's uniforms,
     // exactly as the Dawn upload composes it once for both.
@@ -304,8 +305,7 @@ inline void upload_splat_pass(SDL_GPUDevice* device, const Engine& engine, Splat
     for (std::size_t i = 0; i < pass.cpu_order.size(); ++i) {
         pass.order_floats[i] = static_cast<float>(pass.cpu_order[i]);
     }
-    update_buffer(device, pass.order, pass.order_floats.data(),
-                  pass.order_floats.size() * sizeof(float));
+    uploads.update(pass.order, pass.order_floats.data(), pass.order_floats.size() * sizeof(float));
 }
 
 /** Records the splat draw into a pass the scene renderer already began. */

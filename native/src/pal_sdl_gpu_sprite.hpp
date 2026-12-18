@@ -506,9 +506,8 @@ inline void upload_sprite_layer_gpu(SDL_GPUDevice* device, Engine& engine,
         if (gpu.extra_uploaded_versions[extra_index] == extra.rgba.version()) {
             continue;
         }
-        upload_2d_texture_into(device, gpu.textures[extra_index + 1u].texture, extra.rgba.data(),
-                               extra.rgba.size(), extra.width, extra.height,
-                               "sprite custom texture update");
+        buffer_uploads.update_texture_2d(gpu.textures[extra_index + 1u].texture, extra.rgba.data(),
+                                         extra.rgba.size(), extra.width, extra.height, true);
         gpu.extra_uploaded_versions[extra_index] = extra.rgba.version();
     }
     // The pin advances the clock in `_update`, before and regardless of
