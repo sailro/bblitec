@@ -40,6 +40,42 @@ test(
     },
 );
 
+test("audio startup reports device failures across threads and releases ended callbacks", (t) => {
+    if (!optionalNativeFixtureTools() || !nativeFixtureLibrary("labsound"))
+        return t.skip("LabSound fixture tools unavailable.");
+    const { cpp } = compileIrSource(
+        `const context = new AudioContext();
+const voice = context.createOscillator();
+voice.connect(context.destination);
+voice.onended = () => {
+    voice.disconnect();
+    console.log("ended");
+    globalThis.close();
+};
+voice.start();
+voice.stop(context.currentTime + 0.04);`,
+        { fileName: "audio.ts" },
+    );
+    const output = resolve("artifacts/audio-events-check");
+    mkdirSync(output, { recursive: true });
+    writeFileSync(
+        resolve(output, "program.hpp"),
+        cpp + headlessRealmHost({ timeoutMs: 3000 }),
+    );
+    assert.match(
+        runLabSoundFixture({
+            output,
+            source: "test/fixtures/audio-events-check.cpp",
+            flags: [
+                "/DBBLITE_HAS_AUDIO_OSCILLATOR=1",
+                "/DBBLITE_WORKERS=1",
+                ...OBSERVE_CONSOLE_FLAGS,
+            ],
+        }),
+        /^ended$/m,
+    );
+});
+
 test("media stream sources retain their input and route live tracks across audio contexts", (t) => {
     const { cpp, manifest } = compileIrSource(
         `const context = new AudioContext();

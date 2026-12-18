@@ -35,6 +35,7 @@
 #include <cmath>
 #include <condition_variable>
 #include <limits>
+#include <string>
 #include <string_view>
 #include <cstdio>
 #include <memory>
@@ -75,6 +76,8 @@ public:
         const bool initialized = SDL_InitSubSystem(SDL_INIT_AUDIO);
         {
             const std::lock_guard lock(mutex_);
+            // The thread that opens a device cannot read the main thread's SDL error.
+            error_ = initialized ? "" : SDL_GetError();
             state_ = initialized ? State::initialized : State::failed;
         }
         ready_.notify_all();
@@ -92,9 +95,11 @@ public:
                                      "thread, which has neither initialized nor announced it.");
     }
     /** Any thread, before a device opens: whether SDL's audio is up, once announced work ends. */
-    bool available() {
+    bool available(std::string* error = nullptr) {
         std::unique_lock lock(mutex_);
         ready_.wait(lock, [&] { return state_ != State::announced; });
+        if (error && state_ == State::failed)
+            *error = error_;
         return state_ == State::initialized;
     }
 
@@ -103,7 +108,13 @@ private:
     std::mutex mutex_;
     std::condition_variable ready_;
     State state_ = State::absent;
+    std::string error_;
 };
+
+inline std::runtime_error playback_device_error(const char* operation, const std::string& reason) {
+    return std::runtime_error(std::string("Audio: SDL could not open a playback device. ") +
+                              operation + ": " + reason);
+}
 
 class AudioDeviceSdl3 final : public lab::AudioDevice {
 public:
@@ -119,9 +130,8 @@ public:
 
         stream_.value = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec,
                                                   &AudioDeviceSdl3::feed, this);
-        if (!stream_.value) {
-            return;
-        }
+        if (!stream_.value)
+            throw playback_device_error("SDL_OpenAudioDeviceStream", SDL_GetError());
 
         _outConfig.desired_channels = static_cast<std::uint32_t>(spec.channels);
         _outConfig.desired_samplerate = static_cast<float>(spec.freq);
@@ -160,9 +170,6 @@ public:
                         0.0f);
     }
 
-    /** Whether the SDL device came up at all; the PAL turns this into a throw. */
-    bool opened() const { return stream_.value != nullptr; }
-
     bool set_sink_id(std::string_view sink_id) {
         SDL_AudioDeviceID target_id = SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK;
         if (!sink_id.empty() && sink_id != "default") {
@@ -176,7 +183,7 @@ public:
             }
             target_id = static_cast<SDL_AudioDeviceID>(parsed);
         }
-        if (target_id == current_device_id_ && stream_.value)
+        if (target_id == current_device_id_)
             return true;
 
         SDL_AudioSpec spec{};
@@ -192,10 +199,8 @@ public:
             return false;
 
         const bool was_running = running_;
-        if (stream_.value) {
-            SDL_PauseAudioStreamDevice(stream_.value);
-            SDL_DestroyAudioStream(stream_.value);
-        }
+        SDL_PauseAudioStreamDevice(stream_.value);
+        SDL_DestroyAudioStream(stream_.value);
         stream_.value = next_stream;
         current_device_id_ = target_id;
         if (was_running)
@@ -204,16 +209,13 @@ public:
     }
 
     void start() override {
-        if (!stream_.value)
-            return;
         if (!SDL_ResumeAudioStreamDevice(stream_.value))
             return;
         running_ = true;
     }
 
     void stop() override {
-        if (stream_.value)
-            SDL_PauseAudioStreamDevice(stream_.value);
+        SDL_PauseAudioStreamDevice(stream_.value);
         running_ = false;
     }
 

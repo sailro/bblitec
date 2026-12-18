@@ -789,15 +789,10 @@ bool audio_begin_context() {
 std::shared_ptr<AudioPlaybackDevice> audio_open_device(bool capture) {
     if (capture)
         return nullptr;
-    std::shared_ptr<AudioPlaybackDevice> device;
-    if (detail::SdlAudioSubsystem::instance().available())
-        device =
-            std::make_shared<AudioPlaybackDevice>(lab::AudioStreamConfig{}, requested_output());
-    if (!device || !device->opened()) {
-        throw std::runtime_error("Audio: SDL could not open a playback device. bblitec has no "
-                                 "silent fallback -- an unavailable device is the answer.");
-    }
-    return device;
+    std::string error;
+    if (!detail::SdlAudioSubsystem::instance().available(&error))
+        throw detail::playback_device_error("SDL_InitSubSystem", error);
+    return std::make_shared<AudioPlaybackDevice>(lab::AudioStreamConfig{}, requested_output());
 }
 
 AudioContextHandle audio_create_context() {
