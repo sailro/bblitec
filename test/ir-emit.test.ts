@@ -2604,6 +2604,27 @@ int main() {
     ir::native_typed_set(alias, js::TypedArray<std::uint8_t>(alias.buffer(), 0, 4));
     for (std::size_t i = 0; i < words.size(); ++i)
         assert(alias.load(i) == words.load(i));
+    // Array-like set reads the original length but converts each slot in order.
+    // A user conversion can replace later numbers and remove the last slot.
+    static js::Array<ir::Value> input;
+    static const ir::Class conversion{
+        "Conversion", nullptr,
+        {{"toString", [](const ir::Value&, js::Array<ir::Value>) {
+             input.resize(2);
+             input[1] = ir::Value(11.5);
+             return ir::Value(std::string("6.25"));
+         }}},
+        {}, nullptr, {}};
+    js::F32Array output(5);
+    for (bool boxed : {true, false}) {
+        input = {ir::make_instance(conversion), ir::Value(2.0), ir::Value(3.0)};
+        if (boxed)
+            ir::typed_set(ir::typed_value(output), ir::Value(input), 1);
+        else
+            ir::native_typed_set(output, input, 1);
+        assert(output.load(0) == 0 && output.load(1) == 6.25f && output.load(2) == 11.5f &&
+               std::isnan(output.load(3)) && output.load(4) == 0);
+    }
     js::U8CArray bytes(5);
     const auto clamped = ir::typed_value(bytes);
     ir::typed_set(clamped, ir::typed_value(js::F64Array{-1, 2.5, 3.5, 300}), -0.5);

@@ -5739,9 +5739,15 @@ void native_typed_set(js::TypedArray<T> target, const js::Array<double>& source,
 }
 
 template <typename T>
-void native_typed_set(js::TypedArray<T> target, const Array<Value>& source, double offset = 0.0) {
-    detail::native_typed_set_from(target, source.size(), offset,
-                                  [&](std::size_t i) { return to_number(source[i]); });
+void native_typed_set(js::TypedArray<T> target, Array<Value> source, double offset = 0.0) {
+    // Capture the length once. Coercion can run user code and resize the array,
+    // so only borrow numeric slots; keep other values alive during conversion.
+    detail::native_typed_set_from(target, source.size(), offset, [&](std::size_t i) {
+        if (i < source.size())
+            if (const auto* number = source[i].get_if<double>())
+                return *number;
+        return to_number(detail::array_element(source, static_cast<double>(i)));
+    });
 }
 
 template <typename T>
@@ -6131,6 +6137,9 @@ void typed_set(const Value& typed, const Source& source, double offset = 0.0) {
 
 /** `typed.set(source, offset)`: the source's numbers written from `offset`. */
 inline void typed_set(const Value& typed, const Value& source, double offset = 0.0) {
+    // Ordinary arrays already own their slots; don't materialize an iterator snapshot.
+    if (const auto* array = source.get_if<Array<Value>>())
+        return typed_set(typed, *array, offset);
     auto& numbers = typed_numbers(typed, "set");
     if (const auto* input = detail::typed_values(source)) {
         if (numbers.index() == input->index()) {
