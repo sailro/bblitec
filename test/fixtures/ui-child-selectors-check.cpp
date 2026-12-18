@@ -159,6 +159,28 @@ int main() {
         box->RemoveAttribute("data-flag");
         check_flag(false, false);
         box->RemoveChild(before);
+        // Child-list changes can affect a nested positional predicate, a following
+        // sibling's descendants, or the parent's own :empty match and its siblings.
+        sheet("#box:not(:first-child) #leaf");
+        check("leaf", false);
+        auto* first = row->InsertBefore(document->CreateElement("div"), box);
+        check("leaf", true);
+        sheet(".marker + #box #leaf, #box:nth-last-child(2)");
+        check("leaf", false);
+        first->SetClass("marker", true);
+        check("leaf", true);
+        auto* tail = row->AppendChild(document->CreateElement("div"));
+        check("box", true);
+        row->RemoveChild(tail);
+        check("box", false);
+        row->RemoveChild(first);
+        check("leaf", false);
+        sheet("#row:empty + #next #other");
+        check("other", false);
+        auto content = row->RemoveChild(box);
+        check("other", true);
+        row->AppendChild(std::move(content));
+        check("other", false);
         // A changed leaf can affect the subject, its descendants and its following siblings.
         sheet("div.group#row:has(> #box > .chosen), .group:has(.chosen) #box, "
               ".group:has(> #box > .chosen) + #next #other, .group:has(.chosen) ~ #last");

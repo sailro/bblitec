@@ -197,6 +197,23 @@ int main() try {
         outer->RemoveProperty("--size");
         update();
         check(leaf->GetClientWidth() == 10, "variable removal restores the fallback");
+        document->SetStyleSheetContainer(Rml::Factory::InstanceStyleSheetString(
+            "details > summary:not(:first-of-type), .row:nth-child(2), .marker + .item,"
+            ".warn:empty, .list:has(> .chosen) { background-color:red; }"));
+        update();
+        update();
+        const int before_insert = leaf->updates;
+        auto* sibling = outer->InsertBefore(document->CreateElement("div"), branch);
+        update();
+        check(leaf->updates == before_insert,
+              "inserting an unrelated sibling leaves the branch clean");
+        sibling->SetClass("marker", true);
+        update();
+        check(leaf->updates == before_insert, "a sibling selector cannot target this branch");
+        outer->RemoveChild(sibling);
+        update();
+        check(leaf->updates == before_insert,
+              "removing an unrelated sibling leaves the branch clean");
         auto detached = outer->RemoveChild(branch);
         update();
         leaf->SetProperty("width", "37px");
