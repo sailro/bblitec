@@ -1342,8 +1342,11 @@ const typedSet: Speller = (call, spelling) => {
             held: "void",
         };
     const elements = elementsOf(source.held);
+    const variant = variantOf(source.held);
     const input =
         sourceLane !== undefined ||
+        (variant?.absent === "none" &&
+            variant.members.every((member) => typedOf(member) !== undefined)) ||
         elements === "number" ||
         elements === "value"
             ? source.cpp
@@ -1398,6 +1401,16 @@ export const NATIVE_TYPED_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
         }),
     ]),
     ["set", typedSet],
+    [
+        "reverse",
+        (call, spelling) => {
+            plainArguments(call, spelling, 0, 0);
+            return {
+                cpp: `bbl::js::typed_array_reverse(${call.receiver!.cpp})`,
+                held: call.receiver!.held,
+            };
+        },
+    ],
     [
         "map",
         (call, spelling) => ({
@@ -3002,6 +3015,14 @@ export const IR_DOCUMENT_ROOTS: ReadonlyMap<string, "Html" | "Head" | "Body"> =
         ["document.body", "Body"],
     ]);
 
+const typedArrayElementTypes = [...TYPED_ARRAY_KINDS.keys()].map(
+    (name) => [name, typedArrayClassElementCpp(name)!] as const,
+);
+const typedArrayClasses = typedArrayElementTypes.map(
+    ([name, element]) =>
+        [name, `bbl::ir::detail::TypedClass<${element}>::table`] as const,
+);
+
 /**
  * The library globals read as values: the program's engine's document
  * roots (`IR_DOCUMENT_ROOTS`), each a retained UI element, spelled on the
@@ -3349,6 +3370,12 @@ export const IR_GLOBAL_VALUES: ReadonlyMap<
             held: "value",
         }),
     ],
+    ...typedArrayClasses.map(
+        ([name, table]): [string, () => SpelledIntrinsic] => [
+            name,
+            () => ({ cpp: `bbl::ir::class_value(${table})`, held: "value" }),
+        ],
+    ),
     ["isSecureContext", () => ({ cpp: "true", held: "boolean" })],
     ["crossOriginIsolated", () => ({ cpp: "false", held: "boolean" })],
     [
@@ -6362,9 +6389,8 @@ function collectionRows(): [string, Speller][] {
 
 /** Each typed array class: its construction, `from`, `of` and its methods. */
 function typedArrayRows(): [string, Speller][] {
-    return [...TYPED_ARRAY_KINDS.keys()]
-        .map((name) => [name, typedArrayClassElementCpp(name)!] as const)
-        .flatMap(([name, element]): [string, Speller][] => [
+    return typedArrayElementTypes.flatMap(
+        ([name, element]): [string, Speller][] => [
             [
                 name,
                 (call, spelling) => {
@@ -6430,6 +6456,10 @@ function typedArrayRows(): [string, Speller][] {
                 arrayMethod("typed_join", ["string"], 0, "string"),
             ],
             [`${name}.prototype.set`, typedSet],
+            [
+                `${name}.prototype.reverse`,
+                arrayMethod("typed_reverse", [], 0, "value"),
+            ],
             [
                 `${name}.prototype.indexOf`,
                 arrayMethod("typed_index_of", ["value", "number"], 1, "number"),
@@ -6609,7 +6639,8 @@ function typedArrayRows(): [string, Speller][] {
                     };
                 },
             ],
-        ]);
+        ],
+    );
 }
 
 /** `Error`, `TypeError` and `RangeError` called as constructors. */
@@ -8789,16 +8820,9 @@ export const IR_GLOBAL_CLASSES: ReadonlyMap<string, (value: string) => string> =
             ["ArrayBuffer", "bbl::ir::array_buffer_class"],
             ["DataView", "bbl::ir::data_view_class"],
             ["Blob", "bbl::ir::blob_class"],
-            ...[...TYPED_ARRAY_KINDS.keys()]
-                .map(
-                    (name) => [name, typedArrayClassElementCpp(name)!] as const,
-                )
-                .map(([name, element]) => [
-                    name,
-                    `bbl::ir::detail::TypedClass<${element}>::table`,
-                ]),
+            ...typedArrayClasses,
         ].map(([name, table]): [string, (value: string) => string] => [
-            name!,
-            (value) => `bbl::ir::instance_of(${value}, ${table!})`,
+            name,
+            (value) => `bbl::ir::instance_of(${value}, ${table})`,
         ]),
     ]);

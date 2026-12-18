@@ -1496,10 +1496,9 @@ export function buildStorageFlow(
                     if (isMapSite(allocation)) each(allocation.element);
                 });
         };
-        // A typed array's fill returns the typed array; its slice (a copy)
-        // and subarray (a view) are typed arrays of its elements.
+        // In-place operations return their receiver; ranges and maps have a new identity.
         const typed = self && typedArrayMethod(name);
-        if (self && typed?.method === "fill") {
+        if (self && (typed?.method === "fill" || typed?.method === "reverse")) {
             flow(self, result);
             return;
         }

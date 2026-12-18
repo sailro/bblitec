@@ -5549,6 +5549,7 @@ template <typename Values>
 
 /** `%TypedArray%.prototype.reverse`: the elements reversed in place; the result is the receiver. */
 template <typename Values> inline Values typed_array_reverse(Values values) {
+    values.buffer().require_attached();
     for (std::size_t low = 0, high = values.size(); low + 1 < high; ++low, --high) {
         const auto first = values.load(low);
         values.store(low, values.load(high - 1));

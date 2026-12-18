@@ -27,7 +27,7 @@ import {
     runGeneratedProgram,
     irRuntimeMacroFlags,
 } from "./native-fixture.js";
-import { nodeScript } from "./language-construct-programs.js";
+import { irCorpusPrograms, nodeScript } from "./language-construct-programs.js";
 
 const native = optionalNativeFixtureTools(false);
 
@@ -1715,7 +1715,8 @@ console.log(item.label, item.count, list[0], numbers[1]);
     assert.match(cpp, /bbl::ir::field_in\(/);
     assert.match(cpp, /bbl::ir::field_number_checked\(/);
     assert.match(cpp, /bbl::ir::element_in\(/);
-    assert.match(cpp, /bbl::ir::element_number_checked\(/);
+    assert.match(cpp, /bbl::ir::element_number_checked<float>\(/);
+    assert.match(cpp, /bbl::ir::set_element<float>\(/);
     return expectNodeOutput(t, "read-before-write", cpp, source);
 });
 
@@ -1799,18 +1800,57 @@ sample(box.values, 0);
     return expectNodeOutput(t, "typed-number", cpp, source);
 });
 
+test("checked typed reads and numeric writes guard the live array kind", (t) => {
+    const source = `
+function update(a: Float32Array, i: number): number {
+    a[i] = a[i]! + 0.75;
+    return a[i]!;
+}
+const box = { values: new Float32Array([3, 5]) };
+console.log(JSON.stringify(box.values), update(box.values, 1));
+Object.assign(box, { values: new Uint16Array([257, 513]) });
+console.log(update(box.values, 0), box.values[0]);
+Object.assign(box, { values: [9, 11] });
+console.log(update(box.values, 1), box.values[1]);
+`;
+    const { cpp } = compileIrSource(source, { fileName: "typed-access.ts" });
+    assert.match(cpp, /bbl::ir::element_number_checked<float>\(/);
+    assert.match(cpp, /bbl::ir::set_element<float>\(/);
+    return expectNodeOutput(t, "typed-access", cpp, source);
+});
+
+test("typed-array IR preserves constructor identity, union sources and in-place reversal", async (t) => {
+    const programs = irCorpusPrograms();
+    for (const name of [
+        "uint8-clamped-arrays-clamp-and-round-half-to-even",
+        "typed-array-set-and-constructor-sources",
+        "typed-array-spreads-and-reverse",
+    ]) {
+        const program = programs.find((entry) => entry.name === name);
+        assert.ok(program, name);
+        const { cpp } = compileIrSource(program.source, {
+            fileName: `${name}.ts`,
+        });
+        await expectNodeOutput(t, name, cpp, program.source);
+    }
+});
+
 test("typed-array set reads native sources even when the destination escapes", (t) => {
     const source = `
 function copy(dst: Float32Array, src: Float32Array) { dst.set(src, 1); }
 const out = new Float32Array(7);
 console.log(JSON.stringify(out));
 const input = new Float32Array([0, 1.5, 2]);
-copy(out, input.subarray(1));
-out.set(new Uint16Array([257, 513]), 3);
+const part = input.subarray(1);
+part.fill(1.5, -2, Infinity);
+copy(out, part);
+const words = new Uint16Array([513, 257]);
+const reversed = words.reverse();
+out.set(reversed, 3);
 const tail: number[] = [7, 8];
 out.set(tail, 5);
 input[1] = 9;
-console.log(out.join(), input[1]);
+console.log(out.join(), input[1], reversed === words, words[0]);
 `;
     const { cpp } = compileIrSource(source, {
         fileName: "typed-set-source.ts",
@@ -1820,6 +1860,8 @@ console.log(out.join(), input[1]);
         /bbl::ir::Value& \w+_dst, .*bbl::js::TypedArray<float> \w+_src/,
     );
     assert.match(cpp, /bbl::js::typed_array_subarray\(/);
+    assert.match(cpp, /bbl::ir::native_typed_fill\(/);
+    assert.match(cpp, /bbl::js::typed_array_reverse\(/);
     assert.match(cpp, /bbl::ir::native_typed_from<std::uint16_t>\(/);
     assert.match(cpp, /Binding<bbl::js::Array<double>>&? \w+_tail/);
     return expectNodeOutput(t, "typed-set-source", cpp, source);
@@ -2523,7 +2565,20 @@ int main() {
     const auto empty = ir::typed_value(js::F32Array{});
     ir::typed_set(dst, empty, 3);
     rejects(dst, empty, 4, "RangeError");
+    const auto missing = [&](double index) {
+        ir::set_element<float>(dst, index, 7.0);
+        assert(std::isnan(ir::element_number<float>(dst, index)));
+        try {
+            static_cast<void>(ir::element_number_checked<float>(dst, index));
+            assert(false);
+        } catch (const std::logic_error&) {
+            // A checked number read must reject undefined, not turn it into NaN.
+        }
+    };
+    missing(3);
+    missing(0.5);
     static_cast<void>(bits.buffer().detach());
+    missing(0);
     rejects(dst, empty, 0, "TypeError");
     rejects(empty, src, 0, "TypeError");
     js::U16Array words{1, 2, 3, 4};

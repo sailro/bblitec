@@ -47,7 +47,7 @@ Rules:
 | Functions | `call`, `apply`, `bind` |
 | Errors | `Error`, `TypeError`, `RangeError`, `AggregateError`, `DOMException`, `Error` subclasses |
 | URL | `URL`, `URLSearchParams` (`get`/`has`/`set`/`delete`/`toString`), `URL.createObjectURL`/`revokeObjectURL`, `AbortController`, `AbortSignal.throwIfAborted` |
-| Binary | `structuredClone` and message copies preserve cycles, aliases and view ranges; transferring an `ArrayBuffer` detaches the sender and its views. `ArrayBuffer` (`slice`, `isView`, `detached`), `DataView` getters, 8/16/32-bit integer/float/clamped typed arrays (`from`, `of`, `copyWithin`, `fill`, `includes`, `indexOf`, `join`, `set`, `slice`, `subarray`) |
+| Binary | `structuredClone` and message copies preserve cycles, aliases and view ranges; transferring an `ArrayBuffer` detaches the sender and its views. `ArrayBuffer` (`slice`, `isView`, `detached`), `DataView` getters, 8/16/32-bit integer/float/clamped typed arrays (`from`, `of`, `copyWithin`, `fill`, `includes`, `indexOf`, `join`, `reverse`, `set`, `slice`, `subarray`) |
 
 - Indexed `??` reads on numeric typed arrays and numeric views preserve missing-slot presence and lazy fallbacks.
 - Typed-array iteration retains its buffer owner and reads live elements on visit.

@@ -493,6 +493,12 @@ function containerOf(kind: Held): boolean {
     );
 }
 
+/** A declared lane selects a guarded fast path, never a reinterpretation. */
+function typedLaneHint(type: ts.Type | undefined): string {
+    const lane = type && typedArrayClassElementCpp(libraryName(type) ?? "");
+    return lane ? `<${lane}>` : "";
+}
+
 /** How a native array's or typed array's elements are held, read by index. */
 function indexedElements(kind: Held): Held | undefined {
     return (
@@ -8966,11 +8972,7 @@ class ProgramEmitter {
         const receiver = simple
             ? this.receiver(object, node)
             : this.boxed(object, node);
-        // A type hint selects a guarded fast path, never a reinterpretation.
-        const lane =
-            receiverType && index.held === "number"
-                ? typedArrayClassElementCpp(libraryName(receiverType) ?? "")
-                : undefined;
+        const lane = index.held === "number" ? typedLaneHint(receiverType) : "";
         return {
             cpp: `bbl::ir::element(${receiver}, ${key})`,
             held: "value",
@@ -8979,8 +8981,8 @@ class ProgramEmitter {
                 : {}),
             ...(index.held === "number"
                 ? {
-                      numeric: `bbl::ir::element_number${lane ? `<${lane}>` : ""}(${receiver}, ${key})`,
-                      checked: `bbl::ir::element_number_checked(${receiver}, ${key})`,
+                      numeric: `bbl::ir::element_number${lane}(${receiver}, ${key})`,
+                      checked: `bbl::ir::element_number_checked${lane}(${receiver}, ${key})`,
                   }
                 : {}),
         };
@@ -9488,7 +9490,7 @@ class ProgramEmitter {
                     ...(keyHeld === "number"
                         ? {
                               writeNumber: (value: string) =>
-                                  `bbl::ir::set_element(${holder}, ${key}, ${value}${scope.strictness});`,
+                                  `bbl::ir::set_element${typedLaneHint(target.object.type)}(${holder}, ${key}, ${value}${scope.strictness});`,
                           }
                         : {}),
                     held: "value",

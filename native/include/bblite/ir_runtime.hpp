@@ -3492,6 +3492,11 @@ struct TypedPropertyKey {
     return reference ? typed_numbers_of((*reference)->internal) : nullptr;
 }
 
+/** An annotation is only a hint: the live object can have another lane or be a plain array. */
+template <typename T> [[nodiscard]] inline js::TypedArray<T>* typed_lane(const Value& object) {
+    return std::get_if<js::TypedArray<T>>(typed_values(object));
+}
+
 /**
  * `use` of a number index's property key: a small array index's from a
  * table spelled once (an object keyed by ids reads it in a hot loop),
@@ -4225,29 +4230,39 @@ template <typename T>
     return number_or_nan(element(object, index));
 }
 
-/** Try the declared typed-array lane first; assertions need not match the live value. */
 template <typename T>
 [[nodiscard]] inline double element_number(const Value& object, double index) {
-    if (const auto* numbers = detail::typed_values(object))
-        if (const auto* values = std::get_if<js::TypedArray<T>>(numbers))
-            return js::number_at(*values, index);
+    if (const auto* values = detail::typed_lane<T>(object))
+        return js::number_at(*values, index);
     return element_number(object, index);
+}
+
+/** A native typed array's `values[index]` as a value: undefined out of range. */
+template <typename T>
+[[nodiscard]] std::optional<double> native_element_optional(const js::TypedArray<T>& values,
+                                                            double index) {
+    if (!js::array_has_index(values, index))
+        return std::nullopt;
+    return static_cast<double>(values.load(js::accepted_index(index)));
 }
 
 /** `object[index]` as `unbox<double>` reads it: a typed array's element without a value between. */
 [[nodiscard]] inline double element_number_checked(const Value& object, double index) {
     if (const auto* numbers = detail::typed_values(object)) {
         const auto read = std::visit(
-            [&](const auto& values) -> std::optional<double> {
-                if (!js::array_has_index(values, index))
-                    return std::nullopt;
-                return static_cast<double>(values.load(js::accepted_index(index)));
-            },
-            *numbers);
+            [&](const auto& values) { return native_element_optional(values, index); }, *numbers);
         if (read)
             return *read;
     }
     return unbox<double>(element(object, index));
+}
+
+template <typename T>
+[[nodiscard]] inline double element_number_checked(const Value& object, double index) {
+    if (const auto* values = detail::typed_lane<T>(object))
+        if (const auto read = native_element_optional(*values, index))
+            return *read;
+    return element_number_checked(object, index);
 }
 
 /** `object[index] = number` for a numeric index and unboxed number: avoids boxing and `to_number`. */
@@ -4266,6 +4281,15 @@ inline void set_element(const Value& object, double index, double number,
         PropertyCache cache;
         set(object, key, Value(number), cache, strictness);
     });
+}
+
+template <typename T>
+inline void set_element(const Value& object, double index, double number,
+                        Strictness strictness = Strictness::strict) {
+    if (auto* values = detail::typed_lane<T>(object))
+        js::typed_array_write(*values, index, number);
+    else
+        set_element(object, index, number, strictness);
 }
 
 /** `object[index] = value` for a number index: an array's or a typed array's element directly. */
@@ -5665,26 +5689,12 @@ template <typename T>
 template <typename T>
 js::TypedArray<T> native_typed_fill(js::TypedArray<T> values, double value, double start = 0.0,
                                     double end = std::numeric_limits<double>::infinity()) {
-    const auto len = static_cast<std::ptrdiff_t>(values.size());
-    if (len == 0)
-        return values;
-    const auto clamp_bound = [len](double raw) -> std::size_t {
-        if (std::isnan(raw) || raw == -std::numeric_limits<double>::infinity())
-            return 0;
-        if (raw == std::numeric_limits<double>::infinity())
-            return static_cast<std::size_t>(len);
-        const auto rel = static_cast<std::ptrdiff_t>(std::trunc(raw));
-        const auto pos = rel < 0 ? std::max<std::ptrdiff_t>(len + rel, 0) : std::min(rel, len);
-        return static_cast<std::size_t>(pos);
-    };
-    const std::size_t k = clamp_bound(start);
-    const std::size_t fin = clamp_bound(end);
-    if (k >= fin)
-        return values;
-    js::typed_array_write(values, static_cast<double>(k), value);
-    if (k + 1 < fin)
-        std::fill(values.begin() + static_cast<std::ptrdiff_t>(k + 1),
-                  values.begin() + static_cast<std::ptrdiff_t>(fin), values.load(k));
+    values.buffer().require_attached();
+    const auto stored = js::numeric_store_value<T>(value);
+    if (values.owns_elements())
+        js::array_fill_range(*values.storage(), stored, start, end);
+    else
+        js::array_fill_range(values, stored, start, end);
     return values;
 }
 
@@ -5715,6 +5725,12 @@ void native_typed_set(js::TypedArray<T> target, const js::TypedArray<U>& source,
     }
 }
 
+template <typename T, typename... U>
+void native_typed_set(js::TypedArray<T> target, const std::variant<js::TypedArray<U>...>& source,
+                      double offset = 0.0) {
+    std::visit([&](const auto& values) { native_typed_set(target, values, offset); }, source);
+}
+
 template <typename T>
 void native_typed_set(js::TypedArray<T> target, const js::Array<double>& source,
                       double offset = 0.0) {
@@ -5731,7 +5747,7 @@ void native_typed_set(js::TypedArray<T> target, const Array<Value>& source, doub
 template <typename T>
 void native_typed_set(js::TypedArray<T> target, const Value& source, double offset = 0.0) {
     if (const auto* typed = detail::typed_values(source)) {
-        std::visit([&](const auto& src) { native_typed_set(target, src, offset); }, *typed);
+        native_typed_set(target, *typed, offset);
         return;
     }
     if (const auto* arr = source.get_if<Array<Value>>()) {
@@ -5759,15 +5775,6 @@ template <typename T>
         js::typed_array_write(out, static_cast<double>(index), to_number(mapped));
     }
     return out;
-}
-
-/** A native typed array's `values[index]` as a value: undefined out of range. */
-template <typename T>
-[[nodiscard]] std::optional<double> native_element_optional(const js::TypedArray<T>& values,
-                                                            double index) {
-    if (!js::array_has_index(values, index))
-        return std::nullopt;
-    return static_cast<double>(values.load(js::array_index(index)));
 }
 
 /** A native typed array's `values[index]` as a value: undefined out of range. */
@@ -6312,6 +6319,13 @@ inline void typed_for_each(const Value& typed, const Value& callback,
         typed_numbers(typed, "filter"));
 }
 
+/** Reverse the view in place, preserving the receiver's identity. */
+inline Value typed_reverse(const Value& typed) {
+    std::visit([](auto& values) { js::typed_array_reverse(values); },
+               typed_numbers(typed, "reverse"));
+    return typed;
+}
+
 /** `typed.copyWithin(target, start, end)`: the typed array. */
 inline Value typed_copy_within(const Value& typed, double target, double start, double end) {
     std::visit([&](auto& values) { js::array_copy_within(values, target, start, end); },
@@ -6321,16 +6335,8 @@ inline Value typed_copy_within(const Value& typed, double target, double start, 
 
 /** `typed.fill(value, begin, end)`: the typed array. */
 inline Value typed_fill(const Value& typed, double value, double begin, double end) {
-    std::visit(
-        [&](auto& values) {
-            const auto [first, last] = js::relative_slice_bounds(values.size(), begin, end);
-            // The value converted once, as each store would convert it.
-            const auto stored =
-                js::numeric_store_value<typename std::decay_t<decltype(values)>::value_type>(value);
-            for (std::size_t index = first; index < last; ++index)
-                values.store(index, stored);
-        },
-        typed_numbers(typed, "fill"));
+    std::visit([&](auto& values) { native_typed_fill(values, value, begin, end); },
+               typed_numbers(typed, "fill"));
     return typed;
 }
 

@@ -1114,9 +1114,11 @@ export function checkNativeUses(context: NativeUsesContext): NativeUsesResult {
                             );
                         } else if (
                             value.callee.kind === "intrinsic" &&
-                            typedMethod(value.callee, "fill") &&
-                            value.arguments.length >= 1 &&
-                            value.arguments.length <= 3 &&
+                            ((typedMethod(value.callee, "fill") &&
+                                value.arguments.length >= 1 &&
+                                value.arguments.length <= 3) ||
+                                (typedMethod(value.callee, "reverse") &&
+                                    value.arguments.length === 0)) &&
                             value.arguments.every(
                                 (argument) => !argument.spread,
                             )
