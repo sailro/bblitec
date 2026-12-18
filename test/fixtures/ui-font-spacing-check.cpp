@@ -29,8 +29,11 @@ struct Recorder final : Rml::RenderInterface {
 
 struct System final : Rml::SystemInterface {
     double elapsed = 0;
+    int missing_faces = 0;
     double GetElapsedTime() override { return elapsed; }
-    bool LogMessage(Rml::Log::Type, const Rml::String& message) override {
+    bool LogMessage(Rml::Log::Type type, const Rml::String& message) override {
+        if (type == Rml::Log::LT_WARNING && message.starts_with("No font face defined."))
+            ++missing_faces;
         std::cerr << message << '\n';
         return false;
     }
@@ -137,6 +140,30 @@ int main() {
     assert(overridden.display() == Rml::Style::Display::Inline);
     assert(overridden.font_weight() == Rml::Style::FontWeight::Normal &&
            overridden.font_size() == 12.0f);
+    // An inherited zero size deliberately has no face. A missing family at a
+    // positive size still needs a diagnostic, and a valid face must recover.
+    auto* label = document->GetElementById("override");
+    auto* text = rmlui_dynamic_cast<Rml::ElementText*>(label->GetFirstChild());
+    assert(text);
+    const auto warnings = system.missing_faces;
+    label->SetProperty("font-size", "0px");
+    layout->Update();
+    Rml::String line = "old";
+    int length = 1;
+    float width = 1;
+    const auto generate = [&] {
+        return text->GenerateLine(line, length, width, 0, 800, 0, true, true, false);
+    };
+    assert(generate() && line.empty() && length == 0 && width == 0);
+    assert(system.missing_faces == warnings);
+    label->SetProperty("font-family", "missing-fixture");
+    label->SetProperty("font-size", "12px");
+    layout->Update();
+    const auto before_missing = system.missing_faces;
+    assert(generate() && system.missing_faces == before_missing + 1);
+    label->RemoveProperty("font-family");
+    layout->Update();
+    assert(generate() && line == "Inline" && width > 0);
     document->SetStyleSheetContainer(Rml::Factory::InstanceStyleSheetString(
         ".centered{position:absolute;left:50%;top:0;width:200px;height:40px;transform:translateX(-50%);transition:transform 0.05s;}"
         ".centered:active{transform:translateX(-50%) translateY(1px);}"));

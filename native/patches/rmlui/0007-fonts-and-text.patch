@@ -1,4 +1,4 @@
-Fonts and text layout/rasterization: fractional CSS font sizes, fractional
+Fonts and text layout/rasterization: zero-size font diagnostics, fractional CSS font sizes, fractional
 FreeType advances, kerning and letter-spacing through word wrapping,
 selection and geometry, owning FontFaceHandle with bounded caches and
 bitmap strike selection and shared fallback bitmaps (registered in Source/Core/CMakeLists.txt alongside
@@ -273,7 +273,7 @@ index ea0628a..7e98b8f 100644
  	const FontMetrics& metrics = font_engine_interface->GetFontMetrics(font_face_handle);
  	const RenderBox render_box = element->GetRenderBox(element_data.paint_area);
 diff --git a/Source/Core/ElementText.cpp b/Source/Core/ElementText.cpp
-index fe1dd2e..b1b19cf 100644
+index fe1dd2e..27873dc 100644
 --- a/Source/Core/ElementText.cpp
 +++ b/Source/Core/ElementText.cpp
 @@ -11,34 +11,95 @@
@@ -495,7 +495,18 @@ index fe1dd2e..b1b19cf 100644
  	}
  
  	if (decoration)
-@@ -245,6 +348,7 @@ bool ElementText::GenerateLine(String& line, int& line_length, float& line_width
+@@ -227,7 +330,9 @@ bool ElementText::GenerateLine(String& line, int& line_length, float& line_width
+ 	// Bail if we don't have a valid font face.
+ 	if (font_face_handle == 0)
+ 	{
+-		LogMissingFontFace(GetParentNode() ? GetParentNode() : this);
++		// A zero CSS font size intentionally has no face or glyphs to measure.
++		if (GetComputedValues().font_size() != 0.f)
++			LogMissingFontFace(GetParentNode() ? GetParentNode() : this);
+ 		return true;
+ 	}
+ 
+@@ -245,6 +350,7 @@ bool ElementText::GenerateLine(String& line, int& line_length, float& line_width
  	const TextShapingContext text_shaping_context{computed.language(), computed.direction(), computed.font_kerning(), computed.letter_spacing()};
  	TextTransform text_transform_property = computed.text_transform();
  	WordBreak word_break = computed.word_break();
@@ -503,7 +514,7 @@ index fe1dd2e..b1b19cf 100644
  
  	FontEngineInterface* font_engine_interface = GetFontEngineInterface();
  
-@@ -265,20 +369,41 @@ bool ElementText::GenerateLine(String& line, int& line_length, float& line_width
+@@ -265,20 +371,41 @@ bool ElementText::GenerateLine(String& line, int& line_length, float& line_width
  		// Generate the next token and determine its pixel-length.
  		bool break_line = BuildToken(token, next_token_begin, string_end, line.empty() && trim_whitespace_prefix, collapse_white_space,
  			break_at_endline, text_transform_property, decode_escape_characters);
@@ -550,7 +561,7 @@ index fe1dd2e..b1b19cf 100644
  					const int token_max_size = int(next_token_begin - token_begin);
  					const char* partial_string_end = token_begin + token_max_size;
  
-@@ -353,6 +478,22 @@ void ElementText::AddLine(Vector2f line_position, String line)
+@@ -353,6 +480,22 @@ void ElementText::AddLine(Vector2f line_position, String line)
  	geometry_dirty = true;
  }
  
@@ -573,7 +584,7 @@ index fe1dd2e..b1b19cf 100644
  void ElementText::SuppressAutoLayout()
  {
  	dirty_layout_on_change = false;
-@@ -378,6 +519,7 @@ void ElementText::OnPropertyChange(const PropertyIdSet& changed_properties)
+@@ -378,6 +521,7 @@ void ElementText::OnPropertyChange(const PropertyIdSet& changed_properties)
  
  		if (colour_changed)
  		{
@@ -581,7 +592,7 @@ index fe1dd2e..b1b19cf 100644
  			colour = new_colour;
  		}
  		if (opacity_changed)
-@@ -398,6 +540,7 @@ void ElementText::OnPropertyChange(const PropertyIdSet& changed_properties)
+@@ -398,6 +542,7 @@ void ElementText::OnPropertyChange(const PropertyIdSet& changed_properties)
  		changed_properties.Contains(PropertyId::RmlUi_Direction) || //
  		changed_properties.Contains(PropertyId::TextOverflow))
  	{
@@ -589,7 +600,7 @@ index fe1dd2e..b1b19cf 100644
  		font_face_changed = true;
  		geometry_dirty = true;
  
-@@ -491,14 +634,45 @@ void ElementText::GenerateGeometry(RenderManager& render_manager, const FontFace
+@@ -491,14 +636,45 @@ void ElementText::GenerateGeometry(RenderManager& render_manager, const FontFace
  	TexturedMeshList mesh_list;
  	mesh_list.reserve(geometry.size());
  
@@ -641,7 +652,7 @@ index fe1dd2e..b1b19cf 100644
  	{
  		mesh_list.clear();
  
-@@ -512,23 +686,27 @@ void ElementText::GenerateGeometry(RenderManager& render_manager, const FontFace
+@@ -512,23 +688,27 @@ void ElementText::GenerateGeometry(RenderManager& render_manager, const FontFace
  			StringIteratorU8 view(line.text, line.text.size());
  			--view;
  
@@ -679,7 +690,7 @@ index fe1dd2e..b1b19cf 100644
  	// Apply the new geometry and textures. Reuse the old geometry if the mesh matches, which can be relatively common
  	// where the layout is changed in a way that does not visually affect this element.
  	geometry.resize(mesh_list.size());
-@@ -540,6 +718,7 @@ void ElementText::GenerateGeometry(RenderManager& render_manager, const FontFace
+@@ -540,6 +720,7 @@ void ElementText::GenerateGeometry(RenderManager& render_manager, const FontFace
  		geometry[i].texture = mesh_list[i].texture;
  	}
  
@@ -687,7 +698,7 @@ index fe1dd2e..b1b19cf 100644
  	generated_decoration = Style::TextDecoration::None;
  	geometry_dirty = false;
  }
-@@ -678,6 +857,19 @@ static bool BuildToken(String& token, const char*& token_begin, const char* stri
+@@ -678,6 +859,19 @@ static bool BuildToken(String& token, const char*& token_begin, const char* stri
  		}
  		else
  		{
