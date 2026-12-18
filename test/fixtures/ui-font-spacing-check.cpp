@@ -98,6 +98,18 @@ int main() {
                                           Rml::Style::FontWeight::Normal, 16);
     const Rml::String language = "en";
     Rml::TextShapingContext context{language};
+    // Both sizes share one FreeType face. A cold pair must use the requested
+    // size even if another handle was measured most recently.
+    const auto small = engine->GetFontFaceHandle("fixture", Rml::Style::FontStyle::Normal,
+                                                 Rml::Style::FontWeight::Normal, 9.5f);
+    assert(small);
+    for (const Rml::String pair : {"AV", "To", "11", "Wo"}) {
+        const auto width = engine->GetStringWidth(face, pair, context);
+        const auto small_width = engine->GetStringWidth(small, pair, context);
+        assert(small_width < width);
+        assert(engine->GetStringWidth(face, pair, context) == width);
+        assert(engine->GetStringWidth(small, pair, context) == small_width);
+    }
     const float baseline = engine->GetStringWidth(face, "1111111111111111", context);
     for (const float spacing : {0.25f, -0.25f, 2.5f}) {
         context.letter_spacing = spacing;
