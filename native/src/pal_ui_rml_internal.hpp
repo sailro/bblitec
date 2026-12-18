@@ -932,8 +932,7 @@ struct UiOutlineRing {
     std::array<Rml::Vector2f, 4> radii{};
 };
 
-/** Inputs outside the projected shape records that determine a drawing.
- * Match the rules on each pass: an ancestor or sibling can change the cascade. */
+/** Inputs outside the projected shape records that determine a drawing. */
 struct UiSvgDrawingInputs {
     Rml::Colourb color;
     bool parent_ignores_pointer = false;
@@ -945,6 +944,12 @@ struct UiSvgDrawingInputs {
 /** Retain resolved values, never font callbacks or pointers into the cascade. */
 struct UiSvgDrawing {
     UiSvgDrawingInputs inputs;
+    bool external_inputs = false;
+    // The local extent of each shape and its immediate group, before viewport mapping.
+    struct Bounds {
+        double left, top, right, bottom;
+    };
+    std::unordered_map<std::uint32_t, Bounds> bounds;
     bool current_color = false;
     std::vector<std::tuple<UiElementHandle, std::size_t, std::uint32_t, std::string>> rules;
     struct Face {
@@ -1531,7 +1536,7 @@ struct UiRmlRuntime {
     bool sync_media_themes();
 
     template <typename Visitor>
-    void for_each_candidate_rule(const std::vector<std::size_t>& candidates,
+    void for_each_candidate_rule(const std::vector<std::size_t>& candidates, bool* external_inputs,
                                  Visitor&& visitor) const {
         for (const std::size_t idx : candidates) {
             const ActiveStyleRuleRef& ref = cached_element_rules[idx];
@@ -1540,27 +1545,34 @@ struct UiRmlRuntime {
             const auto& rules = engine.ui_elements[ref.style_element_index].style_rules;
             if (ref.rule_index >= rules.size())
                 continue;
-            visitor(rules[ref.rule_index], ref.rule_order);
+            const auto& rule = rules[ref.rule_index];
+            // Even a currently unmatched selector may become applicable elsewhere in the tree.
+            if (external_inputs && !*external_inputs)
+                *external_inputs = svg_external_rule(rule);
+            visitor(rule, ref.rule_order);
         }
     }
 
     template <typename Callback>
-    std::size_t for_each_matching_style_rule(UiElementHandle handle, Callback&& callback) const {
+    std::size_t for_each_matching_style_rule(UiElementHandle handle, Callback&& callback,
+                                             bool* external_inputs = nullptr) const {
         auto* origin = handle.value < projected_elements.size()
                            ? projected_elements[handle.value].element
                            : nullptr;
         if (!origin || cached_element_rules.empty())
             return active_style_rule_count;
         element_rule_index.collect(*origin, element_candidates_scratch);
-        for_each_candidate_rule(
-            element_candidates_scratch, [&](const UiStyleRule& rule, std::size_t rule_order) {
-                if (!style_rule_media_matches(rule) || !style_selectors.matches(origin, rule_order))
-                    return;
-                callback(rule, rule_order);
-            });
+        for_each_candidate_rule(element_candidates_scratch, external_inputs,
+                                [&](const UiStyleRule& rule, std::size_t rule_order) {
+                                    if (!style_rule_media_matches(rule) ||
+                                        !style_selectors.matches(origin, rule_order))
+                                        return;
+                                    callback(rule, rule_order);
+                                });
         return active_style_rule_count;
     }
 
+    static bool svg_external_rule(const UiStyleRule& rule);
     void sync_style_sheet(bool viewport_changed = false);
 
     /**
@@ -1582,12 +1594,13 @@ struct UiRmlRuntime {
      */
     template <typename Matcher, typename Callback>
     std::size_t for_each_matching_svg_rule(UiElementHandle handle, const Matcher& matcher,
-                                           Callback&& callback) const {
+                                           Callback&& callback, bool& external_inputs) const {
         if (cached_element_rules.empty() || handle.value >= engine.ui_elements.size())
             return active_style_rule_count;
         element_rule_index.collect(engine.ui_elements[handle.value], element_candidates_scratch);
         for_each_candidate_rule(
-            element_candidates_scratch, [&](const UiStyleRule& rule, std::size_t rule_order) {
+            element_candidates_scratch, &external_inputs,
+            [&](const UiStyleRule& rule, std::size_t rule_order) {
                 if (rule.hover || rule.active ||
                     (rule.focus_visible &&
                      !(handle == engine.ui_focused_element && engine.ui_focus_visible)) ||
@@ -1669,7 +1682,8 @@ struct UiRmlRuntime {
 
     void project_select_selection(Rml::Element& raw, UiElementHandle handle);
 
-    bool mark_reachable(UiElementHandle handle, std::vector<bool>& reachable, bool sparse);
+    bool mark_reachable(UiElementHandle handle, std::vector<bool>& reachable, bool sparse,
+                        bool ancestor_changed = false);
 
     bool sync_element(Rml::Element& parent, UiElementHandle handle,
                       bool force_style_recheck = true);

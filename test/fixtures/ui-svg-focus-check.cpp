@@ -156,7 +156,48 @@ static void check_svg_viewport(bbl::Engine& engine, bbl::pal::UiRmlRuntime& runt
     check(20, 20, 40, 40);
     ui_set_attribute(engine, root, "viewBox", "0 0 100 100");
     check(40, 10, 20, 20);
-    ui_remove(engine, root);
+
+    // One group's client box combines its shapes, even when neither takes input.
+    ui_set_inner_html(engine, root,
+                      "<g pointer-events='none'><rect width='4' height='6'/>"
+                      "<rect x='10' y='10' width='20' height='20'/></g>");
+    const auto group = ui_element(engine, root).children.at(0);
+    pal::update_ui_rml_runtime(runtime, 320, 240);
+    const auto together = ui_get_client_rect(engine, group);
+    assert(together.offset_width == 30 && together.offset_height == 30);
+    ui_remove(engine, ui_element(engine, group).children.at(1));
+    pal::update_ui_rml_runtime(runtime, 320, 240);
+    const auto remaining = ui_get_client_rect(engine, group);
+    assert(remaining.offset_width == 4 && remaining.offset_height == 6);
+
+    // An initially unmatched sibling rule can start selecting a retained shape.
+    const auto sheet = ui_create_element(engine, "style");
+    const auto lead = ui_create_element(engine, "div");
+    const auto parent = ui_create_element(engine, "div");
+    ui_append_to_root(engine, sheet);
+    ui_append_to_root(engine, lead);
+    ui_append_to_root(engine, parent);
+    ui_append_child(engine, parent, root);
+    ui_set_attribute(engine, parent, "class", "frame");
+    const std::string selector = ".on + .frame rect";
+    ui_add_style_rule(engine, sheet,
+                      {.selector = UiStyleSelectorKind::Sequence,
+                       .primary = selector,
+                       .style = "fill:#123456;",
+                       .sequence = parse_ui_selector_list(selector).at(0)});
+    const auto selected = [&] {
+        pal::update_ui_rml_runtime(runtime, 320, 240);
+        return runtime.projected_elements.at(root.value).svg_markup.find("#123456") !=
+               std::string::npos;
+    };
+    assert(!selected());
+    ui_set_attribute(engine, lead, "class", "on");
+    assert(selected());
+    ui_remove_attribute(engine, lead, "class");
+    assert(!selected());
+    ui_remove(engine, parent);
+    ui_remove(engine, lead);
+    ui_remove(engine, sheet);
 
     // Scaling snaps the ancestor's paint origin independently from the SVG
     // inside it. The DOM rectangle and screen matrix keep both fractions.

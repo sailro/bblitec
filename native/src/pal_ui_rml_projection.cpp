@@ -530,23 +530,25 @@ void UiRmlRuntime::project_select_selection(Rml::Element& raw, UiElementHandle h
     select->SetSelection(selected);
 }
 
-bool UiRmlRuntime::mark_reachable(UiElementHandle handle, std::vector<bool>& reachable,
-                                  bool sparse) {
+bool UiRmlRuntime::mark_reachable(UiElementHandle handle, std::vector<bool>& reachable, bool sparse,
+                                  bool ancestor_changed) {
     if (handle.value >= reachable.size() || handle_at(reachable, handle))
         return true;
     handle_at(reachable, handle) = true;
     auto& projected = handle_at(projected_elements, handle);
     const auto& record = ui_element(engine, handle);
-    // SVG drawing inputs depend on selector matches beyond the SVG subtree.
-    // The Window sends its pointer listener index separately from the changed records.
-    bool dirty = !sparse || !projected.element ||
-                 record.record_revision > projected_record_revision || record.svg_namespace ||
-                 projected.parent != record.parent ||
-                 projected.had_pointer_listeners != has_pointer_listeners(handle, record);
+    // SVG shapes are drawn by their root and have no Rml element of their own.
+    // Pointer listeners can change independently of the records in a Window snapshot.
+    const bool changed = !sparse || record.record_revision > projected_record_revision ||
+                         projected.parent != record.parent;
+    bool dirty =
+        changed || (!projected.element && !ui_svg_shape(record)) ||
+        (projected.svg_drawing && (ancestor_changed || projected.svg_drawing->external_inputs)) ||
+        projected.had_pointer_listeners != has_pointer_listeners(handle, record);
     for (const UiElementHandle child : record.markup_children)
-        dirty |= mark_reachable(child, reachable, sparse);
+        dirty |= mark_reachable(child, reachable, sparse, ancestor_changed || changed);
     for (const UiElementHandle child : record.children)
-        dirty |= mark_reachable(child, reachable, sparse);
+        dirty |= mark_reachable(child, reachable, sparse, ancestor_changed || changed);
     projected.branch_changed = dirty;
     return dirty;
 }
@@ -1072,6 +1074,43 @@ static UiSvgTextStyle svg_text_style(Rml::Element& raw) {
     return style;
 }
 
+// Record revisions cover the node and its ancestors. Sibling, structural and
+// interaction selectors can change without a write to any of those records.
+bool UiRmlRuntime::svg_external_rule(const UiStyleRule& rule) {
+    const auto external = [](const auto& self, const std::vector<UiSelectorStep>& steps) -> bool {
+        for (const auto& step : steps) {
+            if (step.relation == UiSelectorRelation::Next ||
+                step.relation == UiSelectorRelation::Following)
+                return true;
+            for (const auto& test : step.tests) {
+                using Kind = UiSelectorTestKind;
+                switch (test.kind) {
+                case Kind::Tag:
+                case Kind::Id:
+                case Kind::Class:
+                case Kind::Attribute:
+                case Kind::Equals:
+                case Kind::Root:
+                case Kind::Lang:
+                    break;
+                case Kind::Not:
+                case Kind::Is:
+                case Kind::Where:
+                    for (const auto& alternative : test.alternatives)
+                        if (self(self, alternative))
+                            return true;
+                    break;
+                default:
+                    return true;
+                }
+            }
+        }
+        return false;
+    };
+    return rule.hover || rule.active || rule.focus_visible || rule.container_max_width >= 0 ||
+           external(external, rule.sequence);
+}
+
 void UiRmlRuntime::sync_svg_element(UiElementHandle handle, Rml::Element& raw,
                                     bool attributes_changed, bool unchanged_root) {
     const auto& root = ui_element(engine, handle);
@@ -1096,15 +1135,17 @@ void UiRmlRuntime::sync_svg_element(UiElementHandle handle, Rml::Element& raw,
     const auto collect = [&](UiElementHandle node) -> const auto& {
         if (engine.dom_input && engine.dom_input->pointer_elements.contains(node.value))
             inputs.pointer_targets.push_back(node);
+        const auto& record = ui_element(engine, node);
+        next.external_inputs |= !record.click_callbacks.empty() || !record.event_callbacks.empty();
         auto& rules = matched_rules_cache[node.value];
         const auto match = [&](const UiStyleRule& rule, std::size_t order) {
             rules.emplace_back(&rule, order);
             matched_inputs.emplace_back(node, order, ui_style_rule_specificity(rule), rule.style);
         };
         if (node == handle)
-            for_each_matching_style_rule(node, match);
+            for_each_matching_style_rule(node, match, &next.external_inputs);
         else
-            for_each_matching_svg_rule(node, matcher, match);
+            for_each_matching_svg_rule(node, matcher, match, next.external_inputs);
         return rules;
     };
     collect(handle);
@@ -1115,6 +1156,8 @@ void UiRmlRuntime::sync_svg_element(UiElementHandle handle, Rml::Element& raw,
         // path can tell when it must rebuild this root's markup and hit regions.
         const auto& record = ui_element(engine, node);
         auto& projected = handle_at(projected_elements, node);
+        projected.parent = record.parent;
+        projected.had_pointer_listeners = has_pointer_listeners(node, record);
         has_image = has_image || record.tag == "image";
         if (!inputs.text && (record.tag == "text" || record.tag == "textPath"))
             inputs.text = svg_text_style(raw);
@@ -1153,10 +1196,12 @@ void UiRmlRuntime::sync_svg_element(UiElementHandle handle, Rml::Element& raw,
         const auto font = svg_font(face.family, face.weight, inputs.text->italic);
         return font && font->family == face.resolved;
     };
+    next.external_inputs |= has_image || inputs.text.has_value();
     if (reusable && !has_image && previous->inputs == inputs &&
         std::equal(matched_inputs.begin(), matched_inputs.end(), previous->rules.begin(),
                    previous->rules.end()) &&
         std::ranges::all_of(previous->faces, same_face)) {
+        previous->external_inputs = next.external_inputs;
         drawing.svg_drawing = std::move(previous);
         return;
     }
@@ -1230,6 +1275,27 @@ void UiRmlRuntime::sync_svg_element(UiElementHandle handle, Rml::Element& raw,
                     [](const pal::UiSvgHitShape& hit) { return hit.pointer; });
     drawing.svg_hits = std::move(markup.hits);
     drawing.svg_view_box = markup.view_box;
+    // Index the same geometry used for hit testing once per drawing, not once per
+    // shape per layout. A textPath contributes to the box of its text parent.
+    next.bounds.reserve(drawing.svg_hits.size());
+    for (const auto& hit : drawing.svg_hits) {
+        if (!hit.bounds)
+            continue;
+        const auto& [x, y, width, height] = *hit.bounds;
+        for (const auto target : {hit.target, ui_element(engine, hit.target).parent}) {
+            if (target == handle)
+                continue;
+            auto [entry, inserted] = next.bounds.try_emplace(
+                target.value, UiSvgDrawing::Bounds{x, y, x + width, y + height});
+            if (!inserted) {
+                auto& box = entry->second;
+                box.left = std::min(box.left, x);
+                box.top = std::min(box.top, y);
+                box.right = std::max(box.right, x + width);
+                box.bottom = std::max(box.bottom, y + height);
+            }
+        }
+    }
 #if BBLITE_UI_INLINE_SVG
     if (svg) {
         svg->own_events = markup.takes_pointer;
@@ -1510,29 +1576,20 @@ void UiRmlRuntime::sync_tree() {
 
     // Detach moved nodes before pruning their former ancestors. The
     // retained handles keep the same Rml elements, listeners and state.
-    std::unordered_map<Rml::Element*, std::uint32_t> authored;
-    authored.reserve(connected_indices.size());
-    // The document roots may have been materialized over existing children this update.
-    for (std::uint32_t index = 0; index < projected_elements.size(); ++index)
-        if (auto* element = projected_elements[index].element)
-            authored.emplace(element, index);
     for (const auto index : connected_indices) {
-        auto* element = projected_elements[index].element;
-        // Markup nodes remain under their parsed parent; their retained
-        // owner names the whole fragment, not their immediate Rml parent.
-        if (!element || !reachable[index] ||
-            engine.ui_elements[index].markup_owner.value != invalid_handle)
+        const auto& projected = projected_elements[index];
+        const auto& record = engine.ui_elements[index];
+        if (!projected.element || !reachable[index] || projected.parent == record.parent ||
+            record.markup_owner.value != invalid_handle)
             continue;
-        auto* parent = element->GetParentNode();
-        std::uint32_t previous = invalid_handle;
-        for (auto* ancestor = parent; ancestor; ancestor = ancestor->GetParentNode()) {
-            if (const auto found = authored.find(ancestor); found != authored.end()) {
-                previous = found->second;
-                break;
-            }
-        }
-        if (previous != engine.ui_elements[index].parent.value && parent)
-            pending_reparents.emplace(index, parent->RemoveChild(element));
+        auto* parent = projected.element->GetParentNode();
+        // Materializing document roots gives previously top-level children a
+        // retained parent without moving them in the Rml tree.
+        if (parent && record.parent.value != invalid_handle &&
+            parent == handle_at(projected_elements, record.parent).element)
+            continue;
+        if (parent)
+            pending_reparents.emplace(index, parent->RemoveChild(projected.element));
     }
 
     const bool full_style_recheck = private_style_rules_dirty;
@@ -2004,30 +2061,22 @@ void UiRmlRuntime::svg_client_rect(UiElementHandle handle, UiElementRecord& reco
     const auto root = svg_root_of(handle);
     if (!root)
         return;
+    const auto& projected = handle_at(projected_elements, *root);
+    if (!projected.svg_drawing)
+        return;
+    const auto& bounds = projected.svg_drawing->bounds;
+    const auto found = bounds.find(handle.value);
+    if (found == bounds.end())
+        return;
     Rml::Vector2f origin;
     const auto viewport = svg_viewport(*root, origin);
-    double left = INFINITY, top = INFINITY, right = -INFINITY, bottom = -INFINITY;
-    for (const auto& hit : handle_at(projected_elements, *root).svg_hits) {
-        if (hit.target != handle && ui_element(engine, hit.target).parent != handle)
-            continue;
-        const auto& bounds = hit.bounds;
-        if (!bounds)
-            continue;
-        for (const auto corner :
-             {pal::UiSvgPoint{(*bounds)[0], (*bounds)[1]},
-              pal::UiSvgPoint{(*bounds)[0] + (*bounds)[2], (*bounds)[1] + (*bounds)[3]}}) {
-            const auto box = viewport.to_box(corner);
-            left = std::min(left, box.x + origin.x);
-            top = std::min(top, box.y + origin.y);
-            right = std::max(right, box.x + origin.x);
-            bottom = std::max(bottom, box.y + origin.y);
-        }
-    }
-    if (left > right)
-        return;
-    record.client_rect =
-        project_client_rect({left, top, 0, 0, right - left, bottom - top, 0, 0, 1},
-                            *handle_at(projected_elements, *root).element, resolved);
+    const auto& box = found->second;
+    const auto start = viewport.to_box({box.left, box.top});
+    const auto end = viewport.to_box({box.right, box.bottom});
+    const double left = start.x + origin.x, top = start.y + origin.y;
+    record.client_rect = project_client_rect(
+        {left, top, 0, 0, end.x + origin.x - left, end.y + origin.y - top, 0, 0, 1},
+        *projected.element, resolved);
 }
 
 void UiRmlRuntime::refresh_svg_elements() {
