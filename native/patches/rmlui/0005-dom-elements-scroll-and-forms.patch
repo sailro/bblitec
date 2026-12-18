@@ -1,5 +1,5 @@
 DOM elements, focused button activation, canceled and detached press cleanup, scroll ranges and inset invalidation, hidden boxes and form controls: fragment roots,
-generated-box ownership, containing block, column layout and relative-selector invalidation, inherited language matching, container queries, independent overscroll axes,
+generated-box ownership, containing block, column layout and relative-selector invalidation, inherited language matching, computed container queries, independent overscroll axes,
 scrollbar buttons, paging and thumb travel, stable scrollbar-gutter, stacking-context isolation, containment clipping and uniform paint reduction, scale-relative paint origins, scroll and resize paint retention and separate paint transforms, batched local client-box projection, fractional inset positioning and static-position and shrink-to-fit invalidation,
 clip-path, projected overflow clips and rounded box hit testing, outline clip ownership, decorator fill ownership, select option ownership, cached transform-layer hints, inline style-attribute updates and transitions,
 animation update scheduling, CSS zoom ratio propagation, object-fit and
@@ -572,7 +572,7 @@ index 31e798a..50bbf43 100644
  
  	return nullptr;
 diff --git a/Source/Core/Element.cpp b/Source/Core/Element.cpp
-index f4b656aca..bfa0d3beb 100644
+index f4b656aca..663bf673f 100644
 --- a/Source/Core/Element.cpp
 +++ b/Source/Core/Element.cpp
 @@ -26,10 +26,13 @@
@@ -905,7 +905,7 @@ index f4b656aca..bfa0d3beb 100644
 +			return false;
 +		if (!state || !state->GetTransform())
 +			break;
-+		if (!node->GetComputedValues().transform())
++		if (!node->GetComputedValues().has_local_transform())
 +			continue;
 +		if (state->layout_scale.x == 0)
 +			return false;
@@ -1025,7 +1025,7 @@ index f4b656aca..bfa0d3beb 100644
  
 +bool Element::IsInlineSizeContainer() const
 +{
-+    if (meta->style.GetProperty(PropertyId::ContainerType)->Get<int>() != 1 || const_cast<Element*>(this)->IsReplaced()) return false;
++    if (!GetComputedValues().container_inline_size() || const_cast<Element*>(this)->IsReplaced()) return false;
 +    switch (GetComputedValues().display()) {
 +    case Style::Display::Block: case Style::Display::FlowRoot: case Style::Display::InlineBlock:
 +    case Style::Display::Flex: case Style::Display::InlineFlex: case Style::Display::Grid: case Style::Display::InlineGrid: return true;
@@ -1125,7 +1125,7 @@ index f4b656aca..bfa0d3beb 100644
  {
  	RMLUI_ZoneScoped;
 +    if (changed_properties.Contains(PropertyId::ContainerType) ||
-+        (changed_properties.Contains(PropertyId::Display) && meta->style.GetProperty(PropertyId::ContainerType)->Get<int>() == 1)) {
++        (changed_properties.Contains(PropertyId::Display) && GetComputedValues().container_inline_size())) {
 +        for (const auto& child : children) child->DirtyDefinition(DirtyNodes::Self);
 +        if (auto* context = GetContext()) context->NotifyContainerQueryChange();
 +    }
@@ -1849,7 +1849,7 @@ index f4b656aca..bfa0d3beb 100644
 +		{
 +			for (Element* ancestor = parent; ancestor; ancestor = ancestor->parent)
 +			{
-+				if (!ancestor->GetComputedValues().transform())
++				if (!ancestor->GetComputedValues().has_local_transform())
 +					continue;
 +				const Vector2f relative = position - ancestor->GetAbsoluteOffset(BoxArea::Border);
 +				transform_state->inherited_paint_phase = relative - relative.Round();
@@ -1866,7 +1866,7 @@ index f4b656aca..bfa0d3beb 100644
  void Element::UpdateTransformState()
  {
  	if (!dirty_perspective && !dirty_transform)
-@@ -2959,9 +3470,11 @@ void Element::UpdateTransformState()
+@@ -2959,11 +3470,13 @@ void Element::UpdateTransformState()
  		// We want to find the accumulated transform given all our ancestors. It is assumed here that the parent transform is already updated,
  		// so that we only need to consider our local transform and combine it with our parent's transform and perspective matrices.
  		bool had_transform = (transform_state && transform_state->GetTransform());
@@ -1876,8 +1876,11 @@ index f4b656aca..bfa0d3beb 100644
  		Matrix4f transform = Matrix4f::Identity();
 +		Vector2f layout_scale, layout_translation;
  
- 		if (TransformPtr transform_ptr = computed.transform())
+-		if (TransformPtr transform_ptr = computed.transform())
++		if (TransformPtr transform_ptr = computed.has_local_transform() ? computed.transform() : nullptr)
  		{
+ 			// First find the current element's transform
+ 			const int n = transform_ptr->GetNumPrimitives();
 @@ -2977,20 +3490,15 @@ void Element::UpdateTransformState()
  
  			if (have_transform)

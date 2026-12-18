@@ -1,4 +1,4 @@
-Retained paint and overflow metadata, CSS stylesheet parsing, selectors and cascade: functional selectors, scoped :has()
+Retained paint and overflow metadata, CSS stylesheet parsing, selectors and cascade (property-set lookup): functional selectors, scoped :has()
 invalidation, placeholder matching, quoted/nested declarations, !important in stylesheets
 and inline styles, CSS-wide keyword resolution (including revert to the
 user-agent origin), style-attribute replacement/removal, var() substitution
@@ -82,7 +82,7 @@ index f59b1a3..2141eef 100644
  struct DecoratorDeclarationList {
  	Vector<DecoratorDeclaration> list;
 diff --git a/Source/Core/ElementDefinition.cpp b/Source/Core/ElementDefinition.cpp
-index 77e290e..9539b6e 100644
+index 77e290e..5a05877 100644
 --- a/Source/Core/ElementDefinition.cpp
 +++ b/Source/Core/ElementDefinition.cpp
 @@ -1,5 +1,7 @@
@@ -93,7 +93,7 @@ index 77e290e..9539b6e 100644
  #include "StyleSheetNode.h"
  
  namespace Rml {
-@@ -8,12 +10,45 @@ ElementDefinition::ElementDefinition(const Vector<const StyleSheetNode*>& style_
+@@ -8,15 +10,48 @@ ElementDefinition::ElementDefinition(const Vector<const StyleSheetNode*>& style_
  {
  	// Initialises the element definition from the list of style sheet nodes.
  	for (size_t i = 0; i < style_sheet_nodes.size(); ++i)
@@ -138,7 +138,11 @@ index 77e290e..9539b6e 100644
 +
  const Property* ElementDefinition::GetProperty(PropertyId id) const
  {
- 	return properties.GetProperty(id);
+-	return properties.GetProperty(id);
++	return property_ids.Contains(id) ? properties.GetProperty(id) : nullptr;
+ }
+ 
+ const Property* ElementDefinition::GetCustomProperty(const String& name) const
 diff --git a/Source/Core/ElementDefinition.h b/Source/Core/ElementDefinition.h
 index ff80bf1..ebccde2 100644
 --- a/Source/Core/ElementDefinition.h
@@ -181,7 +185,7 @@ index 112b6dd..d02435a 100644
  
  struct ElementMetaPool {
 diff --git a/Source/Core/ElementStyle.cpp b/Source/Core/ElementStyle.cpp
-index 412f9ba..8cc258a 100644
+index 412f9ba..b055f6a 100644
 --- a/Source/Core/ElementStyle.cpp
 +++ b/Source/Core/ElementStyle.cpp
 @@ -5,6 +5,7 @@
@@ -881,7 +885,7 @@ index 412f9ba..8cc258a 100644
  PlainPropertiesIterator ElementStyle::Iterate() const
  {
  	return PlainPropertiesIterator{
-@@ -870,6 +1139,22 @@ void ElementStyle::DirtyProperty(PropertyId id)
+@@ -870,6 +1139,23 @@ void ElementStyle::DirtyProperty(PropertyId id)
  	dirty_properties.Insert(id);
  }
  
@@ -893,6 +897,7 @@ index 412f9ba..8cc258a 100644
 +	switch (id)
 +	{
 +	case PropertyId::VerticalAlign: values.vertical_align(parent.vertical_align()); return true;
++	case PropertyId::ContainerType: values.container_inline_size(parent.container_inline_size()); return true;
 +	case PropertyId::BorderTopWidth: values.border_top_width(int16_t(parent.border_top_width())); return true;
 +	case PropertyId::BorderRightWidth: values.border_right_width(int16_t(parent.border_right_width())); return true;
 +	case PropertyId::BorderBottomWidth: values.border_bottom_width(int16_t(parent.border_bottom_width())); return true;
@@ -904,7 +909,7 @@ index 412f9ba..8cc258a 100644
  PropertyIdSet ElementStyle::ComputeValues(Style::ComputedValues& values, const Style::ComputedValues* parent_values,
  	const Style::ComputedValues* document_values, bool values_are_default_initialized, float dp_ratio, Vector2f vp_dimensions)
  {
-@@ -878,11 +1163,59 @@ PropertyIdSet ElementStyle::ComputeValues(Style::ComputedValues& values, const S
+@@ -878,11 +1164,59 @@ PropertyIdSet ElementStyle::ComputeValues(Style::ComputedValues& values, const S
  
  	RMLUI_ZoneScopedC(0xFF7F50);
  
@@ -965,7 +970,7 @@ index 412f9ba..8cc258a 100644
  	}
  
  	// Generally, this is how it works:
-@@ -892,7 +1225,17 @@ PropertyIdSet ElementStyle::ComputeValues(Style::ComputedValues& values, const S
+@@ -892,7 +1226,17 @@ PropertyIdSet ElementStyle::ComputeValues(Style::ComputedValues& values, const S
  	//   4. Dirty properties in children that are inherited
  
  	Property property_storage;
@@ -983,7 +988,7 @@ index 412f9ba..8cc258a 100644
  	const Style::LineHeight line_height_before = values.line_height();
  
  	// The next flag is just a small optimization, if the element was just created we don't need to copy all the default values.
-@@ -909,22 +1252,72 @@ PropertyIdSet ElementStyle::ComputeValues(Style::ComputedValues& values, const S
+@@ -909,22 +1253,72 @@ PropertyIdSet ElementStyle::ComputeValues(Style::ComputedValues& values, const S
  		values.CopyInherited(*parent_values);
  	else if (!values_are_default_initialized)
  		values.CopyInherited(DefaultComputedValues());
@@ -1058,7 +1063,7 @@ index 412f9ba..8cc258a 100644
  
  		if (font_size_before != values.font_size())
  		{
-@@ -938,25 +1331,29 @@ PropertyIdSet ElementStyle::ComputeValues(Style::ComputedValues& values, const S
+@@ -938,25 +1332,29 @@ PropertyIdSet ElementStyle::ComputeValues(Style::ComputedValues& values, const S
  	}
  
  	const float font_size = values.font_size();
@@ -1092,7 +1097,7 @@ index 412f9ba..8cc258a 100644
  			else
  				values.line_height(parent_values->line_height());
  		}
-@@ -971,25 +1368,111 @@ PropertyIdSet ElementStyle::ComputeValues(Style::ComputedValues& values, const S
+@@ -971,25 +1369,111 @@ PropertyIdSet ElementStyle::ComputeValues(Style::ComputedValues& values, const S
  
  	bool dirty_font_face_handle = false;
  
@@ -1208,7 +1213,7 @@ index 412f9ba..8cc258a 100644
  	}
  
  	// The font-face handle is nulled when local font properties are set. In that case we need to retrieve a new handle.
-@@ -997,7 +1480,40 @@ PropertyIdSet ElementStyle::ComputeValues(Style::ComputedValues& values, const S
+@@ -997,7 +1481,40 @@ PropertyIdSet ElementStyle::ComputeValues(Style::ComputedValues& values, const S
  	{
  		RMLUI_ZoneScopedN("FontFaceHandle");
  		values.font_face_handle(
@@ -1250,7 +1255,7 @@ index 412f9ba..8cc258a 100644
  	}
  
  	// Next, pass inheritable dirty properties onto our children
-@@ -1008,15 +1524,45 @@ PropertyIdSet ElementStyle::ComputeValues(Style::ComputedValues& values, const S
+@@ -1008,15 +1525,45 @@ PropertyIdSet ElementStyle::ComputeValues(Style::ComputedValues& values, const S
  	if (dirty_properties.Contains(PropertyId::TextOverflow))
  		dirty_inherited_properties.Insert(PropertyId::TextOverflow);
  
@@ -1301,7 +1306,7 @@ index 412f9ba..8cc258a 100644
  	}
  
  	PropertyIdSet result(std::move(dirty_properties));
-@@ -1051,6 +1597,25 @@ void ElementStyle::ComputeValue(Style::ComputedValues& values, float dp_ratio, V
+@@ -1051,6 +1598,25 @@ void ElementStyle::ComputeValue(Style::ComputedValues& values, float dp_ratio, V
  	const float document_font_size, bool& dirty_font_face_handle, const PropertyId id, const Property* p)
  {
  	using namespace Style;
@@ -1327,7 +1332,7 @@ index 412f9ba..8cc258a 100644
  
  	// clang-format off
  	switch (id)
-@@ -1096,6 +1661,19 @@ void ElementStyle::ComputeValue(Style::ComputedValues& values, float dp_ratio, V
+@@ -1096,6 +1662,19 @@ void ElementStyle::ComputeValue(Style::ComputedValues& values, float dp_ratio, V
  		values.border_left_width(ComputeBorderWidth(ComputeLength(p->GetNumericValue(), font_size, document_font_size, dp_ratio, vp_dimensions)));
  		break;
  
@@ -1347,7 +1352,7 @@ index 412f9ba..8cc258a 100644
  	case PropertyId::BorderTopColor:
  		values.border_top_color(p->Get<Colourb>());
  		break;
-@@ -1110,21 +1688,31 @@ void ElementStyle::ComputeValue(Style::ComputedValues& values, float dp_ratio, V
+@@ -1110,21 +1689,31 @@ void ElementStyle::ComputeValue(Style::ComputedValues& values, float dp_ratio, V
  		break;
  
  	case PropertyId::BorderTopLeftRadius:
@@ -1385,7 +1390,18 @@ index 412f9ba..8cc258a 100644
  	case PropertyId::Position:
  		values.position((Position)p->Get<int>());
  		break;
-@@ -1157,7 +1745,8 @@ void ElementStyle::ComputeValue(Style::ComputedValues& values, float dp_ratio, V
+@@ -1148,6 +1737,10 @@ void ElementStyle::ComputeValue(Style::ComputedValues& values, float dp_ratio, V
+ 	case PropertyId::Clear:
+ 		values.clear((Clear)p->Get<int>());
+ 		break;
++	case PropertyId::ContainerType:
++		values.container_inline_size(p->Get<int>() == 1);
++		break;
++
+ 	case PropertyId::BoxSizing:
+ 		values.box_sizing((BoxSizing)p->Get<int>());
+ 		break;
+@@ -1157,7 +1750,8 @@ void ElementStyle::ComputeValue(Style::ComputedValues& values, float dp_ratio, V
  		break;
  
  	case PropertyId::Width:
@@ -1395,7 +1411,7 @@ index 412f9ba..8cc258a 100644
  		break;
  	case PropertyId::MinWidth:
  		values.min_width(ComputeLengthPercentage(p, font_size, document_font_size, dp_ratio, vp_dimensions));
-@@ -1167,7 +1756,7 @@ void ElementStyle::ComputeValue(Style::ComputedValues& values, float dp_ratio, V
+@@ -1167,7 +1761,7 @@ void ElementStyle::ComputeValue(Style::ComputedValues& values, float dp_ratio, V
  		break;
  
  	case PropertyId::Height:
@@ -1404,7 +1420,7 @@ index 412f9ba..8cc258a 100644
  		break;
  	case PropertyId::MinHeight:
  		values.min_height(ComputeLengthPercentage(p, font_size, document_font_size, dp_ratio, vp_dimensions));
-@@ -1208,9 +1797,13 @@ void ElementStyle::ComputeValue(Style::ComputedValues& values, float dp_ratio, V
+@@ -1208,9 +1802,13 @@ void ElementStyle::ComputeValue(Style::ComputedValues& values, float dp_ratio, V
  	case PropertyId::ImageColor:
  		values.image_color(p->Get<Colourb>());
  		break;
@@ -1419,7 +1435,7 @@ index 412f9ba..8cc258a 100644
  
  	case PropertyId::FontFamily:
  		// Fetched from element's properties.
-@@ -1249,6 +1842,8 @@ void ElementStyle::ComputeValue(Style::ComputedValues& values, float dp_ratio, V
+@@ -1249,6 +1847,8 @@ void ElementStyle::ComputeValue(Style::ComputedValues& values, float dp_ratio, V
  	case PropertyId::WhiteSpace:
  		values.white_space((WhiteSpace)p->Get<int>());
  		break;
@@ -1428,7 +1444,7 @@ index 412f9ba..8cc258a 100644
  	case PropertyId::WordBreak:
  		values.word_break((WordBreak)p->Get<int>());
  		break;
-@@ -1272,8 +1867,13 @@ void ElementStyle::ComputeValue(Style::ComputedValues& values, float dp_ratio, V
+@@ -1272,8 +1872,13 @@ void ElementStyle::ComputeValue(Style::ComputedValues& values, float dp_ratio, V
  	case PropertyId::ScrollbarMargin:
  		values.scrollbar_margin(ComputeLength(p->GetNumericValue(), font_size, document_font_size, dp_ratio, vp_dimensions));
  		break;
@@ -1444,7 +1460,7 @@ index 412f9ba..8cc258a 100644
  		break;
  	case PropertyId::PointerEvents:
  		values.pointer_events((PointerEvents)p->Get<int>());
-@@ -1337,6 +1937,10 @@ void ElementStyle::ComputeValue(Style::ComputedValues& values, float dp_ratio, V
+@@ -1337,6 +1942,10 @@ void ElementStyle::ComputeValue(Style::ComputedValues& values, float dp_ratio, V
  	case PropertyId::Cursor:
  	case PropertyId::Transition:
  	case PropertyId::Animation:
@@ -1455,7 +1471,7 @@ index 412f9ba..8cc258a 100644
  	case PropertyId::AlignContent:
  	case PropertyId::AlignItems:
  	case PropertyId::AlignSelf:
-@@ -1345,6 +1949,21 @@ void ElementStyle::ComputeValue(Style::ComputedValues& values, float dp_ratio, V
+@@ -1345,6 +1954,21 @@ void ElementStyle::ComputeValue(Style::ComputedValues& values, float dp_ratio, V
  	case PropertyId::FlexShrink:
  	case PropertyId::FlexWrap:
  	case PropertyId::JustifyContent:
@@ -1477,7 +1493,7 @@ index 412f9ba..8cc258a 100644
  		break;
  	// Navigation properties. Must be manually retrieved with 'GetProperty()'.
  	case PropertyId::NavUp:
-@@ -1355,6 +1974,28 @@ void ElementStyle::ComputeValue(Style::ComputedValues& values, float dp_ratio, V
+@@ -1355,6 +1979,27 @@ void ElementStyle::ComputeValue(Style::ComputedValues& values, float dp_ratio, V
  	// Unhandled properties. Must be manually retrieved with 'GetProperty()'.
  	case PropertyId::FillImage:
  	case PropertyId::CaretColor:
@@ -1494,7 +1510,6 @@ index 412f9ba..8cc258a 100644
 +	case PropertyId::ColumnRuleWidth:
 +	case PropertyId::ColumnRuleStyle:
 +	case PropertyId::ColumnRuleColor:
-+	case PropertyId::ContainerType:
 +	case PropertyId::Order:
 +		break;
 +	// Read by the table formatting context with 'GetProperty()'.

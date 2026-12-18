@@ -150,6 +150,13 @@ int main() try {
             const bool contained = token == "inherit" || token == "var(--kind, inline-size)";
             expect(raw(grandchild)->GetClientWidth(), contained ? 40 : 80, value);
         }
+        ui_set_style_property(engine, inner, "container-type", "inherit");
+        ui_set_style_property(engine, outer, "container-type", "normal");
+        update();
+        check(!raw(inner)->IsInlineSizeContainer(), "inherit follows a reset on the parent");
+        ui_set_style_property(engine, outer, "container-type", "inline-size");
+        update();
+        check(raw(inner)->IsInlineSizeContainer(), "inherit follows the restored parent style");
         ui_set_style_property(engine, inner, "container-type", "var(--kind)");
         ui_set_style_property(engine, inner, "--kind", "inline-size");
         update();

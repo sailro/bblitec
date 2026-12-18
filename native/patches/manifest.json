@@ -46,14 +46,14 @@
     {
       "library": "rmlui",
       "file": "native/patches/rmlui/0001-css-properties-and-values.patch",
-      "purpose": "CSS property definitions, mix-blend-mode keywords, intrinsic width keywords, IDs, units, value parsers, font shorthand, CSS-wide keywords, percentage math, portable number parsing and computed-value storage",
+      "purpose": "CSS property definitions, mix-blend-mode keywords, intrinsic width keywords, IDs, units, value parsers, font shorthand, CSS-wide keywords, percentage math, portable number parsing and computed-value storage including inline-size containment",
       "upstream": { "state": "unsubmitted" },
       "variants": ["all"]
     },
     {
       "library": "rmlui",
       "file": "native/patches/rmlui/0002-css-selectors-and-cascade.patch",
-      "purpose": "Element paint and positioned overflow metadata, stylesheet parsing, functional selectors, :has() subject indexing, !important cascade, CSS-wide keyword resolution, style-attribute updates, intrinsic width keywords, variable substitution defaults, unit and shorthand invalidation, zoom-independent scrollbar theme dimensions, computed paint change detection",
+      "purpose": "Element paint and positioned overflow metadata, stylesheet parsing, functional selectors, :has() subject indexing, property-set lookup, !important cascade, CSS-wide keyword resolution, style-attribute updates, intrinsic width keywords, variable substitution defaults, unit and shorthand invalidation, zoom-independent scrollbar theme dimensions, computed paint change detection",
       "upstream": { "state": "unsubmitted" },
       "variants": ["all"]
     },
@@ -74,7 +74,7 @@
     {
       "library": "rmlui",
       "file": "native/patches/rmlui/0005-dom-elements-scroll-and-forms.patch",
-      "purpose": "DOM elements, shared paint reduction, scale-relative paint origins and retained geometry through viewport changes for containment, transform hints, scrollers and animated layers, separate paint and input matrices, batched local client-box projection, fractional inset positioning and relative offset reset, containing block and scroll range invalidation, static-position restoration, projected overflow clips and rounded box hit testing, outline clip ownership, select option ownership, focused button activation, canceled and detached press cleanup, inherited language selectors, scoped :has() and column layout invalidation, display-aware transitions and scrolling (programmatic offsets, overscroll axes, scrollbar-gutter, buttons, paging and thumb travel), container queries, images (object-fit), single-line input sizing, fallback glyph baselines and fractional editor lines, range steps and keyboard paging, and form/search controls",
+      "purpose": "DOM elements, shared paint reduction, scale-relative paint origins and retained geometry through viewport changes for containment, transform hints, scrollers and animated layers, separate paint and input matrices, batched local client-box projection with computed transform flags, fractional inset positioning and relative offset reset, containing block and scroll range invalidation, static-position restoration, projected overflow clips and rounded box hit testing, outline clip ownership, select option ownership, focused button activation, canceled and detached press cleanup, inherited language selectors, scoped :has() and column layout invalidation, display-aware transitions and scrolling (programmatic offsets, overscroll axes, scrollbar-gutter, buttons, paging and thumb travel), container queries, images (object-fit), single-line input sizing, fallback glyph baselines and fractional editor lines, range steps and keyboard paging, and form/search controls",
       "upstream": { "state": "unsubmitted" },
       "variants": ["all"]
     },
