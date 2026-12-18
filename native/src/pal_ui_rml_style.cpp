@@ -1016,16 +1016,6 @@ ProjectedUiStyleSource project_ui_style_source(std::string_view style) {
     return result;
 }
 
-std::string take_intrinsic_min_width(std::string& style) {
-    return take_css_declaration(style, "--bbl-intrinsic-min-width");
-}
-
-void take_projected_outlines(std::string& style) {
-    // Outside outlines are projected after layout, without altering the box.
-    take_css_declaration(style, "--bbl-outline");
-    take_css_declaration(style, "--bbl-outline-offset");
-}
-
 std::vector<GradientTextColor> gradient_text_colors(std::string_view palette) {
     std::vector<GradientTextColor> result;
     for (const std::string& source : js::string_split(std::string(palette), "|")) {
@@ -1936,8 +1926,8 @@ void UiRmlRuntime::StyleRuleBucketIndex::collect(const UiElementRecord& record,
     collect_fields(id, record.tag, classes, out);
 }
 
-std::string UiRmlRuntime::resolved_style_attribute(UiElementHandle handle,
-                                                   const UiElementRecord& record) {
+ResolvedUiStyle UiRmlRuntime::resolved_style_attribute(UiElementHandle handle,
+                                                       const UiElementRecord& record) {
     std::string style;
     const auto append = [&style](std::string_view declaration) {
         if (declaration.empty())
@@ -1993,9 +1983,16 @@ std::string UiRmlRuntime::resolved_style_attribute(UiElementHandle handle,
     if (const auto it = projected_style_attributes.find(style);
         it != projected_style_attributes.end())
         return it->second;
-    auto projected = project_css(style);
+    ResolvedUiStyle projected;
+    auto& declarations = projected.declarations;
+    declarations = project_css(style);
+    const bool cacheable = style.size() <= 1024 && declarations.size() <= 4096;
+    // Keep layout hints and outside outlines separate from RmlUi's style attribute.
+    projected.intrinsic_min_width = take_css_declaration(declarations, "--bbl-intrinsic-min-width");
+    projected.outline = take_css_declaration(declarations, "--bbl-outline");
+    projected.outline_offset = take_css_declaration(declarations, "--bbl-outline-offset");
     // Keep changing user-authored CSS from accumulating for the page lifetime.
-    if (style.size() <= 1024 && projected.size() <= 4096) {
+    if (cacheable) {
         if (projected_style_attributes.size() >= 256)
             projected_style_attributes.clear();
         projected_style_attributes.emplace(std::move(style), projected);
@@ -2038,11 +2035,11 @@ bool UiRmlRuntime::sync_outlines(bool styles_changed) {
         if (!parent)
             continue;
         if (styles_changed) {
-            std::string style = resolved_style_attribute(
+            auto style = resolved_style_attribute(
                 UiElementHandle{index, engine.ui_elements[index].generation},
                 engine.ui_elements[index]);
-            projected.outline = take_css_declaration(style, "--bbl-outline");
-            projected.outline_offset = take_css_declaration(style, "--bbl-outline-offset");
+            projected.outline = std::move(style.outline);
+            projected.outline_offset = std::move(style.outline_offset);
         }
         const auto& record = engine.ui_elements[index];
         const auto declaration = [&](const char* name,

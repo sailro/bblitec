@@ -515,6 +515,8 @@ int main() try {
         paint(5410);
         check(outlined(), "a sibling selector reaches nested descendants");
         check(item_ring(), "the item has its own ring");
+        check(runtime.sync_updated_count == 1,
+              "only the changed trigger needs its DOM state projected again");
         const auto resolved = runtime.sync_resolved_count;
         ui_set_class(engine, trigger, "selected", false);
         paint(5420);
@@ -526,6 +528,15 @@ int main() try {
               "following subtrees resolve only once per selector change");
         ui_set_class(engine, trigger, "selected", true);
         paint(5460);
+        const auto spacer = ui_create_element(engine, "div");
+        auto* retained_item = origin(item);
+        ui_insert_child(engine, panel, spacer, group);
+        paint(5462);
+        check(!outlined() && !item_ring(), "insertion breaks the adjacent sibling selector");
+        ui_remove(engine, spacer);
+        paint(5464);
+        check(outlined() && item_ring() && origin(item) == retained_item,
+              "removing a sibling restores the retained descendant's outline");
         ui_set_attribute(engine, group, "style", "--bbl-outline:2px solid red;");
         paint(5470);
         auto* child_ring = item_ring();

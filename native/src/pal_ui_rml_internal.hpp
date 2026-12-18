@@ -908,8 +908,10 @@ struct ProjectedUiStyleSource {
 };
 
 ProjectedUiStyleSource project_ui_style_source(std::string_view style);
-std::string take_intrinsic_min_width(std::string& style);
-void take_projected_outlines(std::string& style);
+
+struct ResolvedUiStyle {
+    std::string declarations, intrinsic_min_width, outline, outline_offset;
+};
 
 inline bool is_inline_level(Rml::Style::Display display) {
     return display == Rml::Style::Display::Inline || display == Rml::Style::Display::InlineBlock ||
@@ -1640,7 +1642,7 @@ struct UiRmlRuntime {
         return cascaded.value;
     }
 
-    std::string resolved_style_attribute(UiElementHandle handle, const UiElementRecord& record);
+    ResolvedUiStyle resolved_style_attribute(UiElementHandle handle, const UiElementRecord& record);
 
     /** Text in a box RmlUi computes as flex or grid is an anonymous wrapper item. */
     static bool text_needs_flex_wrapper(const Rml::Element& element) {
@@ -1695,6 +1697,7 @@ struct UiRmlRuntime {
     void sync_projected_root_order();
 
     bool has_pointer_listeners(UiElementHandle handle, const UiElementRecord& record) const;
+    bool sync_private_style(UiElementHandle handle, bool properties_changed = false);
     bool update_element(UiElementHandle handle, bool force_style_recheck = true);
 
     /**
@@ -1917,7 +1920,7 @@ struct UiRmlRuntime {
 
     void sync_parameterized_keyframe_attrs(Rml::Element& raw, const UiElementRecord& record);
 
-    std::unordered_map<std::string, std::string> projected_style_attributes;
+    std::unordered_map<std::string, ResolvedUiStyle> projected_style_attributes;
     std::vector<CachedPrivateStyleRule> cached_private_style_rules;
     StyleRuleBucketIndex private_rule_index;
     bool any_private_rule_uses_interaction_state = false;

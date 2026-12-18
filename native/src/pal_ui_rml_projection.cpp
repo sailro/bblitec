@@ -454,11 +454,11 @@ void UiRmlRuntime::append_element(Rml::Element& parent, UiElementHandle handle) 
         else
             raw->RemoveAttribute("selected");
     }
-    projected.resolved_style = resolved_style_attribute(handle, record);
-    projected.intrinsic_min_width = take_intrinsic_min_width(projected.resolved_style);
-    projected.outline = take_css_declaration(projected.resolved_style, "--bbl-outline");
-    projected.outline_offset =
-        take_css_declaration(projected.resolved_style, "--bbl-outline-offset");
+    auto style = resolved_style_attribute(handle, record);
+    projected.resolved_style = std::move(style.declarations);
+    projected.intrinsic_min_width = std::move(style.intrinsic_min_width);
+    projected.outline = std::move(style.outline);
+    projected.outline_offset = std::move(style.outline_offset);
     if (projected.resolved_style.find("bbl-text-gradient:") != std::string::npos ||
         record.inner_rml.find("bbl-text-gradient") != std::string::npos) {
         inline_has_text_gradient = true;
@@ -760,6 +760,51 @@ void UiRmlRuntime::rewrap_projected_content(UiElementHandle handle, ProjectedUiE
         raw.AppendChild(std::move(child));
 }
 
+bool UiRmlRuntime::sync_private_style(UiElementHandle handle, bool properties_changed) {
+    auto& projected = handle_at(projected_elements, handle);
+    const auto& record = ui_element(engine, handle);
+    auto& raw = *projected.element;
+    ++sync_resolved_count;
+    auto [style, minimum, outline, offset] = resolved_style_attribute(handle, record);
+    const bool resolved_changed =
+        projected.resolved_style != style ||
+        (!projected.style_properties.empty() && record.style_properties.empty());
+    const bool minimum_changed = projected.intrinsic_min_width != minimum;
+    if (!resolved_changed && !properties_changed && !minimum_changed &&
+        projected.outline == outline && projected.outline_offset == offset)
+        return false;
+
+    projected.outline = std::move(outline);
+    projected.outline_offset = std::move(offset);
+    if (minimum_changed) {
+        if (minimum.empty())
+            projected.intrinsic_width.set(raw, Rml::PropertyId::Width, std::nullopt);
+        projected.intrinsic_min_width = std::move(minimum);
+        any_intrinsic_dirty = true;
+    }
+    if (properties_changed) {
+        for (const auto& [name, old_value] : projected.style_properties) {
+            static_cast<void>(old_value);
+            if (!record.style_properties.contains(name))
+                raw.SetInlineProperty(name, {});
+        }
+    }
+    if (resolved_changed) {
+        if (style.find("bbl-text-gradient:") != std::string::npos)
+            inline_has_text_gradient = true;
+        invalidate_gradient_text();
+        if (style.empty())
+            raw.RemoveAttribute("style");
+        else
+            raw.SetAttribute("style", style);
+        projected.resolved_style = std::move(style);
+        mark_intrinsic_ancestors_dirty(handle);
+    }
+    if (resolved_changed || properties_changed)
+        replay_style_properties(projected, record, raw, resolved_changed);
+    return true;
+}
+
 bool UiRmlRuntime::update_element(UiElementHandle handle, bool force_style_recheck) {
     UiFlagScope projection_scope(projecting);
     ProjectedUiElement& projected = handle_at(projected_elements, handle);
@@ -889,61 +934,29 @@ bool UiRmlRuntime::update_element(UiElementHandle handle, bool force_style_reche
             control->SetValue(value);
     }
     const bool svg_attributes_changed = record.svg_namespace && attrs_changed;
-    const Rml::String active_gradient = raw.GetProperty<Rml::String>("bbl-text-gradient");
-    const bool had_gradient = active_gradient.find('|') != Rml::String::npos;
+    const bool had_gradient =
+        text_changed &&
+        raw.GetProperty<Rml::String>("bbl-text-gradient").find('|') != Rml::String::npos;
 
     if (attrs_changed)
         apply_attribute_diff(projected, record, raw);
     apply_checked_selected(handle, raw, checked_changed, selected_changed);
     ++sync_updated_count;
-    std::string resolved_style = resolved_style_attribute(handle, record);
-    ++sync_resolved_count;
-    const std::string intrinsic_min_width = take_intrinsic_min_width(resolved_style);
-    projected.outline = take_css_declaration(resolved_style, "--bbl-outline");
-    projected.outline_offset = take_css_declaration(resolved_style, "--bbl-outline-offset");
     projected.parent = record.parent;
-    const bool resolved_style_changed =
-        projected.resolved_style != resolved_style ||
-        (!projected.style_properties.empty() && record.style_properties.empty());
-    if (resolved_style.find("bbl-text-gradient:") != std::string::npos ||
-        record.inner_rml.find("bbl-text-gradient") != std::string::npos) {
-        inline_has_text_gradient = true;
-    }
-    if (selector_changed || resolved_style_changed ||
-        gradient_style_property_changed(projected, record) || inner_rml_changed ||
-        markup_content_changed ||
-        (text_changed &&
-         (had_gradient || resolved_style.find("bbl-text-gradient:") != std::string::npos))) {
+    if (selector_changed || gradient_style_property_changed(projected, record) ||
+        inner_rml_changed || markup_content_changed || had_gradient ||
+        (text_changed && projected.resolved_style.find("bbl-text-gradient:") != std::string::npos))
         invalidate_gradient_text();
-    }
-    if (!projected.intrinsic_min_width.empty() && intrinsic_min_width.empty())
-        projected.intrinsic_width.set(raw, Rml::PropertyId::Width, std::nullopt);
-    for (const auto& [name, old_value] : projected.style_properties) {
-        static_cast<void>(old_value);
-        if (!record.style_properties.contains(name)) {
-            raw.SetInlineProperty(name, {});
-        }
-    }
-    if (resolved_style_changed) {
-        if (resolved_style.empty()) {
-            raw.RemoveAttribute("style");
-        } else {
-            raw.SetAttribute("style", resolved_style);
-        }
-        projected.resolved_style = resolved_style;
-    }
-    projected.intrinsic_min_width = intrinsic_min_width;
+    if (inner_rml_changed && record.inner_rml.find("bbl-text-gradient") != std::string::npos)
+        inline_has_text_gradient = true;
+    const bool style_changed = sync_private_style(handle, style_props_changed);
     mark_intrinsic_ancestors_dirty(handle);
     projected.attributes = record.attributes;
     sync_parameterized_keyframe_attrs(raw, record);
 
-    if (resolved_style_changed || style_props_changed) {
-        replay_style_properties(projected, record, raw, resolved_style_changed);
-        // A concurrent tree edit can localize the post-layout passes to other roots.
-        // Include inline changes even when they do not affect selector matching.
-        if (!selector_changed && !force_style_recheck)
-            dirty_selector_handles.push_back(handle);
-    }
+    // A concurrent tree edit can localize the post-layout passes to other roots.
+    if (style_changed && !selector_changed && !force_style_recheck)
+        dirty_selector_handles.push_back(handle);
     record_animation_property_change(handle, projected, record);
     projected.style_properties = record.style_properties;
     projected.style_property_order = record.style_property_order;
@@ -1683,6 +1696,24 @@ void UiRmlRuntime::sync_tree() {
                 }
             }
         }
+        // The first pass already synchronized attributes, listeners and child order.
+        // Match private declarations on the completed tree without projecting the DOM again.
+        UiFlagScope projection_scope(projecting);
+        const auto recheck = [&](const auto& self, UiElementHandle handle) -> void {
+            auto& projected = handle_at(projected_elements, handle);
+            const auto& record = ui_element(engine, handle);
+            if (!projected.element || record.tag == "#text")
+                return;
+            sync_private_style(handle);
+            if (record.svg_namespace) {
+                sync_svg_element(handle, *projected.element, false, true);
+                return;
+            }
+            for (const auto child : record.children)
+                self(self, child);
+            for (const auto child : record.markup_children)
+                self(self, child);
+        };
         // Only recheck top-most marked roots (an ancestor already walks its descendants).
         last_sync_dirty_roots.clear();
         dirty_selector_handles.clear();
@@ -1698,7 +1729,7 @@ void UiRmlRuntime::sync_tree() {
             }
             if (!covered_by_ancestor && projected_elements[h.value].element) {
                 last_sync_dirty_roots.push_back(h);
-                update_element(h, true);
+                recheck(recheck, h);
             }
         }
         // For :has(...) ancestors, re-evaluate only the ancestor's own private style
@@ -1706,22 +1737,8 @@ void UiRmlRuntime::sync_tree() {
         for (const UiElementHandle anc : pass2_has_ancestors) {
             if (recheck_roots[anc.value] || !projected_elements[anc.value].element)
                 continue;
-            ProjectedUiElement& proj = projected_elements[anc.value];
-            const UiElementRecord& rec = engine.ui_elements[anc.value];
-            Rml::Element& raw = *proj.element;
-            std::string resolved = resolved_style_attribute(anc, rec);
-            const std::string min_w = take_intrinsic_min_width(resolved);
-            proj.outline = take_css_declaration(resolved, "--bbl-outline");
-            proj.outline_offset = take_css_declaration(resolved, "--bbl-outline-offset");
-            if (proj.resolved_style != resolved) {
-                if (resolved.empty())
-                    raw.RemoveAttribute("style");
-                else
-                    raw.SetAttribute("style", resolved);
-                proj.resolved_style = std::move(resolved);
+            if (sync_private_style(anc))
                 last_sync_dirty_roots.push_back(anc);
-            }
-            proj.intrinsic_min_width = min_w;
         }
     } else {
         last_sync_dirty_roots = dirty_selector_handles;
@@ -1805,42 +1822,14 @@ bool UiRmlRuntime::sync_hover_private_styles(const std::vector<std::uint32_t>& c
          ++index) {
         if (!visited[index])
             continue;
-        auto& projected = projected_elements[index];
-        auto* raw = projected.element;
-        if (!raw)
+        if (!projected_elements[index].element)
             continue;
         const auto& record = engine.ui_elements[index];
         if (record.retired || record.tag == "#text" || record.tag == "style")
             continue;
         const UiElementHandle handle{index, record.generation};
-        ++sync_updated_count;
-        std::string resolved_style = resolved_style_attribute(handle, record);
-        ++sync_resolved_count;
-        const std::string intrinsic_min_width = take_intrinsic_min_width(resolved_style);
-        const std::string outline = take_css_declaration(resolved_style, "--bbl-outline");
-        const std::string outline_offset =
-            take_css_declaration(resolved_style, "--bbl-outline-offset");
-        if (projected.outline != outline || projected.outline_offset != outline_offset) {
-            projected.outline = outline;
-            projected.outline_offset = outline_offset;
+        if (sync_private_style(handle))
             any_changed = true;
-        }
-        if (projected.intrinsic_min_width != intrinsic_min_width) {
-            if (!projected.intrinsic_min_width.empty() && intrinsic_min_width.empty())
-                projected.intrinsic_width.set(*raw, Rml::PropertyId::Width, std::nullopt);
-            projected.intrinsic_min_width = intrinsic_min_width;
-            any_changed = true;
-        }
-        if (projected.resolved_style != resolved_style) {
-            if (resolved_style.empty())
-                raw->RemoveAttribute("style");
-            else
-                raw->SetAttribute("style", resolved_style);
-            projected.resolved_style = resolved_style;
-            for (const auto& name : record.style_property_order)
-                set_projected_property(*raw, name, record.style_properties.at(name));
-            any_changed = true;
-        }
     }
     return any_changed;
 }
