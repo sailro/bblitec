@@ -1385,6 +1385,43 @@ std::string keyframe_variant_key(const std::vector<std::string>& vars,
 }
 } // namespace
 
+// Record revisions cover the node and its ancestors. Sibling, structural and
+// interaction selectors can change without a write to any of those records.
+static bool svg_external_rule(const UiStyleRule& rule) {
+    const auto external = [](const auto& self, const std::vector<UiSelectorStep>& steps) -> bool {
+        for (const auto& step : steps) {
+            if (step.relation == UiSelectorRelation::Next ||
+                step.relation == UiSelectorRelation::Following)
+                return true;
+            for (const auto& test : step.tests) {
+                using Kind = UiSelectorTestKind;
+                switch (test.kind) {
+                case Kind::Tag:
+                case Kind::Id:
+                case Kind::Class:
+                case Kind::Attribute:
+                case Kind::Equals:
+                case Kind::Root:
+                case Kind::Lang:
+                    break;
+                case Kind::Not:
+                case Kind::Is:
+                case Kind::Where:
+                    for (const auto& alternative : test.alternatives)
+                        if (self(self, alternative))
+                            return true;
+                    break;
+                default:
+                    return true;
+                }
+            }
+        }
+        return false;
+    };
+    return rule.hover || rule.active || rule.focus_visible || rule.container_max_width >= 0 ||
+           external(external, rule.sequence);
+}
+
 void UiRmlRuntime::sync_style_sheet(bool viewport_changed) {
     if (!viewport_changed && projected_style_revision == engine.ui_style_revision &&
         document->GetStyleSheetContainer())
@@ -1465,7 +1502,8 @@ void UiRmlRuntime::sync_style_sheet(bool viewport_changed) {
         collect_selector_attrs(collect_selector_attrs, rule.sequence);
         if (rule.generated == UiGeneratedPart::None && rule.range == UiRangePart::None &&
             rule.scrollbar == UiScrollbarPart::None) {
-            element_rules_cache.push_back({style_elem_index, rule_index, order});
+            element_rules_cache.push_back(
+                {style_elem_index, rule_index, order, svg_external_rule(rule)});
             element_rule_sources.push_back(&rule);
         }
         auto theme = std::find_if(themes.begin(), themes.end(), [&](const auto& candidate) {
@@ -1926,8 +1964,8 @@ void UiRmlRuntime::StyleRuleBucketIndex::collect(const UiElementRecord& record,
     collect_fields(id, record.tag, classes, out);
 }
 
-ResolvedUiStyle UiRmlRuntime::resolved_style_attribute(UiElementHandle handle,
-                                                       const UiElementRecord& record) {
+const ResolvedUiStyle& UiRmlRuntime::resolved_style_attribute(UiElementHandle handle,
+                                                              const UiElementRecord& record) {
     std::string style;
     const auto append = [&style](std::string_view declaration) {
         if (declaration.empty())
@@ -1978,8 +2016,9 @@ ResolvedUiStyle UiRmlRuntime::resolved_style_attribute(UiElementHandle handle,
         append(*order < 0 ? "tab-index:none;" : "tab-index:auto;");
     // Match selectors and synthesize input behavior on every read. Only the
     // conversion of the resulting declaration text is shared between elements.
+    static const ResolvedUiStyle empty;
     if (style.empty())
-        return {};
+        return empty;
     if (const auto it = projected_style_attributes.find(style);
         it != projected_style_attributes.end())
         return it->second;
@@ -1992,12 +2031,13 @@ ResolvedUiStyle UiRmlRuntime::resolved_style_attribute(UiElementHandle handle,
     projected.outline = take_css_declaration(declarations, "--bbl-outline");
     projected.outline_offset = take_css_declaration(declarations, "--bbl-outline-offset");
     // Keep changing user-authored CSS from accumulating for the page lifetime.
-    if (cacheable) {
-        if (projected_style_attributes.size() >= 256)
-            projected_style_attributes.clear();
-        projected_style_attributes.emplace(std::move(style), projected);
+    if (!cacheable) {
+        uncached_style_attribute = std::move(projected);
+        return uncached_style_attribute;
     }
-    return projected;
+    if (projected_style_attributes.size() >= 256)
+        projected_style_attributes.clear();
+    return projected_style_attributes.emplace(std::move(style), std::move(projected)).first->second;
 }
 
 /**
@@ -2027,26 +2067,30 @@ bool UiRmlRuntime::restore_stopped_animation_declarations() {
     return restored;
 }
 
-bool UiRmlRuntime::sync_outlines(bool styles_changed) {
+bool UiRmlRuntime::sync_outlines(bool styles_changed,
+                                 const std::vector<UiElementHandle>* dirty_roots) {
     bool changed = false;
-    for (const auto index : connected_indices) {
+    const auto sync_index = [&](std::uint32_t index) {
+        if (index >= projected_elements.size() || index >= engine.ui_elements.size())
+            return;
         auto& projected = projected_elements[index];
         auto* parent = projected.element;
         if (!parent)
-            continue;
-        if (styles_changed) {
-            auto style = resolved_style_attribute(
-                UiElementHandle{index, engine.ui_elements[index].generation},
-                engine.ui_elements[index]);
-            projected.outline = std::move(style.outline);
-            projected.outline_offset = std::move(style.outline_offset);
-        }
+            return;
         const auto& record = engine.ui_elements[index];
+        if (styles_changed) {
+            const auto& style =
+                resolved_style_attribute(UiElementHandle{index, record.generation}, record);
+            projected.outline = style.outline;
+            projected.outline_offset = style.outline_offset;
+        }
         const auto declaration = [&](const char* name,
                                      const std::string& fallback) -> std::string_view {
-            const auto it = record.style_properties.find(name);
-            if (it != record.style_properties.end() && !it->second.empty())
-                return split_css_important(it->second).first;
+            if (!record.style_properties.empty()) {
+                const auto it = record.style_properties.find(name);
+                if (it != record.style_properties.end() && !it->second.empty())
+                    return split_css_important(it->second).first;
+            }
             return fallback;
         };
         const auto outline = declaration("--bbl-outline", projected.outline);
@@ -2056,7 +2100,7 @@ bool UiRmlRuntime::sync_outlines(bool styles_changed) {
                                !record.svg_namespace &&
                                ui_is_focus_target(engine, engine.ui_focused_element);
         if (!automatic && outline.empty() && !projected.outline_ring)
-            continue;
+            return;
         const float ring_ratio = Rml::ElementUtilities::GetDensityIndependentPixelRatio(parent);
         double width = 0;
         double extent = 0;
@@ -2088,10 +2132,14 @@ bool UiRmlRuntime::sync_outlines(bool styles_changed) {
                 state->position.set(*parent, Rml::PropertyId::Position, std::nullopt);
                 changed = true;
             }
-            continue;
+            return;
         }
-        if (!projected.outline_ring)
+        if (!projected.outline_ring) {
             projected.outline_ring = std::make_unique<UiOutlineRing>();
+            if (std::find(outline_ring_indices.begin(), outline_ring_indices.end(), index) ==
+                outline_ring_indices.end())
+                outline_ring_indices.push_back(index);
+        }
         auto& state = *projected.outline_ring;
         auto* ring = state.element.get();
         const bool ring_created = !ring;
@@ -2144,7 +2192,42 @@ bool UiRmlRuntime::sync_outlines(bool styles_changed) {
             state.radii = next_radii;
             changed = true;
         }
+    };
+    if (dirty_roots && !styles_changed) {
+        outline_visit_scratch.assign(projected_elements.size(), 0);
+        const auto visit_one = [&](std::uint32_t idx) {
+            if (idx < outline_visit_scratch.size() && !outline_visit_scratch[idx]) {
+                outline_visit_scratch[idx] = 1;
+                sync_index(idx);
+            }
+        };
+        const auto visit_subtree = [&](const auto& self, std::uint32_t idx) -> void {
+            if (idx >= outline_visit_scratch.size() || outline_visit_scratch[idx])
+                return;
+            outline_visit_scratch[idx] = 1;
+            sync_index(idx);
+            if (idx >= engine.ui_elements.size())
+                return;
+            const auto& rec = engine.ui_elements[idx];
+            for (const UiElementHandle child : rec.children)
+                self(self, child.value);
+            for (const UiElementHandle child : rec.markup_children)
+                self(self, child.value);
+        };
+        for (const UiElementHandle root : *dirty_roots)
+            visit_subtree(visit_subtree, root.value);
+        if (engine.ui_focused_element.value != invalid_handle)
+            visit_one(engine.ui_focused_element.value);
+        const std::size_t existing_count = outline_ring_indices.size();
+        for (std::size_t i = 0; i < existing_count; ++i)
+            visit_one(outline_ring_indices[i]);
+    } else {
+        for (const auto index : connected_indices)
+            sync_index(index);
     }
+    std::erase_if(outline_ring_indices, [&](std::uint32_t idx) {
+        return idx >= projected_elements.size() || !projected_elements[idx].outline_ring;
+    });
     return changed;
 }
 

@@ -54,6 +54,10 @@ void UiRenderRecorder::begin_frame(std::uint32_t width, std::uint32_t height,
     frame.bounded_layers.clear();
     frame.layer_count = 0;
     clip_mask.clear();
+    clip_mask_boxes.clear();
+    clip_mask_bounds = {};
+    clip_mask_id = 0;
+    clip_mask_cache.clear();
     clip_mask_enabled = false;
     frame.composite_first_index = 0;
     scissor_enabled = false;
@@ -134,6 +138,7 @@ Rml::CompiledGeometryHandle UiRenderRecorder::CompileGeometry(Rml::Span<const Rm
             vertices.size() * sizeof(Rml::Vertex) + indices.size() * sizeof(int);
     }
     auto geometry = std::make_unique<Geometry>();
+    geometry->serial = ++next_geometry_serial;
     geometry->vertices.assign(vertices.begin(), vertices.end());
     geometry->indices.assign(indices.begin(), indices.end());
     return reinterpret_cast<Rml::CompiledGeometryHandle>(geometry.release());
@@ -146,6 +151,20 @@ void UiRenderRecorder::RenderToClipMask(Rml::ClipMaskOperation operation,
     if (cpu.enabled)
         ++cpu.sample.masks;
     const auto& geometry = *reinterpret_cast<const Geometry*>(handle);
+    ClipMaskCacheKey key;
+    key.operation = operation;
+    key.geometry_serial = geometry.serial;
+    key.input_mask_id = operation == Rml::ClipMaskOperation::Intersect ? clip_mask_id : 0;
+    key.tx_bits = std::bit_cast<std::uint32_t>(translation.x);
+    key.ty_bits = std::bit_cast<std::uint32_t>(translation.y);
+    std::memcpy(key.transform_bits.data(), transform.data(), sizeof(key.transform_bits));
+    if (const auto cached = clip_mask_cache.find(key); cached != clip_mask_cache.end()) {
+        clip_mask = cached->second.triangles;
+        clip_mask_boxes = cached->second.boxes;
+        clip_mask_bounds = cached->second.bounds;
+        clip_mask_id = cached->second.mask_id;
+        return;
+    }
     std::vector<UiClipTriangle> triangles;
     triangles.reserve(geometry.indices.size() / 3);
     for (std::size_t i = 0; i + 2 < geometry.indices.size(); i += 3) {
@@ -165,6 +184,12 @@ void UiRenderRecorder::RenderToClipMask(Rml::ClipMaskOperation operation,
         clip_mask = subtract_ui_masks(ui_frame_mask(), triangles);
     else
         throw std::runtime_error("Unknown retained UI mask operation.");
+    clip_mask_bounds = ui_clip_mask_boxes(clip_mask, clip_mask_boxes);
+    clip_mask_id = ++next_mask_id;
+    if (clip_mask_cache.size() < 512) {
+        clip_mask_cache.emplace(
+            key, ClipMaskCacheEntry{clip_mask_id, clip_mask, clip_mask_boxes, clip_mask_bounds});
+    }
 }
 
 Rml::CompiledFilterHandle UiRenderRecorder::CompileFilter(const Rml::String& name,
@@ -535,14 +560,16 @@ void UiRenderRecorder::RenderGeometry(Rml::CompiledGeometryHandle handle, Rml::V
 
     if (clip_mask_enabled) {
         const double started = cpu.now();
+        const UiClipBox draw_box{min_x, min_y, max_x, max_y};
+        clip_ui_geometry_indexed(frame, base_vertex, first_index, clip_mask, clip_mask_boxes,
+                                 clip_mask_bounds, draw_box, clip_vertices_scratch,
+                                 clip_pieces_scratch, clip_candidates_scratch, clip_scratch);
         if (cpu.enabled) {
             ++cpu.sample.clips;
-            cpu.sample.clip_pairs +=
-                static_cast<std::uint64_t>(geometry.indices.size() / 3) * clip_mask.size();
-        }
-        clip_ui_geometry(frame, base_vertex, first_index, clip_mask);
-        if (cpu.enabled)
+            cpu.sample.clip_pairs += static_cast<std::uint64_t>(geometry.indices.size() / 3) *
+                                     clip_candidates_scratch.size();
             cpu.sample.clipping += cpu.now() - started;
+        }
     }
     // Geometry painted into the frame before an engine canvas lies
     // beneath the canvas's opaque content. Inside a layer it keeps its

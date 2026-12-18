@@ -19,6 +19,8 @@
 #include <bblite/pal_image.hpp>
 #include <bblite/pal_system_fonts.hpp>
 
+#include <bit>
+#include <cstring>
 #include <RmlUi/Core.h>
 #include <RmlUi/Core/Event.h>
 #include <RmlUi/Core/EventListener.h>
@@ -948,10 +950,7 @@ struct UiSvgDrawing {
     UiSvgDrawingInputs inputs;
     bool external_inputs = false;
     // The local extent of each shape and its immediate group, before viewport mapping.
-    struct Bounds {
-        double left, top, right, bottom;
-    };
-    std::unordered_map<std::uint32_t, Bounds> bounds;
+    std::unordered_map<std::uint32_t, pal::UiSvgBounds> bounds;
     bool current_color = false;
     std::vector<std::tuple<UiElementHandle, std::size_t, std::uint32_t, std::string>> rules;
     struct Face {
@@ -1201,6 +1200,7 @@ public:
 
 private:
     struct Geometry {
+        std::uint64_t serial = 0;
         std::vector<Rml::Vertex> vertices;
         std::vector<int> indices;
     };
@@ -1279,8 +1279,47 @@ private:
         std::optional<BackdropLayer> backdrop;
         UiFrameCheckpoint checkpoint{};
     };
+    struct ClipMaskCacheKey {
+        Rml::ClipMaskOperation operation = Rml::ClipMaskOperation::Set;
+        std::uint64_t geometry_serial = 0;
+        std::uint64_t input_mask_id = 0;
+        std::uint32_t tx_bits = 0, ty_bits = 0;
+        std::array<std::uint32_t, 16> transform_bits{};
+        bool operator==(const ClipMaskCacheKey&) const = default;
+    };
+    struct ClipMaskCacheKeyHash {
+        std::size_t operator()(const ClipMaskCacheKey& k) const noexcept {
+            std::size_t h = static_cast<std::size_t>(k.operation) * 0x9e3779b97f4a7c15ULL;
+            const auto mix = [&h](std::uint64_t v) {
+                h ^= v + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+            };
+            mix(k.geometry_serial);
+            mix(k.input_mask_id);
+            mix(k.tx_bits);
+            mix(k.ty_bits);
+            for (const std::uint32_t bits : k.transform_bits)
+                mix(bits);
+            return h;
+        }
+    };
+    struct ClipMaskCacheEntry {
+        std::uint64_t mask_id = 0;
+        std::vector<UiClipTriangle> triangles;
+        std::vector<UiClipBox> boxes;
+        UiClipBox bounds;
+    };
     std::vector<Layer> layers;
     std::vector<UiClipTriangle> clip_mask;
+    std::vector<UiClipBox> clip_mask_boxes;
+    UiClipBox clip_mask_bounds;
+    std::uint64_t clip_mask_id = 0;
+    std::uint64_t next_geometry_serial = 0;
+    std::uint64_t next_mask_id = 0;
+    std::unordered_map<ClipMaskCacheKey, ClipMaskCacheEntry, ClipMaskCacheKeyHash> clip_mask_cache;
+    std::vector<UiRenderVertex> clip_vertices_scratch;
+    std::vector<UiClipTriangle> clip_pieces_scratch;
+    std::vector<std::size_t> clip_candidates_scratch;
+    UiClipScratch clip_scratch;
     std::vector<UiBlurKernel> blur_kernels;
     bool clip_mask_enabled = false;
     std::unordered_map<std::uint32_t, RetainedCanvasTexture> retained_canvas_textures;
@@ -1512,6 +1551,7 @@ struct UiRmlRuntime {
         std::uint32_t style_element_index = 0;
         std::size_t rule_index = 0;
         std::size_t rule_order = 0;
+        bool svg_external_inputs = false;
     };
 
     /**
@@ -1549,8 +1589,8 @@ struct UiRmlRuntime {
                 continue;
             const auto& rule = rules[ref.rule_index];
             // Even a currently unmatched selector may become applicable elsewhere in the tree.
-            if (external_inputs && !*external_inputs)
-                *external_inputs = svg_external_rule(rule);
+            if (external_inputs)
+                *external_inputs |= ref.svg_external_inputs;
             visitor(rule, ref.rule_order);
         }
     }
@@ -1574,7 +1614,6 @@ struct UiRmlRuntime {
         return active_style_rule_count;
     }
 
-    static bool svg_external_rule(const UiStyleRule& rule);
     void sync_style_sheet(bool viewport_changed = false);
 
     /**
@@ -1642,7 +1681,9 @@ struct UiRmlRuntime {
         return cascaded.value;
     }
 
-    ResolvedUiStyle resolved_style_attribute(UiElementHandle handle, const UiElementRecord& record);
+    // Borrowed until the next resolution. Only the projected fields outlive the lookup.
+    const ResolvedUiStyle& resolved_style_attribute(UiElementHandle handle,
+                                                    const UiElementRecord& record);
 
     /** Text in a box RmlUi computes as flex or grid is an anonymous wrapper item. */
     static bool text_needs_flex_wrapper(const Rml::Element& element) {
@@ -1684,7 +1725,7 @@ struct UiRmlRuntime {
 
     void project_select_selection(Rml::Element& raw, UiElementHandle handle);
 
-    bool mark_reachable(UiElementHandle handle, std::vector<bool>& reachable, bool sparse,
+    bool mark_reachable(UiElementHandle handle, std::vector<std::uint8_t>& reachable, bool sparse,
                         bool ancestor_changed = false);
 
     bool sync_element(Rml::Element& parent, UiElementHandle handle,
@@ -1775,7 +1816,8 @@ struct UiRmlRuntime {
 
     bool sync_focus_within();
 
-    bool sync_outlines(bool styles_changed = true);
+    bool sync_outlines(bool styles_changed = true,
+                       const std::vector<UiElementHandle>* dirty_roots = nullptr);
     bool sync_transform_origins();
 
     void update_intrinsic_widths();
@@ -1921,6 +1963,7 @@ struct UiRmlRuntime {
     void sync_parameterized_keyframe_attrs(Rml::Element& raw, const UiElementRecord& record);
 
     std::unordered_map<std::string, ResolvedUiStyle> projected_style_attributes;
+    ResolvedUiStyle uncached_style_attribute;
     std::vector<CachedPrivateStyleRule> cached_private_style_rules;
     StyleRuleBucketIndex private_rule_index;
     bool any_private_rule_uses_interaction_state = false;
@@ -1971,12 +2014,18 @@ struct UiRmlRuntime {
 
     bool any_intrinsic_dirty = false;
     bool tree_structure_or_selector_changed = false;
+    bool svg_structure_changed = false;
     bool private_style_rules_dirty = true;
     bool any_private_rule_uses_has = false;
     bool any_private_rule_uses_sibling = false;
     bool last_sync_was_full = true;
     std::uint32_t sync_updated_count = 0;
     std::uint32_t sync_resolved_count = 0;
+    std::vector<std::uint8_t> reachable_scratch;
+    std::vector<std::uint32_t> connected_canvas_indices;
+    std::vector<std::uint32_t> connected_computed_style_indices;
+    std::vector<std::uint32_t> outline_ring_indices;
+    std::vector<std::uint8_t> outline_visit_scratch;
     std::vector<UiElementHandle> dirty_selector_handles;
     std::vector<UiElementHandle> last_sync_dirty_roots;
     std::size_t projected_container_query_revision = 0;

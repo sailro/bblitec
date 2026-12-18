@@ -790,11 +790,12 @@ void update_ui_rml_runtime(UiRmlRuntime& runtime, std::uint32_t width, std::uint
     const bool localized_tree_sync =
         tree_changed && !media_changed && !viewport_changed && !style_sheet_changed &&
         !root_font_changed && !focus_changed && !containers_changed && !hover_changed &&
-        !runtime.last_sync_was_full && !runtime.last_sync_dirty_roots.empty();
+        !runtime.last_sync_was_full;
+    const bool localized_empty = localized_tree_sync && runtime.last_sync_dirty_roots.empty();
     const bool localized_hover_sync =
         hover_changed && !media_changed && !viewport_changed && !style_sheet_changed &&
         !root_font_changed && !focus_changed && !containers_changed &&
-        (!tree_changed || (!runtime.last_sync_was_full && !runtime.last_sync_dirty_roots.empty()));
+        (!tree_changed || !runtime.last_sync_was_full);
     std::vector<UiElementHandle> localized_roots;
     const std::vector<UiElementHandle>* dirty_handles = nullptr;
     if (localized_tree_sync) {
@@ -822,12 +823,12 @@ void update_ui_rml_runtime(UiRmlRuntime& runtime, std::uint32_t width, std::uint
                 }
             }
         }
-        if (!localized_roots.empty())
-            dirty_handles = &localized_roots;
+        dirty_handles = &localized_roots;
     }
     const bool pure_text_localized = text_only && localized_tree_sync;
+    const bool skip_subtree_decorations = pure_text_localized || localized_empty;
     bool generated_changed = false;
-    if (!pure_text_localized &&
+    if (!skip_subtree_decorations &&
         (tree_changed || media_changed || viewport_changed || root_font_changed || focus_changed ||
          containers_changed ||
          (hover_changed && runtime.any_generated_rule_uses_interaction_state))) {
@@ -844,7 +845,7 @@ void update_ui_rml_runtime(UiRmlRuntime& runtime, std::uint32_t width, std::uint
                           focus_changed || hover_changed || containers_changed || generated_changed;
     std::vector<Rml::Element*> dirty_rml_roots;
     bool post_decorations_changed = false;
-    if (ui_dirty && !pure_text_localized) {
+    if (ui_dirty && !skip_subtree_decorations) {
         if (runtime.sync_text_wrappers(dirty_handles))
             post_decorations_changed = true;
         // Wrapping can replace the projected element of a text node.
@@ -872,9 +873,10 @@ void update_ui_rml_runtime(UiRmlRuntime& runtime, std::uint32_t width, std::uint
             post_decorations_changed = true;
     }
     const bool background_changed =
-        dirty_handles && !pure_text_localized
+        dirty_handles && !skip_subtree_decorations
             ? runtime.background_styles.sync_subtrees(dirty_rml_roots)
-            : runtime.background_styles.sync(*runtime.document, ui_dirty && !pure_text_localized);
+            : runtime.background_styles.sync(*runtime.document,
+                                             ui_dirty && !skip_subtree_decorations);
     if (post_decorations_changed || background_changed)
         runtime.context->Update();
     const bool canvas_layout_changed = std::exchange(runtime.canvas_layout_changed, false);
@@ -904,7 +906,10 @@ void update_ui_rml_runtime(UiRmlRuntime& runtime, std::uint32_t width, std::uint
     if (layout_changed || focus_changed || hover_private_changed) {
         // Full sync_tree() already populates projected.outline / outline_offset;
         // only re-evaluate outline rules when post-tree focus/generated states changed.
-        const bool outlines_changed = runtime.sync_outlines(focus_changed || generated_changed);
+        const auto* outline_dirty =
+            (localized_hover_sync && runtime.any_private_rule_uses_has) ? nullptr : dirty_handles;
+        const bool outlines_changed =
+            runtime.sync_outlines(focus_changed || generated_changed, outline_dirty);
         const bool origins_changed = runtime.sync_transform_origins();
         if (outlines_changed || origins_changed)
             runtime.context->Update();

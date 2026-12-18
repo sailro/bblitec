@@ -208,6 +208,7 @@ struct DocumentSnapshot {
     std::uint64_t text_selection_revision = 0;
     /** The realm's scroll requests since the last published snapshot. */
     std::vector<std::pair<UiElementHandle, UiScrollRequest>> scroll_requests;
+    bool has_dom_input = false;
     std::set<std::string> dom_event_types;
     std::set<std::uint32_t> dom_pointer_elements;
     /** The realm's pointer capture state, which the display targets input by. */
@@ -385,6 +386,11 @@ struct WindowServices final : CanvasProvider {
         return endpoint;
     }
     void post_input(std::unique_ptr<ExternalEvent> event) {
+        if (const auto* window_event = dynamic_cast<const WindowEvent*>(event.get());
+            window_event && (window_event->form_value || window_event->checked ||
+                             window_event->selected_option || window_event->toggle_open)) {
+            display_edit_epoch.fetch_add(1, std::memory_order_release);
+        }
         {
             std::lock_guard lock(mutex);
             ++input_posted;
@@ -440,6 +446,8 @@ struct WindowServices final : CanvasProvider {
      */
     std::shared_ptr<const std::vector<std::uint8_t>> pointer_states;
     std::atomic<bool> screen_requested = false;
+    /** Bumped whenever display-side input may have edited a native form or disclosure record. */
+    std::atomic<std::uint64_t> display_edit_epoch{1};
     /**
      * `document.elementFromPoint`: the realm's viewport point and what the display's next
      * update finds there (`DomInput::element_at`), both guarded by `mutex`.
@@ -745,6 +753,8 @@ struct WindowDocument {
     std::uint64_t published_focus_revision = std::numeric_limits<std::uint64_t>::max();
     std::uint64_t published_text_selection_revision = 0;
     std::uint64_t published_input_revision = 0;
+    std::uint64_t published_display_edit_epoch = 0;
+    std::vector<std::uint8_t> published_retired;
     std::shared_ptr<const LayoutSnapshot> layout;
     std::unordered_map<std::uint32_t, std::shared_ptr<CanvasElement>> canvases;
     struct InputTarget {
@@ -788,7 +798,9 @@ WindowDocument& current_document() {
 std::unique_ptr<DocumentSnapshot>
 snapshot_document(const Engine& engine, std::optional<std::uint64_t> text_since = std::nullopt,
                   std::uint64_t canvas_since = 0,
-                  std::optional<std::uint64_t> records_since = std::nullopt) {
+                  std::optional<std::uint64_t> records_since = std::nullopt,
+                  std::vector<std::uint8_t>* published_retired = nullptr,
+                  bool include_display_edits = true, bool include_dom_input = true) {
     auto snapshot = std::make_unique<DocumentSnapshot>();
     if (text_since) {
         auto& updates = snapshot->text_updates.emplace();
@@ -804,14 +816,23 @@ snapshot_document(const Engine& engine, std::optional<std::uint64_t> text_since 
         }
         return snapshot;
     }
+    if (published_retired)
+        published_retired->resize(engine.ui_elements.size(), 0);
     if (records_since) {
         snapshot->slot_count = engine.ui_elements.size();
         for (std::uint32_t index = 0; index < engine.ui_elements.size(); ++index) {
             const auto& record = engine.ui_elements[index];
-            if (record.record_revision > *records_since || record.retired ||
-                ui_display_edits_record(record))
+            const bool newly_retired =
+                record.retired && (!published_retired || !(*published_retired)[index]);
+            if (record.record_revision > *records_since || newly_retired ||
+                (include_display_edits && ui_display_edits_record(record)))
                 snapshot->indices.push_back(index);
+            if (published_retired)
+                (*published_retired)[index] = record.retired ? 1 : 0;
         }
+    } else if (published_retired) {
+        for (std::uint32_t index = 0; index < engine.ui_elements.size(); ++index)
+            (*published_retired)[index] = engine.ui_elements[index].retired ? 1 : 0;
     }
     const auto count = records_since ? snapshot->indices.size() : engine.ui_elements.size();
     snapshot->elements.reserve(count);
@@ -868,7 +889,8 @@ snapshot_document(const Engine& engine, std::optional<std::uint64_t> text_since 
     snapshot->viewport_fit_cover = engine.ui_viewport_fit_cover;
     snapshot->text_selection = engine.ui_text_selection;
     snapshot->text_selection_revision = engine.ui_text_selection_revision;
-    if (engine.dom_input) {
+    if (include_dom_input && engine.dom_input) {
+        snapshot->has_dom_input = true;
         snapshot->dom_event_types = engine.dom_input->event_types;
         snapshot->dom_pointer_elements = engine.dom_input->pointer_elements;
         snapshot->pointer_captures = engine.dom_input->pointer_captures;
@@ -910,42 +932,48 @@ void apply_document(Engine& engine, DocumentSnapshot snapshot,
     engine.ui_viewport_fit_cover = snapshot.viewport_fit_cover;
     engine.ui_text_selection = snapshot.text_selection;
     engine.ui_text_selection_revision = snapshot.text_selection_revision;
-    if (snapshot.pointer_captures)
-        dom_input(engine).pointer_captures = std::move(snapshot.pointer_captures);
     // A summary activation on the display toggles the realm's details, whose change queues its
     // toggle event there.
-    engine.ui_details_toggled = [post_input](UiElementHandle element) {
-        auto event = std::make_unique<WindowEvent>();
-        event->element = element;
-        event->type = "toggle";
-        event->toggle_open = true;
-        post_input(std::move(event));
-    };
-    if (!snapshot.dom_event_types.empty()) {
+    if (!engine.ui_details_toggled) {
+        engine.ui_details_toggled = [post_input](UiElementHandle element) {
+            auto event = std::make_unique<WindowEvent>();
+            event->element = element;
+            event->type = "toggle";
+            event->toggle_open = true;
+            post_input(std::move(event));
+        };
+    }
+    if (snapshot.has_dom_input) {
         auto& input = dom_input(engine);
+        if (snapshot.pointer_captures)
+            input.pointer_captures = std::move(snapshot.pointer_captures);
         input.event_types = std::move(snapshot.dom_event_types);
         input.pointer_elements = std::move(snapshot.dom_pointer_elements);
-        input.batch_sink = [post_input](std::shared_ptr<DomEventBatch> batch) {
-            auto event = std::make_unique<WindowDomEvent>();
-            event->batch = std::move(batch);
-            post_input(std::move(event));
-        };
-        input.pointer_sink = [post_input, &engine](const PlatformMouseEvent& payload) {
-            if ((payload.dom->type == "input" || payload.dom->type == "change") &&
-                payload.dom->target.kind == DomEventTargetKind::Element) {
-                auto event = std::make_unique<WindowEvent>();
-                event->element = ui_element_handle_at(engine, payload.dom->target.element);
-                event->type = payload.dom->type;
-                event->mouse = payload;
-                event->capture_form_state(engine);
+        if (!input.batch_sink) {
+            input.batch_sink = [post_input](std::shared_ptr<DomEventBatch> batch) {
+                auto event = std::make_unique<WindowDomEvent>();
+                event->batch = std::move(batch);
                 post_input(std::move(event));
-                return;
-            }
-            auto event = std::make_unique<WindowDomEvent>();
-            event->batch = std::make_shared<DomEventBatch>();
-            event->batch->add(payload);
-            post_input(std::move(event));
-        };
+            };
+        }
+        if (!input.pointer_sink) {
+            input.pointer_sink = [post_input, &engine](const PlatformMouseEvent& payload) {
+                if ((payload.dom->type == "input" || payload.dom->type == "change") &&
+                    payload.dom->target.kind == DomEventTargetKind::Element) {
+                    auto event = std::make_unique<WindowEvent>();
+                    event->element = ui_element_handle_at(engine, payload.dom->target.element);
+                    event->type = payload.dom->type;
+                    event->mouse = payload;
+                    event->capture_form_state(engine);
+                    post_input(std::move(event));
+                    return;
+                }
+                auto event = std::make_unique<WindowDomEvent>();
+                event->batch = std::make_shared<DomEventBatch>();
+                event->batch->add(payload);
+                post_input(std::move(event));
+            };
+        }
     }
     for (std::size_t slot = 0; slot < snapshot.listeners.size(); ++slot) {
         const auto index = snapshot.slot_count ? snapshot.indices[slot] : slot;
@@ -1593,6 +1621,9 @@ void publish_window_document(DocumentPublication mode, UiElementHandle metric_ta
                                            doc.published_revision, doc.published_record_revision)
                                    ? std::optional(doc.published_record_revision)
                                    : std::nullopt;
+    const auto display_edit_epoch = host.display_edit_epoch.load(std::memory_order_acquire);
+    const bool include_display_edits = display_edit_epoch != doc.published_display_edit_epoch;
+    const bool include_dom_input = !records_since || doc.published_input_revision != input_revision;
     auto snapshot =
         publish && (doc.published_revision != doc.engine.ui_revision ||
                     doc.published_input_revision != input_revision ||
@@ -1600,7 +1631,8 @@ void publish_window_document(DocumentPublication mode, UiElementHandle metric_ta
                     doc.published_focus_revision != doc.engine.ui_focus_revision ||
                     doc.published_text_selection_revision != doc.engine.ui_text_selection_revision)
             ? snapshot_document(doc.engine, text_since, doc.published_canvas_revision,
-                                records_since)
+                                records_since, &doc.published_retired, include_display_edits,
+                                include_dom_input)
             : nullptr;
     std::unique_lock lock(host.mutex);
     if (host.stopping)
@@ -1628,6 +1660,7 @@ void publish_window_document(DocumentPublication mode, UiElementHandle metric_ta
         if (!time && EventLoop::current().awaiting_rendering_update())
             host.layout_awaits_render = true;
         snapshot->scroll_requests = std::exchange(doc.engine.ui_scroll_requests, {});
+        const bool is_text_only = snapshot->text_updates.has_value();
         host.pending = std::move(snapshot);
         doc.published_revision = doc.engine.ui_revision;
         doc.published_text_revision = doc.engine.ui_text_revision;
@@ -1636,6 +1669,8 @@ void publish_window_document(DocumentPublication mode, UiElementHandle metric_ta
         doc.published_focus_revision = doc.engine.ui_focus_revision;
         doc.published_text_selection_revision = doc.engine.ui_text_selection_revision;
         doc.published_input_revision = input_revision;
+        if (!is_text_only)
+            doc.published_display_edit_epoch = display_edit_epoch;
         const auto revision = ++host.requested;
         host.wake.notify_all();
         if (wait)
@@ -2464,6 +2499,8 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                     const bool focus_visible = display.ui_focus_visible;
                     const bool focus_modality = display.ui_focus_modality_keyboard;
                     const bool reaches_canvas = handle_ui_rml_event(*ui, event);
+                    if (!move)
+                        services->display_edit_epoch.fetch_add(1, std::memory_order_release);
                     if (!move || event.motion.state != 0 || pointer_buttons != 0)
                         ui_mutated_since_present = true;
                     if (display.ui_focused_element != focused ||

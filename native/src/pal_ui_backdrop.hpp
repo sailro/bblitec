@@ -95,17 +95,60 @@ struct UiClipScratch {
     }
 };
 
-inline bool ui_clip_triangles_overlap(const UiClipTriangle& a, const UiClipTriangle& b) {
-    for (std::size_t axis = 0; axis < 2; ++axis) {
-        const auto minimum_a = std::min(std::min(a[0][axis], a[1][axis]), a[2][axis]);
-        const auto maximum_a = std::max(std::max(a[0][axis], a[1][axis]), a[2][axis]);
-        const auto minimum_b = std::min(std::min(b[0][axis], b[1][axis]), b[2][axis]);
-        const auto maximum_b = std::max(std::max(b[0][axis], b[1][axis]), b[2][axis]);
+struct UiClipBox {
+    float min_x = INFINITY, min_y = INFINITY, max_x = -INFINITY, max_y = -INFINITY;
+
+    [[nodiscard]] bool empty() const noexcept { return max_x < min_x || max_y < min_y; }
+    [[nodiscard]] bool overlaps(const UiClipBox& other) const noexcept {
         // Touching bounds still pass through the existing clipping tolerances.
-        if (maximum_a < minimum_b || maximum_b < minimum_a)
-            return false;
+        return !(max_x < other.min_x || other.max_x < min_x || max_y < other.min_y ||
+                 other.max_y < min_y);
     }
-    return true;
+    void include(const UiClipBox& other) noexcept {
+        min_x = std::min(min_x, other.min_x);
+        min_y = std::min(min_y, other.min_y);
+        max_x = std::max(max_x, other.max_x);
+        max_y = std::max(max_y, other.max_y);
+    }
+};
+
+inline UiClipBox ui_clip_triangle_box(const UiClipTriangle& t) noexcept {
+    return {std::min(std::min(t[0][0], t[1][0]), t[2][0]),
+            std::min(std::min(t[0][1], t[1][1]), t[2][1]),
+            std::max(std::max(t[0][0], t[1][0]), t[2][0]),
+            std::max(std::max(t[0][1], t[1][1]), t[2][1])};
+}
+
+inline UiClipBox ui_clip_mask_boxes(std::span<const UiClipTriangle> mask,
+                                    std::vector<UiClipBox>& boxes) {
+    boxes.clear();
+    boxes.reserve(mask.size());
+    UiClipBox bounds;
+    for (const auto& t : mask) {
+        const UiClipBox box = ui_clip_triangle_box(t);
+        boxes.push_back(box);
+        bounds.include(box);
+    }
+    return bounds;
+}
+
+inline bool ui_clip_triangles_overlap(const UiClipTriangle& a, const UiClipTriangle& b) {
+    return ui_clip_triangle_box(a).overlaps(ui_clip_triangle_box(b));
+}
+
+inline void append_ui_triangle_intersection(std::vector<UiClipTriangle>& result,
+                                            const UiClipTriangle& a, const UiClipTriangle& b,
+                                            UiClipScratch& scratch) {
+    const float orientation = ui_clip_side(b[0], b[1], b[2]);
+    if (std::abs(orientation) < 1e-6f)
+        return;
+    const float sign = orientation > 0 ? 1.f : -1.f;
+    scratch.polygon.assign(a.begin(), a.end());
+    for (std::size_t edge = 0; edge < 3 && !scratch.polygon.empty(); ++edge) {
+        clip_ui_polygon(scratch.polygon, b[edge], b[(edge + 1) % 3], sign, scratch.clipped);
+        scratch.polygon.swap(scratch.clipped);
+    }
+    triangulate_ui_polygon(result, scratch.polygon);
 }
 
 inline void append_ui_mask_intersection(std::vector<UiClipTriangle>& result,
@@ -116,16 +159,7 @@ inline void append_ui_mask_intersection(std::vector<UiClipTriangle>& result,
         for (const auto& b : right) {
             if (!ui_clip_triangles_overlap(a, b))
                 continue;
-            const float orientation = ui_clip_side(b[0], b[1], b[2]);
-            if (std::abs(orientation) < 1e-6f)
-                continue;
-            const float sign = orientation > 0 ? 1.f : -1.f;
-            scratch.polygon.assign(a.begin(), a.end());
-            for (std::size_t edge = 0; edge < 3 && !scratch.polygon.empty(); ++edge) {
-                clip_ui_polygon(scratch.polygon, b[edge], b[(edge + 1) % 3], sign, scratch.clipped);
-                scratch.polygon.swap(scratch.clipped);
-            }
-            triangulate_ui_polygon(result, scratch.polygon);
+            append_ui_triangle_intersection(result, a, b, scratch);
         }
 }
 
@@ -185,22 +219,10 @@ inline std::vector<UiClipTriangle> subtract_ui_masks(std::vector<UiClipTriangle>
     return left;
 }
 
-/**
- * Clip one recorded triangle to `mask`, appending each piece's vertices with
- * the triangle's attributes interpolated at its corners.
- */
-inline void append_clipped_ui_triangle(std::vector<UiRenderVertex>& vertices,
-                                       const std::array<UiRenderVertex, 3>& source,
-                                       const std::vector<UiClipTriangle>& mask,
-                                       std::vector<UiClipTriangle>& pieces,
-                                       UiClipScratch& scratch) {
-    const UiClipTriangle triangle{
-        {{source[0].x, source[0].y}, {source[1].x, source[1].y}, {source[2].x, source[2].y}}};
-    const float area = ui_clip_side(triangle[0], triangle[1], triangle[2]);
-    if (std::abs(area) < 1e-6f)
-        return;
-    pieces.clear();
-    append_ui_mask_intersection(pieces, std::span(&triangle, 1), mask, scratch);
+inline void append_interpolated_ui_pieces(std::vector<UiRenderVertex>& vertices,
+                                          const std::array<UiRenderVertex, 3>& source,
+                                          const UiClipTriangle& triangle, float area,
+                                          std::span<const UiClipTriangle> pieces) {
     for (const auto& piece : pieces)
         for (const auto point : piece) {
             const float a = ui_clip_side(triangle[1], triangle[2], point) / area;
@@ -219,6 +241,25 @@ inline void append_clipped_ui_triangle(std::vector<UiRenderVertex>& vertices,
         }
 }
 
+/**
+ * Clip one recorded triangle to `mask`, appending each piece's vertices with
+ * the triangle's attributes interpolated at its corners.
+ */
+inline void append_clipped_ui_triangle(std::vector<UiRenderVertex>& vertices,
+                                       const std::array<UiRenderVertex, 3>& source,
+                                       const std::vector<UiClipTriangle>& mask,
+                                       std::vector<UiClipTriangle>& pieces,
+                                       UiClipScratch& scratch) {
+    const UiClipTriangle triangle{
+        {{source[0].x, source[0].y}, {source[1].x, source[1].y}, {source[2].x, source[2].y}}};
+    const float area = ui_clip_side(triangle[0], triangle[1], triangle[2]);
+    if (std::abs(area) < 1e-6f)
+        return;
+    pieces.clear();
+    append_ui_mask_intersection(pieces, std::span(&triangle, 1), mask, scratch);
+    append_interpolated_ui_pieces(vertices, source, triangle, area, pieces);
+}
+
 inline std::array<UiRenderVertex, 3> recorded_ui_triangle(const UiRenderFrame& frame,
                                                           std::size_t first) {
     return {frame.vertices.at(frame.indices[first]), frame.vertices.at(frame.indices[first + 1]),
@@ -226,19 +267,70 @@ inline std::array<UiRenderVertex, 3> recorded_ui_triangle(const UiRenderFrame& f
 }
 
 /** Preserve attributes when a recorded draw is clipped to the same mask as composites. */
-inline void clip_ui_geometry(UiRenderFrame& frame, std::uint32_t first_vertex,
-                             std::uint32_t first_index, const std::vector<UiClipTriangle>& mask) {
-    std::vector<UiRenderVertex> vertices;
-    std::vector<UiClipTriangle> pieces;
-    UiClipScratch scratch;
-    for (std::size_t i = first_index; i + 2 < frame.indices.size(); i += 3)
-        append_clipped_ui_triangle(vertices, recorded_ui_triangle(frame, i), mask, pieces, scratch);
+inline void clip_ui_geometry_indexed(UiRenderFrame& frame, std::uint32_t first_vertex,
+                                     std::uint32_t first_index,
+                                     std::span<const UiClipTriangle> mask,
+                                     std::span<const UiClipBox> mask_boxes,
+                                     const UiClipBox& mask_bounds, const UiClipBox& draw_box,
+                                     std::vector<UiRenderVertex>& vertices,
+                                     std::vector<UiClipTriangle>& pieces,
+                                     std::vector<std::size_t>& candidates,
+                                     UiClipScratch& scratch) {
+    candidates.clear();
+    if (mask.empty() || mask_bounds.empty() || !draw_box.overlaps(mask_bounds)) {
+        frame.vertices.resize(first_vertex);
+        frame.indices.resize(first_index);
+        return;
+    }
+    for (std::size_t idx = 0; idx < mask_boxes.size(); ++idx) {
+        if (draw_box.overlaps(mask_boxes[idx]))
+            candidates.push_back(idx);
+    }
+    if (candidates.empty()) {
+        frame.vertices.resize(first_vertex);
+        frame.indices.resize(first_index);
+        return;
+    }
+    vertices.clear();
+    for (std::size_t i = first_index; i + 2 < frame.indices.size(); i += 3) {
+        const auto source = recorded_ui_triangle(frame, i);
+        const UiClipTriangle triangle{
+            {{source[0].x, source[0].y}, {source[1].x, source[1].y}, {source[2].x, source[2].y}}};
+        const float area = ui_clip_side(triangle[0], triangle[1], triangle[2]);
+        if (std::abs(area) < 1e-6f)
+            continue;
+        const UiClipBox tri_box = ui_clip_triangle_box(triangle);
+        pieces.clear();
+        for (const std::size_t idx : candidates) {
+            if (!tri_box.overlaps(mask_boxes[idx]))
+                continue;
+            append_ui_triangle_intersection(pieces, triangle, mask[idx], scratch);
+        }
+        append_interpolated_ui_pieces(vertices, source, triangle, area, pieces);
+    }
     frame.vertices.resize(first_vertex);
     frame.indices.resize(first_index);
     for (const auto& vertex : vertices) {
         frame.indices.push_back(static_cast<std::uint32_t>(frame.vertices.size()));
         frame.vertices.push_back(vertex);
     }
+}
+
+inline void clip_ui_geometry(UiRenderFrame& frame, std::uint32_t first_vertex,
+                             std::uint32_t first_index, const std::vector<UiClipTriangle>& mask) {
+    std::vector<UiClipBox> mask_boxes;
+    const UiClipBox mask_bounds = ui_clip_mask_boxes(mask, mask_boxes);
+    UiClipBox draw_box;
+    for (std::size_t i = first_index; i < frame.indices.size(); ++i) {
+        const auto& v = frame.vertices.at(frame.indices[i]);
+        draw_box.include({v.x, v.y, v.x, v.y});
+    }
+    std::vector<UiRenderVertex> vertices;
+    std::vector<UiClipTriangle> pieces;
+    std::vector<std::size_t> candidates;
+    UiClipScratch scratch;
+    clip_ui_geometry_indexed(frame, first_vertex, first_index, mask, mask_boxes, mask_bounds,
+                             draw_box, vertices, pieces, candidates, scratch);
 }
 
 /** An axis-aligned rectangle of frame pixels. */
