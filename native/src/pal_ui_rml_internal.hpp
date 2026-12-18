@@ -21,6 +21,7 @@
 
 #include <bit>
 #include <cstring>
+#include <deque>
 #include <RmlUi/Core.h>
 #include <RmlUi/Core/Event.h>
 #include <RmlUi/Core/EventListener.h>
@@ -1170,6 +1171,9 @@ public:
     Rml::TextureHandle GenerateTexture(Rml::Span<const Rml::byte> source,
                                        Rml::Vector2i source_dimensions) override;
 
+    Rml::TextureHandle make_texture_handle(std::shared_ptr<const std::vector<std::uint8_t>> rgba,
+                                           Rml::Vector2i dimensions);
+
     Rml::TextureHandle SaveLayerAsTexture() override;
 
     void ReleaseTexture(Rml::TextureHandle handle) override;
@@ -1316,6 +1320,11 @@ private:
     std::uint64_t next_geometry_serial = 0;
     std::uint64_t next_mask_id = 0;
     std::unordered_map<ClipMaskCacheKey, ClipMaskCacheEntry, ClipMaskCacheKeyHash> clip_mask_cache;
+    // Bit-exact cache for untextured SaveLayerAsTexture snapshots (primarily RmlUi box shadows).
+    std::unordered_map<std::string, std::shared_ptr<const std::vector<std::uint8_t>>>
+        saved_layer_cache;
+    std::deque<const std::string*> saved_layer_cache_order;
+    std::size_t saved_layer_cache_bytes = 0;
     std::vector<UiRenderVertex> clip_vertices_scratch;
     std::vector<UiClipTriangle> clip_pieces_scratch;
     std::vector<std::size_t> clip_candidates_scratch;
@@ -1757,7 +1766,8 @@ struct UiRmlRuntime {
 
     void run_pass2_private_style_recheck();
     bool sync_private_style(UiElementHandle handle, bool properties_changed = false);
-    bool update_element(UiElementHandle handle, bool force_style_recheck = true);
+    bool update_element(UiElementHandle handle, bool force_style_recheck = true,
+                        bool sync_children = true);
 
     /**
      * A face for SVG text: the file of the face the UI font engine resolves the family list to,
@@ -1953,11 +1963,15 @@ struct UiRmlRuntime {
     std::vector<std::uint32_t> projected_root_order;
     std::vector<UiElementHandle> projected_root_children;
     bool inline_touched_intrinsic = false;
+    std::uint64_t dom_input_revision() const {
+        return engine.dom_input ? engine.dom_input->revision : 0u;
+    }
     std::uint64_t projected_revision = ~std::uint64_t{0};
     std::uint64_t projected_text_revision = 0;
     std::uint64_t projected_record_revision = 0;
     std::uint64_t projected_dom_input_revision = ~std::uint64_t{0};
-    bool has_synced_tree = false;
+    Rml::PropertyId gradient_property_id = Rml::PropertyId::Invalid;
+    Rml::PropertyId gradient_scale_property_id = Rml::PropertyId::Invalid;
     bool has_svg_external_inputs = false;
     std::uint64_t projected_focus_revision = ~std::uint64_t{0};
     UiElementHandle projected_focused{};

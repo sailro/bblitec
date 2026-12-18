@@ -34,8 +34,10 @@ struct UiSnapshotSurface {
         y -= top;
         if (x < 0 || y < 0 || x >= static_cast<int>(width) || y >= static_cast<int>(height))
             return {};
-        Pixel result{};
         const auto first = (static_cast<std::size_t>(y) * width + x) * samples;
+        if (samples == 1)
+            return pixels[first];
+        Pixel result{};
         for (std::size_t sample = 0; sample < samples; ++sample)
             for (std::size_t channel = 0; channel < 4; ++channel)
                 result[channel] += pixels[first + sample][channel] / samples;

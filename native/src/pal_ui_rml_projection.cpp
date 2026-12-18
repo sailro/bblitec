@@ -544,7 +544,7 @@ bool UiRmlRuntime::mark_reachable(UiElementHandle handle, std::vector<std::uint8
     const bool changed = !sparse || record.record_revision > projected_record_revision ||
                          projected.parent != record.parent;
     const bool pointer_changed =
-        (!sparse || changed || !dom_input_unchanged) &&
+        (changed || !dom_input_unchanged) &&
         projected.had_pointer_listeners != has_pointer_listeners(handle, record);
     bool dirty =
         changed || (!projected.element && !ui_svg_shape(record)) ||
@@ -816,11 +816,12 @@ bool UiRmlRuntime::sync_private_style(UiElementHandle handle, bool properties_ch
     return true;
 }
 
-bool UiRmlRuntime::update_element(UiElementHandle handle, bool force_style_recheck) {
+bool UiRmlRuntime::update_element(UiElementHandle handle, bool force_style_recheck,
+                                  bool sync_children) {
     UiFlagScope projection_scope(projecting);
     ProjectedUiElement& projected = handle_at(projected_elements, handle);
     UiElementRecord& record = ui_element(engine, handle);
-    if (!projected.element || (!force_style_recheck && !projected.branch_changed))
+    if (!projected.element || (!force_style_recheck && sync_children && !projected.branch_changed))
         return false;
     Rml::Element& raw = *projected.element;
     if (record.tag == "input" && (dynamic_cast<UiColorInput*>(&raw) != nullptr) !=
@@ -867,6 +868,8 @@ bool UiRmlRuntime::update_element(UiElementHandle handle, bool force_style_reche
             sync_svg_element(handle, raw, false, true);
             return false;
         }
+        if (!sync_children)
+            return false;
         Rml::Element& children_parent = raw;
         const bool order_changed = projected.child_order != record.children;
         // Selector and order changes are rechecked on the completed tree in sync_tree.
@@ -945,9 +948,10 @@ bool UiRmlRuntime::update_element(UiElementHandle handle, bool force_style_reche
             control->SetValue(value);
     }
     const bool svg_attributes_changed = record.svg_namespace && attrs_changed;
+    const Rml::Property* grad_prop =
+        text_changed ? raw.GetProperty(gradient_property_id) : nullptr;
     const bool had_gradient =
-        text_changed &&
-        raw.GetProperty<Rml::String>("bbl-text-gradient").find('|') != Rml::String::npos;
+        grad_prop && grad_prop->Get<Rml::String>().find('|') != Rml::String::npos;
 
     if (attrs_changed)
         apply_attribute_diff(projected, record, raw);
@@ -986,28 +990,30 @@ bool UiRmlRuntime::update_element(UiElementHandle handle, bool force_style_reche
     }
 
     attach_listeners(projected, handle);
-    Rml::Element& children_parent = raw;
-    const bool order_changed = projected.child_order != record.children;
-    for (const UiElementHandle child : record.children) {
-        if (ui_element(engine, child).tag == "style")
-            continue;
-        sync_element(children_parent, child, force_style_recheck);
-    }
-    for (const UiElementHandle child : record.markup_children) {
-        if (!handle_at(projected_elements, child).element)
-            bind_markup_descendant(handle, raw, child);
-        update_element(child, force_style_recheck);
-    }
-    if (order_changed) {
-        tree_structure_or_selector_changed = true;
-        dirty_selector_handles.push_back(handle);
-        if (record.tag == "select") {
-            auto* select = rmlui_dynamic_cast<Rml::ElementFormControlSelect*>(&raw);
-            if (select && select->GetNumOptions() > 0)
-                sync_child_order(*select->GetOption(0)->GetParentNode(), record.children);
-        } else
-            sync_child_order(children_parent, record.children);
-        projected.child_order = record.children;
+    if (sync_children) {
+        Rml::Element& children_parent = raw;
+        const bool order_changed = projected.child_order != record.children;
+        for (const UiElementHandle child : record.children) {
+            if (ui_element(engine, child).tag == "style")
+                continue;
+            sync_element(children_parent, child, force_style_recheck);
+        }
+        for (const UiElementHandle child : record.markup_children) {
+            if (!handle_at(projected_elements, child).element)
+                bind_markup_descendant(handle, raw, child);
+            update_element(child, force_style_recheck);
+        }
+        if (order_changed) {
+            tree_structure_or_selector_changed = true;
+            dirty_selector_handles.push_back(handle);
+            if (record.tag == "select") {
+                auto* select = rmlui_dynamic_cast<Rml::ElementFormControlSelect*>(&raw);
+                if (select && select->GetNumOptions() > 0)
+                    sync_child_order(*select->GetOption(0)->GetParentNode(), record.children);
+            } else
+                sync_child_order(children_parent, record.children);
+            projected.child_order = record.children;
+        }
     }
     project_select_selection(raw, handle);
     if (text_changed || inner_rml_changed)
@@ -1189,6 +1195,8 @@ void UiRmlRuntime::sync_svg_element(UiElementHandle handle, Rml::Element& raw,
                    previous->rules.end()) &&
         std::ranges::all_of(previous->faces, same_face)) {
         previous->external_inputs = next.external_inputs;
+        if (next.external_inputs)
+            has_svg_external_inputs = true;
         drawing.svg_drawing = std::move(previous);
         return;
     }
@@ -1299,7 +1307,7 @@ void UiRmlRuntime::record_projected_revisions() {
     projected_revision = engine.ui_revision;
     projected_text_revision = engine.ui_text_revision;
     projected_record_revision = engine.ui_record_revision;
-    projected_dom_input_revision = engine.dom_input ? engine.dom_input->revision : 0u;
+    projected_dom_input_revision = dom_input_revision();
 }
 
 bool UiRmlRuntime::sync_text_updates() {
@@ -1335,7 +1343,8 @@ bool UiRmlRuntime::sync_text_updates() {
         // children. Only an unchanged, single authored text child is safe.
         if (element->GetNumChildren() != 1)
             return fallback("children", static_cast<std::uint32_t>(index));
-        if (element->GetProperty<Rml::String>("bbl-text-gradient").find('|') != Rml::String::npos)
+        if (const Rml::Property* prop = element->GetProperty(gradient_property_id);
+            prop && prop->Get<Rml::String>().find('|') != Rml::String::npos)
             return fallback("gradient", static_cast<std::uint32_t>(index));
         auto* child = element->GetChild(0);
         if (projected.text_wrapped) {
@@ -1388,14 +1397,13 @@ bool UiRmlRuntime::sync_inline_updates() {
     }
     const bool sparse =
         engine.ui_only_records_changed_since(projected_revision, projected_record_revision);
-    const bool dom_input_unchanged =
-        (engine.dom_input ? engine.dom_input->revision : 0u) == projected_dom_input_revision;
+    const bool dom_input_unchanged = dom_input_revision() == projected_dom_input_revision;
     std::vector<std::uint32_t> dirty_indices;
     for (std::uint32_t index = 0; index < engine.ui_elements.size(); ++index) {
         const auto& record = engine.ui_elements[index];
         const auto& projected = projected_elements[index];
         if (sparse && record.record_revision <= projected_record_revision) {
-            if (!dom_input_unchanged && projected.element &&
+            if (!dom_input_unchanged && (projected.element || ui_svg_shape(record)) &&
                 projected.had_pointer_listeners !=
                     has_pointer_listeners(UiElementHandle{index, record.generation}, record))
                 return fail("pointer-listeners", &record);
@@ -1512,8 +1520,9 @@ bool UiRmlRuntime::sync_inline_updates() {
                 projected.style_property_order = record.style_property_order;
             }
             if (projected.text != record.text) {
+                const Rml::Property* grad_prop = raw.GetProperty(gradient_property_id);
                 const Rml::String active_gradient =
-                    raw.GetProperty<Rml::String>("bbl-text-gradient");
+                    grad_prop ? grad_prop->Get<Rml::String>() : Rml::String{};
                 if (active_gradient.find('|') != Rml::String::npos ||
                     projected.resolved_style.find("bbl-text-gradient:") != std::string::npos) {
                     invalidate_gradient_text();
@@ -1638,13 +1647,12 @@ void UiRmlRuntime::sync_tree() {
     const bool sparse =
         !private_style_rules_dirty && engine.ui_revision != projected_revision &&
         engine.ui_only_records_changed_since(projected_revision, projected_record_revision);
-    const bool dom_input_unchanged =
-        (engine.dom_input ? engine.dom_input->revision : 0u) == projected_dom_input_revision;
+    const bool dom_input_unchanged = dom_input_revision() == projected_dom_input_revision;
 
     // Sparse non-structural fast path: when only attributes, classes, styles, SVG shapes,
     // or listeners changed on existing reachable nodes, skip full-tree reachability,
     // reparent, prune, and connected-list scans.
-    if (sparse && has_synced_tree && !has_svg_external_inputs &&
+    if (sparse && projected_revision != ~std::uint64_t{0} && !has_svg_external_inputs &&
         projected_elements.size() == engine.ui_elements.size() &&
         reachable_scratch.size() == engine.ui_elements.size() &&
         projected_root_children == engine.ui_root_children) {
@@ -1655,7 +1663,7 @@ void UiRmlRuntime::sync_tree() {
             const auto& projected = projected_elements[index];
             const bool rev_dirty = record.record_revision > projected_record_revision;
             if (!rev_dirty) {
-                if (!dom_input_unchanged && projected.element &&
+                if (!dom_input_unchanged && (projected.element || ui_svg_shape(record)) &&
                     projected.had_pointer_listeners !=
                         has_pointer_listeners(UiElementHandle{index, record.generation}, record)) {
                     dirty_indices.push_back(index);
@@ -1703,6 +1711,7 @@ void UiRmlRuntime::sync_tree() {
             svg_structure_changed = false;
             dirty_selector_handles.clear();
             std::vector<std::uint32_t> dirty_svg_roots;
+            std::vector<UiElementHandle> dirty_selects;
             bool computed_style_list_dirty = false;
             for (const std::uint32_t index : dirty_indices) {
                 const auto& record = engine.ui_elements[index];
@@ -1723,9 +1732,17 @@ void UiRmlRuntime::sync_tree() {
                     }
                     continue;
                 }
-                projected_elements[index].branch_changed = true;
-                update_element(handle, false);
-                projected_elements[index].branch_changed = false;
+                update_element(handle, false, false);
+                if (record.tag == "option" && record.parent.value < engine.ui_elements.size() &&
+                    engine.ui_elements[record.parent.value].tag == "select" &&
+                    projected_elements[record.parent.value].element &&
+                    std::find(dirty_selects.begin(), dirty_selects.end(), record.parent) ==
+                        dirty_selects.end()) {
+                    dirty_selects.push_back(record.parent);
+                }
+            }
+            for (const UiElementHandle select : dirty_selects) {
+                project_select_selection(*projected_elements[select.value].element, select);
             }
             for (const std::uint32_t root_index : dirty_svg_roots) {
                 if (std::find(dirty_indices.begin(), dirty_indices.end(), root_index) !=
@@ -1854,8 +1871,7 @@ void UiRmlRuntime::sync_tree() {
         refresh_svg_elements();
     // Detaching a subtree from the DOM need not destroy its RmlUi elements.
     // Reclaim listeners only after the dispatcher has released them.
-    if (pruned_any)
-        std::erase_if(listeners, [](const auto& listener) { return listener->unused(); });
+    std::erase_if(listeners, [](const auto& listener) { return listener->unused(); });
     connected_indices.clear();
     connected_canvas_indices.clear();
     connected_computed_style_indices.clear();
@@ -1869,7 +1885,6 @@ void UiRmlRuntime::sync_tree() {
         if (rec.computed_style_requested)
             connected_computed_style_indices.push_back(index);
     }
-    has_synced_tree = true;
     projected_root_children = engine.ui_root_children;
     record_projected_revisions();
 }

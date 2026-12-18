@@ -6,7 +6,7 @@ filtering, pending style updates, unit invalidation through variables and defaul
 visibility and CSS zoom propagation and scrollbar theme density, and intrinsic widths, computed paint and containment state, attribute and structural selector indexing and manual order lookup.
 
 diff --git a/Include/RmlUi/Core/StyleSheet.h b/Include/RmlUi/Core/StyleSheet.h
-index 4dc6e32..20849a9 100644
+index 4dc6e32..f5aaf03 100644
 --- a/Include/RmlUi/Core/StyleSheet.h
 +++ b/Include/RmlUi/Core/StyleSheet.h
 @@ -36,6 +36,12 @@ public:
@@ -29,7 +29,7 @@ index 4dc6e32..20849a9 100644
 +	friend class StyleSheetNode;
 +	Vector<const StyleSheetNode*> relational_subjects;
 +	Vector<const StyleSheetNode*> empty_subjects;
-+	Vector<const StyleSheetNode*> sibling_subjects;
++	StyleSheetIndex sibling_subjects;
 +	bool global_relational_selectors = false;
 +	Vector<float> container_query_widths;
  
@@ -179,10 +179,90 @@ index ff80bf1..ebccde2 100644
  };
  
 diff --git a/Source/Core/ElementMeta.h b/Source/Core/ElementMeta.h
-index 112b6dd..d02435a 100644
+index 112b6dd..277ae68 100644
 --- a/Source/Core/ElementMeta.h
 +++ b/Source/Core/ElementMeta.h
-@@ -24,6 +24,19 @@ struct ElementMeta {
+@@ -14,6 +14,79 @@
+ 
+ namespace Rml {
+ 
++struct ElementLayoutCache {
++	struct WidthKey {
++		Vector2f containing_block;
++		bool min_content = false;
++		bool intrinsic_width = false;
++		Box box;
++		bool operator==(const WidthKey& other) const
++		{
++			return containing_block == other.containing_block && min_content == other.min_content &&
++				intrinsic_width == other.intrinsic_width && box == other.box;
++		}
++	};
++	struct HeightKey {
++		Vector2f containing_block;
++		float format_width = -1.f;
++		bool operator==(const HeightKey& other) const
++		{
++			return containing_block == other.containing_block && format_width == other.format_width;
++		}
++	};
++	struct TextLine {
++		int begin;
++		float available_width;
++		float right_spacing;
++		bool trim;
++		bool allow_empty;
++		String text;
++		int length;
++		float width;
++		bool complete;
++	};
++	struct IndependentLayout {
++		uint64_t layout_revision = 0;
++		uint64_t full_layout_epoch = 0;
++		int context_type = 0;
++		Vector2f containing_block = {-1.f, -1.f};
++		bool has_override_box = false;
++		Box override_box;
++		Box result_box;
++		Vector2f visible_overflow_size;
++		bool has_first_baseline = false;
++		float first_baseline = 0.f;
++		bool has_last_baseline = false;
++		float last_baseline = 0.f;
++		Vector2f bottom_margin_strut;
++	};
++
++	uint64_t measures_revision = 0;
++	uint64_t measures_epoch = 0;
++	FontFaceHandle lines_font = 0;
++	Vector<TextLine> lines;
++	Vector<Pair<WidthKey, float>> widths;
++	bool has_flex_max_content = false;
++	Vector2f flex_max_content;
++	Vector<Pair<HeightKey, float>> auto_heights;
++
++	IndependentLayout layout;
++
++	void SyncMeasuresStamp(uint64_t rev, uint64_t epoch)
++	{
++		if (measures_revision != rev || measures_epoch != epoch)
++		{
++			lines.clear();
++			widths.clear();
++			has_flex_max_content = false;
++			auto_heights.clear();
++			lines_font = 0;
++			measures_revision = rev;
++			measures_epoch = epoch;
++		}
++	}
++};
++
+ // Meta objects for element collected in a single struct to reduce memory allocations
+ struct ElementMeta {
+ 	explicit ElementMeta(Element* el) : event_dispatcher(el), style(el), background_border(), effects(el), scroll(el), computed_values(el) {}
+@@ -24,6 +97,28 @@ struct ElementMeta {
  	ElementEffects effects;
  	ElementScroll scroll;
  	Style::ComputedValues computed_values;
@@ -199,6 +279,15 @@ index 112b6dd..d02435a 100644
 +	std::uint32_t image_revision = 0, painted_image_revision = 0;
 +	// Visible overflow retained with cached out-of-flow layout, before adding insets.
 +	Vector2f positioned_overflow;
++	// Persistent intrinsic measures and independent formatting-context layout cache.
++	UniquePtr<ElementLayoutCache> layout_cache;
++
++	ElementLayoutCache& EnsureLayoutCache()
++	{
++		if (!layout_cache)
++			layout_cache = MakeUnique<ElementLayoutCache>();
++		return *layout_cache;
++	}
  };
  
  struct ElementMetaPool {
@@ -1666,17 +1755,17 @@ index 7c6429f..9f7087a 100644
  
  } // namespace Rml
 diff --git a/Source/Core/StyleSheet.cpp b/Source/Core/StyleSheet.cpp
-index 95249ca..c4a5033 100644
+index 95249ca..edee076 100644
 --- a/Source/Core/StyleSheet.cpp
 +++ b/Source/Core/StyleSheet.cpp
-@@ -67,6 +67,35 @@ void StyleSheet::BuildNodeIndex()
+@@ -67,6 +67,49 @@ void StyleSheet::BuildNodeIndex()
  	RMLUI_ZoneScoped;
  	styled_node_index = {};
  	root->BuildIndex(styled_node_index);
 +	relational_subjects.clear();
 +	global_relational_selectors = false;
 +	empty_subjects.clear();
-+	sibling_subjects.clear();
++	sibling_subjects = {};
 +	root->CollectInvalidationSubjects(*this);
 +    container_query_widths.clear();
 +    root->CollectContainerWidths(container_query_widths);
@@ -1701,11 +1790,25 @@ index 95249ca..c4a5033 100644
 +
 +bool StyleSheet::MayMatchSiblingSubject(const Element* element) const
 +{
-+	return MatchesAnyIdentity(sibling_subjects, element);
++	const auto& index = sibling_subjects;
++	if (!index.other.empty())
++		return true;
++	const auto matches = [element](const StyleSheetIndex::NodeIndex& subjects, const String& key) {
++		auto it = subjects.find(key);
++		return it != subjects.end() && MatchesAnyIdentity(it->second, element);
++	};
++	if ((!index.ids.empty() && !element->GetId().empty() && matches(index.ids, element->GetId())) ||
++		(!index.tags.empty() && matches(index.tags, element->GetTagName())))
++		return true;
++	if (!index.classes.empty())
++		for (const String& name : element->GetStyle()->GetClassNameList())
++			if (matches(index.classes, name))
++				return true;
++	return false;
  }
  
  const NamedDecorator* StyleSheet::GetNamedDecorator(const String& name) const
-@@ -171,7 +200,7 @@ SharedPtr<const ElementDefinition> StyleSheet::GetElementDefinition(const Elemen
+@@ -171,7 +214,7 @@ SharedPtr<const ElementDefinition> StyleSheet::GetElementDefinition(const Elemen
  	applicable_nodes.clear();
  
  	auto AddApplicableNodes = [element](const StyleSheetIndex::NodeIndex& node_index, const String& key) {
@@ -1714,7 +1817,7 @@ index 95249ca..c4a5033 100644
  		if (it_nodes != node_index.end())
  		{
  			const StyleSheetIndex::NodeList& nodes = it_nodes->second;
-@@ -188,9 +217,11 @@ SharedPtr<const ElementDefinition> StyleSheet::GetElementDefinition(const Elemen
+@@ -188,9 +231,11 @@ SharedPtr<const ElementDefinition> StyleSheet::GetElementDefinition(const Elemen
  	};
  
  	// See if there are any styles defined for this element.
@@ -1729,7 +1832,7 @@ index 95249ca..c4a5033 100644
  
  	// Text elements are never matched.
  	if (tag == "#text")
-@@ -205,6 +236,10 @@ SharedPtr<const ElementDefinition> StyleSheet::GetElementDefinition(const Elemen
+@@ -205,6 +250,10 @@ SharedPtr<const ElementDefinition> StyleSheet::GetElementDefinition(const Elemen
  
  	AddApplicableNodes(styled_node_index.tags, tag);
  
@@ -1861,7 +1964,7 @@ index 7e04fc2..169cd0e 100644
  
  UniquePtr<const StyleSheetContainer> StyleSheetFactory::LoadStyleSheetContainer(const String& sheet)
 diff --git a/Source/Core/StyleSheetNode.cpp b/Source/Core/StyleSheetNode.cpp
-index 41da7cb..840feaf 100644
+index 41da7cb..a9142aa 100644
 --- a/Source/Core/StyleSheetNode.cpp
 +++ b/Source/Core/StyleSheetNode.cpp
 @@ -11,7 +11,19 @@ namespace Rml {
@@ -1901,19 +2004,46 @@ index 41da7cb..840feaf 100644
  	node->children.resize(children.size());
  
  	for (size_t i = 0; i < children.size(); i++)
-@@ -96,13 +110,60 @@ UniquePtr<StyleSheetNode> StyleSheetNode::DeepCopy(StyleSheetNode* in_parent) co
+@@ -96,39 +110,101 @@ UniquePtr<StyleSheetNode> StyleSheetNode::DeepCopy(StyleSheetNode* in_parent) co
  	return node;
  }
  
+-void StyleSheetNode::BuildIndex(StyleSheetIndex& styled_node_index) const
 +void StyleSheetNode::CollectContainerWidths(Vector<float>& widths) const
-+{
+ {
+-	// If this has properties defined, then we insert it into the styled node index.
+-	if (!properties.Empty())
+-	{
+-		auto IndexInsertNode = [](StyleSheetIndex::NodeIndex& node_index, const String& key, const StyleSheetNode* node) {
+-			StyleSheetIndex::NodeList& nodes = node_index[Hash<String>()(key)];
+-			auto it = std::find(nodes.begin(), nodes.end(), node);
+-			if (it == nodes.end())
+-				nodes.push_back(node);
+-		};
 +    for (const auto& test : selector.structural_selectors) {
 +        if (test.type == StructuralSelectorType::ContainerMaxWidth) widths.push_back(test.container_max_width);
 +        if (test.selector_tree) test.selector_tree->root->CollectContainerWidths(widths);
 +    }
 +    for (const auto& child : children) child->CollectContainerWidths(widths);
 +}
-+
+ 
+-		// Add this node to the appropriate index for looking up applicable nodes later. Prioritize the most unique requirement first and the most
+-		// general requirement last. This way we are able to rule out as many nodes as possible as quickly as possible.
+-		if (!selector.id.empty())
+-		{
+-			IndexInsertNode(styled_node_index.ids, selector.id, this);
+-		}
+-		else if (!selector.class_names.empty())
+-		{
+-			// @performance Right now we just use the first class for simplicity. Later we may want to devise a better strategy to try to add the
+-			// class with the most unique name. For example by adding the class from this node's list that has the fewest existing matches.
+-			IndexInsertNode(styled_node_index.classes, selector.class_names.front(), this);
+-		}
+-		else if (!selector.tag.empty())
+-		{
+-			IndexInsertNode(styled_node_index.tags, selector.tag, this);
+-		}
+-		else
 +void StyleSheetNode::CollectInvalidationSubjects(StyleSheet& sheet, const StyleSheetNode* outer) const
 +{
 +	// A terminal compound in :not(), :is() or :where() tests the outer element.
@@ -1923,7 +2053,8 @@ index 41da7cb..840feaf 100644
 +	for (const auto& test : selector.structural_selectors)
 +	{
 +		switch (test.type)
-+		{
+ 		{
+-			styled_node_index.other.push_back(this);
 +		case StructuralSelectorType::Has:
 +			sheet.relational_subjects.push_back(this);
 +			sheet.global_relational_selectors |= outer != nullptr || test.relative_siblings;
@@ -1944,39 +2075,66 @@ index 41da7cb..840feaf 100644
 +			// Positional tests depend on other children even without a + or ~.
 +			sibling = true;
 +			break;
-+		}
-+	}
+ 		}
+ 	}
 +	if (sibling)
-+		sheet.sibling_subjects.push_back(subject);
++	{
++		// Use only identity here: attributes may be mid-mutation. One
++		// unconstrained node means every sibling is a candidate.
++		subject->IndexSubject(sheet.sibling_subjects, false);
++	}
 +	for (const auto& child : children)
 +		child->CollectInvalidationSubjects(sheet, outer);
 +}
 +
- void StyleSheetNode::BuildIndex(StyleSheetIndex& styled_node_index) const
- {
- 	// If this has properties defined, then we insert it into the styled node index.
- 	if (!properties.Empty())
- 	{
- 		auto IndexInsertNode = [](StyleSheetIndex::NodeIndex& node_index, const String& key, const StyleSheetNode* node) {
--			StyleSheetIndex::NodeList& nodes = node_index[Hash<String>()(key)];
-+			StyleSheetIndex::NodeList& nodes = node_index[key];
- 			auto it = std::find(nodes.begin(), nodes.end(), node);
- 			if (it == nodes.end())
- 				nodes.push_back(node);
-@@ -124,6 +185,12 @@ void StyleSheetNode::BuildIndex(StyleSheetIndex& styled_node_index) const
- 		{
- 			IndexInsertNode(styled_node_index.tags, selector.tag, this);
- 		}
-+		else if (!selector.attributes.empty())
-+		{
-+			// Every attribute in this compound is required. Match its value and the
-+			// remaining conditions only when the element has this attribute.
-+			IndexInsertNode(styled_node_index.attributes, selector.attributes.front().name, this);
-+		}
- 		else
- 		{
- 			styled_node_index.other.push_back(this);
-@@ -149,7 +216,19 @@ const PropertyDictionary& StyleSheetNode::GetProperties() const
++void StyleSheetNode::IndexSubject(StyleSheetIndex& styled_node_index, bool include_attributes) const
++{
++	auto IndexInsertNode = [](StyleSheetIndex::NodeIndex& node_index, const String& key, const StyleSheetNode* node) {
++		StyleSheetIndex::NodeList& nodes = node_index[key];
++		auto it = std::find(nodes.begin(), nodes.end(), node);
++		if (it == nodes.end())
++			nodes.push_back(node);
++	};
++
++	// Add this node to the appropriate index for looking up applicable nodes later. Prioritize the most unique requirement first and the most
++	// general requirement last. This way we are able to rule out as many nodes as possible as quickly as possible.
++	if (!selector.id.empty())
++	{
++		IndexInsertNode(styled_node_index.ids, selector.id, this);
++	}
++	else if (!selector.class_names.empty())
++	{
++		// @performance Right now we just use the first class for simplicity. Later we may want to devise a better strategy to try to add the
++		// class with the most unique name. For example by adding the class from this node's list that has the fewest existing matches.
++		IndexInsertNode(styled_node_index.classes, selector.class_names.front(), this);
++	}
++	else if (!selector.tag.empty())
++	{
++		IndexInsertNode(styled_node_index.tags, selector.tag, this);
++	}
++	else if (include_attributes && !selector.attributes.empty())
++	{
++		// Every attribute in this compound is required. Match its value and the
++		// remaining conditions only when the element has this attribute.
++		IndexInsertNode(styled_node_index.attributes, selector.attributes.front().name, this);
++	}
++	else
++	{
++		auto& other = styled_node_index.other;
++		if (include_attributes || other.empty())
++			other.push_back(this);
++	}
++}
++
++void StyleSheetNode::BuildIndex(StyleSheetIndex& styled_node_index) const
++{
++	// If this has properties defined, then we insert it into the styled node index.
++	if (!properties.Empty())
++		IndexSubject(styled_node_index, true);
+ 
+ 	for (auto& child : children)
+ 		child->BuildIndex(styled_node_index);
+@@ -149,7 +225,19 @@ const PropertyDictionary& StyleSheetNode::GetProperties() const
  	return properties;
  }
  
@@ -1997,7 +2155,7 @@ index 41da7cb..840feaf 100644
  {
  	if (!selector.tag.empty() && selector.tag != element->GetTagName())
  		return false;
-@@ -163,8 +242,17 @@ bool StyleSheetNode::Match(const Element* element, const Element* scope) const
+@@ -163,8 +251,17 @@ bool StyleSheetNode::Match(const Element* element, const Element* scope) const
  			return false;
  	}
  
@@ -2015,7 +2173,7 @@ index 41da7cb..840feaf 100644
  		if (!element->IsPseudoClassSet(name))
  			return false;
  	}
-@@ -266,6 +354,8 @@ bool StyleSheetNode::MatchAttributes(const Element* element) const
+@@ -266,6 +363,8 @@ bool StyleSheetNode::MatchAttributes(const Element* element) const
  
  bool StyleSheetNode::TraverseMatch(const Element* element, const Element* scope) const
  {
@@ -2024,7 +2182,7 @@ index 41da7cb..840feaf 100644
  	RMLUI_ASSERT(parent);
  	if (!parent->parent)
  		return true;
-@@ -329,6 +419,8 @@ bool StyleSheetNode::TraverseMatch(const Element* element, const Element* scope)
+@@ -329,6 +428,8 @@ bool StyleSheetNode::TraverseMatch(const Element* element, const Element* scope)
  
  bool StyleSheetNode::IsApplicable(const Element* element, const Element* scope) const
  {
@@ -2033,7 +2191,7 @@ index 41da7cb..840feaf 100644
  	// Determine whether the element matches the current node and its entire lineage. The entire hierarchy of the element's document will be
  	// considered during the match as necessary.
  
-@@ -336,20 +428,12 @@ bool StyleSheetNode::IsApplicable(const Element* element, const Element* scope)
+@@ -336,20 +437,12 @@ bool StyleSheetNode::IsApplicable(const Element* element, const Element* scope)
  	// particular order for performance reasons.
  	for (const String& name : selector.pseudo_class_names)
  	{
@@ -2056,7 +2214,7 @@ index 41da7cb..840feaf 100644
  		return false;
  
  	if (!selector.attributes.empty() && !MatchAttributes(element))
-@@ -379,7 +463,8 @@ void StyleSheetNode::CalculateAndSetSpecificity()
+@@ -379,7 +472,8 @@ void StyleSheetNode::CalculateAndSetSpecificity()
  
  	specificity += SelectorSpecificity::Class * (int)selector.class_names.size();
  	specificity += SelectorSpecificity::Attribute * (int)selector.attributes.size();
@@ -2067,7 +2225,7 @@ index 41da7cb..840feaf 100644
  	for (const StructuralSelector& selector : selector.structural_selectors)
  		specificity += selector.specificity;
 diff --git a/Source/Core/StyleSheetNode.h b/Source/Core/StyleSheetNode.h
-index 7baee2f..c57fc0d 100644
+index 7baee2f..43fc23c 100644
 --- a/Source/Core/StyleSheetNode.h
 +++ b/Source/Core/StyleSheetNode.h
 @@ -7,6 +7,7 @@
@@ -2089,7 +2247,7 @@ index 7baee2f..c57fc0d 100644
  
  	/// Returns true if this node is applicable to the given element, given its IDs, classes and heritage.
  	/// @note For performance reasons this call does not check whether 'element' is a text element. The caller must manually check this condition and
-@@ -47,6 +52,9 @@ public:
+@@ -47,8 +52,12 @@ public:
  
  	/// Returns the specificity of this node.
  	int GetSpecificity() const;
@@ -2098,8 +2256,11 @@ index 7baee2f..c57fc0d 100644
 +	void CollectContainerWidths(Vector<float>& widths) const;
  
  private:
++	void IndexSubject(StyleSheetIndex& index, bool include_attributes) const;
  	void CalculateAndSetSpecificity();
-@@ -69,6 +77,7 @@ private:
+ 
+ 	// Match an element to the local node requirements.
+@@ -69,6 +78,7 @@ private:
  	int specificity = 0;
  
  	PropertyDictionary properties;

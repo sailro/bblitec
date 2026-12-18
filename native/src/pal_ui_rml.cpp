@@ -218,6 +218,13 @@ UiRmlRuntime::UiRmlRuntime(Engine& engine, SDL_Window* window, std::uint32_t wid
                                                     std::pair{"bbl-text-gradient-scale", "100%"}}) {
             Rml::StyleSheetSpecification::RegisterProperty(name, value, false).AddParser("string");
         }
+        gradient_property_id = Rml::StyleSheetSpecification::GetPropertyId("bbl-text-gradient");
+        gradient_scale_property_id =
+            Rml::StyleSheetSpecification::GetPropertyId("bbl-text-gradient-scale");
+        if (gradient_property_id == Rml::PropertyId::Invalid ||
+            gradient_scale_property_id == Rml::PropertyId::Invalid) {
+            throw std::runtime_error("Failed to register retained gradient text properties.");
+        }
 
         const std::optional<SystemFontFace> system_regular = system_ui_font(400);
         if (!system_regular) {

@@ -949,6 +949,7 @@ void apply_document(Engine& engine, DocumentSnapshot snapshot,
             input.pointer_captures = std::move(snapshot.pointer_captures);
         input.event_types = std::move(snapshot.dom_event_types);
         input.pointer_elements = std::move(snapshot.dom_pointer_elements);
+        ++input.revision;
         if (!input.batch_sink) {
             input.batch_sink = [post_input](std::shared_ptr<DomEventBatch> batch) {
                 auto event = std::make_unique<WindowDomEvent>();

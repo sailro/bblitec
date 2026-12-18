@@ -2423,20 +2423,15 @@ bool UiRmlRuntime::refresh_gradient_text() {
     if (!sheet_has_text_gradient && !inline_has_text_gradient && gradient_text.empty() &&
         gradient_text_hosts.empty())
         return false;
-    static const Rml::PropertyId gradient_id =
-        Rml::StyleSheetSpecification::GetPropertyId("bbl-text-gradient");
-    static const Rml::PropertyId gradient_scale_id =
-        Rml::StyleSheetSpecification::GetPropertyId("bbl-text-gradient-scale");
     bool mutated = false;
     gradient_text.clear();
     std::unordered_set<Rml::Element*> next_hosts;
     const auto visit = [&](const auto& self, Rml::Element* element) -> void {
         if (!element || element->GetTagName().starts_with("bbl-gradient-"))
             return;
-        const Rml::Property* prop =
-            gradient_id != Rml::PropertyId::Invalid && element->GetLocalProperty(gradient_id)
-                ? element->GetProperty(gradient_id)
-                : nullptr;
+        const Rml::Property* prop = element->GetLocalProperty(gradient_property_id)
+                                        ? element->GetProperty(gradient_property_id)
+                                        : nullptr;
         const bool had_host = gradient_text_hosts.contains(element);
         if (prop || had_host) {
             const Rml::String palette = prop ? prop->Get<Rml::String>() : Rml::String{};
@@ -2480,13 +2475,9 @@ bool UiRmlRuntime::refresh_gradient_text() {
             if (has_run)
                 next_hosts.insert(element);
             if (!projected.gradient_text_elements.empty()) {
-                const Rml::Property* scale_prop =
-                    gradient_scale_id != Rml::PropertyId::Invalid &&
-                            element->GetLocalProperty(gradient_scale_id)
-                        ? element->GetProperty(gradient_scale_id)
-                        : nullptr;
+                const Rml::Property* scale_prop = element->GetProperty(gradient_scale_property_id);
                 const Rml::String scale_value =
-                    scale_prop ? scale_prop->Get<Rml::String>() : Rml::String{"100%"};
+                    scale_prop ? scale_prop->Get<Rml::String>() : Rml::String{};
                 char* end = nullptr;
                 const double scale = std::strtod(scale_value.c_str(), &end);
                 projected.scale = end != scale_value.c_str() && scale > 0.0 ? scale / 100.0 : 1.0;
