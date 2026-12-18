@@ -1,4 +1,4 @@
-Block, balanced columns, inline, replaced, flex and grid layout formatting: pass-local text lines, flex height probes, intrinsic widths, auto margins and
+Block, balanced columns, inline, replaced, flex and grid layout formatting: pass-local text lines, flex height probes, height-independent sizing, intrinsic widths, auto margins and
 shrink-to-fit sizing (with cyclic percentage limits and replaced intrinsic contributions),
 adjoining block margin collapse, outlines outside scroll flow, positioned scroll extents and scrollbar retries, fixed containing blocks and will-change hints, button flow centering, CSS layout-unit sizing, spacing and insets, collapsible CSS white space, font-derived
 line leading, fractional text widths, inline kerning and layout-unit line boxes, legacy -webkit-line-clamp, aspect-ratio, layout/paint
@@ -3566,10 +3566,10 @@ index a98cf01..95430fc 100644
  	virtual float GetShrinkToFitWidth() const;
  
 diff --git a/Source/Core/Layout/LayoutDetails.cpp b/Source/Core/Layout/LayoutDetails.cpp
-index c39dbbf..a152878 100644
+index c39dbbf..31bd637 100644
 --- a/Source/Core/Layout/LayoutDetails.cpp
 +++ b/Source/Core/Layout/LayoutDetails.cpp
-@@ -5,13 +5,178 @@
+@@ -5,13 +5,212 @@
  #include "../../../Include/RmlUi/Core/ElementText.h"
  #include "../../../Include/RmlUi/Core/Math.h"
  #include "../../../Include/RmlUi/Core/Profiling.h"
@@ -3636,6 +3636,40 @@ index c39dbbf..a152878 100644
 +		float width;
 +		bool complete;
 +	};
++	// Reuse a scalar measure across different block-size constraints only when
++	// neither the box nor any descendant can resolve a length against that axis.
++	UnorderedMap<Element*, bool> height_independent;
++	bool HeightIndependent(Element* element)
++	{
++		const auto found = height_independent.find(element);
++		if (found != height_independent.end())
++			return found->second;
++		const auto& style = element->GetComputedValues();
++		using namespace Style;
++		const Display display = style.display();
++		bool independent = (display == Display::Block || display == Display::Inline || display == Display::InlineBlock ||
++			display == Display::FlowRoot || display == Display::Flex || display == Display::InlineFlex) &&
++			style.position() != Position::Absolute && style.position() != Position::Fixed &&
++			style.height().type != Height::Percentage && style.min_height().type != MinHeight::Percentage &&
++			style.max_height().type != MaxHeight::Percentage && style.margin_top().type == Margin::Length &&
++			style.margin_bottom().type == Margin::Length && style.top().type != Top::Percentage && style.bottom().type != Bottom::Percentage &&
++			style.flex_basis().type != FlexBasis::Percentage && !LayoutDetails::IsScrollContainer(style.overflow_x(), style.overflow_y()) &&
++			!element->GetLocalProperty(PropertyId::Columns) && !element->IsReplaced() && element->GetNumChildren() == element->GetNumChildren(true);
++		for (int i = 0; independent && i < element->GetNumChildren(); ++i)
++			independent = HeightIndependent(element->GetChild(i));
++		height_independent.emplace(element, independent);
++		return independent;
++	}
++
++	template <typename Key>
++	bool Matches(Element* element, const Key& saved, Key current)
++	{
++		if (saved.containing_block.y == current.containing_block.y)
++			return saved == current;
++		current.containing_block.y = saved.containing_block.y;
++		return saved == current && HeightIndependent(element);
++	}
++
 +	UnorderedMap<ElementText*, Vector<Line>> lines;
 +	UnorderedMap<Element*, Vector<Pair<Inputs, float>>> widths;
 +	UnorderedMap<Element*, Vector2f> flex_max_content;
@@ -3696,7 +3730,7 @@ index c39dbbf..a152878 100644
 +	if (!layout_measures)
 +		return measure();
 +	for (const auto& measured : layout_measures->widths[element])
-+		if (measured.first == inputs)
++		if (layout_measures->Matches(element, measured.first, inputs))
 +			return measured.second;
 +	const float width = measure();
 +	layout_measures->widths[element].push_back({inputs, width});
@@ -3730,7 +3764,7 @@ index c39dbbf..a152878 100644
 +	const LayoutMeasures::HeightInputs key{containing_block, format_width};
 +	for (const auto& entry : it->second)
 +	{
-+		if (entry.first == key)
++		if (layout_measures->Matches(element, entry.first, key))
 +		{
 +			out_height = entry.second;
 +			return true;
@@ -3748,7 +3782,7 @@ index c39dbbf..a152878 100644
  // Convert width or height of a border box to the width or height of its corresponding content box.
  static inline float BorderSizeToContentSize(float border_size, float border_padding_edges_size)
  {
-@@ -21,6 +186,148 @@ static inline float BorderSizeToContentSize(float border_size, float border_padd
+@@ -21,6 +220,148 @@ static inline float BorderSizeToContentSize(float border_size, float border_padd
  	return Math::Max(0.0f, border_size - border_padding_edges_size);
  }
  
@@ -3897,7 +3931,7 @@ index c39dbbf..a152878 100644
  void LayoutDetails::BuildBox(Box& box, Vector2f containing_block, Element* element, BuildBoxMode box_context)
  {
  	if (!element)
-@@ -30,12 +337,14 @@ void LayoutDetails::BuildBox(Box& box, Vector2f containing_block, Element* eleme
+@@ -30,12 +371,14 @@ void LayoutDetails::BuildBox(Box& box, Vector2f containing_block, Element* eleme
  	}
  
  	const ComputedValues& computed = element->GetComputedValues();
@@ -3916,7 +3950,7 @@ index c39dbbf..a152878 100644
  
  	// Calculate the border area.
  	box.SetEdge(BoxArea::Border, BoxEdge::Top, Math::Max(0.0f, computed.border_top_width()));
-@@ -56,20 +365,26 @@ void LayoutDetails::BuildBox(Box& box, Vector2f containing_block, Element* eleme
+@@ -56,20 +399,26 @@ void LayoutDetails::BuildBox(Box& box, Vector2f containing_block, Element* eleme
  
  	// Calculate the content area and constraints. 'auto' width and height are handled later.
  	// For inline non-replaced elements, width and height are ignored, so we can skip the calculations.
@@ -3950,7 +3984,7 @@ index c39dbbf..a152878 100644
  		// Adjust sizes for the given box sizing model.
  		if (computed.box_sizing() == Style::BoxSizing::BorderBox)
  		{
-@@ -94,6 +409,9 @@ void LayoutDetails::BuildBox(Box& box, Vector2f containing_block, Element* eleme
+@@ -94,6 +443,9 @@ void LayoutDetails::BuildBox(Box& box, Vector2f containing_block, Element* eleme
  
  		if (replaced_element)
  			content_area = CalculateSizeForReplacedElement(content_area, min_size, max_size, intrinsic_size, intrinsic_ratio);
@@ -3960,7 +3994,7 @@ index c39dbbf..a152878 100644
  	}
  
  	box.SetContent(content_area);
-@@ -104,10 +422,16 @@ void LayoutDetails::BuildBox(Box& box, Vector2f containing_block, Element* eleme
+@@ -104,10 +456,16 @@ void LayoutDetails::BuildBox(Box& box, Vector2f containing_block, Element* eleme
  
  void LayoutDetails::GetMinMaxWidth(float& min_width, float& max_width, const ComputedValues& computed, const Box& box, float containing_block_width)
  {
@@ -3980,7 +4014,7 @@ index c39dbbf..a152878 100644
  	{
  		const float border_padding_width = box.GetSizeAcross(BoxDirection::Horizontal, BoxArea::Border, BoxArea::Padding);
  		min_width = BorderSizeToContentSize(min_width, border_padding_width);
-@@ -118,8 +442,8 @@ void LayoutDetails::GetMinMaxWidth(float& min_width, float& max_width, const Com
+@@ -118,8 +476,8 @@ void LayoutDetails::GetMinMaxWidth(float& min_width, float& max_width, const Com
  void LayoutDetails::GetMinMaxHeight(float& min_height, float& max_height, const ComputedValues& computed, const Box& box,
  	float containing_block_height)
  {
@@ -3991,7 +4025,7 @@ index c39dbbf..a152878 100644
  
  	if (computed.box_sizing() == Style::BoxSizing::BorderBox)
  	{
-@@ -144,6 +468,11 @@ void LayoutDetails::GetDefiniteMinMaxHeight(float& min_height, float& max_height
+@@ -144,6 +502,11 @@ void LayoutDetails::GetDefiniteMinMaxHeight(float& min_height, float& max_height
  	}
  }
  
@@ -4003,7 +4037,7 @@ index c39dbbf..a152878 100644
  ContainingBlock LayoutDetails::GetContainingBlock(ContainerBox* parent_container, const Style::Position position)
  {
  	RMLUI_ASSERT(parent_container);
-@@ -152,15 +481,12 @@ ContainingBlock LayoutDetails::GetContainingBlock(ContainerBox* parent_container
+@@ -152,15 +515,12 @@ ContainingBlock LayoutDetails::GetContainingBlock(ContainerBox* parent_container
  	ContainerBox* container = parent_container;
  	BoxArea area = BoxArea::Content;
  
@@ -4022,7 +4056,7 @@ index c39dbbf..a152878 100644
  			container = container->GetParent();
  	}
  
-@@ -173,20 +499,14 @@ ContainingBlock LayoutDetails::GetContainingBlock(ContainerBox* parent_container
+@@ -173,20 +533,14 @@ ContainingBlock LayoutDetails::GetContainingBlock(ContainerBox* parent_container
  
  	Vector2f containing_block = box->GetSize(area);
  
@@ -4050,7 +4084,7 @@ index c39dbbf..a152878 100644
  	}
  
  	return {container, containing_block};
-@@ -197,24 +517,30 @@ void LayoutDetails::BuildBoxSizeAndMargins(Box& box, Vector2f min_size, Vector2f
+@@ -197,24 +551,30 @@ void LayoutDetails::BuildBoxSizeAndMargins(Box& box, Vector2f min_size, Vector2f
  {
  	const ComputedValues& computed = element->GetComputedValues();
  
@@ -4087,7 +4121,7 @@ index c39dbbf..a152878 100644
  {
  	RMLUI_ASSERT(element);
  
-@@ -223,7 +549,7 @@ float LayoutDetails::GetShrinkToFitWidth(Element* element, Vector2f containing_b
+@@ -223,7 +583,7 @@ float LayoutDetails::GetShrinkToFitWidth(Element* element, Vector2f containing_b
  	// maximum constraint.
  	Box box;
  	float min_height, max_height;
@@ -4096,7 +4130,7 @@ index c39dbbf..a152878 100644
  	LayoutDetails::GetDefiniteMinMaxHeight(min_height, max_height, element->GetComputedValues(), box, containing_block.y);
  
  	if (box.GetSize().x >= 0.f)
-@@ -231,42 +557,91 @@ float LayoutDetails::GetShrinkToFitWidth(Element* element, Vector2f containing_b
+@@ -231,42 +591,91 @@ float LayoutDetails::GetShrinkToFitWidth(Element* element, Vector2f containing_b
  		return box.GetSize().x;
  	}
  
@@ -4133,10 +4167,7 @@ index c39dbbf..a152878 100644
 -	float shrink_to_fit_width = layout_box->GetShrinkToFitWidth();
 -	if (containing_block.x >= 0)
 +	else
- 	{
--		const float available_width =
--			Math::Max(0.f, containing_block.x - box.GetSizeAcross(BoxDirection::Horizontal, BoxArea::Margin, BoxArea::Padding));
--		shrink_to_fit_width = Math::Min(shrink_to_fit_width, available_width);
++	{
 +		// Use a large size for the box content width, so that it is practically unconstrained. This makes the formatting
 +		// procedure act as if under a maximum content constraint. Children with percentage sizing values may be scaled
 +		// based on this width (such as 'width' or 'margin'), if so, the layout is considered undefined like in CSS 2.
@@ -4153,7 +4184,10 @@ index c39dbbf..a152878 100644
 +		shrink_to_fit_width = layout_box->GetShrinkToFitWidth();
 +	}
 +	if (!intrinsic_width && containing_block.x >= 0)
-+	{
+ 	{
+-		const float available_width =
+-			Math::Max(0.f, containing_block.x - box.GetSizeAcross(BoxDirection::Horizontal, BoxArea::Margin, BoxArea::Padding));
+-		shrink_to_fit_width = Math::Min(shrink_to_fit_width, available_width);
 +		// CSS 2.1 section 10.3.7: shrink-to-fit width is
 +		// min(max(preferred minimum width, available width), preferred width),
 +		// where 'left' and 'right' take part in an absolutely positioned element's available width.
@@ -4210,7 +4244,7 @@ index c39dbbf..a152878 100644
  ComputedAxisSize LayoutDetails::BuildComputedVerticalSize(const ComputedValues& computed)
  {
  	return ComputedAxisSize{computed.height(), computed.min_height(), computed.max_height(), computed.padding_top(), computed.padding_bottom(),
-@@ -276,11 +651,11 @@ ComputedAxisSize LayoutDetails::BuildComputedVerticalSize(const ComputedValues&
+@@ -276,11 +685,11 @@ ComputedAxisSize LayoutDetails::BuildComputedVerticalSize(const ComputedValues&
  void LayoutDetails::GetEdgeSizes(float& margin_a, float& margin_b, float& padding_border_a, float& padding_border_b,
  	const ComputedAxisSize& computed_size, const float base_value)
  {
@@ -4226,7 +4260,7 @@ index c39dbbf..a152878 100644
  }
  
  String LayoutDetails::GetDebugElementName(Element* element)
-@@ -383,7 +758,7 @@ Vector2f LayoutDetails::CalculateSizeForReplacedElement(const Vector2f specified
+@@ -383,7 +792,7 @@ Vector2f LayoutDetails::CalculateSizeForReplacedElement(const Vector2f specified
  }
  
  void LayoutDetails::BuildBoxWidth(Box& box, const ComputedValues& computed, float min_width, float max_width, Vector2f containing_block,
@@ -4235,7 +4269,7 @@ index c39dbbf..a152878 100644
  {
  	RMLUI_ZoneScoped;
  
-@@ -405,7 +780,7 @@ void LayoutDetails::BuildBoxWidth(Box& box, const ComputedValues& computed, floa
+@@ -405,7 +814,7 @@ void LayoutDetails::BuildBoxWidth(Box& box, const ComputedValues& computed, floa
  		else
  		{
  			margins_auto[i] = false;
@@ -4244,7 +4278,7 @@ index c39dbbf..a152878 100644
  		}
  	}
  
-@@ -416,7 +791,7 @@ void LayoutDetails::BuildBoxWidth(Box& box, const ComputedValues& computed, floa
+@@ -416,7 +825,7 @@ void LayoutDetails::BuildBoxWidth(Box& box, const ComputedValues& computed, floa
  	auto GetInsetWidth = [&] {
  		// For absolutely positioned elements (and only those), the 'left' and 'right' values are part of the box's width constraint.
  		if (absolutely_positioned)
@@ -4253,7 +4287,7 @@ index c39dbbf..a152878 100644
  		return 0.f;
  	};
  
-@@ -425,9 +800,12 @@ void LayoutDetails::BuildBoxWidth(Box& box, const ComputedValues& computed, floa
+@@ -425,9 +834,12 @@ void LayoutDetails::BuildBoxWidth(Box& box, const ComputedValues& computed, floa
  	{
  		// Apply the shrink-to-fit algorithm here to find the width of the element.
  		// See CSS 2.1 section 10.3.7 for when this should be applied.
@@ -4268,7 +4302,7 @@ index c39dbbf..a152878 100644
  
  		if (!shrink_to_fit)
  		{
-@@ -435,40 +813,28 @@ void LayoutDetails::BuildBoxWidth(Box& box, const ComputedValues& computed, floa
+@@ -435,40 +847,28 @@ void LayoutDetails::BuildBoxWidth(Box& box, const ComputedValues& computed, floa
  			content_area.x = containing_block.x - (GetInsetWidth() + box.GetSizeAcross(BoxDirection::Horizontal, BoxArea::Margin, BoxArea::Padding));
  			content_area.x = Math::Max(0.0f, content_area.x);
  		}
@@ -4323,7 +4357,7 @@ index c39dbbf..a152878 100644
  }
  
  void LayoutDetails::BuildBoxHeight(Box& box, const ComputedValues& computed, float min_height, float max_height, float containing_block_height)
-@@ -493,7 +859,7 @@ void LayoutDetails::BuildBoxHeight(Box& box, const ComputedValues& computed, flo
+@@ -493,7 +893,7 @@ void LayoutDetails::BuildBoxHeight(Box& box, const ComputedValues& computed, flo
  		else
  		{
  			margins_auto[i] = false;
@@ -4332,7 +4366,7 @@ index c39dbbf..a152878 100644
  		}
  	}
  
-@@ -504,7 +870,7 @@ void LayoutDetails::BuildBoxHeight(Box& box, const ComputedValues& computed, flo
+@@ -504,7 +904,7 @@ void LayoutDetails::BuildBoxHeight(Box& box, const ComputedValues& computed, flo
  	auto GetInsetHeight = [&] {
  		// For absolutely positioned elements (and only those), the 'top' and 'bottom' values are part of the box's height constraint.
  		if (absolutely_positioned)

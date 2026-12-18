@@ -619,27 +619,33 @@ int main() {
             "<div style='display:flex;flex-direction:column;width:160px;height:180px'>"
             "<probe id='row' style='display:flex;align-items:start;flex:none'>"
             "<probe id='column' style='display:flex;flex-direction:column;width:90px;flex:none'>"
-            "<div id='item' style='height:20px;flex:none'/>"
+            "<probe id='content' style='display:block;flex:none'>"
+            "<div id='item' style='display:block;height:20px;'/></probe>"
             "<div style='height:12px;flex:none'/>"
             "</probe></probe></div>");
         document->Show();
         runtime.context->Update();
         auto* row = static_cast<Probe*>(document->GetElementById("row"));
         auto* column = static_cast<Probe*>(document->GetElementById("column"));
+        auto* content = static_cast<Probe*>(document->GetElementById("content"));
         auto* item = document->GetElementById("item");
-        assert(row && column && item);
+        assert(row && column && content && item);
         for (const int height : {25, 30, 20}) {
-            row->layouts = column->layouts = 0;
+            row->layouts = column->layouts = content->layouts = 0;
             item->SetProperty("height", std::to_string(height) + "px");
             runtime.context->Update();
             assert(row->GetClientHeight() == height + 12);
             assert(column->GetClientHeight() == height + 12);
             assert(row->layouts == 1 && column->layouts == 1);
+            // The block's natural height needs one probe and one final layout,
+            // not a new probe for each containing height of the column.
+            assert(content->layouts == 2);
         }
         // A definite final height can change a descendant percentage. The
         // provisional measurement must not replace the final arrangement.
         column->SetProperty("height", "100px");
-        item->SetProperty("height", "50%");
+        content->SetProperty("height", "50%");
+        item->SetProperty("height", "100%");
         runtime.context->Update();
         assert(row->GetClientHeight() == 100 && item->GetClientHeight() == 50);
         column->SetProperty("height", "80px");
