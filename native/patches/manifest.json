@@ -53,7 +53,7 @@
     {
       "library": "rmlui",
       "file": "native/patches/rmlui/0002-css-selectors-and-cascade.patch",
-      "purpose": "Element paint and positioned overflow metadata, stylesheet parsing, functional selectors, :has() subject indexing, property-set lookup, !important cascade, CSS-wide keyword resolution, style-attribute updates, intrinsic width keywords, variable substitution defaults, unit and shorthand invalidation, zoom-independent scrollbar theme dimensions, computed paint change detection",
+      "purpose": "Element paint and positioned overflow metadata, stylesheet parsing, functional selectors, attribute and :has() subject indexing, property-set lookup, !important cascade, CSS-wide keyword resolution, style-attribute updates, intrinsic width keywords, variable substitution defaults, unit and shorthand invalidation, zoom-independent scrollbar theme dimensions, computed paint change detection",
       "upstream": { "state": "unsubmitted" },
       "variants": ["all"]
     },

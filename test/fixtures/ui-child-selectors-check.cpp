@@ -138,6 +138,27 @@ int main() {
                 target->GetProperty(Rml::PropertyId::BackgroundColor)->Get<Rml::Colourb>();
             assert(color.red == (active ? 0xaa : 0));
         };
+        // Index only a required attribute. The rest of the compound and the
+        // originating element of a pseudo-element still participate in matching.
+        sheet("[data-flag][data-level=high], [data-flag]::before");
+        auto* before = box->AppendChild(document->CreateElement("span"));
+        before->SetPseudoElement(Rml::Element::PseudoElement::Before);
+        const auto check_flag = [&](bool active, bool high) {
+            check("box", high);
+            const auto color =
+                before->GetProperty(Rml::PropertyId::BackgroundColor)->Get<Rml::Colourb>();
+            assert(color.red == (active ? 0xaa : 0));
+        };
+        check_flag(false, false);
+        box->SetAttribute("data-flag", "");
+        check_flag(true, false);
+        box->SetAttribute("data-level", "high");
+        check_flag(true, true);
+        box->SetAttribute("data-level", "low");
+        check_flag(true, false);
+        box->RemoveAttribute("data-flag");
+        check_flag(false, false);
+        box->RemoveChild(before);
         // A changed leaf can affect the subject, its descendants and its following siblings.
         sheet("div.group#row:has(> #box > .chosen), .group:has(.chosen) #box, "
               ".group:has(> #box > .chosen) + #next #other, .group:has(.chosen) ~ #last");
