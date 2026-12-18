@@ -1,7 +1,19 @@
+import { stringLiteral } from "../cpp-literals.js";
+
 /**
  * The retained UI's element operations (`bblite/pal_ui.hpp`): the rules a
  * created element's tag follows and the native call each DOM operation is.
  */
+
+/** The DOM child collections, as a snapshot in tree order. */
+export const UI_CHILD_COLLECTIONS: readonly string[] = [
+    "children",
+    "childNodes",
+];
+
+export function isUiChildCollection(name: string): boolean {
+    return UI_CHILD_COLLECTIONS.includes(name);
+}
 
 /** Tags the retained projection creates for itself, which a program may not. */
 const UI_IMPLEMENTATION_TAGS: ReadonlySet<string> = new Set([
@@ -586,6 +598,11 @@ const UI_INPUT_MODES = [
     "decimal",
     "search",
 ];
+
+/** inputMode reflects only its recognized keywords, in ASCII lowercase. */
+export function uiInputModeCpp(engine: string, element: string): string {
+    return `bbl::ui_get_enumerated_attribute(${engine}, ${element}, "inputmode", {${UI_INPUT_MODES.map((keyword) => stringLiteral(keyword)).join(", ")}})`;
+}
 
 /**
  * Element IDL attributes whose HTML getter or setter is more than plain

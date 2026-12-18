@@ -26,13 +26,6 @@
 
 namespace bbl::ir {
 
-/** A DataView: the native view, and the ArrayBuffer object it views, which `buffer` reads. */
-struct DataViewState {
-    js::DataView view;
-    Value buffer;
-    void gc_trace(const js::TraceVisitor& visitor) const { visitor(buffer); }
-};
-
 /** A DOMRect: its origin and its size, which its edges derive. */
 struct DomRectState {
     double x = 0.0;
@@ -290,6 +283,8 @@ inline const Class abort_controller_class{"AbortController",
                                                    double offset = 0.0,
                                                    std::optional<double> length = std::nullopt) {
     const auto start = js::to_index(offset);
+    if (start)
+        bytes.require_attached();
     if (!start || *start > bytes.byte_length())
         throw js::NamedError("RangeError", "Start offset is outside the bounds of the buffer");
     std::size_t size = bytes.byte_length() - *start;

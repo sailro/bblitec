@@ -540,40 +540,36 @@ export function resolveBundledAsset(
 /** Asset family predicates for explicit whole-directory public mirroring (`--mirror-public-dir`). */
 export type PublicMirrorAssetKind = "texture" | "gltf" | "env" | "fetch";
 
-const mirroredPublicDirFilesCache = new Map<string, readonly string[]>();
-
-/**
- * Lists root-relative URLs in `options.publicDir` matching `kind` when the
- * caller explicitly opted into whole-directory mirroring (`mirrorPublicDir`).
- * Extension classification reuses the compiler's loader predicates.
- */
-export function mirrorPublicDirUrls(
+/** One lazy directory snapshot per reach, filtered by the loader predicates. */
+export function createPublicMirror(
     options: Pick<DeploymentOptions, "publicDir" | "mirrorPublicDir">,
-    kind: PublicMirrorAssetKind,
-): readonly string[] | undefined {
-    if (!options.mirrorPublicDir || !options.publicDir) return undefined;
-    const root = resolve(options.publicDir);
-    let files = mirroredPublicDirFilesCache.get(root);
-    if (!files) {
-        try {
-            files = listFiles(root);
-        } catch {
-            files = [];
-        }
-        mirroredPublicDirFilesCache.set(root, files);
-    }
-    const accepts =
-        kind === "texture"
-            ? (source: string) => imageCodecForFileName(source) !== undefined
-            : kind === "gltf"
-              ? (source: string) => /\.(?:glb|gltf)$/i.test(source)
-              : kind === "env"
-                ? (source: string) => /\.env$/i.test(source)
-                : () => true;
-    const urls = files
-        .filter(accepts)
-        .map((file) => `/${relative(root, file).split(sep).join("/")}`);
-    return urls.length > 0 ? urls : undefined;
+): (kind: PublicMirrorAssetKind) => readonly string[] | undefined {
+    const root =
+        options.mirrorPublicDir && options.publicDir
+            ? resolve(options.publicDir)
+            : undefined;
+    let files: readonly string[] | undefined;
+    const byKind = new Map<PublicMirrorAssetKind, readonly string[]>();
+    return (kind) => {
+        if (!root) return undefined;
+        const known = byKind.get(kind);
+        if (known) return known.length ? known : undefined;
+        files ??= listFiles(root);
+        const accepts =
+            kind === "texture"
+                ? (source: string) =>
+                      imageCodecForFileName(source) !== undefined
+                : kind === "gltf"
+                  ? (source: string) => /\.(?:glb|gltf)$/i.test(source)
+                  : kind === "env"
+                    ? (source: string) => /\.env$/i.test(source)
+                    : () => true;
+        const urls = files
+            .filter(accepts)
+            .map((file) => `/${relative(root, file).split(sep).join("/")}`);
+        byKind.set(kind, urls);
+        return urls.length > 0 ? urls : undefined;
+    };
 }
 
 function hash(value: string): string {

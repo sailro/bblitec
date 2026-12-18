@@ -12,6 +12,7 @@
 #include <initializer_list>
 #include <iterator>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -80,17 +81,20 @@ public:
     }
 
     /** A Blob holding `bytes` as they are, as a structured clone receives one. */
-    [[nodiscard]] static Blob from_bytes(std::vector<std::uint8_t> bytes, std::string type) {
+    [[nodiscard]] static Blob from_bytes(std::vector<std::uint8_t> bytes, std::string type,
+                                         std::optional<std::string> name = std::nullopt) {
         if (bytes.size() > maximum_blob_bytes)
             throw std::runtime_error("Blob exceeds the native 64 MiB payload bound.");
         Blob blob;
         blob.bytes_ = std::make_shared<const std::vector<std::uint8_t>>(std::move(bytes));
         blob.mime_type_ = normalize_type(std::move(type));
+        blob.name_ = std::move(name);
         return blob;
     }
 
     [[nodiscard]] std::size_t size() const noexcept { return bytes_->size(); }
     [[nodiscard]] const std::string& type() const noexcept { return mime_type_; }
+    [[nodiscard]] const std::optional<std::string>& name() const noexcept { return name_; }
     [[nodiscard]] const std::vector<std::uint8_t>& bytes() const noexcept { return *bytes_; }
     [[nodiscard]] const std::shared_ptr<const std::vector<std::uint8_t>>& payload() const noexcept {
         return bytes_;
@@ -136,16 +140,25 @@ private:
 
     std::shared_ptr<const std::vector<std::uint8_t>> bytes_;
     std::string mime_type_;
+    std::optional<std::string> name_;
 };
 
-/** A Blob clones as its type and bytes, and is received as a new Blob holding them. */
+/** A clone owns its bytes and retains the File name, never a picker handle. */
 template <> struct CloneCodec<Blob> {
-    static pal::CloneId write(pal::CloneWriter& writer, const Blob& value) {
-        return writer.add(pal::CloneBlob{value.type(), value.bytes()});
+    static pal::CloneId write(pal::CloneWriter& writer, const Blob& value,
+                              const void* identity = nullptr) {
+        const auto [id, fresh] = writer.remember(identity ? identity : value.get());
+        if (fresh)
+            writer.replace(id, pal::CloneBlob{value.type(), value.bytes(), value.name()});
+        return id;
     }
     static Blob read(pal::CloneReader& reader, pal::CloneId id) {
+        if (const auto* value = reader.recalled<Blob>(id))
+            return *value;
         const auto& blob = reader.get<pal::CloneBlob>(id);
-        return Blob::from_bytes(blob.bytes, blob.type);
+        auto value = Blob::from_bytes(blob.bytes, blob.type, blob.name);
+        reader.remember(id, value);
+        return value;
     }
 };
 

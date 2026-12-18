@@ -77,9 +77,8 @@ export interface CodeScan {
 export function scanCode(code: string): CodeScan {
     const identifiers = new Set<string>();
     let weight = 0;
-    for (const token of cppTokens(code)) {
-        if (token.kind !== "identifier") continue;
-        identifiers.add(token.text);
+    for (const name of cppTokens(code, "names")) {
+        identifiers.add(name);
         weight++;
     }
     return { identifiers, weight };

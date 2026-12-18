@@ -76,6 +76,7 @@ enum class UiFilterSurface : std::size_t {
     First,
     Second,
     Third,
+    Backdrop,
     BlurFirst,
     BlurSecond,
     Count
@@ -102,7 +103,7 @@ template <class Texture> struct UiFilterTargets {
         std::array<Texture, 2> textures;
         bool used = false;
     };
-    std::array<Texture, 4> full;
+    std::array<Texture, static_cast<std::size_t>(UiFilterSurface::BlurFirst)> full;
     std::map<std::pair<std::uint32_t, std::uint32_t>, BlurPair> blur;
     std::array<Texture*, 2> current_blur{};
 
@@ -213,6 +214,15 @@ inline UiFilterPlan ui_filter_plan(const UiLayerComposite& composite) {
             add(combined, current, uniforms, output);
             current = combined;
         }
+    }
+    // Difference needs both colors. Prepare the source contribution here;
+    // the final clipped source-over draw adds the uncovered destination.
+    if (composite.blend == UiBlendMode::Difference) {
+        const auto output = free_surface(current);
+        UiFilterUniforms uniforms;
+        uniforms.parameters[0] = 6;
+        add(output, current, uniforms, Surface::Backdrop);
+        current = output;
     }
     plan.result = current;
     return plan;

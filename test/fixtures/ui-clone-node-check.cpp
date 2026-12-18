@@ -1,12 +1,5 @@
 #include "pal_ui_rml.cpp"
-
-namespace bbl::pal {
-std::string asset_path(std::string_view) {
-    throw std::runtime_error("Unexpected fixture asset read");
-}
-std::string environment_variable(const char*) { return {}; }
-double performance_milliseconds() { return 0; }
-} // namespace bbl::pal
+#include "ui-headless-fixture.hpp"
 
 int main() try {
     using namespace bbl;
@@ -58,6 +51,20 @@ int main() try {
     check(ui_element(engine, shallow).children.empty() &&
               ui_get_attribute(engine, shallow, "class") == "footer wide",
           "a shallow clone copies the node alone");
+
+    check(!ui_insert_adjacent_element(engine, shallow, "afterend", deep),
+          "a detached node cannot acquire a sibling");
+    check(ui_insert_adjacent_element(engine, coin, "afterend", deep).value() == deep,
+          "inserting beside a node returns the inserted element");
+    ui_insert_adjacent_element(engine, coin, "beforebegin", shallow);
+    check(ui_element(engine, footer).children ==
+              std::vector<UiElementHandle>{shallow, coin, deep, box},
+          "sibling insertions retain document order");
+    ui_insert_adjacent_element(engine, footer, "afterbegin", deep);
+    ui_insert_adjacent_element(engine, footer, "beforeend", shallow);
+    check(ui_element(engine, footer).children ==
+              std::vector<UiElementHandle>{deep, coin, box, shallow},
+          "moving a child to either end does not duplicate it");
 
     const auto markup = ui_create_element(engine, "div");
     ui_set_inner_rml(engine, markup, "<span>a</span>");

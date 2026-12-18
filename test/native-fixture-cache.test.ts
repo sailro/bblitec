@@ -15,6 +15,7 @@ import { join } from "node:path";
 import test from "node:test";
 import {
     FixtureBuildCache,
+    type FixtureCompilePlan,
     fixtureCompilePlan,
     includeNotes,
 } from "./native-fixture-cache.js";
@@ -219,6 +220,33 @@ test("a stored build is restored only while every header it read keeps its bytes
         ),
         cache.commandKey(join(root, "cl.exe"), environment, plan),
     );
+});
+
+test("sibling objects are shared across fixture directories only for matching flags, and key the link", (t) => {
+    const root = scratch(t);
+    const { header } = checkout(root);
+    const cache = new FixtureBuildCache(join(root, "cache"), root);
+    const compile = (out: string, feature: number) =>
+        fixtureCompilePlan(
+            ["/c", `/DFEATURE=${feature}`, "check.cpp", `/Fo:${out}/`],
+            root,
+        )!;
+    const key = (plan: FixtureCompilePlan) =>
+        cache.commandKey(join(root, "cl.exe"), environment, plan);
+    const first = compile("first", 1);
+    mkdirSync(join(root, "first"));
+    writeFileSync(first.outputs[0]!, "object");
+    assert.ok(cache.store(key(first), first, [header]));
+    const other = compile("other", 1);
+    assert.ok(cache.restore(key(other), other));
+    assert.notEqual(key(compile("other", 0)), key(other));
+    const link = fixtureCompilePlan(
+        ["other/check.obj", "/Fe:other/check.exe"],
+        root,
+    )!;
+    const linked = key(link);
+    writeFileSync(other.outputs[0]!, "changed object");
+    assert.notEqual(key(link), linked);
 });
 
 test("a linker output the command names is stored and restored with the executable", (t) => {

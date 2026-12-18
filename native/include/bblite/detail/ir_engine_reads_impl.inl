@@ -160,6 +160,32 @@ scene_node_get(const EngineObject& object, std::string_view key) {
         return Value();
     }
 #endif
+    if (const auto* target = object.get_if<DomEventTargetValue>();
+        target && target->target.kind == DomEventTargetKind::Document) {
+        if (!target->engine || target->owner_lifetime.expired())
+            throw Unsupported("The event's document has expired.");
+        auto& document = *target->engine;
+        if (key == "defaultView")
+            return window_object();
+        if (key == "hidden")
+            return Value(document.document_hidden);
+        if (key == "visibilityState")
+            return Value(std::string(document.document_hidden ? "hidden" : "visible"));
+        if (key == "title")
+            return Value(document_title());
+        if (key == "fullscreenElement")
+            return Value(Null{});
+#if BBLITE_HAS_UI
+        if (key == "documentElement")
+            return box_engine(ui_document_root(document, UiDocumentPart::Html));
+        if (key == "body")
+            return box_engine(ui_document_root(document, UiDocumentPart::Body));
+        if (key == "head")
+            return box_engine(ui_document_root(document, UiDocumentPart::Head));
+        if (key == "activeElement")
+            return box_engine(ui_active_element(document));
+#endif
+    }
     Engine* engine = reads_engine().try_get();
     if (engine) {
 #if BBLITE_HAS_UI

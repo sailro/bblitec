@@ -146,7 +146,10 @@ const SPATIAL_ROOTS = [
 ] as const;
 
 /** The media-stream tap a program calls. */
-const MEDIA_STREAM_ROOTS = ["createAudioEngineMediaStream"] as const;
+const MEDIA_STREAM_ROOTS = [
+    "createAudioEngineMediaStream",
+    "disposeAudioEngineMediaStream",
+] as const;
 
 /**
  * Every public function of the family a program can call, each lowered

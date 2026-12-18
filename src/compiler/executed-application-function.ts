@@ -289,6 +289,7 @@ function runApplicationFunction(
     // describes no run.
     let pinnedUse: string | undefined;
     let moduleWrite: string | undefined;
+    let unreadField: string | undefined;
     const program = closure.program(
         (name) => {
             pinnedUse ??= name;
@@ -298,17 +299,19 @@ function runApplicationFunction(
         },
     );
     const refuseEffect = (): never | undefined =>
-        pinnedUse !== undefined
-            ? context.fail(
-                  target,
-                  `${label} uses pinned '${pinnedUse}', which generation does not run; only the ${[...pinnedTags].join(", ")} tag executes with it.`,
-              )
-            : moduleWrite !== undefined
+        unreadField !== undefined
+            ? context.fail(target, `${label} ${unreadField}`)
+            : pinnedUse !== undefined
               ? context.fail(
                     target,
-                    `${label} writes a module-scope binding at ${moduleWrite}, so one execution would not describe every call.`,
+                    `${label} uses pinned '${pinnedUse}', which generation does not run; only the ${[...pinnedTags].join(", ")} tag executes with it.`,
                 )
-              : undefined;
+              : moduleWrite !== undefined
+                ? context.fail(
+                      target,
+                      `${label} writes a module-scope binding at ${moduleWrite}, so one execution would not describe every call.`,
+                  )
+                : undefined;
     // The realm's global object is this fresh record (`vm.createContext`
     // contextifies it in place), which the realm's own globals extend.
     const globals: Record<string, unknown> = {
@@ -345,7 +348,7 @@ function runApplicationFunction(
         realm,
     );
     const unread: unknown = vm.runInContext(
-        "(value, lane, message) => { let owner = value; for (const key of lane.slice(0, -1)) owner = owner[key]; Object.defineProperty(owner, lane[lane.length - 1], { get() { throw new Error(message); }, enumerable: true }); }",
+        "(value, lane, message, record) => { let owner = value; for (const key of lane.slice(0, -1)) owner = owner[key]; Object.defineProperty(owner, lane[lane.length - 1], { get() { record(); throw new Error(message); }, enumerable: true }); }",
         realm,
     );
     const freeze: unknown = vm.runInContext(
@@ -379,6 +382,9 @@ function runApplicationFunction(
                     crossed,
                     lane,
                     numbers.message,
+                    () => {
+                        unreadField ??= `${numbers.message} (${lane.join(".")})`;
+                    },
                 ]);
         return context.readOnlyArguments
             ? Reflect.apply(freeze, undefined, [crossed])
@@ -661,6 +667,14 @@ function declaredNames(statement: ts.Statement): string[] {
     return statementDeclaredNames(statement).map((name) => name.text);
 }
 
+// Repeated model runs of one function can differ in their stand-ins or
+// deployment literals. Reuse only the transpilation of identical closure
+// text; bindings, realms and execution results always belong to one run.
+const transpiled = new WeakMap<
+    ExecutedTarget,
+    { source: string; javascript: string }
+>();
+
 /** The analysis of one execution: what runs, and the text that runs it. */
 class ExecutedClosure {
     private readonly symbols: CompilerSymbols;
@@ -817,11 +831,19 @@ function __bblScope(index) {
 ${files.join("\n")}
 return __bblScope(${this.parts.get(targetFile)!.index})[${root}];
 })`;
-        return {
-            javascript: transpileCommonJs(
+        let compiled = transpiled.get(this.target);
+        if (compiled?.source !== source) {
+            compiled = {
                 source,
-                `${targetFile.fileName}.executed.ts`,
-            ),
+                javascript: transpileCommonJs(
+                    source,
+                    `${targetFile.fileName}.executed.ts`,
+                ),
+            };
+            transpiled.set(this.target, compiled);
+        }
+        return {
+            javascript: compiled.javascript,
             bindings: { pinned, opaque, enclosing, written },
         };
     }

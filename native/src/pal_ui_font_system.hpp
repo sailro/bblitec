@@ -4,6 +4,7 @@
 #include <RmlUi/Core/FontEngineInterface.h>
 #include <RmlUi/Core/Log.h>
 #include <RmlUi/Core/StringUtilities.h>
+#include <algorithm>
 #include <cmath>
 #include <map>
 #include <optional>
@@ -15,10 +16,24 @@
 
 namespace bbl::pal {
 
+// Renderers capable of testing glyph coverage opt into ordered CSS fallback.
+class UiFontCascade {
+public:
+    virtual ~UiFontCascade() = default;
+    virtual std::optional<float> text_input_width(const Rml::FontFaceHandle&, int, float) const {
+        return std::nullopt;
+    }
+    virtual float text_baseline_adjustment(const Rml::FontFaceHandle&, Rml::StringView) {
+        return 0.f;
+    }
+    virtual Rml::FontFaceHandle resolve_cascade(const std::vector<Rml::FontFaceHandle>& chain) = 0;
+};
+
 /** Resolve CSS family lists and load installed faces before delegating shaping. */
 class SystemUiFontEngine final : public Rml::FontEngineInterface {
     using FaceKey = std::tuple<std::string, Rml::Style::FontStyle, Rml::Style::FontWeight>;
     Rml::FontEngineInterface& renderer_;
+    UiFontCascade* cascade_;
     std::string default_family_;
     std::map<FaceKey, Rml::Style::FontWeight> processed_;
     std::map<std::string, std::vector<std::string>> families_;
@@ -95,7 +110,10 @@ private:
 
 public:
     SystemUiFontEngine(Rml::FontEngineInterface& renderer, std::string default_family)
-        : renderer_(renderer), default_family_(Rml::StringUtilities::ToLower(default_family)) {}
+        : renderer_(renderer), cascade_(dynamic_cast<UiFontCascade*>(&renderer)),
+          default_family_(Rml::StringUtilities::ToLower(default_family)) {}
+
+    UiFontCascade* cascade() const { return cascade_; }
 
     void Shutdown() override {
         processed_.clear();
@@ -168,13 +186,23 @@ public:
         if (!std::isfinite(size) || size < 0 || size > 16384.f)
             throw std::runtime_error(
                 "The retained UI font size must be finite and between 0 and 16384 pixels.");
-        for (const auto& name : families(family)) {
+        const auto& names = families(family);
+        auto* cascade = names.size() > 1 ? cascade_ : nullptr;
+        std::vector<Rml::FontFaceHandle> chain;
+        for (const auto& name : names) {
             if (name.empty())
                 continue;
             const auto resolved_weight = ensure_face(name, style, weight);
-            if (const auto handle = renderer_.GetFontFaceHandle(name, style, resolved_weight, size))
-                return handle;
+            if (const auto handle =
+                    renderer_.GetFontFaceHandle(name, style, resolved_weight, size)) {
+                if (!cascade)
+                    return handle;
+                if (std::find(chain.begin(), chain.end(), handle) == chain.end())
+                    chain.push_back(handle);
+            }
         }
+        if (!chain.empty())
+            return chain.size() == 1 ? chain.front() : cascade->resolve_cascade(chain);
         if (reported_.insert(family).second)
             Rml::Log::Message(Rml::Log::LT_WARNING,
                               "UI font-family '%s' is unavailable; using '%s'.", family.c_str(),

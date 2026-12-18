@@ -4,6 +4,7 @@
  * `taskTexture`, `styleAttribute`, `markupQuery`, `packagedFetch`).
  */
 import { lightVectorAxis } from "../compiler/assignments.js";
+import { offscreenCanvasSizeCpp } from "../compiler/canvas.js";
 import { cameraVectorField } from "../compiler/camera-setters.js";
 import { isEngineObjectKind } from "../compiler/data-types/handles.js";
 import { assetMeshWalkCpp } from "../compiler/handle-collections.js";
@@ -95,6 +96,15 @@ export function emitEngineRead(
     // Reach-recorded contextual reads (`storeSpellings`, published task
     // targets/textures, and realm engine canvas).
     const spelling = options.storeSpellings.get(site);
+    if (
+        object.handle === "offscreen-canvas" &&
+        (name === ENGINE_MEMBER_DISPATCH.width ||
+            name === ENGINE_MEMBER_DISPATCH.height)
+    )
+        return {
+            cpp: offscreenCanvasSizeCpp(object.cpp, name),
+            primitive: "number",
+        };
     if (
         object.handle === "scene" &&
         name === ENGINE_MEMBER_DISPATCH.imageProcessing
@@ -567,12 +577,6 @@ export function emitEngineRead(
             name === "boneMatrices" ? "bone_matrices" : "bone_origins";
         return {
             cpp: `[&](const auto& cap) -> bbl::ir::Value { if (!cap) return bbl::ir::Value(); bbl::ir::Value out = bbl::ir::make_literal(); for (const auto& [k, v] : *cap) { bbl::ir::PropertyCache c; bbl::ir::define(out, bbl::ir::to_string(bbl::ir::Value(k)), bbl::ir::typed_value(v), c); } return out; }(bbl::handle_at(${engine()}.vat_bakes, ${object.cpp}).${field})`,
-            value: true,
-        };
-    }
-    if (object.handle === "audio-engine-media-stream" && name === "stream") {
-        return {
-            cpp: `[&]() -> bbl::ir::Value { static const bbl::ir::Shape& s = bbl::ir::Shape::literal({"getTracks", "getAudioTracks", "getVideoTracks", "addTrack"}); auto empty_arr = bbl::ir::Value(bbl::ir::Function(bbl::js::make_closure(std::tuple<>{}, [](auto&, bbl::ir::Value, bbl::js::Array<bbl::ir::Value>) -> bbl::ir::Value { return bbl::ir::make_array({}); }))); auto noop = bbl::ir::Value(bbl::ir::Function(bbl::js::make_closure(std::tuple<>{}, [](auto&, bbl::ir::Value, bbl::js::Array<bbl::ir::Value>) -> bbl::ir::Value { return bbl::ir::Value(); }))); return bbl::ir::make_object(s, {empty_arr, empty_arr, empty_arr, noop}); }()`,
             value: true,
         };
     }

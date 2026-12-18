@@ -1,6 +1,7 @@
 #include <bblite/features/has_dom_input.hpp>
 #include <bblite/features/ui_inline_svg.hpp>
 #include "pal_ui_rml_internal.hpp"
+#include <numeric>
 
 namespace bbl {
 namespace pal {
@@ -24,7 +25,7 @@ double UiSystemInterface::GetElapsedTime() {
     return (time_ms ? *time_ms : ::bbl::pal::performance_milliseconds()) / 1000.0;
 }
 
-/** A layout RmlUi does not represent (a table's collapsed borders) refuses at run time. */
+/** Unsupported combinations of computed layout properties refuse at run time. */
 void UiSystemInterface::LayoutNotRepresented(Rml::Element*, const Rml::String& reason) {
     throw std::runtime_error(reason + " is not represented by the native UI layout.");
 }
@@ -47,9 +48,10 @@ void UiSystemInterface::SetMouseCursor(const Rml::String& name) {
 
 void UiSystemInterface::JoinPath(Rml::String& translated_path, const Rml::String& document_path,
                                  const Rml::String& path) {
-    if (ascii_istarts_with(path, "data:") || ascii_istarts_with(path, "http://") ||
-        ascii_istarts_with(path, "https://") || ascii_istarts_with(path, "bbl-mask://") ||
-        ascii_istarts_with(path, "bbl-nearest://") || ascii_istarts_with(path, "bbl-canvas://")) {
+    if (ascii_istarts_with(path, "blob:") || ascii_istarts_with(path, "data:") ||
+        ascii_istarts_with(path, "http://") || ascii_istarts_with(path, "https://") ||
+        ascii_istarts_with(path, "bbl-mask://") || ascii_istarts_with(path, ui_nearest_prefix) ||
+        ascii_istarts_with(path, ui_layer_prefix) || ascii_istarts_with(path, ui_canvas_prefix)) {
         translated_path = path;
         return;
     }
@@ -134,14 +136,27 @@ void load_rml_font(const SystemFontFace& face, std::string_view registered_famil
 
 } // namespace
 
-UiRmlRuntime* substitution_runtime = nullptr;
+UiRmlRuntime* active_ui_runtime = nullptr;
+
+static void shutdown_rml(UiRmlRuntime& runtime) {
+    if (!runtime.initialized)
+        return;
+    Rml::StyleSheetSpecification::SetSubstitutionFilter(nullptr);
+    active_ui_runtime = nullptr;
+    // Projection can throw while detached elements still need RmlUi's instancers.
+    runtime.pending_reparents.clear();
+    runtime.style_selectors.clear();
+    runtime.background_styles.clear();
+    Rml::Shutdown();
+    runtime.initialized = false;
+}
 
 UiRmlRuntime::UiRmlRuntime(Engine& engine, SDL_Window* window, std::uint32_t width,
                            std::uint32_t height)
     : engine(engine), window(window), system_interface(window), viewport_width(width),
       viewport_height(height) {
     engine.ui_lays_out_page = true;
-    UiProjectionScope projection_scope(projecting);
+    UiFlagScope projection_scope(projecting);
     try {
         Rml::SetSystemInterface(&system_interface);
         Rml::SetRenderInterface(&render_interface);
@@ -149,7 +164,7 @@ UiRmlRuntime::UiRmlRuntime(Engine& engine, SDL_Window* window, std::uint32_t wid
             throw std::runtime_error("RmlUi initialization failed.");
         }
         initialized = true;
-        substitution_runtime = this;
+        active_ui_runtime = this;
         Rml::StyleSheetSpecification::SetSubstitutionFilter(&substitute_css);
         register_ui_style_properties();
         if (!Rml::StyleSheetSpecification::RegisterParser("bbl-filter-amount",
@@ -165,7 +180,9 @@ UiRmlRuntime::UiRmlRuntime(Engine& engine, SDL_Window* window, std::uint32_t wid
             filter_instancers.push_back(std::move(adapter));
         }
         register_ui_background_properties();
+        Rml::Factory::RegisterElementInstancer("bbl-emoji", &emoji_instancer);
         Rml::Factory::RegisterElementInstancer("button", &button_instancer);
+        Rml::Factory::RegisterElementInstancer("*", &text_host_instancer);
         Rml::Factory::RegisterElementInstancer("summary", &summary_instancer);
         Rml::Factory::RegisterElementInstancer("canvas", &canvas_instancer);
         Rml::Factory::RegisterElementInstancer("select", &select_instancer);
@@ -348,6 +365,10 @@ UiRmlRuntime::UiRmlRuntime(Engine& engine, SDL_Window* window, std::uint32_t wid
         sync_style_sheet();
         sync_media_themes();
         document->Show(Rml::ModalFlag::None, Rml::FocusFlag::None, Rml::ScrollFlag::None);
+        // Any slot can carry measurements from a previous display. Let the first
+        // tree sync clear those detached before this projection was created.
+        connected_indices.resize(engine.ui_elements.size());
+        std::iota(connected_indices.begin(), connected_indices.end(), std::uint32_t{0});
         sync_tree();
         context->Update();
         sync_root_font_math();
@@ -360,6 +381,8 @@ UiRmlRuntime::UiRmlRuntime(Engine& engine, SDL_Window* window, std::uint32_t wid
             if (sync_generated_content())
                 context->Update();
         }
+        if (sync_text_wrappers())
+            context->Update();
         if (sync_control_states())
             context->Update();
         if (background_styles.sync(*document))
@@ -369,32 +392,35 @@ UiRmlRuntime::UiRmlRuntime(Engine& engine, SDL_Window* window, std::uint32_t wid
         if (update_gradient_text())
             context->Update();
         static_cast<void>(sync_hover_states());
-        if (sync_svg_current_colors()) {
+        if (sync_svg_computed_styles()) {
             context->Update();
         }
         update_intrinsic_widths();
         if (sync_transform_origins())
             context->Update();
+        // sync_tree already advanced projected_revision. Publish the initial boxes and
+        // requested styles now, even when the first update has no layout changes.
+        sync_client_rects(true);
 #if BBLITE_HAS_DOM_INPUT
         auto& input = dom_input(engine);
-        input.hit_path = [this](double x, double y) {
+        input.hit_test = [this](double x, double y) -> DomPointerHit {
             if (this->engine.pointer_locked && this->engine.pointer_lock_canvas) {
                 auto* element =
                     handle_at(projected_elements, *this->engine.pointer_lock_canvas).element;
                 if (!element)
                     throw std::logic_error("Pointer lock canvas has no retained element.");
-                return event_path(element);
+                return {event_path(element)};
             }
             if (this->engine.pointer_locked)
-                return dom_canvas_path();
+                return {dom_canvas_path()};
             auto* hit = context->GetElementAtPoint(Rml::Vector2f{
                 static_cast<float>(x) * density_ratio, static_cast<float>(y) * density_ratio});
             auto path = event_path(hit);
-            if (this->engine.dom_input->canvas_background &&
+            if (ui_scene_overlay(this->engine) &&
                 (!hit || hit == document || hit == document_body ||
                  hit == context->GetRootElement()))
                 path.insert(path.begin(), DomEventTarget::canvas());
-            return path;
+            return {std::move(path), ui_scrollbar_hit(hit)};
         };
         input.element_at = [this](double x, double y) -> std::optional<DomEventTarget> {
             const Rml::Vector2f point{static_cast<float>(x) * density_ratio,
@@ -402,6 +428,10 @@ UiRmlRuntime::UiRmlRuntime(Engine& engine, SDL_Window* window, std::uint32_t wid
             const Rml::Vector2f size{context->GetDimensions()};
             if (x < 0 || y < 0 || point.x > size.x || point.y > size.y)
                 return std::nullopt;
+            // A Window page needs no synthetic override. Use the same stacking
+            // order, transformed bounds and clipping as actual pointer input.
+            if (!ui_scene_overlay(this->engine))
+                return event_path(context->GetElementAtPoint(point)).front();
             // Pure-read CSS hit test lifting the root document's synthetic
             // `pointer-events:none` without mutating document style or running
             // `context->Update()`.
@@ -466,9 +496,7 @@ UiRmlRuntime::UiRmlRuntime(Engine& engine, SDL_Window* window, std::uint32_t wid
             };
             Rml::Element* hit = document ? walk(walk, document, true, true) : nullptr;
             std::optional<DomEventTarget> found = DomEventTarget::document();
-            if (this->engine.dom_input->canvas_background &&
-                (!hit || hit == document || hit == document_body ||
-                 hit == context->GetRootElement()))
+            if (!hit || hit == document || hit == document_body || hit == context->GetRootElement())
                 found = DomEventTarget::canvas();
             else
                 for (const auto target : event_path(hit))
@@ -509,19 +537,17 @@ UiRmlRuntime::UiRmlRuntime(Engine& engine, SDL_Window* window, std::uint32_t wid
             const auto& record = this->engine.ui_elements.at(target.element);
             return !ui_activation_disabled(record);
         };
-        // A textarea resize is the browser's own gesture: a prevented
-        // release still ends it.
-        input.end_withheld_press = [this] { resizing = {}; };
+        // A canceled click still releases the press chain and ends a drag.
+        // A textarea resize owns its press instead of handing it to RmlUi.
+        input.end_withheld_press = [this] {
+            if (resizing.value != invalid_handle)
+                resizing = {};
+            else
+                context->ProcessMouseButtonUp(0, RmlSDL::GetKeyModifierState(), false);
+        };
 #endif
     } catch (...) {
-        if (initialized) {
-            Rml::StyleSheetSpecification::SetSubstitutionFilter(nullptr);
-            substitution_runtime = nullptr;
-            style_selectors.clear();
-            background_styles.clear();
-            Rml::Shutdown();
-            initialized = false;
-        }
+        shutdown_rml(*this);
         throw;
     }
 }
@@ -529,19 +555,13 @@ UiRmlRuntime::UiRmlRuntime(Engine& engine, SDL_Window* window, std::uint32_t wid
 UiRmlRuntime::~UiRmlRuntime() {
     engine.ui_lays_out_page = false;
     if (engine.dom_input) {
-        engine.dom_input->hit_path = {};
+        engine.dom_input->hit_test = {};
         engine.dom_input->element_at = {};
         engine.dom_input->focus_path = {};
         engine.dom_input->can_activate = {};
         engine.dom_input->end_withheld_press = {};
     }
-    if (initialized) {
-        Rml::StyleSheetSpecification::SetSubstitutionFilter(nullptr);
-        substitution_runtime = nullptr;
-        style_selectors.clear();
-        background_styles.clear();
-        Rml::Shutdown();
-    }
+    shutdown_rml(*this);
 }
 
 void UiRmlRuntime::ensure_projection_size() {
@@ -629,7 +649,7 @@ bool UiRmlRuntime::sync_text_form_metrics() {
 }
 
 void substitute_css(const Rml::String& property, Rml::String& value) {
-    if (!substitution_runtime)
+    if (!active_ui_runtime)
         throw std::runtime_error("CSS variable substitution needs the retained UI runtime.");
     // Substituted values were projected when set: only math, colours, and
     // percentage scale factors over var() remain.
@@ -647,7 +667,7 @@ void substitute_css(const Rml::String& property, Rml::String& value) {
             return value.find(token) != Rml::String::npos;
         }))
         return;
-    value = substitution_runtime->project_substituted_css(std::move(value), property);
+    value = active_ui_runtime->project_substituted_css(std::move(value), property);
 }
 
 UiRmlRuntime* create_ui_rml_runtime(Engine& engine, SDL_Window* window, std::uint32_t width,
@@ -680,9 +700,13 @@ void update_ui_rml_runtime(UiRmlRuntime& runtime, std::uint32_t width, std::uint
     double checkpoint = cpu.now();
     if (cpu.enabled)
         ++cpu.sample.updates;
+#if BBLITE_HAS_DOM_INPUT
+    // Include the last animation tick: the update can settle a moving hit target.
+    const bool animated = !defer_scroll_dispatch && runtime.context->HasVisibleActiveAnimations();
+#endif
     runtime.sync_native_focus();
     runtime.dispatch_ended_transitions();
-    UiProjectionScope projection_scope(runtime.projecting);
+    UiFlagScope projection_scope(runtime.projecting);
     const PixelViewport page = page_canvas(runtime.engine.ui_page_viewport, width, height).rect;
     const auto page_width = static_cast<std::uint32_t>(page.width);
     const auto page_height = static_cast<std::uint32_t>(page.height);
@@ -802,15 +826,6 @@ void update_ui_rml_runtime(UiRmlRuntime& runtime, std::uint32_t width, std::uint
         if (!localized_roots.empty())
             dirty_handles = &localized_roots;
     }
-    std::vector<Rml::Element*> dirty_rml_roots;
-    if (dirty_handles) {
-        dirty_rml_roots.reserve(dirty_handles->size());
-        for (const UiElementHandle h : *dirty_handles) {
-            if (h.value < runtime.projected_elements.size() &&
-                runtime.projected_elements[h.value].element)
-                dirty_rml_roots.push_back(runtime.projected_elements[h.value].element);
-        }
-    }
     const bool pure_text_localized = text_only && localized_tree_sync;
     bool generated_changed = false;
     if (!pure_text_localized &&
@@ -828,10 +843,20 @@ void update_ui_rml_runtime(UiRmlRuntime& runtime, std::uint32_t width, std::uint
     }
     const bool ui_dirty = tree_changed || media_changed || viewport_changed || root_font_changed ||
                           focus_changed || hover_changed || containers_changed || generated_changed;
+    std::vector<Rml::Element*> dirty_rml_roots;
     bool post_decorations_changed = false;
     if (ui_dirty && !pure_text_localized) {
         if (runtime.sync_text_wrappers(dirty_handles))
             post_decorations_changed = true;
+        // Wrapping can replace the projected element of a text node.
+        if (dirty_handles) {
+            dirty_rml_roots.reserve(dirty_handles->size());
+            for (const UiElementHandle h : *dirty_handles) {
+                if (h.value < runtime.projected_elements.size() &&
+                    runtime.projected_elements[h.value].element)
+                    dirty_rml_roots.push_back(runtime.projected_elements[h.value].element);
+            }
+        }
         if (runtime.sync_control_states(dirty_handles ? &dirty_rml_roots : nullptr))
             post_decorations_changed = true;
     }
@@ -842,15 +867,15 @@ void update_ui_rml_runtime(UiRmlRuntime& runtime, std::uint32_t width, std::uint
         runtime.invalidate_gradient_text();
     }
     if (ui_dirty && !pure_text_localized) {
-        if (runtime.sync_svg_current_colors())
+        if (runtime.sync_svg_computed_styles())
             post_decorations_changed = true;
         if (runtime.refresh_gradient_text())
             post_decorations_changed = true;
     }
     const bool background_changed =
-        pure_text_localized ? false
-        : dirty_handles     ? runtime.background_styles.sync_subtrees(dirty_rml_roots)
-                            : runtime.background_styles.sync(*runtime.document, ui_dirty, ui_dirty);
+        dirty_handles && !pure_text_localized
+            ? runtime.background_styles.sync_subtrees(dirty_rml_roots)
+            : runtime.background_styles.sync(*runtime.document, ui_dirty && !pure_text_localized);
     if (post_decorations_changed || background_changed)
         runtime.context->Update();
     const bool canvas_layout_changed = std::exchange(runtime.canvas_layout_changed, false);
@@ -863,7 +888,7 @@ void update_ui_rml_runtime(UiRmlRuntime& runtime, std::uint32_t width, std::uint
         (tree_changed && !text_only && (!inline_only || runtime.inline_touched_intrinsic));
     cpu.split(cpu.sample.decorations, checkpoint);
     if (intrinsic_changed)
-        runtime.update_intrinsic_widths(viewport_changed || root_font_changed);
+        runtime.update_intrinsic_widths();
     cpu.split(cpu.sample.intrinsic, checkpoint);
     // Scrolling needs the settled layout; client rectangles then report the scrolled boxes.
     const bool scrolled = runtime.sync_scroll_requests();
@@ -892,6 +917,15 @@ void update_ui_rml_runtime(UiRmlRuntime& runtime, std::uint32_t width, std::uint
                                   canvas_layout_changed || gradient_changed ||
                                   runtime.last_metrics_changed;
     cpu.split(cpu.sample.outlines, checkpoint);
+#if BBLITE_HAS_DOM_INPUT
+    if (!defer_scroll_dispatch && (runtime.last_update_mutated || layout_changed || animated ||
+                                   runtime.context->HasVisibleActiveAnimations()))
+        refresh_dom_mouse_hover(runtime.engine);
+#endif
+}
+
+const std::vector<std::uint32_t>& ui_rml_connected_indices(const UiRmlRuntime& runtime) {
+    return runtime.connected_indices;
 }
 
 bool ui_rml_last_metrics_changed(const UiRmlRuntime& runtime) {

@@ -132,12 +132,33 @@ int main() try {
             labels[index] = label;
         }
 
+        const std::string editor_style =
+            "display:block;font-family:Consolas;font-weight:800;font-size:17px;"
+            "line-height:17px;padding:0;border:none;";
+        const auto input = add("input", editor_style);
+        ui_set_attribute(engine, input, "type", "text");
+        const auto area = add("textarea", editor_style);
+        ui_set_attribute(engine, area, "rows", "1");
         UiRmlRuntime runtime(engine, window, 640, 480);
         update_ui_rml_runtime(runtime, 640, 480);
         static_cast<void>(record_ui_rml_frame(runtime, 640, 480));
         const auto element = [&](UiElementHandle handle) {
             return runtime.projected_elements.at(handle.value).element;
         };
+        // Short single-line editors use normal spacing without changing the
+        // authored line-height or textarea rows.
+        require(element(input)->GetLineHeight() == 17.f, "computed line height");
+        require(element(input)->GetBox().GetSize().y == 20.f, "short input line height");
+        require(element(area)->GetBox().GetSize().y == 17.f, "textarea row height");
+        ui_set_style_property(engine, input, "font-size", "24px");
+        update_ui_rml_runtime(runtime, 640, 480);
+        require(element(input)->GetBox().GetSize().y == 28.f, "input font change");
+        ui_set_style_property(engine, input, "line-height", "32px");
+        update_ui_rml_runtime(runtime, 640, 480);
+        require(element(input)->GetBox().GetSize().y == 32.f, "tall input line height");
+        ui_set_style_property(engine, input, "height", "12px");
+        update_ui_rml_runtime(runtime, 640, 480);
+        require(element(input)->GetBox().GetSize().y == 12.f, "authored input height");
         // Chromium sizes this select to 180x19: border, a 4px inset, the
         // longest label rounded up, then 16px for the arrow.
         const auto size = element(intrinsic)->GetBox().GetSize(Rml::BoxArea::Border);
@@ -175,9 +196,31 @@ int main() try {
                     return child->GetRelativeOffset(Rml::BoxArea::Border).x;
             throw std::runtime_error("Missing summary text child");
         };
-        require(std::abs(summary_text_x(element(summary)) - 12.72f) < 1e-3f, "summary text inset");
-        require(std::abs(summary_text_x(element(padded_summary)) - 20.72f) < 1e-3f,
-                "padded summary text inset");
+        require(summary_text_x(element(summary)) == 12.703125f, "summary text inset");
+        require(summary_text_x(element(padded_summary)) == 20.703125f, "padded summary text inset");
+        for (const auto& [zoom, inset] :
+             {std::pair{"1.25", 14.6875f}, {"0.875", 11.71875f}, {"1", 12.703125f}}) {
+            ui_set_style_property(engine, details, "zoom", zoom);
+            update_ui_rml_runtime(runtime, 640, 480);
+            require(summary_text_x(element(summary)) == inset, "zoomed summary text inset");
+        }
+        // Editors use the same layout units as other line boxes, without
+        // rounding their computed line-height or the total of multiple rows.
+        ui_remove_style_property(engine, input, "height");
+        ui_set_attribute(engine, area, "rows", "3");
+        for (const auto handle : {input, area}) {
+            ui_set_style_property(engine, handle, "font-size", "11px");
+            ui_set_style_property(engine, handle, "line-height", "1.2");
+        }
+        update_ui_rml_runtime(runtime, 640, 480);
+        require(std::abs(element(input)->GetLineHeight() - 13.2f) < .001f, "computed multiplier");
+        require(element(input)->GetBox().GetSize().y == 13.1875f, "fractional input line");
+        require(element(area)->GetBox().GetSize().y == 39.5625f, "fractional textarea rows");
+        for (const auto handle : {input, area})
+            ui_set_style_property(engine, handle, "line-height", "13.2px");
+        update_ui_rml_runtime(runtime, 640, 480);
+        require(element(input)->GetBox().GetSize().y == 13.203125f, "fractional input length");
+        require(element(area)->GetBox().GetSize().y == 39.609375f, "fractional textarea length");
         const float one_line = element(pre_trailing)->GetBox().GetSize(Rml::BoxArea::Content).y;
         const float two_lines = element(pre_two)->GetBox().GetSize(Rml::BoxArea::Content).y;
         const float three_lines = element(pre_blank)->GetBox().GetSize(Rml::BoxArea::Content).y;
@@ -210,6 +253,83 @@ int main() try {
             require(element(kerned)->GetBox().GetSize(Rml::BoxArea::Border).x == width,
                     "menulist automatic kerning and intrinsic width");
         }
+
+        // The text field's preferred width contributes to an indefinite
+        // grid track even when its authored width is a percentage.
+        const auto host = add(
+            "div",
+            "position:absolute;left:0;top:0;display:grid;grid-template-columns:30px minmax(0,1fr) 25px;gap:7px;");
+        ui_append_child(engine, host, ui_create_element(engine, "span"));
+        const auto field = ui_create_element(engine, "input");
+        ui_set_attribute(engine, field, "type", "text");
+        ui_set_attribute(
+            engine, field, "style",
+            editor_style +
+                "width:100%;min-width:0;box-sizing:border-box;padding:0 2px;letter-spacing:.01em;color:#173225;");
+        ui_append_child(engine, host, field);
+        ui_append_child(engine, host, ui_create_element(engine, "span"));
+        update_ui_rml_runtime(runtime, 640, 480);
+#if defined(_WIN32)
+        require(element(host)->GetBox().GetSize().x == 271.f, "intrinsic text track");
+        ui_set_attribute(engine, field, "size", "7");
+        update_ui_rml_runtime(runtime, 640, 480);
+        require(element(field)->GetBox().GetSize(Rml::BoxArea::Border).x == 81.f, "column count");
+        ui_remove_attribute(engine, field, "size");
+        ui_set_style_property(engine, field, "font-family", "Arial");
+        ui_set_style_property(engine, field, "font-weight", "400");
+        update_ui_rml_runtime(runtime, 640, 480);
+        require(element(field)->GetBox().GetSize(Rml::BoxArea::Border).x == 220.f,
+                "proportional text track");
+#endif
+        ui_set_style_property(engine, field, "font-size", "12px");
+        ui_set_style_property(engine, field, "line-height", "1.1");
+        ui_set_style_property(engine, field, "zoom", "1.3");
+        update_ui_rml_runtime(runtime, 640, 480);
+        require(element(field)->GetBox().GetSize().y == 17.140625f,
+                "zoomed multiplier above font size");
+#if defined(_WIN32)
+        // The same first glyph follows the baseline of every face on the
+        // line. A taller fallback glyph does not resize the field.
+        ui_set_style_property(engine, field, "font-family",
+                              "Consolas, Microsoft YaHei UI, Malgun Gothic");
+        ui_set_style_property(engine, field, "font-weight", "800");
+        ui_set_style_property(engine, field, "font-size", "17px");
+        ui_set_style_property(engine, field, "line-height", "normal");
+        ui_set_style_property(engine, field, "zoom", "1");
+        const auto first_ink = [&](const char* text) {
+            ui_set_form_value(engine, field, text);
+            update_ui_rml_runtime(runtime, 640, 480);
+            const auto& paint = record_ui_rml_frame(runtime, 640, 480);
+            float top = 480.f;
+            for (const auto& draw : paint.draws) {
+                if (!draw.texture_id)
+                    continue;
+                for (std::uint32_t i = 0; i < draw.index_count; ++i) {
+                    const auto& v = paint.vertices.at(paint.indices.at(draw.first_index + i));
+                    if (v.red == 0x17 && v.green == 0x32 && v.blue == 0x25 && v.x < 40.f)
+                        top = std::min(top, v.y);
+                }
+            }
+            require(top < 480.f && element(field)->GetBox().GetSize().y == 20.f,
+                    "mixed glyph field");
+            return top;
+        };
+        const float initial = first_ink("Hp a");
+        require(first_ink("Hp 夏") == initial + 1.f && first_ink("Hp 한") == initial + 2.f &&
+                    first_ink("Hp a") == initial,
+                "fallback baseline and restoration");
+#endif
+        ui_set_form_value(engine, field, "Text");
+        ui_focus(engine, field, true);
+        ui_select_text(engine, field);
+        update_ui_rml_runtime(runtime, 640, 480);
+        const auto& selection = record_ui_rml_frame(runtime, 640, 480);
+        require(std::ranges::any_of(selection.vertices,
+                                    [](const auto& vertex) {
+                                        return vertex.red == 51 && vertex.green == 103 &&
+                                               vertex.blue == 209 && vertex.alpha == 255;
+                                    }),
+                "text selection background");
     }
     SDL_DestroyWindow(window);
     SDL_Quit();

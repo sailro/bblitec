@@ -1,4 +1,4 @@
-import { readFile } from "node:fs/promises";
+import { readModelFile } from "./asset-source.js";
 import type { AssetDecoders } from "./asset-decoders.js";
 import { compressedTextureFormat } from "./compressed-texture-format.js";
 import { packageKtx1 } from "./compressed-texture-package.js";
@@ -94,6 +94,7 @@ async function readResource(
     uri: string,
     source: string,
     baseDirectory: string,
+    inputs?: Set<string>,
 ): Promise<{ bytes: Uint8Array; contentType?: string }> {
     const inline = dataUri(uri);
     if (inline) return inline;
@@ -106,7 +107,7 @@ async function readResource(
         return downloadCachedResource(new URL(uri, source).href);
     }
     return {
-        bytes: new Uint8Array(await readFile(resolve(baseDirectory, uri))),
+        bytes: await readModelFile(resolve(baseDirectory, uri), inputs),
     };
 }
 
@@ -480,9 +481,15 @@ export async function packageGltf(
     sourceTextureReads = false,
     meshWalks: readonly (CompiledMeshWalk | undefined)[] = [],
     decoders: AssetDecoders = {},
+    inputs?: Set<string>,
 ): Promise<Uint8Array> {
     const remote = /^https?:\/\//i.test(source);
-    const rootResource = await readResource(source, source, baseDirectory);
+    const rootResource = await readResource(
+        source,
+        source,
+        baseDirectory,
+        inputs,
+    );
     const parsedGlb = glbChunks(rootResource.bytes);
     const document =
         parsedGlb?.document ??
@@ -623,7 +630,12 @@ export async function packageGltf(
             continue;
         }
         const uri = stringValue(buffer.uri, "buffer URI");
-        const resource = await readResource(uri, source, resourceDirectory);
+        const resource = await readResource(
+            uri,
+            source,
+            resourceDirectory,
+            inputs,
+        );
         placements.push({
             kind: "binary",
             offset: append(resource.bytes),
@@ -712,7 +724,12 @@ export async function packageGltf(
         let bytes: Uint8Array;
         let mimeType: string;
         if (uri !== undefined) {
-            const resource = await readResource(uri, source, resourceDirectory);
+            const resource = await readResource(
+                uri,
+                source,
+                resourceDirectory,
+                inputs,
+            );
             bytes = resource.bytes;
             mimeType = imageMimeType(uri, resource.contentType);
         } else {

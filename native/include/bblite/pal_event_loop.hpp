@@ -207,6 +207,14 @@ public:
         if (fixed_clock_ == FixedClock::held)
             fixed_clock_ = FixedClock::stepping;
     }
+    /** A capture Window reads performance.now() at the engine epoch during setup.
+     * Timers and RAF still run on wall time until the engine selects its clock. */
+    void await_engine_clock() {
+        require_owner();
+        if (!fixed_frame_delta_)
+            fixed_clock_ = FixedClock::awaiting_engine;
+    }
+    bool awaiting_engine_clock() const { return fixed_clock_ == FixedClock::awaiting_engine; }
     /** The fixed clock's time; none while the realm runs on the wall clock. */
     std::optional<double> fixed_animation_time() const {
         return fixed_frame_delta_ ? std::optional<double>(fixed_frame_time_) : std::nullopt;
@@ -411,6 +419,11 @@ public:
         std::lock_guard lock(inbox_->mutex_);
         inbox_->animation_requested_ = true;
         return id;
+    }
+    /** A layout read can precede the callbacks or occur inside the last one. */
+    bool awaiting_rendering_update() const {
+        require_owner();
+        return !animation_callbacks_.empty() || inbox_->animation_active_serial_ != 0;
     }
     void cancel_animation_frame(AnimationFrameId id) {
         require_owner();
@@ -766,7 +779,7 @@ private:
         for (auto& check : checks)
             invoke(std::move(check));
     }
-    void fire_timer(TimerId id) {
+    void fire_timer(TimerId id, Clock::time_point due = {}) {
         const auto found = timers_.find(id);
         if (found == timers_.end())
             return;
@@ -786,6 +799,7 @@ private:
             unsigned value;
             ~Reset() { target = value; }
         } reset{timer_nesting_, previous_nesting};
+        const auto started = timer.repeat && !timer.frame_due ? Clock::now() : Clock::time_point{};
         invoke(timer.callback);
         if (timer.repeat && timers_.contains(id)) {
             auto& next = timers_.at(id);
@@ -794,8 +808,14 @@ private:
             ++next.nesting;
             if (next.frame_due)
                 *next.frame_due += std::chrono::duration<double, std::milli>(next.delay).count();
-            else
-                deadlines_.push(Deadline{Clock::now() + next.delay, id});
+            else {
+                // Keep the interval's phase. Missed ticks before this invocation
+                // coalesce; time spent in the callback counts toward the next tick.
+                const auto late = next.delay > Clock::duration::zero()
+                                      ? (started - due) % next.delay
+                                      : Clock::duration::zero();
+                deadlines_.push(Deadline{started + next.delay - late, id});
+            }
         }
     }
     /** The oldest pending ordered completion, once its event has arrived; the next one that has
@@ -832,7 +852,7 @@ private:
             if (next.due > now)
                 break;
             deadlines_.pop();
-            post([this, id = next.id] { fire_timer(id); });
+            post([this, next] { fire_timer(next.id, next.due); });
         }
     }
     void fire_animation_frame() {
@@ -970,10 +990,11 @@ private:
     double fixed_frame_time_ = 0;
     std::uint64_t fixed_frame_index_ = 0;
     /**
-     * A fixed clock is held at zero until released, keeps its first
-     * animation frame at zero, then steps once per animation frame.
+     * Before the engine selects a delta, awaiting_engine only identifies the
+     * realm whose performance clock can use the capture epoch. Once selected,
+     * the clock stays at zero while held or through its first frame, then steps.
      */
-    enum class FixedClock { held, first_frame, stepping };
+    enum class FixedClock { awaiting_engine, held, first_frame, stepping };
     FixedClock fixed_clock_ = FixedClock::first_frame;
     Task rendering_update_;
     std::deque<Task> microtasks_;

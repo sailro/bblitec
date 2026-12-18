@@ -39,6 +39,9 @@ enum class CloneStorageTag : std::uint8_t {
     date,
     view,
     blob,
+    bigint,
+    array_with_properties,
+    file,
 };
 
 class CloneStorageOutput {
@@ -144,8 +147,14 @@ private:
                     out.tag(CloneStorageTag::string);
                     out.text(value);
                 } else if constexpr (std::is_same_v<Node, CloneArray>) {
-                    out.tag(CloneStorageTag::array);
+                    out.tag(value.properties ? CloneStorageTag::array_with_properties
+                                             : CloneStorageTag::array);
                     out.ids(value.elements);
+                    if (value.properties)
+                        out.u32(*value.properties);
+                } else if constexpr (std::is_same_v<Node, CloneBigInt>) {
+                    out.tag(CloneStorageTag::bigint);
+                    out.text(value.decimal);
                 } else if constexpr (std::is_same_v<Node, CloneObject>) {
                     out.tag(CloneStorageTag::object);
                     out.size(value.properties.size());
@@ -173,7 +182,9 @@ private:
                     out.tag(CloneStorageTag::date);
                     out.number(value.time);
                 } else if constexpr (std::is_same_v<Node, CloneBlob>) {
-                    out.tag(CloneStorageTag::blob);
+                    out.tag(value.name ? CloneStorageTag::file : CloneStorageTag::blob);
+                    if (value.name)
+                        out.text(*value.name);
                     out.text(value.type);
                     out.size(value.bytes.size());
                     out.bytes(value.bytes.data(), value.bytes.size());
@@ -201,7 +212,8 @@ private:
     message.root = in.u32();
     message.nodes.resize(in.count(1));
     for (auto& node : message.nodes) {
-        switch (in.tag()) {
+        const auto tag = in.tag();
+        switch (tag) {
         case CloneStorageTag::undefined:
             node = CloneUndefined{};
             break;
@@ -219,6 +231,12 @@ private:
             break;
         case CloneStorageTag::array:
             node = CloneArray{in.ids()};
+            break;
+        case CloneStorageTag::array_with_properties:
+            node = CloneArray{in.ids(), in.u32()};
+            break;
+        case CloneStorageTag::bigint:
+            node = CloneBigInt{in.text()};
             break;
         case CloneStorageTag::object: {
             CloneObject object;
@@ -251,8 +269,11 @@ private:
         case CloneStorageTag::date:
             node = CloneDate{in.number()};
             break;
+        case CloneStorageTag::file:
         case CloneStorageTag::blob: {
             CloneBlob blob;
+            if (tag == CloneStorageTag::file)
+                blob.name = in.text();
             blob.type = in.text();
             const auto stored = in.bytes(in.count(1));
             blob.bytes.assign(stored.begin(), stored.end());

@@ -155,15 +155,15 @@ export function parseUiSelectorSequence(
                     if (!parameter) return undefined;
                     rest = parameter.rest;
                     const body = parameter.body.trim();
-                    const quoted =
-                        /^"([^"\\]+)"$/.exec(body)?.[1] ??
-                        /^'([^'\\]+)'$/.exec(body)?.[1] ??
-                        (/^[A-Za-z0-9-]+$/.test(body) ? body : undefined);
-                    if (!quoted) return undefined;
+                    // Stylesheets serialize the range without quotes. Only a
+                    // single basic language range can be written that way.
+                    const range = /^(["'])(.*)\1$/.exec(body)?.[2] ?? body;
+                    if (!/^[A-Za-z]+(?:-[A-Za-z0-9]+)*$/.test(range))
+                        return undefined;
                     tests.push({
                         kind: "lang",
                         name: "",
-                        value: quoted.toLowerCase(),
+                        value: range.toLowerCase(),
                     });
                 } else if (isUiSelectorList(name) || isUiNthSelector(name)) {
                     const parameter = uiSelectorFunction(rest);

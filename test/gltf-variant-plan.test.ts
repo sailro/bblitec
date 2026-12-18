@@ -13,6 +13,8 @@ import { withMeshPlan } from "./gltf-mesh-fixture.js";
 import { LoweringContext } from "../src/lowering/context.js";
 import {
     materialSubjects,
+    gltfMaterialCount,
+    gltfRenderableFeatures,
     gltfRenderables,
 } from "../src/pinned-material-arms.js";
 import {
@@ -223,12 +225,17 @@ for (const [name, context] of [
     });
 
 test("variant slots retain separate base identity and every source-built mapping", async () => {
-    const plan = await gltfVariantPlan(await document());
+    const packed = await document();
+    await packageVariantPlan(packed);
+    const original = JSON.stringify(packed);
+    const plan = await gltfVariantPlan(packed);
+    assert.equal(await gltfMaterialCount(packed), 7);
+    assert.equal((await gltfRenderableFeatures(packed)).length, 5);
     assert.equal(plan.baseCount, 3);
     assert.deepEqual(plan.materials, [1, 2, 3, 0]);
     assert.deepEqual(plan.selections.A, [4, 1, 2, 4, 1]);
     assert.deepEqual(plan.selections.B, [0, 6, 2, 0, 6]);
-    const subjects = await materialSubjects(await document());
+    const subjects = await materialSubjects(packed);
     assert.deepEqual(
         subjects.map((subject) => subject.index),
         Array.from({ length: 7 }, (_, index) => index),
@@ -246,12 +253,13 @@ test("variant slots retain separate base identity and every source-built mapping
         ],
     );
     for (const name of ["A", "B"]) {
-        const renderables = await gltfRenderables(await document(), name);
+        const renderables = await gltfRenderables(packed, name);
         assert.deepEqual(
             renderables.map((renderable) => renderable.material),
             plan.selections[name],
         );
     }
+    assert.equal(JSON.stringify(packed), original);
 });
 
 test("variant planning refuses invalid resources and metadata collisions", async () => {

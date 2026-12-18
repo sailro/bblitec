@@ -1,19 +1,46 @@
 import assert from "node:assert/strict";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
+import { PNG } from "pngjs";
+import { hostPageCompileOptions, readHostPage } from "../src/host-page.js";
+import { reachedImageCodecs } from "../src/image-codecs.js";
 import { compileIrSource, IrRefusals } from "../src/ir/compile.js";
+import { eventRecordCpp } from "../src/ir/event-records.js";
 import { RefusalInventory } from "../src/ir/inventory.js";
 import { IrRefusal } from "../src/ir/refusal.js";
 import {
     buildIrNative,
+    HEADLESS_REALM_FLAGS,
+    headlessRealmHost,
+    irRuntimeMacroFlags,
+    nativeFixtureVcpkgRoot,
     OBSERVE_CONSOLE_FLAGS,
     optionalNativeFixtureTools,
+    runFixtureExecutable,
     runGeneratedProgram,
+    runNativeFixtureCompiler,
+    runRmlUiFixture,
 } from "./native-fixture.js";
+import { emitUpstreamGenerated } from "../src/upstream-lower.js";
 import { engineProgram } from "./ir-fixture.js";
 
 const native = optionalNativeFixtureTools(false);
+
+function runWindowUi(
+    t: TestContext,
+    name: string,
+    cpp: string,
+    macros: Readonly<Record<string, 0 | 1>> = {},
+): void {
+    const dir = resolve("artifacts", name);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(
+        join(dir, "program.hpp"),
+        cpp + headlessRealmHost({ timeoutMs: 2000 }),
+    );
+    runRmlUiFixture(t, name, { macros: { BBLITE_WORKERS: 1, ...macros } });
+}
 
 // The browser host's operations through the IR pipeline, spelled by their
 // owners.
@@ -84,6 +111,814 @@ test("creates, appends, writes attributes and class lists through the UI operati
         assert.match(cpp, pattern);
     assert.ok(manifest.features.includes("ui:rml"));
     assert.match(cpp, /#include <bblite\/pal_ui\.hpp>/);
+});
+
+test("Blob.arrayBuffer reads binary data instead of manufacturing an empty buffer", (t) => {
+    const { cpp, manifest } = compileIrSource(
+        `const bytes = new Uint8Array([0, 128, 255]);
+const blob = new Blob([bytes]);
+const output = document.createElement("div");
+blob.arrayBuffer().then(buffer => { output.textContent = String(new Uint8Array(buffer)[2]); });`,
+        { fileName: "binary-blob.ts" },
+    );
+    assert.match(cpp, /bbl::ir::blob_array_buffer\(/);
+    assert.ok(manifest.features.includes("browser:file"));
+    buildIrNative(t, "ir-browser-native/binary-blob", cpp, manifest.features, {
+        flags: HEADLESS_REALM_FLAGS,
+    });
+});
+
+test("toDataURL encodes a retained canvas and reaches image codecs only on demand", (t) => {
+    const source = `const canvas = document.createElement("canvas");
+canvas.width = 3;
+canvas.height = 2;
+canvas.getContext("2d")!.fillRect(0, 0, 3, 2);`;
+    const draw = compileIrSource(source, { fileName: "draw.ts" });
+    assert.ok(!draw.manifest.features.includes("image:canvas-encode"));
+    const { cpp, manifest } = compileIrSource(
+        `${source}
+console.log(canvas.toDataURL(), canvas.toDataURL("image/jpeg", 0.75));`,
+        { fileName: "encode.ts" },
+    );
+    assert.ok(manifest.features.includes("image:canvas-encode"));
+    assert.equal(cpp.match(/bbl::ui_canvas_to_data_url\(/g)?.length, 2);
+    buildIrNative(t, "ir-browser-native/canvas-url", cpp, manifest.features, {
+        flags: HEADLESS_REALM_FLAGS,
+    });
+});
+
+test("canvas capture retains track identity, clone lifetimes and recorder exceptions without audio", (t) => {
+    const { cpp, manifest } = compileIrSource(
+        `const canvas = document.createElement("canvas");
+const stream = canvas.captureStream(0);
+const first = stream.getTracks();
+const track = first[0]!;
+if (!stream.active || first.length !== 1 || track.kind !== "video" || !track.enabled ||
+    track.readyState !== "live" || stream.getAudioTracks().length) throw new Error("initial");
+if (first === stream.getTracks() || track !== stream.getVideoTracks()[0]) throw new Error("identity");
+stream.addTrack(track);
+if (stream.getTracks().length !== 1 || stream.getTrackById(track.id) !== track ||
+    stream.getTrackById("missing") !== null) throw new Error("lookup");
+
+track.enabled = false;
+const copy = new MediaStream(stream);
+const pair = new MediaStream([track, track]);
+const clone = stream.clone();
+const other = clone.getTracks()[0]!;
+if (other === track || other.enabled || other.id === track.id || clone.id === stream.id ||
+    copy.getTracks()[0] !== track || pair.getTracks().length !== 1) throw new Error("copies");
+track.enabled = true;
+if (other.enabled || !track.enabled) throw new Error("independent");
+pair.removeTrack(track);
+if (pair.active || pair.getTracks().length !== 0 || !stream.active) throw new Error("remove");
+track.stop();
+if (stream.active || copy.active || !clone.active || stream.getTracks()[0]!.readyState !== "ended")
+    throw new Error("stop");
+const fork = track.clone();
+if (fork.readyState !== "live" || !fork.label || fork.label !== track.label) throw new Error("source");
+fork.stop();
+other.stop();
+if (track.clone().readyState !== "ended") throw new Error("released source");
+
+let failures = "";
+for (const rate of [-1, NaN, Infinity]) {
+    try { canvas.captureStream(rate); } catch (e) { failures += (e as Error).name + " "; }
+}
+let order = "";
+try {
+    new MediaRecorder(stream, {
+        get videoBitsPerSecond() { order += "V"; return 3000; },
+        get audioBitsPerSecond() { order += "A"; return 1200; },
+        get mimeType() { order += "M"; return "video/x-unsupported"; },
+    });
+} catch (e) { failures += (e as Error).name + " "; }
+try { new MediaRecorder(stream); } catch (e) { failures += (e as Error).name; }
+if (order !== "AMV" || failures !== "NotSupportedError TypeError TypeError NotSupportedError NotSupportedError")
+    throw new Error(order + failures);
+globalThis.close();`,
+        { fileName: "capture.ts" },
+    );
+    assert.ok(manifest.features.includes("platform:media-stream"));
+    assert.ok(
+        !manifest.features.some((feature) => feature.startsWith("audio:")),
+    );
+    runWindowUi(t, "ui-media-stream", cpp);
+});
+
+test("media support queries need neither a Window nor an encoder", (t) => {
+    const { cpp, manifest } = compileIrSource(
+        `function unused() { return new MediaStream(); }
+console.log(MediaRecorder.isTypeSupported("video/mp4"));`,
+        { fileName: "media-support.ts" },
+    );
+    assert.deepEqual(manifest.features, ["core", "platform:media-stream"]);
+    assert.doesNotMatch(cpp, /run_window_application|ir_media_stream.hpp/);
+    if (!native) return t.skip("Native compiler unavailable.");
+    runGeneratedProgram(native, "ir-browser/media-support", cpp, {
+        flags: OBSERVE_CONSOLE_FLAGS,
+        expectedOutput: "false\n",
+    });
+});
+
+test("a standalone MediaStream starts inactive without an audio graph", (t) => {
+    const { cpp, manifest } = compileIrSource(
+        `const empty = new MediaStream();
+console.log(empty.active, empty.getTracks().length);
+globalThis.close();`,
+        { fileName: "empty-stream.ts" },
+    );
+    assert.ok(manifest.features.includes("platform:media-stream"));
+    assert.ok(!manifest.features.includes("audio:engine"));
+    if (!native) return t.skip("Native compiler unavailable.");
+    runGeneratedProgram(
+        native,
+        "ir-browser/empty-stream",
+        cpp + headlessRealmHost({ timeoutMs: 2000 }),
+        {
+            flags: ["/DBBLITE_WORKERS=1", ...OBSERVE_CONSOLE_FLAGS],
+            expectedOutput: "false 0\n",
+            timeoutMs: 5000,
+        },
+    );
+});
+
+test("cloneNode copies the authored node and insertAdjacentElement places the detached clone", (t) => {
+    const { cpp, manifest } = compileIrSource(
+        `const row = document.createElement("div");
+row.appendChild(document.createElement("span"));
+const shallow = row.cloneNode() as Element;
+const deep = row.cloneNode(true) as Element;
+console.log(row.insertAdjacentElement("afterend", shallow) === null);
+document.body.appendChild(row);
+row.insertAdjacentElement("afterend", deep);`,
+        { fileName: "copy.ts" },
+    );
+    assert.match(cpp, /ui_clone_node\([^;]+, false\)/);
+    assert.match(cpp, /ui_clone_node\([^;]+, true\)/);
+    assert.match(cpp, /nullable_engine\(bbl::ui_insert_adjacent_element\(/);
+    buildIrNative(t, "ir-browser-native/copy", cpp, manifest.features, {
+        flags: HEADLESS_REALM_FLAGS,
+    });
+    runRmlUiFixture(t, "ui-clone-node");
+});
+
+test("SVG fragments retain child nodes and package every image alternative", (t) => {
+    const dir = resolve("artifacts/ui-svg-image");
+    mkdirSync(join(dir, "assets"), { recursive: true });
+    for (const [name, color] of [
+        ["red", 0xff0000ff],
+        ["green", 0x00ff00ff],
+        ["sand", 0xdfbe61ff],
+        ["leaf", 0x00ff00ff],
+    ] as const) {
+        const image = new PNG({ width: 2, height: 2 });
+        for (let i = 0; i < 4; i++) image.data.writeUInt32BE(color, i * 4);
+        writeFileSync(
+            join(dir, "assets", name + ".png"),
+            PNG.sync.write(image),
+        );
+    }
+    const stripes = new PNG({ width: 64, height: 64 });
+    for (let y = 0; y < stripes.height; y++)
+        for (let x = 0; x < stripes.width; x++)
+            stripes.data.writeUInt32BE(
+                Math.floor(x / 4) % 2 ? 0x00ff00ff : 0xff0000ff,
+                4 * (y * stripes.width + x),
+            );
+    writeFileSync(join(dir, "assets", "stripes.png"), PNG.sync.write(stripes));
+    const { cpp, manifest } = compileIrSource(
+        `const host = document.createElement('div');
+host.style.cssText='position:absolute;left:0;top:0;width:40px;height:40px';
+host.innerHTML='<svg viewBox="0 0 40 40" width="40" height="40">' +
+    '<image href="assets/red.png" x="10" y="5" width="20" height="10" preserveAspectRatio="none"/>' +
+    '<image href="assets/green.png" x="10" y="20" width="20" height="10"/>' +
+    '<rect x="0" y="32" width="5" height="5" fill="#0000ff"/></svg>';
+document.body.appendChild(host);
+const retained = document.createElement("div");
+retained.style.cssText="position:absolute;left:100px;top:0;width:40px;height:40px";
+const icon: Element = document.createElementNS("http://www.w3.org/2000/svg","svg");
+icon.setAttribute("viewBox", "0 0 40 40");
+icon.setAttribute("width", "40");
+icon.setAttribute("height", "40");
+icon.setAttribute("stroke", "#0000ff");
+icon.setAttribute("stroke-width", "4");
+const source = performance.now() < 0 ? "assets/sand.png" : "assets/leaf.png";
+icon.innerHTML = \`<image href="\${source}" x="10" y="5" width="20" height="10" preserveAspectRatio="none"/>\` +
+    '<line x1="0" y1="34" x2="40" y2="34"/>';
+retained.appendChild(icon);
+document.body.appendChild(retained);
+if (icon.childNodes.length !== 2 || (icon.lastChild as Element).getAttribute("y2") !== "34") throw new Error("children");
+const list = document.createElement("div");
+list.innerHTML = "before<span>inside</span>";
+if (list.childNodes.length !== 2 || list.children.length !== 1 ||
+    list.childNodes[1] !== list.children[0]) throw new Error("markup collections");
+const other = document.createElement("div");
+other.innerHTML = "before<span>inside</span>";
+const choice = performance.now() < 0 ? "children" : "childNodes";
+if (other[choice].length !== 2) throw new Error("computed collection");
+list.textContent = "prefix";
+if (list.childNodes.length !== 1 || list.children.length !== 0) throw new Error("text node");
+const tail = document.createElement("span");
+list.appendChild(tail);
+const keys: ("children" | "childNodes")[] = ["children", "childNodes"];
+for (let i = 0; i < keys.length; i++) {
+    const snapshot = list[keys[i]];
+    if (snapshot.length !== i + 1 || snapshot[i] !== tail) throw new Error("child collections");
+}
+const style = document.createElement("style");
+style.textContent = ".filtered image { filter: drop-shadow(10px 0 #0000ff) drop-shadow(0 10px #00ff00); }" +
+    ".outside { filter: drop-shadow(6px 0 #00ff00); }";
+document.head.appendChild(style);
+const filtered = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+filtered.setAttribute("class", "filtered");
+filtered.setAttribute("style", "position:absolute;left:160px;top:0;width:32px;height:32px");
+filtered.setAttribute("viewBox", "0 0 32 32");
+filtered.innerHTML = '<image id="effect-source" href="assets/red.png" x="10" y="10" width="6" height="6"/>' +
+    '<rect x="10" y="26" width="6" height="5" fill="#ff0000"/>' +
+    '<rect x="13" y="21" width="3" height="3" fill="#ff0000"/>' +
+    '<rect class="outside" x="-5" y="2" width="4" height="4" fill="#ff0000"/>';
+document.body.appendChild(filtered);
+globalThis.close();`,
+        { fileName: join(dir, "entry.ts") },
+    );
+    assert.ok(manifest.features.includes("ui:svg-image"));
+    assert.deepEqual(manifest.assets.map((asset) => asset.output).sort(), [
+        "assets/green.png",
+        "assets/leaf.png",
+        "assets/red.png",
+        "assets/sand.png",
+    ]);
+    assert.match(cpp, /ui_set_inner_html\(/);
+    const macros = {
+        BBLITE_WORKERS: 1,
+        BBLITE_HAS_DOM_INPUT: 1,
+        BBLITE_OFFSCREEN_SURFACES: 1,
+        BBLITE_UI_INLINE_SVG: 1,
+        BBLITE_UI_SVG_IMAGES: 1,
+    } as const;
+    runWindowUi(t, "ui-svg-image", cpp, macros);
+    runRmlUiFixture(t, "ui-svg-image", { macros, imageDecoder: true });
+});
+
+test("CSS math resolves after variable substitution and follows viewport changes", (t) => {
+    const { cpp } = compileIrSource(
+        `const sheet = document.createElement("style");
+    sheet.textContent = \`
+        body { --scale: 1.25; --vw: calc(1vw / var(--scale)); --unit: 1vh; }
+        .bar { height: 4px; width: calc(var(--n) * 10px); }
+        .viewport { height: calc(20 * var(--unit)); width: min(300px, calc(50 * var(--vw))); margin: calc(10 * var(--vw)); }
+        .inset { width: 20px; height: 10px; padding: var(--gap); }
+        .night { width: 4px; height: 4px; opacity: calc(1 - var(--night) * 0.5); color: rgba(10, 20, 30, calc(var(--night) * 0.5)); }
+        .key { width: 4px; height: 4px; opacity: 0; transition: opacity 100ms linear; transition-delay: calc(var(--i, 0) * 18ms); }
+        .key.on { opacity: 1; }
+        .pull { --pad: 6px; height: 4px; margin-left: calc(var(--pad) * 2); margin-right: calc(0px - var(--pad)); padding-right: calc(10px + var(--pad)); padding-left: calc(2px - var(--pad)); }
+    \`;
+    document.head.appendChild(sheet);
+    const make = (id: string): HTMLDivElement => {
+        const element = document.createElement("div");
+        element.id = id;
+        element.className = id;
+        document.body.appendChild(element);
+        return element;
+    };
+    const bar = make("bar");
+    bar.style.setProperty("--n", "3");
+    make("viewport");
+    make("inset").style.setProperty("--gap", "7px");
+    const night = make("night");
+    night.style.setProperty("--night", "0.6");
+    const key = make("key");
+    key.style.setProperty("--i", String(2));
+    make("pull");
+    globalThis.close();`,
+        { fileName: "variables.ts" },
+    );
+    runWindowUi(t, "ui-variable-math", cpp);
+});
+
+test("math over var() with unresolvable units refuses at generation", () => {
+    const prefix = `const panel = document.createElement("div");`;
+    for (const [declaration, unit] of [
+        ["width: calc(var(--x) * 2em)", /'em'/],
+        [
+            "letter-spacing: calc(100% - var(--x))",
+            /a percentage outside a layout length/,
+        ],
+        ["--size: min(4ch, var(--x))", /'ch'/],
+    ] as const)
+        assert.throws(
+            () =>
+                compileIrSource(
+                    `${prefix}panel.style.cssText = ${JSON.stringify(declaration)};`,
+                    { fileName: "variables.ts" },
+                ),
+            unit,
+        );
+    assert.doesNotThrow(() =>
+        compileIrSource(
+            `${prefix}panel.style.cssText = "width: calc(94 * var(--dvh)); height: calc(var(--b2b) * 1dvh); max-width: calc(100% - var(--x)); transform-origin: calc(100% - var(--x)) 0";`,
+            { fileName: "variables.ts" },
+        ),
+    );
+});
+
+test("retained markup preserves query identity, listener isolation and operand grouping", (t) => {
+    const { cpp } = compileIrSource(
+        `function choices(id: string, reverse: boolean) {
+    const panel = document.createElement("div");
+    panel.id = id;
+    panel.innerHTML = reverse
+        ? '<button class="choice go">Go</button><button class="choice cancel">Cancel</button>'
+        : '<button class="choice cancel">Cancel</button><button class="choice go">Go</button>';
+    document.body.appendChild(panel);
+    const all = panel.querySelectorAll(".choice");
+    const go = panel.querySelector(".go") as HTMLElement;
+    const cancel = panel.querySelector(".cancel") as HTMLElement;
+    if (all.length !== 2 || go !== all[reverse ? 0 : 1] || go !== panel.querySelector(".go"))
+        throw new Error("markup order or identity");
+    go.className = "choice cancel";
+    cancel.className = "choice go";
+    if (panel.querySelector(".go") !== cancel || panel.querySelectorAll(".go").length !== 1)
+        throw new Error("stale markup class query");
+}
+choices("forward", false);
+choices("reverse", true);
+function sums(a: number, b: number) {
+    const box = document.createElement("div");
+    box.id = "sums";
+    box.style.cssText = "width:" + (a + b) + "px;height:" + (a + b + 1) + "px";
+    box.innerHTML = "<span>" + (a + b) + ":" + a + b + \`:\${a++ + b}:\${a}</span>\`;
+    document.body.appendChild(box);
+}
+sums(12, 3);
+globalThis.close();`,
+        { fileName: "choices.ts" },
+    );
+    assert.match(cpp, /ui_query_markup_first\(/);
+    assert.match(cpp, /ui_query_markup_all\(/);
+    runWindowUi(t, "ui-markup-values", cpp);
+});
+
+test("a static markup query refuses a root with two innerHTML assignments", () => {
+    assert.throws(
+        () =>
+            compileIrSource(
+                `const panel = document.createElement("div");
+panel.innerHTML = '<span class="old"></span>';
+panel.innerHTML = '<span class="new"></span>';
+panel.querySelector(".old");`,
+                { fileName: "replaced.ts" },
+            ),
+        (error: unknown) =>
+            error instanceof IrRefusal &&
+            error.message.endsWith(
+                "Retained UI markup queries require innerHTML owned directly by the queried root.",
+            ),
+    );
+});
+
+test("a standalone document keeps identity and exposes later title changes without DOM input", (t) => {
+    const { cpp, manifest } = compileIrSource(
+        `const page = document;
+document.title = "Updated";
+console.log(page === document, page.title);`,
+        { fileName: "document-value.ts" },
+    );
+    assert.ok(!manifest.features.includes("ui:rml"));
+    assert.ok(!manifest.features.includes("input:dom"));
+    return t.test("runs natively", { skip: !native }, () => {
+        runGeneratedProgram(native!, "ir-browser/document-value", cpp, {
+            expectedOutput: "true Updated\n",
+            flags: OBSERVE_CONSOLE_FLAGS,
+        });
+    });
+});
+
+test("a forwarded Window listener reaches a realm independently of earlier uses", () => {
+    const hook = "(window as Window & {sample?: number}).sample = 5;";
+    const listener = `function attach(options: { target: EventTarget }) {
+    options.target.addEventListener("resize", () => {});
+}
+attach({ target: window });`;
+    assert.throws(
+        () =>
+            compileIrSource(
+                "function wrong(t: Window) { return t.screen; } wrong(window);",
+                { fileName: "forwarded-window-property.ts" },
+            ),
+        /library property read on a forwarded Window/,
+    );
+    for (const prefix of ["", hook]) {
+        for (const body of [
+            listener,
+            listener + hook,
+            listener.replace(
+                "EventTarget",
+                "Pick<EventTarget, 'addEventListener'>",
+            ),
+        ]) {
+            const { cpp, manifest } = compileIrSource(prefix + body, {
+                fileName: "forwarded-target.ts",
+            });
+            assert.ok(manifest.features.includes("input:dom"));
+            assert.ok(manifest.features.includes("platform:window"));
+            assert.match(cpp, /bbl::ir::window_object\(\)/);
+        }
+        for (const value of [
+            "Object.keys(window);",
+            "function take(value: object) { return value; } take(window);",
+        ])
+            assert.throws(
+                () =>
+                    compileIrSource(prefix + value, {
+                        fileName: "unknown-window-use.ts",
+                    }),
+                /The Window .* read as a value other than an identity comparison/,
+            );
+    }
+});
+
+test("custom dispatch alone reaches a Window and declines unknown event names", () => {
+    const { cpp, manifest } = compileIrSource(
+        'document.dispatchEvent(new CustomEvent("ping"));',
+        { fileName: "custom-only.ts" },
+    );
+    assert.match(cpp, /bbl::pal::run_window_application\(/);
+    assert.ok(manifest.features.includes("input:dom"));
+    assert.ok(manifest.features.includes("platform:web-objects"));
+    const dynamic =
+        "document.dispatchEvent(new CustomEvent(String(performance.now())));";
+    for (const source of [dynamic, engineProgram(dynamic)])
+        assert.throws(
+            () => compileIrSource(source, { fileName: "custom-type.ts" }),
+            /A dispatched CustomEvent's type is a custom event name generation knows/,
+        );
+});
+
+test("nested custom events keep their targets, path, detail and cancellation", (t) => {
+    const { cpp } = compileIrSource(
+        `let calls = 0;
+function receiver() { calls++; return document.body; }
+const owner = receiver().ownerDocument;
+if (calls !== 1 || owner !== document || owner.body !== document.body) throw new Error("owner");
+if (document.getElementById("missing") !== null) throw new Error("missing target");
+let n = 0;
+interface Detail { value: number; self?: Detail; }
+const data: Detail = { value: 1 };
+data.self = data;
+let entered = false;
+window.addEventListener("inner", e => {
+    if (e.composedPath().length !== 1) throw new Error("window path");
+    if (e.target !== window || e.currentTarget !== window || e.composedPath()[0] !== window) throw new Error("window target");
+    entered = true;
+});
+let reads = "";
+document.addEventListener("ping", e => {
+    n++;
+    const custom = e as CustomEvent<typeof data>;
+    if (custom.detail !== data || custom.detail.self !== data || custom.detail.value !== 1)
+        throw new Error("identity");
+    custom.detail.value++;
+    if (e.composedPath().length !== 2) throw new Error("path");
+    if (e.target !== document || e.currentTarget !== document) throw new Error("document target");
+    const path = e.composedPath();
+    if (path[0] !== document || path[1] !== window) throw new Error("path identities");
+    window.dispatchEvent(new CustomEvent("inner"));
+    if (!entered || e.composedPath().length !== 2) throw new Error("nested dispatch");
+    e.preventDefault();
+    if (!e.defaultPrevented) throw new Error("preventDefault");
+});
+const init = {
+    get detail() { reads += "d"; return data; },
+    get cancelable() { reads += "c"; return true; },
+    get composed() { reads += "o"; return true; },
+    get bubbles() { reads += "b"; return true; },
+    get unrelated() { throw new Error("unrelated getter"); }
+};
+const sent = document.dispatchEvent(new CustomEvent("ping", init));
+if (sent || n !== 1 || data.value !== 2 || reads !== "bcod") throw new Error("dispatch: " + reads);
+let clicks = 0;
+interface Target {
+    addEventListener(type: string, listener: (event: Event) => void): void;
+    removeEventListener(type: string, listener: (event: Event) => void): void;
+}
+function install(options: { target: Target }) {
+    function listen(event: Event) {
+        if (event.currentTarget !== window || event.target !== document.body)
+            throw new Error("forwarded target");
+        clicks++;
+    }
+    options.target.addEventListener("click", listen);
+    return () => options.target.removeEventListener("click", listen);
+}
+if (owner.defaultView !== window) throw new Error("default view");
+function put(o: Record<string, unknown>) { o.seen = 7; }
+const own = window as unknown as Record<string, unknown>;
+put(own);
+if (own.seen !== 7) throw new Error("forwarded properties");
+const remove = install({ target: window });
+document.body.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+remove();
+document.body.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+if (clicks !== 1) throw new Error("forwarded listener");
+function resize(target: EventTarget) { target.addEventListener("resize", () => {}); }
+let invalid = 0;
+try { resize({} as EventTarget); } catch { invalid++; }
+try { install({target: {} as EventTarget}); } catch { invalid++; }
+if (invalid !== 2) throw new Error("invalid receiver became a Window listener");
+globalThis.close();`,
+        { fileName: "custom-dispatch.ts" },
+    );
+    runWindowUi(t, "ui-custom-dispatch", cpp, {
+        BBLITE_HAS_DOM_INPUT: 1,
+        BBLITE_WEB_OBJECTS: 1,
+    });
+});
+
+test("element dispatch delivers the constructed event synchronously, including nested dispatch", (t) => {
+    const { cpp, manifest } = compileIrSource(
+        `const parent = document.createElement("section");
+const child = document.createElement("button");
+parent.appendChild(child);
+const change = new Event("change", { bubbles: true, cancelable: true });
+const key = new KeyboardEvent("keydown", { key: "End", bubbles: true });
+const seen = new WeakSet<Event>();
+seen.add(change);
+let log = "";
+child.addEventListener("keydown", e => {
+    if (e.key === "End" && !e.isTrusted) log += "K";
+});
+child.addEventListener("change", e => {
+    log += seen.has(e) ? "C" : "L";
+    child.dispatchEvent(key);
+    e.preventDefault();
+});
+parent.addEventListener("change", e => {
+    if (e === change && e.defaultPrevented && !e.isTrusted) log += "P";
+});
+if (child.dispatchEvent(change) || !change.defaultPrevented || log !== "CKP")
+    throw new Error("Missing synchronous canceled change");
+if (!child.dispatchEvent(new Event("change")) || log !== "CKPLK")
+    throw new Error("Unexpected bubbling or cancellation");
+const pointer = new PointerEvent("pointerdown", { bubbles:true, pointerId: 7, clientX: 24 });
+const motion = new PointerEvent("pointermove", { clientX: 57 });
+if (motion.getCoalescedEvents().length || pointer.getCoalescedEvents().length)
+    throw new Error("Constructed pointer events have no device samples");
+child.addEventListener("pointermove", e => {
+    if (typeof e.getCoalescedEvents !== "function" || e.getCoalescedEvents().length)
+        throw new Error("Dispatch added a device sample to a constructed event");
+});
+child.dispatchEvent(motion);
+const group = [motion, pointer, motion];
+let sequenceReads = "";
+const grouped = new PointerEvent("pointermove", {
+    get clientX() { sequenceReads += "x"; return 18; },
+    get coalescedEvents() { sequenceReads += "s"; return group; },
+    get pointerId() { sequenceReads += "i"; return 8; },
+});
+if (sequenceReads !== "xsi") throw new Error("Incorrect event dictionary read order");
+group.length = 0;
+const samples = grouped.getCoalescedEvents();
+if (samples.length !== 3 || samples[0] !== motion || samples[1] !== pointer ||
+    samples[2] !== motion || samples === grouped.getCoalescedEvents())
+    throw new Error("Explicit samples must preserve order and identity");
+samples.length = 0;
+if (grouped.getCoalescedEvents().length !== 3)
+    throw new Error("The returned list aliases the event's snapshot");
+const invalid = new MouseEvent("mousemove");
+let refused = false;
+try {
+    new PointerEvent("pointermove", { coalescedEvents: [invalid as PointerEvent] });
+} catch (error) {
+    refused = (error as Error).name === "TypeError";
+}
+if (!refused) throw new Error("Expected rejection of a non-pointer sample");
+child.addEventListener("pointerdown", e => {
+    if (e.pointerId === 7 && e.clientX === 24) log += "D";
+    e.stopPropagation();
+});
+parent.addEventListener("pointerdown", () => { log += "bad"; });
+child.dispatchEvent(pointer);
+child.addEventListener("wheel", e => {
+    if (e.deltaY === -12) log += "W";
+});
+child.dispatchEvent(new WheelEvent("wheel", {deltaY:-12}));
+if (log !== "CKPLKDW") throw new Error("Incorrect pointer or wheel event");
+const init = { relatedTarget: parent, detail: 3, bubbles: true,
+    get deltaMode() { throw new Error("MouseEvent read a wheel-only option"); } };
+const over = new MouseEvent("mouseover", init);
+if (over.relatedTarget !== parent || over.target !== null || over.currentTarget !== null)
+    throw new Error("Incorrect targets before dispatch");
+parent.addEventListener("mouseover", e => {
+    if (e.currentTarget === parent && e.target === child && e.relatedTarget === parent) log += "A";
+}, true);
+child.addEventListener("mouseover", e => {
+    if (e === over && e.currentTarget === child && e.detail === 3) log += "B";
+});
+child.dispatchEvent(over);
+if (log !== "CKPLKDWAB" || over.target !== child || over.currentTarget !== null)
+    throw new Error("Incorrect targets after dispatch");
+globalThis.close();`,
+        { fileName: "dispatch.ts" },
+    );
+    assert.match(cpp, /bbl::ir::dispatch_event\(/);
+    assert.ok(manifest.features.includes("platform:web-objects"));
+    assert.ok(manifest.features.includes("input:dom"));
+    runWindowUi(t, "ui-event-dispatch", cpp, {
+        BBLITE_HAS_DOM_INPUT: 1,
+        BBLITE_WEB_OBJECTS: 1,
+    });
+});
+
+function runWindowDisplay(t: TestContext, name: string, cpp: string): void {
+    const dir = resolve("artifacts", name);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, "program.hpp"), cpp);
+    emitUpstreamGenerated(dir, ["core", "backend:sdl"]);
+    runRmlUiFixture(t, name, {
+        macros: {
+            BBLITE_WORKERS: 1,
+            BBLITE_OFFSCREEN_SURFACES: 1,
+            BBLITE_HAS_DOM_INPUT: 1,
+            BBLITE_HAS_PBR_RENDERER: 0,
+            BBLITE_HAS_SDL_GPU: 1,
+            BBLITE_HAS_DAWN: 0,
+        },
+        includeDirectories: [join(dir, "upstream/include")],
+    });
+}
+
+test("centered flex rules preserve authored display and inherited line boxes", (t) => {
+    const { cpp } = compileIrSource(
+        `const sheet = document.createElement("style");
+sheet.textContent = ".action { display:flex; align-items:center; justify-content:center; height:36px;" +
+    "height:auto; padding:0; border:none; font:700 20px/1.1 Consolas; }" +
+    ".copy { display:grid; gap:4px; } .note { font:400 12px/1 Consolas; }";
+document.body.appendChild(sheet);
+const item = document.createElement("button");
+item.className = "action";
+const copy = document.createElement("span");
+copy.className = "copy";
+const title = document.createElement("span");
+title.textContent = "Title";
+const note = document.createElement("span");
+note.className = "note";
+note.textContent = "Note";
+copy.append(title, note);
+item.appendChild(copy);
+const badge = document.createElement("span");
+badge.style.cssText = "display:inline-flex;height:40px;align-items:center;justify-content:center;";
+badge.textContent = "Label";
+const log = document.createElement("div");
+log.id = "log";
+document.body.append(item, badge, log);
+log.textContent = title.offsetHeight + ":" + note.offsetHeight + ":" + copy.offsetHeight +
+    ":" + item.offsetHeight + ":" + getComputedStyle(badge).display;
+setTimeout(() => globalThis.close(), 0);`,
+        { fileName: "centered-flex.ts" },
+    );
+    runWindowDisplay(t, "window-centered-flex", cpp);
+});
+
+test("forwarded keyboard events expose their flags before deciding the Tab default", (t) => {
+    const { cpp } = compileIrSource(
+        `const log = document.createElement("div");
+log.id = "log";
+const first = document.createElement("button");
+const next = document.createElement("button");
+document.body.append(first, next, log);
+first.focus();
+const seen = new WeakSet<Event>();
+function intercept(e: Event) {
+    if (seen.has(e)) return;
+    if (e.cancelable) e.preventDefault();
+    log.textContent = [e.bubbles, e.cancelable, e.composed, e.defaultPrevented].join(":");
+}
+function listen(target: EventTarget) {
+    for (const name of ["keydown", "pointerdown"])
+        target.addEventListener(name, intercept, { capture: true });
+}
+listen(window);
+window.addEventListener("keyup", () => {
+    log.textContent = log.textContent + (document.activeElement === first ? ":kept" : ":moved");
+    globalThis.close();
+});`,
+        { fileName: "keyboard-flags.ts" },
+    );
+    runWindowDisplay(t, "window-keyboard-flags", cpp);
+});
+
+test("summary clicks toggle details on the Window realm before the listener reads its state", (t) => {
+    const { cpp } = compileIrSource(
+        `let trace = "";
+const log = document.createElement("div");
+log.id = "log";
+document.body.append(log);
+const details = document.createElement("details");
+details.style.cssText = "position:absolute;left:0px;top:0px;width:400px;margin:0;";
+const summary = document.createElement("summary");
+summary.textContent = "Pose";
+summary.style.cssText = "display:block;height:200px;";
+const value = document.createElement("output");
+value.value = "0.00";
+const status = document.createElement("p");
+status.hidden = true;
+status.textContent = "Unavailable";
+details.append(summary, value, status);
+document.body.append(details);
+let toggles = 0;
+const update = (): void => {
+    toggles++;
+    if (details.open) {
+        value.value = \`\${toggles}.00\`;
+        status.textContent = \`toggle \${toggles}\`;
+        status.hidden = toggles > 1;
+        trace += "o" + value.value + (status.hidden ? "h" : "s");
+    } else trace += "c";
+    log.textContent = trace;
+    if (toggles === 3) setTimeout(() => globalThis.close(), 0);
+};
+details.addEventListener("toggle", update);
+document.addEventListener("toggle", () => { trace += "!"; });`,
+        { fileName: "disclosure.ts" },
+    );
+    runWindowDisplay(t, "window-details-toggle", cpp);
+});
+
+test("observer callbacks see a published Window layout once per change", (t) => {
+    const { cpp } = compileIrSource(
+        `const root = document.createElement("section");
+document.body.appendChild(root);
+let resizes = 0;
+let changes = 0;
+const Observer = window.ResizeObserver;
+const first = new Observer(() => { resizes++; });
+const second = new ResizeObserver(() => { resizes++; });
+first.observe(root);
+second.observe(root);
+const mutation = new MutationObserver(() => { changes++; });
+mutation.observe(root, { attributes: true });
+root.setAttribute("title", "updated");
+setTimeout(() => {
+    if (resizes !== 2 || changes !== 1) throw new Error("observer delivery");
+    first.disconnect();
+    second.disconnect();
+    mutation.disconnect();
+    globalThis.close();
+}, 0);`,
+        { fileName: "observer.ts" },
+    );
+    runWindowDisplay(t, "observer-constructor-values", cpp);
+});
+
+test("computed box sizing and edges use the native style of the element", (t) => {
+    const { cpp } = compileIrSource(
+        `const item = document.createElement("div");
+const css = getComputedStyle(item);
+console.log(css.boxSizing, css.paddingTop, css.paddingBottom, css.borderTopWidth, css.borderBottomWidth, css.transform);`,
+        { fileName: "box-edges.ts" },
+    );
+    for (const [member, property] of [
+        ["boxSizing", "box-sizing"],
+        ["paddingTop", "padding-top"],
+        ["paddingBottom", "padding-bottom"],
+        ["borderTopWidth", "border-top-width"],
+        ["borderBottomWidth", "border-bottom-width"],
+        ["transform", "transform"],
+    ]) {
+        assert.ok(
+            cpp.includes(
+                `define_accessor(style, "${member}", reader("${property}")`,
+            ),
+            member,
+        );
+    }
+    runRmlUiFixture(t, "ui-computed-box-edges");
+});
+
+test("computed style reads only the requested properties and retains live getters", (t) => {
+    const { cpp, manifest } = compileIrSource(
+        `const panel = document.createElement("div");
+const style = getComputedStyle(panel);
+console.log(style.getPropertyValue("--gap"), style.backgroundColor);
+panel.style.backgroundColor = "red";
+console.log(style.backgroundColor);`,
+        { fileName: "computed-style.ts" },
+    );
+    assert.match(
+        cpp,
+        /define_accessor\(style, "backgroundColor", reader\("background-color"\)/,
+    );
+    assert.doesNotMatch(cpp, /ui_computed_style\([^;]*, "/);
+    buildIrNative(
+        t,
+        "ir-browser-native/computed-style",
+        cpp,
+        manifest.features,
+        {
+            flags: HEADLESS_REALM_FLAGS,
+        },
+    );
 });
 
 test("refuses the element operations that lower by what is known of the element", () => {
@@ -497,10 +1332,11 @@ test("reads an element's layout extents, a created canvas's client box its UI re
     const { cpp } = compileIrSource(
         engineProgram(`    const panel = document.createElement("div");
     const pad = document.createElement("canvas");
-    console.log(panel.offsetWidth, panel.clientHeight, pad.clientWidth);`),
+    console.log(panel.offsetWidth, panel.clientHeight, pad.clientWidth, panel.getBoundingClientRect().width);`),
         { fileName: "dom-layout-extents.ts" },
     );
     for (const pattern of [
+        /make_dom_rect\(box.left, box.top, box.bounding_width, box.bounding_height\)/,
         /std::round\(bbl::ui_get_client_rect\([^;]*panel[^;]*\)\.unzoomed\(\)\.offset_width\)/,
         /std::round\(bbl::ui_get_client_rect\([^;]*panel[^;]*\)\.unzoomed\(\)\.height\)/,
         /std::round\(bbl::ui_get_client_rect\([^;]*pad[^;]*\)\.unzoomed\(\)\.width\)/,
@@ -557,6 +1393,370 @@ test("writes an element's text and the string attributes it reflects through the
         /bbl::ui_set_declared_attribute\(\w+, \w+image, \{"img", "input", "area"\}, "alt", "alt", [^;]*\);/,
     ])
         assert.match(cpp, pattern);
+});
+
+test("positioned overflow reaches Window scroll extents and clamps offsets after inset changes", (t) => {
+    const { cpp, manifest } = compileIrSource(
+        `const box = document.createElement("div");
+box.style.cssText = "position:absolute;left:0;top:0;width:40px;height:20px;overflow:hidden";
+const inner = document.createElement("div");
+inner.style.cssText = "width:10px;height:50px";
+box.appendChild(inner);
+const fit = document.createElement("div");
+fit.style.cssText = "position:absolute;left:100px;top:0;width:40px;height:30px";
+const viewport = document.createElement("div");
+viewport.style.cssText = "position:absolute;left:150px;top:0;width:120px;height:76px;overflow:hidden";
+const tile = document.createElement("div");
+tile.style.cssText = "position:absolute;left:160px;top:400px;width:24px;height:26px";
+viewport.append(tile);
+document.body.append(box, fit, viewport);
+box.id = "box";
+fit.id = "fit";
+tile.id = "tile";
+viewport.id = "viewport";
+void [box.scrollWidth, box.scrollHeight, fit.scrollHeight, viewport.scrollWidth, viewport.scrollHeight];
+viewport.scrollLeft = 500;
+viewport.scrollTop = 500;
+globalThis.close();`,
+        { fileName: "dom-scroll-extent.ts" },
+    );
+    for (const field of ["scroll_width", "scroll_height"])
+        assert.ok(cpp.includes(`.unzoomed().${field}`));
+    assert.ok(!manifest.features.includes("input:dom"));
+    runWindowUi(t, "dom-scroll-extent", cpp);
+});
+
+test("optional element scrolling reaches the document without enabling input", () => {
+    const body = `function scroll(node: HTMLElement | null) { node?.scrollIntoView?.({ block: "end" }); }
+scroll(null);`;
+    for (const source of [body, engineProgram(body)]) {
+        const { cpp, manifest } = compileIrSource(source, {
+            fileName: "optional-scroll.ts",
+        });
+        assert.ok(manifest.features.includes("ui:rml"));
+        assert.ok(!manifest.features.includes("input:dom"));
+        assert.match(cpp, /bbl::ir::scroll_into_view\(/);
+    }
+});
+
+test("sibling changes, scroll options, event paths and Tab order run in a live Window", (t) => {
+    const { cpp } = compileIrSource(
+        `const log = document.createElement("div");
+log.id = "log";
+document.body.appendChild(log);
+let steps = "";
+function record(value: string): void { steps += value; log.textContent = steps; }
+function item(id: string): HTMLElement {
+    const node = document.createElement("span");
+    node.id = id;
+    return node;
+}
+const list = document.createElement("div");
+list.id = "list";
+document.body.appendChild(list);
+const a = item("a"), b = item("b"), c = item("c"), x = item("x");
+list.append(a, b, c);
+b.replaceWith(x);
+x.replaceWith(c, x);
+const kept = item("kept");
+list.append(kept);
+const detached = item("detached");
+detached.replaceWith(kept);
+record(kept.parentElement === list ? "R" : "r");
+a.insertAdjacentElement("beforebegin", item("d"));
+const e = item("e");
+record(a.insertAdjacentElement("afterend", e) === e ? "A" : "a");
+list.insertAdjacentElement("afterBegin", item("f"));
+list.insertAdjacentElement("beforeend", item("g"));
+a.before(item("p"), item("q"));
+kept.after(item("y"), x);
+const loose = item("loose");
+loose.after(item("z"));
+const orphan = item("orphan");
+record(orphan.insertAdjacentElement("afterend", item("h")) === null ? "N" : "n");
+try { a.insertAdjacentElement("middle", item("i")); } catch { record("S"); }
+try { list.insertAdjacentElement("afterbegin", list); } catch { record("H"); }
+const text = item("text");
+const marker = item("marker");
+text.appendChild(marker);
+marker.before("A", "B");
+marker.after("C");
+if (text.textContent !== "ABC") throw new Error("sibling text");
+const first = document.createElement("button");
+first.id = "first";
+first.textContent = "1";
+const panel = document.createElement("div");
+panel.id = "panel";
+panel.textContent = "2";
+const skipped = document.createElement("button");
+skipped.id = "skipped";
+skipped.textContent = "3";
+const last = document.createElement("div");
+last.id = "last";
+last.textContent = "4";
+document.body.append(first, panel, skipped, last);
+record(first.tabIndex === 0 && panel.tabIndex === -1 ? "D" : "d");
+panel.tabIndex = 0;
+skipped.tabIndex = 4294967295;
+record(skipped.tabIndex === -1 && skipped.getAttribute("tabindex") === "-1" ? "W" : "w");
+let order = "";
+function selected(): HTMLElement { order += "r"; return last; }
+function index(): number { order += "v"; return 0; }
+selected().tabIndex = index();
+// Positive tab order is explicitly unsupported by the native focus model.
+try { last.tabIndex = steps.length; } catch { record("Q"); }
+record(order === "rv" && last.getAttribute("tabindex") === "0" ? "O" : "o");
+window.addEventListener("keydown", (event) => {
+    if (event.key === "Tab") record(event.composedPath().includes(panel) ? "P" : "p");
+}, { capture: true });
+first.focus();
+const scroller = document.createElement("div");
+scroller.id = "scroller";
+scroller.style.cssText = "position:absolute;left:300px;top:0;width:100px;height:40px;overflow-y:scroll;";
+const rows: HTMLElement[] = [];
+for (const id of ["row0", "row1", "row2", "row3", "row4"]) {
+    const row = document.createElement("div");
+    row.id = id;
+    row.style.cssText = "height:30px;";
+    scroller.append(row);
+    rows.push(row);
+}
+document.body.append(scroller);
+let reads = "";
+function target(): HTMLElement { reads += "r"; return rows[1]!; }
+function options() {
+    reads += "a";
+    return {
+        get inline(): ScrollLogicalPosition { reads += "i"; return "end"; },
+        get container(): string { reads += "c"; return "nearest"; },
+        get block(): ScrollLogicalPosition { reads += "b"; return "center"; },
+        get behavior(): ScrollBehavior { reads += "h"; return "instant"; },
+    };
+}
+target().scrollIntoView(options());
+if (reads !== "rahbci") throw new Error("scroll options: " + reads);
+rows[0]!.scrollIntoView();
+rows[1]!.scrollIntoView(false);
+function absent(node: HTMLElement | null): void { node?.scrollIntoView?.(options()); }
+absent(null);
+if (reads !== "rahbci") throw new Error("evaluated skipped argument");
+function motion(): boolean { return steps.length < 0; }
+rows[2]!.scrollIntoView?.({ block: "center", behavior: motion() ? "smooth" : "auto" });
+rows[3]!.scrollIntoView({ block: "end" });
+log.scrollIntoView(false);
+function bad(): ScrollLogicalPosition { return (steps.length > 0 ? "middle" : "start") as ScrollLogicalPosition; }
+try { rows[0]!.scrollIntoView({ inline: bad() }); } catch { record("T"); }
+document.addEventListener("ping", (event) => record(event.composedPath().length === 2 ? "C" : "c"));
+if (!document.dispatchEvent(new CustomEvent("ping"))) throw new Error("uncanceled event");
+first.addEventListener("click", (event) => record(event.composedPath().includes(first) ? "M" : "m"));
+first.dispatchEvent(new MouseEvent("click", { bubbles: true }));`,
+        { fileName: "dom-element-order.ts" },
+    );
+    runWindowUi(t, "dom-element-order", cpp, {
+        BBLITE_HAS_DOM_INPUT: 1,
+        BBLITE_WEB_OBJECTS: 1,
+    });
+});
+
+test("Window controls reflect IDL keywords, form state and scroll offsets", (t) => {
+    const { cpp, manifest } = compileIrSource(
+        `const log = document.createElement("div");
+log.id = "log";
+document.body.append(log);
+let order = "";
+function record(value: string): void { order += value; log.textContent = order; }
+const sheet = document.createElement("style");
+sheet.textContent = ".box{width:100px;height:100px;overflow:auto}.tall{width:300px;height:400px}";
+document.head.appendChild(sheet);
+// draggable: images (and links with an href) drag by default.
+const img = document.createElement("img");
+record(img.draggable ? "1" : "x");
+img.alt = "";
+img.draggable = false;
+record(img.draggable || img.alt !== "" ? "x" : "2");
+const link = document.createElement("a");
+const plain = document.createElement("div");
+record(!link.draggable && !plain.draggable ? "3" : "x");
+// maxLength: -1 when absent; a negative write throws IndexSizeError.
+const name = document.createElement("input");
+name.id = "name";
+record(String(name.maxLength));
+name.maxLength = 5;
+try { name.maxLength = -1; } catch { record("M"); }
+record(String(name.maxLength));
+name.placeholder = "Name";
+name.autocomplete = "off";
+name.pattern = "[a-z]+";
+record(name.placeholder + name.pattern + (name.getAttribute("autocomplete") ?? ""));
+// inputMode is limited to its keywords.
+record(name.inputMode === "" ? "i" : "x");
+name.inputMode = "NUMERIC";
+record(name.inputMode);
+name.setAttribute("inputmode", "bogus");
+record(name.inputMode === "" ? "b" : "x");
+name.inputMode = "numeric";
+// spellcheck inherits; the document default checks.
+const field = document.createElement("div");
+record(field.spellcheck ? "d" : "x");
+field.spellcheck = false;
+field.append(name);
+record(name.spellcheck ? "x" : "c");
+name.spellcheck = true;
+record(name.spellcheck ? "C" : "x");
+name.spellcheck = false;
+const check = document.createElement("input");
+check.type = "checkbox";
+check.id = "check";
+const label = document.createElement("label");
+label.id = "label";
+label.htmlFor = "check";
+label.textContent = "Toggle";
+record(label.htmlFor);
+// type is limited to its element's keywords; a missing or invalid
+// value is the default state's.
+const typed = document.createElement("input");
+record(typed.type + check.type);
+typed.type = "range";
+record(typed.type);
+const send = document.createElement("button");
+record(send.type);
+send.type = "button";
+record(send.type);
+function keyword(control: HTMLInputElement | HTMLButtonElement, key: "type" | "inputMode"): string {
+    return control[key];
+}
+send.setAttribute("TYPE", "RESET");
+if (keyword(send, "type") !== "reset" || send.getAttribute("type") !== "RESET")
+    throw new Error("button type");
+if (keyword(name, "inputMode") !== "numeric" || keyword(check, "type") !== "checkbox")
+    throw new Error("computed keyword");
+send.setAttribute("type", "bogus");
+record(send.type);
+const box = document.createElement("div");
+box.id = "box";
+box.className = "box";
+const tall = document.createElement("div");
+tall.className = "tall";
+box.append(tall);
+document.body.append(img, link, plain, field, check, label, box);
+box.scrollTop = 50;
+box.scrollLeft = 1000;
+globalThis.close();`,
+        { fileName: "ui-idl-attributes.ts" },
+    );
+    assert.ok(manifest.features.includes("ui:rml"));
+    assert.ok(!manifest.features.includes("input:dom"));
+    runWindowUi(t, "ui-idl-attributes", cpp);
+});
+
+test("setting a button type does not admit projected input or unknown control types", () => {
+    for (const receiver of [
+        'document.createElement("input")',
+        'document.createElement("div")',
+        "document.body",
+    ]) {
+        const statement = `${receiver}.setAttribute("type", "file");`;
+        for (const source of [statement, engineProgram(statement)])
+            assert.throws(
+                () =>
+                    compileIrSource(source, { fileName: "projected-type.ts" }),
+                /The attribute 'type', which lowers by what is known of the element/,
+            );
+    }
+});
+
+test("a boxed stylesheet stays live across suspension", (t) => {
+    const { cpp, manifest } = compileIrSource(
+        `async function install(css: string, refresh: boolean) {
+    let sheet = document.getElementById("sheet") as HTMLStyleElement | null;
+    if (!sheet) {
+        sheet = document.createElement("style");
+        sheet.textContent = css;
+    }
+    await Promise.resolve();
+    if (refresh) sheet.innerText = css;
+}
+install(".a{color:red}", true);
+install(".b{color:blue}", false);`,
+        { fileName: "async-styles.ts" },
+    );
+    assert.equal(cpp.match(/bbl::ui_set_text\(/g)?.length, 1);
+    assert.match(
+        cpp,
+        /\[\]\(const bbl::ir::Value& bbl_target,.*unbox_engine<bbl::UiElementHandle>\(bbl_target,/,
+    );
+    assert.match(
+        cpp,
+        /bbl_sheet_0\(\w+_sheet, \w+_css\);[\s\S]*co_await[\s\S]*bbl_sheet_0\(\w+_sheet, \w+_css\);/,
+    );
+    buildIrNative(t, "ir-browser-native/async-styles", cpp, manifest.features, {
+        flags: HEADLESS_REALM_FLAGS,
+    });
+});
+
+test("dynamic stylesheet writes share code, not targets or applications", (t) => {
+    const source = `let calls = 0;
+function choose() { return ++calls === 1; }
+function apply(css: string, side: boolean) {
+    const first = document.createElement("style");
+    const second = document.createElement("style");
+    if (side) {
+        first.textContent = css;
+    } else {
+        second.textContent = css;
+    }
+    first.textContent = choose() ? ".a{color:red}.c{color:green}" : ".b{color:blue}";
+}
+apply(".a{color:red}.c{color:green}", true);
+apply(".b{color:blue}", false);
+apply(String(calls), true);
+console.log(calls);
+globalThis.close();`;
+    const { cpp } = compileIrSource(source, { fileName: "styles.ts" });
+    assert.equal(cpp.match(/bbl::ui_clear_style_rules\(/g)?.length, 2);
+    assert.equal(cpp.match(/bbl::ui_add_class_style\(/g)?.length, 3);
+    assert.equal(cpp.match(/bbl::ui_set_text\(/g)?.length, 1);
+    return t.test(
+        "applies every rule in order at each write",
+        { skip: !native },
+        () => {
+            const host =
+                headlessRealmHost({ timeoutMs: 2000 }) +
+                `
+namespace bbl {
+UiElementHandle ui_create_element(Engine&, std::string_view) {
+    static std::uint32_t id = 0;
+    return {++id, 1};
+}
+void ui_clear_style_rules(Engine&, UiElementHandle h) { std::cout << h.value << ":"; }
+void ui_add_class_style(Engine&, UiElementHandle h, std::string name, std::string) {
+    std::cout << h.value << name;
+}
+void ui_set_text(Engine&, UiElementHandle h, std::string text) {
+    std::cout << h.value << text << "\\n";
+}
+}
+`;
+            const output = runGeneratedProgram(
+                native!,
+                "ir-browser/styles",
+                cpp + host,
+                {
+                    flags: ["/DBBLITE_WORKERS=1", ...OBSERVE_CONSOLE_FLAGS],
+                    timeoutMs: 5000,
+                },
+            );
+            assert.deepEqual(output.trim().split(/\r?\n/), [
+                "1:1a1c1.a{color:red}.c{color:green}",
+                "1:1a1c1.a{color:red}.c{color:green}",
+                "4:4b4.b{color:blue}",
+                "3:3b3.b{color:blue}",
+                "52", // Unrecognized text still reaches the setter, with no rule changes.
+                "5:5b5.b{color:blue}",
+                "3",
+            ]);
+        },
+    );
 });
 
 test("lowers a created <style> element's sheet and an element's click listener", () => {
@@ -803,6 +2003,25 @@ test("writes a known style attribute", () => {
     assert.match(cpp, /bbl::ui_set_attribute\(.*"style", ".*left:10px/);
 });
 
+test("passes font shorthands intact to the same parser as live declarations", () => {
+    const { cpp } = compileIrSource(
+        engineProgram(`    const sheet = document.createElement("style");
+    sheet.textContent = ".key{font:700 10.5px/1.2 var(--face);}";
+    const item = document.createElement("div");
+    item.setAttribute("style", "font:italic 11px/1.5 monospace;");
+    document.body.appendChild(item);`),
+        { fileName: "font-shorthand.ts" },
+    );
+    assert.match(
+        cpp,
+        /ui_add_class_style\(.*font:700 10\.5px\/1\.2 var\(--face\)/,
+    );
+    assert.match(
+        cpp,
+        /ui_set_attribute\(.*"style", "font:italic 11px\/1\.5 monospace/,
+    );
+});
+
 test("stores a value's ToString to an element's DOMString property", () => {
     const { cpp } = compileIrSource(
         engineProgram(`    const label = document.createElement("span");
@@ -811,6 +2030,47 @@ test("stores a value's ToString to an element's DOMString property", () => {
         { fileName: "dom-tostring.ts" },
     );
     assert.match(cpp, /bbl::ir::variant_to_string\(/);
+});
+
+test("DOM assignments snapshot the receiver and return the unconverted RHS", (t) => {
+    const { cpp } = compileIrSource(
+        `const first = document.createElement("span");
+const second = document.createElement("span");
+let target = first;
+let reads = 0;
+const names: Record<string, string> = { present: "ready" };
+function choose() {
+    target = second;
+    return names[++reads === 1 ? "present" : "missing"];
+}
+const update = () => (target.textContent = choose());
+if (update() !== "ready" || first.textContent !== "ready" || second.textContent !== "")
+    throw new Error("text written to the wrong receiver");
+second.textContent = "previous";
+if (update() !== undefined || second.textContent !== "" || Number(reads) !== 2)
+    throw new Error("missing text was converted before observing the assignment");
+document.body.appendChild(second);
+const writeHtml = () => (second.innerHTML = choose());
+if (writeHtml() !== undefined || second.textContent !== "undefined" || Number(reads) !== 3)
+    throw new Error("HTML conversion changed the assignment result");
+const setName = () => (second.className = choose());
+if (setName() !== undefined || second.className !== "undefined" || Number(reads) !== 4)
+    throw new Error("attribute conversion changed the assignment result");
+if (document.body.querySelector("span") !== second) throw new Error("missing element");
+target = first;
+function swap() { target = second; return "written"; }
+target.textContent = swap();
+if (first.textContent !== "written" || second.textContent !== "undefined")
+    throw new Error("statement wrote to the wrong receiver");
+target = first;
+const result = (target.textContent = swap());
+if (result !== "written" || second.textContent !== "undefined")
+    throw new Error("string assignment wrote to the wrong receiver");
+globalThis.close();`,
+        { fileName: "text-result.ts" },
+    );
+    assert.match(cpp, /bbl::ui_set_text\([^;]*bbl::ir::nullable_dom_string\(/);
+    runWindowUi(t, "ui-text-result", cpp);
 });
 
 test("stores null and undefined to textContent, a nullable DOMString, as empty text", () => {
@@ -960,20 +2220,78 @@ test("looks an element up by id as the element or null, held boxed", () => {
         /bbl::ui_set_attribute\(\w+, bbl::ir::unbox_engine<bbl::UiElementHandle>\(/,
     );
     assert.ok(manifest.features.includes("ui:rml"));
-    assert.throws(
-        () =>
-            compileIrSource(
-                'console.log(document.getElementById("status"));\n',
-                {
-                    fileName: "dom-lookup-without-engine.ts",
-                },
-            ),
-        (error: unknown) =>
-            error instanceof IrRefusal &&
-            error.message.endsWith(
-                "A DOM operation in a program without its engine is not spelled yet.",
-            ),
+    const page = compileIrSource(
+        'console.log(document.getElementById("status"));\n',
+        { fileName: "dom-lookup-without-engine.ts" },
     );
+    assert.match(page.cpp, /bbl::pal::run_window_application\(/);
+    assert.match(
+        page.cpp,
+        /bbl::ir::nullable_engine\(bbl::ui_find_element_by_id\(bbl::pal::window_document_engine\(\),/,
+    );
+    assert.ok(page.manifest.features.includes("ui:rml"));
+    assert.ok(!page.manifest.features.includes("input:dom"));
+});
+
+test("language ranges refuse unsupported lists and quoted selector syntax", () => {
+    for (const range of ['"fr, es"', '"fr):first-child("', '"*"', "fr, es"]) {
+        const selector = `:lang(${range})`;
+        assert.throws(
+            () =>
+                compileIrSource(
+                    `const sheet = document.createElement("style");
+sheet.textContent = ${JSON.stringify(selector + "{width:1px}")};
+document.head.appendChild(sheet);`,
+                    { fileName: "language.ts" },
+                ),
+            /Retained stylesheet selector/,
+        );
+    }
+});
+
+test("language selectors follow the closest declared language in CSS and DOM queries", (t) => {
+    const directory = resolve("artifacts/ir-browser");
+    mkdirSync(directory, { recursive: true });
+    const root = mkdtempSync(join(directory, "language-"));
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+    const path = join(root, "index.html");
+    writeFileSync(
+        path,
+        `<!doctype html><html lang="fR-CA"><body>
+<script type="module" src="./entry.ts"></script>
+</body></html>`,
+    );
+    writeFileSync(join(root, "entry.ts"), "");
+    const options = hostPageCompileOptions(readHostPage({ path }));
+    const standalone = compileIrSource("console.log(1);", options);
+    assert.ok(!standalone.manifest.features.includes("ui:rml"));
+    assert.doesNotMatch(standalone.cpp, /ui_set_attribute/);
+
+    const { cpp } = compileIrSource(
+        `if (document.documentElement.lang !== "fR-CA")
+    throw new Error("Missing host language");
+const style = document.createElement("style");
+style.textContent = \`
+:root { --ink: #123456; }
+:root:lang(fr) { --ink: #654321; }
+.block { color: var(--ink); width: 20px; height: 18px; }
+.block:lang(fr) { width: 40px; }
+.block:lang("fr-CA") { height: 30px; }
+.block:is(:lang(es), :lang(pt)) { width: 60px; }\`;
+document.head.appendChild(style);
+const group = document.createElement("div");
+group.id = "group";
+const child = document.createElement("div");
+child.id = "sample";
+child.className = "block";
+group.appendChild(child);
+document.body.appendChild(group);
+if (!child.matches(":lang(fr)") || !child.matches(":lang(fr-ca)"))
+    throw new Error("Missing inherited language");
+globalThis.close();`,
+        options,
+    );
+    runWindowUi(t, "ui-language", cpp);
 });
 
 test("queries the document and elements by literal selectors as retained queries parse them", () => {
@@ -1014,6 +2332,262 @@ test("removes a node, or a parent's child", () => {
     );
     assert.match(cpp, /bbl::ui_remove_child\(\w+, \w+list, \w+item\)/);
     assert.match(cpp, /bbl::ui_remove\(\w+, \w+item\)/);
+});
+
+test("split programs include browser operation headers only in their consumers", (t) => {
+    const directory = resolve("artifacts/ir-browser");
+    mkdirSync(directory, { recursive: true });
+    const root = mkdtempSync(join(directory, "unit-headers-"));
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+    writeFileSync(
+        join(root, "store.ts"),
+        'export function openStore() { indexedDB.open("records"); }',
+    );
+    writeFileSync(
+        join(root, "paint.ts"),
+        `export function paint(ctx: OffscreenCanvasRenderingContext2D) {
+    ctx.fillStyle = "#ff8800";
+    ctx.fillRect(0, 0, 1, 1);
+    return ctx.getImageData(0, 0, 1, 1).data[0];
+}`,
+    );
+    writeFileSync(
+        join(root, "files.ts"),
+        `export function files() {
+    const input = document.createElement("input");
+    input.type = "file";
+    console.log(input.files!.length);
+}`,
+    );
+    writeFileSync(
+        join(root, "streams.ts"),
+        `export function streams(blob: Blob) {
+    const stream = blob.stream().pipeThrough(new DecompressionStream("gzip"));
+    console.log(stream.locked);
+}`,
+    );
+    const { cppFiles, cpp } = compileIrSource(
+        `import { openStore } from "./store";
+import { paint } from "./paint";
+import { files } from "./files";
+import { streams } from "./streams";
+openStore();
+files();
+const blob = new Blob(["data"]);
+URL.revokeObjectURL(URL.createObjectURL(blob));
+streams(blob);
+console.log(paint(new OffscreenCanvas(2, 2).getContext("2d")!));`,
+        { fileName: join(root, "main.ts") },
+    );
+    const owners = (name: string): string[] =>
+        [...cppFiles]
+            .filter(([, text]) =>
+                text.includes(`#include <bblite/${name}.hpp>`),
+            )
+            .map(([path]) => path)
+            .sort();
+    assert.deepEqual(owners("js_indexed_db"), []);
+    assert.deepEqual(owners("ir_indexed_db"), ["sources/store.cpp"]);
+    assert.deepEqual(owners("ir_canvas"), ["main.cpp", "sources/paint.cpp"]);
+    assert.deepEqual(owners("ir_web_files"), ["main.cpp", "sources/files.cpp"]);
+    assert.deepEqual(owners("ir_web_compression"), ["sources/streams.cpp"]);
+    assert.match(cpp, /#include <bblite\/ir_canvas\.hpp>/);
+    assert.match(cpp, /#include <bblite\/ir_indexed_db\.hpp>/);
+});
+
+test("opening a database alone reaches the storage service and its application realm", () => {
+    const { cpp, manifest } = compileIrSource('indexedDB.open("records");', {
+        fileName: "open.ts",
+    });
+    assert.ok(manifest.features.includes("storage:indexeddb"));
+    assert.match(cpp, /#include <bblite\/ir_indexed_db\.hpp>/);
+    const plain = compileIrSource("console.log(42);", { fileName: "plain.ts" });
+    assert.ok(!plain.manifest.features.includes("storage:indexeddb"));
+    assert.doesNotMatch(plain.cpp, /ir_indexed_db/);
+});
+
+test("MessageChannel delivers a transferred buffer on the realm loop without a worker module", (t) => {
+    const { cpp, manifest } = compileIrSource(
+        `const channel = new MessageChannel();
+const bytes = new Uint8Array([5, 4, 3]);
+channel.port1.onmessage = (event: MessageEvent<{bytes: Uint8Array; view: DataView}>) => {
+    const value = event.data;
+    console.log(value === event.data, value.bytes.buffer === value.view.buffer, value.view.getUint8(0));
+    channel.port1.close();
+    channel.port2.close();
+    globalThis.close();
+};
+channel.port2.postMessage({bytes, view: new DataView(bytes.buffer, 1, 2)}, [bytes.buffer]);
+console.log(bytes.byteLength);`,
+        { fileName: "channel.ts" },
+    );
+    assert.ok(manifest.features.includes("platform:workers"));
+    assert.match(cpp, /#include <bblite\/ir_worker.hpp>/);
+    assert.match(cpp, /run_window_application/);
+    const unused = compileIrSource(
+        "function unused() { return new MessageChannel(); } console.log(1);",
+        { fileName: "unused-channel.ts" },
+    );
+    assert.doesNotMatch(unused.cpp, /ir_worker.hpp|run_window_application/);
+    return t.test(
+        "the sender detaches before the message task",
+        { skip: !native },
+        () => {
+            runGeneratedProgram(
+                native!,
+                "ir-browser/channel",
+                cpp + headlessRealmHost({ timeoutMs: 2000 }),
+                {
+                    flags: [
+                        ...irRuntimeMacroFlags(manifest.features),
+                        "/DBBLITE_WORKERS=1",
+                        ...OBSERVE_CONSOLE_FLAGS,
+                    ],
+                    timeoutMs: 5000,
+                    expectedOutput: "0\ntrue true 4\n",
+                },
+            );
+        },
+    );
+});
+
+test("an object store cursor keeps its primary key and finishes before the transaction", (t) => {
+    const { cpp, manifest } = compileIrSource(
+        `const open = indexedDB.open("records", 2);
+open.onupgradeneeded = () => {
+    const db = open.result;
+    if (!db.objectStoreNames.contains("items")) db.createObjectStore("items");
+    console.log("upgrade");
+};
+open.onsuccess = () => {
+    const db = open.result;
+    const tx = db.transaction("items", "readwrite");
+    const store = tx.objectStore("items");
+    const read = store.get("a");
+    read.onsuccess = () => {
+        const saved = read.result as {label: string; data: Blob; again: Blob; view: DataView; bytes: Uint8Array} | undefined;
+        if (!saved) {
+            const bytes = new Uint8Array([0,255,42]);
+            const view = new DataView(bytes.buffer, 1, 2);
+            const data = new Blob([bytes], {type:"application/octet-stream"});
+            const record = {label: "first", data, again: data, view, bytes};
+            store.put(record, "a");
+            bytes[1] = 0;
+            record.label = "changed";
+            store.put({label: "second"}, 3);
+            return;
+        }
+        console.log(saved.label, saved.data.type, saved.data.size);
+        console.log(saved.data === saved.again, saved.bytes.buffer === saved.view.buffer, saved.view.getUint8(0));
+        void saved.data.arrayBuffer().then(buffer => console.log(new Uint8Array(buffer)[1]));
+        const request = store.openCursor();
+        request.onsuccess = () => {
+            const cursor = request.result;
+            if (!cursor) { console.log("end"); return; }
+            console.log(cursor.key, cursor.primaryKey, cursor.value.label);
+            store.delete(cursor.primaryKey);
+            cursor.continue();
+        };
+    };
+    tx.oncomplete = () => {
+        console.log("complete");
+        db.close();
+        const older = indexedDB.open("records", 1);
+        older.onerror = () => { console.log(older.error?.name); globalThis.close(); };
+    };
+};`,
+        { fileName: "cursor.ts" },
+    );
+    assert.match(cpp, /bbl::ir::idb_cursor_continue/);
+    assert.ok(manifest.features.includes("storage:indexeddb"));
+    const tools = optionalNativeFixtureTools();
+    return t.test(
+        "persists cloned records and Blobs across processes",
+        { skip: !tools },
+        () => {
+            const directory = resolve("artifacts/ir-browser/cursor");
+            mkdirSync(directory, { recursive: true });
+            const source = join(directory, "check.cpp");
+            const executable = join(directory, "check.exe");
+            writeFileSync(
+                source,
+                cpp +
+                    headlessRealmHost({ timeoutMs: 5000 }) +
+                    '\nconst char* bbl::pal::bblite_build_stamp() { return "cursor"; }\n',
+            );
+            runNativeFixtureCompiler(tools!, [
+                ...OBSERVE_CONSOLE_FLAGS,
+                ...irRuntimeMacroFlags(manifest.features),
+                "/DBBLITE_WORKERS=1",
+                source,
+                "native/src/js_gc.cpp",
+                "native/src/pal_indexed_db.cpp",
+                "native/src/pal.cpp",
+                `/Fo:${directory}/`,
+                `/Fe:${executable}`,
+                join(nativeFixtureVcpkgRoot, "lib/sqlite3.lib"),
+                join(nativeFixtureVcpkgRoot, "lib/SDL3.lib"),
+            ]);
+            const root = mkdtempSync(join(directory, "storage-"));
+            const run = () =>
+                runFixtureExecutable(executable, {
+                    timeoutMs: 15000,
+                    env: {
+                        ...tools!.environment,
+                        BBLITE_LOCAL_STORAGE_ROOT: root,
+                        PATH: `${join(nativeFixtureVcpkgRoot, "bin")};${tools!.environment.PATH ?? ""}`,
+                    },
+                }).replaceAll("\r\n", "\n");
+            try {
+                assert.equal(run(), "upgrade\ncomplete\nVersionError\n");
+                assert.equal(
+                    run(),
+                    "first application/octet-stream 3\ntrue true 255\n255\n3 3 second\na a first\nend\ncomplete\nVersionError\n",
+                );
+                assert.equal(run(), "complete\nVersionError\n");
+            } finally {
+                rmSync(root, { recursive: true, force: true });
+            }
+        },
+    );
+});
+
+test("an SVG client point maps through the inverse screen matrix without changing the source", (t) => {
+    const { cpp } = compileIrSource(
+        `const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+const m = svg.getScreenCTM()!;
+const p = svg.createSVGPoint();
+p.x = 22;
+p.y = 34;
+const user = p.matrixTransform(m.inverse());
+const back = user.matrixTransform(m);
+console.log(user.x, user.y, user === p, back.x, back.y, p.x, p.y, user.w);
+globalThis.close();`,
+        { fileName: "svg-points.ts" },
+    );
+    assert.match(cpp, /bbl::ui_svg_screen_ctm/);
+    return t.test("runs natively", { skip: !native }, () => {
+        const host =
+            headlessRealmHost({ timeoutMs: 2000 }) +
+            `
+namespace bbl {
+UiElementHandle ui_create_svg_element(Engine&, std::string_view) { return {1, 1}; }
+js::Nullable<js::DomMatrixHandle> ui_svg_screen_ctm(Engine&, UiElementHandle) {
+    return js::make_ref<js::DomMatrix>(js::DomMatrix{0, 2, -2, 0, 30, 20});
+}
+}
+`;
+        const output = runGeneratedProgram(
+            native!,
+            "ir-browser/svg-point",
+            cpp + host,
+            {
+                flags: ["/DBBLITE_WORKERS=1", ...OBSERVE_CONSOLE_FLAGS],
+                timeoutMs: 5000,
+            },
+        );
+        assert.equal(output.trim(), "7 4 false 22 34 22 34 1");
+    });
 });
 
 test("the window's timers are the IR's timers", (t) => {
@@ -1211,6 +2785,24 @@ test("runs an engine program's window timers on the engine's queues, as its glob
     assert.doesNotMatch(cpp, /bbl::ir::set_timer/);
 });
 
+test("a dynamic image source reaches Blob decoders, an object URL alone does not", () => {
+    const source = `
+const image = document.createElement("img");
+const url = URL.createObjectURL(new Blob(["bytes"]));
+`;
+    const codecs = (body: string) => {
+        const { manifest } = compileIrSource(source + body, {
+            fileName: "object-image.ts",
+        });
+        return reachedImageCodecs(".", [], manifest.features);
+    };
+    assert.deepEqual(
+        codecs("image.src = url; document.body.appendChild(image);"),
+        ["png", "jpeg", "webp"],
+    );
+    assert.deepEqual(codecs("console.log(url); URL.revokeObjectURL(url);"), []);
+});
+
 test("registers image load/error listeners and reads natural dimensions and canvas image data", () => {
     const { cpp } = compileIrSource(
         engineProgram(`    const img = document.createElement("img");
@@ -1278,15 +2870,62 @@ test("Node.prototype.contains and HTMLElement focus/blur tolerate boxed DOM targ
     assert.match(cpp, /bbl::ui_blur\(/);
 });
 
-test("lowers CSS mask properties in retained stylesheets", () => {
+test("retains transform hints in projected image rules", () => {
     const { cpp } = compileIrSource(
         engineProgram(`    const style = document.createElement("style");
-    style.textContent = ".badge { background-color: #ffffff; -webkit-mask: var(--img) center / contain no-repeat; mask: var(--img) center / contain no-repeat; }";
+    style.textContent = ".badge { image-rendering: pixelated; will-change: opacity, transform; }";
     document.head.appendChild(style);`),
+        { fileName: "image-layers.ts" },
+    );
+    assert.match(
+        cpp,
+        /ui_add_class_style\([^;]*"badge", "image-rendering:pixelated;will-change:opacity, transform;"/,
+    );
+});
+
+test("keeps CSS mask images separate from native mask decorators", () => {
+    const { cpp, manifest } = compileIrSource(
+        engineProgram(`    const style = document.createElement("style");
+    style.textContent = \`
+        .badge { background-color: #ffffff; -webkit-mask: var(--img) center / contain no-repeat; mask: var(--img) center / contain no-repeat; }
+        .icon { mask-image: var(--art); }
+        .hint { -webkit-mask-image: var(--other); }
+        .stamp { mask-image: url(images/mark.png); }
+        .outline { -webkit-mask-image: url(images/outline.svg); }
+    \`;
+    document.head.appendChild(style);
+    const tile = document.createElement("div");
+    tile.style.maskImage = "url(icon.png)";
+    tile.style.setProperty("-webkit-mask-image", "none");
+    console.log(tile.style.getPropertyValue("mask-image"), tile.style.removeProperty("-webkit-mask-image"));`),
         { fileName: "ui-css-mask.ts" },
     );
+    assert.ok(manifest.features.includes("ui:inline-svg"));
+    for (const source of ["images/mark.png", "images/outline.svg"]) {
+        const mask = manifest.assets.find((asset) => asset.source === source);
+        assert.ok(mask && mask.kind === "texture");
+        assert.ok(cpp.includes(`bbl-mask-image:url(\\"${mask.output}\\")`));
+    }
     assert.match(cpp, /mask:var\(--img\) center \/ contain no-repeat/);
     assert.match(cpp, /-webkit-mask:var\(--img\) center \/ contain no-repeat/);
+    assert.match(cpp, /bbl-mask-image:var\(--art\)/);
+    assert.match(cpp, /bbl-mask-image:var\(--other\)/);
+    assert.match(
+        cpp,
+        /ui_set_style_property\(\w+, \w+tile, "bbl-mask-image", std::string\("url\(icon\.png\)"\)/,
+    );
+    assert.match(
+        cpp,
+        /ui_set_style_property\(\w+, \w+tile, "bbl-mask-image", std::string\("none"\)/,
+    );
+    assert.match(
+        cpp,
+        /ui_get_style_property\(\w+, \w+tile, "bbl-mask-image"\)/,
+    );
+    assert.match(
+        cpp,
+        /ui_remove_style_property\(\w+, \w+tile, "bbl-mask-image"\)/,
+    );
 });
 
 test("folds aliased Object.freeze records and pure helper calls in retained stylesheet templates", () => {
@@ -1371,6 +3010,120 @@ document.head.appendChild(style);
         /A <style> element's text is a sheet generation knows here/,
     );
 });
+
+test(
+    "a retained capture listener record observes later keyboard cancellation",
+    { skip: !native },
+    () => {
+        const convert = eventRecordCpp(
+            "keyboard",
+            {
+                members: ["defaultPrevented", "currentTarget"],
+                methods: [],
+                methodCalls: new Set(),
+                async: false,
+                touchMembers: [],
+            },
+            "listener",
+            (message) => assert.fail(message),
+        );
+        runGeneratedProgram(
+            native!,
+            "ir-browser/retained-event",
+            `
+#include <bblite/runtime.hpp>
+#include <bblite/ir_runtime.hpp>
+#include <bblite/pal_dom_events.hpp>
+
+int main() {
+    const bbl::js::RealmScope realm;
+    bbl::Engine engine;
+    bbl::ir::PropertyCache canceled, target;
+    bbl::ir::Value retained;
+    const auto prevented = [&] { return bbl::ir::truthy(bbl::ir::get(retained, "defaultPrevented", canceled)); };
+    const auto active = [&] { return bbl::ir::truthy(bbl::ir::get(retained, "currentTarget", target)); };
+    const auto window = bbl::DomEventTarget::window();
+    bbl::DomEventListeners<bbl::PlatformKeyboardEvent> listeners;
+    listeners.add(window, "keydown", 1, [&](const auto& event) {
+        retained = ${convert}(event);
+        std::printf("%d %d;", prevented(), active());
+    }, true);
+    listeners.add(window, "keydown", 2, [](const auto& event) { event.prevent_default(); });
+    listeners.dispatch(bbl::dom_event(bbl::PlatformKeyboardEvent{}, "keydown", {window}),
+                       [](auto& callback, const auto& event) { callback(event); }, &engine);
+    std::printf("%d %d", prevented(), active());
+}
+`,
+            { expectedOutput: "0 1;1 0" },
+        );
+    },
+);
+
+test(
+    "a delivered pointer move retains its sample independently of the dispatch",
+    { skip: !native },
+    () => {
+        const convert = eventRecordCpp(
+            "pointer",
+            {
+                members: ["clientX", "target"],
+                methods: ["getCoalescedEvents"],
+                methodCalls: new Set(),
+                async: false,
+                touchMembers: [],
+            },
+            "listener",
+            (message) => assert.fail(message),
+        );
+        runGeneratedProgram(
+            native!,
+            "ir-browser/pointer-samples",
+            `
+#include <bblite/runtime.hpp>
+#include <bblite/ir_runtime.hpp>
+#include <bblite/pal_dom_events.hpp>
+
+int main() {
+    using namespace bbl::ir;
+    const bbl::js::RealmScope realm;
+    bbl::Engine engine;
+    Value retained;
+    const auto window = bbl::DomEventTarget::window();
+    bbl::DomEventListeners<bbl::PlatformMouseEvent> listeners;
+    const auto samples = [](const Value& record) {
+        return call_event_value_method(record, "getCoalescedEvents");
+    };
+    for (const char* type : {"pointerdown", "pointermove", "pointerup"}) {
+        listeners.add(window, type, 1, [&](const auto& event) {
+            const auto record = ${convert}(event);
+            std::printf("%.0f;", length_of(samples(record)));
+            if (event.dom->type == "pointermove")
+                retained = record;
+        });
+        auto event = bbl::dom_event(
+            bbl::PlatformMouseEvent{.buttons = 1, .client_x = 57, .client_y = 68}, type, {window});
+        event.dom->time_stamp = 32;
+        listeners.dispatch(event, [](auto& callback, const auto& payload) { callback(payload); }, &engine);
+    }
+    const auto first = samples(retained), second = samples(retained);
+    if (length_of(first) != 1 || first == second)
+        return 1;
+    const auto point = element(first, 0.0);
+    if (point == retained || !(point == element(second, 0.0)) ||
+        !(get(point, "target") == get(retained, "target")) ||
+        !(get(point, "currentTarget") == Value(bbl::js::Null{})) ||
+        !(get(point, "clientX") == Value(57.0)) || !(get(point, "clientY") == Value(68.0)) ||
+        !(get(point, "buttons") == Value(1.0)) || !(get(point, "timeStamp") == Value(32.0)) ||
+        !truthy(get(point, "isTrusted")) || truthy(get(point, "bubbles")) ||
+        truthy(get(point, "cancelable")) || truthy(get(point, "composed")) ||
+        length_of(samples(point)) != 0)
+        return 2;
+}
+`,
+            { expectedOutput: "0;1;0;" },
+        );
+    },
+);
 
 test("passed-on DOM pointer listeners receive timeStamp, isTrusted and pointer record fields", () => {
     const { cpp } = compileIrSource(

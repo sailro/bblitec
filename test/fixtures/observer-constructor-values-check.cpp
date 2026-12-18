@@ -41,10 +41,11 @@ int fixture_run_window_application(WorkerEntry initialize, EngineOptions options
         assert(owner.observers.size() == 2);
         // Supply the layout snapshot a presentation host would publish.
         auto layout = std::make_shared<LayoutSnapshot>();
-        layout->elements.resize(owner.engine.ui_elements.size());
+        layout->elements.capture(owner.engine.ui_elements);
         services->layout = layout;
         owner.published_revision = owner.engine.ui_revision;
         owner.published_text_revision = owner.engine.ui_text_revision;
+        owner.published_record_revision = owner.engine.ui_record_revision;
         owner.published_canvas_revision = owner.engine.ui_canvas_revision;
         owner.published_focus_revision = owner.engine.ui_focus_revision;
         owner.published_text_selection_revision = owner.engine.ui_text_selection_revision;

@@ -78,6 +78,9 @@ void ordered_transfer_failure() {
     auto busy = js::make_gc_shared<pal::OffscreenCanvas>(40, 30, endpoint());
     busy->rendering_context();
     pal::Transferable* transfers[]{first.get(), busy.get()};
+    rejects<pal::InvalidCanvasState>([&] { js::serialize_message(busy, transfers); });
+    require(!first->detached(), "Serialization of a busy canvas detached an earlier entry");
+    // An entry absent from the message is checked only when its transfer is attempted.
     rejects<pal::InvalidCanvasState>([&] { js::serialize_message(1.0, transfers); });
     require(first->detached() && !busy->detached(),
             "Later failure rolled back an earlier transfer");

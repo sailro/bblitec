@@ -16,6 +16,7 @@ import {
     readdirSync,
     renameSync,
     statSync,
+    type Stats,
     writeFileSync,
 } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
@@ -60,41 +61,43 @@ export function hashEntries(entries: readonly string[]): string {
 }
 
 /**
- * A file's SHA-256, keyed by its size and mtime: a population run asks
+ * A file's SHA-256, keyed by its size, mtime and ctime: a population run asks
  * for the same pinned sources and native headers hundreds of times in one
- * process, and reads each once. A file whose size or mtime moved is read
- * again, so an edit during the run is still seen.
+ * process, and reads each once. Restoring an old mtime after an edit still
+ * changes the file status time.
  *
- * Two writes inside one file-system clock tick leave the same mtime, and a
- * same-size edit then keeps the key too. A digest is therefore kept only
- * for a file last written at least `settledMtimeMs` before it was read:
- * any later write lands in a later tick and moves the mtime.
+ * Two writes inside one file-system clock tick can leave both times equal.
+ * Only cache a digest once both timestamps have settled.
  */
 const contentDigests = new Map<
     string,
-    { size: number; mtimeMs: number; sha256: string }
+    { size: number; mtimeMs: number; ctimeMs: number; sha256: string }
 >();
 
 /** Longer than the coarsest file-system timestamp resolution (FAT's 2 s). */
-const settledMtimeMs = 2_000;
+const settledTimeMs = 2_000;
 
-export function contentDigest(path: string): string {
-    const stat = statSync(path);
+export function contentDigest(
+    path: string,
+    stat: Stats = statSync(path),
+): string {
     const cached = contentDigests.get(path);
     if (
         cached &&
         cached.size === stat.size &&
-        cached.mtimeMs === stat.mtimeMs
+        cached.mtimeMs === stat.mtimeMs &&
+        cached.ctimeMs === stat.ctimeMs
     ) {
         return cached.sha256;
     }
     const sha256 = createHash("sha256")
         .update(readFileSync(path))
         .digest("hex");
-    if (Date.now() - stat.mtimeMs >= settledMtimeMs)
+    if (Date.now() - Math.max(stat.mtimeMs, stat.ctimeMs) >= settledTimeMs)
         contentDigests.set(path, {
             size: stat.size,
             mtimeMs: stat.mtimeMs,
+            ctimeMs: stat.ctimeMs,
             sha256,
         });
     else contentDigests.delete(path);
@@ -124,6 +127,10 @@ export function contentFingerprint(paths: readonly string[]): string {
     return hashEntries(entries);
 }
 
+function metadata(stat: Stats): string {
+    return `${stat.size}\t${stat.mtimeMs}`;
+}
+
 /**
  * A tool's identity without reading it: its path, size and mtime. Right
  * for an installed executable, which nothing rewrites in place; wrong for
@@ -131,15 +138,15 @@ export function contentFingerprint(paths: readonly string[]): string {
  * same bytes and a new mtime (`contentIdentity`).
  */
 export function toolIdentity(path: string | undefined): string {
-    if (!path || !existsSync(path)) return "missing";
-    const stat = statSync(path);
-    return `${resolve(path)}\t${stat.size}\t${stat.mtimeMs}`;
+    if (!path) return "missing";
+    const stat = statSync(path, { throwIfNoEntry: false });
+    return stat ? `${resolve(path)}\t${metadata(stat)}` : "missing";
 }
 
-/** A repository file's identity: its bytes, so a byte-identical checkout is the same file. */
-function contentIdentity(path: string): string {
-    if (!existsSync(path)) return "missing";
-    return contentDigest(path);
+/** A source file's identity: its bytes, so a byte-identical checkout is the same file. */
+export function contentIdentity(path: string): string {
+    const stat = statSync(path, { throwIfNoEntry: false });
+    return stat ? contentDigest(path, stat) : "missing";
 }
 
 /**
@@ -171,7 +178,7 @@ export function inputIdentity(input: string, repositoryRoot: string): string {
 }
 
 /**
- * SHA-256 over size and mtime of every file under each root that `include`
+ * SHA-256 over file ID, size and times of every file under each root that `include`
  * accepts: whether a set of outputs is still the set a run wrote, without
  * reading them.
  */
@@ -188,10 +195,11 @@ export function metadataFingerprint(
         }
         for (const file of listFiles(root)) {
             const path = relative(root, file).replaceAll("\\", "/");
-            if (include(path))
-                entries.push(
-                    `${root}/${path}\t${toolIdentity(file).split("\t").slice(1).join("\t")}`,
-                );
+            if (!include(path)) continue;
+            const stat = statSync(file, { throwIfNoEntry: false });
+            entries.push(
+                `${root}/${path}\t${stat ? [metadata(stat), stat.ctimeMs, stat.ino].join("\t") : "missing"}`,
+            );
         }
     }
     return hashEntries(entries);

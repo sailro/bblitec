@@ -1,6 +1,6 @@
 import test from "node:test";
 import { runRmlUiFixture } from "./native-fixture.js";
 
-test("auto-height blocks collapse descendant bottom margins with following siblings", (t) => {
+test("blocks collapse adjoining descendant and sibling margins across nested flows", (t) => {
     runRmlUiFixture(t, "ui-bottom-margin");
 });

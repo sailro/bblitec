@@ -30,6 +30,10 @@
 #endif
 #if BBLITE_PICK_DISCARD
 #include <bblite/upstream/picking_discard.hpp>
+#include <bblite/byte_hash.hpp>
+#include <string_view>
+#include <unordered_map>
+#include <utility>
 #endif
 #if BBLITE_HAS_PBR_RENDERER
 #include <bblite/upstream/renderer_plan.hpp>
@@ -88,7 +92,7 @@ struct PickRange {
     std::uint32_t generation = 0;
     /** A thin-instanced mesh's range: one id per instance (`range.thin`). */
     bool thin = false;
-    /** The pin's `worldAdjusted`: drawn through a rule whose `worldAdjustWgsl` moved it. */
+    /** The pin's `worldAdjusted`: a VAT projection or an active world adjustment. */
     bool world_adjusted = false;
 };
 
@@ -356,6 +360,14 @@ struct PickMeshCandidate {
 #endif
 };
 
+inline bool pick_candidate_thin([[maybe_unused]] const PickMeshCandidate& candidate) {
+#if BBLITE_GPU_INSTANCING
+    return candidate.thin;
+#else
+    return false;
+#endif
+}
+
 /** The instances, and so the ids, a candidate's draw covers: its thin rows, or one. */
 inline std::uint32_t pick_candidate_instances([[maybe_unused]] const PickMeshCandidate& candidate) {
 #if BBLITE_GPU_INSTANCING
@@ -468,13 +480,7 @@ collect_pick_mesh_candidates(const Engine& engine, [[maybe_unused]] const Scene&
 #endif
 #endif
 #if BBLITE_VAT_PICKING
-        candidate.vat = pick_vat_projection(pick_mesh,
-#if BBLITE_GPU_INSTANCING
-                                            candidate.thin
-#else
-                                            false
-#endif
-        );
+        candidate.vat = pick_vat_projection(pick_mesh, pick_candidate_thin(candidate));
 #endif
         // `gpu-picker.ts` copies `mesh.worldMatrix` as stored, with no
         // floating-origin offset: the projection arms compose the instance
@@ -484,11 +490,7 @@ collect_pick_mesh_candidates(const Engine& engine, [[maybe_unused]] const Scene&
         candidates.push_back(candidate);
         const std::uint32_t id_count = pick_candidate_instances(candidate);
         ranges.push_back({next_id, PickedNodeKind::mesh, handle.value, id_count, handle.generation,
-#if BBLITE_GPU_INSTANCING
-                          candidate.thin,
-#else
-                          false,
-#endif
+                          pick_candidate_thin(candidate),
 #if BBLITE_VAT_PICKING
                           candidate.vat >= 0
 #else
@@ -502,8 +504,8 @@ collect_pick_mesh_candidates(const Engine& engine, [[maybe_unused]] const Scene&
 
 /**
  * One candidate's `discard` draw: the composed rule it draws through, -1
- * for the default pipeline, which of the rule's pipelines it draws through
- * (`pick_discard_stem`), and its storage entries' bytes in binding order,
+ * for the default pipeline, its selected pipeline and its storage entries
+ * in binding order,
  * each padded to `createMappedBuffer`'s size: at least 4 bytes, 4-aligned.
  */
 struct PickDiscardDraw {
@@ -512,42 +514,39 @@ struct PickDiscardDraw {
     std::vector<std::vector<std::uint8_t>> storage;
 };
 
-/**
- * A composed rule's pipelines, in `pickDiscardPipelines` order: regular,
- * thin-instance, detailed, thin-instance detailed, and the regular and
- * detailed ones for a mesh without the rule's `vertexData` attribute.
- */
-enum PickDiscardPipeline : std::size_t {
-    pick_discard_regular,
-    pick_discard_thin,
-    pick_discard_detailed,
-    pick_discard_thin_detailed,
-    pick_discard_regular_bare,
-    pick_discard_detailed_bare,
-    pick_discard_pipelines,
+#if BBLITE_PICK_DISCARD
+/** The pin binds discard data as read-only storage. Providers have already run in draw
+ * order; within this pick, identical padded bytes can share one immutable GPU buffer. */
+template <typename Buffer> struct PickDiscardBuffers {
+    using Handle = decltype(std::declval<Buffer>().get());
+    struct Hash {
+        std::size_t operator()(std::string_view bytes) const noexcept {
+            return static_cast<std::size_t>(hash_bytes(bytes.data(), bytes.size()));
+        }
+    };
+    std::vector<Buffer> buffers;
+    std::vector<std::vector<Handle>> bindings;
+
+    template <typename Upload>
+    PickDiscardBuffers(const std::vector<PickDiscardDraw>& draws, Upload upload)
+        : bindings(draws.size()) {
+        // Views borrow the draws only while uploading. Compare all bytes, not just the hash.
+        std::unordered_map<std::string_view, Handle, Hash> uploaded;
+        for (std::size_t slot = 0; slot < draws.size(); ++slot) {
+            for (const auto& bytes : draws[slot].storage) {
+                const std::string_view key{reinterpret_cast<const char*>(bytes.data()),
+                                           bytes.size()};
+                auto [it, inserted] = uploaded.try_emplace(key);
+                if (inserted)
+                    it->second = buffers.emplace_back(upload(bytes)).get();
+                bindings[slot].push_back(it->second);
+            }
+        }
+    }
 };
 
-/** Whether a rule pipeline draws the detailed pick's three attachments. */
-inline bool pick_discard_is_detailed(std::size_t pipeline) {
-    return pipeline == pick_discard_detailed || pipeline == pick_discard_thin_detailed ||
-           pipeline == pick_discard_detailed_bare;
-}
-
-/** Whether a rule pipeline draws a thin-instanced candidate (`tiMesh` + `instances`). */
-inline bool pick_discard_is_thin(std::size_t pipeline) {
-    return pipeline == pick_discard_thin || pipeline == pick_discard_thin_detailed;
-}
-
-#if BBLITE_PICK_DISCARD
-static_assert(std::tuple_size_v<decltype(upstream::PickDiscardVariant::stems)> ==
-                  pick_discard_pipelines,
-              "the generated discard table names another pipeline set");
-
-/** The deployed stem of a rule's module for one of its pipelines; null where not composed. */
-inline const char* pick_discard_stem(const upstream::PickDiscardVariant& variant,
-                                     std::size_t pipeline) {
-    return variant.stems.at(pipeline);
-}
+inline constexpr std::size_t pick_discard_pipelines =
+    std::tuple_size_v<decltype(upstream::PickDiscardVariant::pipelines)>;
 
 /**
  * Whether a mesh's source supplied a rule's `vertexData` attribute: the pin
@@ -571,9 +570,9 @@ struct PickVertexDataAttribute {
  * detailed pipelines of a rule with `vertexData`; none for the others.
  */
 inline std::optional<PickVertexDataAttribute>
-pick_discard_vertex_data(const upstream::PickDiscardVariant& variant, std::size_t pipeline) {
-    if (variant.vertex_data_components == 0 ||
-        (pipeline != pick_discard_regular && pipeline != pick_discard_detailed))
+pick_discard_vertex_data(const upstream::PickDiscardVariant& variant,
+                         const upstream::PickDiscardPipeline& pipeline) {
+    if (!pipeline.vertex_data)
         return std::nullopt;
     // The interleaved vertex lane the attribute reads (`getPickVertexDataBinding`).
     const PinnedVertexInput lane = pinned_vertex_input(variant.vertex_data);

@@ -35,7 +35,7 @@ std::string environment_variable(const char* name) {
         return "200";
     if (key == "BBLITE_INPUT_REPLAY")
         return "-,-,KeyA,+Space,-,-Space,Ctrl+KeyZ,UiKey@B,MouseLeft,+MouseRight,MouseMoveRight,"
-               "-MouseRight,Enter";
+               "-MouseRight,+ControlLeft,MouseLeft,KeyC,-ControlLeft,MouseLeft,Enter";
     return {};
 }
 double performance_milliseconds() { return 0; }
@@ -95,7 +95,8 @@ int main() {
                        std::abs(event.client_y - viewport.height / 2) <= 1);
                 received.push_back(entry() + type + ' ' +
                                    std::to_string(static_cast<int>(event.button)) + ' ' +
-                                   std::to_string(static_cast<int>(event.buttons)));
+                                   std::to_string(static_cast<int>(event.buttons)) +
+                                   (event.ctrl_key ? " ctrl" : ""));
             });
         // The display does not wait for a move's listeners, so a move carries no entry.
         on_dom_pointer(document, window, "pointermove", 3, [](const PlatformMouseEvent& event) {
@@ -125,8 +126,16 @@ int main() {
                                 "9 pointerdown 2 2",
                                 "pointermove 100 2",
                                 "11 pointerup 2 0",
-                                "12 keydown Enter 'Enter'",
-                                "12 keyup Enter 'Enter'",
+                                "12 keydown ControlLeft 'Control' ctrl",
+                                "13 pointerdown 0 1 ctrl",
+                                "13 pointerup 0 0 ctrl",
+                                "14 keydown KeyC 'c' ctrl",
+                                "14 keyup KeyC 'c' ctrl",
+                                "15 keyup ControlLeft 'Control'",
+                                "16 pointerdown 0 1",
+                                "16 pointerup 0 0",
+                                "17 keydown Enter 'Enter'",
+                                "17 keyup Enter 'Enter'",
                             }));
     }
 }

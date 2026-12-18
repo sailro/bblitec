@@ -1,5 +1,6 @@
 #include "pal_ui_packaged_mirror.hpp"
 #include "pal_ui_rml.cpp"
+#include "ui-text-content.hpp"
 #include <RmlUi/Core/ElementScroll.h>
 #include <cassert>
 
@@ -14,15 +15,6 @@ void set_http_document_origin(std::string_view) {}
 std::string environment_variable(const char*) { return {}; }
 double performance_milliseconds() { return 0; }
 } // namespace bbl::pal
-
-std::string text_content(Rml::Element& element) {
-    if (auto* text = dynamic_cast<Rml::ElementText*>(&element))
-        return text->GetText();
-    std::string result;
-    for (int i = 0; i < element.GetNumChildren(); ++i)
-        result += text_content(*element.GetChild(i));
-    return result;
-}
 
 int main() {
     using namespace bbl;
@@ -128,7 +120,24 @@ int main() {
                                 Rml::ElementScroll::HORIZONTAL) -
                             horizontal) < .01f);
         };
+        // The default and thin scrollbars follow display density but not page zoom.
+        const auto density = [&](float ratio) {
+            runtime.context->SetDensityIndependentPixelRatio(ratio);
+            runtime.context->Update();
+        };
         expect_size(owner, 10, 10);
+        ui_set_style_property(engine, root, "zoom", "1.3");
+        pal::update_ui_rml_runtime(runtime, 640, 480);
+        expect_size(owner, 10, 10);
+        expect_size(nested, 15, 15);
+        assert(thumb(owner)->GetBox().GetSize().x == 6.f);
+        assert(std::abs(owner->GetClientWidth() - 198.f) < .01f);
+        density(1.5f);
+        expect_size(owner, 15, 15);
+        expect_size(nested, 22.5f, 22.5f);
+        density(1.f);
+        ui_remove_style_property(engine, root, "zoom");
+        pal::update_ui_rml_runtime(runtime, 640, 480);
         expect_size(nested, 15, 15); // Width does not inherit; colors do.
         assert(thumb(owner)->GetComputedValues().background_color() == Rml::Colourb(33, 66, 99));
         assert(thumb(nested)->GetComputedValues().background_color() == Rml::Colourb(33, 66, 99));
@@ -143,6 +152,31 @@ int main() {
         ui_set_style_property(engine, panel, "scrollbar-color", "auto");
         pal::update_ui_rml_runtime(runtime, 640, 480);
         expect_size(owner, 12, 10);
+        // Author scrollbar dimensions scale with zoom, then take whole CSS pixels.
+        ui_set_style_property(engine, root, "zoom", "1.5");
+        pal::update_ui_rml_runtime(runtime, 640, 480);
+        expect_size(owner, 18, 15);
+        expect_size(nested, 15, 15);
+        ui_set_style_property(engine, root, "zoom", "1.3");
+        pal::update_ui_rml_runtime(runtime, 640, 480);
+        expect_size(owner, 15, 13);
+        // The authored 10px and thin theme's 10px have identical declarations
+        // but different zoom behavior. Changing origin invalidates the track.
+        ui_set_style_property(engine, panel, "scrollbar-width", "thin");
+        pal::update_ui_rml_runtime(runtime, 640, 480);
+        expect_size(owner, 10, 10);
+        ui_set_style_property(engine, panel, "scrollbar-width", "auto");
+        pal::update_ui_rml_runtime(runtime, 640, 480);
+        expect_size(owner, 15, 13);
+        assert(scrollbar(owner, Rml::ElementScroll::VERTICAL)->GetBox().GetSize().x == 15.f);
+        assert(scrollbar(owner, Rml::ElementScroll::HORIZONTAL)->GetBox().GetSize().y == 13.f);
+        expect_size(nested, 15, 15);
+        density(1.5f);
+        expect_size(owner, 22.5f, 19.5f);
+        expect_size(nested, 22.5f, 22.5f);
+        density(1.f);
+        ui_remove_style_property(engine, root, "zoom");
+        pal::update_ui_rml_runtime(runtime, 640, 480);
         expect_size(nested, 15, 15); // Vendor rules cannot leak into a descendant.
         assert(thumb(owner)->GetComputedValues().background_color() ==
                Rml::Colourb(0xab, 0xcd, 0xef));

@@ -55,7 +55,7 @@ inline PlatformMouseEvent camera_mouse_press(const SDL_Event& event, SDL_MouseBu
         .client_y = event.button.y * window_to_client,
         .pressure = 0.5,
     };
-    set_dom_pointer_context(window_to_client, press, event.button.windowID);
+    set_dom_pointer_context(window_to_client, press, event);
     return press;
 }
 

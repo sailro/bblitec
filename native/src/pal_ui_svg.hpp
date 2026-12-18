@@ -41,10 +41,25 @@ inline std::string ui_svg_paint(std::string_view value) {
     return keyword == "currentcolor" ? "white" : keyword == "none" ? "none" : std::string(value);
 }
 
+struct UiSvgDropShadow {
+    float dx, dy, sigma;
+    std::array<std::uint8_t, 4> bgra;
+    bool operator==(const UiSvgDropShadow&) const = default;
+};
+using UiSvgShadows = std::vector<UiSvgDropShadow>;
+struct UiSvgFilterLayer {
+    UiSvgShadows shadows;
+    float opacity = 1.f;
+    std::shared_ptr<const UiElementRecord::CanvasBitmap> image;
+    bool operator==(const UiSvgFilterLayer&) const = default;
+};
+using UiSvgFilters = std::vector<UiSvgFilterLayer>;
+
 /** SVG descendants remain retained DOM records. RmlUi's SVG plugin consumes their XML. */
 struct UiSvgMarkup {
     std::string source;
     bool current_color = false;
+    UiSvgFilters filters;
     // Each drawn element's geometry, in paint order, for hit testing and bounds.
     std::vector<UiSvgHitShape> hits;
     // The root's viewBox, which maps those user units into its content box.
@@ -74,83 +89,6 @@ inline bool ui_svg_shape_style_property(std::string_view property) {
     return property == "pointer-events" || property == "filter" ||
            std::find(ui_svg_presentation_properties.begin(), ui_svg_presentation_properties.end(),
                      property) != ui_svg_presentation_properties.end();
-}
-
-struct UiSvgDropShadow {
-    double dx = 0.0;
-    double dy = 0.0;
-    std::string color;
-};
-
-/** Parses `none` or one `drop-shadow(dx dy [blur] color)` filter for retained SVG shapes. */
-inline std::optional<UiSvgDropShadow> ui_svg_parse_drop_shadow(std::string_view raw) {
-    auto trim = [](std::string_view s) {
-        while (!s.empty() && std::isspace(static_cast<unsigned char>(s.front())))
-            s.remove_prefix(1);
-        while (!s.empty() && std::isspace(static_cast<unsigned char>(s.back())))
-            s.remove_suffix(1);
-        return s;
-    };
-    const auto trimmed = trim(raw);
-    if (trimmed.empty())
-        return std::nullopt;
-    const auto lower = ui_svg_paint_keyword(trimmed);
-    if (lower == "none")
-        return std::nullopt;
-    if (!lower.starts_with("drop-shadow(") || trimmed.back() != ')')
-        throw std::runtime_error("Retained SVG shape filter supports none and drop-shadow(...).");
-    std::string_view args = trim(trimmed.substr(12, trimmed.size() - 13));
-    std::vector<std::string_view> tokens;
-    std::size_t i = 0;
-    while (i < args.size()) {
-        while (i < args.size() && std::isspace(static_cast<unsigned char>(args[i])))
-            ++i;
-        if (i >= args.size())
-            break;
-        const std::size_t start = i;
-        int depth = 0;
-        while (i < args.size() &&
-               (depth > 0 || !std::isspace(static_cast<unsigned char>(args[i])))) {
-            if (args[i] == '(')
-                ++depth;
-            else if (args[i] == ')' && depth > 0)
-                --depth;
-            ++i;
-        }
-        tokens.push_back(args.substr(start, i - start));
-    }
-    auto parse_px = [](std::string_view tok, double& out) -> bool {
-        if (tok.empty())
-            return false;
-        std::string s(tok);
-        if (s.size() >= 2 && (s.ends_with("px") || s.ends_with("PX")))
-            s.resize(s.size() - 2);
-        else if (s != "0" && s != "+0" && s != "-0")
-            return false;
-        char* end = nullptr;
-        const double val = std::strtod(s.c_str(), &end);
-        if (!end || *end != '\0' || !std::isfinite(val))
-            return false;
-        out = val;
-        return true;
-    };
-    std::vector<double> lengths;
-    std::string color;
-    for (const auto tok : tokens) {
-        double px = 0.0;
-        if (parse_px(tok, px))
-            lengths.push_back(px);
-        else if (color.empty())
-            color = std::string(tok);
-        else
-            throw std::runtime_error(
-                "Retained SVG shape filter supports none and drop-shadow(...).");
-    }
-    if (lengths.size() < 2 || lengths.size() > 3)
-        throw std::runtime_error("Retained SVG shape filter supports none and drop-shadow(...).");
-    if (color.empty())
-        color = "currentColor";
-    return UiSvgDropShadow{lengths[0], lengths[1], std::move(color)};
 }
 
 /** Parsed retained SVG `<image href>`: a packaged PNG/JPEG path/HTTP(S) URL or base64 data URL. */
@@ -201,10 +139,10 @@ inline void ui_validate_svg_attribute(const UiElementRecord& record, std::string
     const auto one_of = [name](std::initializer_list<std::string_view> names) {
         return std::find(names.begin(), names.end(), name) != names.end();
     };
-    const bool common =
-        one_of({"id", "class", "fill", "stroke", "stroke-width", "stroke-linecap",
-                "stroke-linejoin", "stroke-opacity", "fill-opacity", "paint-order", "opacity",
-                "transform", "fill-rule", "clip-rule", "stroke-dasharray", "stroke-dashoffset"});
+    const bool common = one_of({"id", "class", "fill", "stroke", "stroke-width", "stroke-linecap",
+                                "stroke-linejoin", "stroke-opacity", "fill-opacity", "paint-order",
+                                "opacity", "transform", "fill-rule", "clip-rule",
+                                "stroke-dasharray", "stroke-dashoffset", "pointer-events"});
     const bool root = record.tag == "svg" && one_of({"viewBox", "width", "height", "xmlns", "style",
                                                      "hidden", "preserveAspectRatio"});
     const bool path = record.tag == "path" && name == "d";
@@ -307,17 +245,25 @@ struct UiSvgFont {
 /** The face a CSS family list resolves to at a weight and style; nullopt when none loads. */
 using UiSvgFonts = std::function<std::optional<UiSvgFont>(const std::string&, int, bool)>;
 
-/** What a created SVG takes from its HTML element: color for currentColor, the font. */
-struct UiSvgContext {
-    std::string color;
+/** Inherited text inputs in SVG user units. */
+struct UiSvgTextStyle {
     std::string font_family;
     double font_size = 16;
     int font_weight = 400;
     bool italic = false;
     std::string text_transform = "none";
+    bool operator==(const UiSvgTextStyle&) const = default;
+};
+
+/** What a created SVG takes from its HTML element: color for currentColor, the font. */
+struct UiSvgContext {
+    std::string color;
+    UiSvgTextStyle text;
     // The root's pointer-events, declared or inherited from its HTML parent.
     std::string pointer_events = "auto";
     UiSvgFonts fonts;
+    std::function<UiSvgShadows(const std::string&)> shadows;
+    std::function<std::shared_ptr<const UiElementRecord::CanvasBitmap>(const std::string&)> image;
 };
 
 /** The text properties an SVG text resolves; all inherit. */
@@ -430,10 +376,10 @@ inline UiSvgMarkup ui_svg_markup(const Engine& engine, UiElementHandle root_hand
                                    : property == "stroke" ? "none"
                                                           : "");
     }
-    const Typography root_typography =
-        typography_of(root_handle, root,
-                      {std::to_string(context.font_size), context.font_family,
-                       std::to_string(context.font_weight), "0", context.text_transform, "start"});
+    const Typography root_typography = typography_of(
+        root_handle, root,
+        {std::to_string(context.text.font_size), context.text.font_family,
+         std::to_string(context.text.font_weight), "0", context.text.text_transform, "start"});
     // Each drawn element: its paints, its XML given the presentation attributes, its geometry.
     struct Drawn {
         Presentation values;
@@ -441,9 +387,9 @@ inline UiSvgMarkup ui_svg_markup(const Engine& engine, UiElementHandle root_hand
         UiSvgHitShape hit;
         // A raster image takes no paint: it is a literal paint currentColor cannot tint.
         bool raster = false;
-        std::optional<UiSvgDropShadow> drop_shadow = std::nullopt;
+        UiSvgFilterLayer layer;
     };
-    // pointer-events: auto is visiblePainted (SVG 1.1 §16.6), the one painted form represented.
+    // auto uses painted geometry. fill, stroke and all select geometry independent of paint.
     // As for HTML elements, a reached pointer listener opts an element in unless a declaration
     // decides; otherwise the value inherits.
     const auto takes_pointer = [&](UiElementHandle handle, const UiElementRecord& record,
@@ -454,11 +400,10 @@ inline UiSvgMarkup ui_svg_markup(const Engine& engine, UiElementHandle root_hand
                         ? "auto"
                         : std::string(inherited);
         const auto keyword = ui_svg_paint_keyword(value);
-        if (keyword != "auto" && keyword != "visiblepainted" && keyword != "none")
-            throw std::runtime_error("Retained SVG pointer-events supports auto, visiblePainted "
-                                     "and none, not '" +
-                                     value + "'.");
-        return std::pair{value, keyword != "none"};
+        if (keyword != "auto" && keyword != "visiblepainted" && keyword != "none" &&
+            keyword != "stroke" && keyword != "fill" && keyword != "all")
+            throw std::runtime_error("Unsupported retained SVG pointer-events: " + value);
+        return std::pair{keyword, keyword != "none"};
     };
     const auto [root_pointer, root_takes_pointer] =
         takes_pointer(root_handle, root, context.pointer_events);
@@ -481,7 +426,7 @@ inline UiSvgMarkup ui_svg_markup(const Engine& engine, UiElementHandle root_hand
                                 : weight == "normal"
                                     ? 400
                                     : static_cast<int>(ui_svg_pixels(typography[2], "font-weight")),
-                                context.italic)
+                                context.text.italic)
                 : std::nullopt;
         if (!font)
             throw std::runtime_error("Retained SVG text requires a loaded font face for '" +
@@ -550,7 +495,9 @@ inline UiSvgMarkup ui_svg_markup(const Engine& engine, UiElementHandle root_hand
                                  return "<text" + attributes + presentation + ">" + content +
                                         "</text>";
                              },
-                             std::move(hit), false, std::nullopt});
+                             std::move(hit),
+                             false,
+                             {}});
             return;
         }
         if (text.children.size() != 1 || !text.text.empty())
@@ -606,7 +553,9 @@ inline UiSvgMarkup ui_svg_markup(const Engine& engine, UiElementHandle root_hand
                           typeface = face.attributes](const std::string& presentation) {
                              return ui_svg_positioned_text(placed, typeface + presentation);
                          },
-                         std::move(hit), false, std::nullopt});
+                         std::move(hit),
+                         false,
+                         {}});
     };
     std::function<void(const UiElementRecord&, const Presentation&, const Typography&,
                        const std::string&, const std::string&)>
@@ -638,7 +587,7 @@ inline UiSvgMarkup ui_svg_markup(const Engine& engine, UiElementHandle root_hand
             if (!child.children.empty() && child.tag != "text")
                 throw std::runtime_error("A retained SVG requires direct shape and text children.");
             validate_content(child);
-            const Presentation values = presentation_of(handle, child, parent_pres);
+            Presentation values = presentation_of(handle, child, parent_pres);
             if (child.tag == "text") {
                 text_of(handle, child, values, typography_of(handle, child, parent_typo));
                 continue;
@@ -663,8 +612,13 @@ inline UiSvgMarkup ui_svg_markup(const Engine& engine, UiElementHandle root_hand
                   child.attributes.contains("height")))
                 throw std::runtime_error(
                     "A retained SVG <image> requires an href, width and height.");
-            // The UI PAL inlines a packaged image's bytes where `data-bbl-href` names it.
+            UiSvgFilterLayer layer;
+            if (raster && context.image)
+                layer.image = context.image(child.attributes.at("href"));
+            // Without a native image codec the plugin owns image decoding.
             for (const auto& name : names) {
+                if (layer.image && name == "href")
+                    continue;
                 std::string attr_val = child.attributes.at(name);
                 if (name == "transform" && !parent_transform.empty())
                     attr_val = parent_transform + " " + attr_val;
@@ -676,16 +630,34 @@ inline UiSvgMarkup ui_svg_markup(const Engine& engine, UiElementHandle root_hand
             // Painted geometry: a fill area (a line has none) and a stroke band of its width.
             UiSvgHitShape hit;
             hit.target = handle;
-            hit.pointer = takes_pointer(handle, child, parent_pointer).second;
-            auto outline = ui_svg_shape_outline(child, [&](std::string_view name) {
-                const auto found = child.attributes.find(std::string(name));
-                return found == child.attributes.end() ? 0.0 : ui_svg_pixels(found->second, name);
-            });
+            const auto [mode, enabled] = takes_pointer(handle, child, parent_pointer);
+            hit.pointer = enabled;
+            const auto join = tag == "rect" ? ui_svg_paint_keyword(values[4]) : std::string{};
+            auto outline =
+                ui_svg_shape_outline(child, join, hit.rect_join, [&](std::string_view name) {
+                    const auto found = child.attributes.find(std::string(name));
+                    return found == child.attributes.end() ? 0.0
+                                                           : ui_svg_pixels(found->second, name);
+                });
             if (!outline && hit.pointer)
                 throw std::runtime_error("A retained SVG <" + tag +
                                          "> taking the pointer needs geometry its hit test "
                                          "flattens (M/L/H/V/A/C/S/Q/T/Z paths, numeric points).");
             hit.outline = std::move(outline).value_or(UiSvgPolylines{});
+            const auto filters = resolve(handle, child, "filter", "");
+            if (!filters.empty() && ui_svg_paint_keyword(filters) != "none") {
+                if (!context.shadows)
+                    throw std::runtime_error("Retained SVG filters require a UI context.");
+                layer.shadows = context.shadows(filters);
+            }
+            if (layer.image || !layer.shadows.empty()) {
+                // CSS opacity applies to the filtered result, not its input alpha.
+                if (!values[8].empty()) {
+                    layer.opacity =
+                        float(std::clamp(ui_svg_pixels(values[8], "opacity", 1.), 0., 1.));
+                    values[8].clear();
+                }
+            }
             if (raster) {
                 hit.fill = true;
                 // Of the presentation properties, only opacity applies to an image.
@@ -698,30 +670,31 @@ inline UiSvgMarkup ui_svg_markup(const Engine& engine, UiElementHandle root_hand
                                                  : " opacity=\"" + ui_escape_rml(opacity) + "\"") +
                                             "/>";
                                  },
-                                 std::move(hit), true, std::nullopt});
+                                 std::move(hit), true, std::move(layer)});
                 continue;
             }
-            hit.fill = tag != "line" && ui_svg_paint_keyword(values[0]) != "none";
-            if (ui_svg_paint_keyword(values[1]) != "none")
+            const bool painted = mode == "auto" || mode == "visiblepainted";
+            hit.fill = tag != "line" && (mode == "all" || mode == "fill" ||
+                                         (painted && ui_svg_paint_keyword(values[0]) != "none"));
+            if (mode == "all" || mode == "stroke" ||
+                (painted && ui_svg_paint_keyword(values[1]) != "none"))
                 hit.stroke_width =
                     values[2].empty() ? 1.0 : ui_svg_pixels(values[2], "stroke-width");
-            const auto shadow = ui_svg_parse_drop_shadow(resolve(handle, child, "filter", ""));
             drawn.push_back({values,
                              [tag, geometry](const std::string& presentation) {
                                  return "<" + tag + geometry + presentation + "/>";
                              },
-                             std::move(hit), false, shadow});
+                             std::move(hit), false, std::move(layer)});
         }
     };
     visit_children(root, inherited, root_typography, root_pointer, {});
     bool current = false;
-    bool literal = false;
+    const bool layered = std::any_of(drawn.begin(), drawn.end(), [](const Drawn& item) {
+        return item.raster || !item.layer.shadows.empty();
+    });
+    bool literal = layered;
     for (const Drawn& item : drawn)
         for (std::size_t index : {std::size_t{0}, std::size_t{1}}) {
-            if (item.raster) {
-                literal = true;
-                continue;
-            }
             const auto keyword = ui_svg_paint_keyword(item.values[index]);
             if (keyword == "currentcolor")
                 current = true;
@@ -734,7 +707,7 @@ inline UiSvgMarkup ui_svg_markup(const Engine& engine, UiElementHandle root_hand
                    ? context.color
                    : ui_svg_paint(value);
     };
-    for (const Drawn& item : drawn) {
+    for (Drawn& item : drawn) {
         const auto presentation = [&](std::string_view fill, std::string_view stroke) {
             std::string source;
             for (std::size_t index = 0; index < item.values.size(); ++index) {
@@ -749,13 +722,10 @@ inline UiSvgMarkup ui_svg_markup(const Engine& engine, UiElementHandle root_hand
         };
         const std::string fill = paint(item.values[0]);
         const std::string stroke = paint(item.values[1]);
-        if (item.drop_shadow && !item.raster) {
-            const std::string shadow_color = paint(item.drop_shadow->color);
-            const std::string shadow_fill = fill == "none" ? "none" : shadow_color;
-            const std::string shadow_stroke = stroke == "none" ? "none" : shadow_color;
-            result.source += "<g transform=\"translate(" + std::to_string(item.drop_shadow->dx) +
-                             "," + std::to_string(item.drop_shadow->dy) + ")\">" +
-                             item.element(presentation(shadow_fill, shadow_stroke)) + "</g>";
+        // A single painted item can span several XML elements (e.g. stroke before fill).
+        if (layered) {
+            result.filters.push_back(std::move(item.layer));
+            result.source += "<g>";
         }
         // The plugin paints fill then stroke; a stroke ordered first is drawn as its own copy.
         const auto order = ui_svg_paint_keyword(item.values[7]);
@@ -764,6 +734,8 @@ inline UiSvgMarkup ui_svg_markup(const Engine& engine, UiElementHandle root_hand
                              item.element(presentation(fill, "none"));
         else
             result.source += item.element(presentation(fill, stroke));
+        if (layered)
+            result.source += "</g>";
         result.hits.push_back(item.hit);
         result.hits.back().bounds = ui_svg_hit_bounds(result.hits.back());
     }

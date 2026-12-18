@@ -151,7 +151,7 @@ export function closedRunContext(
  * identifiers and no more arguments than them: a builder a closed run
  * evaluates whole.
  */
-function closedBuilder(value: IrExpression):
+export function closedBuilder(value: IrExpression):
     | {
           readonly call: ts.CallExpression;
           readonly arguments: readonly IrArgument[];
@@ -334,7 +334,7 @@ function builtText(node: ts.Node, label: string, value: unknown): string {
 }
 
 /** Convert a plain JSON-like closed-builder return value to a `GenerationValue`. */
-function toGenerationValue(
+export function toGenerationValue(
     value: unknown,
 ): GenerationValue | typeof UNKNOWN_AT_GENERATION {
     if (
@@ -1500,6 +1500,7 @@ function dropUnreadBuilders(
             const at = fn.captures.indexOf(local);
             if (at >= 0) fn.captures.splice(at, 1);
         }
+        const dropped: IrExpression[] = [];
         for (const removed of rewriteBlocks(fn.body, (statement) =>
             statement.kind === "declare" && unread.has(statement.local)
                 ? null
@@ -1507,8 +1508,9 @@ function dropUnreadBuilders(
         ))
             if (removed.kind === "declare" && removed.initializer) {
                 fn.locals.splice(fn.locals.indexOf(removed.local), 1);
-                dropUnreachedFunctions(program, removed.initializer);
+                dropped.push(removed.initializer);
             }
+        dropUnreachedFunctions(program, dropped);
     }
 }
 

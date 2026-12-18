@@ -54,7 +54,7 @@ try {
     $generated = Join-Path $root $resolved.output
     if ($env:BBLITE_ANDROID_INPUTS_PREPARED -ne '1') {
         Invoke-Checked 'node' @('--input-type=module', '-e',
-            'import { refreshBuildStamp } from "./dist/src/generation-stamp.js"; refreshBuildStamp(process.argv[1], { generatedInputsChanged: true });', $generated)
+            'import { refreshBuildStamp } from "./dist/src/generation-stamp.js"; refreshBuildStamp(process.argv[1]);', $generated)
     }
     $triplet = if ($Abi -eq 'arm64-v8a') { 'arm64-android-bblite' } else { 'x64-android-bblite' }
     $variant = "$Abi$(if ($Backend -ne 'SDL_GPU') { '-' + $Backend.ToLowerInvariant() })"

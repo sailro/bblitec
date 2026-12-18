@@ -10,6 +10,7 @@ import {
     pruneResultCache,
 } from "./native-cache-clean.js";
 import { availableParallelism } from "node:os";
+import { assertPackageChild, packageFiles } from "./package-output.js";
 import {
     cpSync,
     existsSync,
@@ -112,6 +113,8 @@ import { formatPngMeasurement, measurePng } from "./tooling/png-measure.js";
 import {
     computeBuildStamp,
     deployedPayloads,
+    expectedPayload,
+    invalidateStaleDeployment,
     generatorWouldReconfigure,
     incompatibleCacheEntries,
     payloadOrphans,
@@ -585,7 +588,7 @@ async function specializePhysicsDebugGeometry(
             2,
         )}\n`,
     );
-    refreshBuildStamp(scene.output, { generatedInputsChanged: true });
+    refreshBuildStamp(scene.output);
     console.log(
         `physics debug geometry: materialized ${entries.length} complete shape descriptor(s).`,
     );
@@ -1450,28 +1453,28 @@ function runDevelopmentSetup(): void {
 }
 
 /**
- * Deletes what the build directory deploys and the generated tree no longer
- * has.
- *
- * The asset deploy merges rather than mirrors, for the reason
- * `native/CMakeLists.txt` records beside it. The cost is that a file the
- * generated tree drops stays behind, and the measured run then refuses to
- * start over an asset it never asked for. Pruning here keeps the copy
- * incremental: only the orphans are removed.
- *
- * `payloadOrphans` shares its walk with `comparePayload`, so the prune and
- * the guard that reports an orphan cannot disagree about what one is — and
- * the prune skips the byte-compare of every expected file, which it never
- * used.
+ * Deployment merges into the previous payload. Remove obsolete files and
+ * repair a missing or changed copy without rereading every unchanged asset.
  */
-function pruneDeployedOrphans(scene: (typeof scenes)[number]): void {
+function prepareDeployment(scene: (typeof scenes)[number]): void {
+    const build = resolve(scene.buildDirectory);
+    const executable = readCacheConfiguration(build)?.CMAKE_CONFIGURATION_TYPES
+        ? resolve(build, "Release")
+        : build;
     for (const payload of deployedPayloads(
-        resolve(scene.buildDirectory),
+        executable,
         resolve(scene.output),
+        build,
     )) {
-        for (const path of payloadOrphans(payload)) {
+        assertPackageChild(build, payload.deployed);
+        const files = existsSync(payload.deployed)
+            ? packageFiles(payload.deployed)
+            : [];
+        const expected = expectedPayload(payload);
+        for (const path of payloadOrphans(payload, files, expected)) {
             rmSync(resolve(payload.deployed, path), { force: true });
         }
+        invalidateStaleDeployment(payload, expected);
     }
 }
 
@@ -1596,7 +1599,7 @@ async function runSceneBuild(
             ) {
                 await run(cmake, configureArguments, environment);
             }
-            pruneDeployedOrphans(scene);
+            prepareDeployment(scene);
             await run(
                 cmake,
                 [

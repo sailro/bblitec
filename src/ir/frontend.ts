@@ -1,7 +1,10 @@
 import ts from "typescript";
 import { openEvaluationSite } from "./module-evaluation.js";
 import { declarationEvaluatesNothing } from "../compiler/module-namespaces.js";
-import { dynamicImportSpecifier } from "../typescript-module-specifiers.js";
+import {
+    dynamicImportSpecifier,
+    isImportMetaUrlSyntax,
+} from "../typescript-module-specifiers.js";
 import type { NativeHostUi, PageLoaderProgram } from "../compiler/types.js";
 import {
     PAGE_ENTRY_IMPORT_MISPLACED,
@@ -16,7 +19,6 @@ import {
 import { isStaticMember } from "../compiler/class-members.js";
 import { bindingReferences } from "../compiler/binding-references.js";
 import { nativeModuleUrl } from "../compiler/deployment.js";
-import { isImportMetaUrlSyntax } from "../compiler/module-relative-assets.js";
 import {
     IrRefusal,
     refusalUnit,
@@ -97,6 +99,7 @@ import {
     isTopLevelWindow,
     declaredSymbol,
     libraryGlobal,
+    libraryName,
     libraryStaticMember,
     namedMember,
     resolvedSymbol,
@@ -305,6 +308,13 @@ export function pinnedOperationCall(
         optional: false,
     };
 }
+
+// The non-isolated host does not expose this library binding. A bare
+// reference throws, whereas reading the property of the global object
+// yields undefined. Neither is an intrinsic constructor.
+const ABSENT_LIBRARY_GLOBALS: ReadonlySet<string> = new Set([
+    "SharedArrayBuffer",
+]);
 
 /** The library's global numbers (`NaN`, `Infinity`), read as constants. */
 const GLOBAL_NUMBERS: ReadonlyMap<string, number> = new Map([
@@ -2909,7 +2919,10 @@ class Frontend {
             const operand = unwrapExpression(node.expression);
             if (
                 ts.isIdentifier(operand) &&
-                isAbsentTypeofIdentifier(this.checker, operand)
+                (isAbsentTypeofIdentifier(this.checker, operand) ||
+                    ABSENT_LIBRARY_GLOBALS.has(
+                        libraryGlobal(this.checker, operand) ?? "",
+                    ))
             )
                 return this.constant(node, "undefined");
         }
@@ -2969,9 +2982,8 @@ class Frontend {
     }
 
     /**
-     * A library global read as a value: the Window's own properties
-     * (`ownProperties`) where every use of a Window read reaches only
-     * members no library declares, directly or through a `const` alias.
+     * A Window value can expose program-owned properties or serve as a
+     * listener target, including an argument or field typed as EventTarget.
      */
     private globalRead(
         node: ts.Identifier,
@@ -3015,16 +3027,40 @@ class Frontend {
         ) {
             outer = outermostWrapper(outer.parent);
         }
-        const ownAsType = (n: ts.Node): boolean => {
-            let cur: ts.Node = n;
-            while (ts.isParenthesizedExpression(cur.parent)) cur = cur.parent;
-            if (!ts.isAsExpression(cur.parent)) return false;
-            const target = this.checker.getTypeFromTypeNode(cur.parent.type);
+        const targetContext = (expression: ts.Node): boolean => {
+            if (!ts.isExpression(expression)) return false;
+            const target = this.checker
+                .getContextualType(expression)
+                ?.getNonNullableType();
+            if (!target) return false;
+            const name = libraryName(target);
+            if (
+                name === "EventTarget" ||
+                name === "Window" ||
+                (target.isIntersection() &&
+                    target.types.some((t) => libraryName(t) === "Window"))
+            )
+                return true;
             const props = target.getProperties();
             return (
                 props.length > 0 &&
-                props.every((prop) => !declaredInDefaultLibrary(prop))
+                props.every(
+                    (p) =>
+                        p.name === "addEventListener" ||
+                        p.name === "removeEventListener",
+                )
             );
+        };
+        if (targetContext(node) || (outer !== node && targetContext(outer)))
+            return { kind: "global", name, windowUse: "event-target" };
+        const ownAsType = (n: ts.Node): boolean => {
+            const view = outermostWrapper(n);
+            if (view === n || !ts.isExpression(view)) return false;
+            const target = this.checker.getTypeAtLocation(view);
+            const props = target.getProperties();
+            if (props.length)
+                return props.every((prop) => !declaredInDefaultLibrary(prop));
+            return target.getStringIndexType()?.flags === ts.TypeFlags.Unknown;
         };
         const alias = outer.parent;
         const own =
@@ -3038,9 +3074,9 @@ class Frontend {
                     this.program,
                     this.checker,
                     declaredSymbol(this.checker, alias.name)!,
-                ).every(ownMember));
+                ).every((ref) => ownMember(ref) || targetContext(ref)));
         return own
-            ? { kind: "global", name, ownProperties: true }
+            ? { kind: "global", name, windowUse: "properties" }
             : { kind: "global", name };
     }
 
@@ -3073,6 +3109,8 @@ class Frontend {
                     "a library binding that is no global",
                     node.text,
                 );
+            if (ABSENT_LIBRARY_GLOBALS.has(name))
+                return this.at(node, { kind: "unbound", name });
             return this.at(node, this.globalRead(node, name));
         }
         const irClass = this.namedClass(node);
@@ -3450,12 +3488,25 @@ class Frontend {
             !declaredInDefaultLibrary(
                 accessedPropertySymbol(this.checker, node),
             );
-        if (library && !expando)
-            return this.at(node, {
-                kind: "global",
-                // A member of the global object is the global it names.
-                name: globals(node) ?? `${library.owner}.${library.name}`,
-            });
+        if (library && !expando && !ABSENT_LIBRARY_GLOBALS.has(library.owner)) {
+            // A member of the global object is the global it names.
+            const name = globals(node) ?? `${library.owner}.${library.name}`;
+            return ABSENT_LIBRARY_GLOBALS.has(name)
+                ? this.constant(node, undefined)
+                : this.at(node, { kind: "global", name });
+        }
+        // A forwarded Window supports its listener interface and identity, not
+        // dynamic reads of unrepresented browser services.
+        if (
+            libraryName(match) === "Window" &&
+            ts.isPropertyAccessExpression(node) &&
+            declaredInDefaultLibrary(accessedPropertySymbol(this.checker, node))
+        )
+            this.fail(
+                node,
+                "a library property read on a forwarded Window",
+                node.name.text,
+            );
         const member = members(node);
         const irClass = this.namedClass(node.expression);
         // A static the class declares; any other member (`prototype`, `name`)
@@ -3577,6 +3628,16 @@ class Frontend {
                 value: this.expression(node.right),
             });
         }
+        const key = unwrapExpression(node.left);
+        if (
+            text === "in" &&
+            ts.isStringLiteralLike(key) &&
+            ABSENT_LIBRARY_GLOBALS.has(key.text) &&
+            GLOBAL_OBJECT_NAMES.has(
+                libraryGlobal(this.checker, node.right) ?? "",
+            )
+        )
+            return this.constant(node, false);
         // `#x in o`: a brand check, not a property key.
         if (text === "in" && ts.isPrivateIdentifier(node.left))
             return this.at(node, {
@@ -4073,7 +4134,7 @@ class Frontend {
                 ? libraryStaticMember(this.checker, target)
                 : undefined;
         const library = global ?? (member && `${member.owner}.${member.name}`);
-        if (library !== undefined)
+        if (library !== undefined && !ABSENT_LIBRARY_GLOBALS.has(library))
             return this.at(node, {
                 kind: "new-intrinsic",
                 name: library,

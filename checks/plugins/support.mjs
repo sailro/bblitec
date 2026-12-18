@@ -34,11 +34,11 @@ export const loadPng = (path) => PNG.sync.read(readFileSync(path));
 
 /**
  * @typedef {{ id: number, sequence: number, width: number, height: number, rectangle?: number[] }} CanvasSample
- * @typedef {{ frame: number, time: number, canvases: CanvasSample[] }} FrameSample
+ * @typedef {{ frame: number, time: number, canvases: CanvasSample[], replayNext?: number, captureFrame?: number }} FrameSample
  */
 
 /**
- * Window progress, including optional layout bounds from current runtimes.
+ * Window progress, including optional layout bounds, replay cursor and screenshot checkpoint.
  * @param {string} log
  * @returns {FrameSample[]}
  */
@@ -49,9 +49,13 @@ export const windowSamples = (log) =>
         ),
     ].map(([, frame, time, canvases]) => {
         assert(canvases !== undefined);
+        const replay = / replay-next=(\d+)/.exec(canvases);
+        const capture = / capture-frame=(\d+)/.exec(canvases);
         return {
             frame: Number(frame),
             time: Number(time),
+            ...(replay && { replayNext: Number(replay[1]) }),
+            ...(capture && { captureFrame: Number(capture[1]) }),
             canvases: [
                 ...canvases.matchAll(
                     /canvas=(\d+):(\d+)@(\d+)x(\d+)(?:\[([^\]]+)\])?/g,

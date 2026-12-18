@@ -605,7 +605,7 @@ export function compileAdaptations(
     }
 
     // The frozen node-particle bake is recorded by generation
-    // (`bakeNodeParticleSystems` in `cli.ts`), which is where the frozen
+    // (`bakeNodeParticleSystems` in `cli-generate.ts`), which is where the frozen
     // systems are known: a system a pure-2D binding took live is simulated
     // natively from the lowered graph and is no adaptation.
     appendGizmoAdaptations(features, adaptations);
@@ -1111,7 +1111,7 @@ function appendGizmoAdaptations(
     adaptations: CompileAdaptation[],
 ): void {
     // The frozen node-particle bake is recorded by generation
-    // (`bakeNodeParticleSystems` in `cli.ts`), which is where the frozen
+    // (`bakeNodeParticleSystems` in `cli-generate.ts`), which is where the frozen
     // systems are known: a system a pure-2D binding took live is simulated
     // natively from the lowered graph and is no adaptation.
     if (

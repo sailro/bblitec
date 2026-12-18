@@ -204,11 +204,18 @@ export function emitEngineCall(
         };
     // Audio operations whose await settled in place run synchronously on a local
     // EventLoop without requiring an application window realm.
-    if (name === "createAudioEngineAsync" && isSettledInPlaceAudio(expression))
+    if (
+        name === "createAudioEngineAsync" &&
+        isSettledInPlaceAudio(expression)
+    ) {
+        const init = args[0]
+            ? spellArgument(operation.parameters[0]!, args[0], name)
+            : "bbl::AudioEngineOptions{}";
         return {
-            cpp: `bbl::ir::run_settled_promise<bbl::AudioEngineHandle>([&] { bbl::AudioEngineOptions o{}; o.audio_context = bbl::pal::audio_create_context(${requireEngineCpp(options.engine, node)}.audio_session); return bbl::create_audio_engine_async(std::move(o)); })`,
+            cpp: `bbl::ir::run_settled_promise<bbl::AudioEngineHandle>([&] { auto o = ${init}; if (!o.audio_context) o.audio_context = bbl::pal::audio_create_context(${requireEngineCpp(options.engine, node)}.audio_session); return bbl::create_audio_engine_async(std::move(o)); })`,
             handle: "audio-engine",
         };
+    }
     if (
         name === "createSoundSourceAsync" &&
         isSettledInPlaceAudio(expression) &&

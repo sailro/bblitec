@@ -293,11 +293,31 @@ struct ImageBitmapSourceRect {
     double height = 0.0;
 };
 
+/** Validate RGBA8 storage and infer the optional height before a bitmap job is queued. */
+inline std::size_t image_data_height(std::size_t bytes, std::uint32_t image_width,
+                                     std::optional<double> height_value) {
+    if (bytes == 0 || bytes % 4 != 0)
+        throw js::make_dom_exception(
+            "Failed to construct 'ImageData': The input data length is not a multiple of 4.",
+            "InvalidStateError");
+    const std::size_t texels = bytes / 4;
+    if (image_width == 0 || texels % image_width != 0)
+        throw js::make_dom_exception("Failed to construct 'ImageData': The input data length is "
+                                     "not a multiple of (4 * width).",
+                                     "IndexSizeError");
+    const std::size_t image_height = texels / image_width;
+    if (height_value && js::to_uint32(*height_value) != image_height)
+        throw js::make_dom_exception("Failed to construct 'ImageData': The input data length is "
+                                     "not equal to (4 * width * height).",
+                                     "IndexSizeError");
+    return image_height;
+}
+
 /**
  * `createImageBitmap(new ImageData(rgba, width, height)[, sx, sy, sw, sh][, options])`. The
  * ImageData constructor's checks throw first. The bitmap is the source rectangle of the image
  * over transparent black, as the bytes are at the call, scaled to the resize members by the
- * canvas draw's sampler (nearest for `resizeQuality: "pixelated"`, bilinear otherwise) and
+ * shared sampler (nearest for pixelated, bilinear for low, mipmapped for medium/high) and
  * flipped for `imageOrientation: "flipY"`; the promise resolves in a later task. A zero `sw` or
  * `sh` rejects with RangeError, a zero resize member with InvalidStateError, an invalid member
  * with TypeError. `premultiplyAlpha: "premultiply"` keeps premultiplied pixels, other values
@@ -308,22 +328,8 @@ inline js::Promise<ImageBitmap> create_image_bitmap(std::span<const std::uint8_t
                                                     std::optional<ImageBitmapSourceRect> source,
                                                     const ImageBitmapOptionsInit& options,
                                                     const ImageBitmapResizeInit& resize) {
-    // new ImageData(data, sw, sh): sw and sh are WebIDL unsigned longs.
     const std::uint32_t image_width = js::to_uint32(width_value);
-    if (rgba.empty() || rgba.size() % 4 != 0)
-        throw js::make_dom_exception(
-            "Failed to construct 'ImageData': The input data length is not a multiple of 4.",
-            "InvalidStateError");
-    const std::size_t texels = rgba.size() / 4;
-    if (image_width == 0 || texels % image_width != 0)
-        throw js::make_dom_exception("Failed to construct 'ImageData': The input data length is "
-                                     "not a multiple of (4 * width).",
-                                     "IndexSizeError");
-    const std::size_t image_height = texels / image_width;
-    if (js::to_uint32(height_value) != image_height)
-        throw js::make_dom_exception("Failed to construct 'ImageData': The input data length is "
-                                     "not equal to (4 * width * height).",
-                                     "IndexSizeError");
+    const auto image_height = image_data_height(rgba.size(), image_width, height_value);
     js::Promise<ImageBitmap> result;
     try {
         using image_bitmap_detail::enum_member;
@@ -333,9 +339,8 @@ inline js::Promise<ImageBitmap> create_image_bitmap(std::span<const std::uint8_t
                                        ? std::optional(image_bitmap_detail::enforced_unsigned_long(
                                              *resize.height, "resizeHeight"))
                                        : std::nullopt;
-        const bool pixelated =
-            enum_member(resize.quality, "resizeQuality", {"pixelated", "low", "medium", "high"},
-                        "low") == "pixelated";
+        const auto quality = enum_member(resize.quality, "resizeQuality",
+                                         {"pixelated", "low", "medium", "high"}, "low");
         const auto output_width =
             resize.width ? std::optional(image_bitmap_detail::enforced_unsigned_long(*resize.width,
                                                                                      "resizeWidth"))
@@ -375,7 +380,7 @@ inline js::Promise<ImageBitmap> create_image_bitmap(std::span<const std::uint8_t
                                                          : static_cast<std::uint64_t>(rows);
         if (static_cast<std::uint64_t>(columns) * static_cast<std::uint64_t>(rows) >
                 image_bitmap_detail::maximum_pixels ||
-            target_columns * target_rows > image_bitmap_detail::maximum_pixels)
+            target_columns > image_bitmap_detail::maximum_pixels / target_rows)
             throw js::make_dom_exception("The ImageBitmap could not be allocated.",
                                          "InvalidStateError");
         // The source rectangle of the image placed over transparent black.
@@ -397,25 +402,29 @@ inline js::Promise<ImageBitmap> create_image_bitmap(std::span<const std::uint8_t
                                              static_cast<std::size_t>(first_column - left)) *
                                                 4);
         }
+        bool premultiplied = false;
         if (target_columns != static_cast<std::uint64_t>(columns) ||
             target_rows != static_cast<std::uint64_t>(rows)) {
-            // The resize draws the rectangle over the whole output, as drawImage blits.
-            UiElementRecord::CanvasState canvas;
-            reset_canvas(canvas, static_cast<double>(target_columns),
-                         static_cast<double>(target_rows));
-            canvas.drawing.image_smoothing_enabled = !pixelated;
-            const auto extent_x = static_cast<double>(columns);
-            const auto extent_y = static_cast<double>(rows);
-            retain_canvas_image(canvas, {{}, canvas_bitmap(std::move(image)), extent_x, extent_y},
-                                0.0, 0.0, canvas.width, canvas.height);
-            const auto composed = compose_canvas_image_data(canvas, no_canvas_source, 0.0, 0.0,
-                                                            canvas.width, canvas.height);
-            image = DecodedImage{
-                static_cast<int>(target_columns), static_cast<int>(target_rows),
-                std::vector<std::uint8_t>(composed.data.data(),
-                                          composed.data.data() + composed.data.size())};
+            const int w = static_cast<int>(target_columns), h = static_cast<int>(target_rows);
+            const image_sampling::Level source_pixels{image.width, image.height, image.rgba};
+            if (quality == "pixelated") {
+                image = {w, h, image_sampling::sample_nearest(source_pixels, w, h)};
+            } else {
+                // A bitmap resize selects the mip level by area, not the longer axis of a quad.
+                const float scale = quality == "low" ? 1.f
+                                                     : std::sqrt((static_cast<float>(columns) / w) *
+                                                                 (static_cast<float>(rows) / h));
+                premultiply_image_alpha(image);
+                image = {w, h, image_sampling::filtered(source_pixels, w, h, scale)};
+                premultiplied = transforms.premultiply;
+                if (!premultiplied)
+                    for (std::size_t i = 0; i < image.rgba.size(); i += 4)
+                        for (std::size_t c = 0; c < 3; ++c)
+                            image.rgba[i + c] =
+                                straight_channel(image.rgba[i + c], image.rgba[i + 3]);
+            }
         }
-        orient_image(image, transforms.flip, transforms.premultiply);
+        orient_image(image, transforms.flip, transforms.premultiply && !premultiplied);
         const ImageBitmap bitmap(std::move(image), transforms.premultiply);
         EventLoop::current().post([result, bitmap] { result.resolve(bitmap); });
     } catch (const WorkerTerminated&) {

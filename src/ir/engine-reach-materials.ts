@@ -112,11 +112,10 @@ import {
     type ShadowOptionSource,
 } from "../compiler/shadow-generator-factories.js";
 import {
-    packagedBodyText,
+    packagedFetchText,
     parsedDocument,
     writeDocumentMember,
 } from "../compiler/static-document.js";
-import { packagedFetchCandidate } from "../compiler/static-fetch.js";
 import { libraryName } from "../compiler/symbols.js";
 import { isSupportedFunction, unwrapExpression } from "../compiler/syntax.js";
 import { tableEntry } from "../compiler/table-options.js";
@@ -808,34 +807,30 @@ function runtimeDefaultUniforms(
     return entries;
 }
 
-/**
- * What a run-time selection between two materials gives (a case split's
- * creations, `splitCreationCases`): for two shader materials of
- * variants generation knows, the material drawing any of them; undefined
- * for any other pair.
- */
+/** A run-time selection can draw any of its shader variants, unless
+ * a choice is unknown or carries a different material identity. */
 export function selectedMaterial(
-    left: Reached | undefined,
-    right: Reached | undefined,
+    choices: readonly (Reached | undefined)[],
 ): Reached | undefined {
-    if (left?.kind !== "material" || right?.kind !== "material")
-        return undefined;
-    const variants = [left.value, right.value].map((value) =>
-        value.sceneMaterialSlot === undefined &&
-        value.scenePbrMaterialIndex === undefined &&
-        value.nodeMaterialIndex === undefined &&
-        !value.standardMaterial
-            ? shaderVariantsOf(value)
-            : undefined,
-    );
-    if (!variants[0] || !variants[1]) return undefined;
+    const variants: string[] = [];
+    for (const choice of choices) {
+        if (choice?.kind !== "material") return undefined;
+        const { value } = choice;
+        if (
+            value.sceneMaterialSlot !== undefined ||
+            value.scenePbrMaterialIndex !== undefined ||
+            value.nodeMaterialIndex !== undefined ||
+            value.standardMaterial
+        )
+            return undefined;
+        const names = shaderVariantsOf(value);
+        if (!names) return undefined;
+        for (const name of names) variants.push(name);
+    }
+    if (!variants.length) return undefined;
     return {
         kind: "material",
-        value: {
-            kind: "material",
-            cpp: "",
-            ...shaderVariantFacts([...variants[0], ...variants[1]]),
-        },
+        value: { kind: "material", cpp: "", ...shaderVariantFacts(variants) },
     };
 }
 
@@ -3579,21 +3574,10 @@ function documentValue(
             case "fetch": {
                 const url = only();
                 if (typeof url !== "string") return UNKNOWN_AT_GENERATION;
-                const candidate = packagedFetchCandidate(
-                    {
-                        assetRegistry: state.assetRegistry,
-                        options: state.options,
-                    },
-                    url,
-                );
-                return candidate.output
-                    ? new FetchedText(
-                          packagedBodyText(
-                              state.options,
-                              candidate.logicalSource,
-                          ),
-                      )
-                    : UNKNOWN_AT_GENERATION;
+                const text = packagedFetchText(state, url);
+                return text === undefined
+                    ? UNKNOWN_AT_GENERATION
+                    : new FetchedText(text);
             }
             case "Body.prototype.text": {
                 const response =

@@ -1,5 +1,11 @@
+#include <SDL3/SDL.h>
+// Exercise CSS half-pixels at device scale 1, independent of the test display.
+static float fixture_display_scale(SDL_Window*) { return 1.f; }
+#define SDL_GetWindowDisplayScale fixture_display_scale
 #include "pal_ui_rml.cpp"
+#undef SDL_GetWindowDisplayScale
 
+#include "no-file-dialogs.hpp"
 #include <bblite/js_synchronous_promise.hpp>
 #include <fstream>
 
@@ -7,6 +13,7 @@ namespace bbl {
 std::string asset_path(const std::string& path) { return "artifacts/ui-canvas-images/" + path; }
 } // namespace bbl
 namespace bbl::pal {
+std::string asset_path(std::string_view path) { return bbl::asset_path(std::string(path)); }
 std::vector<std::uint8_t> read_binary_file(const std::string& path) {
     std::ifstream stream(path, std::ios::binary);
     if (!stream)
@@ -69,6 +76,11 @@ int main() try {
     const auto image = ui_create_element(engine, "img");
     const auto broken = ui_create_element(engine, "img");
     const auto versioned = ui_create_element(engine, "img");
+    const auto from_blob = ui_create_element(engine, "img");
+    const auto revoked = ui_create_element(engine, "img");
+    const auto url = js::create_object_url(
+        engine, js::Blob::from_bytes(pal::read_binary_file(asset_path("frame.png")), "image/png"));
+    const auto src = js::object_url_string(url);
     loop.run([&] {
         resolving(js::Promise<double>{});
         resolving(js::SynchronousPromise<double>{});
@@ -76,11 +88,21 @@ int main() try {
         ui_canvas_set_height(engine, canvas, 8);
         ui_set_attribute(engine, image, "src", "frame.png");
         ui_set_attribute(engine, broken, "src", "missing.png");
+        ui_set_attribute(engine, from_blob, "src", src);
         ui_set_attribute(engine, versioned, "src", "/frame.png?v=2#top");
         // An image still loading draws nothing.
         ui_canvas_draw_image(engine, canvas, image, 0, 0);
         check(ui_element(engine, canvas).canvas->draws.empty(), "a loading image draws nothing");
         pal::EventLoop::current().post([&] {
+            check(ui_image_natural_width(engine, from_blob) == 4 &&
+                      ui_image_natural_height(engine, from_blob) == 4,
+                  "an object URL decodes as an image");
+            js::revoke_object_url(engine, url);
+            ui_set_attribute(engine, revoked, "src", src);
+            ui_canvas_draw_image(engine, canvas, from_blob, 0, 0);
+            expect_pixel(ui_canvas_get_image_data(engine, canvas, 0, 0, 1, 1), 0, 0,
+                         image_pixel(0, 0), "revocation keeps a loaded image drawable");
+            ui_canvas_clear_rect(engine, canvas, 0, 0, 8, 8);
             // An unrendered image's size: its attribute, else its natural size.
             check(ui_image_width(engine, image) == 4 && ui_image_height(engine, image) == 4,
                   "an unrendered image's natural size");
@@ -108,13 +130,20 @@ int main() try {
                 for (int x = 0; x < 4; ++x)
                     expect_pixel(data, x, y, image_pixel(3 - x, y), "a mirrored draw");
 
+            ui_canvas_draw_image(engine, canvas, image, 1, 4, 1, 1);
+            data = ui_canvas_get_image_data(engine, canvas, 1, 4, 1, 1);
+            expect_pixel(data, 0, 0, {90, 90, 100, 255}, "default bilinear minification");
             // The smoothing quality is an enum: other strings are ignored.
             ui_canvas_set_image_smoothing_quality(engine, canvas, "high");
             ui_canvas_set_image_smoothing_quality(engine, canvas, "best");
             check(ui_element(engine, canvas).canvas->drawing.image_smoothing_quality == "high",
                   "image smoothing quality");
-            // A source rectangle stretched without smoothing.
+            // Chromium includes the semitransparent corner even though it misses the centre taps.
+            ui_canvas_draw_image(engine, canvas, image, 0, 4, 1, 1);
             ui_canvas_set_image_smoothing(engine, canvas, false);
+            data = ui_canvas_get_image_data(engine, canvas, 0, 4, 1, 1);
+            expect_pixel(data, 0, 0, {88, 84, 98, 247}, "high quality minification");
+            // A source rectangle stretched without smoothing.
             ui_canvas_draw_image(engine, canvas, image, 1, 1, 2, 2, 0, 4, 4, 4);
             data = ui_canvas_get_image_data(engine, canvas, 0, 4, 4, 4);
             for (int y = 0; y < 4; ++y)
@@ -129,7 +158,9 @@ int main() try {
             expect_pixel(data, 2, 2, {0, 0, 0, 0}, "the clipped destination stays clear");
 
             // The canvas renders the bitmap as a texture.
+            ui_set_attribute(engine, canvas, "style", "position:absolute;left:8.5px;top:2.25px;");
             ui_append_to_root(engine, canvas);
+            ui_set_attribute(engine, image, "style", "width:1px;height:1px;");
             ui_append_to_root(engine, image);
             check(throws([&] { static_cast<void>(ui_image_width(engine, image)); }, ""),
                   "a rendered image's size refuses");
@@ -139,6 +170,111 @@ int main() try {
                 check(std::any_of(frame.draws.begin(), frame.draws.end(),
                                   [](const auto& draw) { return draw.texture_id != 0; }),
                       "the image draw renders textured");
+                // Both the drawImage and the ordinary image use filtered premultiplied pixels.
+                check(std::count_if(frame.textures.begin(), frame.textures.end(),
+                                    [](const auto& t) {
+                                        return t.width == 1 && t.height == 1 && t.rgba &&
+                                               std::abs((*t.rgba)[3] - 247) <= 1;
+                                    }) == 2,
+                      "smooth image and canvas textures");
+                const auto nearest =
+                    std::find_if(frame.draws.begin(), frame.draws.end(),
+                                 [](const auto& draw) { return draw.nearest_sampling; });
+                check(nearest != frame.draws.end(), "nearest draw remains unfiltered");
+                const auto& corner = frame.vertices.at(frame.indices.at(nearest->first_index));
+                check(corner.x == 9 && corner.y == 6,
+                      "snap the canvas origin, not individual texels");
+                const auto nearest_count = [&](const char* sampling) {
+                    ui_set_style_property(engine, image, "image-rendering", sampling);
+                    pal::update_ui_rml_runtime(runtime, 320, 240);
+                    const auto& updated = pal::record_ui_rml_frame(runtime, 320, 240);
+                    return std::count_if(updated.draws.begin(), updated.draws.end(),
+                                         [](const auto& draw) { return draw.nearest_sampling; });
+                };
+                const auto smooth = nearest_count("auto");
+                check(nearest_count("pixelated") == smooth + 1,
+                      "pixelated images bypass filtering");
+                // When a destination centre falls on a texel boundary, the browser
+                // raster selects the preceding texel, not the next one.
+                ui_set_style_property(engine, image, "width", "2px");
+                ui_set_style_property(engine, image, "height", "2px");
+                pal::update_ui_rml_runtime(runtime, 320, 240);
+                const auto& reduced = pal::record_ui_rml_frame(runtime, 320, 240);
+                check(std::any_of(reduced.textures.begin(), reduced.textures.end(),
+                                  [](const auto& t) {
+                                      return t.width == 2 && t.height == 2 && t.rgba &&
+                                             (*t.rgba)[0] == 0 && (*t.rgba)[1] == 0 &&
+                                             (*t.rgba)[12] == 120 && (*t.rgba)[13] == 120;
+                                  }),
+                      "pixelated minification resolves exact texel boundaries");
+                check(nearest_count("auto") == smooth, "auto restores smooth image sampling");
+
+                const auto tile = ui_create_element(engine, "div");
+                ui_set_attribute(engine, tile, "style",
+                                 "position:absolute;left:45px;top:45px;width:2px;height:2px;"
+                                 "bbl-background-image:\"frame.png\";bbl-background-size:contain;"
+                                 "bbl-background-repeat:no-repeat;image-rendering:pixelated;"
+                                 "will-change:opacity, transform;scale:0.875;");
+                ui_append_to_root(engine, tile);
+                const auto tile_pixels = [&](int side, bool points) {
+                    pal::update_ui_rml_runtime(runtime, 320, 240);
+                    const auto& paint = pal::record_ui_rml_frame(runtime, 320, 240);
+                    for (const auto& draw : paint.draws) {
+                        if (draw.nearest_sampling != points || !draw.texture_id)
+                            continue;
+                        const auto& v = paint.vertices.at(paint.indices.at(draw.first_index));
+                        if (v.x < 40 || v.y < 40)
+                            continue;
+                        for (const auto& t : paint.textures)
+                            if (t.id == draw.texture_id && static_cast<int>(t.width) == side &&
+                                t.width == t.height)
+                                return t.rgba;
+                    }
+                    throw std::runtime_error("transform layer raster size");
+                };
+                const auto point = tile_pixels(2, true);
+                check((*point)[12] == 120 && (*point)[13] == 120, "layer point sampling");
+                ui_set_style_property(engine, tile, "scale", "0.75");
+                check(tile_pixels(2, true) == point, "reuse across scale changes");
+                ui_set_style_property(engine, tile, "scale", "1.25");
+                static_cast<void>(tile_pixels(4, true));
+                ui_set_style_property(engine, tile, "scale", "0.75");
+                ui_set_style_property(engine, tile, "will-change", "opacity");
+                static_cast<void>(tile_pixels(4, true));
+                ui_set_style_property(engine, tile, "will-change", "transform");
+                ui_set_style_property(engine, tile, "image-rendering", "auto");
+                const auto smooth_pixels = tile_pixels(2, false);
+                check((*smooth_pixels)[0] == 30 && (*smooth_pixels)[15] == 223,
+                      "layer premultiplied filtering");
+                ui_set_style_property(engine, tile, "scale", "0.5");
+                const auto smallest = tile_pixels(1, false);
+                check((*smallest)[3] == 247 && (*smallest)[0] == 85,
+                      "multiple premultiplied reductions");
+                ui_set_style_property(engine, tile, "scale", "1");
+                ui_set_style_property(engine, tile, "will-change", "auto");
+                static_cast<void>(tile_pixels(2, false));
+                ui_set_style_property(engine, tile, "bbl-transform", "rotate(15deg)");
+                static_cast<void>(tile_pixels(4, false));
+                ui_set_style_property(engine, tile, "bbl-transform", "none");
+                static_cast<void>(tile_pixels(2, false));
+                ui_set_style_property(engine, tile, "will-change", "transform");
+                ui_set_style_property(engine, tile, "width", "6px");
+                ui_set_style_property(engine, tile, "height", "6px");
+                static_cast<void>(tile_pixels(4, false));
+                ui_set_attribute(engine, tile, "hidden", "");
+
+                // Mount only after revocation. A fresh request must fail but this one still paints.
+                ui_set_attribute(engine, from_blob, "style", "width:3px;height:3px;");
+                ui_append_to_root(engine, from_blob);
+                pal::update_ui_rml_runtime(runtime, 320, 240);
+                const auto& mounted = pal::record_ui_rml_frame(runtime, 320, 240);
+                check(std::any_of(mounted.textures.begin(), mounted.textures.end(),
+                                  [](const auto& t) {
+                                      return t.width == 3 && t.height == 3 && t.rgba &&
+                                             (*t.rgba)[2] == 100;
+                                  }),
+                      "the retained image paints after object URL revocation");
+                check(ui_get_attribute(engine, from_blob, "src") == src, "the DOM keeps its URL");
             }
 
             // clearRect cannot cut an image draw; a full clear drops everything.
@@ -179,7 +315,12 @@ int main() try {
             ui_canvas_fill(engine, canvas);
             check(throws([&] { ui_canvas_get_image_data(engine, canvas, 0, 0, 1, 1); }, ""),
                   "a path readback refuses");
-            loop.close();
+            loop.post([&] {
+                check(ui_image_complete(engine, revoked) &&
+                          ui_image_natural_width(engine, revoked) == 0,
+                      "a new request cannot reuse the revoked image");
+                loop.close();
+            });
         });
     });
     if (failure)

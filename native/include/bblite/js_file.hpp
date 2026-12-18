@@ -77,9 +77,12 @@ object_url_bytes(Engine& engine, ObjectUrlHandle url) {
     return record.bytes;
 }
 
+inline constexpr std::string_view object_url_scheme = "blob:";
+
 /** An object URL as a string: the `blob:` key naming its handle, which each `createObjectURL` mints anew. */
 [[nodiscard]] inline std::string object_url_string(ObjectUrlHandle url) {
-    return "blob:" + std::to_string(url.slot) + ":" + std::to_string(url.generation);
+    return std::string(object_url_scheme) + std::to_string(url.slot) + ":" +
+           std::to_string(url.generation);
 }
 
 /**
@@ -122,12 +125,15 @@ inline void revoke_object_url(Engine& engine, ObjectUrlHandle handle) {
     }
 }
 
+[[nodiscard]] inline bool is_object_url(std::string_view url) {
+    return url.starts_with(object_url_scheme);
+}
+
 /** The object URL a string `object_url_string` wrote names; none for another string. */
 [[nodiscard]] inline std::optional<ObjectUrlHandle> object_url_of(std::string_view url) {
-    constexpr std::string_view scheme = "blob:";
-    if (!url.starts_with(scheme))
+    if (!is_object_url(url))
         return std::nullopt;
-    const std::string_view rest = url.substr(scheme.size());
+    const std::string_view rest = url.substr(object_url_scheme.size());
     const std::size_t colon = rest.find(':');
     if (colon == std::string_view::npos)
         return std::nullopt;
@@ -144,6 +150,16 @@ inline void revoke_object_url(Engine& engine, ObjectUrlHandle handle) {
         parsed_generation.ptr != generation_text.data() + generation_text.size())
         return std::nullopt;
     return ObjectUrlHandle{slot, generation};
+}
+
+/**
+ * The object URL a loader's URL names; a load of another string, or of a
+ * revoked URL, fails as the browser's fetch of it does.
+ */
+[[nodiscard]] inline ObjectUrlHandle object_url_handle(std::string_view url) {
+    if (const auto handle = object_url_of(url))
+        return *handle;
+    throw std::runtime_error("Native object URL is unknown or has been revoked.");
 }
 
 /**

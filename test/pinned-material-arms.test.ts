@@ -23,7 +23,9 @@ import {
     GLTF_MESH_PLAN,
     GLTF_TRANSMISSION_PLAN,
     GLTF_VARIANT_PLAN,
+    parseGlbJson,
 } from "../src/gltf-document.js";
+import type { JsonObject } from "../src/json-fields.js";
 import { packageGltfLoadPlan } from "../src/gltf-load-plan.js";
 import { withMeshPlan } from "./gltf-mesh-fixture.js";
 import { importPinnedModule } from "../src/pinned-shader-composer.js";
@@ -64,7 +66,7 @@ const armNames: (keyof PinnedMaterialArms)[] = [
 ];
 
 /** Repackage a generated input using the current source schedule in an isolated test copy. */
-async function sceneAsset(scene: string): Promise<string | undefined> {
+async function sceneAsset(scene: string): Promise<JsonObject | undefined> {
     const directory = join("generated", scene, "assets");
     if (!existsSync(directory)) return undefined;
     const glb = readdirSync(directory).find((name) => /\.glb$/i.test(name));
@@ -88,7 +90,7 @@ async function sceneAsset(scene: string): Promise<string | undefined> {
         output,
         await packageGltfLoadPlan(writeGlb(source.json, source.binary), output),
     );
-    return output;
+    return parseGlbJson(output);
 }
 
 test("reports the arms a scene's own materials compose", async (t) => {

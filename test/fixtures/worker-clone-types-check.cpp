@@ -95,6 +95,40 @@ void whole_buffer_array_owns_elements() {
     require(copy.doubles.buffer() == copy.buffer, "An owned typed array and its buffer split");
 }
 
+/** Empty buffers transfer once. The same rule holds through every owner and view. */
+void detached_buffers() {
+    for (const auto count : {0u, 4u}) {
+        js::F32Array source(count);
+        const auto alias = source;
+        const auto buffer = source.buffer();
+        const js::DataView view(buffer);
+        js::BufferTransfer item(buffer);
+        pal::Transferable* list[]{&item};
+        pal::CloneReader reader(js::serialize_message(source, list));
+        const auto copy = js::clone_read<js::F32Array>(reader, reader.root());
+        require(copy.size() == count && !copy.buffer().detached(), "Received a detached buffer");
+        require(buffer.detached() && alias.buffer().detached(), "Alias missed detachment");
+        require_clone_error([&] { (void)js::serialize_message(buffer); }, "Cloned detached buffer");
+        require_clone_error([&] { (void)js::serialize_message(alias); }, "Cloned detached array");
+        require_clone_error([&] { (void)js::serialize_message(view); }, "Cloned detached view");
+        require_clone_error([&] { (void)js::serialize_message(1.0, list); }, "Transferred twice");
+    }
+
+    // A nested serialization can transfer a later entry after the list was
+    // validated, while the outer writer is still reading its source graph.
+    js::ArrayBuffer first, second;
+    js::BufferTransfer earlier(first), later(second);
+    pal::Transferable* both[]{&earlier, &later};
+    pal::CloneWriter writer(both);
+    const auto root = writer.add(1.0);
+    pal::Transferable* nested[]{&later};
+    (void)js::serialize_message(1.0, nested);
+    require_clone_error([&] { (void)std::move(writer).finish(root); },
+                        "Transferred a detached entry");
+    require(!first.detached() && second.detached(),
+            "Reentrant transfer detached an earlier buffer");
+}
+
 /** Borrowed native bytes join aliases by address. */
 void borrowed_buffers() {
     std::vector<float> native{1.0F, 2.0F};
@@ -208,6 +242,7 @@ int main() {
     try {
         views_share_one_buffer();
         whole_buffer_array_owns_elements();
+        detached_buffers();
         borrowed_buffers();
         views_refuse_malformed_messages();
         collections_keep_graphs();

@@ -70,7 +70,7 @@ export interface NativeStructFieldsContext {
     readonly representation: (value: IrStored) => IrRepresentation;
     readonly isCandidate: (value: Allocation) => boolean;
     readonly find: (value: Allocation) => Allocation;
-    readonly holds: (value: object) => readonly Allocation[];
+    readonly holds: (value: IrExpression) => readonly Allocation[];
     readonly members: (root: Allocation) => readonly Allocation[];
     readonly fieldNames: (layouts: readonly IrLayout[]) => string[];
     readonly lacked: (layouts: readonly IrLayout[], name: string) => boolean;

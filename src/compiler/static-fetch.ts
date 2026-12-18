@@ -45,6 +45,8 @@ export function readablePackagedAsset(
 export interface PackagedFetchCandidate {
     readonly key: string;
     readonly logicalSource: string;
+    /** Resolved once, before the registry makes a source entry-relative. */
+    readonly file: string;
     readonly output: string;
 }
 
@@ -55,9 +57,13 @@ export interface PackagedFetchCandidate {
  * fetched, as a URL outside the package does.
  */
 export function packagedFetchCandidate(
-    context: Pick<StaticFetchContext, "assetRegistry" | "options">,
+    context: Pick<StaticFetchContext, "assetRegistry" | "options"> & {
+        readonly fetchCandidates: Map<string, PackagedFetchCandidate>;
+    },
     logicalSource: string,
 ): PackagedFetchCandidate {
+    const known = context.fetchCandidates.get(logicalSource);
+    if (known) return known;
     const source = resolveBundledAsset(
         logicalSource,
         context.options.fileName,
@@ -66,13 +72,16 @@ export function packagedFetchCandidate(
     const missing =
         deploymentAssetSource(logicalSource, context.options) === source &&
         !readablePackagedAsset(context, source);
-    return {
+    const candidate = {
         key: logicalSource,
         logicalSource,
+        file: localAssetPath(source, context.options.fileName) ?? source,
         output: missing
             ? ""
             : context.assetRegistry.registerAsset(source, "binary").output,
     };
+    context.fetchCandidates.set(logicalSource, candidate);
+    return candidate;
 }
 
 /**
@@ -87,7 +96,7 @@ export function packagedFetchCpp(
     const entries = candidates.map(({ key, logicalSource, output }) =>
         packagedFetchEntry(context, key, logicalSource, output),
     );
-    return `bbl::pal::fetch_packaged(${selected}, std::array<bbl::pal::PackagedFetchEntry, ${entries.length}>{{${entries.join(", ")}}})`;
+    return `bbl::pal::fetch_packaged(${selected}, ${context.cppString(deploymentUrl(context.options).href)}, std::array<bbl::pal::PackagedFetchEntry, ${entries.length}>{{${entries.join(", ")}}})`;
 }
 
 /**
@@ -244,31 +253,4 @@ export function listFiles(directory: string): string[] {
         }
     }
     return result.sort();
-}
-
-/**
- * The file a packaged response's bytes come from, resolved: a registered
- * source is entry-relative, and registering it again must not read it as a
- * URL beneath the deployment's base.
- */
-function fetchedFile(
-    context: Pick<LoweringServices, "options">,
-    source: string,
-): string {
-    return localAssetPath(source, context.options.fileName) ?? source;
-}
-
-/** The file a packaged fetch of `logicalSource` serves, as its bytes are read at generation. */
-export function packagedFetchedFile(
-    context: Pick<LoweringServices, "options">,
-    logicalSource: string,
-): string {
-    return fetchedFile(
-        context,
-        resolveBundledAsset(
-            logicalSource,
-            context.options.fileName,
-            context.options,
-        ),
-    );
 }

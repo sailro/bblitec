@@ -1,14 +1,14 @@
 Fonts and text layout/rasterization: fractional CSS font sizes, fractional
 FreeType advances, kerning and letter-spacing through word wrapping,
 selection and geometry, owning FontFaceHandle with bounded caches and
-shared fallback bitmaps (registered in Source/Core/CMakeLists.txt alongside
+bitmap strike selection and shared fallback bitmaps (registered in Source/Core/CMakeLists.txt alongside
 Android/Apple Boost::charconv linkage), emergency overflow-wrap, collapsible
 white-space handling, legacy line-clamp ellipsis, subpixel text raster
-origin tracking, and search-field text clipping. See also closed upstream
+retained origin tracking and paint-matrix rasterization, device-scale glyphs, local baselines and per-line shadow offsets for axis-aligned reductions, fractional text-shadow kernels, and search-field text clipping. See also closed upstream
 issue https://github.com/mikke89/RmlUi/issues/1003.
 
 diff --git a/Include/RmlUi/Core/ElementText.h b/Include/RmlUi/Core/ElementText.h
-index 4a23085..507ca22 100644
+index 4a23085..18e366d 100644
 --- a/Include/RmlUi/Core/ElementText.h
 +++ b/Include/RmlUi/Core/ElementText.h
 @@ -41,6 +41,10 @@ public:
@@ -22,14 +22,47 @@ index 4a23085..507ca22 100644
  
  	/// Prevents the element from dirtying its document's layout when its text is changed.
  	void SuppressAutoLayout();
-@@ -83,6 +87,7 @@ private:
+@@ -82,7 +86,18 @@ private:
+ 		Geometry geometry;
  		Texture texture;
  	};
++	// A transformed glyph mesh keeps the device face's texture sources alive.
++	FontFaceHandle raster_face;
++	struct Raster {
++		float scale = 1;
++		Vector2f phase = {0, 0};
++		float baseline_origin = 0;
++		float baseline_shift = 0;
++	};
++	Raster GetRaster(Vector2f translation, Vector2f origin) const;
++	Raster raster;
  	Vector<TexturedGeometry> geometry;
 +	Vector2f geometry_origin = {0, 0};
  
  	// The decoration geometry we've generated for this string.
  	UniquePtr<Geometry> decoration;
+diff --git a/Include/RmlUi/Core/FontEffectInstancer.h b/Include/RmlUi/Core/FontEffectInstancer.h
+index 83068c8c4..ea643bf0f 100644
+--- a/Include/RmlUi/Core/FontEffectInstancer.h
++++ b/Include/RmlUi/Core/FontEffectInstancer.h
+@@ -1,5 +1,6 @@
+ #pragma once
+ 
++#include "FontFaceCache.h"
+ #include "Header.h"
+ #include "PropertyDictionary.h"
+ #include "PropertySpecification.h"
+@@ -52,6 +53,10 @@ private:
+ 	// Properties that define the geometry.
+ 	SmallUnorderedSet<PropertyId> volatile_properties;
+ 
++	// Layer configurations compare effects by identity. Reuse an instance while
++	// any device face still holds it, including across translation and repaint.
++	FontFaceCache<std::pair<String, float>, FontEffect> scaled_effects;
++	friend class PropertyParserFontEffect;
+ 	friend class Rml::Factory;
+ };
+ 
 diff --git a/Include/RmlUi/Core/FontEngineInterface.h b/Include/RmlUi/Core/FontEngineInterface.h
 index ac15f59..158a448 100644
 --- a/Include/RmlUi/Core/FontEngineInterface.h
@@ -240,14 +273,19 @@ index ea0628a..7e98b8f 100644
  	const FontMetrics& metrics = font_engine_interface->GetFontMetrics(font_face_handle);
  	const RenderBox render_box = element->GetRenderBox(element_data.paint_area);
 diff --git a/Source/Core/ElementText.cpp b/Source/Core/ElementText.cpp
-index fe1dd2e..96d7ea8 100644
+index fe1dd2e..b1b19cf 100644
 --- a/Source/Core/ElementText.cpp
 +++ b/Source/Core/ElementText.cpp
-@@ -14,31 +14,90 @@
+@@ -11,34 +11,95 @@
+ #include "../../Include/RmlUi/Core/RenderManager.h"
+ #include "../../Include/RmlUi/Core/TextShapingContext.h"
+ #include "ComputeProperty.h"
++#include "PropertyParserFontEffect.h"
  #include "ElementDefinition.h"
  #include "ElementStyle.h"
  #include "TransformState.h"
 -#include <limits>
++#include <stdexcept>
  
  namespace Rml {
  
@@ -345,17 +383,17 @@ index fe1dd2e..96d7ea8 100644
  static TextOverflowResolved ResolveTextOverflow(Element* parent, FontFaceHandle font_face_handle)
  {
  	if (!parent)
-@@ -62,14 +121,11 @@ static TextOverflowResolved ResolveTextOverflow(Element* parent, FontFaceHandle
+@@ -62,14 +123,11 @@ static TextOverflowResolved ResolveTextOverflow(Element* parent, FontFaceHandle
  		return result;
  	};
  
 -	const float overflow_width = parent->GetScrollLeft() + box.GetSize().x + AccumulateRightSideEdgesUpTo(box, clip_area);
+-
+-	constexpr char ellipsis_chars[] = "\xE2\x80\xA6"; // U+2026
+-	constexpr char dots_chars[] = "...";
 +	const float overflow_width =
 +		parent->GetScrollLeft() + box.GetSize().x + AccumulateRightSideEdgesUpTo(box, clip_area) - parent->GetClipAreaRightInset();
  
--	constexpr char ellipsis_chars[] = "\xE2\x80\xA6"; // U+2026
--	constexpr char dots_chars[] = "...";
--
 -	String overflow_text = (text_overflow == Style::TextOverflow::String
 -			? parent->GetComputedValues().text_overflow_string()
 -			: (GetFontEngineInterface()->GetFontMetrics(font_face_handle).has_ellipsis ? ellipsis_chars : dots_chars));
@@ -364,14 +402,67 @@ index fe1dd2e..96d7ea8 100644
  
  	return TextOverflowResolved{
  		true,
-@@ -133,6 +189,14 @@ void ElementText::OnRender()
+@@ -111,6 +169,7 @@ void ElementText::SetText(const String& _text)
+ {
+ 	if (text != _text)
+ 	{
++		InvalidatePaintOrigin();
+ 		text = _text;
+ 
+ 		if (dirty_layout_on_change)
+@@ -123,6 +182,41 @@ const String& ElementText::GetText() const
+ 	return text;
+ }
+ 
++ElementText::Raster ElementText::GetRaster(Vector2f translation, Vector2f origin) const
++{
++	const auto* state = GetTransformState();
++	const auto* matrix = state ? state->GetPaintTransform() : nullptr;
++	if (!matrix)
++		return {};
++
++	// Paint axis-aligned reductions at device size. A separately composited
++	// layer instead scales the original bitmap.
++	const float scale = ElementUtilities::GetPaintReduction(*matrix);
++	if (scale == 1)
++		return {};
++	const auto base = *matrix * Vector4f(translation.x - origin.x, translation.y - origin.y, 0, 1);
++	if (GetComputedValues().font_size() * scale < 1)
++		return {};
++
++	Element* host = nullptr;
++	for (auto* parent = GetParentNode(); parent; parent = parent->GetParentNode())
++	{
++		if (ElementUtilities::IsTransformLayer(*parent))
++			return {};
++		if (!host && parent->GetComputedValues().transform())
++			host = parent;
++	}
++	if (!host)
++		return {};
++
++	// Snap the box and each local baseline before scaling. Adding fractional
++	// corrections after scaling can put a half-pixel baseline on the wrong side.
++	const float top = ElementUtilities::GetPaintOffset(*host, BoxArea::Border).Round().y;
++	const auto box = *matrix * Vector4f(0, top, 0, 1);
++	return {scale, {base.x - Math::RoundDown(base.x), base.y - Math::RoundDown(base.y)}, translation.y - top,
++		box.y - Math::RoundDown(base.y)};
++}
++
+ void ElementText::OnRender()
+ {
+ 	RMLUI_ZoneScoped;
+@@ -133,12 +227,23 @@ void ElementText::OnRender()
  
  	RenderManager& render_manager = GetContext()->GetRenderManager();
  
-+	const Vector2f translation = GetAbsoluteOffset();
++	const Vector2f translation = ElementUtilities::GetPaintOffset(*this, BoxArea::Content);
 +	const Vector2f raster_origin = translation - Vector2f(Math::RoundDown(translation.x), Math::RoundDown(translation.y));
-+	if (raster_origin != geometry_origin)
++	const Raster next = GetRaster(translation, raster_origin);
++	if (raster_origin != geometry_origin || next.scale != raster.scale || next.phase != raster.phase ||
++		next.baseline_origin != raster.baseline_origin || next.baseline_shift != raster.baseline_shift)
 +	{
++		raster = next;
 +		geometry_origin = raster_origin;
 +		geometry_dirty = true;
 +	}
@@ -379,7 +470,14 @@ index fe1dd2e..96d7ea8 100644
  	// If our font effects have potentially changed, update it and force a geometry generation if necessary.
  	if (font_effects_dirty && UpdateFontEffects())
  		geometry_dirty = true;
-@@ -171,8 +235,6 @@ void ElementText::OnRender()
+ 
+ 	// Dirty geometry if font version has changed.
+-	int new_version = GetFontEngineInterface()->GetVersion(font_face_handle);
++	int new_version = GetFontEngineInterface()->GetVersion(raster_face ? raster_face : font_face_handle);
+ 	if (new_version != font_handle_version)
+ 	{
+ 		font_handle_version = new_version;
+@@ -171,8 +276,6 @@ void ElementText::OnRender()
  		generated_decoration = decoration_property;
  	}
  
@@ -388,7 +486,7 @@ index fe1dd2e..96d7ea8 100644
  	bool render = true;
  
  	// Do a visibility test against the scissor region to avoid unnecessary render calls. Instead of handling
-@@ -204,7 +266,7 @@ void ElementText::OnRender()
+@@ -204,7 +307,7 @@ void ElementText::OnRender()
  	if (render)
  	{
  		for (size_t i = 0; i < geometry.size(); ++i)
@@ -397,7 +495,7 @@ index fe1dd2e..96d7ea8 100644
  	}
  
  	if (decoration)
-@@ -245,6 +307,7 @@ bool ElementText::GenerateLine(String& line, int& line_length, float& line_width
+@@ -245,6 +348,7 @@ bool ElementText::GenerateLine(String& line, int& line_length, float& line_width
  	const TextShapingContext text_shaping_context{computed.language(), computed.direction(), computed.font_kerning(), computed.letter_spacing()};
  	TextTransform text_transform_property = computed.text_transform();
  	WordBreak word_break = computed.word_break();
@@ -405,7 +503,7 @@ index fe1dd2e..96d7ea8 100644
  
  	FontEngineInterface* font_engine_interface = GetFontEngineInterface();
  
-@@ -265,20 +328,41 @@ bool ElementText::GenerateLine(String& line, int& line_length, float& line_width
+@@ -265,20 +369,41 @@ bool ElementText::GenerateLine(String& line, int& line_length, float& line_width
  		// Generate the next token and determine its pixel-length.
  		bool break_line = BuildToken(token, next_token_begin, string_end, line.empty() && trim_whitespace_prefix, collapse_white_space,
  			break_at_endline, text_transform_property, decode_escape_characters);
@@ -452,7 +550,7 @@ index fe1dd2e..96d7ea8 100644
  					const int token_max_size = int(next_token_begin - token_begin);
  					const char* partial_string_end = token_begin + token_max_size;
  
-@@ -353,6 +437,22 @@ void ElementText::AddLine(Vector2f line_position, String line)
+@@ -353,6 +478,22 @@ void ElementText::AddLine(Vector2f line_position, String line)
  	geometry_dirty = true;
  }
  
@@ -475,14 +573,65 @@ index fe1dd2e..96d7ea8 100644
  void ElementText::SuppressAutoLayout()
  {
  	dirty_layout_on_change = false;
-@@ -493,12 +593,13 @@ void ElementText::GenerateGeometry(RenderManager& render_manager, const FontFace
+@@ -378,6 +519,7 @@ void ElementText::OnPropertyChange(const PropertyIdSet& changed_properties)
  
- 	for (Line& line : lines)
+ 		if (colour_changed)
+ 		{
++			InvalidatePaintOrigin();
+ 			colour = new_colour;
+ 		}
+ 		if (opacity_changed)
+@@ -398,6 +540,7 @@ void ElementText::OnPropertyChange(const PropertyIdSet& changed_properties)
+ 		changed_properties.Contains(PropertyId::RmlUi_Direction) || //
+ 		changed_properties.Contains(PropertyId::TextOverflow))
  	{
++		InvalidatePaintOrigin();
+ 		font_face_changed = true;
+ 		geometry_dirty = true;
+ 
+@@ -491,14 +634,45 @@ void ElementText::GenerateGeometry(RenderManager& render_manager, const FontFace
+ 	TexturedMeshList mesh_list;
+ 	mesh_list.reserve(geometry.size());
+ 
++	auto* engine = GetFontEngineInterface();
++	FontFaceHandle device;
++	if (raster.scale != 1)
++		device = engine->GetFontFaceHandle(computed.font_family(), computed.font_style(), computed.font_weight(),
++			computed.font_size() * raster.scale);
++
++	FontEffectsPtr effects;
++	if (device && computed.has_font_effect())
++		if (const Property* p = GetProperty(PropertyId::FontEffect))
++			effects = p->Get<FontEffectsPtr>();
++	font_handle_version = engine->GetVersion(device ? device : font_face_handle);
++	auto paint_context = text_shaping_context;
++	paint_context.letter_spacing *= raster.scale;
++	const auto paint = [&](Line& line, StringView value) {
++		Vector2f position = line.position + geometry_origin;
++		if (!device)
++			return engine->GenerateString(render_manager, font_face_handle, font_effects_handle, value, position, colour, opacity, text_shaping_context, mesh_list);
++
++		position.x = position.x * raster.scale + raster.phase.x;
++		const float baseline = Math::RoundDown(raster.baseline_origin + line.position.y + .5f);
++		position.y = baseline * raster.scale + raster.baseline_shift;
++		FontEffectsHandle paint_effects = 0;
++		if (effects)
++		{
++			Property scaled;
++			if (!PropertyParserFontEffect::ParseScaled(scaled, effects->value, raster.scale, baseline, raster.baseline_shift))
++				throw std::runtime_error("Cannot rasterize scaled font effects.");
++			paint_effects = engine->PrepareFontEffects(device, scaled.Get<FontEffectsPtr>()->list);
++		}
++		engine->GenerateString(render_manager, device, paint_effects, value, position, colour, opacity, paint_context, mesh_list);
++		// Elision, decorations and culling use layout widths, not raster advances.
++		return engine->GetStringWidth(font_face_handle, value, text_shaping_context);
++	};
+ 	for (Line& line : lines)
+-	{
 -		line.width = GetFontEngineInterface()->GenerateString(render_manager, font_face_handle, font_effects_handle, line.text, line.position, colour,
-+		line.width = GetFontEngineInterface()->GenerateString(render_manager, font_face_handle, font_effects_handle, line.text, line.position + geometry_origin, colour,
- 			opacity, text_shaping_context, mesh_list);
- 	}
+-			opacity, text_shaping_context, mesh_list);
+-	}
++		line.width = paint(line, line.text);
  
 -	const auto text_overflows_on_line = [&](const Line& line) { return line.position.x + line.width > text_overflow.overflow_width; };
 -	if (text_overflow.enabled && std::any_of(lines.begin(), lines.end(), text_overflows_on_line))
@@ -492,7 +641,7 @@ index fe1dd2e..96d7ea8 100644
  	{
  		mesh_list.clear();
  
-@@ -512,20 +613,20 @@ void ElementText::GenerateGeometry(RenderManager& render_manager, const FontFace
+@@ -512,23 +686,27 @@ void ElementText::GenerateGeometry(RenderManager& render_manager, const FontFace
  			StringIteratorU8 view(line.text, line.text.size());
  			--view;
  
@@ -516,13 +665,29 @@ index fe1dd2e..96d7ea8 100644
  				text_submit_view = abbreviated_text;
  			}
  
- 			line.width = GetFontEngineInterface()->GenerateString(render_manager, font_face_handle, font_effects_handle, text_submit_view,
+-			line.width = GetFontEngineInterface()->GenerateString(render_manager, font_face_handle, font_effects_handle, text_submit_view,
 -				line.position, colour, opacity, text_shaping_context, mesh_list);
-+				line.position + geometry_origin, colour, opacity, text_shaping_context, mesh_list);
++			line.width = paint(line, text_submit_view);
  		}
  	}
  
-@@ -678,6 +779,19 @@ static bool BuildToken(String& token, const char*& token_begin, const char* stri
++	if (device)
++		for (auto& part : mesh_list)
++			for (auto& vertex : part.mesh.vertices)
++				vertex.position = (vertex.position - raster.phase) / raster.scale;
++
+ 	// Apply the new geometry and textures. Reuse the old geometry if the mesh matches, which can be relatively common
+ 	// where the layout is changed in a way that does not visually affect this element.
+ 	geometry.resize(mesh_list.size());
+@@ -540,6 +718,7 @@ void ElementText::GenerateGeometry(RenderManager& render_manager, const FontFace
+ 		geometry[i].texture = mesh_list[i].texture;
+ 	}
+ 
++	raster_face = std::move(device);
+ 	generated_decoration = Style::TextDecoration::None;
+ 	geometry_dirty = false;
+ }
+@@ -678,6 +857,19 @@ static bool BuildToken(String& token, const char*& token_begin, const char* stri
  		}
  		else
  		{
@@ -542,6 +707,117 @@ index fe1dd2e..96d7ea8 100644
  			if (text_transformation == Style::TextTransform::Uppercase)
  			{
  				if (character >= 'a' && character <= 'z')
+diff --git a/Source/Core/FontEffectGlow.cpp b/Source/Core/FontEffectGlow.cpp
+index 18deb806f..9eb808c1b 100644
+--- a/Source/Core/FontEffectGlow.cpp
++++ b/Source/Core/FontEffectGlow.cpp
+@@ -1,9 +1,13 @@
+ #include "FontEffectGlow.h"
+ #include "../../Include/RmlUi/Core/PropertyDefinition.h"
+ #include "Memory.h"
++#include <cmath>
++#include <stdexcept>
+ 
+ namespace Rml {
+ 
++static constexpr int MaxGlowExtent = 16384;
++
+ FontEffectGlow::FontEffectGlow()
+ {
+ 	width_blur = 0;
+@@ -19,14 +23,38 @@ bool FontEffectGlow::HasUniqueTexture() const
+ 	return true;
+ }
+ 
+-bool FontEffectGlow::Initialise(int _width_outline, int _width_blur, Vector2i _offset)
++// A sampled Gaussian collapses too quickly at subpixel radii. Use the
++// discrete Gaussian I_n(sigma^2) for small kernels. Both are normalized below.
++static float ShadowWeight(int n, float sigma)
+ {
+-	if (_width_outline < 0 || _width_blur < 0)
++	if (sigma >= 2)
++		return Math::Exp(-float(n) * float(n) / (2 * sigma * sigma));
++
++	const float half_variance = sigma * sigma * .5f;
++	float term = 1;
++	for (int k = 1; k <= n; ++k)
++		term *= half_variance / float(k);
++	float weight = term;
++	for (int k = 1; term > 1e-7f; ++k)
++	{
++		term *= half_variance * half_variance / float(k * (k + n));
++		weight += term;
++	}
++	return weight;
++}
++
++bool FontEffectGlow::Initialise(int _width_outline, float _width_blur, Vector2i _offset)
++{
++	if (_width_outline < 0 || !std::isfinite(_width_blur) || _width_blur < 0 || _width_blur > MaxGlowExtent || _width_outline >= MaxGlowExtent / 2)
+ 		return false;
+ 
+ 	width_outline = _width_outline;
+-	width_blur = _width_blur;
++	// CSS text shadows have no outline. Their blur length is twice sigma.
++	const float sigma = _width_blur * 0.5f;
++	width_blur = width_outline ? int(_width_blur) : (sigma <= 1.f / 3.f ? 0 : Math::RoundUpToInteger(3 * sigma));
+ 	combined_width = width_blur + width_outline;
++	if (combined_width >= MaxGlowExtent / 2)
++		return false;
+ 	offset = _offset;
+ 
+ 	// Outline filter.
+@@ -61,7 +89,8 @@ bool FontEffectGlow::Initialise(int _width_outline, int _width_blur, Vector2i _o
+ 
+ 	for (int x = -width_blur; x <= width_blur; ++x)
+ 	{
+-		float weight = gain * Math::Exp(-Math::SquareRoot(float(x * x) / two_variance));
++		const float weight = width_outline ? gain * Math::Exp(-Math::SquareRoot(float(x * x) / two_variance)) :
++			ShadowWeight(Math::Absolute(x), sigma);
+ 
+ 		filter_blur_x[0][x + width_blur] = weight;
+ 		filter_blur_y[x + width_blur][0] = weight;
+@@ -80,8 +109,10 @@ bool FontEffectGlow::Initialise(int _width_outline, int _width_blur, Vector2i _o
+ 
+ bool FontEffectGlow::GetGlyphMetrics(Vector2i& origin, Vector2i& dimensions, const FontGlyph& /*glyph*/) const
+ {
+-	if (dimensions.x * dimensions.y > 0)
++	if (dimensions.x > 0 && dimensions.y > 0)
+ 	{
++		if (dimensions.x > MaxGlowExtent - 2 * combined_width || dimensions.y > MaxGlowExtent - 2 * combined_width)
++			throw std::runtime_error("Font effect exceeds the supported texture extent.");
+ 		origin.x += offset.x - combined_width;
+ 		origin.y += offset.y - combined_width;
+ 
+@@ -133,13 +164,13 @@ SharedPtr<FontEffect> FontEffectGlowInstancer::InstanceFontEffect(const String&
+ {
+ 	Vector2i offset;
+ 	int width_outline = properties.GetProperty(id_width_outline)->Get<int>();
+-	int width_blur = properties.GetProperty(id_width_blur)->Get<int>();
++	float width_blur = properties.GetProperty(id_width_blur)->Get<float>();
+ 	offset.x = properties.GetProperty(id_offset_x)->Get<int>();
+ 	offset.y = properties.GetProperty(id_offset_y)->Get<int>();
+ 	Colourb color = properties.GetProperty(id_color)->Get<Colourb>();
+ 
+ 	if (width_blur < 0)
+-		width_blur = width_outline;
++		width_blur = float(width_outline);
+ 
+ 	auto font_effect = MakeShared<FontEffectGlow>();
+ 	if (font_effect->Initialise(width_outline, width_blur, offset))
+diff --git a/Source/Core/FontEffectGlow.h b/Source/Core/FontEffectGlow.h
+index f16f2d969..b436c8bdb 100644
+--- a/Source/Core/FontEffectGlow.h
++++ b/Source/Core/FontEffectGlow.h
+@@ -18,7 +18,7 @@ public:
+ 	FontEffectGlow();
+ 	virtual ~FontEffectGlow();
+ 
+-	bool Initialise(int width_outline, int width_blur, Vector2i offset);
++	bool Initialise(int width_outline, float width_blur, Vector2i offset);
+ 
+ 	bool HasUniqueTexture() const override;
+ 
 diff --git a/Source/Core/FontEngineDefault/FontEngineInterfaceDefault.cpp b/Source/Core/FontEngineDefault/FontEngineInterfaceDefault.cpp
 index 7f7f911..3e39531 100644
 --- a/Source/Core/FontEngineDefault/FontEngineInterfaceDefault.cpp
@@ -967,7 +1243,7 @@ index b251029..7b14283 100644
  	/// Adds a new face to the family.
  	/// @param[in] ft_face The previously loaded FreeType face.
 diff --git a/Source/Core/FontEngineDefault/FontProvider.cpp b/Source/Core/FontEngineDefault/FontProvider.cpp
-index 94f9733..28351b3 100644
+index 94f9733..f44909a 100644
 --- a/Source/Core/FontEngineDefault/FontProvider.cpp
 +++ b/Source/Core/FontEngineDefault/FontProvider.cpp
 @@ -47,7 +47,7 @@ FontProvider& FontProvider::Get()
@@ -1008,7 +1284,7 @@ index 94f9733..28351b3 100644
  	{
 -		auto it_fallback_face = std::find(fallback_font_faces.begin(), fallback_font_faces.end(), face_ptr);
 +		auto it_fallback_face = std::find_if(fallback_font_faces.begin(), fallback_font_faces.end(),
-+			[face_ptr](const FallbackFontFace& entry) { return entry.face == face_ptr; });
++			[candidate = face_ptr](const FallbackFontFace& entry) { return entry.face == candidate; });
  		if (it_fallback_face == fallback_font_faces.end())
  		{
 -			fallback_font_faces.push_back(face_ptr);
@@ -1059,18 +1335,21 @@ index 7b2c139..3e13545 100644
  
  	FontFamilyMap font_families;
 diff --git a/Source/Core/FontEngineDefault/FreeTypeInterface.cpp b/Source/Core/FontEngineDefault/FreeTypeInterface.cpp
-index a46ce1d..3eeb532 100644
+index a46ce1d..3fdae65 100644
 --- a/Source/Core/FontEngineDefault/FreeTypeInterface.cpp
 +++ b/Source/Core/FontEngineDefault/FreeTypeInterface.cpp
-@@ -2,6 +2,7 @@
+@@ -2,9 +2,9 @@
  #include "../../../Include/RmlUi/Core/ComputedValues.h"
  #include "../../../Include/RmlUi/Core/FontMetrics.h"
  #include "../../../Include/RmlUi/Core/Log.h"
 +#include <cmath>
  #include <algorithm>
  #include <ft2build.h>
- #include <limits.h>
-@@ -15,9 +16,9 @@ namespace Rml {
+-#include <limits.h>
+ #include <string.h>
+ #include FT_FREETYPE_H
+ #include FT_MULTIPLE_MASTERS_H
+@@ -15,9 +15,9 @@ namespace Rml {
  static FT_Library ft_library = nullptr;
  
  static bool BuildGlyph(FT_Face ft_face, Character character, FontGlyphMap& glyphs, float bitmap_scaling_factor);
@@ -1082,7 +1361,7 @@ index a46ce1d..3eeb532 100644
  static void BitmapDownscale(byte* bitmap_new, int new_width, int new_height, const byte* bitmap_source, int width, int height, int pitch,
  	ColorFormat color_format);
  
-@@ -174,7 +175,7 @@ void FreeType::GetFaceStyle(FontFaceHandleFreetype in_face, String* font_family,
+@@ -174,7 +174,7 @@ void FreeType::GetFaceStyle(FontFaceHandleFreetype in_face, String* font_family,
  	}
  }
  
@@ -1091,7 +1370,7 @@ index a46ce1d..3eeb532 100644
  {
  	FT_Face ft_face = (FT_Face)face;
  
-@@ -193,7 +194,7 @@ bool FreeType::InitialiseFaceHandle(FontFaceHandleFreetype face, int font_size,
+@@ -193,7 +193,7 @@ bool FreeType::InitialiseFaceHandle(FontFaceHandleFreetype face, int font_size,
  	return true;
  }
  
@@ -1100,7 +1379,7 @@ index a46ce1d..3eeb532 100644
  {
  	FT_Face ft_face = (FT_Face)face;
  
-@@ -211,7 +212,7 @@ bool FreeType::AppendGlyph(FontFaceHandleFreetype face, int font_size, Character
+@@ -211,7 +211,7 @@ bool FreeType::AppendGlyph(FontFaceHandleFreetype face, int font_size, Character
  	return true;
  }
  
@@ -1109,7 +1388,7 @@ index a46ce1d..3eeb532 100644
  {
  	FT_Face ft_face = (FT_Face)face;
  
-@@ -229,12 +230,12 @@ int FreeType::GetKerning(FontFaceHandleFreetype face, int font_size, Character l
+@@ -229,12 +229,12 @@ int FreeType::GetKerning(FontFaceHandleFreetype face, int font_size, Character l
  	FT_Vector ft_kerning;
  
  	FT_Error ft_error = FT_Get_Kerning(ft_face, FT_Get_Char_Index(ft_face, (FT_ULong)lhs), FT_Get_Char_Index(ft_face, (FT_ULong)rhs),
@@ -1124,7 +1403,7 @@ index a46ce1d..3eeb532 100644
  	return kerning;
  }
  
-@@ -245,7 +246,7 @@ bool FreeType::HasKerning(FontFaceHandleFreetype face)
+@@ -245,7 +245,7 @@ bool FreeType::HasKerning(FontFaceHandleFreetype face)
  	return FT_HAS_KERNING(ft_face);
  }
  
@@ -1133,7 +1412,7 @@ index a46ce1d..3eeb532 100644
  {
  	if (load_default_glyphs)
  	{
-@@ -265,7 +266,7 @@ static void BuildGlyphMap(FT_Face ft_face, int size, FontGlyphMap& glyphs, const
+@@ -265,7 +265,7 @@ static void BuildGlyphMap(FT_Face ft_face, int size, FontGlyphMap& glyphs, const
  	if (it == glyphs.end())
  	{
  		FontGlyph glyph;
@@ -1142,7 +1421,7 @@ index a46ce1d..3eeb532 100644
  		glyph.advance = glyph.bitmap_dimensions.x + 2;
  		glyph.bearing = {1, glyph.bitmap_dimensions.y};
  
-@@ -293,7 +294,9 @@ static bool BuildGlyph(FT_Face ft_face, const Character character, FontGlyphMap&
+@@ -293,7 +293,9 @@ static bool BuildGlyph(FT_Face ft_face, const Character character, FontGlyphMap&
  	if (index == 0)
  		return false;
  
@@ -1153,7 +1432,7 @@ index a46ce1d..3eeb532 100644
  	if (error != 0)
  	{
  #ifdef RMLUI_DEBUG
-@@ -333,7 +336,7 @@ static bool BuildGlyph(FT_Face ft_face, const Character character, FontGlyphMap&
+@@ -333,7 +335,7 @@ static bool BuildGlyph(FT_Face ft_face, const Character character, FontGlyphMap&
  
  	glyph.bearing.x = ft_glyph->bitmap_left;
  	glyph.bearing.y = ft_glyph->bitmap_top;
@@ -1162,7 +1441,7 @@ index a46ce1d..3eeb532 100644
  	glyph.bitmap_dimensions.x = ft_glyph->bitmap.width;
  	glyph.bitmap_dimensions.y = ft_glyph->bitmap.rows;
  
-@@ -342,7 +345,7 @@ static bool BuildGlyph(FT_Face ft_face, const Character character, FontGlyphMap&
+@@ -342,7 +344,7 @@ static bool BuildGlyph(FT_Face ft_face, const Character character, FontGlyphMap&
  	if (scale_bitmap)
  	{
  		glyph.bearing = Vector2i(Vector2f(glyph.bearing) * bitmap_scaling_factor);
@@ -1171,7 +1450,7 @@ index a46ce1d..3eeb532 100644
  		glyph.bitmap_dimensions = Vector2i(Vector2f(glyph.bitmap_dimensions) * bitmap_scaling_factor);
  	}
  
-@@ -468,27 +471,31 @@ static void GenerateMetrics(FT_Face ft_face, FontMetrics& metrics, float bitmap_
+@@ -468,33 +470,30 @@ static void GenerateMetrics(FT_Face ft_face, FontMetrics& metrics, float bitmap_
  	metrics.has_ellipsis = (ellipsis_index != 0);
  }
  
@@ -1193,22 +1472,29 @@ index a46ce1d..3eeb532 100644
  	// If setting char size fails, try to select a bitmap strike instead when available.
  	if (error != 0 && FT_HAS_FIXED_SIZES(ft_face))
  	{
- 		constexpr int a_big_number = INT_MAX / 2;
+-		constexpr int a_big_number = INT_MAX / 2;
 -		int heuristic_min = INT_MAX;
-+		float heuristic_min = float(INT_MAX);
++		// Prefer the smallest strike at or above the requested size, otherwise the largest.
  		int index_min = -1;
- 
- 		// Select the bitmap strike with the smallest size *above* font_size, or else the largest size.
+-
+-		// Select the bitmap strike with the smallest size *above* font_size, or else the largest size.
  		for (int i = 0; i < ft_face->num_fixed_sizes; i++)
  		{
 -			const int size_diff = ft_face->available_sizes[i].height - font_size;
 -			const int heuristic = (size_diff < 0 ? a_big_number - size_diff : size_diff);
-+			const float size_diff = ft_face->available_sizes[i].height - font_size;
-+			const float heuristic = (size_diff < 0 ? a_big_number - size_diff : size_diff);
+-
+-			if (heuristic < heuristic_min)
+-			{
++			const int height = ft_face->available_sizes[i].height;
++			const int selected = index_min < 0 ? 0 : ft_face->available_sizes[index_min].height;
++			if (selected < font_size ? height > selected : height >= font_size && height < selected)
+ 				index_min = i;
+-				heuristic_min = heuristic;
+-			}
+ 		}
  
- 			if (heuristic < heuristic_min)
- 			{
-@@ -512,7 +519,7 @@ static bool SetFontSize(FT_Face ft_face, int font_size, float& out_bitmap_scalin
+ 		if (index_min >= 0)
+@@ -512,7 +511,7 @@ static bool SetFontSize(FT_Face ft_face, int font_size, float& out_bitmap_scalin
  
  	if (error != 0)
  	{
@@ -1268,3 +1554,110 @@ index f66c488..d85e439 100644
  	StringView /*string*/, Vector2f /*position*/, ColourbPremultiplied /*colour*/, float /*opacity*/,
  	const TextShapingContext& /*text_shaping_context*/, TexturedMeshList& /*mesh_list*/)
  {
+diff --git a/Source/Core/PropertyParserFontEffect.cpp b/Source/Core/PropertyParserFontEffect.cpp
+index f2f12c281..22853eaf6 100644
+--- a/Source/Core/PropertyParserFontEffect.cpp
++++ b/Source/Core/PropertyParserFontEffect.cpp
+@@ -2,7 +2,9 @@
+ #include "../../Include/RmlUi/Core/Factory.h"
+ #include "../../Include/RmlUi/Core/FontEffect.h"
+ #include "../../Include/RmlUi/Core/FontEffectInstancer.h"
++#include "../../Include/RmlUi/Core/Math.h"
+ #include "../../Include/RmlUi/Core/Profiling.h"
++#include "../../Include/RmlUi/Core/PropertyDefinition.h"
+ #include "../../Include/RmlUi/Core/PropertySpecification.h"
+ #include "../../Include/RmlUi/Core/Utilities.h"
+ #include <algorithm>
+@@ -14,6 +16,11 @@ PropertyParserFontEffect::PropertyParserFontEffect() {}
+ PropertyParserFontEffect::~PropertyParserFontEffect() {}
+ 
+ bool PropertyParserFontEffect::ParseValue(Property& property, const String& font_effect_string_value, const ParameterMap& /*parameters*/) const
++{
++	return ParseScaled(property, font_effect_string_value, 1);
++}
++
++bool PropertyParserFontEffect::ParseScaled(Property& property, const String& font_effect_string_value, float scale, float baseline, float shift)
+ {
+ 	// Font-effects are declared as
+ 	//   font-effect: <font-effect-value>[, <font-effect-value> ...];
+@@ -64,6 +71,7 @@ bool PropertyParserFontEffect::ParseValue(Property& property, const String& font
+ 				return false;
+ 			}
+ 
++			String cache_key = font_effect_string;
+ 			const String shorthand = font_effect_string.substr(shorthand_open + 1, shorthand_close - shorthand_open - 1);
+ 			const PropertySpecification& specification = instancer->GetPropertySpecification();
+ 
+@@ -79,22 +87,48 @@ bool PropertyParserFontEffect::ParseValue(Property& property, const String& font
+ 				}
+ 			}
+ 
+-			// Set unspecified values to their defaults
+-			specification.SetPropertyDefaults(properties);
+-
+-			RMLUI_ZoneScopedN("InstanceFontEffect");
+-			SharedPtr<FontEffect> font_effect = instancer->InstanceFontEffect(type, properties);
+-			if (font_effect)
++			// Scale explicit pixel lengths before constructing and hashing the effect.
++			if (scale != 1)
+ 			{
+-				// Create a unique hash value for the given type and values
+-				size_t fingerprint = Hash<String>{}(type);
+-				for (const auto& id_value : properties.GetProperties())
+-					Utilities::HashCombine(fingerprint, id_value.second.ToString());
++				const auto* vertical = specification.GetProperty("offset-y");
++				const auto* blur = specification.GetProperty("width-blur");
++				const auto specified = properties.GetProperties();
++				for (const auto& entry : specified)
++				{
++					if (entry.second.unit != Unit::PX && entry.second.unit != Unit::DP)
++						continue;
++					// Keep the blur fractional. Snap the shadow baseline separately from the text.
++					const float length = entry.second.Get<float>();
++					const float value = length * scale;
++					float scaled = blur && entry.first == blur->GetId() ? value : Math::Round(value);
++					if (vertical && entry.first == vertical->GetId())
++					{
++						scaled = Math::Round((baseline + length) * scale + shift) - Math::Round(baseline * scale + shift);
++						// Reuse by snapped displacement, not by line number or translation.
++						cache_key += CreateString("/%.0f", scaled);
++					}
++					properties.SetProperty(entry.first, Property(type == "outline" ? Math::Max(1.f, scaled) : scaled, Unit::PX));
++				}
++			}
+ 
+-				font_effect->SetFingerprint(fingerprint);
++			const auto create = [&]() -> SharedPtr<FontEffect> {
++				// Set unspecified values to their defaults
++				specification.SetPropertyDefaults(properties);
+ 
++				RMLUI_ZoneScopedN("InstanceFontEffect");
++				auto result = instancer->InstanceFontEffect(type, properties);
++				if (result)
++				{
++					size_t fingerprint = Hash<String>{}(type);
++					for (const auto& id_value : properties.GetProperties())
++						Utilities::HashCombine(fingerprint, id_value.second.ToString());
++					result->SetFingerprint(fingerprint);
++				}
++				return result;
++			};
++			auto font_effect = scale == 1 ? create() : instancer->scaled_effects.Get({cache_key, scale}, create);
++			if (font_effect)
+ 				font_effects.list.emplace_back(std::move(font_effect));
+-			}
+ 			else
+ 			{
+ 				Log::Message(Log::LT_WARNING, "Font-effect '%s' could not be instanced.", font_effect_string.c_str());
+diff --git a/Source/Core/PropertyParserFontEffect.h b/Source/Core/PropertyParserFontEffect.h
+index 6afda388b..586febe5a 100644
+--- a/Source/Core/PropertyParserFontEffect.h
++++ b/Source/Core/PropertyParserFontEffect.h
+@@ -15,6 +15,7 @@ public:
+ 
+ 	/// Called to parse a font-effect declaration.
+ 	bool ParseValue(Property& property, const String& value, const ParameterMap& parameters) const override;
++	static bool ParseScaled(Property& property, const String& value, float scale, float baseline = 0, float shift = 0);
+ };
+ 
+ } // namespace Rml

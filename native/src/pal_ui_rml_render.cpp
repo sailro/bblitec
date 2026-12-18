@@ -1,9 +1,13 @@
+#include <bblite/features/has_browser_file.hpp>
 #include <bblite/features/has_image_decoder.hpp>
 #include <bblite/features/ui_inline_svg.hpp>
 #include <bblite/features/workers.hpp>
 #include <bblite/pal_packaged_responses.hpp>
 #include "pal_ui_packaged_mirror.hpp"
 #include "pal_ui_rml_internal.hpp"
+#if BBLITE_UI_INLINE_SVG
+#include "pal_ui_svg_coverage.hpp"
+#endif
 
 namespace bbl {
 namespace pal {
@@ -204,18 +208,41 @@ void UiRenderRecorder::PopLayer() {
     layers.pop_back();
 }
 
+static UiBlendMode ui_blend_mode(Rml::BlendMode blend) {
+    switch (blend) {
+    case Rml::BlendMode::Blend:
+        return UiBlendMode::Normal;
+    case Rml::BlendMode::Multiply:
+        return UiBlendMode::Multiply;
+    case Rml::BlendMode::Difference:
+        return UiBlendMode::Difference;
+    default:
+        throw std::runtime_error("Unsupported retained UI layer composition.");
+    }
+}
+
 void UiRenderRecorder::CompositeLayers(Rml::LayerHandle source, Rml::LayerHandle destination,
                                        Rml::BlendMode blend,
                                        Rml::Span<const Rml::CompiledFilterHandle> handles) {
-    if (blend != Rml::BlendMode::Blend || source == destination || source > frame.layer_count ||
-        destination > frame.layer_count)
+    const auto mode = ui_blend_mode(blend);
+    const bool normal = mode == UiBlendMode::Normal;
+    if (source == destination || source > frame.layer_count || destination > frame.layer_count)
         throw std::runtime_error("Unsupported retained UI layer composition.");
     std::vector<UiFilter> filters;
-    for (const auto handle : handles)
-        filters.push_back(*reinterpret_cast<const UiFilter*>(handle));
+    // Layer pixels are already in device space. A retained filter can be
+    // painted under different ancestor transforms, so scale only this draw.
+    const float reduction = Rml::ElementUtilities::GetPaintReduction(transform);
+    for (const auto handle : handles) {
+        auto& filter = filters.emplace_back(*reinterpret_cast<const UiFilter*>(handle));
+        if (filter.kind != UiFilterKind::Color) {
+            filter.sigma *= reduction;
+            filter.offset_x *= reduction;
+            filter.offset_y *= reduction;
+        }
+    }
     // Retain the established one-layer backdrop blur path byte-for-byte.
     // A filtered element or a nested backdrop uses the general compositor.
-    if (layers.size() == 1 && source == 0 && destination == layers.back().id &&
+    if (normal && layers.size() == 1 && source == 0 && destination == layers.back().id &&
         layers.back().checkpoint.draws == frame.draws.size() && !filters.empty() &&
         std::all_of(filters.begin(), filters.end(),
                     [](const auto& filter) { return filter.kind == UiFilterKind::Blur; })) {
@@ -239,7 +266,8 @@ void UiRenderRecorder::CompositeLayers(Rml::LayerHandle source, Rml::LayerHandle
         mask = intersect_ui_masks(mask, occlusion_outside);
     // A pure alpha group with only geometry can avoid a layer unless its painted
     // triangles overlap. Nested effects and backdrop reads keep their ordered layers.
-    if (!layers.empty() && source == layers.back().id &&
+    // Never discard a deferred root backdrop just because it has no source draws.
+    if (!layers.empty() && !layers.back().backdrop && source == layers.back().id &&
         destination == (layers.size() > 1 ? layers[layers.size() - 2].id : 0)) {
         const auto& start = layers.back().checkpoint;
         const auto alpha = ui_group_alpha(filters);
@@ -247,10 +275,13 @@ void UiRenderRecorder::CompositeLayers(Rml::LayerHandle source, Rml::LayerHandle
         const bool reads_group =
             std::any_of(frame.composites.begin() + static_cast<std::ptrdiff_t>(start.composites),
                         frame.composites.end(), [&](const UiLayerComposite& composite) {
-                            return composite.source == source;
+                            return composite.reads_layer(static_cast<std::uint32_t>(source));
                         });
-        if (alpha && !reads_group) {
-            if (direct_draws && (clip_mask_enabled || canvas_clipped))
+        if ((alpha || filters.empty()) && !reads_group) {
+            // Clip non-spatial groups on their multisampled draws. Clipping again
+            // on the resolved quad would discard fractional edge coverage.
+            const bool clip_draws = direct_draws && (clip_mask_enabled || canvas_clipped);
+            if (clip_draws)
                 clip_ui_group(frame, start.draws, start.vertices, start.indices, mask);
             UiReachedRect reached;
             for (std::size_t i = start.draws; i < frame.draws.size(); ++i)
@@ -269,15 +300,17 @@ void UiRenderRecorder::CompositeLayers(Rml::LayerHandle source, Rml::LayerHandle
             }
             const auto bounds = reached.rect();
             if (direct_draws && !bounds) {
-                frame.operations.resize(start.operations);
-                frame.draws.resize(start.draws);
+                // No draw survived the group clip. Drop its texture references
+                // and geometry too, just as when extracting a layer snapshot.
+                start.restore(frame);
                 return;
             }
             const bool contained = bounds && bounds->left >= output.Left() &&
                                    bounds->top >= output.Top() &&
                                    bounds->left + bounds->width <= output.Right() &&
                                    bounds->top + bounds->height <= output.Bottom();
-            if (contained && direct_draws && !ui_paint_overlaps(frame, start.draws)) {
+            if (alpha && normal && contained && direct_draws &&
+                !ui_paint_overlaps(frame, start.draws)) {
                 for (std::size_t i = start.vertices; i < frame.vertices.size(); ++i) {
                     auto& vertex = frame.vertices[i];
                     for (auto* channel : {&vertex.red, &vertex.green, &vertex.blue, &vertex.alpha})
@@ -291,9 +324,9 @@ void UiRenderRecorder::CompositeLayers(Rml::LayerHandle source, Rml::LayerHandle
             if (bounds) {
                 output = output.Intersect(Rml::Rectanglei::FromPositionSize(
                     {bounds->left, bounds->top}, {bounds->width, bounds->height}));
-                mask = intersect_ui_masks(
-                    mask, ui_rect_mask(float(output.Left()), float(output.Top()),
-                                       float(output.Right()), float(output.Bottom())));
+                auto rect = ui_rect_mask(float(output.Left()), float(output.Top()),
+                                         float(output.Right()), float(output.Bottom()));
+                mask = clip_draws ? std::move(rect) : intersect_ui_masks(mask, rect);
                 if (output.Width() > 0 && output.Height() > 0)
                     frame.bounded_layers.push_back(
                         {static_cast<std::uint32_t>(source),
@@ -302,7 +335,7 @@ void UiRenderRecorder::CompositeLayers(Rml::LayerHandle source, Rml::LayerHandle
         }
     }
     const auto before_draw = static_cast<std::uint32_t>(frame.draws.size());
-    if (layers.size() == 1 && layers.back().backdrop && source == layers.back().id &&
+    if (normal && layers.size() == 1 && layers.back().backdrop && source == layers.back().id &&
         destination == 0 && filters.empty()) {
         const auto layer = *layers.back().backdrop;
         layers.back().backdrop.reset();
@@ -339,6 +372,7 @@ void UiRenderRecorder::CompositeLayers(Rml::LayerHandle source, Rml::LayerHandle
     composite.width = static_cast<std::uint32_t>(output.Width());
     composite.height = static_cast<std::uint32_t>(output.Height());
     composite.filters = std::move(filters);
+    composite.blend = mode;
     composite.first_index = static_cast<std::uint32_t>(frame.indices.size());
     for (const auto& triangle : mask)
         for (const auto& point : triangle) {
@@ -353,6 +387,72 @@ void UiRenderRecorder::CompositeLayers(Rml::LayerHandle source, Rml::LayerHandle
                                 static_cast<std::uint32_t>(frame.composites.size())});
     frame.composites.push_back(std::move(composite));
 }
+
+const UiRenderTexture& UiRenderRecorder::Texture::for_quad(const Geometry& geometry,
+                                                           Rml::Vector2f painted_size,
+                                                           std::uint64_t& next_id) {
+    // Only whole raster images before clipping. Never filter a
+    // sprite sub-rectangle, nine-slice, glyph atlas or generated canvas texture here.
+    const auto& vertices = geometry.vertices;
+    if (!raster_image || vertices.size() != 4 || vertices[0].tex_coord != Rml::Vector2f(0, 0) ||
+        vertices[2].tex_coord != Rml::Vector2f(1, 1))
+        return *this;
+    const auto size =
+        transform_layer ? painted_size : (vertices[2].position - vertices[0].position).Round();
+    if (!(size.x >= 1 && size.y >= 1 && size.x <= width && size.y <= height &&
+          (size.x < width || size.y < height)))
+        return *this;
+    auto w = static_cast<std::uint32_t>(size.x), h = static_cast<std::uint32_t>(size.y);
+    int reductions = 0;
+    if (transform_layer) {
+        // The layer keeps a power-of-two reduction across animated scales.
+        // Leave the final fractional sampling to the transformed quad.
+        w = width;
+        h = height;
+        while (w % 2 == 0 && h % 2 == 0 && w >= 2 * size.x && h >= 2 * size.y) {
+            w /= 2;
+            h /= 2;
+            ++reductions;
+        }
+        if (!reductions)
+            return *this;
+    } else if (nearest &&
+               // At even integer steps sample the preceding texel on an exact tie.
+               (size != painted_size || width % w || height % h ||
+                ((width / w) % 2 && (height / h) % 2)))
+        return *this;
+    for (const auto& entry : filtered_sizes)
+        if (entry.width == w && entry.height == h)
+            return entry;
+
+    const image_sampling::Level source{static_cast<int>(width), static_cast<int>(height), *rgba};
+    std::vector<std::uint8_t> pixels;
+    if (transform_layer && !nearest) {
+        source.mip(reductions, pixels);
+    } else {
+        const auto sample = nearest ? image_sampling::sample_nearest : resample_rgba;
+        pixels = sample(source, static_cast<int>(w), static_cast<int>(h));
+    }
+    // Bound variants for animated sizes; the frame retains its own references.
+    if (filtered_sizes.size() == 4)
+        filtered_sizes.erase(filtered_sizes.begin());
+    return filtered_sizes.emplace_back(
+        next_id++, w, h, std::make_shared<const std::vector<std::uint8_t>>(std::move(pixels)));
+}
+
+static bool axis_aligned_ui_transform(const Rml::Matrix4f& transform) {
+    return transform[0][1] == 0 && transform[1][0] == 0 && transform.GetRow(3)[0] == 0 &&
+           transform.GetRow(3)[1] == 0 && transform[3][3] == 1;
+}
+
+#if BBLITE_UI_INLINE_SVG
+static float svg_layer_scale(const Rml::Matrix4f& transform) {
+    const float scale = transform[0][0];
+    if (scale > 0 && scale == transform[1][1] && axis_aligned_ui_transform(transform))
+        return scale;
+    return 1;
+}
+#endif
 
 void UiRenderRecorder::RenderGeometry(Rml::CompiledGeometryHandle handle, Rml::Vector2f translation,
                                       Rml::TextureHandle texture_handle) {
@@ -390,6 +490,43 @@ void UiRenderRecorder::RenderGeometry(Rml::CompiledGeometryHandle handle, Rml::V
             position.x, position.y, source.colour.red, source.colour.green, source.colour.blue,
             source.colour.alpha, source.tex_coord.x, source.tex_coord.y});
     }
+#if BBLITE_UI_INLINE_SVG
+    bool sample_layer = false;
+    if (svg_layer == SvgLayer::Enlarged && texture_handle && geometry.vertices.size() == 4) {
+        // The coverage of the edge pixels is already in the device-scale bitmap.
+        // Leave the UVs alone and cover each texel once, including under MSAA.
+        const auto& image = *reinterpret_cast<const Texture*>(texture_handle);
+        min_x = std::floor(min_x);
+        min_y = std::floor(min_y);
+        max_x = min_x + image.width;
+        max_y = min_y + image.height;
+        for (auto& vertex : std::span(frame.vertices).subspan(base_vertex)) {
+            vertex.x = vertex.u == 0 ? min_x : max_x;
+            vertex.y = vertex.v == 0 ? min_y : max_y;
+        }
+    } else if (svg_layer == SvgLayer::Sampled && texture_handle && geometry.vertices.size() == 4 &&
+               svg_layer_scale(transform) < 1) {
+        // A reduced layer sees transparent texels past the SVG. Cover whole
+        // device pixels so MSAA doesn't apply another edge mask. Map the
+        // original quad into the padded texture before clipping interpolates UVs.
+        const auto& image = *reinterpret_cast<const Texture*>(texture_handle);
+        const float dx = max_x - min_x, dy = max_y - min_y;
+        if (dx > 0 && dy > 0 && image.width <= maximum_native_extent - 2 &&
+            image.height <= maximum_native_extent - 2) {
+            sample_layer = true;
+            for (auto& vertex : std::span(frame.vertices).subspan(base_vertex)) {
+                vertex.x = vertex.u == 0 ? std::floor(vertex.x) : std::ceil(vertex.x);
+                vertex.y = vertex.v == 0 ? std::floor(vertex.y) : std::ceil(vertex.y);
+                vertex.u = (1 + (vertex.x - min_x) * image.width / dx) / (image.width + 2);
+                vertex.v = (1 + (vertex.y - min_y) * image.height / dy) / (image.height + 2);
+            }
+            min_x = std::floor(min_x);
+            min_y = std::floor(min_y);
+            max_x = std::ceil(max_x);
+            max_y = std::ceil(max_y);
+        }
+    }
+#endif
     for (const int index : geometry.indices) {
         if (index < 0)
             continue;
@@ -417,27 +554,35 @@ void UiRenderRecorder::RenderGeometry(Rml::CompiledGeometryHandle handle, Rml::V
             cpu.sample.clipping += cpu.now() - started;
     }
 
+    // Both GPU backends upload every texture retained in the frame. Do
+    // not sample or retain an image when clipping removed every triangle.
+    if (frame.indices.size() == first_index) {
+        frame.vertices.resize(base_vertex);
+        return;
+    }
     std::uint64_t texture_id = 0;
     bool draw_nearest = nearest_sampling;
     if (texture_handle) {
-        const Texture& texture = *reinterpret_cast<const Texture*>(texture_handle);
-        texture_id = texture.id;
+        Texture& texture = *reinterpret_cast<Texture*>(texture_handle);
         if (texture.nearest)
             draw_nearest = true;
-#if BBLITE_WORKERS
-        if (texture.external_canvas != invalid_handle &&
-            nearest_external_canvases.contains(texture.external_canvas))
-            draw_nearest = true;
+        const bool fractional = min_x != std::round(min_x) || min_y != std::round(min_y);
+        // A rotated or skewed image without its own layer is sampled directly.
+        // Resizing it in local space first would filter the same texels twice.
+        const bool direct = draw_nearest
+                                ? !texture.nearest || (fractional && !texture.transform_layer)
+                                : !texture.transform_layer && !axis_aligned_ui_transform(transform);
+        const UiRenderTexture& sampled =
+#if BBLITE_UI_INLINE_SVG
+            sample_layer ? texture.svg_layer(next_texture_id) :
 #endif
+            direct ? texture
+                   : texture.for_quad(geometry, {max_x - min_x, max_y - min_y}, next_texture_id);
+        texture_id = sampled.id;
         if (std::none_of(
                 frame.textures.begin(), frame.textures.end(),
-                [texture_id](const UiRenderTexture& entry) { return entry.id == texture_id; })) {
-            frame.textures.push_back(
-                UiRenderTexture{texture.id, texture.width, texture.height, texture.rgba});
-#if BBLITE_WORKERS
-            frame.textures.back().external_canvas = texture.external_canvas;
-#endif
-        }
+                [texture_id](const UiRenderTexture& entry) { return entry.id == texture_id; }))
+            frame.textures.push_back(sampled);
     }
 
     const Rml::Rectanglei region = active_scissor();
@@ -513,12 +658,36 @@ void UiRenderRecorder::ReleaseGeometry(Rml::CompiledGeometryHandle handle) {
     delete reinterpret_cast<Geometry*>(handle);
 }
 
+#if BBLITE_HAS_IMAGE_DECODER || BBLITE_UI_INLINE_SVG
+// Only the source coverage contributes to an alpha mask. Both decoders supply RGBA here.
+static void tint_mask(std::span<Rml::byte> pixels, const std::array<int, 4>& tint) {
+    for (std::size_t offset = 0; offset < pixels.size(); offset += 4) {
+        const int alpha = (static_cast<int>(pixels[offset + 3]) * tint[3]) / 255;
+        for (std::size_t channel = 0; channel < 3; ++channel)
+            pixels[offset + channel] = static_cast<Rml::byte>(tint[channel] * alpha / 255);
+        pixels[offset + 3] = static_cast<Rml::byte>(alpha);
+    }
+}
+#endif
+
 Rml::TextureHandle UiRenderRecorder::LoadTexture(Rml::Vector2i& texture_dimensions,
                                                  const Rml::String& source) {
+#if BBLITE_WORKERS || BBLITE_HAS_IMAGE_DECODER || BBLITE_UI_INLINE_SVG
+    // Sampling prefixes decorate the texture key, including live canvas images.
+    std::string_view key = source;
+    constexpr std::string_view layer_prefix = ui_layer_prefix;
+    const bool transform_layer = key.starts_with(layer_prefix);
+    if (transform_layer)
+        key.remove_prefix(layer_prefix.size());
+    constexpr std::string_view nearest_prefix = ui_nearest_prefix;
+    const auto nearest_pos = key.find(nearest_prefix);
+    const bool nearest_texture = nearest_pos != std::string_view::npos;
+    if (nearest_texture)
+        key.remove_prefix(nearest_pos + nearest_prefix.size());
+#endif
 #if BBLITE_WORKERS
-    constexpr std::string_view prefix = "bbl-canvas://";
-    if (source.starts_with(prefix)) {
-        const auto suffix = std::string_view(source).substr(prefix.size());
+    if (key.starts_with(ui_canvas_prefix)) {
+        const auto suffix = key.substr(ui_canvas_prefix.size());
         std::uint32_t index = 0;
         const auto parsed = std::from_chars(suffix.data(), suffix.data() + suffix.size(), index);
         if (parsed.ec != std::errc{} || parsed.ptr != suffix.data() + suffix.size() ||
@@ -529,20 +698,38 @@ Rml::TextureHandle UiRenderRecorder::LoadTexture(Rml::Vector2i& texture_dimensio
         texture->id = next_texture_id++;
         texture->width = texture->height = 1;
         texture->external_canvas = index;
+        texture->nearest = nearest_texture;
         texture_dimensions = {1, 1};
         return reinterpret_cast<Rml::TextureHandle>(texture.release());
     }
 #endif
 #if BBLITE_HAS_IMAGE_DECODER || BBLITE_UI_INLINE_SVG
     std::optional<std::array<int, 4>> mask_tint;
-    bool nearest_texture = false;
-    Rml::String resolved_source = source;
-    constexpr std::string_view nearest_prefix = "bbl-nearest://";
-    if (const std::size_t nearest_pos = resolved_source.find(nearest_prefix);
-        nearest_pos != Rml::String::npos) {
-        nearest_texture = true;
-        resolved_source = resolved_source.substr(nearest_pos + nearest_prefix.size());
+    Rml::String resolved_source(key);
+#if BBLITE_HAS_IMAGE_DECODER
+    const auto raster_texture = [&](const std::vector<Rml::byte>& pixels) {
+        const auto handle = GenerateTexture(pixels, texture_dimensions);
+        if (handle) {
+            auto& texture = *reinterpret_cast<Texture*>(handle);
+            texture.nearest = nearest_texture;
+            texture.raster_image = true;
+            texture.transform_layer = transform_layer;
+        }
+        return handle;
+    };
+#endif
+#if BBLITE_HAS_BROWSER_FILE && BBLITE_HAS_IMAGE_DECODER
+    if (js::is_object_url(resolved_source)) {
+        const auto it = blob_images.find(resolved_source);
+        if (it == blob_images.end())
+            return {};
+        const auto bitmap = it->second.lock();
+        if (!bitmap)
+            return {};
+        texture_dimensions = {bitmap->width, bitmap->height};
+        return raster_texture(bitmap->pixels);
     }
+#endif
     constexpr std::string_view mask_prefix = "bbl-mask://";
     if (const std::size_t mask_pos = resolved_source.find(mask_prefix);
         mask_pos != Rml::String::npos) {
@@ -649,8 +836,8 @@ Rml::TextureHandle UiRenderRecorder::LoadTexture(Rml::Vector2i& texture_dimensio
                         : resolved_source.substr(extension_offset + 1);
     }
 #if BBLITE_UI_INLINE_SVG
-    if (js::string_lower(extension) == "svg" && !mask_tint) {
-        const Rml::TextureHandle handle = svg_texture(texture_dimensions, encoded);
+    if (js::string_lower(extension) == "svg") {
+        const Rml::TextureHandle handle = svg_texture(texture_dimensions, encoded, mask_tint);
         if (handle && nearest_texture)
             reinterpret_cast<Texture*>(handle)->nearest = true;
         return handle;
@@ -688,14 +875,7 @@ Rml::TextureHandle UiRenderRecorder::LoadTexture(Rml::Vector2i& texture_dimensio
     // SDL_image returns straight alpha. RmlUi vertices and every backend
     // consumer use premultiplied-alpha composition.
     if (mask_tint) {
-        const auto& tint = *mask_tint;
-        for (std::size_t offset = 0; offset < pixels.size(); offset += 4) {
-            const int alpha = (static_cast<int>(pixels[offset + 3]) * tint[3]) / 255;
-            pixels[offset] = static_cast<Rml::byte>(tint[0] * alpha / 255);
-            pixels[offset + 1] = static_cast<Rml::byte>(tint[1] * alpha / 255);
-            pixels[offset + 2] = static_cast<Rml::byte>(tint[2] * alpha / 255);
-            pixels[offset + 3] = static_cast<Rml::byte>(alpha);
-        }
+        tint_mask(pixels, *mask_tint);
     } else {
         for (std::size_t offset = 0; offset < pixels.size(); offset += 4) {
             const int alpha = pixels[offset + 3];
@@ -704,10 +884,7 @@ Rml::TextureHandle UiRenderRecorder::LoadTexture(Rml::Vector2i& texture_dimensio
             pixels[offset + 2] = static_cast<Rml::byte>(pixels[offset + 2] * alpha / 255);
         }
     }
-    const Rml::TextureHandle handle = GenerateTexture(pixels, texture_dimensions);
-    if (handle && nearest_texture)
-        reinterpret_cast<Texture*>(handle)->nearest = true;
-    return handle;
+    return raster_texture(pixels);
 #else
     throw std::runtime_error("This scene was built without raster image decoding: " + source);
 #endif
@@ -719,12 +896,108 @@ Rml::TextureHandle UiRenderRecorder::LoadTexture(Rml::Vector2i& texture_dimensio
 }
 
 #if BBLITE_UI_INLINE_SVG
+UiSvgRasterPhase UiRenderRecorder::svg_raster_phase(Rml::Element& element) const {
+    const float scale = svg_layer_scale(transform);
+    if (scale <= 1)
+        return {};
+    // Match SVGCache's quad dimensions and Geometry::Render's translation.
+    const auto size = element.GetBox().GetSize(Rml::BoxArea::Content).Round() * scale;
+    if (!(size.x > 0 && size.y > 0 && size.x <= maximum_native_extent - 1 &&
+          size.y <= maximum_native_extent - 1))
+        return {};
+    const auto offset =
+        Rml::ElementUtilities::GetPaintOffset(element, Rml::BoxArea::Content).Round();
+    const auto origin = transform * Rml::Vector4f(offset.x, offset.y, 0, 1);
+    if (!std::isfinite(origin.x) || !std::isfinite(origin.y))
+        return {};
+    return {scale, {origin.x - std::floor(origin.x), origin.y - std::floor(origin.y)}};
+}
+
+void UiSvgRootElement::OnRender() {
+    const auto render = [&](UiSvgRasterPhase phase) {
+        if (phase != raster_phase) {
+            raster_phase = phase;
+            // Invalidate the cached raster as for a viewport resize, not the layout box.
+            Rml::ElementSVG::OnResize();
+        }
+        Rml::ElementSVG::OnRender();
+    };
+    // A transform hint on an ancestor composites its children from local
+    // texels. The SVG's own viewport and hit-test transform stay unchanged.
+    if (active_ui_runtime && active_ui_runtime->context == GetContext() && GetTransformMatrix() &&
+        !HasAttribute("src") && !GetComputedValues().transform() && !ui_transform_layer(*this)) {
+        for (auto* parent = GetParentNode(); parent; parent = parent->GetParentNode()) {
+            if (ui_transform_layer(*parent)) {
+                auto& recorder = active_ui_runtime->render_interface;
+                // Filter surfaces and explicit crops already own their raster bounds.
+                const auto phase = filters || HasAttribute("crop-to-content")
+                                       ? UiSvgRasterPhase{}
+                                       : recorder.svg_raster_phase(*this);
+                using Mode = UiRenderRecorder::SvgLayer;
+                UiValueScope scope(recorder.svg_layer,
+                                   phase.scale > 1 ? Mode::Enlarged : Mode::Sampled);
+                render(phase);
+                return;
+            }
+            // An intervening transform rasterizes the child in another space.
+            if (parent->GetComputedValues().transform())
+                break;
+        }
+    }
+    render({});
+}
+
+const UiRenderTexture& UiRenderRecorder::Texture::svg_layer(std::uint64_t& next_id) {
+    const auto w = width + 2, h = height + 2;
+    if (filtered_sizes.empty()) {
+        auto pixels = std::make_shared<std::vector<std::uint8_t>>(std::size_t(w) * h * 4);
+        for (std::size_t y = 0; y < height; ++y)
+            std::copy_n(rgba->data() + y * width * 4, width * 4,
+                        pixels->data() + ((y + 1) * w + 1) * 4);
+        filtered_sizes.emplace_back(next_id++, w, h, std::move(pixels));
+    }
+    return filtered_sizes.front();
+}
+
+UiSvgRootElement::Rasterizer UiSvgRootElement::GetRasterizer(Rml::Vector2f viewport) const {
+    // The texture callback outlives the element. Keep its exact layout dimensions,
+    // not the integer dimensions of the backing bitmap, for viewBox alignment.
+    return [effects = filters, viewport, phase = raster_phase](
+               lunasvg::Document& document, int width, int height, float density) {
+        if (!(document.width() > 0 && document.height() > 0))
+            return lunasvg::Bitmap{};
+        const auto scale = svg_coverage::viewport_matrix(document, viewport.x, viewport.y, density);
+        if (phase.scale > 1) {
+            const auto bitmap_scale =
+                lunasvg::Matrix(phase.scale, 0, 0, phase.scale, phase.offset.x, phase.offset.y) *
+                scale;
+            const auto extent = [&](int size, float offset) {
+                return static_cast<int>(std::ceil(offset + phase.scale * size));
+            };
+            auto bitmap = svg_coverage::render(document, extent(width, phase.offset.x),
+                                               extent(height, phase.offset.y), bitmap_scale, true);
+            if (!bitmap.isNull()) {
+                auto bounds = document.boundingBox();
+                bounds.transform(bitmap_scale);
+                svg_coverage::clip_viewport(
+                    bitmap, bounds,
+                    {phase.offset.x, phase.offset.y, phase.scale * width, phase.scale * height});
+            }
+            return bitmap;
+        }
+        return effects ? svg_coverage::filtered(document, width, height, scale, *effects)
+                       : svg_coverage::render(document, width, height, scale);
+    };
+}
+
 /**
  * An SVG image LunaSVG rasterizes at `raster_density`. RmlUi scales a texture's dimensions
  * by that ratio, so they stay the image's intrinsic size while its pixels are the device's.
  */
-Rml::TextureHandle UiRenderRecorder::svg_texture(Rml::Vector2i& texture_dimensions,
-                                                 const std::vector<Rml::byte>& encoded) {
+Rml::TextureHandle
+UiRenderRecorder::svg_texture(Rml::Vector2i& texture_dimensions,
+                              const std::vector<Rml::byte>& encoded,
+                              const std::optional<std::array<int, 4>>& mask_tint) {
     const auto document = lunasvg::Document::loadFromData(
         reinterpret_cast<const char*>(encoded.data()), encoded.size());
     if (!document || !(document->width() > 0) || !(document->height() > 0))
@@ -750,6 +1023,8 @@ Rml::TextureHandle UiRenderRecorder::svg_texture(Rml::Vector2i& texture_dimensio
             out[3] = row[3];
         }
     }
+    if (mask_tint)
+        tint_mask(pixels, *mask_tint);
     const Rml::TextureHandle handle = GenerateTexture(pixels, raster);
     texture_dimensions = {pixels_of(document->width()), pixels_of(document->height())};
     return handle;
@@ -868,38 +1143,27 @@ void UiRenderRecorder::RenderShader(Rml::CompiledShaderHandle shader_handle,
     if (!shader.texture || shader.minimum != minimum || shader.extent != extent ||
         shader.dimensions.x != int(width) || shader.dimensions.y != int(height)) {
         release_gradient_texture(shader);
-        const bool cacheable = static_cast<std::uint64_t>(width) * height <= 65536u;
+        // A live gradient can share its immutable pixels at any size. The size limit
+        // controls retention after the last shader releases the texture.
         std::string cache_key;
-        if (cacheable) {
-            const auto append_bytes = [&cache_key](const auto& val) {
-                cache_key.append(reinterpret_cast<const char*>(&val), sizeof(val));
-            };
-            const int fn = static_cast<int>(shader.function);
-            append_bytes(fn);
-            append_bytes(shader.repeating);
-            append_bytes(shader.p);
-            append_bytes(shader.v);
-            append_bytes(minimum);
-            append_bytes(extent);
-            append_bytes(width);
-            append_bytes(height);
-            for (const GradientStop& stop : shader.stops) {
-                append_bytes(stop.position);
-                append_bytes(stop.color);
-            }
+        const auto append_bytes = [&cache_key](const auto& val) {
+            cache_key.append(reinterpret_cast<const char*>(&val), sizeof(val));
+        };
+        const int fn = static_cast<int>(shader.function);
+        append_bytes(fn);
+        append_bytes(shader.repeating);
+        append_bytes(shader.p);
+        append_bytes(shader.v);
+        append_bytes(minimum);
+        append_bytes(extent);
+        append_bytes(width);
+        append_bytes(height);
+        for (const GradientStop& stop : shader.stops) {
+            append_bytes(stop.position);
+            append_bytes(stop.color);
         }
-        bool cache_hit = false;
-        if (cacheable) {
-            if (const auto found = cached_gradient_textures.find(cache_key);
-                found != cached_gradient_textures.end() && found->second.texture) {
-                shader.texture = found->second.texture;
-                shader.texture_cached = true;
-                shader.cache_key = std::move(cache_key);
-                ++found->second.ref_count;
-                cache_hit = true;
-            }
-        }
-        if (!cache_hit) {
+        auto& cached = cached_gradient_textures[cache_key];
+        if (!cached.texture) {
             const UiCpuProfile::Timer timer(cpu, cpu.sample.gradient_ms);
             if (cpu.enabled)
                 ++cpu.sample.gradients;
@@ -919,30 +1183,12 @@ void UiRenderRecorder::RenderShader(Rml::CompiledShaderHandle shader_handle,
                     pixels[offset + 3] = color.alpha;
                 }
             }
-            shader.texture = GenerateTexture(
+            cached.texture = GenerateTexture(
                 pixels, Rml::Vector2i{static_cast<int>(width), static_cast<int>(height)});
-            if (cacheable && cached_gradient_textures.size() >= 128) {
-                for (auto it = cached_gradient_textures.begin();
-                     it != cached_gradient_textures.end();) {
-                    if (it->second.ref_count == 0) {
-                        if (it->second.texture)
-                            ReleaseTexture(it->second.texture);
-                        it = cached_gradient_textures.erase(it);
-                    } else {
-                        ++it;
-                    }
-                }
-            }
-            if (cacheable && cached_gradient_textures.size() < 128) {
-                cached_gradient_textures.emplace(cache_key,
-                                                 CachedGradientTexture{shader.texture, 1});
-                shader.cache_key = std::move(cache_key);
-                shader.texture_cached = true;
-            } else {
-                shader.texture_cached = false;
-                shader.cache_key.clear();
-            }
         }
+        ++cached.ref_count;
+        shader.texture = cached.texture;
+        shader.cache_key = std::move(cache_key);
         shader.minimum = minimum;
         shader.extent = extent;
         shader.dimensions = {static_cast<int>(width), static_cast<int>(height)};
@@ -961,21 +1207,16 @@ void UiRenderRecorder::RenderShader(Rml::CompiledShaderHandle shader_handle,
 void UiRenderRecorder::release_gradient_texture(GradientShader& shader) {
     if (!shader.texture)
         return;
-    if (shader.texture_cached) {
-        if (const auto found = cached_gradient_textures.find(shader.cache_key);
-            found != cached_gradient_textures.end() && found->second.ref_count > 0) {
-            --found->second.ref_count;
-            if (found->second.ref_count == 0 && cached_gradient_textures.size() > 64) {
-                if (found->second.texture)
-                    ReleaseTexture(found->second.texture);
-                cached_gradient_textures.erase(found);
-            }
-        }
-        shader.cache_key.clear();
-        shader.texture_cached = false;
-    } else {
-        ReleaseTexture(shader.texture);
+    const auto found = cached_gradient_textures.find(shader.cache_key);
+    if (found == cached_gradient_textures.end() || found->second.ref_count == 0)
+        throw std::logic_error("Releasing an unowned UI gradient texture.");
+    const auto pixels = static_cast<std::uint64_t>(shader.dimensions.x) * shader.dimensions.y;
+    if (--found->second.ref_count == 0 &&
+        (pixels > 65536u || cached_gradient_textures.size() > 64)) {
+        ReleaseTexture(found->second.texture);
+        cached_gradient_textures.erase(found);
     }
+    shader.cache_key.clear();
     shader.texture = {};
 }
 
@@ -1078,23 +1319,6 @@ const UiRenderFrame& record_ui_rml_frame(UiRmlRuntime& runtime, std::uint32_t wi
     if (runtime.render_interface.letterboxed())
         runtime.render_interface.paint_letterbox(runtime.canvas_background());
     runtime.render_interface.occlude_until_painted(runtime.engine_canvas_occluders(width, height));
-#if BBLITE_WORKERS
-    std::unordered_set<std::uint32_t> nearest_canvases;
-    for (std::size_t index = 0;
-         index < runtime.projected_elements.size() && index < runtime.engine.ui_elements.size();
-         ++index) {
-        if (!runtime.engine.ui_elements[index].external_gpu_canvas)
-            continue;
-        if (Rml::Element* element = runtime.projected_elements[index].element) {
-            if (const Rml::Property* prop = element->GetProperty("image-rendering")) {
-                // Registered keyword order: 0=auto, 1=smooth, 2=crisp-edges, 3=pixelated.
-                if (prop->Get<int>() >= 2)
-                    nearest_canvases.insert(static_cast<std::uint32_t>(index));
-            }
-        }
-    }
-    runtime.render_interface.set_nearest_external_canvases(std::move(nearest_canvases));
-#endif
     runtime.canvas_render_ms = 0;
     runtime.context->Render();
     const double canvases_finished = started + runtime.canvas_render_ms;
@@ -1115,15 +1339,16 @@ const UiRenderFrame& record_ui_rml_frame(UiRmlRuntime& runtime, std::uint32_t wi
                 const auto& style = element->GetComputedValues();
                 const auto position = element->GetAbsoluteOffset(Rml::BoxArea::Border);
                 const auto size = element->GetBox().GetSize(Rml::BoxArea::Border);
-                std::cerr << "[bblite ui] " << element->GetTagName() << "#" << element->GetId()
-                          << "." << element->GetClassNames()
-                          << " hidden=" << element->HasAttribute("hidden")
-                          << " display=" << static_cast<int>(style.display())
-                          << " vis=" << static_cast<int>(style.visibility())
-                          << " op=" << style.group_opacity() << " font=" << style.font_family()
-                          << " weight=" << static_cast<int>(style.font_weight())
-                          << " size=" << style.font_size() << " box=" << position.x << ','
-                          << position.y << ',' << size.x << ',' << size.y << '\n';
+                // Write one record per call so frame clock traces cannot split a line.
+                std::fprintf(stderr,
+                             "[bblite ui] %s#%s.%s hidden=%d display=%d vis=%d op=%g font=%s "
+                             "weight=%d size=%g box=%.9g,%.9g,%.9g,%.9g\n",
+                             element->GetTagName().c_str(), element->GetId().c_str(),
+                             element->GetClassNames().c_str(), element->HasAttribute("hidden"),
+                             static_cast<int>(style.display()),
+                             static_cast<int>(style.visibility()), style.group_opacity(),
+                             style.font_family().c_str(), static_cast<int>(style.font_weight()),
+                             style.font_size(), position.x, position.y, size.x, size.y);
             }
         }
     }

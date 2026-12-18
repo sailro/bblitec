@@ -92,9 +92,7 @@
 
 namespace bbl::pal {
 
-// A shared blend tuple in this API's state; the operation is always add
-// (`transparent_blend` / `ground_blend`, pal_gpu_shared.hpp). Shared so the
-// family headers can call it too.
+// Translate shared scene and UI blend tuples; the operation is always add.
 inline WGPUBlendState blend_state_from(const BlendFactors& factors) {
     WGPUBlendState blend{};
     blend.color.operation = WGPUBlendOperation_Add;
@@ -1326,13 +1324,10 @@ inline std::uint32_t dawn_reflected_group_count(std::span<const DawnLayoutStage>
     return count;
 }
 
-/** The group layout `dawn_reflected_layout_entries` describes; the caller owns it. */
-inline WGPUBindGroupLayout create_dawn_reflected_layout(WGPUDevice device,
-                                                        std::span<const DawnLayoutStage> stages,
-                                                        std::uint32_t group,
-                                                        const DawnLayoutBindingModel& model = {}) {
-    const std::vector<WGPUBindGroupLayoutEntry> entries =
-        dawn_reflected_layout_entries(stages, group, model);
+/** Create the layout after any site-specific visibility restrictions. */
+inline WGPUBindGroupLayout
+create_dawn_reflected_layout(WGPUDevice device, std::span<const WGPUBindGroupLayoutEntry> entries,
+                             std::uint32_t group) {
     WGPUBindGroupLayoutDescriptor descriptor = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
     descriptor.entryCount = entries.size();
     descriptor.entries = entries.data();
@@ -1340,6 +1335,15 @@ inline WGPUBindGroupLayout create_dawn_reflected_layout(WGPUDevice device,
     if (!layout)
         dawn_error("reflected bind group layout for @group(" + std::to_string(group) + ")");
     return layout;
+}
+
+/** The group layout `dawn_reflected_layout_entries` describes; the caller owns it. */
+inline WGPUBindGroupLayout create_dawn_reflected_layout(WGPUDevice device,
+                                                        std::span<const DawnLayoutStage> stages,
+                                                        std::uint32_t group,
+                                                        const DawnLayoutBindingModel& model = {}) {
+    return create_dawn_reflected_layout(device, dawn_reflected_layout_entries(stages, group, model),
+                                        group);
 }
 
 /**

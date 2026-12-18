@@ -12,6 +12,7 @@
 // failure mode is "rebuild more", never "rebuild less".
 import {
     existsSync,
+    lstatSync,
     mkdirSync,
     readFileSync,
     readdirSync,
@@ -19,7 +20,7 @@ import {
     statSync,
     writeFileSync,
 } from "node:fs";
-import { dirname, join, relative, resolve } from "node:path";
+import { dirname, join, relative, resolve, sep } from "node:path";
 import { listFiles } from "./tooling/records.js";
 
 /**
@@ -61,20 +62,67 @@ export class GeneratedTree {
     public constructor(public readonly root: string) {}
 
     /**
+     * Assets can have application-selected paths. Before reusing the old
+     * payload, reject links and clear file/directory conflicts (e.g. a
+     * public file that became a directory). Prune unused sidecars only
+     * after the packagers have claimed everything they emitted.
+     */
+    public prepareAssets(outputs: readonly string[]): void {
+        const root = resolve(this.root, "assets");
+        const files = new Set<string>();
+        const directories = new Set([this.key(root)]);
+        for (const output of outputs) {
+            const path = resolve(root, output);
+            if (!path.startsWith(root + sep))
+                throw new Error(
+                    `Asset path escapes generated assets: ${output}`,
+                );
+            files.add(this.key(path));
+            for (let dir = dirname(path); dir !== root; dir = dirname(dir))
+                directories.add(this.key(dir));
+        }
+        const visit = (path: string): void => {
+            const stat = lstatSync(path, { throwIfNoEntry: false });
+            if (!stat) return;
+            const key = this.key(path);
+            if (stat.isDirectory()) {
+                if (files.has(key)) {
+                    rmSync(path, { recursive: true, force: true });
+                    return;
+                }
+                for (const name of readdirSync(path)) visit(join(path, name));
+            } else if (stat.isFile() && stat.nlink === 1) {
+                if (directories.has(key)) rmSync(path);
+            } else {
+                throw new Error(
+                    `Cannot reuse linked or non-regular asset: ${path}`,
+                );
+            }
+        };
+        visit(root);
+    }
+
+    /**
      * Write a file only when its bytes differ from what is on disk.
      * Returns whether it wrote, which is the one fact a caller refreshing
      * a derived file wants to report.
      */
     public write(relativePath: string, data: string | Uint8Array): boolean {
         const path = resolve(this.root, relativePath);
-        this.written.add(this.key(path));
+        const key = this.key(path);
+        const duplicate = this.written.has(key) && key.startsWith("assets/");
+        this.written.add(key);
         const bytes =
             typeof data === "string"
                 ? Buffer.from(data, "utf8")
-                : Buffer.from(data);
+                : Buffer.from(data.buffer, data.byteOffset, data.byteLength);
         if (this.matches(path, bytes)) {
             return false;
         }
+        if (duplicate)
+            throw new Error(
+                `Conflicting generated asset bytes: ${relativePath}`,
+            );
         mkdirSync(dirname(path), { recursive: true });
         writeFileSync(path, bytes);
         return true;
@@ -106,7 +154,7 @@ export class GeneratedTree {
             if (this.written.has(key)) {
                 continue;
             }
-            if (this.isLiveShaderArtifact(key)) {
+            if (key.startsWith("upstream/") && this.isLiveShaderArtifact(key)) {
                 continue;
             }
             rmSync(path, { force: true });
@@ -143,7 +191,10 @@ export class GeneratedTree {
     }
 
     private key(path: string): string {
-        return relative(this.root, path).replace(/\\/g, "/").toLowerCase();
+        const name = relative(this.root, path).replace(/\\/g, "/");
+        return process.platform !== "win32" && name.startsWith("assets/")
+            ? name
+            : name.toLowerCase();
     }
 
     private pruneEmptyDirectories(directory: string): boolean {

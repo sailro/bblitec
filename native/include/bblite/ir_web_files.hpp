@@ -24,34 +24,28 @@ inline void revoke_object_url(const Value& url) {
     js::revoke_object_url(pal::window_document_engine(), to_string(url));
 }
 
-/**
- * The object URL a loader's URL names; a load of another string, or of a
- * revoked URL, fails as the browser's fetch of it does.
- */
-[[nodiscard]] inline ObjectUrlHandle object_url_handle(const std::string& url) {
-    if (const auto handle = js::object_url_of(url))
-        return *handle;
-    throw std::runtime_error("Native object URL is unknown or has been revoked.");
-}
-
 /** `blob.text()` (a File's too): a promise of its bytes as UTF-8, a byte order mark removed. */
 [[nodiscard]] inline Value blob_text(const Value& blob) {
     return promise_boxed(js::blob_text(detail::host_of<js::Blob>(blob, "Blob.prototype.text")));
 }
 
+/** A Blob or selected File returns a fresh buffer without a text conversion. */
+[[nodiscard]] inline Value blob_array_buffer(const Value& blob) {
+    return promise_value(
+        js::blob_array_buffer(detail::host_of<js::Blob>(blob, "Blob.prototype.arrayBuffer")),
+        [](const js::ArrayBuffer& buffer) { return array_buffer_value(buffer); });
+}
+
 #if BBLITE_HAS_UI
 /**
- * `input.files` of a file input: a list of the file it selected, a Blob of
- * its bytes, or an empty list before a selection.
+ * A selected File snapshots the display name and bytes, not a path or a live picker handle.
  */
 [[nodiscard]] inline Value input_files_value(Engine& engine, UiElementHandle input) {
     const js::FileList files = js::input_files(engine, input);
     Array<Value> list;
     if (files.length() > 0) {
-        const std::string_view bytes = js::file_bytes(engine, files.first);
-        const std::vector<std::string> whole{std::string(bytes)};
-        list.push_back(
-            detail::make_builtin(blob_class, HostObject(js::Blob::from_parts(whole, ""))));
+        const auto& file = js::browser_file_record(engine, files.first);
+        list.push_back(blob_value(js::Blob::from_bytes(file.bytes, "", file.display_name)));
     }
     return Value(std::move(list));
 }

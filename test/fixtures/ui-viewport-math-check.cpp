@@ -1,11 +1,6 @@
 #include "pal_ui_rml.cpp"
+#include "ui-headless-fixture.hpp"
 #include <cassert>
-
-namespace bbl::pal {
-std::string asset_path(std::string_view) { throw std::runtime_error("Unexpected asset read"); }
-std::string environment_variable(const char*) { return {}; }
-double performance_milliseconds() { return 0; }
-} // namespace bbl::pal
 
 int main() try {
     using namespace bbl;
@@ -145,6 +140,183 @@ int main() try {
         const auto track_rect = ui_get_client_rect(engine, track);
         expect_near(static_cast<float>(track_rect.top), 260.f);
         expect_near(static_cast<float>(track_rect.height), 200.f);
+
+        // Insets resolve to layout units before opposing edges size the box and before
+        // transforms. The sign matters: a negative fraction truncates toward zero.
+        const auto anchor = ui_create_element(engine, "div");
+        ui_set_attribute(engine, anchor, "style",
+                         "position:absolute;left:200px;top:120px;width:117px;height:85px;"
+                         "transform-origin:0 0;transform:scale(.5);");
+        const auto inset = ui_create_element(engine, "div");
+        ui_append_child(engine, anchor, inset);
+        ui_append_to_root(engine, anchor);
+        ui_set_attribute(engine, inset, "style",
+                         "position:absolute;left:-37.2px;right:4.2px;top:3.8px;bottom:7.8px;");
+        pal::update_ui_rml_runtime(runtime, 1280, 720);
+        const auto fitted = ui_get_client_rect(engine, inset);
+        assert(fitted.left == 181.40625 && fitted.top == 121.8984375);
+        assert(fitted.bounding_width == 75 && fitted.bounding_height == 36.703125);
+        ui_set_attribute(engine, inset, "style",
+                         "position:relative;right:33.3%;bottom:-1.2px;width:24px;height:10px;");
+        pal::update_ui_rml_runtime(runtime, 1280, 720);
+        const auto shifted = ui_get_client_rect(engine, inset);
+        assert(shifted.left == 180.5234375 && shifted.top == 120.59375);
+        // An old relative inset must not be added to a new out-of-flow position.
+        for (const char* position : {"absolute", "fixed"}) {
+            ui_set_attribute(engine, inset, "style",
+                             std::string("position:") + position +
+                                 ";left:4px;top:8px;width:24px;height:10px;");
+            pal::update_ui_rml_runtime(runtime, 1280, 720);
+            const auto placed = ui_get_client_rect(engine, inset);
+            assert(placed.left == 202 && placed.top == 124);
+            ui_set_attribute(engine, inset, "style",
+                             "position:relative;right:33.3%;bottom:-1.2px;width:24px;height:10px;");
+            pal::update_ui_rml_runtime(runtime, 1280, 720);
+            const auto restored = ui_get_client_rect(engine, inset);
+            assert(restored.left == shifted.left && restored.top == shifted.top);
+        }
+        // A transformed client rectangle is rounded in each local coordinate
+        // space. Combining the ancestor translation first shifts the right edge.
+        ui_set_attribute(
+            engine, anchor, "style",
+            "position:absolute;left:89.375px;top:89.375px;"
+            "width:101.375px;height:101.375px;transform-origin:0 0;transform:scale(.66)");
+        ui_set_attribute(engine, inset, "style",
+                         "position:absolute;left:-40.875px;top:-40.875px;"
+                         "width:223.984375px;height:223.984375px");
+        pal::update_ui_rml_runtime(runtime, 1280, 720);
+        const auto local = ui_get_client_rect(engine, inset);
+        assert(local.left == 62.397499084472656 && local.bounding_width == 147.8297119140625);
+        assert(local.top == local.left && local.bounding_height == local.bounding_width);
+        assert(local.offset_width == 223.984375);
+        ui_set_style_property(engine, anchor, "transform-origin", "50% 50%");
+        ui_set_attribute(engine, inset, "style",
+                         "position:absolute;left:-129.546875px;top:-129.546875px;"
+                         "width:3.953125px;height:3.953125px");
+        pal::update_ui_rml_runtime(runtime, 1280, 720);
+        const auto centered = ui_get_client_rect(engine, inset);
+        assert(centered.left == 21.107810974121094 &&
+               centered.bounding_width == 2.6090621948242188);
+        assert(centered.top == centered.left &&
+               centered.bounding_height == centered.bounding_width);
+        ui_remove(engine, anchor);
+
+        // Identical inline declarations share projection, but not across viewport changes.
+        ui_set_attribute(engine, track, "style", "width:calc(10vw - 2px);height:200px;");
+        pal::update_ui_rml_runtime(runtime, 1280, 720);
+        expect_near(static_cast<float>(ui_get_client_rect(engine, track).offset_width), 126.f);
+        pal::update_ui_rml_runtime(runtime, 800, 600);
+        expect_near(static_cast<float>(ui_get_client_rect(engine, track).offset_width), 78.f);
+        ui_set_attribute(engine, track, "style", "width:10px;height:200px;");
+
+        // A transformed ancestor changes the visual border box, not the layout dimensions.
+        ui_set_style_property(engine, rail, "transform", "scale(0.5)");
+        ui_set_style_property(engine, track, "border", "2px solid red");
+        pal::update_ui_rml_runtime(runtime, 1280, 720);
+        const auto scaled = ui_get_client_rect(engine, track);
+        expect_near(static_cast<float>(scaled.offset_width), 14.f);
+        expect_near(static_cast<float>(scaled.offset_height), 204.f);
+        expect_near(static_cast<float>(scaled.width), 10.f);
+        expect_near(static_cast<float>(scaled.height), 200.f);
+        expect_near(static_cast<float>(scaled.bounding_width), 7.f);
+        expect_near(static_cast<float>(scaled.bounding_height), 102.f);
+        ui_set_style_property(engine, rail, "transform", "rotate(90deg)");
+        pal::update_ui_rml_runtime(runtime, 1280, 720);
+        const auto rotated = ui_get_client_rect(engine, track);
+        expect_near(static_cast<float>(rotated.bounding_width), 204.f);
+        expect_near(static_cast<float>(rotated.bounding_height), 14.f);
+    }
+    {
+        // A child can precede its transformed ancestor in the measurement walk.
+        // Siblings share the current transform, never the previous layout's.
+        Engine engine;
+        const auto first = ui_create_element(engine, "div");
+        const auto parent = ui_create_element(engine, "div");
+        const auto last = ui_create_element(engine, "div");
+        ui_set_attribute(engine, parent, "style",
+                         "position:absolute;left:100px;top:200px;width:160px;height:80px;"
+                         "transform-origin:0 0;transform:scale(.5)");
+        for (auto child : {first, last}) {
+            ui_set_attribute(engine, child, "style",
+                             "position:absolute;top:10px;width:32px;height:16px;");
+            ui_append_child(engine, parent, child);
+        }
+        ui_set_style_property(engine, first, "left", "20px");
+        ui_set_style_property(engine, last, "left", "80px");
+        ui_append_to_root(engine, parent);
+        pal::UiRmlRuntime runtime(engine, window, 1280, 720);
+        const auto check = [&](double scale) {
+            pal::update_ui_rml_runtime(runtime, 1280, 720);
+            const auto a = ui_get_client_rect(engine, first);
+            const auto b = ui_get_client_rect(engine, last);
+            assert(a.left == 100 + 20 * scale && b.left == 100 + 80 * scale);
+            assert(a.top == 200 + 10 * scale && b.top == a.top);
+            assert(a.bounding_width == 32 * scale && b.bounding_width == a.bounding_width);
+        };
+        check(.5);
+        ui_set_style_property(engine, parent, "transform", "scale(.75)");
+        check(.75);
+        ui_set_style_property(engine, parent, "transform", "none");
+        check(1);
+        ui_set_style_property(engine, parent, "transform", "scale(.5)");
+        check(.5);
+    }
+    {
+        Engine engine;
+        const auto wrapper = ui_create_element(engine, "div");
+        ui_set_attribute(engine, wrapper, "style",
+                         "position:absolute;left:40px;top:15px;width:200px;height:120px;");
+        ui_append_to_root(engine, wrapper);
+        const auto pin = ui_create_element(engine, "div");
+        ui_set_attribute(engine, pin, "style",
+                         "position:fixed;right:11px;bottom:14px;width:17px;height:16px;");
+        ui_append_child(engine, wrapper, pin);
+        pal::UiRmlRuntime runtime(engine, window, 640, 480);
+        const auto check = [&](int width, int height, float left, float top) {
+            pal::update_ui_rml_runtime(runtime, width, height);
+            const auto rect = ui_get_client_rect(engine, pin);
+            expect_near(static_cast<float>(rect.left), left);
+            expect_near(static_cast<float>(rect.top), top);
+        };
+        // A positioned wrapper alone is not the fixed child's containing block.
+        check(640, 480, 612, 450);
+        check(800, 600, 772, 570);
+        ui_set_style_property(engine, wrapper, "transform", "translateX(0px)");
+        check(800, 600, 212, 105);
+        static_cast<void>(ui_remove_style_property(engine, wrapper, "transform"));
+        check(800, 600, 772, 570);
+
+        ui_set_style_property(engine, wrapper, "overflow", "auto");
+        const auto filler = ui_create_element(engine, "div");
+        ui_set_attribute(engine, filler, "style", "height:600px;");
+        ui_append_child(engine, wrapper, filler);
+        ui_set_attribute(
+            engine, pin, "style",
+            "position:fixed;left:11px;top:14px;width:17px;height:16px;pointer-events:auto;background:red;");
+        const auto scroll = [&](float offset, float x, float y, bool hit) {
+            pal::update_ui_rml_runtime(runtime, 800, 600);
+            auto* parent = runtime.projected_elements.at(wrapper.value).element;
+            auto* child = runtime.projected_elements.at(pin.value).element;
+            parent->SetScrollTop(offset);
+            expect_near(parent->GetScrollTop(), offset);
+            const auto position = child->GetAbsoluteOffset(Rml::BoxArea::Border);
+            expect_near(position.x, x);
+            expect_near(position.y, y);
+            assert((runtime.context->GetElementAtPoint(position + Rml::Vector2f{4, 4}) == child) ==
+                   hit);
+        };
+        scroll(20, 11, 14, true);
+        ui_set_style_property(engine, wrapper, "transform", "translateX(0px)");
+        scroll(0, 51, 29, true);
+        scroll(20, 51, 9, false);
+        static_cast<void>(ui_remove_style_property(engine, wrapper, "transform"));
+        scroll(20, 11, 14, true);
+        ui_set_style_property(engine, wrapper, "will-change", "opacity, transform");
+        scroll(0, 51, 29, true);
+        ui_set_style_property(engine, wrapper, "will-change", "position");
+        scroll(0, 11, 14, true);
+        ui_set_style_property(engine, wrapper, "will-change", "filter");
+        scroll(0, 51, 29, true);
     }
     SDL_DestroyWindow(window);
     SDL_Quit();

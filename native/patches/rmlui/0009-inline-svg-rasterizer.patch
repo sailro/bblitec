@@ -1,0 +1,122 @@
+Pass an inline SVG element’s scale-relative paint origin, fractional viewport, CSS pixel density and optional rasterizer to its deferred texture callback.
+
+diff --git a/Include/RmlUi/SVG/ElementSVG.h b/Include/RmlUi/SVG/ElementSVG.h
+--- a/Include/RmlUi/SVG/ElementSVG.h
++++ b/Include/RmlUi/SVG/ElementSVG.h
+@@ -3,6 +3,8 @@
+ #include "../Core/Element.h"
+ #include "../Core/Header.h"
+ 
++namespace lunasvg { class Document; class Bitmap; }
++
+ namespace Rml {
+ namespace SVG {
+ 	struct SVGData;
+@@ -12,6 +14,11 @@ class RMLUICORE_API ElementSVG : public Element {
+ public:
+ 	RMLUI_RTTI_DeclareWithParent(ElementSVG, Element)
+ 
++	// Inline sources have a unique cache id. Capture the function, never the element,
++	// when an application supplies device-pixel coverage for its inline shapes.
++	using Rasterizer = Function<lunasvg::Bitmap(lunasvg::Document&, int, int, float)>;
++	virtual Rasterizer GetRasterizer(Vector2f /*viewport*/) const { return {}; }
++
+ 	explicit ElementSVG(const String& tag);
+ 	~ElementSVG() override;
+ 
+@@ -50,6 +57,7 @@ private:
+ 
+ 	String svg_data;
+ 	bool svg_dirty = false;
++	float raster_density = 0.f;
+ 
+ 	SharedPtr<SVG::SVGData> handle;
+ };
+diff --git a/Source/SVG/ElementSVG.cpp b/Source/SVG/ElementSVG.cpp
+--- a/Source/SVG/ElementSVG.cpp
++++ b/Source/SVG/ElementSVG.cpp
+@@ -43,7 +43,7 @@ void ElementSVG::OnRender()
+ {
+ 	EnsureSourceLoaded();
+ 	if (handle)
+-		handle->geometry.Render(GetAbsoluteOffset(BoxArea::Content), handle->texture);
++		handle->geometry.Render(ElementUtilities::GetPaintOffset(*this, BoxArea::Content), handle->texture);
+ }
+ 
+ void ElementSVG::OnResize()
+@@ -106,9 +106,12 @@ void ElementSVG::SetInnerRML(const String& content)
+ 
+ void ElementSVG::EnsureSourceLoaded()
+ {
+-	if (!svg_dirty)
++	// A CSS pixel can change size even when the rounded texture dimensions do not.
++	const float density = HasAttribute("src") ? 1.f : ElementUtilities::GetDensityIndependentPixelRatio(this);
++	if (!svg_dirty && density == raster_density)
+ 		return;
+ 
++	raster_density = density;
+ 	svg_dirty = false;
+ 
+ 	const bool crop_to_content = HasAttribute("crop-to-content");
+diff --git a/Source/SVG/SVGCache.cpp b/Source/SVG/SVGCache.cpp
+--- a/Source/SVG/SVGCache.cpp
++++ b/Source/SVG/SVGCache.cpp
+@@ -1,9 +1,11 @@
+ #include "SVGCache.h"
++#include "../../Include/RmlUi/SVG/ElementSVG.h"
+ #include "../../Include/RmlUi/Core/CallbackTexture.h"
+ #include "../../Include/RmlUi/Core/ComputedValues.h"
+ #include "../../Include/RmlUi/Core/Core.h"
+ #include "../../Include/RmlUi/Core/Element.h"
+ #include "../../Include/RmlUi/Core/ElementDocument.h"
++#include "../../Include/RmlUi/Core/ElementUtilities.h"
+ #include "../../Include/RmlUi/Core/FileInterface.h"
+ #include "../../Include/RmlUi/Core/Geometry.h"
+ #include "../../Include/RmlUi/Core/MeshUtilities.h"
+@@ -59,7 +61,7 @@ namespace Rml {
+ namespace SVG {
+ 
+ 	static SharedPtr<SVGData> GetHandle(RenderManager& render_manager, String source_id, const String& source, SVGCache::SourceType source_type,
+-		Vector2i dimensions, bool crop_to_content, ColourbPremultiplied colour);
++		Vector2i dimensions, bool crop_to_content, ColourbPremultiplied colour, ElementSVG::Rasterizer rasterize = nullptr, float density = 1.f);
+ 	static void ReleaseHandle(SVGData* handle);
+ 
+ 	struct SVGGeometry {
+@@ -126,7 +128,7 @@ namespace SVG {
+ 	}
+ 
+ 	static SharedPtr<SVGData> GetHandle(RenderManager& render_manager, String move_from_id, const String& source, SVGCache::SourceType source_type,
+-		const Vector2i dimensions, const bool crop_to_content, const ColourbPremultiplied colour)
++		const Vector2i dimensions, const bool crop_to_content, const ColourbPremultiplied colour, ElementSVG::Rasterizer rasterize, float density)
+ 	{
+ 		SVGKey key{std::move(move_from_id), dimensions, crop_to_content, colour};
+ 		const String& source_id = key.source_id;
+@@ -210,7 +212,7 @@ namespace SVG {
+ 			svg_texture.texture = {};
+ 
+ 			// Callback for generating texture.
+-			auto texture_callback = [svg_document = doc.svg_document.get(), dimensions, crop_to_content](
++			auto texture_callback = [svg_document = doc.svg_document.get(), dimensions, crop_to_content, rasterize, density](
+ 										const CallbackTextureInterface& texture_interface) -> bool {
+ 				RMLUI_ASSERT(svg_document);
+ 				RMLUI_SVG_DEBUG_LOG("Generating texture: %s, (%d, %d), %s", GetSourceOr(svg_document, "").c_str(), dimensions.x, dimensions.y,
+@@ -234,7 +236,7 @@ namespace SVG {
+ 				}
+ 				else
+ 				{
+-					bitmap = svg_document->renderToBitmap(dimensions.x, dimensions.y);
++					bitmap = rasterize ? rasterize(*svg_document, dimensions.x, dimensions.y, density) : svg_document->renderToBitmap(dimensions.x, dimensions.y);
+ 				}
+ 
+ 				if (!bitmap.valid() || !bitmap.data())
+@@ -383,7 +385,9 @@ namespace SVG {
+ 			return Rml::SVG::GetHandle(*render_manager, path, path, source_type, dimensions, crop_to_content, colour);
+ 		}
+ 
+-		return Rml::SVG::GetHandle(*render_manager, source_id, source, source_type, dimensions, crop_to_content, colour);
++		auto* svg = rmlui_dynamic_cast<ElementSVG*>(element);
++		return Rml::SVG::GetHandle(*render_manager, source_id, source, source_type, dimensions, crop_to_content, colour,
++			svg ? svg->GetRasterizer(element->GetBox().GetSize(area)) : nullptr, ElementUtilities::GetDensityIndependentPixelRatio(element));
+ 	}
+ 
+ } // namespace SVG

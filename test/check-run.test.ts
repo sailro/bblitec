@@ -22,20 +22,22 @@ import {
 // (no phases) so no native run is spent; the native gate itself refuses
 // a missing executable before composing anything.
 
-test("Window trace parsing preserves every canvas with and without layout bounds", async () => {
+test("Window trace parsing separates capture and replay progress from canvas sequences", async () => {
     const plugin = (await import(
         pathToFileURL(resolve("checks/plugins/support.mjs")).href
     )) as { windowSamples(log: string): unknown };
     assert.deepEqual(
         plugin.windowSamples(
             "window frame=0 now-ms=0\n" +
-                "window frame=60 now-ms=1000 canvas=12:40@640x720[640,0,640,720] canvas=4:60@640x720[0,0,640,720]\n" +
+                "window frame=60 now-ms=1000 canvas=12:40@640x720[640,0,640,720] canvas=4:60@640x720[0,0,640,720] replay-next=36 capture-frame=39\n" +
                 "window frame=120 now-ms=2000 canvas=4:120@1280x720 canvas=12:100@300x150\n",
         ),
         [
             {
                 frame: 60,
                 time: 1000,
+                replayNext: 36,
+                captureFrame: 39,
                 canvases: [
                     {
                         id: 4,

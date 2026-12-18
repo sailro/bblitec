@@ -67,17 +67,16 @@ int main() try {
             }
         }
         {
-            // CSS Filter Effects 1 §5.3.4: drop-shadow() takes a blur radius (sigma = radius / 2),
-            // whereas blur() takes sigma directly.
-            UiRenderComposite shadow_comp{};
+            // Filter Effects 1: both lengths are standard deviations, unlike box-shadow.
+            UiLayerComposite shadow_comp{};
             shadow_comp.width = 100;
             shadow_comp.height = 100;
             UiFilter shadow_f{};
             shadow_f.kind = UiFilterKind::DropShadow;
-            shadow_f.sigma = 6.0f;
+            shadow_f.sigma = 3.0f;
             shadow_comp.filters.push_back(shadow_f);
 
-            UiRenderComposite blur_comp{};
+            UiLayerComposite blur_comp{};
             blur_comp.width = 100;
             blur_comp.height = 100;
             UiFilter blur_f{};
@@ -112,6 +111,33 @@ int main() try {
                     order.push_back(10 + operation.index);
             });
         assert((order == std::vector<std::uint32_t>{1, 2, 10, 11}));
+        // The compiled filter survives ancestor transform changes. Its offsets
+        // and standard deviations must follow the painted layer, not translations.
+        for (const float scale : {.5f, .75f, 1.f}) {
+            ui_set_style_property(engine, panel, "transform",
+                                  "scale(" + std::to_string(scale) + ")");
+            update_ui_rml_runtime(runtime, 640, 480);
+            const auto& scaled = record_ui_rml_frame(runtime, 640, 480);
+            assert(scaled.composites.size() == 2);
+            const auto& shadows = scaled.composites[0].filters;
+            assert(shadows.size() == 2);
+            assert(shadows[0].offset_x == 8 * scale && shadows[0].offset_y == 4 * scale);
+            assert(shadows[0].sigma == 3 * scale && shadows[1].offset_x == -4 * scale &&
+                   shadows[1].offset_y == 8 * scale);
+        }
+        ui_set_style_property(engine, panel, "transform", "translate(7px, 11px) scale(.5)");
+        ui_set_style_property(engine, child, "transform", "scale(.5)");
+        ui_set_style_property(engine, child, "backdrop-filter", "blur(6px)");
+        update_ui_rml_runtime(runtime, 640, 480);
+        const auto& reduced = record_ui_rml_frame(runtime, 640, 480);
+        assert(reduced.composites.size() == 4);
+        const auto& blur = reduced.composites[0].filters;
+        assert(blur.size() == 1 && blur[0].sigma == 1.5f);
+        const auto& chain = reduced.composites[2].filters;
+        assert(chain.size() == 2 && chain[0].sigma == .75f);
+        assert(chain[1].offset_x == -1 && chain[1].offset_y == 2);
+        ui_set_style_property(engine, child, "transform", "none");
+        ui_set_style_property(engine, panel, "transform", "none");
         ui_set_style_property(engine, child, "backdrop-filter", "blur(2px)");
         update_ui_rml_runtime(runtime, 640, 480);
         const auto& nested = record_ui_rml_frame(runtime, 640, 480);
@@ -271,6 +297,11 @@ int main() try {
         at(1800);
         filters = at(1825);
         assert(filters.size() == 1 && filters[0].kind == UiFilterKind::DropShadow);
+        assert(std::abs(filters[0].offset_x - .5f) < .001f &&
+               std::abs(filters[0].offset_y - 1.f) < .001f &&
+               std::abs(filters[0].sigma - .75f) < .001f);
+        assert(std::abs(filters[0].color[3] - .25f) < .005f &&
+               filters[0].color[0] == filters[0].color[3]);
         filters = at(1900);
         assert(filters.size() == 1 && filters[0].offset_x == 2 && filters[0].offset_y == 4 &&
                filters[0].sigma == 3 && filters[0].color[0] == 1);
@@ -286,6 +317,100 @@ int main() try {
         at(2000);
         filters = at(2010);
         assert(filters.size() == 2 && color(filters[0], "grayscale", 0) && filters[1].sigma == 0);
+        at(2100);
+        ui_set_style_property(engine, child, "filter", "none");
+        at(2100);
+        at(2200);
+        ui_set_style_property(engine, child, "filter", "drop-shadow(3px 4px 6px blue)");
+        at(2200);
+        filters = at(2210);
+        assert(filters.size() == 1 && filters[0].sigma == 0 && filters[0].offset_x < 0);
+    }
+    {
+        // An extra shadow fades in and out without changing the persistent shadow. Its
+        // omitted color follows the element, not the other element sharing the same keys.
+        Engine engine;
+        const auto sheet = ui_create_element(engine, "style");
+        ui_append_to_root(engine, sheet);
+        ui_set_style_keyframes(
+            engine, sheet,
+            "@keyframes shade{0%,100%{filter:drop-shadow(1px 2px 3px black);}"
+            "50%{filter:drop-shadow(1px 2px 3px black) drop-shadow(-8px 0 4px);}}");
+        ui_add_class_style(
+            engine, sheet, "shade",
+            "width:40px;height:30px;background:white;animation:shade 400ms linear infinite;");
+        fixture_time = 2300;
+        for (const char* color : {"red", "blue"}) {
+            const auto panel = ui_create_element(engine, "div");
+            ui_set_attribute(engine, panel, "class", "shade");
+            ui_set_style_property(engine, panel, "color", color);
+            ui_append_to_root(engine, panel);
+        }
+        UiRmlRuntime runtime(engine, window, 640, 480);
+        update_ui_rml_runtime(runtime, 640, 480);
+        for (int step = 1; step <= 9; ++step) {
+            fixture_time = 2300 + step * 50;
+            update_ui_rml_runtime(runtime, 640, 480);
+            const auto& frame = record_ui_rml_frame(runtime, 640, 480);
+            assert(frame.composites.size() == 2);
+            const float amount = 1.f - std::abs(step % 8 - 4) / 4.f;
+            for (std::size_t i = 0; i < frame.composites.size(); ++i) {
+                const auto& shadows = frame.composites[i].filters;
+                assert(!shadows.empty() && shadows[0].sigma == 3 && shadows[0].color[3] == 1);
+                if (amount == 0 && shadows.size() == 1)
+                    continue;
+                assert(shadows.size() == 2);
+                const auto& shadow = shadows[1];
+                assert(std::abs(shadow.sigma - amount * 4) < .001f);
+                assert(std::abs(shadow.offset_x + amount * 8) < .001f);
+                assert(std::abs(shadow.color[3] - amount) < .005f);
+                assert(shadow.color[i * 2] == shadow.color[3] && shadow.color[2 - i * 2] == 0);
+            }
+        }
+    }
+    {
+        // Resolving an unchanged variable filter on a class change must not start
+        // a transition that masks the keyframes on the same property.
+        Engine engine;
+        const auto sheet = ui_create_element(engine, "style");
+        ui_append_to_root(engine, sheet);
+        ui_add_class_style(engine, sheet, "base",
+                           "width:40px;height:30px;background:white;--level:1;"
+                           "filter:brightness(var(--level));transition:filter 500ms ease;");
+        ui_set_style_keyframes(engine, sheet,
+                               "@keyframes pulse{0%,100%{bbl-transform:translateX(0px);}"
+                               "25%,50%{bbl-transform:translateX(4px);filter:hue-rotate(-60deg) "
+                               "saturate(2) brightness(1.2);}}");
+        ui_add_class_style(engine, sheet, "pulse", "animation:pulse 400ms linear;");
+        const auto panel = ui_create_element(engine, "div");
+        ui_set_attribute(engine, panel, "class", "base");
+        ui_append_to_root(engine, panel);
+        UiRmlRuntime runtime(engine, window, 640, 480);
+        const auto sample = [&](double time) {
+            fixture_time = time;
+            update_ui_rml_runtime(runtime, 640, 480);
+            const auto& frame = record_ui_rml_frame(runtime, 640, 480);
+            return frame.composites.empty() ? std::vector<UiFilter>{} : frame.composites[0].filters;
+        };
+        sample(3000);
+        ui_set_class(engine, panel, "pulse", true);
+        sample(3000);
+        sample(3050);
+        sample(3100);
+        const auto peak = sample(3150);
+        assert(peak.size() == 3);
+        assert(std::abs(peak[2].matrix[0] - 1.2f) < .001f);
+        for (int time = 3200; time <= 3400; time += 50)
+            sample(time);
+        const auto settled = sample(3450);
+        assert(settled.size() == 1 && settled[0].matrix[0] == 1);
+        // A different argument of the same filter still starts a transition.
+        ui_set_class(engine, panel, "pulse", false);
+        sample(3500);
+        ui_set_style_property(engine, panel, "filter", "brightness(2)");
+        sample(3500);
+        const auto changing = sample(3550);
+        assert(changing.size() == 1 && changing[0].matrix[0] > 1 && changing[0].matrix[0] < 2);
     }
     for (const auto& [filter, variable, error_text] :
          std::vector<std::tuple<std::string, std::string, std::string>>{

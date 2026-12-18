@@ -10,6 +10,7 @@
 // Arrays, function objects, thrown errors, strings and cycle collection are
 // bbl::js's own.
 
+#include <bblite/dom_event_state.hpp>
 #include <bblite/features/has_physics_queries.hpp>
 #include <bblite/features/json_to_json.hpp>
 #include <bblite/features/web_objects.hpp>
@@ -165,6 +166,12 @@ private:
         [[nodiscard]] std::size_t hash() const override {
             if constexpr (requires { std::hash<T>{}(handle); })
                 return std::hash<T>{}(handle);
+            // Composite handles can have padding. Hash the same pair of keys as equality,
+            // not the object bytes or a single type-wide bucket for every slot.
+            else if constexpr (requires {
+                                   requires js::detail::is_pair_v<decltype(handle.identity())>;
+                               })
+                return js::ValueHash<decltype(handle.identity())>{}(handle.identity());
             else if constexpr (std::has_unique_object_representations_v<T>)
                 return std::hash<std::string_view>{}(std::string_view(
                     reinterpret_cast<const char*>(std::addressof(handle)), sizeof(T)));
@@ -509,6 +516,9 @@ public:
         bool enumerable;
         /** An own accessor: its slot holds the getter and the setter (`accessor_pair`). */
         bool accessor = false;
+        // Only dictionary shapes can depart from the literal defaults.
+        bool writable = true;
+        bool configurable = true;
         friend bool operator==(const Property&, const Property&) = default;
     };
 
@@ -1149,6 +1159,15 @@ struct IteratorState {
     void finish();
 };
 
+#if BBLITE_WEB_OBJECTS
+/** A DataView: the native view, and the ArrayBuffer object it views, which `buffer` reads. */
+struct DataViewState {
+    js::DataView view;
+    Value buffer;
+    void gc_trace(const js::TraceVisitor& visitor) const { visitor(buffer); }
+};
+#endif
+
 /** A typed array: its elements, and its buffer's object once it is read or given. */
 struct TypedArrayState {
     TypedNumbers numbers;
@@ -1612,6 +1631,12 @@ template <typename T> [[nodiscard]] bool truthy_optional(const std::optional<T>&
 [[nodiscard]] inline bool strict_equals(const Value& value, std::string_view other) {
     const auto* held = value.get_if<std::string>();
     return held && *held == other;
+}
+
+/** Web IDL object arguments include functions, but never null. */
+[[nodiscard]] inline bool is_object_like(const Value& value) {
+    return value.is<ObjectRef>() || value.is<Array<Value>>() || value.is<EngineObject>() ||
+           value.is<Function>();
 }
 
 /** `typeof`. */
@@ -2222,7 +2247,9 @@ template <typename TargetVariant, typename... Ts>
 }
 
 /** Boxes a primitive native tagged variant into a `Value`. */
-template <typename... Ts> [[nodiscard]] Value box_variant(const std::variant<Ts...>& value) {
+template <typename... Ts>
+    requires((HeldUnboxed<Ts> || std::is_same_v<Ts, Undefined> || std::is_same_v<Ts, Null>) && ...)
+[[nodiscard]] Value box_variant(const std::variant<Ts...>& value) {
     return std::visit(
         [](const auto& item) -> Value {
             using U = std::decay_t<decltype(item)>;
@@ -2489,6 +2516,23 @@ inline thread_local std::vector<std::uint64_t> active_event_dispatch_generations
     return false;
 }
 
+#if BBLITE_WEB_OBJECTS
+// A synchronous synthetic dispatch passes the original JS object to every
+// listener. Nested dispatches restore this pair before the outer one resumes.
+inline thread_local std::pair<const void*, const Value*> constructed_event{};
+#endif
+
+template <typename Event, typename Convert>
+[[nodiscard]] Value listener_argument(Event& event, const Convert& convert) {
+#if BBLITE_WEB_OBJECTS
+    if constexpr (requires { event.dom.get(); }) {
+        if (constructed_event.second && event.dom.get() == constructed_event.first)
+            return *constructed_event.second;
+    }
+#endif
+    return convert(event);
+}
+
 struct EventDispatchScope {
     std::uint64_t generation;
     EventDispatchScope() : generation(++next_event_dispatch_generation) {
@@ -2513,7 +2557,8 @@ template <typename Event, typename Convert> struct EventReadingListener {
 
     void operator()(Event& event) const {
         detail::EventDispatchScope scope;
-        static_cast<void>(call(function, Value(), Array<Value>{convert(event)}));
+        static_cast<void>(
+            call(function, Value(), Array<Value>{detail::listener_argument(event, convert)}));
     }
 
     void gc_trace(const js::TraceVisitor& visitor) const {
@@ -2530,7 +2575,7 @@ template <typename Event, typename Convert> struct NativeEventReadingListener {
 
     void operator()(Event& event) const {
         detail::EventDispatchScope scope;
-        callback(convert(event));
+        callback(detail::listener_argument(event, convert));
     }
 
     void gc_trace(const js::TraceVisitor& visitor) const {
@@ -2942,6 +2987,11 @@ inline constexpr std::array<std::string_view, 38> array_prototype_members{
  */
 [[nodiscard]] inline Value object_prototype_member(std::string_view key);
 
+/** 2^32 - 1 is the length ceiling, never an index (json_property_index). */
+[[nodiscard]] inline bool is_array_index(double key) {
+    return js::array_has_index(4294967295.0, key);
+}
+
 /** An array element; past the end or at a hole, undefined. */
 [[nodiscard]] inline Value array_element(const Array<Value>& values, double index) {
     return js::array_has_index(values, index) ? read_slot(values[js::array_index(index)]) : Value();
@@ -2971,18 +3021,20 @@ inline void store_element(Array<Value> values, double index, const Value& value,
 }
 
 /** A read of an own accessor: its getter's result, undefined without one. */
-[[nodiscard]] inline Value read_accessor(const Value& object, const Value& pair) {
+[[nodiscard]] inline Value read_accessor(Value object, Value pair) {
     const auto& halves = *pair.get_if<Array<Value>>();
     return halves[0].is<Function>() ? call(halves[0], object, {}) : Value();
 }
 
 /** A write of an own accessor: its setter's call, a TypeError without one. */
-inline void write_accessor(const Value& object, std::string_view key, const Value& pair,
-                           const Value& value) {
+inline void write_accessor(Value object, std::string_view key, Value pair, const Value& value,
+                           Strictness strictness) {
     const auto& halves = *pair.get_if<Array<Value>>();
-    if (!halves[1].is<Function>())
-        throw js::NamedError("TypeError", "Cannot set property " + std::string(key) +
-                                              " of #<Object> which has only a getter");
+    if (!halves[1].is<Function>()) {
+        failed_write(strictness, "Cannot set property " + std::string(key) +
+                                     " of #<Object> which has only a getter");
+        return;
+    }
     static_cast<void>(call(halves[1], object, Array<Value>{value}));
 }
 
@@ -3037,6 +3089,29 @@ inline std::map<std::size_t, Value>& function_properties() {
 /** A new object literal of no properties, to add them to. */
 [[nodiscard]] inline Value make_literal();
 
+namespace detail {
+/** Named properties follow the array storage across aliases and growth.
+ * A weak key lets a property refer back to the array without rooting it. */
+[[nodiscard]] inline Value array_properties(const Array<Value>& values, bool create = false) {
+    struct Table {
+        std::optional<js::WeakMap<Value>> properties;
+    };
+    auto& table = js::realm_scratch<Table>().properties;
+    if (table) {
+        const auto own = table->get(values.retained_storage());
+        if (own.has_value())
+            return *own;
+    }
+    if (!create)
+        return Value();
+    if (!table)
+        table.emplace();
+    Value own = make_literal();
+    table->set(values.retained_storage(), own);
+    return own;
+}
+} // namespace detail
+
 [[nodiscard]] inline Value class_value(const Class& cls);
 
 /**
@@ -3061,9 +3136,7 @@ inline std::map<std::size_t, Value>& function_properties() {
         }
         if (const auto slot = target.shape->find(key)) {
             if (target.shape->properties()[*slot].accessor) {
-                const Value self = object;
-                const Value pair = target.slots[*slot];
-                return detail::read_accessor(self, pair);
+                return detail::read_accessor(object, target.slots[*slot]);
             }
             cache = {target.shape, nullptr, *slot, target.shape->version()};
             return target.slots[*slot];
@@ -3092,8 +3165,12 @@ inline std::map<std::size_t, Value>& function_properties() {
     if (const auto* values = object.get_if<Array<Value>>()) {
         if (key == "length")
             return Value(js::array_length(*values));
-        if (const auto index = detail::index_key(key))
+        if (const auto index = js::json_property_index(key))
             return detail::array_element(*values, static_cast<double>(*index));
+        const Value own = detail::array_properties(*values);
+        if (const auto* props = own.get_if<ObjectRef>())
+            if (const auto slot = (*props)->shape->find(key))
+                return own_value(object, **props, *slot);
         return detail::prototype_read("an array", detail::array_prototype_members, key);
     }
     if (const auto* text = object.get_if<std::string>()) {
@@ -3284,10 +3361,10 @@ inline void set(const Value& object, std::string_view key, const Value& value, P
         }
         if (const auto slot = target.shape->find(key)) {
             if (target.shape->properties()[*slot].accessor) {
-                detail::write_accessor(object, key, target.slots[*slot], value);
+                detail::write_accessor(object, key, target.slots[*slot], value, strictness);
                 return;
             }
-            if (target.frozen) {
+            if (target.frozen || !target.shape->properties()[*slot].writable) {
                 detail::failed_write(strictness, "Cannot assign to read only property '" +
                                                      std::string(key) + "' of object '#<Object>'");
                 return;
@@ -3318,13 +3395,21 @@ inline void set(const Value& object, std::string_view key, const Value& value, P
     if (is_nullish(object))
         detail::nullish_property(object, key, "set");
     if (const auto* values = object.get_if<Array<Value>>()) {
-        if (const auto index = detail::index_key(key)) {
+        if (const auto index = js::json_property_index(key)) {
             detail::store_element(*values, static_cast<double>(*index), value, strictness);
             return;
         }
-        if (key == "length" && detail::frozen(*values)) {
-            detail::failed_write(strictness, "Cannot assign to read only property 'length' of "
-                                             "object '[object Array]'");
+        const Value own = key == "length" ? Value() : detail::array_properties(*values);
+        if (const auto* props = own.get_if<ObjectRef>()) {
+            const auto slot = (*props)->shape->find(key);
+            if (slot && (*props)->shape->properties()[*slot].accessor) {
+                detail::write_accessor(object, key, (*props)->slots[*slot], value, strictness);
+                return;
+            }
+        }
+        if (detail::frozen(*values)) {
+            detail::failed_write(strictness, "Cannot assign to read only property '" +
+                                                 std::string(key) + "' of object '[object Array]'");
             return;
         }
         if (key == "length") {
@@ -3337,7 +3422,9 @@ inline void set(const Value& object, std::string_view key, const Value& value, P
                 storage.push_back(Value(Hole{}));
             return;
         }
-        throw Unsupported("Setting '" + std::string(key) + "' on an array is not represented.");
+        set(own.is<ObjectRef>() ? own : detail::array_properties(*values, true), key, value, cache,
+            strictness);
+        return;
     }
     // A function is an object: its properties are its own object's.
     if (const auto* function = object.get_if<Function>()) {
@@ -3374,6 +3461,20 @@ inline void set_field(const Value& object, const Shape& shape, std::uint32_t slo
 [[nodiscard]] inline std::string property_key(const Value& key) { return to_string(key); }
 
 namespace detail {
+// A numeric property name of a typed array never creates an ordinary
+// property, even if it cannot designate an element. Numeric -0 has
+// already become "0" by ToPropertyKey; the string "-0" is different.
+struct TypedPropertyKey {
+    bool numeric = false;
+    std::optional<std::size_t> index;
+};
+
+[[nodiscard]] inline TypedPropertyKey typed_property_key(std::string_view name) {
+    if (const auto index = index_key(name))
+        return {true, index};
+    return {name == "-0" || js::number_property_key(std::string(name)).has_value(), std::nullopt};
+}
+
 /** A typed array's element `index` as a number; out of range, undefined. */
 [[nodiscard]] inline Value typed_element(const TypedNumbers& numbers, double index) {
     return std::visit(
@@ -3417,7 +3518,7 @@ template <typename Use> decltype(auto) with_index_key(double index, Use&& use) {
  * directly, as its canonical numeric key reads it.
  */
 [[nodiscard]] inline Value element(const Value& object, double index) {
-    if (const auto* values = object.get_if<Array<Value>>())
+    if (const auto* values = object.get_if<Array<Value>>(); values && detail::is_array_index(index))
         return detail::array_element(*values, index);
     if (const auto* numbers = detail::typed_numbers(object))
         return detail::typed_element(*numbers, index);
@@ -3829,6 +3930,8 @@ template <typename T> [[nodiscard]] Value native_element(const js::Array<T>& val
         return Value();
     if constexpr (HeldUnboxed<T> || std::is_same_v<T, Value>)
         return box(T(values[js::array_index(index)]));
+    else if constexpr (requires(const T& item) { box_variant(item); })
+        return box_variant(values[js::array_index(index)]);
     else if constexpr (std::is_same_v<T, js::JsonValue>)
         return detail::from_json(values[js::array_index(index)]);
     else
@@ -4114,18 +4217,21 @@ template <typename T>
 /** `object[index]` as `number_or_nan` reads it: a typed array's element without a value between. */
 [[nodiscard]] inline double element_number(const Value& object, double index) {
     if (const auto* numbers = detail::typed_numbers(object))
-        return std::visit(
-            [&](const auto& values) -> double {
-                return js::array_has_index(values, index)
-                           ? static_cast<double>(values.load(js::array_index(index)))
-                           : std::numeric_limits<double>::quiet_NaN();
-            },
-            *numbers);
-    if (const auto* values = object.get_if<Array<Value>>())
-        return js::array_has_index(*values, index)
-                   ? number_or_nan((*values)[js::array_index(index)])
-                   : std::numeric_limits<double>::quiet_NaN();
+        return std::visit([&](const auto& values) { return js::number_at(values, index); },
+                          *numbers);
+    if (const auto* values = object.get_if<Array<Value>>();
+        values && js::array_has_index(*values, index))
+        return number_or_nan((*values)[js::accepted_index(index)]);
     return number_or_nan(element(object, index));
+}
+
+/** Try the declared typed-array lane first; assertions need not match the live value. */
+template <typename T>
+[[nodiscard]] inline double element_number(const Value& object, double index) {
+    if (const auto* numbers = detail::typed_numbers(object))
+        if (const auto* values = std::get_if<js::TypedArray<T>>(numbers))
+            return js::number_at(*values, index);
+    return element_number(object, index);
 }
 
 /** `object[index]` as `unbox<double>` reads it: a typed array's element without a value between. */
@@ -4135,7 +4241,7 @@ template <typename T>
             [&](const auto& values) -> std::optional<double> {
                 if (!js::array_has_index(values, index))
                     return std::nullopt;
-                return static_cast<double>(values.load(js::array_index(index)));
+                return static_cast<double>(values.load(js::accepted_index(index)));
             },
             *numbers);
         if (read)
@@ -4151,7 +4257,8 @@ inline void set_element(const Value& object, double index, double number,
         std::visit([&](auto& values) { js::typed_array_write(values, index, number); }, *numbers);
         return;
     }
-    if (const auto* values = object.get_if<Array<Value>>()) {
+    if (const auto* values = object.get_if<Array<Value>>();
+        values && detail::is_array_index(index)) {
         detail::store_element(*values, index, Value(number), strictness);
         return;
     }
@@ -4164,7 +4271,8 @@ inline void set_element(const Value& object, double index, double number,
 /** `object[index] = value` for a number index: an array's or a typed array's element directly. */
 inline void set_element(const Value& object, double index, const Value& value,
                         Strictness strictness = Strictness::strict) {
-    if (const auto* values = object.get_if<Array<Value>>()) {
+    if (const auto* values = object.get_if<Array<Value>>();
+        values && detail::is_array_index(index)) {
         detail::store_element(*values, index, value, strictness);
         return;
     }
@@ -4206,11 +4314,9 @@ inline void set_element(const Value& object, const Value& key, const Value& valu
                find_accessor(target.shape->owner(), name) ||
                js::object_prototype_has_property(name);
     }
-    if (const auto* values = object.get_if<Array<Value>>()) {
-        if (name == "length")
+    if (object.is<Array<Value>>()) {
+        if (has_own(object, name))
             return true;
-        if (const auto index = detail::index_key(name))
-            return *index < values->size() && !(*values)[*index].is<Hole>();
         const auto& members = detail::array_prototype_members;
         return std::find(members.begin(), members.end(), name) != members.end() ||
                js::object_prototype_has_property(name);
@@ -4760,11 +4866,22 @@ template <typename T> [[nodiscard]] T& receiver_of(const Value& value, const cha
 
 namespace detail {
 
+/** The backing buffer object, shared by every view regardless of own properties. */
+[[nodiscard]] inline const Value& typed_buffer(const TypedArrayState& typed) {
+    if (typed.buffer.is<Undefined>())
+        typed.buffer = make_builtin(
+            array_buffer_class,
+            std::visit([](const auto& values) { return values.buffer(); }, typed.numbers));
+    return typed.buffer;
+}
+
 [[nodiscard]] inline std::optional<Value> internal_get(const Object& target, std::string_view key) {
     namespace keys = shared::accessor_keys;
     if (const auto* numbers = detail::typed_numbers_of(target.internal)) {
         if (const auto index = index_key(key))
             return typed_element(*numbers, static_cast<double>(*index));
+        if (target.dictionary && target.shape->find(key))
+            return std::nullopt;
         if (key == keys::typed::kLength)
             return Value(static_cast<double>(typed_length(*numbers)));
         if (key == keys::typed::kByteLength)
@@ -4775,16 +4892,8 @@ namespace detail {
             return Value(std::visit(
                 [](const auto& values) { return static_cast<double>(values.byte_offset()); },
                 *numbers));
-        if (key == keys::typed::kBuffer) {
-            // One ArrayBuffer object per buffer: the views of a buffer share its object.
-            const auto& typed = std::get<TypedArrayState>(target.internal);
-            if (typed.buffer.is<Undefined>())
-                typed.buffer = make_builtin(
-                    array_buffer_class,
-                    std::visit([](const auto& values) { return js::ArrayBuffer(values); },
-                               *numbers));
-            return typed.buffer;
-        }
+        if (key == keys::typed::kBuffer)
+            return typed_buffer(std::get<TypedArrayState>(target.internal));
         return std::nullopt;
     }
     if (const auto* collection = std::get_if<Collection>(&target.internal)) {
@@ -4818,9 +4927,12 @@ namespace detail {
         }
         return Value();
     }
-    if (const auto* buffer = std::get_if<js::ArrayBuffer>(&target.internal))
+    if (const auto* buffer = std::get_if<js::ArrayBuffer>(&target.internal)) {
         if (key == keys::array_buffer::kByteLength)
             return Value(static_cast<double>(buffer->byte_length()));
+        if (key == "detached")
+            return Value(buffer->detached());
+    }
     return std::nullopt;
 }
 
@@ -4851,14 +4963,17 @@ inline bool internal_set(Object& target, std::string_view key, const Value& valu
     auto* numbers = detail::typed_numbers_of(target.internal);
     if (!numbers)
         return false;
-    const auto index = index_key(key);
-    if (!index)
-        return shared::is_typed_array_readonly_key(key);
-    std::visit(
-        [&](auto& values) {
-            js::typed_array_write(values, static_cast<double>(*index), to_number(value));
-        },
-        *numbers);
+    const auto property = typed_property_key(key);
+    if (!property.numeric)
+        return shared::is_typed_array_readonly_key(key) && !target.shape->find(key);
+    // IntegerIndexedElementSet converts the RHS even for an invalid index.
+    const double number = to_number(value);
+    if (property.index)
+        std::visit(
+            [&](auto& values) {
+                js::typed_array_write(values, static_cast<double>(*property.index), number);
+            },
+            *numbers);
     return true;
 }
 } // namespace detail
@@ -6024,15 +6139,14 @@ inline void typed_set(const Value& typed, const Value& source, double offset = 0
 
 /** `typed.subarray(begin, end)`: a view of the same elements, and of the same buffer object. */
 [[nodiscard]] inline Value typed_subarray(const Value& typed, double begin, double end) {
-    const auto& numbers = typed_numbers(typed, "subarray");
-    PropertyCache cache;
-    const Value buffer = get(typed, "buffer", cache);
+    const auto& state = detail::receiver_of<TypedArrayState>(typed, "subarray");
+    const Value& buffer = detail::typed_buffer(state);
     return std::visit(
         [&](const auto& values) {
             return detail::make_typed_object(*(*typed.get_if<ObjectRef>())->shape->owner(),
                                              js::typed_array_subarray(values, begin, end), buffer);
         },
-        numbers);
+        state.numbers);
 }
 
 /** `typed.slice(begin, end)`: a copy. */
@@ -6800,14 +6914,70 @@ inline void define_accessor(const Value& object, std::string_view key, Value get
 }
 
 [[nodiscard]] inline std::vector<std::pair<std::string, std::uint32_t>>
-own_keys(const Object& object);
+own_keys(const Object& object, bool enumerable_only = true);
 
-/**
- * Each own enumerable property of `source` (an object's, by its getters; an
- * array's or a string's elements), in its order, skipping `excluded`.
- */
+namespace detail {
+// Copying properties checks enumerability as each key is visited. JSON and
+// structured clone instead select enumerable names before running any getter.
+enum class Enumerability { at_visit, at_snapshot };
+
+// A getter, a recipient setter, or a recursive clone can delete a key and
+// shift other slots. Snapshot names before reading *any* values, including
+// the indexed elements that precede an array's ordinary properties.
+struct NamedKeys {
+    const Object& object;
+    Enumerability when;
+    std::uint64_t version;
+    std::vector<std::pair<std::string, std::uint32_t>> keys;
+
+    explicit NamedKeys(const Object& target, Enumerability mode = Enumerability::at_snapshot)
+        : object(target), when(mode), version(target.shape->version()),
+          keys(own_keys(target, mode == Enumerability::at_snapshot)) {}
+
+    template <typename Visit>
+    void each(Value receiver, Visit visit,
+              std::initializer_list<std::string_view> excluded = {}) const {
+        for (const auto& [key, original] : keys) {
+            if (std::find(excluded.begin(), excluded.end(), key) != excluded.end())
+                continue;
+            // Shared shapes only append. Redefinition or deletion switches to
+            // a new dictionary version and invalidates the saved slot.
+            auto slot = original;
+            if (object.shape->version() != version) {
+                const auto current = object.shape->find(key);
+                if (!current)
+                    continue;
+                slot = *current;
+            }
+            if (when == Enumerability::at_snapshot || object.shape->properties()[slot].enumerable)
+                visit(key, own_value(receiver, object, slot));
+        }
+    }
+};
+/** Snapshot both sets of keys before reading values. A getter in an element
+ * can replace or remove later elements, grow the array or change its properties. */
+template <typename Element, typename Property>
+void each_array_property(Array<Value> values, Enumerability when, Element element,
+                         Property property, std::initializer_list<std::string_view> excluded = {}) {
+    const Value own = array_properties(values);
+    std::optional<NamedKeys> names;
+    if (const auto* props = own.get_if<ObjectRef>())
+        names.emplace(**props, when);
+    std::vector<std::size_t> indices;
+    for (std::size_t i = 0; i < values.size(); ++i)
+        if (!values[i].is<Hole>())
+            indices.push_back(i);
+    for (const auto i : indices)
+        if (i < values.size() && !values[i].is<Hole>())
+            element(i, Value(values[i]));
+    if (names)
+        names->each(Value(values), property, excluded);
+}
+} // namespace detail
+
+/** Each own enumerable property, in order, skipping excluded names. */
 template <typename Visit>
-void each_own_property(const Value& source, std::initializer_list<std::string_view> excluded,
+void each_own_property(Value source, std::initializer_list<std::string_view> excluded,
                        Visit visit) {
     const auto kept = [&](std::string_view key) {
         return std::find(excluded.begin(), excluded.end(), key) == excluded.end();
@@ -6831,6 +7001,7 @@ void each_own_property(const Value& source, std::initializer_list<std::string_vi
         detail::dynamic_engine_object("own properties");
     }
     if (const auto* reference = source.get_if<ObjectRef>()) {
+        const detail::NamedKeys names(**reference, detail::Enumerability::at_visit);
         if (const auto* typed = detail::typed_numbers_of((*reference)->internal)) {
             const std::size_t length = detail::typed_length(*typed);
             for (std::size_t index = 0; index < length; ++index) {
@@ -6839,13 +7010,20 @@ void each_own_property(const Value& source, std::initializer_list<std::string_vi
                     visit(key, detail::typed_element(*typed, static_cast<double>(index)));
             }
         }
-        for (const auto& [key, slot] : own_keys(**reference))
-            if (kept(key))
-                visit(key, own_value(source, **reference, slot));
+        names.each(source, visit, excluded);
     } else if (const auto* values = source.get_if<Array<Value>>()) {
-        for (std::size_t index = 0; index < values->size(); ++index)
-            if (!(*values)[index].is<Hole>() && kept(std::to_string(index)))
-                visit(std::to_string(index), (*values)[index]);
+        detail::each_array_property(
+            *values, detail::Enumerability::at_visit,
+            [&](std::size_t index, const Value& value) {
+                const auto key = std::to_string(index);
+                if (kept(key))
+                    visit(key, value);
+            },
+            visit, excluded);
+    } else if (const auto* function = source.get_if<Function>()) {
+        if (const Value* own = detail::function_own_properties(*function))
+            detail::NamedKeys(**own->get_if<ObjectRef>(), detail::Enumerability::at_visit)
+                .each(source, visit, excluded);
     } else if (const auto* text = source.get_if<std::string>()) {
         const auto characters = js::string_split(*text, "");
         for (std::size_t index = 0; index < characters.size(); ++index)
@@ -6887,8 +7065,16 @@ inline bool remove(const Value& object, std::string_view key,
         detail::dynamic_engine_object("property delete");
     if (const auto* reference = object.get_if<ObjectRef>()) {
         Object& target = **reference;
+        if (const auto* numbers = detail::typed_numbers_of(target.internal)) {
+            const auto index = detail::index_key(key);
+            if (index && *index < detail::typed_length(*numbers)) {
+                detail::failed_write(strictness, "Cannot delete property '" + std::string(key) +
+                                                     "' of a typed array");
+                return false;
+            }
+        }
         if (const auto slot = target.shape->find(key)) {
-            if (target.frozen) {
+            if (target.frozen || !target.shape->properties()[*slot].configurable) {
                 detail::failed_write(strictness, "Cannot delete property '" + std::string(key) +
                                                      "' of #<Object>");
                 return false;
@@ -6899,7 +7085,7 @@ inline bool remove(const Value& object, std::string_view key,
         return true;
     }
     if (const auto* values = object.get_if<Array<Value>>()) {
-        if (const auto index = detail::index_key(key)) {
+        if (const auto index = js::json_property_index(key)) {
             if (*index < values->size() && !(*values)[*index].is<Hole>()) {
                 if (detail::frozen(*values)) {
                     detail::failed_write(strictness, "Cannot delete property '" + std::string(key) +
@@ -6915,7 +7101,8 @@ inline bool remove(const Value& object, std::string_view key,
             detail::failed_write(strictness, "Cannot delete property 'length' of [object Array]");
             return false;
         }
-        return true;
+        const Value own = detail::array_properties(*values);
+        return !own.is<ObjectRef>() || remove(own, key, strictness);
     }
     if (is_nullish(object))
         throw js::NamedError("TypeError", "Cannot convert undefined or null to object");
@@ -7355,36 +7542,6 @@ inline void array_for_each(const Value array, const Value callback) {
     return get(ref, "__target", cache);
 }
 
-/** Synthetic DOM event object (`new PointerEvent`, `new WheelEvent`, `new KeyboardEvent`). */
-[[nodiscard]] inline Value make_synthetic_event(const std::string& type, const Value& init) {
-    Value out = make_literal();
-    PropertyCache cache;
-    define(out, "type", Value(type), cache);
-    define(out, "isTrusted", Value(false), cache);
-    define(out, "defaultPrevented", Value(false), cache);
-    if (init.is<ObjectRef>())
-        define_spread(out, init);
-    define(out, "preventDefault",
-           Value(Function(js::make_closure(std::tuple<>{},
-                                           [](auto&, Value self, Array<Value>) -> Value {
-                                               if (self.is<ObjectRef>()) {
-                                                   PropertyCache c;
-                                                   set(self, "defaultPrevented", Value(true), c);
-                                               }
-                                               return Value();
-                                           }))),
-           cache);
-    define(out, "stopPropagation",
-           Value(Function(js::make_closure(
-               std::tuple<>{}, [](auto&, Value, Array<Value>) -> Value { return Value(); }))),
-           cache);
-    define(out, "stopImmediatePropagation",
-           Value(Function(js::make_closure(
-               std::tuple<>{}, [](auto&, Value, Array<Value>) -> Value { return Value(); }))),
-           cache);
-    return out;
-}
-
 /** Runtime AddEventListenerOptions helpers: boolean capture or options object fields. */
 [[nodiscard]] inline bool listener_option_capture(const Value& options) {
     if (options.is<bool>())
@@ -7774,13 +7931,13 @@ inline void flatten_into(Array<Value>& target, const Value& value, double depth)
 
 // ── keys ──────────────────────────────────────────────────────────────
 
-/** An object's enumerable own keys, in JavaScript's order: array indices ascending, then insertion order. */
+/** An object's own keys, in JavaScript's order: array indices ascending, then insertion order. */
 [[nodiscard]] inline std::vector<std::pair<std::string, std::uint32_t>>
-own_keys(const Object& object) {
+own_keys(const Object& object, bool enumerable_only) {
     std::vector<std::pair<std::string, std::uint32_t>> keys;
     const auto& properties = object.shape->properties();
     for (std::size_t slot = 0; slot < properties.size(); ++slot)
-        if (properties[slot].enumerable)
+        if (!enumerable_only || properties[slot].enumerable)
             keys.emplace_back(properties[slot].key, static_cast<std::uint32_t>(slot));
     std::stable_sort(keys.begin(), keys.end(), [](const auto& left, const auto& right) {
         return js::json_property_key_less(left.first, right.first);
@@ -7813,6 +7970,10 @@ own_keys(const Object& object) {
         for (std::size_t index = 0; index < values->size(); ++index)
             if (!(*values)[index].is<Hole>())
                 keys.push_back(Value(std::to_string(index)));
+        const Value own = detail::array_properties(*values);
+        if (const auto* props = own.get_if<ObjectRef>())
+            for (auto& [key, slot] : own_keys(**props))
+                keys.push_back(Value(std::move(key)));
     } else if (const auto* text = value.get_if<std::string>()) {
         // A string's own keys are its UTF-16 indices.
         const auto length = static_cast<std::size_t>(js::string_length(*text));
@@ -7850,147 +8011,160 @@ own_keys(const Object& object) {
     return Value(Null{});
 }
 
-/** `Object.defineProperty(target, key, descriptor)`: defines a data or accessor property and returns `target`. */
-inline Value object_define_property(const Value& target, const Value& key,
-                                    const Value& descriptor) {
-    if (const auto* engine_object = target.get_if<EngineObject>()) {
-        if (!descriptor.is<ObjectRef>())
-            throw js::NamedError("TypeError", "Property description must be an object");
-        const std::string name = property_key(key);
-        const Value val_key(std::string("value"));
-        if (has_property(descriptor, val_key)) {
-            PropertyCache val_cache;
-            const Value val = get(descriptor, "value", val_cache);
-            if (const auto write = engine_object_reads().set)
-                static_cast<void>(write(*engine_object, name, val));
-            else if (const auto worker_write = engine_object_reads().worker_set)
-                static_cast<void>(worker_write(*engine_object, name, val));
-        }
-        return target;
-    }
-    if (!target.is<ObjectRef>())
-        throw js::NamedError("TypeError", "Object.defineProperty called on non-object");
-    if (!descriptor.is<ObjectRef>())
+/** `Object.is`: SameValue (NaN is NaN, -0 is not +0). */
+[[nodiscard]] inline bool object_is(const Value& left, const Value& right) {
+    const auto* a = left.get_if<double>();
+    const auto* b = right.get_if<double>();
+    if (a && b)
+        return js::same_value(*a, *b);
+    return left == right;
+}
+
+namespace detail {
+// An absent field preserves the current attribute on redefinition. An
+// explicit undefined is a value, including for a getter or setter.
+struct PropertyDescriptor {
+    std::optional<bool> enumerable, configurable, writable;
+    std::optional<Value> value, getter, setter;
+    [[nodiscard]] bool accessor() const { return getter || setter; }
+    [[nodiscard]] bool data() const { return value || writable; }
+};
+
+// ToPropertyDescriptor reads each member once, in order, before checking
+// the target. Getters may change the target or the descriptor itself.
+[[nodiscard]] inline PropertyDescriptor read_descriptor(Value descriptor) {
+    if (!descriptor.is<ObjectRef>() && !descriptor.is<Array<Value>>() &&
+        !descriptor.is<Function>() && !descriptor.is<EngineObject>())
         throw js::NamedError("TypeError", "Property description must be an object");
-    const std::string name = property_key(key);
-    const Value get_key(std::string("get"));
-    const Value set_key(std::string("set"));
-    if (has_property(descriptor, get_key) || has_property(descriptor, set_key)) {
-        PropertyCache get_cache;
-        PropertyCache set_cache;
-        const Value getter =
-            has_property(descriptor, get_key) ? get(descriptor, "get", get_cache) : Value();
-        const Value setter =
-            has_property(descriptor, set_key) ? get(descriptor, "set", set_cache) : Value();
-        define_accessor(target, name, getter, setter);
-    } else {
-        PropertyCache val_cache;
-        const Value val = get(descriptor, "value", val_cache);
-        PropertyCache def_cache;
-        define(target, name, val, def_cache);
-    }
-    return target;
-}
-
-/** `Object.defineProperties(target, descriptors)`: defines each own enumerable property descriptor and returns `target`. */
-inline Value object_define_properties(const Value& target, const Value& descriptors) {
-    if (!target.is<ObjectRef>() && !target.is<EngineObject>())
-        throw js::NamedError("TypeError", "Object.defineProperties called on non-object");
-    if (is_nullish(descriptors))
-        throw js::NamedError("TypeError", "Cannot convert undefined or null to object");
-    const Value keys_val = object_keys(descriptors);
-    if (const auto* keys = keys_val.get_if<Array<Value>>()) {
-        for (const auto& k : *keys) {
-            PropertyCache cache;
-            const Value desc = get(descriptors, property_key(k), cache);
-            static_cast<void>(object_define_property(target, k, desc));
-        }
-    }
-    return target;
-}
-
-/** `structuredClone(value)`: deep-clone plain objects, arrays, typed arrays, buffers, Maps, Sets, and Dates. */
-[[nodiscard]] inline Value structured_clone(const Value& value) {
-    std::unordered_map<const void*, Value> seen;
-    const auto clone = [&](const auto& self, const Value& input) -> Value {
-        if (input.is<Undefined>() || input.is<Null>() || input.is<bool>() || input.is<double>() ||
-            input.is<std::string>() || input.is<BigInt>())
-            return input;
-        if (const auto* arr = input.get_if<Array<Value>>()) {
-            const void* key = static_cast<const void*>(arr->data());
-            if (key != nullptr) {
-                if (const auto found = seen.find(key); found != seen.end())
-                    return found->second;
-            }
-            Array<Value> out;
-            const Value boxed(out);
-            if (key != nullptr)
-                seen.emplace(key, boxed);
-            for (std::size_t i = 0; i < arr->size(); ++i)
-                out.push_back((*arr)[i].is<Hole>() ? Value(Hole{}) : self(self, (*arr)[i]));
-            return boxed;
-        }
-        if (const auto* obj = input.get_if<ObjectRef>()) {
-            const void* key = static_cast<const void*>(obj->get());
-            if (const auto found = seen.find(key); found != seen.end())
-                return found->second;
-            if (const auto* buffer = std::get_if<js::ArrayBuffer>(&(*obj)->internal)) {
-                const auto span = buffer->bytes();
-                std::vector<std::uint8_t> copy(span.begin(), span.end());
-                const Value boxed = array_buffer_value(js::ArrayBuffer(std::move(copy)));
-                seen.emplace(key, boxed);
-                return boxed;
-            }
-            if (const auto* numbers = detail::typed_numbers_of((*obj)->internal)) {
-                const Value boxed = std::visit(
-                    [](const auto& src) -> Value {
-                        using Element = typename std::decay_t<decltype(src)>::value_type;
-                        js::TypedArray<Element> copy(src.size());
-                        for (std::size_t i = 0; i < src.size(); ++i)
-                            copy.store(i, src.load(i));
-                        return typed_value(std::move(copy));
-                    },
-                    *numbers);
-                seen.emplace(key, boxed);
-                return boxed;
-            }
-            if (const auto* collection = std::get_if<Collection>(&(*obj)->internal)) {
-                if (collection->kind == Collection::Kind::map) {
-                    const Value boxed = make_map();
-                    seen.emplace(key, boxed);
-                    for (const auto& [entry_key, entry_value] : collection->entries)
-                        if (!entry_key.is<Hole>())
-                            static_cast<void>(
-                                map_set(boxed, self(self, entry_key), self(self, entry_value)));
-                    return boxed;
-                }
-                if (collection->kind == Collection::Kind::set) {
-                    const Value boxed = make_set();
-                    seen.emplace(key, boxed);
-                    for (const auto& [entry_key, _] : collection->entries)
-                        if (!entry_key.is<Hole>())
-                            static_cast<void>(set_add(boxed, self(self, entry_key)));
-                    return boxed;
-                }
-            }
-            if (const auto* date = std::get_if<DateState>(&(*obj)->internal)) {
-                const Value boxed = make_date(*date->date);
-                seen.emplace(key, boxed);
-                return boxed;
-            }
-            const Value out = make_literal();
-            seen.emplace(key, out);
-            for (const auto& [name, slot] : own_keys(**obj)) {
-                if (slot >= (*obj)->slots.size())
-                    continue;
-                PropertyCache cache;
-                define(out, name, self(self, (*obj)->slots[slot]), cache);
-            }
-            return out;
-        }
-        return input;
+    const auto member = [&](const char* name) -> std::optional<Value> {
+        if (!has_property(descriptor, Value(std::string(name))))
+            return std::nullopt;
+        return get(descriptor, name);
     };
-    return clone(clone, value);
+    const auto flag = [&](const char* name) -> std::optional<bool> {
+        if (const auto field = member(name))
+            return truthy(*field);
+        return std::nullopt;
+    };
+    const auto accessor = [&](const char* name) {
+        auto field = member(name);
+        if (field && !field->is<Undefined>() && !field->is<Function>())
+            throw js::NamedError("TypeError", std::string(name) + " must be a function");
+        return field;
+    };
+    PropertyDescriptor desc;
+    desc.enumerable = flag("enumerable");
+    desc.configurable = flag("configurable");
+    desc.value = member("value");
+    desc.writable = flag("writable");
+    desc.getter = accessor("get");
+    desc.setter = accessor("set");
+    if (desc.accessor() && desc.data())
+        throw js::NamedError("TypeError", "Invalid property descriptor");
+    return desc;
+}
+
+inline void define_own_property(const Value& target, const std::string& name,
+                                const PropertyDescriptor& desc) {
+    if (const auto* engine_object = target.get_if<EngineObject>()) {
+        if (desc.value) {
+            if (const auto write = engine_object_reads().set)
+                static_cast<void>(write(*engine_object, name, *desc.value));
+            else if (const auto worker_write = engine_object_reads().worker_set)
+                static_cast<void>(worker_write(*engine_object, name, *desc.value));
+        }
+        return;
+    }
+    const auto reject = [&]() {
+        throw js::NamedError("TypeError", "Cannot redefine property: " + name);
+    };
+    if (const auto* numbers = typed_numbers(target)) {
+        const auto key = typed_property_key(name);
+        if (key.numeric) {
+            if (!key.index || *key.index >= typed_length(*numbers) || desc.accessor() ||
+                !desc.configurable.value_or(true) || !desc.enumerable.value_or(true) ||
+                !desc.writable.value_or(true))
+                reject();
+            if (desc.value)
+                set_element(target, static_cast<double>(*key.index), *desc.value);
+            return;
+        }
+    }
+    if (const auto* array = target.get_if<Array<Value>>()) {
+        if (name == "length" || js::json_property_index(name))
+            throw js::NamedError("TypeError", "Array index descriptors are not supported");
+        if (frozen(*array) && !has_own(target, name))
+            reject();
+        define_own_property(array_properties(*array, true), name, desc);
+        return;
+    }
+
+    Object& object = **target.get_if<ObjectRef>();
+    const auto slot = object.shape->find(name);
+    if (!slot && object.frozen)
+        reject();
+    const auto* old = slot ? &object.shape->properties()[*slot] : nullptr;
+    const bool was_accessor = old && old->accessor;
+    const bool accessor = desc.accessor() || (was_accessor && !desc.data());
+    const bool configurable = old && old->configurable && !object.frozen;
+    const bool writable = old && !was_accessor && old->writable && !object.frozen;
+    const bool enumerable = old && old->enumerable;
+    const Value prior = slot ? object.slots[*slot] : Value();
+    const auto* pair = was_accessor ? prior.get_if<Array<Value>>() : nullptr;
+    if (old && !configurable) {
+        if (desc.configurable.value_or(false) ||
+            desc.enumerable.value_or(enumerable) != enumerable || accessor != was_accessor)
+            reject();
+        if (pair) {
+            if ((desc.getter && !object_is(*desc.getter, (*pair)[0])) ||
+                (desc.setter && !object_is(*desc.setter, (*pair)[1])))
+                reject();
+        } else if (!writable && (desc.writable.value_or(false) ||
+                                 (desc.value && !object_is(*desc.value, prior)))) {
+            reject();
+        }
+    }
+    Value value = accessor ? accessor_pair(desc.getter.value_or(pair ? (*pair)[0] : Value()),
+                                           desc.setter.value_or(pair ? (*pair)[1] : Value()))
+                           : desc.value.value_or(was_accessor ? Value() : prior);
+    Shape::Property property{name, desc.enumerable.value_or(enumerable), accessor,
+                             desc.writable.value_or(writable),
+                             desc.configurable.value_or(configurable)};
+    if (slot) {
+        object.own_properties()[*slot] = std::move(property);
+        object.slots[*slot] = std::move(value);
+    } else {
+        object.push_dictionary_property(std::move(property));
+        object.slots.push_back(std::move(value));
+    }
+}
+
+inline void require_define_target(const Value& target) {
+    if (!target.is<ObjectRef>() && !target.is<EngineObject>() && !target.is<Array<Value>>())
+        throw js::NamedError("TypeError", "Cannot define property on non-object");
+}
+} // namespace detail
+
+/** Object.defineProperty: retain the receiver across descriptor getters. */
+inline Value object_define_property(Value target, const Value& key, const Value& descriptor) {
+    detail::require_define_target(target);
+    const auto name = property_key(key);
+    detail::define_own_property(target, name, detail::read_descriptor(descriptor));
+    return target;
+}
+
+/** Object.defineProperties converts all descriptors before the first definition. */
+inline Value object_define_properties(Value target, const Value& descriptors) {
+    detail::require_define_target(target);
+    if (is_nullish(descriptors))
+        js::throw_nullish_access("Cannot convert undefined or null to object");
+    std::vector<std::pair<std::string, detail::PropertyDescriptor>> pending;
+    each_own_property(descriptors, {}, [&](const std::string& name, const Value& value) {
+        pending.emplace_back(name, detail::read_descriptor(value));
+    });
+    for (const auto& [name, descriptor] : pending)
+        detail::define_own_property(target, name, descriptor);
+    return target;
 }
 
 /** Whether `key` is `value`'s own property (`Object.hasOwn`, `hasOwnProperty`). */
@@ -8005,8 +8179,10 @@ inline Value object_define_properties(const Value& target, const Value& descript
     if (const auto* values = value.get_if<Array<Value>>()) {
         if (key == "length")
             return true;
-        const auto index = detail::index_key(key);
-        return index && *index < values->size() && !(*values)[*index].is<Hole>();
+        if (const auto index = js::json_property_index(key))
+            return *index < values->size() && !(*values)[*index].is<Hole>();
+        const Value own = detail::array_properties(*values);
+        return own.is<ObjectRef>() && has_own(own, key);
     }
     if (const auto* text = value.get_if<std::string>()) {
         if (key == "length")
@@ -8026,13 +8202,11 @@ inline Value object_define_properties(const Value& target, const Value& descript
 /** `Object.entries` (`values` alone with `values_only`): each enumerable own key's value, read. */
 [[nodiscard]] inline Value object_entries(const Value& value, bool values_only = false) {
     Array<Value> result;
-    const Value keys = object_keys(value);
-    for (const auto& key : *keys.get_if<Array<Value>>()) {
-        PropertyCache cache;
-        Value member = get(value, *key.get_if<std::string>(), cache);
-        result.push_back(values_only ? std::move(member)
-                                     : Value(Array<Value>{key, std::move(member)}));
-    }
+    if (is_nullish(value))
+        js::throw_nullish_access("Cannot convert undefined or null to object");
+    each_own_property(value, {}, [&](const std::string& key, const Value& member) {
+        result.push_back(values_only ? member : Value(Array<Value>{Value(key), member}));
+    });
     return Value(std::move(result));
 }
 
@@ -8054,12 +8228,10 @@ inline Value object_assign(const Value target, const Array<Value>& sources) {
     for (const auto& source : sources) {
         if (is_nullish(source))
             continue;
-        const Value keys = object_keys(source);
-        for (const auto& key : *keys.get_if<Array<Value>>()) {
-            PropertyCache read, write;
-            const auto& name = *key.get_if<std::string>();
-            set(target, name, get(source, name, read), write);
-        }
+        each_own_property(source, {}, [&](const std::string& name, const Value& member) {
+            PropertyCache write;
+            set(target, name, member, write);
+        });
     }
     return target;
 }
@@ -8080,6 +8252,9 @@ inline Value object_freeze(const Value value) {
     } else if (const auto* values = value.get_if<Array<Value>>()) {
         const auto& storage = values->retained_storage();
         detail::frozen_arrays()[storage.get()] = storage;
+        const Value own = detail::array_properties(*values);
+        if (own.is<ObjectRef>())
+            static_cast<void>(object_freeze(own));
     } else if (const auto* function = value.get_if<Function>()) {
         auto [own, created] = detail::function_properties().try_emplace(function->identity());
         if (created)
@@ -8102,15 +8277,6 @@ inline Value object_freeze(const Value value) {
     return true;
 }
 
-/** `Object.is`: SameValue (NaN is NaN, -0 is not +0). */
-[[nodiscard]] inline bool object_is(const Value& left, const Value& right) {
-    const auto* a = left.get_if<double>();
-    const auto* b = right.get_if<double>();
-    if (a && b)
-        return js::same_value(*a, *b);
-    return left == right;
-}
-
 /** What `for...in` walks: the enumerable keys; none for null or undefined. */
 [[nodiscard]] inline Array<Value> for_in_keys(const Value& value) {
     if (is_nullish(value))
@@ -8131,17 +8297,7 @@ inline Value object_freeze(const Value value) {
  */
 [[nodiscard]] inline bool still_enumerable(const Value& object, const Value& key) {
     const std::string name = to_string(key);
-    if (const auto* reference = object.get_if<ObjectRef>()) {
-        if (const auto* numbers = detail::typed_numbers_of((*reference)->internal))
-            if (const auto index = detail::index_key(name))
-                return *index < detail::typed_length(*numbers);
-        return (*reference)->shape->find(name).has_value();
-    }
-    if (const auto* values = object.get_if<Array<Value>>()) {
-        const auto index = detail::index_key(name);
-        return index && *index < values->size() && !(*values)[*index].is<Hole>();
-    }
-    return true;
+    return !(object.is<ObjectRef>() || object.is<Array<Value>>()) || has_own(object, name);
 }
 
 // ── JSON.stringify ───────────────────────────────────────────────────
@@ -8155,7 +8311,7 @@ namespace detail {
  * method, a DOMRect's or a Date's included); otherwise a Date as its JSON
  * form, the one `toJSON` plain data holds; another value as it is.
  */
-template <typename Key> [[nodiscard]] Value json_input(const Value& value, const Key& key) {
+template <typename Key> [[nodiscard]] Value json_input(Value value, const Key& key) {
     const auto* reference = value.get_if<ObjectRef>();
     if (!reference)
         return value;
@@ -8210,23 +8366,24 @@ inline void json_value(js::JsonWriter& writer, const Value& value, std::vector<c
                             json_value(writer, typed_element(*numbers, static_cast<double>(index)),
                                        open);
                         }
-                    for (const auto& [key, slot] : own_keys(*held)) {
-                        const Value member =
-                            json_input(own_value(value, *held, slot), [&] { return key; });
+                    NamedKeys(*held).each(value, [&](const std::string& key, const Value& current) {
+                        const Value member = json_input(current, [&] { return key; });
                         if (member.is<Undefined>() || member.is<Function>())
-                            continue;
+                            return;
                         writer.key(key);
                         json_value(writer, member, open);
-                    }
+                    });
                     writer.end_object();
                 } else {
                     writer.begin_array();
-                    std::size_t index = 0;
-                    for (const auto& element : held) {
+                    // Capture length once, then read each live index. A getter
+                    // or toJSON can resize the array during serialization.
+                    const auto length = held.size();
+                    for (std::size_t index = 0; index < length; ++index) {
+                        const auto key = [&] { return std::to_string(index); };
                         json_value(writer,
-                                   json_input(element, [&] { return std::to_string(index); }),
+                                   json_input(array_element(held, static_cast<double>(index)), key),
                                    open);
-                        ++index;
                     }
                     writer.end_array();
                 }
@@ -8798,6 +8955,10 @@ namespace detail {
  */
 inline void console_erased([[maybe_unused]] const Array<Value>& values) {
 #if BBL_IR_OBSERVE_CONSOLE
+#if defined(_WIN32)
+    // Standalone engine entries bypass run(). Write Node's LF in either entry path.
+    [[maybe_unused]] static const int previous_mode = _setmode(_fileno(stdout), _O_BINARY);
+#endif
     std::string line;
     bool first = true;
     for (const auto& value : values) {
@@ -9493,13 +9654,9 @@ template <typename Entry> void start_entry(Entry entry) {
  * Runs the program's entry, then its event loop while a task or a timer is
  * pending, as Node runs a module; an uncaught exception, an unhandled
  * rejection or a top-level await's rejection is reported and fails the
- * process. Output is written as it is, as Node writes it: Windows' text
- * mode would turn each line break into CR LF.
+ * process.
  */
 template <typename Entry> [[nodiscard]] int run(Entry entry) {
-#if defined(_WIN32)
-    static_cast<void>(_setmode(_fileno(stdout), _O_BINARY));
-#endif
     std::optional<js::RealmScope> realm;
     if (!js::realm_state.active)
         realm.emplace();
@@ -9589,8 +9746,48 @@ inline void call_event_method(const Value& event, std::string_view name) {
 }
 
 inline std::string& document_title() {
-    static std::string title;
-    return title;
+    struct Slot {
+        std::string title;
+    };
+    return js::realm_scratch<Slot>().title;
+}
+
+/** All names of the top-level Window, including the event target, share its own properties. */
+[[nodiscard]] inline const Value& window_object() {
+    struct Slot {
+        Value window = make_literal();
+    };
+    return js::realm_scratch<Slot>().window;
+}
+
+[[nodiscard]] inline Value event_target_value(const DomEventTargetValue& target) {
+    if (target.target.kind == DomEventTargetKind::Window) {
+        if (target.owner_lifetime.expired())
+            throw Unsupported("The event's Window has expired.");
+        return window_object();
+    }
+    return box_engine(target);
+}
+[[nodiscard]] inline Value event_target_value(const js::Nullable<DomEventTargetValue>& target) {
+    if (!target)
+        return Value(Null{});
+    return event_target_value(*target);
+}
+
+[[nodiscard]] inline const Value& standalone_document() {
+    struct Slot {
+        Value document = make_literal();
+        Slot() {
+            PropertyCache hidden, visibility, fullscreen;
+            define(document, "hidden", Value(false), hidden);
+            define(document, "visibilityState", Value(std::string("visible")), visibility);
+            define(document, "fullscreenElement", Value(Null{}), fullscreen);
+            define_accessor(document, "title",
+                            native_function([](Array<Value>) { return Value(document_title()); }),
+                            {});
+        }
+    };
+    return js::realm_scratch<Slot>().document;
 }
 
 /** `setEffectTexture`'s binding key (`bbl::EffectBindingKey`): a string name or numeric binding index. */
@@ -9652,191 +9849,10 @@ inline Value string_code_point_at(const std::string& s, double pos_d) {
     return Value(static_cast<double>(static_cast<unsigned char>(s[static_cast<std::size_t>(idx)])));
 }
 
-/** Lightweight in-memory IndexedDB backing store for native execution. */
-struct IdbState {
-    std::map<std::string, std::map<std::string, std::map<std::string, Value>>> databases;
-    static IdbState& instance() {
-        static IdbState s;
-        return s;
-    }
-};
-
-inline Value idb_make_request(Value result_val, bool fire_upgrade = false) {
-    static const Shape& req_shape = Shape::literal(
-        {"result", "error", "onsuccess", "onerror", "onupgradeneeded", "readyState"});
-    Value req =
-        make_object(req_shape, {std::move(result_val), Value(js::Null{}), Value(js::Null{}),
-                                Value(js::Null{}), Value(js::Null{}), Value(std::string("done"))});
-    static_cast<void>(set_timer(
-        detail::native_function(std::tuple{req, fire_upgrade},
-                                [](auto& env, const Array<Value>&) -> Value {
-                                    const Value& r = std::get<0>(env);
-                                    const bool upgrade = std::get<1>(env);
-                                    static const Shape& ev_shape = Shape::literal({"target"});
-                                    Value ev = make_object(ev_shape, {r});
-                                    PropertyCache c;
-                                    if (upgrade) {
-                                        Value cb = get(r, "onupgradeneeded", c);
-                                        if (cb.is<Function>())
-                                            static_cast<void>(call(cb, r, Array<Value>{ev}));
-                                    }
-                                    PropertyCache c2;
-                                    Value ok = get(r, "onsuccess", c2);
-                                    if (ok.is<Function>())
-                                        static_cast<void>(call(ok, r, Array<Value>{ev}));
-                                    return Value();
-                                }),
-        Value(0.0), {}, false));
-    return req;
-}
-
-inline Value idb_open(const std::string& db_name) {
-    auto& dbs = IdbState::instance().databases;
-    const bool is_new = dbs.find(db_name) == dbs.end();
-    auto& stores = dbs[db_name];
-    Array<Value> store_names;
-    for (const auto& [k, _] : stores)
-        store_names.push_back(Value(k));
-    static const Shape& db_shape = Shape::literal({"name", "objectStoreNames"});
-    Value db = make_object(db_shape, {Value(db_name), Value(store_names)});
-    return idb_make_request(db, is_new);
-}
-
-inline Value idb_create_object_store(const Value& db, const std::string& store_name) {
-    PropertyCache c;
-    const std::string db_name = to_string(get(db, "name", c));
-    auto& stores = IdbState::instance().databases[db_name];
-    stores[store_name];
-    PropertyCache c2;
-    Value names = get(db, "objectStoreNames", c2);
-    if (const auto* arr = names.get_if<Array<Value>>()) {
-        bool exists = false;
-        for (std::size_t i = 0; i < arr->size(); ++i)
-            if (to_string((*arr)[i]) == store_name)
-                exists = true;
-        if (!exists) {
-            Array<Value> mut = *arr;
-            mut.push_back(Value(store_name));
-        }
-    }
-    static const Shape& st_shape = Shape::literal({"__db", "__store"});
-    return make_object(st_shape, {Value(db_name), Value(store_name)});
-}
-
-inline Value idb_transaction(const Value& db, const Value& /*stores*/, const Value& /*mode*/) {
-    PropertyCache c;
-    const std::string db_name = to_string(get(db, "name", c));
-    static const Shape& tx_shape = Shape::literal({"__db", "oncomplete", "onerror", "onabort"});
-    Value tx = make_object(
-        tx_shape, {Value(db_name), Value(js::Null{}), Value(js::Null{}), Value(js::Null{})});
-    static_cast<void>(
-        set_timer(detail::native_function(std::tuple{tx},
-                                          [](auto& env, const Array<Value>&) -> Value {
-                                              const Value& t = std::get<0>(env);
-                                              PropertyCache pc;
-                                              Value cb = get(t, "oncomplete", pc);
-                                              if (cb.is<Function>())
-                                                  static_cast<void>(call(cb, t, Array<Value>{}));
-                                              return Value();
-                                          }),
-                  Value(0.0), {}, false));
-    return tx;
-}
-
-inline Value idb_object_store(const Value& tx, const std::string& store_name) {
-    PropertyCache c;
-    const std::string db_name = to_string(get(tx, "__db", c));
-    static const Shape& st_shape = Shape::literal({"__db", "__store"});
-    return make_object(st_shape, {Value(db_name), Value(store_name)});
-}
-
-inline Value idb_store_get(const Value& store, const Value& key) {
-    PropertyCache c1, c2;
-    const std::string db_name = to_string(get(store, "__db", c1));
-    const std::string st_name = to_string(get(store, "__store", c2));
-    const std::string k = to_string(key);
-    auto& map = IdbState::instance().databases[db_name][st_name];
-    auto it = map.find(k);
-    return idb_make_request(it != map.end() ? it->second : Value());
-}
-
-inline Value idb_store_put(const Value& store, const Value& value, const Value& key) {
-    PropertyCache c1, c2;
-    const std::string db_name = to_string(get(store, "__db", c1));
-    const std::string st_name = to_string(get(store, "__store", c2));
-    const std::string k = is_nullish(key) ? to_string(get(value, "id", c1)) : to_string(key);
-    IdbState::instance().databases[db_name][st_name][k] = value;
-    return idb_make_request(Value(k));
-}
-
-inline Value idb_store_delete(const Value& store, const Value& key) {
-    PropertyCache c1, c2;
-    const std::string db_name = to_string(get(store, "__db", c1));
-    const std::string st_name = to_string(get(store, "__store", c2));
-    IdbState::instance().databases[db_name][st_name].erase(to_string(key));
-    return idb_make_request(Value());
-}
-
-inline Value idb_store_open_cursor(const Value& store) {
-    PropertyCache c1, c2;
-    const std::string db_name = to_string(get(store, "__db", c1));
-    const std::string st_name = to_string(get(store, "__store", c2));
-    auto& map = IdbState::instance().databases[db_name][st_name];
-    Array<Value> keys;
-    Array<Value> vals;
-    for (const auto& [k, v] : map) {
-        keys.push_back(Value(k));
-        vals.push_back(v);
-    }
-    Value req = idb_make_request(Value(js::Null{}));
-    if (!keys.empty()) {
-        static const Shape& cur_shape =
-            Shape::literal({"key", "value", "__keys", "__vals", "__idx", "__req"});
-        Value cur =
-            make_object(cur_shape, {keys[0], vals[0], Value(keys), Value(vals), Value(0.0), req});
-        PropertyCache pc;
-        set(req, "result", cur, pc);
-    }
-    return req;
-}
-
 inline Value make_proxy(Value target, Value handler) {
     static const Class proxy_class{"Proxy", nullptr, {}, {}, nullptr, {}};
     return detail::make_builtin(proxy_class, ProxyState{std::make_shared<std::pair<Value, Value>>(
                                                  std::move(target), std::move(handler))});
-}
-
-inline void idb_cursor_continue(const Value& cur) {
-    PropertyCache c1, c2, c3, c4;
-    const Value keys_v = get(cur, "__keys", c1);
-    const Value vals_v = get(cur, "__vals", c2);
-    const double idx = to_number(get(cur, "__idx", c3)) + 1.0;
-    const Value req = get(cur, "__req", c4);
-    const auto* keys = keys_v.get_if<Array<Value>>();
-    const auto* vals = vals_v.get_if<Array<Value>>();
-    const auto next_i = static_cast<std::size_t>(idx);
-    if (keys && vals && next_i < keys->size()) {
-        PropertyCache s1, s2, s3;
-        set(cur, "key", (*keys)[next_i], s1);
-        set(cur, "value", (*vals)[next_i], s2);
-        set(cur, "__idx", Value(idx), s3);
-    } else {
-        PropertyCache s;
-        set(req, "result", Value(js::Null{}), s);
-    }
-    static_cast<void>(set_timer(
-        detail::native_function(std::tuple{req},
-                                [](auto& env, const Array<Value>&) -> Value {
-                                    const Value& r = std::get<0>(env);
-                                    static const Shape& ev_shape = Shape::literal({"target"});
-                                    Value ev = make_object(ev_shape, {r});
-                                    PropertyCache pc;
-                                    Value ok = get(r, "onsuccess", pc);
-                                    if (ok.is<Function>())
-                                        static_cast<void>(call(ok, r, Array<Value>{ev}));
-                                    return Value();
-                                }),
-        Value(0.0), {}, false));
 }
 
 /** `new Intl.DateTimeFormat(...)`: returns a formatter object with a `format(value)` method. */

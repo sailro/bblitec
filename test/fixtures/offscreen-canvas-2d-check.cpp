@@ -2,13 +2,16 @@
 // (`pal_image_bitmap.hpp`, `pal_canvas.hpp`): each check throws on a
 // mismatch; the fixture prints "ok" when every promise settled as expected.
 
-#include <bblite/pal_image_bitmap.hpp>
+#include <bblite/ir_canvas.hpp>
+#include <bblite/pal_window_realm.hpp>
+#include <bblite/ir_worker.hpp>
 
 #include <cstdint>
 #include <cstdio>
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace bbl;
@@ -86,6 +89,63 @@ int main() try {
         };
     };
     loop.run([&] {
+        // The IR and worker codec must share one canvas identity, not a copy of its size.
+        const auto sender = ir::make_offscreen_canvas(5, 3);
+        const ir::Value transfer(js::Array<ir::Value>{sender});
+        expect_throw([&] { (void)ir::serialized_message(sender, {}); }, "DataCloneError",
+                     "missing transfer list");
+        expect_throw(
+            [&] {
+                (void)ir::serialized_message(sender,
+                                             ir::Value(js::Array<ir::Value>{sender, sender}));
+            },
+            "DataCloneError", "duplicate transfer");
+        check(ir::offscreen_canvas(sender)->width() == 5, "a refused transfer keeps ownership");
+        auto message = ir::serialized_message(sender, transfer);
+        check(ir::offscreen_canvas(sender)->detached() &&
+                  ir::offscreen_canvas(sender)->width() == 0 &&
+                  ir::offscreen_canvas(sender)->height() == 0,
+              "transfer clears the sender");
+        expect_throw([&] { (void)ir::offscreen_context_2d(sender, {}); }, "InvalidStateError",
+                     "detached context");
+        expect_throw([&] { ir::set_offscreen_dimension(ir::offscreen_canvas(sender), true, 6); },
+                     "InvalidStateError", "detached resize");
+        expect_throw([&] { (void)ir::serialized_message(sender, transfer); }, "DataCloneError",
+                     "repeat transfer");
+        std::thread worker(guard([&message] {
+            const js::RealmScope worker_realm;
+            pal::CloneReader reader(std::move(message));
+            const auto received = js::clone_read<ir::Value>(reader, reader.root());
+            check(ir::offscreen_canvas(received)->width() == 5 &&
+                      ir::offscreen_canvas(received)->height() == 3,
+                  "the receiver owns the transferred canvas");
+            const auto context_value = ir::offscreen_context_2d(received, {});
+            check(context_value == ir::offscreen_context_2d(received, {}) &&
+                      !(context_value == received),
+                  "one distinct 2D context per canvas");
+            const auto first = ir::make_offscreen_canvas(2, 1);
+            const ir::Value pair(js::Array<ir::Value>{first, received});
+            expect_throw([&] { (void)ir::serialized_message(pair, pair); }, "InvalidStateError",
+                         "a canvas with a context cannot transfer");
+            check(!ir::offscreen_canvas(first)->detached(),
+                  "a canvas in the message is checked before any transfer takes effect");
+            expect_throw([&] { (void)ir::serialized_message(context_value, {}); }, "DataCloneError",
+                         "a context cannot be cloned as a canvas");
+            ir::offscreen_fill_rect(context_value, 0, 0, 1, 1);
+            const auto pixel = ir::offscreen_image_data(context_value, 0, 0, 1, 1);
+            check(ir::to_number(ir::element(ir::get(pixel, "data"), 3.0)) == 255,
+                  "failed transfer preserves the receiver's drawing state");
+        }));
+        worker.join();
+        ++expected;
+        pal::offscreen_canvas_convert_to_blob(ir::offscreen_canvas(sender), {}, {})
+            .then(guard([](const js::Blob&) {
+                      throw std::runtime_error("a detached canvas encoded");
+                  }),
+                  guard([&](std::exception_ptr error) {
+                      check(js::error_name(error) == "InvalidStateError", "detached encode");
+                      settle();
+                  }));
         // The ImageData constructor's checks throw before createImageBitmap runs.
         expect_throw(
             [&] {

@@ -431,6 +431,8 @@ BBLITE_IR_ENGINE_INLINE bool stored_engine_set(const StoredEngine& se,
 material_keys(const Engine& engine, MaterialHandle handle) {
     const MaterialRecord& rec = handle_at(engine.materials, handle);
     std::vector<std::string> out{"name", "baseColorFactor", "alphaBlend", "alpha", "doubleSided"};
+    if (rec.source_environment_intensity.has_value())
+        out.emplace_back("environmentIntensity");
     if (rec.source_albedo_texture.has_value())
         out.emplace_back("baseColorTexture");
     if (rec.source_emissive_texture.has_value())
@@ -443,6 +445,8 @@ material_keys(const Engine& engine, MaterialHandle handle) {
 [[nodiscard]] BBLITE_IR_ENGINE_INLINE std::optional<Value>
 material_get(const Engine& engine, MaterialHandle handle, std::string_view key) {
     const MaterialRecord& rec = handle_at(engine.materials, handle);
+    if (key == "environmentIntensity")
+        return rec.source_environment_intensity ? Value(*rec.source_environment_intensity) : Value();
     if (key == "name")
         return Value(rec.name);
     if (key == "baseColorFactor") {
@@ -487,6 +491,8 @@ material_get(const Engine& engine, MaterialHandle handle, std::string_view key) 
     if (material_has_always(key))
         return true;
     const MaterialRecord& rec = handle_at(engine.materials, handle);
+    if (key == "environmentIntensity")
+        return rec.source_environment_intensity.has_value();
     if (key == "baseColorTexture")
         return rec.source_albedo_texture.has_value();
     if (key == "emissiveTexture")
@@ -499,6 +505,11 @@ material_get(const Engine& engine, MaterialHandle handle, std::string_view key) 
 BBLITE_IR_ENGINE_INLINE bool material_set(Engine& engine, MaterialHandle handle,
                                           std::string_view key, const Value& value) {
     MaterialRecord& rec = handle_at(engine.materials, handle);
+    if (key == "environmentIntensity") {
+        rec.environment_intensity = static_cast<float>(*(rec.source_environment_intensity = unbox<double>(value)));
+        ++rec.ubo_version;
+        return true;
+    }
     if (key == "name") {
         rec.name = to_string(value);
         return true;
@@ -591,10 +602,10 @@ ui_element_get(Engine& engine, UiElementHandle ui, std::string_view key) {
         return Value(ui_get_attribute(ui_engine, ui, "name"));
     if (key == "ariaLabel")
         return Value(ui_get_attribute(ui_engine, ui, "aria-label"));
-    if (key == "type") {
-        std::string t = ui_get_attribute(ui_engine, ui, "type");
-        return Value(t.empty() ? std::string("text") : std::move(t));
-    }
+    if (key == "inputMode")
+        return Value(bbl::ui_get_enumerated_attribute(ui_engine, ui, "inputmode", {"none", "text", "tel", "url", "email", "numeric", "decimal", "search"}));
+    if (key == "type")
+        return Value(ui_element_type(ui_engine, ui));
     if (key == "disabled")
         return Value(ui_has_attribute(ui_engine, ui, "disabled"));
     if (key == "hidden")
@@ -627,16 +638,9 @@ ui_element_get(Engine& engine, UiElementHandle ui, std::string_view key) {
         return parent.value != invalid_handle ? box_engine(parent) : Value(Null{});
     }
     if (key == "children" || key == "childNodes") {
-        const bool elements_only = (key == "children");
-        Array<Value> out;
-        if (const auto* rec = handle_find(ui_engine.ui_elements, ui)) {
-            for (const UiElementHandle child : rec->children) {
-                if (const auto* child_rec = handle_find(ui_engine.ui_elements, child);
-                    child_rec && (!elements_only || child_rec->tag != "#text"))
-                    out.push_back(box_engine(child));
-            }
-        }
-        return Value(std::move(out));
+        if (!handle_find(ui_engine.ui_elements, ui))
+            return Value(Array<Value>{});
+        return engine_array(ui_element_children(ui_engine, ui, key == "children"));
     }
     if (key == "firstChild" || key == "lastChild" || key == "firstElementChild" || key == "lastElementChild") {
         const bool elements_only = (key == "firstElementChild" || key == "lastElementChild");
@@ -799,16 +803,16 @@ ui_element_get(Engine& engine, UiElementHandle ui, std::string_view key) {
             static const Shape& rect_shape =
                 Shape::literal({"left", "top", "right", "bottom", "width", "height", "x", "y"});
             return make_object(rect_shape,
-                               {Value(r.left), Value(r.top), Value(r.left + r.width),
-                                Value(r.top + r.height), Value(r.width), Value(r.height),
-                                Value(r.left), Value(r.top)});
+                               {Value(r.left), Value(r.top), Value(r.left + r.bounding_width),
+                                Value(r.top + r.bounding_height), Value(r.bounding_width),
+                                Value(r.bounding_height), Value(r.left), Value(r.top)});
         });
     }
     return std::nullopt;
 }
 
 [[nodiscard]] BBLITE_IR_ENGINE_INLINE bool ui_element_has(std::string_view key) {
-    static constexpr std::array<std::string_view, 54> kKeys{{"id", "className", "title", "placeholder", "src", "href", "alt", "name", "ariaLabel", "type", "disabled", "hidden", "readOnly", "tagName", "nodeName", "textContent", "innerText", "innerHTML", "value", "checked", "tabIndex", "isConnected", "isContentEditable", "scrollLeft", "scrollTop", "style", "parentElement", "parentNode", "children", "childNodes", "firstChild", "lastChild", "firstElementChild", "lastElementChild", "nextSibling", "previousSibling", "nextElementSibling", "previousElementSibling", "nodeType", "setPointerCapture", "releasePointerCapture", "hasPointerCapture", "focus", "blur", "getAttribute", "setAttribute", "removeAttribute", "hasAttribute", "contains", "width", "height", "clientWidth", "clientHeight", "getBoundingClientRect"}};
+    static constexpr std::array<std::string_view, 55> kKeys{{"id", "className", "title", "placeholder", "src", "href", "alt", "name", "ariaLabel", "inputMode", "type", "disabled", "hidden", "readOnly", "tagName", "nodeName", "textContent", "innerText", "innerHTML", "value", "checked", "tabIndex", "isConnected", "isContentEditable", "scrollLeft", "scrollTop", "style", "parentElement", "parentNode", "children", "childNodes", "firstChild", "lastChild", "firstElementChild", "lastElementChild", "nextSibling", "previousSibling", "nextElementSibling", "previousElementSibling", "nodeType", "setPointerCapture", "releasePointerCapture", "hasPointerCapture", "focus", "blur", "getAttribute", "setAttribute", "removeAttribute", "hasAttribute", "contains", "width", "height", "clientWidth", "clientHeight", "getBoundingClientRect"}};
     for (const std::string_view candidate : kKeys)
         if (key == candidate)
             return true;
@@ -863,6 +867,10 @@ BBLITE_IR_ENGINE_INLINE bool ui_element_set(Engine& engine, UiElementHandle ui,
             ui_remove_attribute(ui_engine, ui, "aria-label");
         else
             ui_set_attribute(ui_engine, ui, "aria-label", to_string(value));
+        return true;
+    }
+    if (key == "inputMode") {
+        ui_set_attribute(ui_engine, ui, "inputmode", to_string(value));
         return true;
     }
     if (key == "type") {

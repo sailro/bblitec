@@ -1329,12 +1329,14 @@ template <typename T>
     const std::string name(key);
     return value.has(name) ? json_value(value.at(name)) : JsonValue{};
 }
-/** A Blob held in a dynamic value, viewed dynamically: `size` and `type`, no own keys. */
+/** Blob and File attributes are inherited, not own keys. */
 [[nodiscard]] inline JsonValue json_value_property(const Blob& blob, std::string_view key) {
     if (key == "size")
         return JsonValue::from_number(static_cast<double>(blob.size()));
     if (key == "type")
         return JsonValue::from_string(blob.type());
+    if (key == "name" && blob.name())
+        return JsonValue::from_string(*blob.name());
     return {};
 }
 [[nodiscard]] inline bbl::js::Array<std::string> json_value_keys(const Blob&) { return {}; }

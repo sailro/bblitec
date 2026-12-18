@@ -58,7 +58,8 @@ export function parseNinjaBuildOutputs(contents: string): Set<string> {
         if (colon < 0) continue;
         const left = line.slice(6, colon);
         for (const token of splitNinjaPaths(left)) {
-            if (token !== "|") outputs.add(token);
+            // CMake writes Windows separators; Ninja logs the paths with slashes.
+            if (token !== "|") outputs.add(token.replaceAll("\\", "/"));
         }
     }
     return outputs;

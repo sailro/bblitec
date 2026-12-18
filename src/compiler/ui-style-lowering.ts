@@ -130,63 +130,6 @@ export type LoweredUiStyleRule = UiStyleSelectorShape &
         content?: UiGeneratedContent;
     };
 
-function expandCssFontShorthands(css: string): string {
-    return css.replace(
-        /(?<![a-z0-9_-])font\s*:\s*([^;]+)\s*;?/gi,
-        (full, rawValue: string) => {
-            const { value: body, important } = splitUiImportant(rawValue);
-            const imp = important ? " !important" : "";
-            const tokens = uiCssValueTokens(body.trim(), "/");
-            if (!tokens || tokens.length < 2) return full;
-            let idx = 0;
-            let style: string | undefined;
-            let weight: string | undefined;
-            while (idx < tokens.length - 1) {
-                const lower = tokens[idx]!.toLowerCase();
-                if (lower === "italic" || lower === "oblique") {
-                    style = lower;
-                    idx += 1;
-                } else if (
-                    lower === "bold" ||
-                    lower === "bolder" ||
-                    lower === "lighter" ||
-                    /^(?:[1-9]\d{0,2}|1000)$/.test(lower)
-                ) {
-                    weight = lower;
-                    idx += 1;
-                } else if (lower === "normal" || lower === "small-caps") {
-                    idx += 1;
-                } else {
-                    break;
-                }
-            }
-            if (idx >= tokens.length - 1) return full;
-            const size = tokens[idx]!.trim();
-            if (
-                !/^(?:[0-9]+(?:\.[0-9]*)?(?:px|rem|em|%|vw|vh|vmin|vmax|pt)|(?:var|calc|clamp|min|max)\(.+\)|xx-small|x-small|small|medium|large|x-large|xx-large|smaller|larger)$/i.test(
-                    size,
-                )
-            )
-                return full;
-            idx += 1;
-            let lineHeight: string | undefined;
-            if (idx < tokens.length && tokens[idx] === "/") {
-                lineHeight = tokens[idx + 1];
-                idx += 2;
-            }
-            const family = tokens.slice(idx).join(" ").trim();
-            if (!family) return full;
-            return (
-                `${style ? `font-style:${style}${imp};` : ""}` +
-                `${weight ? `font-weight:${weight}${imp};` : ""}` +
-                `font-size:${size}${imp};` +
-                `${lineHeight ? `line-height:${lineHeight}${imp};` : ""}` +
-                `font-family:${family}${imp};`
-            );
-        },
-    );
-}
-
 /**
  * The retained UI's style lowering: a style declaration list as RmlUi takes it (`lowerUiAttributeLiteral`),
  * a `<style>` element's sheet as the native rules that replace its own
@@ -248,12 +191,18 @@ export class UiStyleLowering {
         return `bbl::UiStyleRule{${members.join(", ")}}`;
     }
 
+    /** These keyword pairs also accept CSS-wide values through the cascade. */
+    private static readonly CASCADE_KEYWORDS: ReadonlyMap<
+        string,
+        readonly string[]
+    > = new Map([
+        ["break-inside", ["auto", "avoid"]],
+        ["mix-blend-mode", ["normal", "multiply", "difference"]],
+    ]);
+
     /**
-     * Reached hints with no rendering semantics in the retained projection:
-     * `will-change`/`touch-action`/`user-select` and proximity
-     * `scroll-snap-*` describe browser scrolling, selection, and compositor
-     * behaviour the native input path does not have, and `image-rendering` is superseded by the sampling intent the
-     * retained canvas commands already carry per blit.
+     * Accepted presentation keywords. The PAL uses `image-rendering` for image
+     * sampling; retained Canvas2D commands carry their own per-blit settings.
      */
     public static readonly PRESENTATION_KEYWORDS: ReadonlyMap<
         string,
@@ -284,7 +233,6 @@ export class UiStyleLowering {
         ["text-overflow", ["clip", "ellipsis"]],
         ["font-style", ["normal", "italic"]],
         ["scrollbar-gutter", ["auto", "stable"]],
-        ["container-type", ["normal", "inline-size"]],
         ["overscroll-behavior-x", ["auto", "contain", "none"]],
         ["overscroll-behavior-y", ["auto", "contain", "none"]],
         ["appearance", ["auto", "none"]],
@@ -298,8 +246,7 @@ export class UiStyleLowering {
         // Sparse auto-placement; `dense` packing is not represented.
         ["grid-auto-flow", ["row", "column"]],
         ["justify-self", ["auto", "start", "end", "center", "stretch"]],
-        // Proximity snapping is optional in CSS: native scrolling ends where
-        // it lands. A mandatory snap position is a layout contract.
+        // Wheel scrolling supports proximity targets, not mandatory snapping.
         [
             "scroll-snap-type",
             [
@@ -343,27 +290,28 @@ export class UiStyleLowering {
     );
 
     /**
-     * An accent the native control palette can derive its states from:
-     * Chromium composites a translucent accent onto a scheme-dependent base,
-     * which the native palette does not represent.
+     * Opaque palette colors shared by accents and column rules. A translucent
+     * accent needs a scheme-dependent base the native palette does not represent.
      */
-    private static readonly UI_ACCENT_COLOR = (() => {
+    private static readonly UI_OPAQUE_COLOR = (() => {
         const channel = String.raw`\s*(?:25[0-5]|2[0-4]\d|1?\d?\d)\s*`;
         return new RegExp(
-            String.raw`^(?:auto|#[0-9a-f]{3}|#[0-9a-f]{6}|rgb\(${channel},${channel},${channel}\)|rgba\(${channel},${channel},${channel},\s*1(?:\.0*)?\s*\)|var\(--[a-z0-9_-]+\)|black|silver|gr[ae]y|white|maroon|red|orange|purple|fuchsia|green|lime|olive|yellow|navy|blue|teal|aqua)$`,
+            String.raw`^(?:#[0-9a-f]{3}|#[0-9a-f]{6}|rgb\(${channel},${channel},${channel}\)|rgba\(${channel},${channel},${channel},\s*1(?:\.0*)?\s*\)|var\(--[a-z0-9_-]+\)|black|silver|gr[ae]y|white|maroon|red|orange|purple|fuchsia|green|lime|olive|yellow|navy|blue|teal|aqua)$`,
         );
     })();
 
-    /**
-     * A zoom RmlUi folds into each element's density ratio: a nonnegative
-     * number or percentage, literal or through a custom property.
-     */
-    private static readonly UI_ZOOM = (() => {
-        const amount = `${uiCssMagnitude}%?`;
+    /** A literal or a custom property with an optional fallback of the same kind. */
+    private static literalOrVariable(pattern: string): RegExp {
         return new RegExp(
-            String.raw`^(?:(${amount})|var\(--[a-z0-9_-]+(?:\s*,\s*(${amount}))?\))$`,
+            String.raw`^(?:(${pattern})|var\(--[a-z0-9_-]+(?:\s*,\s*(${pattern}))?\))$`,
         );
-    })();
+    }
+
+    private static readonly UI_ZOOM = UiStyleLowering.literalOrVariable(
+        `${uiCssMagnitude}%?`,
+    );
+    private static readonly UI_CONTAINER_TYPE =
+        UiStyleLowering.literalOrVariable("normal|inline-size");
 
     /** font-feature-settings naming only the numeral variants font-variant-numeric covers. */
     private static readonly UI_NUMERAL_FEATURES = (() => {
@@ -627,8 +575,60 @@ export class UiStyleLowering {
             }
             // RmlUi's cascade resolves the CSS-wide keywords (patch 0066).
             const keyword = cssWideKeyword(literalValue);
+            if (
+                property === "container-type" &&
+                !keyword &&
+                !UiStyleLowering.UI_CONTAINER_TYPE.test(literalValue)
+            )
+                this.uiStyleRefusal(
+                    site,
+                    property,
+                    "only normal and inline-size, literal or through a custom property, are represented",
+                );
+            if (
+                !keyword &&
+                property === "columns" &&
+                literalValue !== "auto" &&
+                (!/^\d+$/.test(literalValue) ||
+                    Number(literalValue) < 1 ||
+                    Number(literalValue) > 256)
+            )
+                this.uiStyleRefusal(
+                    site,
+                    property,
+                    "expected auto or a column count from 1 to 256",
+                );
+            const choices = UiStyleLowering.CASCADE_KEYWORDS.get(property);
+            if (!keyword && choices && !choices.includes(literalValue))
+                this.uiStyleRefusal(
+                    site,
+                    property,
+                    `expected ${choices.join(" or ")}`,
+                );
+            if (
+                !keyword &&
+                property === "column-rule" &&
+                literalValue !== "none"
+            ) {
+                const rule = /^(?:0|\d+(?:\.\d+)?px)\s+solid\s+(.+)$/.exec(
+                    literalValue,
+                );
+                if (
+                    !rule ||
+                    (rule[1] !== "currentcolor" &&
+                        !UiStyleLowering.UI_OPAQUE_COLOR.test(rule[1]!))
+                )
+                    this.uiStyleRefusal(
+                        site,
+                        property,
+                        "expected none or a solid pixel rule with an opaque color",
+                    );
+            }
             if (property === "accent-color") {
-                if (!UiStyleLowering.UI_ACCENT_COLOR.test(literalValue))
+                if (
+                    literalValue !== "auto" &&
+                    !UiStyleLowering.UI_OPAQUE_COLOR.test(literalValue)
+                )
                     this.uiStyleRefusal(
                         site,
                         property,
@@ -913,10 +913,6 @@ export class UiStyleLowering {
                     property,
                     "only vertical or none form-control resizing is represented",
                 );
-            if (property === "mix-blend-mode") {
-                this.uiDegradedStyleProperties.add(property);
-                return;
-            }
             if (property === "box-shadow") {
                 if (supportedUiBoxShadow(literalValue)) return;
                 this.uiStyleRefusal(
@@ -1161,7 +1157,8 @@ export class UiStyleLowering {
     }
 
     private lowerUiTextShadow(value: string): string | undefined {
-        // `none` removes an inherited shadow, as RmlUi's empty effect list does.
+        const keyword = cssWideKeyword(value);
+        if (keyword !== undefined) return keyword;
         if (value.trim().toLowerCase() === "none") return "none";
         const shadows = splitUiSelectorList(value);
 
@@ -1430,12 +1427,8 @@ export class UiStyleLowering {
         const sourceValue = gradientTextColor
             ? value.replace(/\bbackground\s*:\s*linear-gradient\([^;]*;?/gi, "")
             : value;
-        let lowered = expandCssFontShorthands(
-            sourceValue.replace(
-                /\bposition\s*:\s*fixed\b/gi,
-                "position:absolute",
-            ),
-        )
+        let lowered = sourceValue
+            .replace(/\bposition\s*:\s*fixed\b/gi, "position:absolute")
             .replace(
                 /\binset\s*:\s*([^;]+)\s*;?/gi,
                 (_match, offsets: string) => {
@@ -1489,7 +1482,6 @@ export class UiStyleLowering {
                 "--bbl-outline-offset:$1;",
             )
             .replace(/\boutline\s*:\s*([^;]+)\s*;?/gi, "--bbl-outline:$1;")
-            .replace(/\bmix-blend-mode\s*:[^;]*;?/gi, "")
             .replace(
                 /\bborder\s*:/gi,
                 `${UiStyleLowering.uiShorthandResetStyle("border")}border:`,
@@ -1565,32 +1557,6 @@ export class UiStyleLowering {
                 lowered += ";--bbl-absolute-inline:1;";
             }
         }
-        if (
-            /\bdisplay\s*:\s*(?:inline-)?flex\b/i.test(lowered) &&
-            /\balign-items\s*:\s*center\b/i.test(lowered) &&
-            /\bjustify-content\s*:\s*center\b/i.test(lowered) &&
-            !/\bline-height\s*:/i.test(lowered)
-        ) {
-            const height = lowered.match(
-                /(?:^|;)\s*height\s*:\s*([0-9]+(?:\.[0-9]*)?px)/i,
-            )?.[1];
-            if (height) {
-                if (/\bdisplay\s*:\s*inline-flex\b/i.test(lowered)) {
-                    // RmlUi does not synthesize the browser's anonymous flex
-                    // item for direct text. An inline centred badge needs no
-                    // flex distribution beyond that text, so an inline block
-                    // with the equivalent line box preserves its layout.
-                    lowered = lowered.replace(
-                        /\bdisplay\s*:\s*inline-flex\b/gi,
-                        "display:inline-block",
-                    );
-                }
-                // RmlUi does not construct an anonymous flex item for a
-                // direct text node. A centred fixed-height browser button
-                // therefore needs the equivalent line box explicitly.
-                lowered += `;line-height:${height};text-align:center;`;
-            }
-        }
         if (authoredDisplay) lowered += ";--bbl-authored-display:1;";
         const nativeDeclarations: string[] = [];
         UiStyleLowering.forEachUiStyleDeclaration(lowered, (declaration) => {
@@ -1602,17 +1568,26 @@ export class UiStyleLowering {
             const property = declaration.slice(0, colon).trim().toLowerCase();
             let literal = declaration.slice(colon + 1).trim();
             let nativeProperty = nativeUiImageProperty(property);
-            if (property === "background-image") {
+            const maskImage = nativeProperty === "bbl-mask-image";
+            if (property === "background-image" || maskImage) {
                 const source = uiBackgroundImageSource(literal);
-                if (source !== undefined) {
+                if (
+                    source !== undefined &&
+                    !/__BBLITE_UI_STYLE_\d+__/.test(source)
+                ) {
+                    const url = source.replaceAll(
+                        UiStyleLowering.UI_MASKED_SEMICOLON,
+                        ";",
+                    );
                     const { output } = this.context.assetRegistry.registerAsset(
-                        documentAssetSource(this.context, source),
+                        documentAssetSource(this.context, url),
                         "texture",
                     );
                     // LunaSVG rasterizes an SVG image for its decorator.
                     if (/\.svg$/i.test(output))
                         this.context.reachFeature("ui:inline-svg", site);
-                    literal = JSON.stringify(output);
+                    const path = JSON.stringify(output);
+                    literal = maskImage ? `url(${path})` : path;
                 }
             } else if (property === "clip") {
                 nativeProperty = "bbl-zero-clip";
@@ -1859,6 +1834,7 @@ export class UiStyleLowering {
     /** RmlUi string and list values its animations do not key. */
     private static readonly UI_UNKEYED_PROPERTIES = new Set<string>([
         "bbl-background-image",
+        "bbl-mask-image",
         "bbl-background-size",
         "bbl-background-repeat",
         "bbl-background-origin",

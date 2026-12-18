@@ -130,7 +130,7 @@ public:
                              "[cpu][window-sdl-present] present=%zu canvas=%llu total_ms=%.3f "
                              "command_ms=%.3f swapchain_ms=%.3f target_ms=%.3f ui_ms=%.3f "
                              "resources_ms=%.3f geometry_upload_ms=%.3f texture_upload_ms=%.3f "
-                             "upload_cleanup_ms=%.3f record_ms=%.3f blit_ms=%.3f "
+                             "upload_batch_ms=%.3f record_ms=%.3f blit_ms=%.3f "
                              "submit_capture_ms=%.3f capture=%d target_created=%d "
                              "geometry_buffers_created=%zu pipelines_created=%zu "
                              "textures_created=%zu textures_released=%zu texture_bytes=%zu "
@@ -141,7 +141,7 @@ public:
                              swapchain_acquired - command_acquired,
                              target_prepared - swapchain_acquired, ui_recorded - target_prepared,
                              ui_sample.resources_ms, ui_sample.geometry_upload_ms,
-                             ui_sample.texture_upload_ms, ui_sample.upload_cleanup_ms,
+                             ui_sample.texture_upload_ms, ui_sample.upload_batch_ms,
                              ui_sample.record_ms, blit_recorded - ui_recorded,
                              finished - blit_recorded, !capture.empty(), target_created,
                              ui_sample.geometry_buffers_created, ui_sample.pipelines_created,

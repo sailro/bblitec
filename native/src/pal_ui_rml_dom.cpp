@@ -1,6 +1,7 @@
 #include <bblite/features/has_browser_file.hpp>
 #include <bblite/features/workers.hpp>
 #include "pal_ui_rml_internal.hpp"
+#include "pal_input_focus.hpp"
 
 namespace bbl {
 
@@ -241,7 +242,7 @@ UiElementHandle ui_create_element(Engine& engine, std::string_view tag) {
     if (tag == "script")
         engine.ui_has_scripts = true;
     const UiElementHandle handle = store_ui_element_record(engine, std::move(element));
-    mark_ui_changed(engine);
+    mark_ui_records_changed(engine, {handle});
     return handle;
 }
 
@@ -280,6 +281,8 @@ UiElementHandle ui_document_root(Engine& engine, UiDocumentPart part) {
             ui_element(engine, child).attached_to_root = false;
         }
         engine.ui_root_children = {html};
+        // Every former root moved, not just the three newly created records.
+        mark_ui_changed(engine);
         ++engine.ui_style_revision;
     }
     switch (part) {
@@ -372,12 +375,15 @@ double ui_child_count(Engine& engine, UiElementHandle node, bool elements_only) 
     }));
 }
 
-js::Array<UiElementHandle> ui_element_children(Engine& engine, UiElementHandle node) {
+js::Array<UiElementHandle> ui_element_children(Engine& engine, UiElementHandle node,
+                                               bool elements_only) {
     js::Array<UiElementHandle> elements;
     if (ui_element(engine, node).tag == "#text")
         return elements;
+    if (!elements_only)
+        static_cast<void>(ui_first_child_node(engine, node));
     for (const UiElementHandle child : ui_traversable(engine, node).children)
-        if (ui_element(engine, child).tag != "#text")
+        if (!elements_only || ui_element(engine, child).tag != "#text")
             elements.push_back(child);
     return elements;
 }
@@ -435,6 +441,11 @@ UiElementHandle ui_clone_node(Engine& engine, UiElementHandle node, bool deep) {
         record.style_rules = source.style_rules;
         record.style_keyframes = source.style_keyframes;
     }
+#if BBLITE_WORKERS && BBLITE_HAS_BROWSER_FILE
+    if (const auto src = source.attributes.find("src");
+        src != source.attributes.end() && ui_object_url_image(source, src->second))
+        static_cast<void>(image_request(engine, clone, true));
+#endif
     if (deep)
         for (const UiElementHandle child : source.children)
             static_cast<void>(ui_append_child(engine, clone, ui_clone_node(engine, child, true)));
@@ -503,12 +514,7 @@ UiClientRect ui_get_client_rect(Engine& engine, UiElementHandle element) {
         return engine.ui_measure_element(engine, element);
     UiElementRecord& record = ui_element(engine, element);
     record.client_rect_requested = true;
-    const double scale = ui_layout_css_scale(engine);
-    const auto& rect = record.client_rect;
-    return {rect.left * scale,         rect.top * scale,          rect.width * scale,
-            rect.height * scale,       rect.offset_width * scale, rect.offset_height * scale,
-            rect.scroll_left * scale,  rect.scroll_top * scale,   rect.zoom,
-            rect.scroll_width * scale, rect.scroll_height * scale};
+    return record.client_rect.scaled(ui_layout_css_scale(engine));
 }
 
 UiContentBox ui_get_content_box(Engine& engine, UiElementHandle element) {
@@ -516,9 +522,7 @@ UiContentBox ui_get_content_box(Engine& engine, UiElementHandle element) {
         return engine.ui_measure_content_box(engine, element);
     UiElementRecord& record = ui_element(engine, element);
     record.client_rect_requested = true;
-    const double scale = ui_layout_css_scale(engine);
-    const auto& box = record.content_box;
-    return {box.left * scale, box.top * scale, box.width * scale, box.height * scale};
+    return record.content_box.scaled(ui_layout_css_scale(engine));
 }
 
 js::Nullable<js::DomMatrixHandle> ui_svg_screen_ctm(Engine& engine, UiElementHandle element) {
@@ -527,10 +531,13 @@ js::Nullable<js::DomMatrixHandle> ui_svg_screen_ctm(Engine& engine, UiElementHan
         return std::nullopt;
     // A shape draws in its root's user space: SVG children carry no transform.
     const UiContentBox box = ui_get_content_box(engine, *root);
-    const auto viewport = pal::ui_svg_viewport(pal::ui_svg_view_box(ui_element(engine, *root)),
-                                               box.width, box.height, 1.0);
-    return js::make_ref<js::DomMatrix>(js::DomMatrix{viewport.scale, 0, 0, viewport.scale,
-                                                     box.left + viewport.x, box.top + viewport.y});
+    const auto& record = ui_element(engine, *root);
+    const auto viewport = pal::ui_svg_viewport(pal::ui_svg_view_box(record), box.width, box.height,
+                                               1.0, pal::ui_svg_aspect_ratio(record));
+    return js::make_ref<js::DomMatrix>(
+        js::DomMatrix{box.a * viewport.scale_x, box.b * viewport.scale_x, box.c * viewport.scale_y,
+                      box.d * viewport.scale_y, box.left + box.a * viewport.x + box.c * viewport.y,
+                      box.top + box.b * viewport.x + box.d * viewport.y});
 }
 
 std::optional<DomEventTarget> ui_element_from_point(Engine& engine, double x, double y) {
@@ -556,14 +563,30 @@ double ui_scroll_offset(Engine& engine, UiElementHandle element, bool left) {
     return left ? rect.scroll_left : rect.scroll_top;
 }
 
-void ui_set_scroll_offset(Engine& engine, UiElementHandle element, bool left, double value) {
-    // WebIDL unrestricted double: a non-finite offset scrolls to the start.
-    mark_ui_changed(engine, ui_element(engine, element));
-    engine.ui_scroll_requests.emplace_back(
-        element, UiScrollOffset{left, std::isfinite(value) ? value : 0.0});
+// Only the Window owns a synchronous display bridge. A page canvas
+// adopts its layout on the next projection, independently of overlay mode.
+static bool ui_resolves_layout_at_write(const Engine& engine) {
+    return engine.ui_measure_element != nullptr;
 }
 
-std::string ui_computed_style(Engine& engine, UiElementHandle element, std::string_view property) {
+static void request_ui_scroll(Engine& engine, UiElementHandle element, UiScrollRequest request) {
+    if (!ui_is_connected(engine, element))
+        return;
+    mark_ui_records_changed(engine, {element});
+    engine.ui_scroll_requests.emplace_back(element, request);
+    // A Window resolves the scroll range against layout at the write, even for zero.
+    // Later style changes must not affect its clamping or initial transition state.
+    if (ui_resolves_layout_at_write(engine))
+        static_cast<void>(engine.ui_measure_element(engine, element));
+}
+
+void ui_set_scroll_offset(Engine& engine, UiElementHandle element, bool left, double value) {
+    // WebIDL unrestricted double: a non-finite offset scrolls to the start.
+    request_ui_scroll(engine, element, UiScrollOffset{left, std::isfinite(value) ? value : 0.0});
+}
+
+static const UiComputedStyle& measure_ui_style(Engine& engine, UiElementHandle element,
+                                               std::string_view property) {
     if (pal::ui_svg_shape(ui_element(engine, element)))
         throw std::runtime_error("SVG shape computed styles require SVG DOM layout.");
     UiElementRecord& record = ui_element(engine, element);
@@ -584,19 +607,23 @@ std::string ui_computed_style(Engine& engine, UiElementHandle element, std::stri
         if (dynamic_prop && !named)
             record.computed_custom_properties.emplace_back(property);
         record.computed_transform_requested = record.computed_transform_requested || transform;
-        // A Window display learns of the request through the next document snapshot.
-        if (engine.ui_measure_element)
-            ++engine.ui_revision;
+        // A new subscription needs a layout pass even when the tree is otherwise
+        // unchanged, both locally and through the Window's next document snapshot.
+        mark_ui_records_changed(engine, {element});
     }
     // Window reads flush layout, adopting the display's computed styles.
     if (engine.ui_measure_element)
         static_cast<void>(engine.ui_measure_element(engine, element));
-    const auto& style = ui_element(engine, element).computed_style;
+    return ui_element(engine, element).computed_style;
+}
+
+std::string ui_computed_style(Engine& engine, UiElementHandle element, std::string_view property) {
+    const auto& style = measure_ui_style(engine, element, property);
     if (property == "display")
         return style.display;
     if (property == "opacity")
         return style.opacity;
-    if (transform)
+    if (property == "transform")
         return style.transform;
     if (property == "visibility")
         return style.visibility;
@@ -698,7 +725,7 @@ void ui_set_checked(Engine& engine, UiElementHandle element, bool checked) {
     if (record.checked == checked)
         return;
     record.checked = checked;
-    mark_ui_changed(engine, record);
+    mark_ui_records_changed(engine, {element});
 }
 
 bool ui_get_selected(Engine& engine, UiElementHandle element) {
@@ -718,14 +745,14 @@ void ui_set_selected(Engine& engine, UiElementHandle element, bool selected) {
             auto& option = ui_element(engine, sibling);
             if (sibling != element && option.tag == "option" && ui_get_selected(engine, sibling)) {
                 option.selected = false;
-                mark_ui_changed(engine, option);
+                mark_ui_records_changed(engine, {sibling});
             }
         }
     }
     if (record.selected == selected)
         return;
     record.selected = selected;
-    mark_ui_changed(engine, record);
+    mark_ui_records_changed(engine, {element});
 }
 
 void normalize_select_selection(Engine& engine, UiElementHandle parent, UiElementHandle preferred) {
@@ -817,7 +844,7 @@ void ui_set_text(Engine& engine, UiElementHandle element, std::string text) {
         ui_replace_children(engine, element);
     record.text = std::move(text);
     record.inner_rml.clear();
-    mark_ui_changed(engine, record);
+    mark_ui_record_changed(engine, element);
     if (text_only)
         record.text_revision = ++engine.ui_text_revision;
     // Replacing a connected script's children prepares it.
@@ -834,7 +861,7 @@ void ui_set_inner_rml(Engine& engine, UiElementHandle element, std::string marku
         ui_replace_children(engine, element);
     record.inner_rml = std::move(markup);
     record.text.clear();
-    mark_ui_changed(engine, record);
+    mark_ui_record_changed(engine, element);
 }
 
 namespace {
@@ -928,7 +955,7 @@ void ui_set_inner_html(Engine& engine, UiElementHandle element, std::string_view
             ui_replace_children(engine, element);
         record.inner_rml.clear();
         record.text.clear();
-        mark_ui_changed(engine, record);
+        mark_ui_record_changed(engine, element);
     }
     if (html.empty())
         return;
@@ -1228,7 +1255,7 @@ UiElementHandle ui_query_markup(Engine& engine, UiElementHandle owner, std::uint
         ui_markup_subtree_end(ui_element(engine, owner).inner_rml, record.markup_begin);
     const UiElementHandle handle = store_ui_element_record(engine, std::move(record));
     handle_at(engine.ui_elements, owner).markup_children.push_back(handle);
-    mark_ui_changed(engine);
+    mark_ui_records_changed(engine, {handle, owner});
     return handle;
 }
 
@@ -1467,6 +1494,22 @@ std::string ui_get_url_attribute(Engine& engine, UiElementHandle element, std::s
     }
 }
 
+std::string ui_element_type(Engine& engine, UiElementHandle element) {
+    const auto& tag = ui_element(engine, element).tag;
+    if (tag == "button")
+        return ui_get_enumerated_attribute(engine, element, "type", {"submit", "reset", "button"},
+                                           "submit");
+    if (tag == "input")
+        return ui_get_enumerated_attribute(
+            engine, element, "type",
+            {"text",     "hidden", "search", "tel",      "url",   "email",
+             "password", "date",   "month",  "week",     "time",  "datetime-local",
+             "number",   "range",  "color",  "checkbox", "radio", "file",
+             "submit",   "image",  "reset",  "button"},
+            "text");
+    return ui_get_attribute(engine, element, "type");
+}
+
 std::string ui_get_enumerated_attribute(Engine& engine, UiElementHandle element,
                                         std::string_view name,
                                         std::initializer_list<std::string_view> keywords,
@@ -1616,7 +1659,7 @@ void ui_set_attribute(Engine& engine, UiElementHandle element, std::string name,
 #else
     static_cast<void>(loads_media);
 #endif
-    mark_ui_changed(engine);
+    mark_ui_records_changed(engine, {element});
     if (prepares_script)
         prepare_script(engine, element);
 }
@@ -1676,7 +1719,7 @@ void ui_remove_attribute(Engine& engine, UiElementHandle element, std::string_vi
     }
 #endif
     if (changed)
-        mark_ui_changed(engine, record);
+        mark_ui_record_changed(engine, element);
 }
 
 void ui_set_boolean_attribute(Engine& engine, UiElementHandle element, std::string name,
@@ -1711,7 +1754,7 @@ void store_style_property(Engine& engine, UiElementHandle element, std::string n
     record.style_properties.insert_or_assign(std::move(name), std::move(value));
     // A CSSOM write creates the element's `style` attribute.
     note_attribute_order(record, "style");
-    mark_ui_changed(engine);
+    mark_ui_records_changed(engine, {element});
 }
 } // namespace
 
@@ -1776,16 +1819,7 @@ std::string ui_get_style_property(Engine& engine, UiElementHandle element, std::
     const auto attribute = record.attributes.find("style");
     if (attribute == record.attributes.end())
         return {};
-    const std::string_view source = attribute->second;
-    std::string value;
-    for_each_css_declaration(source, [&](std::string_view declaration) {
-        const std::size_t colon = declaration.find(':');
-        if (colon != std::string_view::npos &&
-            css_property_name_equals(trim_css_token(declaration.substr(0, colon)), name)) {
-            value = css_declared_value(trim_css_token(declaration.substr(colon + 1)));
-        }
-    });
-    return value;
+    return css_declared_value(pal::last_css_declaration(attribute->second, name));
 }
 
 std::string ui_remove_style_property(Engine& engine, UiElementHandle element,
@@ -1844,7 +1878,7 @@ bool toggle_ui_class(Engine& engine, UiElementHandle element, std::string name,
     if (joined != current) {
         record.attributes.insert_or_assign("class", std::move(joined));
         note_attribute_order(record, "class");
-        mark_ui_changed(engine);
+        mark_ui_records_changed(engine, {element});
     }
     if (engine.ui_attribute_changed)
         engine.ui_attribute_changed(element, "class");
@@ -1981,8 +2015,8 @@ UiElementHandle ui_append_child(Engine& engine, UiElementHandle parent, UiElemen
     UiElementRecord& parent_record = ui_element(engine, parent);
     UiElementRecord& child_record = ui_element(engine, child);
     bool style_changed = parent_record.tag == "style" || ui_subtree_has_style(engine, child);
-    if (child_record.parent.value != invalid_handle) {
-        const auto previous_parent = child_record.parent;
+    const auto previous_parent = child_record.parent;
+    if (previous_parent.value != invalid_handle) {
         if (ui_element(engine, previous_parent).tag == "style")
             style_changed = true;
         std::erase(ui_element(engine, previous_parent).children, child);
@@ -1996,9 +2030,7 @@ UiElementHandle ui_append_child(Engine& engine, UiElementHandle parent, UiElemen
     normalize_select_selection(
         engine, parent,
         child_record.tag == "option" && ui_get_selected(engine, child) ? child : UiElementHandle{});
-    if (style_changed)
-        ++engine.ui_style_revision;
-    mark_ui_changed(engine);
+    mark_ui_records_changed(engine, {parent, child, previous_parent}, style_changed);
     prepare_connected_scripts(engine, child);
     // A node inserted into a connected script is its children changing.
     prepare_script(engine, parent);
@@ -2105,6 +2137,7 @@ void ui_replace_children(Engine& engine, UiElementHandle parent) {
         if (!style_changed && ui_subtree_has_style(engine, child))
             style_changed = true;
         ui_element(engine, child).parent = {};
+        mark_ui_records_changed(engine, {child});
     }
     if (!replaces_markup && record.children.empty() && record.text.empty() &&
         record.inner_rml.empty()) {
@@ -2113,9 +2146,7 @@ void ui_replace_children(Engine& engine, UiElementHandle parent) {
     record.children.clear();
     record.text.clear();
     record.inner_rml.clear();
-    if (style_changed && record.tag != "style")
-        ++engine.ui_style_revision;
-    mark_ui_changed(engine, record);
+    mark_ui_record_changed(engine, parent, style_changed);
 }
 
 UiElementHandle ui_remove_child(Engine& engine, UiElementHandle parent, UiElementHandle child) {
@@ -2145,8 +2176,8 @@ void ui_remove(Engine& engine, UiElementHandle element) {
     release_browser_file_subtree(engine, element);
 #endif
     bool style_changed = ui_subtree_has_style(engine, element);
-    if (record.parent.value != invalid_handle) {
-        const auto previous_parent = record.parent;
+    const auto previous_parent = record.parent;
+    if (previous_parent.value != invalid_handle) {
         UiElementRecord& parent = ui_element(engine, record.parent);
         if (parent.tag == "style")
             style_changed = true;
@@ -2167,9 +2198,7 @@ void ui_remove(Engine& engine, UiElementHandle element) {
                                       engine.ui_root_children.end());
         record.attached_to_root = false;
     }
-    if (style_changed && record.tag != "style")
-        ++engine.ui_style_revision;
-    mark_ui_changed(engine, record);
+    mark_ui_records_changed(engine, {element, previous_parent}, style_changed);
 }
 
 namespace {
@@ -2269,9 +2298,7 @@ js::Nullable<UiElementHandle> ui_insert_adjacent_element(Engine& engine, UiEleme
                                  "SyntaxError");
 }
 
-namespace {
-UiScrollIntoView::Alignment scroll_alignment(std::string_view value) {
-    using Alignment = UiScrollIntoView::Alignment;
+UiScrollIntoView::Alignment UiScrollIntoView::alignment(std::string_view value) {
     if (value == "start")
         return Alignment::Start;
     if (value == "center")
@@ -2285,32 +2312,38 @@ UiScrollIntoView::Alignment scroll_alignment(std::string_view value) {
                                           "ScrollLogicalPosition.");
 }
 
-void request_scroll_into_view(Engine& engine, UiElementHandle element, UiScrollIntoView request) {
-    mark_ui_changed(engine, ui_element(engine, element));
-    engine.ui_scroll_requests.emplace_back(element, request);
-}
-} // namespace
-
-void ui_scroll_into_view(Engine& engine, UiElementHandle element, std::string_view block,
-                         std::string_view inline_axis, std::string_view behavior) {
-    // WebIDL converts dictionary members in lexicographic order.
+void UiScrollIntoView::set_behavior(std::string_view behavior) {
     if (behavior != "auto" && behavior != "instant" && behavior != "smooth")
         throw js::NamedError("TypeError", "The provided value '" + std::string(behavior) +
                                               "' is not a valid enum value of type "
                                               "ScrollBehavior.");
+    smooth = behavior == "smooth";
+}
+
+void UiScrollIntoView::set_container(std::string_view value) {
+    if (value != "all" && value != "nearest")
+        throw js::NamedError("TypeError", "Invalid scrollIntoView container.");
+    nearest_container = value == "nearest";
+}
+
+void ui_scroll_into_view(Engine& engine, UiElementHandle element, UiScrollIntoView request) {
+    request_ui_scroll(engine, element, request);
+}
+
+void ui_scroll_into_view(Engine& engine, UiElementHandle element, std::string_view block,
+                         std::string_view inline_axis, std::string_view behavior) {
     UiScrollIntoView request;
-    request.block = scroll_alignment(block);
-    request.inline_axis = scroll_alignment(inline_axis);
-    // `auto` follows the scrolling box's scroll-behavior, which the projection never sets.
-    request.smooth = behavior == "smooth";
-    request_scroll_into_view(engine, element, request);
+    request.set_behavior(behavior);
+    request.block = UiScrollIntoView::alignment(block);
+    request.inline_axis = UiScrollIntoView::alignment(inline_axis);
+    ui_scroll_into_view(engine, element, request);
 }
 
 void ui_scroll_into_view(Engine& engine, UiElementHandle element, bool align_to_top) {
     UiScrollIntoView request;
     request.block =
         align_to_top ? UiScrollIntoView::Alignment::Start : UiScrollIntoView::Alignment::End;
-    request_scroll_into_view(engine, element, request);
+    ui_scroll_into_view(engine, element, request);
 }
 
 double ui_tab_index(Engine& engine, UiElementHandle element) {
@@ -2356,7 +2389,7 @@ void ui_on_click(Engine& engine, UiElementHandle element, std::function<void()> 
         throw std::runtime_error("Native UI click callback is empty.");
     }
     ui_element(engine, element).click_callbacks.push_back(std::move(callback));
-    mark_ui_changed(engine);
+    mark_ui_records_changed(engine, {element});
 }
 
 /** A link: an anchor with a string href (a download anchor's object URL is no attribute). */
@@ -2470,6 +2503,12 @@ void ui_set_link_navigation(Engine& engine, void (*navigate)(const std::string& 
     engine.ui_link_navigation = navigate;
 }
 
+bool ui_is_focus_target(Engine& engine, UiElementHandle element) {
+    const auto& record = ui_element(engine, element);
+    return ui_tab_order(record) || ui_is_content_editable(engine, element) ||
+           (record.tag == "a" ? ui_is_link(record) : ui_tab_index(engine, element) >= 0);
+}
+
 bool ui_focusable(Engine& engine, UiElementHandle element) {
     if (element.value >= engine.ui_elements.size())
         return false;
@@ -2549,13 +2588,6 @@ void dispatch_ui_focus(Engine& engine, UiElementHandle element, std::string type
 } // namespace
 
 namespace {
-void set_ui_focus_visible(Engine& engine, bool visible) {
-    if (engine.ui_focus_visible != visible) {
-        engine.ui_focus_visible = visible;
-        ++engine.ui_focus_revision;
-    }
-}
-
 void set_ui_focused_element(Engine& engine, UiElementHandle element) {
     engine.ui_focused_element = element;
     if (element.value != invalid_handle)
@@ -2565,7 +2597,6 @@ void set_ui_focused_element(Engine& engine, UiElementHandle element) {
 } // namespace
 
 void ui_record_focus(Engine& engine, UiElementHandle element, bool visible) {
-    engine.ui_focus_modality_keyboard = visible;
     set_ui_focus_visible(engine, visible);
     if (engine.ui_focused_element != element)
         set_ui_focused_element(engine, element);
@@ -2601,7 +2632,7 @@ bool ui_element_prefers_visible_focus(Engine& engine, UiElementHandle element) {
         return true;
     if (record->tag != "input")
         return false;
-    const std::string type = js::string_lower(ui_get_attribute(engine, element, "type"));
+    const std::string type = ui_element_type(engine, element);
     return type != "button" && type != "checkbox" && type != "color" && type != "file" &&
            type != "hidden" && type != "image" && type != "radio" && type != "range" &&
            type != "reset" && type != "submit";
@@ -2611,6 +2642,13 @@ bool ui_element_prefers_visible_focus(Engine& engine, UiElementHandle element) {
 void ui_focus(Engine& engine, UiElementHandle element, std::optional<bool> visible) {
     if (!ui_focusable(engine, element))
         return;
+    // A Window must reject a hidden target before changing focus or dispatching events.
+    // The next display update can be too late: the caller may already have revealed it.
+    if (ui_resolves_layout_at_write(engine)) {
+        const auto holder = ui_svg_root(engine, element).value_or(element);
+        if (!measure_ui_style(engine, holder, "visibility").visible_in_tree)
+            return;
+    }
     const bool focus_visible = visible.has_value()
                                    ? *visible
                                    : (engine.ui_focus_modality_keyboard ||
@@ -2719,7 +2757,7 @@ void ui_on_event(Engine& engine, UiElementHandle element, const std::string& eve
         listeners = std::make_shared<UiEventListeners>();
     listeners->add(std::move(callback));
     if (!listening)
-        mark_ui_changed(engine);
+        mark_ui_records_changed(engine, {element});
 }
 
 void ui_set_event_handler(Engine& engine, UiElementHandle element, const std::string& event,
@@ -2740,7 +2778,7 @@ void ui_set_event_handler(Engine& engine, UiElementHandle element, const std::st
         record.event_callbacks.erase(event);
     // Only a first handler or the last removal changes the listened events.
     if (listening == emptied)
-        mark_ui_changed(engine);
+        mark_ui_records_changed(engine, {element});
 }
 
 } // namespace bbl

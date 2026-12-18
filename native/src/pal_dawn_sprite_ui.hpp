@@ -74,6 +74,7 @@ struct SpriteUiDawnResources {
     // A layered consumer's single-sample texture pipeline in the target's
     // format; a direct consumer's `texture_pipeline` already is that one.
     WGPURenderPipeline composite_pipeline = nullptr;
+    UiMultiplyPipelines<WGPURenderPipeline> multiply_pipelines{};
     WGPUSampler sampler = nullptr;
     WGPUSampler nearest_sampler = nullptr;
     WGPUBuffer screen = nullptr;
@@ -108,12 +109,11 @@ inline WGPUShaderModule create_sprite_ui_dawn_module(WGPUDevice device) {
     return load_wgsl_module(device, "ui-texture.frag");
 }
 
-inline WGPURenderPipeline create_sprite_ui_dawn_pipeline(WGPUDevice device, WGPUShaderModule module,
-                                                         const char* fragment_entry,
-                                                         WGPUTextureFormat format,
-                                                         std::uint32_t samples,
-                                                         WGPUPipelineLayout layout,
-                                                         bool additive = false) {
+inline WGPURenderPipeline
+create_sprite_ui_dawn_pipeline(WGPUDevice device, WGPUShaderModule module,
+                               const char* fragment_entry, WGPUTextureFormat format,
+                               std::uint32_t samples, WGPUPipelineLayout layout,
+                               const BlendFactors& factors = ui_source_over) {
     auto attributes = vertex_attribute_array<3>();
     attributes[0] = WGPU_VERTEX_ATTRIBUTE_INIT;
     attributes[0].format = WGPUVertexFormat_Float32x2;
@@ -133,13 +133,7 @@ inline WGPURenderPipeline create_sprite_ui_dawn_pipeline(WGPUDevice device, WGPU
     vertex_layout.attributeCount = attributes.size();
     vertex_layout.attributes = attributes.data();
 
-    WGPUBlendState blend{};
-    blend.color.operation = WGPUBlendOperation_Add;
-    blend.color.srcFactor = WGPUBlendFactor_One;
-    blend.color.dstFactor = additive ? WGPUBlendFactor_One : WGPUBlendFactor_OneMinusSrcAlpha;
-    blend.alpha.operation = WGPUBlendOperation_Add;
-    blend.alpha.srcFactor = WGPUBlendFactor_One;
-    blend.alpha.dstFactor = additive ? WGPUBlendFactor_One : WGPUBlendFactor_OneMinusSrcAlpha;
+    const auto blend = blend_state_from(factors);
     WGPUColorTargetState target = WGPU_COLOR_TARGET_STATE_INIT;
     target.format = format;
     target.blend = &blend;
@@ -271,9 +265,9 @@ inline void ensure_sprite_ui_dawn_backdrop_pipeline(DawnDevice& state, SpriteUiD
     if (ui.backdrop.pipeline)
         return;
     WGPUShaderModule module = create_sprite_ui_dawn_module(state.device);
-    ui.backdrop.pipeline = create_sprite_ui_dawn_pipeline(state.device, module, "fs_texture",
-                                                          WGPUTextureFormat_RGBA16Float, 1,
-                                                          ui.texture_pipeline_layout, true);
+    ui.backdrop.pipeline = create_sprite_ui_dawn_pipeline(
+        state.device, module, "fs_texture", WGPUTextureFormat_RGBA16Float, 1,
+        ui.texture_pipeline_layout, BlendFactors{});
     wgpuShaderModuleRelease(module);
 }
 
@@ -528,10 +522,21 @@ inline void render_sprite_ui_dawn_frame(DawnDevice& state, WGPUCommandEncoder en
                                         ui.screen_group, ui.texture_layout, target_pipeline,
                                         ui.backdrop, frame, operation.index);
             } else {
-                render_ui_composite_dawn(state.device, state.queue, encoder, root_target,
-                                         state.surface_format, ui.vertices, ui.indices, ui.sampler,
-                                         ui.screen_group, ui.screen_layout, ui.texture_layout,
-                                         target_pipeline, ui.filters, frame, operation.index);
+                const auto& composite = frame.composites[operation.index];
+                if (composite.blend == UiBlendMode::Multiply && !ui.multiply_pipelines.back()) {
+                    const DawnShaderModule module{create_sprite_ui_dawn_module(state.device)};
+                    for (std::size_t i = 0; i < ui.multiply_pipelines.size(); ++i) {
+                        ui.multiply_pipelines[i] = create_sprite_ui_dawn_pipeline(
+                            state.device, module, "fs_texture", state.surface_format, 1,
+                            ui.texture_pipeline_layout, ui_multiply_blends[i]);
+                    }
+                }
+                render_ui_composite_dawn(
+                    state.device, state.queue, encoder, root_target, state.surface_format,
+                    ui.vertices, ui.indices, ui.sampler, ui.screen_group, ui.screen_layout,
+                    ui.texture_layout,
+                    ui_composite_passes(composite, target_pipeline, ui.multiply_pipelines),
+                    ui.filters, frame, operation.index);
             }
         });
     ui.filters.finish_frame(frame.composites.size());
@@ -564,6 +569,9 @@ inline void release_sprite_ui_dawn_resources(SpriteUiDawnResources& ui) {
         wgpuSamplerRelease(ui.sampler);
     if (ui.nearest_sampler)
         wgpuSamplerRelease(ui.nearest_sampler);
+    for (auto pipeline : ui.multiply_pipelines)
+        if (pipeline)
+            wgpuRenderPipelineRelease(pipeline);
     if (ui.composite_pipeline)
         wgpuRenderPipelineRelease(ui.composite_pipeline);
     if (ui.texture_pipeline)

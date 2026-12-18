@@ -131,6 +131,7 @@ import {
     isRuntimeGltfSource,
     leavesEarly,
     LIST_READS,
+    localReaders,
     NATIVE_PARTICLE_STEPS,
     type Reached,
     reachFeature,
@@ -1436,7 +1437,7 @@ function lengthKept(state: ReachState, local: IrLocal): boolean {
             ? holds(read.then) || holds(read.otherwise)
             : read.kind === "local" && read.local === local;
     };
-    for (const fn of state.program.functions)
+    for (const fn of localReaders(state, local))
         walkFunction(
             fn,
             (each) => {
@@ -3047,37 +3048,37 @@ function nativeParticleSet(
 
 /** Whether a call runs where an `if` the reach walks in place stands, in no loop: at most once. */
 function runsOnceInPlace(state: ReachState, call: IrExpression): boolean {
-    const holds = (block: IrBlock): boolean => {
-        let found = false;
-        walker((value) => {
-            if (value === call) found = true;
-        }).block(block);
-        return found;
-    };
-    let looped = false;
-    for (const fn of state.program.functions)
-        walkFunction(
-            fn,
-            () => undefined,
-            (statement) => {
-                if (
-                    (statement.kind === "loop" ||
-                        statement.kind === "for-of" ||
-                        statement.kind === "for-in") &&
-                    holds({ statements: [statement] })
-                )
-                    looped = true;
-            },
-        );
-    return (
-        !looped &&
-        state.inPlaceBlocks.some(
+    if (
+        !runsInPlace(
+            state,
+            call,
             (block) =>
                 block.statements.length === 1 &&
-                block.statements[0]!.kind === "if" &&
-                holds(block),
+                block.statements[0]!.kind === "if",
         )
-    );
+    )
+        return false;
+    if (!state.loopedCalls) {
+        const looped = new Set<IrExpression>();
+        const collect = walker((value) => {
+            if (value.kind === "call") looped.add(value);
+        });
+        for (const fn of state.program.functions)
+            walkFunction(
+                fn,
+                () => undefined,
+                (statement) => {
+                    if (
+                        statement.kind === "loop" ||
+                        statement.kind === "for-of" ||
+                        statement.kind === "for-in"
+                    )
+                        collect.block({ statements: [statement] });
+                },
+            );
+        state.loopedCalls = looped;
+    }
+    return !state.loopedCalls.has(call);
 }
 
 /** Whether a value is a system of a native set (`withNodeParticleEmitterProvider`). */
@@ -3668,21 +3669,16 @@ function writeValue(
     return runOrder ? undefined : runtimeValue(state, written);
 }
 
-/**
- * Writes' values joined: the one value they all hold, or the material
- * a run-time selection between two gives (`selectedMaterial`); writes
- * reading the local itself aside. Undefined where one is unknown.
- */
+/** A shared value keeps its identity; otherwise only shader alternatives join. */
 function joinedWrites(
     values: readonly (Reached | undefined | typeof SELF_WRITE)[],
 ): Reached | undefined {
     const known = values.filter(
         (each): each is Reached | undefined => each !== SELF_WRITE,
     );
-    let joined: Reached | undefined = known[0];
-    for (const each of known.slice(1))
-        joined = joined === each ? joined : selectedMaterial(joined, each);
-    return known.every((each) => each !== undefined) ? joined : undefined;
+    return known.every((each) => each === known[0])
+        ? known[0]
+        : selectedMaterial(known);
 }
 
 /**
@@ -3715,24 +3711,35 @@ function mappedElementOf(
     return last && runtimeValue(state, last.returned);
 }
 
-/**
- * What the reach knows of a value out of run order: what run order
- * bound to a local never reassigned, else what the engine operation it
- * was declared with reached (`constructAt`), or what a program
- * function running engine operations returns (`runtimeReturn`).
- */
-/** Expressions currently being resolved by `runtimeValue`, preventing cycles through recursive functions/callbacks. */
+/** Guard recursive calls and callbacks while following out-of-order values. */
 const activeRuntimeValues = new Set<IrExpression>();
 
+/**
+ * A case split can create a long tree of conditional material choices.
+ * Collect its leaves in evaluation order and sort their variants once.
+ * Other reads (locals, calls, etc.) still resolve their own value.
+ */
 function runtimeValue(
     state: ReachState,
     value: IrExpression | undefined,
+    choices?: (Reached | undefined)[],
 ): Reached | undefined {
     const read = value && unview(value);
-    if (!read || activeRuntimeValues.has(read)) return undefined;
+    if (!read || activeRuntimeValues.has(read)) {
+        choices?.push(undefined);
+        return undefined;
+    }
     activeRuntimeValues.add(read);
     try {
-        return runtimeValueInner(state, read);
+        if (read.kind === "conditional") {
+            const leaves = choices ?? [];
+            runtimeValue(state, read.then, leaves);
+            runtimeValue(state, read.otherwise, leaves);
+            return choices ? undefined : selectedMaterial(leaves);
+        }
+        const reached = runtimeValueInner(state, read);
+        choices?.push(reached);
+        return reached;
     } finally {
         activeRuntimeValues.delete(read);
     }
@@ -3794,11 +3801,6 @@ function runtimeValueInner(
             walkFilledElementOf(state, read.object) ??
             mappedElementOf(state, read.object)
         );
-    if (read.kind === "conditional")
-        return selectedMaterial(
-            runtimeValue(state, read.then),
-            runtimeValue(state, read.otherwise),
-        );
     // `list ?? []`: the list's elements, or none.
     if (read.kind === "logical" && read.operator === "??") {
         const fallback = unview(read.right);
@@ -3836,9 +3838,7 @@ function runtimeValueInner(
             returnOf(callbackFunction(argument, state.program)),
         );
         if (each && each.length > 0 && each.every((value) => value))
-            return each.reduce((joined, value) =>
-                joined === value ? joined : selectedMaterial(joined, value),
-            );
+            return joinedWrites(each);
     }
     const name = engineCallName(read);
     // The program's one engine, which run order created: the engine a

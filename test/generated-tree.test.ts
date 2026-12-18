@@ -1,11 +1,13 @@
 import assert from "node:assert/strict";
 import {
     existsSync,
+    linkSync,
     mkdirSync,
     mkdtempSync,
     readFileSync,
     rmSync,
     statSync,
+    symlinkSync,
     utimesSync,
     writeFileSync,
 } from "node:fs";
@@ -44,6 +46,74 @@ test("rewrites a generated file only when its bytes change", (t) => {
     tree.write("upstream/src/engine.cpp", "void engine() { }\n");
     assert.notEqual(statSync(path).mtimeMs, aged);
     assert.equal(readFileSync(path, "utf8"), "void engine() { }\n");
+});
+
+test("asset refresh keeps matching byte views, rejects conflicts and prunes stale sidecars", (t) => {
+    const { root, tree } = scratchTree();
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+    const path = resolve(root, "assets/model");
+    tree.write("assets/model", new Uint8Array([1, 2]));
+    tree.write("assets/shaders/shader-compiler.json", "obsolete");
+    tree.write("assets/model.sh", "old harmonics");
+    const aged = ageFile(path);
+    const next = new GeneratedTree(root);
+    next.prepareAssets(["model"]);
+    assert.equal(
+        next.write("assets/model", new Uint8Array([0, 1, 2, 3]).subarray(1, 3)),
+        false,
+    );
+    assert.equal(next.write("assets/model", new Uint8Array([1, 2])), false);
+    assert.throws(
+        () => next.write("assets/model", new Uint8Array([1, 3])),
+        /Conflicting generated asset/,
+    );
+    next.prune("assets");
+    assert.equal(statSync(path).mtimeMs, aged);
+    assert.equal(existsSync(path + ".sh"), false);
+    assert.equal(existsSync(resolve(root, "assets/shaders")), false);
+});
+
+test("asset refresh handles paths changing between files and directories", (t) => {
+    const { root, tree } = scratchTree();
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+    tree.write("assets/a", "file");
+    tree.write("assets/b/child", "child");
+    const next = new GeneratedTree(root);
+    next.prepareAssets(["a/child", "b"]);
+    next.write("assets/a/child", "new child");
+    next.write("assets/b", "new file");
+    next.prune("assets");
+    assert.equal(
+        readFileSync(join(root, "assets/a/child"), "utf8"),
+        "new child",
+    );
+    assert.equal(readFileSync(join(root, "assets/b"), "utf8"), "new file");
+});
+
+test("asset reuse refuses escapes, junctions and hard links", (t) => {
+    const { root, tree } = scratchTree();
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+    const other = join(root, "other");
+    const assets = join(root, "assets");
+    mkdirSync(other);
+    writeFileSync(join(other, "payload"), "untouched");
+    assert.throws(() => tree.prepareAssets(["../other/payload"]), /escapes/);
+    const link = (path: string) =>
+        symlinkSync(
+            other,
+            path,
+            process.platform === "win32" ? "junction" : "dir",
+        );
+    link(assets);
+    assert.throws(() => tree.prepareAssets(["payload"]), /linked/);
+    rmSync(assets, { recursive: true });
+    mkdirSync(assets);
+    link(join(assets, "nested"));
+    assert.throws(() => tree.prepareAssets(["nested/payload"]), /linked/);
+    rmSync(join(assets, "nested"), { recursive: true });
+    linkSync(join(other, "payload"), join(assets, "payload"));
+    assert.throws(() => tree.prepareAssets(["payload"]), /linked/);
+    assert.equal(readFileSync(join(other, "payload"), "utf8"), "untouched");
 });
 
 test("treats a truncated or unreadable file as a rewrite", (t) => {

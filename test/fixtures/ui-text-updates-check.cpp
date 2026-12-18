@@ -139,19 +139,27 @@ int main() {
         assert(raw(flex)->GetChild(0) == flex_wrapper && raw(grid)->GetChild(0) == grid_wrapper);
         assert(plain_text->GetText() == "A much longer plain label");
         assert(raw(plain)->GetBox().GetSize().x > initial_width * 2);
-        assert(raw(outlined)->QuerySelector("bbl-outline"));
+        const auto& ring = runtime.projected_elements.at(outlined.value).outline_ring;
+        assert(ring && ring->element && ring->element->GetParentNode() == raw(outlined));
         static_cast<void>(record_ui_rml_frame(runtime, 640, 480));
         ui_set_style_property(engine, plain, "font-family", "system-ui");
         ui_set_style_property(engine, plain, "font-weight", "600");
         update();
         const auto single_face = text(plain)->GetFontFaceHandle();
         const auto single_width = raw(plain)->GetBox().GetSize().x;
+        ui_set_style_property(engine, plain, "font-family", "system-ui, system-ui");
+        update();
+        assert(text(plain)->GetFontFaceHandle() == single_face);
         ui_set_style_property(engine, parent, "font-family", "monospace");
         ui_set_attribute(engine, plain, "style",
                          "display:inline-block;font-weight:600;"
                          "font-family:system-ui,-apple-system,'Segoe UI',Roboto,sans-serif;");
         update();
-        assert(text(plain)->GetFontFaceHandle() == single_face);
+        // A distinct fallback list may need its own handle, but must keep the
+        // primary face (and its metrics) despite the inherited family change.
+        const auto list_face = text(plain)->GetFontFaceHandle();
+        auto* fonts = Rml::GetFontEngineInterface();
+        assert(&fonts->GetFontMetrics(list_face) == &fonts->GetFontMetrics(single_face));
         assert(raw(plain)->GetBox().GetSize().x == single_width);
 
         // An inherited font change in the same batch must still project style.
@@ -188,6 +196,140 @@ int main() {
         update();
         assert(raw(plain)->GetChild(0)->GetTagName() == "span");
         static_cast<void>(record_ui_rml_frame(runtime, 640, 480));
+    }
+    {
+        Engine engine;
+        const auto label = ui_create_element(engine, "div");
+        ui_set_attribute(
+            engine, label, "style",
+            "position:absolute;left:40px;top:40px;display:flex;pointer-events:auto;font:20px Arial;");
+        const auto text = ui_create_text_node(engine, "Sample");
+        ui_append_child(engine, label, text);
+        ui_append_to_root(engine, label);
+        UiRmlRuntime runtime(engine, window, 640, 480);
+        const auto check = [&] {
+            update_ui_rml_runtime(runtime, 640, 480);
+            auto* box = runtime.projected_elements.at(text.value).element;
+            const auto size = box->GetBox().GetSize();
+            const auto point = box->GetAbsoluteOffset(Rml::BoxArea::Content) + size * 0.5f;
+            assert(size.x > 0 && size.y > 0);
+            auto* hit = runtime.context->GetElementAtPoint(point);
+            assert(runtime.event_path(hit).front() == DomEventTarget::node(label.value));
+        };
+        check();
+        const auto sibling = ui_create_element(engine, "div");
+        ui_append_to_root(engine, sibling);
+        check();
+        ui_set_style_property(engine, label, "display", "grid");
+        ui_set_text(engine, text, "Second");
+        check();
+        ui_set_style_property(engine, label, "display", "flex");
+        check();
+    }
+    {
+        Engine engine;
+        const auto sheet = ui_create_element(engine, "style");
+        ui_add_class_style(engine, sheet, "row", "display:flex;align-items:center;gap:4px;");
+        ui_add_class_style(engine, sheet, "grid", "display:grid;grid-template-columns:1fr;");
+        ui_append_to_root(engine, sheet);
+        // A specialized instancer must still wrap text during the initial projection.
+        const auto summary = ui_create_element(engine, "summary");
+        ui_set_attribute(engine, summary, "class", "row");
+        const auto caption = ui_create_text_node(engine, "caption");
+        ui_append_child(engine, summary, caption);
+        ui_append_to_root(engine, summary);
+        UiRmlRuntime runtime(engine, window, 640, 480);
+        assert(runtime.projected_elements.at(caption.value).text_wrapped);
+        for (const char* tag : {"span", "button"}) {
+            const auto group = ui_create_element(engine, tag);
+            ui_set_attribute(engine, group, "class", "row");
+            const auto label = ui_create_text_node(engine, "abc");
+            const auto image = ui_create_element(engine, "i");
+            ui_set_attribute(engine, image, "style", "width:6px;height:7px;");
+            ui_append_child(engine, group, image);
+            ui_append_child(engine, group, label);
+            // A host can start empty and acquire text after projection.
+            const auto late = ui_create_element(engine, tag);
+            ui_append_to_root(engine, late);
+            update_ui_rml_runtime(runtime, 640, 480);
+            ui_append_to_root(engine, group);
+            ui_set_text(engine, late, "new");
+            ui_set_attribute(engine, late, "class", "row");
+            const auto leaf = ui_create_element(engine, tag);
+            ui_set_attribute(engine, leaf, "class", "grid");
+            ui_set_text(engine, leaf, "xyz");
+            ui_append_to_root(engine, leaf);
+            // The first style pass must create anonymous items before measuring the row.
+            runtime.sync_tree();
+            runtime.context->Update();
+            const auto& text = runtime.projected_elements.at(label.value);
+            assert(runtime.projected_elements.at(late.value).text_wrapped);
+            assert(text.text_wrapped);
+            assert(text.element->GetBox().GetSize().x > 0);
+            assert(runtime.projected_elements.at(leaf.value).text_wrapped);
+            const auto check = [&](const char* cls, bool wrap) {
+                ui_set_attribute(engine, group, "class", cls);
+                ui_set_attribute(engine, leaf, "class", cls);
+                update_ui_rml_runtime(runtime, 640, 480);
+                assert(text.text_wrapped == wrap);
+                assert(runtime.projected_elements.at(leaf.value).text_wrapped == wrap);
+                assert(runtime.projected_elements.at(group.value).element->GetChild(0) ==
+                       runtime.projected_elements.at(image.value).element);
+            };
+            check("", false);
+            check("row", true);
+            check("grid", true);
+            ui_remove(engine, leaf);
+            ui_remove(engine, group);
+            ui_remove(engine, late);
+            update_ui_rml_runtime(runtime, 640, 480);
+            ui_set_attribute(engine, group, "class", "");
+            ui_set_text(engine, label, "again");
+            ui_append_to_root(engine, group);
+            update_ui_rml_runtime(runtime, 640, 480);
+            assert(!runtime.projected_elements.at(label.value).text_wrapped);
+            ui_set_attribute(engine, group, "class", "row");
+            runtime.sync_tree();
+            runtime.context->Update();
+            assert(runtime.projected_elements.at(label.value).text_wrapped);
+        }
+    }
+    {
+        Engine engine;
+        const auto parent = ui_create_element(engine, "div");
+        ui_set_attribute(engine, parent, "style", "font-effect:shadow(0px 2px black);");
+        ui_append_to_root(engine, parent);
+        const auto child = [&](const char* tag, UiElementHandle owner) {
+            const auto handle = ui_create_element(engine, tag);
+            ui_append_child(engine, owner, handle);
+            return handle;
+        };
+        const auto label = child("label", parent);
+        const auto button = child("button", parent);
+        const auto caption = child("span", button);
+        ui_set_text(engine, caption, "Apply");
+        const auto input = child("input", parent);
+        const auto select = child("select", parent);
+        const auto area = child("textarea", parent);
+        UiRmlRuntime runtime(engine, window, 640, 480);
+        const auto shadow = [&](UiElementHandle handle) {
+            return runtime.projected_elements.at(handle.value)
+                .element->GetComputedValues()
+                .has_font_effect();
+        };
+        update_ui_rml_runtime(runtime, 640, 480);
+        assert(shadow(parent) && shadow(label));
+        assert(!shadow(button) && !shadow(caption) && !shadow(input) && !shadow(select) &&
+               !shadow(area));
+        for (const auto* value :
+             {"inherit", "initial", "unset", "revert", "shadow(1px 0px red)", "none"}) {
+            ui_set_style_property(engine, button, "font-effect", value);
+            update_ui_rml_runtime(runtime, 640, 480);
+            const auto keyword = std::string_view(value);
+            const bool expected =
+                keyword == "inherit" || keyword == "unset" || keyword.starts_with("shadow(");
+            assert(shadow(button) == expected && shadow(caption) == expected);
+        }
     }
     check_hidden_hud(window);
     SDL_DestroyWindow(window);

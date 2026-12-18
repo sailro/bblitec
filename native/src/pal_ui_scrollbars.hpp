@@ -8,6 +8,22 @@
 
 namespace bbl::pal {
 
+/** Only RmlUi's own axis or one of its track, thumb and button children.
+ * A similarly named document element is still ordinary content. */
+inline bool ui_scrollbar_hit(Rml::Element* hit) {
+    for (int depth = 0; hit && depth < 2; ++depth) {
+        auto* parent = hit->GetParentNode();
+        if (!parent)
+            break;
+        auto* scroll = parent->GetElementScroll();
+        if (scroll->GetScrollbar(Rml::ElementScroll::VERTICAL) == hit ||
+            scroll->GetScrollbar(Rml::ElementScroll::HORIZONTAL) == hit)
+            return true;
+        hit = parent;
+    }
+    return false;
+}
+
 struct UiScrollbarProperties {
     Rml::PropertyId width, thumb, track;
 };

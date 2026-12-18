@@ -1,10 +1,8 @@
 // Generation-time evaluation for deterministic Canvas2D data-URL helpers.
 //
 // Demos commonly build a small procedural texture in a local function and
-// pass its returned data URL straight to loadTexture2D. Native has no DOM or
-// Canvas2D surface; executing that closed helper in the pinned capture browser
-// preserves the browser's actual rasterization while leaving the source graph
-// byte-identical.
+// pass its returned data URL straight to loadTexture2D. Executing that closed
+// helper in the capture browser preserves the browser's rasterization.
 //
 // The compiler walk is synchronous, so the Chromium run crosses a
 // `spawnSync` subprocess boundary — the same shape as
@@ -17,7 +15,11 @@
 import ts from "typescript";
 import { someAnalysisNode } from "./analysis-walk.js";
 
-import { cachedBakeSync, moduleIdentity } from "../bake-cache.js";
+import {
+    bakeReplayEnabled,
+    cachedBakeSync,
+    moduleIdentity,
+} from "../bake-cache.js";
 import { canvasBakeBrowserArgs } from "../browser-harness.js";
 import { tryResolveFunctionDeclaration } from "./user-functions.js";
 import { evaluateInSharedPage } from "./generation-child.js";
@@ -29,7 +31,7 @@ import { holdsOnly } from "./type-facts.js";
 // Same-process fast path in front of the durable bake cache: a scene
 // that calls the same helper twice pays neither a subprocess nor a
 // cache-file read the second time.
-const cache = new Map<string, string>();
+const cache = new WeakMap<ts.FunctionDeclaration, Map<string, string>>();
 
 /**
  * Fold one argument to the literal a generation-time call can carry.
@@ -116,8 +118,14 @@ export function browserGeneratedString(
         argumentTexts.push(JSON.stringify(folded));
     }
     const argumentsText = argumentTexts.join(", ");
-    const key = `${source.fileName}\0${functionName}\0${argumentsText}`;
-    const cached = cache.get(key);
+    // A replacement file can declare the same name at the same path.
+    let results: Map<string, string> | undefined;
+    if (bakeReplayEnabled()) {
+        results = cache.get(declaration);
+        if (!results)
+            cache.set(declaration, (results = new Map<string, string>()));
+    }
+    const cached = results?.get(argumentsText);
     if (cached !== undefined) return cached;
 
     // The module runs in the page with its imports removed. The pin's
@@ -150,7 +158,7 @@ export function browserGeneratedString(
         argumentsText,
         runCanvasHelperInChromium,
     );
-    cache.set(key, value);
+    results?.set(argumentsText, value);
     return value;
 }
 

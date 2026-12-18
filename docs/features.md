@@ -17,7 +17,7 @@ Throws retain `Error` identity and string values through catches, rethrows, and 
 | Data | Records, tagged/structural unions (key absent in one member and optional in another is absent in its empty slot, own once written `undefined`), arrays, tuples, dictionaries (fresh one read as key-union record spreads its entries; key-union record stored as struct of its keys becomes that struct), `Map`/`Set`, JSON documents (`Readonly` record alias stored as wrapped record), record accessors, `{}` identity tokens, phantom brands | Record conversions no single layout can hold; key absent in one union member while another may hold `null` or requires it and may hold `undefined`; mutation through erased native views; identity comparison of unnamed literals |
 | Async | Promises, async functions, `all`/`allSettled`/`race` over tuples and sync iterables | `Promise.any`, custom thenables, async iterables in combinators, runtime-sized resource construction |
 | Generators | Sync generators and generator methods, `for...of`, `yield*` over generators, iterators, and arrays | Async generators, `for await`, `next(value)`, `throw`, return payloads, `yield` in `finally` |
-| Workers | Module workers (`new Worker(new URL(path, import.meta.url), { type: "module" })`), each its own realm; `postMessage` structured clones both ways, `message` listeners, `transferControlToOffscreen` | Classic scripts, `structuredClone`, `MessageChannel`/`MessagePort` |
+| Workers | Module workers (`new Worker(new URL(path, import.meta.url), { type: "module" })`), each its own realm; `postMessage`, `message` listeners, `MessageChannel`/`MessagePort`, `transferControlToOffscreen` | Classic scripts, shared memory (`crossOriginIsolated` is false; `SharedArrayBuffer` is absent) |
 
 Rules:
 
@@ -41,13 +41,13 @@ Rules:
 | RegExp | Literals and `RegExp` construction, `test`, `exec`, `replace` with callbacks, captured `split` |
 | Intl | `Intl.NumberFormat(locale)` `format` |
 | Encoding | UTF-8 `TextDecoder` `decode` |
-| Objects | `keys`, `values`, `entries`, `assign`, `fromEntries`, `hasOwn`, `is`, `freeze`/`isFrozen`, spread, rest, `delete`, `in`, `for...in`; `Object.defineProperty(globalThis, ...)` |
+| Objects | `keys`, `values`, `entries`, `assign`, `fromEntries`, `hasOwn`, `is`, `freeze`/`isFrozen`, spread, rest, `delete`, `in`, `for...in`; `defineProperty`/`defineProperties` on ordinary objects, typed arrays and named array properties; `Object.defineProperty(globalThis, ...)` |
 | JSON | `parse` (no reviver), `stringify` (`toJSON`) |
 | Date | `Date.now`, `Date.UTC`, time-value construction, UTC getters/setters, `setTime`, `toISOString`, `valueOf` |
 | Functions | `call`, `apply`, `bind` |
 | Errors | `Error`, `TypeError`, `RangeError`, `AggregateError`, `DOMException`, `Error` subclasses |
 | URL | `URL`, `URLSearchParams` (`get`/`has`/`set`/`delete`/`toString`), `URL.createObjectURL`/`revokeObjectURL`, `AbortController`, `AbortSignal.throwIfAborted` |
-| Binary | `ArrayBuffer` (`slice`, `isView`), `DataView` getters, 8/16/32-bit integer/float/clamped typed arrays (`from`, `of`, `copyWithin`, `fill`, `includes`, `indexOf`, `join`, `set`, `slice`, `subarray`) |
+| Binary | `structuredClone` and message copies preserve cycles, aliases and view ranges; transferring an `ArrayBuffer` detaches the sender and its views. `ArrayBuffer` (`slice`, `isView`, `detached`), `DataView` getters, 8/16/32-bit integer/float/clamped typed arrays (`from`, `of`, `copyWithin`, `fill`, `includes`, `indexOf`, `join`, `set`, `slice`, `subarray`) |
 
 - Indexed `??` reads on numeric typed arrays and numeric views preserve missing-slot presence and lazy fallbacks.
 - Typed-array iteration retains its buffer owner and reads live elements on visit.
@@ -171,9 +171,9 @@ Backends: [backends](backends.md#backend-comparison). Build commands: [Android](
 - **Sprites & billboards**: Sprite2D, billboards, atlases, Y-sort. Mixed transparent draws tied in depth/order or without a camera refuse. Capacities ≤ 4,294,967,295; 32-bit buffer sizes. `addBillboardSystemToScene`, `addDepthHostedSpriteLayerToScene`, and `addTextRenderableToScene` add once per scene (draw after next scene build); removal, snapshots, and subscriptions unsupported.
 - **Picking**:
   - `createPickingRay` needs no GPU picker; detailed picks skip thin instances, billboards, and splats.
-  - `pickAsync`: per-mesh filter predicate; `ignore` skips a mesh or its thin instances.
-  - `discard` rules: key, WGSL, and storage layout fold at generation (literals, constants, conditionals, or model run with opaque engine values) into pinned pick shaders; per-mesh/pick storage `data` (`null` draws unruled); mismatched rule for a key refuses. `worldAdjustWgsl`, `vertexData`, or vertex-visible storage selects the advanced pipeline; `vertexData: "uv2"` and rules on deforming/VAT meshes refuse.
-  - VAT meshes pick through their baked pose; detailed VAT picks refuse. Results expose `thinInstanceIndex`, `faceId`, `distance`, and `pickedMesh` (runtime-checked against the entry engine when stored/awaited).
+  - `pickAsync`: per-mesh filter predicate; `ignore` skips a mesh, a `thinInstanceIndex`, or a `thinInstanceRange` with `start` and `count`.
+  - `discard` rules: key, WGSL, and storage layout fold at generation (literals, constants, conditionals, or model run with opaque engine values) into pinned pick shaders; writes through aliases to projected metadata and conflicting rules for one key refuse. `disabled` and per-mesh/pick storage `data` stay live (`null` draws unruled). Identical read-only storage bytes share a GPU buffer within one pick. `worldAdjustWgsl`, `vertexData`, or vertex-visible storage selects the advanced pipeline; `vertexData: "uv2"` and rules on skeleton/morph projections refuse.
+  - Regular and thin VAT meshes pick through their baked pose, including detailed picks and live discard rules. Results expose `thinInstanceIndex`, `faceId`, `distance`, and `pickedMesh` (runtime-checked against the entry engine when stored/awaited).
 - **Flow graphs (`KHR_interactivity`)**: `SceneReadyEvent`, `OnSelect`, `Sequence`, `Get`/`SetVariable`, `Get`/`SetProperty`, arithmetic, `Abs`, `Floor`, `LessThan`, `Clamp`, `Combine`/`ExtractVector2`; others refuse.
 - **Gizmos**: display, bounding boxes, rotation editing; no bounding-box or scale drags.
 
@@ -188,8 +188,9 @@ Heightfields require square ground grids. Contract: [physics](fidelity.md#physic
 
 - LabSound/SDL3 via the Lite audio engine (`createAudioEngineAsync`, `unlockAudioEngineAsync`, `disposeAudioEngine`).
 - `audioContext`: buffer source, gain, oscillator, biquad filter, panner, stereo panner nodes; buffers (`createBuffer`, `getChannelData`), `decodeAudioData`, `connect`/`disconnect`, `AudioParam` scheduling (`setValueAtTime`, linear/exponential ramps, `cancelScheduledValues`), `start`/`stop`.
+- `MediaStream`: canvas capture, audio graph sources and destinations, Lite engine taps, track lists, lookup, cloning, enable and stop. No recording encoder: `MediaRecorder.isTypeSupported` returns false and construction throws `NotSupportedError`.
 - `createSoundSourceAsync`/`disposeSoundSource` route program-built nodes to master output.
-- Limits & refusals: `PannerNode` is equal-power (`"HRTF"` refuses: no HRTF data packaged); buffer sources loop whole buffers only (`loopStart`/`loopEnd` or loop with duration throws at `start`); `new AudioContext()`, media elements, and media streams refuse. `<video>`: [UI](ui.md#dom-and-events), [fidelity](fidelity.md#semantic-contract).
+- Limits & refusals: `PannerNode` is equal-power (`"HRTF"` refuses: no HRTF data packaged); buffer sources loop whole buffers only (`loopStart`/`loopEnd` or loop with duration throws at `start`); media elements outside the supported video path refuse. `<video>`: [UI](ui.md#dom-and-events), [fidelity](fidelity.md#semantic-contract).
 
 ## Shadows and navigation
 

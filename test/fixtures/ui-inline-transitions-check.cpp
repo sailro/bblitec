@@ -114,6 +114,12 @@ int main() try {
         ui_add_class_style(engine, sheet, "late", "transition:opacity 1000ms linear;");
         const auto brief = make("", "slow brief");
         const auto reset = make("", "slow brief late");
+        ui_set_style_keyframes(engine, sheet, "@keyframes appear{from{opacity:0}to{opacity:1}}");
+        ui_add_class_style(engine, sheet, "appear",
+                           "animation:appear 100ms linear backwards;animation-delay:var(--lag);");
+        ui_add_class_style(engine, sheet, "raised", "top:8px;");
+        const auto tile = make("position:absolute;width:20px;height:20px;", "appear");
+        ui_set_style_property(engine, tile, "--lag", "50ms");
 
         pal::UiRmlRuntime runtime(engine, window, 640, 480);
         const auto raw = [&](auto h) { return runtime.projected_elements.at(h.value).element; };
@@ -135,10 +141,29 @@ int main() try {
         at(1050);
         check(close_to(left(knob), 50, "knob midpoint"), "the inline transition is linear");
         at(1100);
+        check(close_to(raw(tile)->GetComputedValues().group_opacity() * 100, 50, "tile midpoint"),
+              "the variable delay offsets the animation");
         at(1200);
         check(close_to(left(knob), 100, "knob end"), "the transition ends at the declaration");
         check(knob_ends.ended == 1, "transitionend fires once");
+        // A new selector match (e.g. hover) must not replay a staggered entrance.
+        check(raw(tile)->GetComputedValues().group_opacity() == 1, "the tile has appeared");
+        ui_toggle_class(engine, tile, "raised", true);
+        at(1210);
+        check(raw(tile)->GetComputedValues().group_opacity() == 1,
+              "an unchanged variable delay must not replay the entrance");
+        ui_toggle_class(engine, tile, "raised", false);
+        at(1220);
+        check(raw(tile)->GetComputedValues().group_opacity() == 1,
+              "the tile stays visible on exit");
+        ui_toggle_class(engine, tile, "appear", false);
+        at(1230);
+        ui_set_style_property(engine, tile, "--lag", "20ms");
+        ui_toggle_class(engine, tile, "appear", true);
+        at(1230);
         at(1300);
+        check(close_to(raw(tile)->GetComputedValues().group_opacity() * 100, 50, "tile reopened"),
+              "reapplying the animation uses its new delay");
         check(close_to(left(knob), 100, "knob kept") && knob_ends.ended == 1,
               "the declaration holds after the transition");
 
@@ -406,6 +431,114 @@ int main() try {
         check(card_rect.left > 0.f && card_rect.top > 0.f && card_rect.width > 100.f,
               "help card client rect is centered on screen");
         check(frame_after.draws.size() > draws_before, "help card emits draws when is-on is added");
+    }
+    {
+        Engine engine;
+        const auto sheet = ui_create_element(engine, "style");
+        ui_set_style_keyframes(
+            engine, sheet,
+            "@keyframes grow{from{bbl-transform:scale(.25)}to{bbl-transform:scale(1)}}");
+        ui_add_class_style(engine, sheet, "entering",
+                           "animation:grow 120ms cubic-bezier(.2,.9,.3,1.5);");
+        ui_append_to_root(engine, sheet);
+        const auto panel = ui_create_element(engine, "div");
+        ui_set_attribute(
+            engine, panel, "style",
+            "position:absolute;left:100px;top:50px;width:100px;height:60px;background-color:red;");
+        ui_append_to_root(engine, panel);
+        const auto child = ui_create_element(engine, "div");
+        ui_set_attribute(engine, child, "style", "width:40px;height:20px;");
+        ui_append_child(engine, panel, child);
+        ui_get_client_rect(engine, child);
+        fixture_time = 5000;
+        pal::UiRmlRuntime runtime(engine, window, 640, 480);
+        ui_set_class(engine, panel, "entering", true);
+        const auto paint = [&](double time) -> const pal::UiRenderFrame& {
+            fixture_time = time;
+            pal::update_ui_rml_runtime(runtime, 640, 480);
+            return pal::record_ui_rml_frame(runtime, 640, 480);
+        };
+        paint(5000);
+        const auto& middle = paint(5060);
+        auto* raw = runtime.projected_elements.at(panel.value).element;
+        check(raw->HasActiveAnimations(), "the transform animation is active");
+        check(covered(middle, 96, 80), "the keyframe scale overshoots");
+        check(ui_get_client_rect(engine, child).bounding_width > 44,
+              "a descendant tracks the animated scale");
+        const auto& settled = paint(5140);
+        check(!covered(settled, 96, 80) && covered(settled, 100, 80),
+              "the last animation frame restores the authored transform without another event");
+        check(ui_get_client_rect(engine, child).bounding_width == 40,
+              "a descendant returns to its untransformed width");
+
+        ui_set_class(engine, panel, "entering", false);
+        ui_set_style_property(engine, panel, "scale", ".5");
+        paint(5200);
+        ui_set_class(engine, panel, "entering", true);
+        paint(5210);
+        paint(5270);
+        check(ui_get_client_rect(engine, child).bounding_width > 22,
+              "an individual scale composes with the keyframe");
+        paint(5350);
+        check(ui_get_client_rect(engine, child).bounding_width == 20,
+              "only the individual scale remains when the animation ends");
+
+        ui_add_style_rule(
+            engine, sheet,
+            {.selector = UiStyleSelectorKind::Sequence,
+             .primary = ".selected + .group .item",
+             .style = "--bbl-outline:1px solid red;",
+             .sequence = {
+                 {UiSelectorRelation::Self, {{UiSelectorTestKind::Class, "selected", ""}}},
+                 {UiSelectorRelation::Next, {{UiSelectorTestKind::Class, "group", ""}}},
+                 {UiSelectorRelation::Descendant, {{UiSelectorTestKind::Class, "item", ""}}},
+             }});
+        const auto trigger = ui_create_element(engine, "div");
+        const auto group = ui_create_element(engine, "div");
+        const auto item = ui_create_element(engine, "div");
+        ui_set_attribute(engine, group, "class", "group");
+        ui_set_attribute(engine, item, "class", "item");
+        ui_append_child(engine, group, item);
+        ui_append_child(engine, panel, trigger);
+        ui_append_child(engine, panel, group);
+        paint(5400);
+        const auto origin = [&](auto h) { return runtime.projected_elements.at(h.value).element; };
+        const auto outlined = [&] {
+            return !runtime.projected_elements.at(item.value).outline.empty();
+        };
+        const auto item_ring = [&] {
+            const auto& ring = runtime.projected_elements.at(item.value).outline_ring;
+            return ring ? ring->element.get() : nullptr;
+        };
+        check(!outlined(), "the sibling selector starts inactive");
+        ui_set_class(engine, trigger, "selected", true);
+        paint(5410);
+        check(outlined(), "a sibling selector reaches nested descendants");
+        check(item_ring(), "the item has its own ring");
+        const auto resolved = runtime.sync_resolved_count;
+        ui_set_class(engine, trigger, "selected", false);
+        paint(5420);
+        check(!outlined(), "removing the class clears the sibling's nested style");
+        check(!item_ring(), "removing the class removes the painted ring");
+        check(origin(item)->GetComputedValues().position() == Rml::Style::Position::Static,
+              "position after removal");
+        check(resolved <= 4 && runtime.sync_resolved_count <= 4,
+              "following subtrees resolve only once per selector change");
+        ui_set_class(engine, trigger, "selected", true);
+        paint(5460);
+        ui_set_attribute(engine, group, "style", "--bbl-outline:2px solid red;");
+        paint(5470);
+        auto* child_ring = item_ring();
+        check(child_ring && child_ring->GetComputedValues().border_top_width() == 1,
+              "an ancestor does not overwrite the nested ring");
+        check(origin(group)->GetNumChildren() == 2, "each origin owns one outline");
+        ui_set_style_property(engine, group, "position", "absolute");
+        ui_set_attribute(engine, group, "style", "position:absolute;--bbl-outline:0 solid red;");
+        paint(5480);
+        check(origin(group)->GetComputedValues().position() == Rml::Style::Position::Absolute,
+              "outline removal preserves the new authored position");
+        check(origin(group)->GetNumChildren() == 1 && item_ring() == child_ring,
+              "zero width removes just the parent ring");
     }
     SDL_DestroyWindow(window);
     SDL_Quit();

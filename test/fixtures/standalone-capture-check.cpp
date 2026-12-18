@@ -191,8 +191,12 @@ extern "C" void SDLCALL SDL_UploadToGPUTexture(SDL_GPUCopyPass*,
                                                const SDL_GPUTextureRegion* destination,
                                                bool cycle) {
     assert(!cycle && !source->transfer_buffer->mapped && !source->transfer_buffer->released);
-    texture_writes.push_back({*destination, source->pixels_per_row, source->rows_per_layer,
-                              source->transfer_buffer->bytes});
+    const auto& bytes = source->transfer_buffer->bytes;
+    assert(source->offset % 512 == 0 && source->offset < bytes.size());
+    texture_writes.push_back({*destination,
+                              source->pixels_per_row,
+                              source->rows_per_layer,
+                              {bytes.begin() + source->offset, bytes.end()}});
 }
 extern "C" WGPUTexture wgpuDeviceCreateTexture(WGPUDevice,
                                                const WGPUTextureDescriptor* descriptor) {
@@ -611,6 +615,25 @@ void check_batched_creation() {
     batch.submit();
     assert(submissions == 1 && copied_regions == 2);
     assert(first->bytes == values && second->bytes == values);
+
+    // A UI frame records geometry and multiple newly visible images into its own command.
+    SDL_GPUCommandBuffer frame;
+    SDL_GPUTexture tile, icon;
+    const auto previous = transfers.size();
+    const std::vector<std::uint8_t> color{7, 6, 5, 4};
+    batch.update(first.get(), color.data(), color.size());
+    batch.upload_texture_region(&tile, 0, 0, 1, 1, values);
+    batch.upload_texture_region(&icon, 0, 0, 1, 1, color);
+    texture_writes.clear();
+    batch.record(&frame);
+    assert(submissions == 1 && transfers.size() == previous + 1 && !batch.pending_bytes());
+    assert(first->bytes == color && texture_writes.size() == 2);
+    assert(texture_writes[0].destination.texture == &tile &&
+           std::equal(values.begin(), values.end(), texture_writes[0].bytes.begin()));
+    assert(texture_writes[1].destination.texture == &icon && texture_writes[1].bytes == color);
+    batch.submit();
+    assert(submissions == 1);
+
     bool rejected = false;
     try {
         static_cast<void>(batch.upload(SDL_GPU_BUFFERUSAGE_VERTEX, nullptr, values.size()));

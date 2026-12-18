@@ -119,10 +119,10 @@ test("a dist consumer starting after the writer gate cannot enter", (t) => {
             "--input-type=module",
             "-e",
             `import { holdDistLock } from ${JSON.stringify(lockModule)};
-             holdDistLock("late reader");`,
+             holdDistLock("late reader", ${JSON.stringify(directory)});`,
         ],
         {
-            cwd: directory,
+            cwd: join(directory, "dist"),
             env: { ...process.env, BBLITE_DIST_LOCK_HELD: "0" },
             encoding: "utf8",
         },

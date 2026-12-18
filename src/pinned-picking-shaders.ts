@@ -338,19 +338,39 @@ interface AdvancedVariantExports {
     ): string;
 }
 
+/** `createPipeline` passes the projection and active rule independently. */
+function advancedPickingModule(
+    advanced: AdvancedVariantExports,
+    thin: boolean,
+    detailed: boolean,
+    projection: PickingVertexProjectionShader | undefined,
+    rule?: PickDiscardRuleManifest,
+    vertexDataComponents = 0,
+): string {
+    return advanced.pickingShaderVariantSource(thin, {
+        discardWgsl: rule?.wgsl,
+        worldAdjustWgsl: rule?.worldAdjustWgsl,
+        storage: rule?.storage,
+        vertexDataComponents,
+        exposeVertexData: rule?.vertexData !== undefined,
+        detailed,
+        _vertexProjection: projection,
+    });
+}
+
 /** A reached arm of the pin's VAT pick projection, and its picking module. */
 export interface VatPickingShader {
     thin: boolean;
     instanceStorage: boolean;
+    projection: PickingVertexProjectionShader;
     module: string;
     detailedModule?: string;
 }
 
 /**
  * Execute the pin's VAT projection factory per reached arm and hand its
- * shader to the advanced builder, as `createPipeline` does for a basic
- * (non-detailed, rule-free) pick: a VAT candidate always takes the advanced
- * pipeline. Native vertices carry four joints, so every arm is the
+ * shader to the advanced builder for the defaults and any reached rules.
+ * The native VAT transport has four influences, so every arm is the
  * four-bone one, and its two skin attributes are the native vertex's
  * joint and weight quads. A thin candidate reads its clip params from the
  * published instance storage or, without one, the instance texture.
@@ -411,34 +431,14 @@ export async function composeVatPickingShaders(options: {
             throw new Error(
                 `The pinned VAT projection reads other skin attributes: ${skin}.`,
             );
+        const module = (detailed: boolean): string =>
+            advancedPickingModule(advanced, thin, detailed, projection.shader);
         result.push({
             thin,
             instanceStorage,
-            module: advanced.pickingShaderVariantSource(thin, {
-                discardWgsl: undefined,
-                worldAdjustWgsl: undefined,
-                storage: undefined,
-                vertexDataComponents: 0,
-                exposeVertexData: false,
-                detailed: false,
-                _vertexProjection: projection.shader,
-            }),
-            ...(options.detailed
-                ? {
-                      detailedModule: advanced.pickingShaderVariantSource(
-                          thin,
-                          {
-                              discardWgsl: undefined,
-                              worldAdjustWgsl: undefined,
-                              storage: undefined,
-                              vertexDataComponents: 0,
-                              exposeVertexData: false,
-                              detailed: true,
-                              _vertexProjection: projection.shader,
-                          },
-                      ),
-                  }
-                : {}),
+            projection: projection.shader,
+            module: module(false),
+            ...(options.detailed ? { detailedModule: module(true) } : {}),
         });
     }
     return result;
@@ -469,36 +469,22 @@ ${variants.map((variant, index) => `    {${variant.thin}, ${variant.instanceStor
 /** One composed `discard` rule and the module each pick pipeline it reaches draws. */
 export interface PickDiscardShader {
     rule: PickDiscardRuleManifest;
-    /** Whether the rule takes the advanced pipeline for every candidate. */
-    advanced: boolean;
-    /**
-     * The components of the rule's `vertexData` attribute and the location
-     * the vertex stage reads it at (`vertexDataLayout`), 0 without one.
-     */
     vertexDataComponents: number;
     vertexDataLocation: number;
-    /** The regular mesh module: `picking-pipeline.ts`'s, or the advanced one's. */
-    regular: string;
-    /** The advanced thin-instance module, where thin instances pick. */
-    thin?: string;
-    /** The detailed mesh module, where a pick is detailed. */
-    detailed?: string;
-    /** The advanced detailed thin-instance module, where thin instances pick in detailed mode. */
-    thinDetailed?: string;
-    /** The regular and detailed modules for a mesh without the `vertexData` attribute. */
-    regularBare?: string;
-    detailedBare?: string;
+    pipelines: PickDiscardPipeline[];
 }
 
-/** A composed rule's pick pipelines, in the order both PALs index them. */
-export const pickDiscardPipelines = [
-    "regular",
-    "thin",
-    "detailed",
-    "thinDetailed",
-    "regularBare",
-    "detailedBare",
-] as const;
+/** One deployed module and the exact candidate shape that selects it. */
+interface PickDiscardPipeline {
+    stem: string;
+    wgsl: string;
+    advanced: boolean;
+    thin: boolean;
+    detailed: boolean;
+    vertexData: boolean;
+    /** Index in pick_vat_variants, or -1 without a projection. */
+    vat: number;
+}
 
 interface AdvancedPipelineExports {
     vertexDataLayout(
@@ -511,19 +497,18 @@ interface AdvancedPipelineExports {
 }
 
 /**
- * Each rule's modules from the pin's own builders, called with the options
- * its pipelines pass. A rule with a world adjustment, vertex data or
- * vertex-visible storage takes the advanced pipeline for every candidate
- * (`needsAdvancedPipeline`): its regular and detailed modules are
- * `createPipeline`'s, with the attribute's components where the mesh has
- * it (`getPickingRegularPipeline`) and none where it does not. Any other
- * rule's are `getPickingPipelineSet(engine, rule)`'s of the regular and
- * detailed modules. The thin-instance module is the advanced pipeline's
- * `thinInstancePipeline` either way.
+ * VAT and thin candidates always use the advanced builder. Regular affine
+ * candidates use it only for the rule features in `needsAdvancedPipeline`.
+ * The pin exposes a requested attribute even on a thin or missing-attribute
+ * draw, but supplies no vertex input for it (`prepareAdvancedDraw`).
  */
 export async function composePickDiscardShaders(
     rules: readonly PickDiscardRuleManifest[],
-    options: { thin: boolean; detailed: boolean },
+    options: {
+        thin: boolean;
+        detailed: boolean;
+        vat?: readonly VatPickingShader[];
+    },
 ): Promise<PickDiscardShader[]> {
     if (rules.length === 0) return [];
     const basic = await importPinnedModule<MeshShaderExports>(meshShaderModule);
@@ -541,86 +526,80 @@ export async function composePickDiscardShaders(
               ["shader"],
           )
         : undefined;
-    return rules.map((rule) => {
-        const variant = (
-            thinInstance: boolean,
-            vertexDataComponents: number,
-            detailed: boolean,
-        ): string =>
-            advanced.pickingShaderVariantSource(thinInstance, {
-                discardWgsl: rule.wgsl,
-                worldAdjustWgsl: rule.worldAdjustWgsl,
-                storage: rule.storage,
-                vertexDataComponents,
-                exposeVertexData: rule.vertexData !== undefined,
-                detailed,
-                _vertexProjection: undefined,
-            });
+    return rules.map((rule, index) => {
         const layout =
             rule.vertexData === undefined
                 ? undefined
                 : pipeline.vertexDataLayout(rule.vertexData, undefined);
         const components = layout?.components ?? 0;
-        const thin = options.thin
-            ? {
-                  thin: variant(true, 0, false),
-                  ...(options.detailed
-                      ? { thinDetailed: variant(true, 0, true) }
-                      : {}),
-              }
-            : {};
-        if (
-            rule.worldAdjustWgsl === undefined &&
-            rule.vertexData === undefined &&
-            !rule.storage.some((entry) => entry.vertex)
-        )
-            return {
-                rule,
-                advanced: false,
-                vertexDataComponents: 0,
-                vertexDataLocation: 0,
-                regular: basic.pickingShaderSource({
-                    discardWgsl: rule.wgsl,
-                    storage: rule.storage,
-                }),
-                ...thin,
-                ...(detailedModule
-                    ? { detailed: detailedModule.shader(rule, null) }
-                    : {}),
-            };
+        const needsAdvanced =
+            rule.worldAdjustWgsl !== undefined ||
+            rule.vertexData !== undefined ||
+            rule.storage.some((entry) => entry.vertex);
+        const pipelines: PickDiscardPipeline[] = [];
+        function compose(
+            thin: boolean,
+            vat: number,
+            projection?: PickingVertexProjectionShader,
+        ) {
+            const useAdvanced =
+                needsAdvanced || thin || projection !== undefined;
+            for (const detailed of detailedModule ? [false, true] : [false]) {
+                for (const bare of layout && !thin ? [false, true] : [false]) {
+                    const vertexData = !!layout && !thin && !bare;
+                    const wgsl = useAdvanced
+                        ? advancedPickingModule(
+                              advanced,
+                              thin,
+                              detailed,
+                              projection,
+                              rule,
+                              vertexData ? components : 0,
+                          )
+                        : detailed && detailedModule
+                          ? detailedModule.shader(rule, null)
+                          : basic.pickingShaderSource({
+                                discardWgsl: rule.wgsl,
+                                storage: rule.storage,
+                            });
+                    const stem = [
+                        `picking-discard-${index}`,
+                        vat >= 0 && `vat-${vat}`,
+                        thin && "thin",
+                        detailed && "detailed",
+                        bare && "bare",
+                    ]
+                        .filter(Boolean)
+                        .join("-");
+                    pipelines.push({
+                        stem,
+                        wgsl,
+                        advanced: useAdvanced,
+                        thin,
+                        detailed,
+                        vertexData,
+                        vat,
+                    });
+                }
+            }
+        }
+        compose(false, -1);
+        if (options.thin) compose(true, -1);
+        for (const [vat, arm] of (options.vat ?? []).entries()) {
+            if (arm.thin && !options.thin)
+                throw new Error(
+                    "A thin VAT pick arm requires thin-instance picking.",
+                );
+            compose(arm.thin, vat, arm.projection);
+        }
         return {
             rule,
-            advanced: true,
             vertexDataComponents: components,
             vertexDataLocation:
                 layout?.layout.attributes[0]?.shaderLocation ?? 0,
-            regular: variant(false, components, false),
-            ...thin,
-            ...(options.detailed
-                ? { detailed: variant(false, components, true) }
-                : {}),
-            ...(components > 0
-                ? {
-                      regularBare: variant(false, 0, false),
-                      ...(options.detailed
-                          ? { detailedBare: variant(false, 0, true) }
-                          : {}),
-                  }
-                : {}),
+            pipelines,
         };
     });
-}
-
-/** The deployed stem of a composed rule's module for one pipeline. */
-export function pickDiscardStem(
-    index: number,
-    pipeline: (typeof pickDiscardPipelines)[number],
-): string {
-    const suffix = pipeline.replace(
-        /[A-Z]/g,
-        (letter) => `-${letter.toLowerCase()}`,
-    );
-    return `picking-discard-${index}${pipeline === "regular" ? "" : `-${suffix}`}`;
 }
 
 /**
@@ -651,19 +630,29 @@ function pickDiscardContentKey(rule: PickDiscardRuleManifest): string {
 export function pickDiscardHeader(
     variants: readonly PickDiscardShader[],
 ): string {
-    const stems = (variant: PickDiscardShader, index: number): string =>
-        pickDiscardPipelines
-            .map((pipeline) =>
-                variant[pipeline] === undefined
-                    ? "nullptr"
-                    : JSON.stringify(pickDiscardStem(index, pipeline)),
+    const capacity = Math.max(
+        0,
+        ...variants.map((variant) => variant.pipelines.length),
+    );
+    const pipelines = (variant: PickDiscardShader): string =>
+        variant.pipelines
+            .map(
+                ({ stem, thin, detailed, vertexData, vat }) =>
+                    `{${JSON.stringify(stem)}, ${thin}, ${detailed}, ${vertexData}, ${vat}}`,
             )
-            .join(", ");
+            .join(",\n        ");
     return `#pragma once
 #include <array>
 #include <cstddef>
 #include <cstdint>
 namespace bbl::upstream {
+struct PickDiscardPipeline {
+    const char* stem;
+    bool thin;
+    bool detailed;
+    bool vertex_data;
+    int vat;
+};
 struct PickDiscardVariant {
     const char* key;
     /** The rule's \`vertexData\`, or nullptr, its components and location (\`vertexDataLayout\`). */
@@ -678,8 +667,8 @@ struct PickDiscardVariant {
     const char* const* storage_names;
     /** \`content_key\` of the WGSL, world adjustment and storage layout the modules splice. */
     const char* content;
-    /** Each pipeline's stem in \`pickDiscardPipelines\` order, null where not composed. */
-    std::array<const char*, ${pickDiscardPipelines.length}> stems;
+    /** Unused slots have null stems. */
+    std::array<PickDiscardPipeline, ${capacity}> pipelines;
 };
 ${variants
     .map((variant, index) =>
@@ -694,7 +683,7 @@ ${variants
 ${variants
     .map(
         (variant, index) =>
-            `    {${stringLiteral(variant.rule.key)}, ${variant.rule.vertexData === undefined ? "nullptr" : stringLiteral(variant.rule.vertexData)}, ${variant.vertexDataComponents}, ${variant.vertexDataLocation}, ${variant.rule.worldAdjustWgsl !== undefined}, "${variant.rule.storage.map((entry) => (entry.vertex ? "v" : "f")).join("")}", ${variant.rule.storage.length}, ${variant.rule.storage.length === 0 ? "nullptr" : `pick_discard_storage_${index}.data()`}, ${stringLiteral(pickDiscardContentKey(variant.rule))}, {${stems(variant, index)}}},`,
+            `    {${stringLiteral(variant.rule.key)}, ${variant.rule.vertexData === undefined ? "nullptr" : stringLiteral(variant.rule.vertexData)}, ${variant.vertexDataComponents}, ${variant.vertexDataLocation}, ${variant.rule.worldAdjustWgsl !== undefined}, "${variant.rule.storage.map((entry) => (entry.vertex ? "v" : "f")).join("")}", ${variant.rule.storage.length}, ${variant.rule.storage.length === 0 ? "nullptr" : `pick_discard_storage_${index}.data()`}, ${stringLiteral(pickDiscardContentKey(variant.rule))}, {{\n        ${pipelines(variant)}\n    }}},`,
     )
     .join("\n")}
 }};

@@ -18,6 +18,17 @@ export function isPackageImportSpecifier(specifier: string): boolean {
     return specifier.startsWith("#");
 }
 
+/** Whether an expression, seen through no wrapper, is `import.meta.url`. */
+export function isImportMetaUrlSyntax(expression: ts.Expression): boolean {
+    return (
+        ts.isPropertyAccessExpression(expression) &&
+        expression.name.text === "url" &&
+        ts.isMetaProperty(expression.expression) &&
+        expression.expression.keywordToken === ts.SyntaxKind.ImportKeyword &&
+        expression.expression.name.text === "meta"
+    );
+}
+
 /** The literal specifier of an `import("...")` call. */
 export function dynamicImportSpecifier(
     node: ts.Node,
@@ -80,11 +91,15 @@ export function reexportsOnly(fileName: string, text: string): boolean {
 /**
  * Every static import/export and dynamic-import specifier in a module, and
  * with `importTypes` every `import("x")` type's. No parent pointers are
- * read, so a parse that sets none serves.
+ * read, so a parse that sets none serves. `nodeBridges` includes literal
+ * require calls and module-relative URLs used to launch Node children.
  */
 export function moduleSpecifiers(
     file: ts.SourceFile,
-    { importTypes = false }: { importTypes?: boolean } = {},
+    {
+        importTypes = false,
+        nodeBridges = false,
+    }: { importTypes?: boolean; nodeBridges?: boolean } = {},
 ): ts.StringLiteralLike[] {
     const found: ts.StringLiteralLike[] = [];
     const visit = (node: ts.Node): void => {
@@ -97,6 +112,21 @@ export function moduleSpecifiers(
         }
         const dynamic = dynamicImportSpecifier(node);
         if (dynamic) found.push(dynamic);
+        if (
+            nodeBridges &&
+            (ts.isCallExpression(node) || ts.isNewExpression(node)) &&
+            ts.isIdentifier(node.expression)
+        ) {
+            const [specifier, base] = node.arguments ?? [];
+            const bridge = ts.isCallExpression(node)
+                ? node.expression.text === "require" ||
+                  node.expression.text === "requireModule"
+                : node.expression.text === "URL" &&
+                  base &&
+                  isImportMetaUrlSyntax(base);
+            if (bridge && specifier && ts.isStringLiteralLike(specifier))
+                found.push(specifier);
+        }
         if (
             importTypes &&
             ts.isImportTypeNode(node) &&

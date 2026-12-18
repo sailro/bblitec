@@ -2070,24 +2070,6 @@ bool pick_vertex_data_present(const Engine& engine, const MeshRecord& mesh,
 #endif
 #endif
 
-} // namespace bbl::pal
-
-namespace bbl {
-
-bool has_pick_discard_rule([[maybe_unused]] std::string_view key) {
-#if BBLITE_HAS_PBR_RENDERER && BBLITE_HAS_PICKING && BBLITE_PICK_DISCARD
-    return std::any_of(
-        upstream::pick_discard_variants.begin(), upstream::pick_discard_variants.end(),
-        [key](const upstream::PickDiscardVariant& variant) { return key == variant.key; });
-#else
-    return false;
-#endif
-}
-
-} // namespace bbl
-
-namespace bbl::pal {
-
 #if BBLITE_HAS_PBR_RENDERER && BBLITE_HAS_PICKING
 std::vector<PickDiscardDraw>
 prepare_pick_discard([[maybe_unused]] const Engine& engine,
@@ -2135,11 +2117,12 @@ prepare_pick_discard([[maybe_unused]] const Engine& engine,
     const int index = static_cast<int>(found - upstream::pick_discard_variants.begin());
     draws.resize(candidates.size());
     for (std::size_t slot = 0; slot < candidates.size(); ++slot) {
+        const PickMeshCandidate& candidate = candidates[slot];
+        const MeshHandle mesh = render_plan.items[candidate.item_index].mesh;
         PickDiscardDraw& draw = draws[slot];
         bool admitted = true;
         for (const Engine::PickDiscardStorage& entry : rule.storage) {
-            std::optional<std::vector<std::uint8_t>> bytes =
-                entry.data(render_plan.items[candidates[slot].item_index].mesh);
+            std::optional<std::vector<std::uint8_t>> bytes = entry.data(mesh);
             if (!bytes) {
                 admitted = false;
                 break;
@@ -2152,31 +2135,29 @@ prepare_pick_discard([[maybe_unused]] const Engine& engine,
             draw.storage.clear();
             continue;
         }
-        [[maybe_unused]] const PickMeshCandidate& candidate = candidates[slot];
 #if BBLITE_DEFORM_PICKING
         if (candidate.deform >= 0)
             throw std::runtime_error(
                 "A pick discard rule over a deforming candidate is not composed.");
 #endif
+        int vat = -1;
 #if BBLITE_VAT_PICKING
-        if (candidate.vat >= 0)
-            throw std::runtime_error("A pick discard rule over a VAT candidate is not composed.");
+        vat = candidate.vat;
 #endif
-        const MeshHandle mesh = render_plan.items[candidate.item_index].mesh;
-        // A mesh without the attribute draws through the rule pipeline
-        // without it (`getPickingRegularPipeline` with no vertex data).
-        const bool bare =
-            variant.vertex_data &&
-            !pick_vertex_data_present(engine, handle_at(engine.meshes, mesh), variant.vertex_data);
-        draw.pipeline =
-#if BBLITE_GPU_INSTANCING
-            candidate.thin ? (detailed ? pick_discard_thin_detailed : pick_discard_thin) :
-#endif
-            detailed ? (bare ? pick_discard_detailed_bare : pick_discard_detailed)
-                     : (bare ? pick_discard_regular_bare : pick_discard_regular);
-        if (!pick_discard_stem(variant, draw.pipeline))
+        // Thin meshes expose a zero payload, never the regular vertex lane.
+        const bool thin = pick_candidate_thin(candidate);
+        const bool vertex_data =
+            !thin && variant.vertex_data &&
+            pick_vertex_data_present(engine, handle_at(engine.meshes, mesh), variant.vertex_data);
+        const auto pipeline =
+            std::find_if(variant.pipelines.begin(), variant.pipelines.end(), [&](const auto& arm) {
+                return arm.stem && arm.thin == thin && arm.detailed == detailed &&
+                       arm.vertex_data == vertex_data && arm.vat == vat;
+            });
+        if (pipeline == variant.pipelines.end())
             throw std::runtime_error("pickAsync's discard rule '" + rule.key +
                                      "' was not composed for this candidate's pipeline.");
+        draw.pipeline = static_cast<std::size_t>(pipeline - variant.pipelines.begin());
         draw.variant = index;
         ranges.at(slot).world_adjusted = ranges.at(slot).world_adjusted || variant.world_adjust;
     }

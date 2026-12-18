@@ -155,10 +155,13 @@ export function createRepresentationResolver(
         storedNode,
     } = flow;
 
+    const storesOf = (layout: IrLayout, name: string) => {
+        const slot = fields.get(`${layout.id}.${name}`);
+        return (slot && slotStores.get(slot)) ?? [];
+    };
     /** The one native object every store of a field slot produces (`producedHandle`). */
     const producedSlot = (layout: IrLayout, name: string) => {
-        const slot = fields.get(`${layout.id}.${name}`);
-        const stores = (slot && slotStores.get(slot)) ?? [];
+        const stores = storesOf(layout, name);
         const handles = new Set(
             stores.map((stored) => stored && producedHandle(stored)),
         );
@@ -320,10 +323,10 @@ export function createRepresentationResolver(
             !nativeState ||
             !groupRepresentationFn ||
             !place ||
-            place.values.size === 0
+            place.values.length === 0
         )
             return undefined;
-        const allValues = [...place.values];
+        const allValues = place.values;
         const allMapped = allValues.map((value) =>
             isLayout(value) ||
             isArraySite(value) ||
@@ -441,16 +444,24 @@ export function createRepresentationResolver(
 
     const representationCache = new Map<IrStored, IrRepresentation>();
     const uncheckedCache = new Map<IrExpression, boolean>();
+    const resultUnchecked = new Map<IrFunction, boolean>();
+    const resultDynamicHandle = new Map<IrFunction, boolean>();
+    // Expressions enclosing a back edge must not cache its provisional answer.
+    let recursiveRead = 0;
     const clearRepresentationMemo = (): void => {
         representationCache.clear();
         uncheckedCache.clear();
+        // Return summaries depend on the same captured locals and fields.
+        resultUnchecked.clear();
+        resultDynamicHandle.clear();
     };
 
     const representation = (value: IrStored): IrRepresentation => {
         const cached = representationCache.get(value);
         if (cached !== undefined) return cached;
+        const before = recursiveRead;
         const result = computeRepresentation(value);
-        representationCache.set(value, result);
+        if (before === recursiveRead) representationCache.set(value, result);
         return result;
     };
 
@@ -641,7 +652,7 @@ export function createRepresentationResolver(
                 unview(value.object).kind === "global")
         )
             return { kind: "dynamic" };
-        // `getComputedStyle(el)` returns a JS style snapshot object rather than
+        // `getComputedStyle(el)` returns a live JS style declaration rather than
         // a retained element handle.
         if (
             value.kind === "call" &&
@@ -741,55 +752,48 @@ export function createRepresentationResolver(
         return isNullishHandleFallback(value);
     };
 
-    /**
-     * Whether a function may return an unchecked undefined (`row =>
-     * row.code?.startsWith("n")`, typed boolean): a return whose value
-     * `mayBeUnchecked`. A function in the middle of its own question
-     * (recursion) answers no for that call.
-     */
-    const resultUnchecked = new Map<IrFunction, boolean>();
-    const returnsUnchecked = (fn: IrFunction): boolean => {
-        const known = resultUnchecked.get(fn);
-        if (known !== undefined) return known;
-        resultUnchecked.set(fn, false);
-        let found = false;
-        walker(
-            () => undefined,
-            (statement) => {
-                if (
-                    !found &&
-                    statement.kind === "return" &&
-                    statement.value &&
-                    mayBeUnchecked(statement.value)
-                )
-                    found = true;
-            },
-        ).block(fn.body);
-        resultUnchecked.set(fn, found);
-        return found;
+    // A later return can make a whole cycle positive. A negative that
+    // depends on a back edge is final only at the root. Keep the visited
+    // set across sibling branches to avoid walking shared cycles per path.
+    const summarizeReturns = (
+        cache: Map<IrFunction, boolean>,
+        test: (value: IrExpression) => boolean,
+    ) => {
+        const visited = new Set<IrFunction>();
+        return (fn: IrFunction): boolean => {
+            const known = cache.get(fn);
+            if (known !== undefined) return known;
+            if (visited.has(fn)) {
+                recursiveRead++;
+                return false;
+            }
+            const root = visited.size === 0;
+            visited.add(fn);
+            const before = recursiveRead;
+            let found = false;
+            walker(
+                () => undefined,
+                (statement) => {
+                    if (
+                        !found &&
+                        statement.kind === "return" &&
+                        statement.value
+                    )
+                        found = test(statement.value);
+                },
+            ).block(fn.body);
+            if (root) visited.clear();
+            if (found || before === recursiveRead || root) cache.set(fn, found);
+            return found;
+        };
     };
-
-    const resultDynamicHandle = new Map<IrFunction, boolean>();
-    const returnsDynamicHandle = (fn: IrFunction): boolean => {
-        const known = resultDynamicHandle.get(fn);
-        if (known !== undefined) return known;
-        resultDynamicHandle.set(fn, false);
-        let found = false;
-        walker(
-            () => undefined,
-            (statement) => {
-                if (
-                    !found &&
-                    statement.kind === "return" &&
-                    statement.value &&
-                    representation(statement.value).kind === "dynamic"
-                )
-                    found = true;
-            },
-        ).block(fn.body);
-        resultDynamicHandle.set(fn, found);
-        return found;
-    };
+    const returnsUnchecked = summarizeReturns(resultUnchecked, (value) =>
+        mayBeUnchecked(value),
+    );
+    const returnsDynamicHandle = summarizeReturns(
+        resultDynamicHandle,
+        (value) => representation(value).kind === "dynamic",
+    );
 
     /**
      * How the promise of an async function each `await` of its call reads
@@ -825,8 +829,9 @@ export function createRepresentationResolver(
     const mayBeUnchecked = (value: IrExpression): boolean => {
         const cached = uncheckedCache.get(value);
         if (cached !== undefined) return cached;
+        const before = recursiveRead;
         const result = computeMayBeUnchecked(value);
-        uncheckedCache.set(value, result);
+        if (before === recursiveRead) uncheckedCache.set(value, result);
         return result;
     };
 
@@ -1008,11 +1013,22 @@ export function createRepresentationResolver(
                 return true;
             }
             case "call":
-                return (
-                    value.optional ||
-                    (value.callee.kind === "function" &&
-                        returnsUnchecked(value.callee.function))
-                );
+                if (value.optional) return true;
+                if (value.callee.kind === "function")
+                    return returnsUnchecked(value.callee.function);
+                // A function held in a local or passed as a callback returns
+                // the same value as when called by its declaration.
+                if (value.callee.kind === "value")
+                    for (const target of storedNode(value.callee.value)
+                        ?.values ?? [])
+                        if (
+                            isFunction(target) &&
+                            !target.async &&
+                            !target.generator &&
+                            returnsUnchecked(target)
+                        )
+                            return true;
+                return false;
             case "local":
                 return unchecked.has(value.local);
             // `a && b` gives an absent `a`. `a ?? b` and `a || b` give `b`
@@ -1068,11 +1084,14 @@ export function createRepresentationResolver(
     // The locals an unchecked value may be stored in, to a fixed point.
     const unchecked = new Set<IrLocal>();
     const stores: [IrLocal, IrExpression][] = [];
-    // The object literals' fields a value may be stored in, by name: one
-    // whose type names an engine object, given a value held dynamic (a
-    // proxy), is read dynamic wherever a property of its name is.
+    // Follow the same field stores as producedSlot, including assignments
+    // after construction. A dynamic handle makes reads of that name dynamic.
     const uncheckedFields = new Set<string>();
     const fieldStores: [string, IrExpression][] = [];
+    for (const layout of program.layouts)
+        for (const name of fieldsOf(layout))
+            for (const value of storesOf(layout, name))
+                if (value) fieldStores.push([name, value]);
     // The locals a compound store or an update writes besides.
     const rewritten = new Set<IrLocal>();
     for (const fn of program.functions)
@@ -1096,13 +1115,6 @@ export function createRepresentationResolver(
                         },
                     );
                 }
-                if (expression.kind === "object")
-                    expression.layout.fields.forEach((field, index) =>
-                        fieldStores.push([
-                            field.name,
-                            expression.fields[index]!,
-                        ]),
-                    );
                 if (
                     (expression.kind === "assign" ||
                         expression.kind === "update") &&
@@ -1130,8 +1142,6 @@ export function createRepresentationResolver(
     const decideUnchecked = (): void => {
         unchecked.clear();
         uncheckedFields.clear();
-        resultUnchecked.clear();
-        resultDynamicHandle.clear();
         clearRepresentationMemo();
         for (let changed = true; changed;) {
             changed = false;

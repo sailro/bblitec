@@ -1,3 +1,4 @@
+#include <bblite/js_realm_state.hpp>
 #include "pal_audio_labsound.cpp"
 #include "pal_window.hpp"
 
@@ -60,6 +61,16 @@ static void check_session_isolation() {
         require_context(first_context.value).device;
     std::weak_ptr<detail::AudioDeviceSdl3> second_device =
         require_context(second_context.value).device;
+    // A standalone Web Audio constructor need not be explicitly closed by the page.
+    std::weak_ptr<detail::AudioDeviceSdl3> page_device;
+    {
+        const bbl::js::RealmScope realm;
+        const auto page_context = audio_create_context();
+        page_device = require_context(page_context.value).device;
+        assert(!page_device.expired());
+    }
+    assert(page_device.expired());
+    assert(contexts().size() == 2);
     {
         SdlWindowRun run;
         assert(initialize_run_sdl(SDL_INIT_EVENTS));

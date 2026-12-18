@@ -1061,6 +1061,22 @@ export class SceneManifestRecorder {
         this.reachedPureSpriteVertex = true;
     }
 
+    /** The pin's pipeline cache selects a discard program by its key alone. */
+    public recordPickDiscardRule(
+        rule: PickDiscardRuleManifest,
+        node: ts.Node,
+    ): void {
+        const known = this.scenePickDiscardRules.find(
+            (entry) => entry.key === rule.key,
+        );
+        if (!known) this.scenePickDiscardRules.push(rule);
+        else if (JSON.stringify(known) !== JSON.stringify(rule))
+            this.context.fail(
+                node,
+                `Two pickAsync discard rules share the key '${rule.key}' with different shader or storage layouts.`,
+            );
+    }
+
     public spriteCustomShaders(): readonly SpriteCustomShaderManifest[] {
         return this.sceneSpriteCustomShaders;
     }

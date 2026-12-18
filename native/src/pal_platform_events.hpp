@@ -27,6 +27,7 @@
 #include <vector>
 
 #include "pal_input_capabilities.hpp"
+#include "pal_input_focus.hpp"
 #include "pal_runtime_trace.hpp"
 
 #if BBLITE_HAS_BROWSER_FILE
@@ -147,7 +148,21 @@ inline bool is_platform_input_event(const SDL_Event& event) {
            event.type == SDL_EVENT_GAMEPAD_AXIS_MOTION || is_touch_event(event);
 }
 
+/** Modifier codes distinguish the two physical keys; their DOM key does not. */
+inline std::string_view keyboard_modifier_name(std::string_view code) {
+    for (const std::string_view modifier : {"Control", "Shift", "Alt", "Meta"}) {
+        if (!code.starts_with(modifier))
+            continue;
+        const std::string_view side = code.substr(modifier.size());
+        if (side == "Left" || side == "Right")
+            return modifier;
+    }
+    return {};
+}
+
 inline std::string keyboard_event_key(std::string_view code) {
+    if (const auto modifier = keyboard_modifier_name(code); !modifier.empty())
+        return std::string(modifier);
     if (code.size() == 4u && code.substr(0u, 3u) == "Key") {
         const char letter = code[3];
         return std::string(
@@ -190,15 +205,8 @@ inline void observe_text_composition(Engine& engine, const SDL_Event& event) {
 
 /** `KeyboardEvent.location` of a DOM code: the side of a modifier, the numeric keypad, else standard. */
 inline std::uint32_t keyboard_event_location(std::string_view code) {
-    for (const std::string_view modifier : {"Control", "Shift", "Alt", "Meta"}) {
-        if (!code.starts_with(modifier))
-            continue;
-        const std::string_view side = code.substr(modifier.size());
-        if (side == "Left")
-            return 1;
-        if (side == "Right")
-            return 2;
-    }
+    if (!keyboard_modifier_name(code).empty())
+        return code.ends_with("Left") ? 1 : 2;
     return code.starts_with("Numpad") ? 3 : 0;
 }
 
@@ -229,17 +237,20 @@ inline bool dispatch_platform_keyboard_event(Engine& engine, std::string_view co
 
 inline bool canvas_contains_client_point(const Engine& engine, const PlatformMouseEvent& event);
 
+inline DomPointerHit platform_pointer_hit(const Engine& engine, const PlatformMouseEvent& event) {
+    if (const auto& test = engine.dom_input->hit_test)
+        return test(event.client_x, event.client_y);
+    if (canvas_contains_client_point(engine, event))
+        return {dom_canvas_path()};
+    return {{DomEventTarget::document(), DomEventTarget::window()}};
+}
+
 inline bool dispatch_dom_platform_pointer(Engine& engine, DomPointerAction action,
                                           const PlatformMouseEvent& event) {
     if (!engine.dom_input)
         return false;
-    const auto& input = *engine.dom_input;
-    auto path =
-        input.hit_path ? input.hit_path(event.client_x, event.client_y)
-        : canvas_contains_client_point(engine, event)
-            ? dom_canvas_path()
-            : std::vector<DomEventTarget>{DomEventTarget::document(), DomEventTarget::window()};
-    const auto batch = dom_pointer_input(engine, action, event, std::move(path));
+    auto hit = platform_pointer_hit(engine, event);
+    const auto batch = dom_pointer_input(engine, action, event, std::move(hit.path), hit.scrollbar);
     dispatch_dom_batch(engine, batch);
     if (!batch->ready())
         throw std::logic_error("Direct pointer dispatch cannot defer callbacks.");
@@ -348,16 +359,18 @@ inline SDL_Scancode keyboard_scancode(std::string_view code);
  * realm or a standalone loop, without moving the user's pointer or foreground
  * focus.
  * A DOM `KeyboardEvent.code` presses and releases its key; `+Code` only
- * presses, `-Code` only releases and `Ctrl+Code` sets the control modifier.
+ * presses, `-Code` only releases. Held modifiers apply to keys and pointer
+ * packets; `Ctrl+Code` adds Control to just that entry.
  * `UiKey@Name` names the key as SDL does (`UiKey@Ctrl+A`, `+UiKey@W`).
  * `UiText@hex` is a text input of UTF-8 bytes.
- * `UiMove@x:y` moves the pointer to a window point, `UiClick@x:y` also presses
- * and releases the left button there, and `+UiMouseLeft@x:y`/`-UiMouseLeft@x:y`
+ * `UiMove@x:y` always queues a move. Button entries move only to a new point:
+ * `UiClick@x:y` presses and releases there, and `+UiMouseLeft@x:y`/`-UiMouseLeft@x:y`
  * (also MouseRight) press or release it there, for hover and held drags.
  * `MouseLeft`, `MouseMiddle` and `MouseRight` take the keys' `+`/`-` prefixes
  * and press at the canvas center without a motion packet; `MouseMoveRight` is
  * one relative motion there, as a locked pointer reports.
- * `UiWheelUp`/`UiWheelDown` are a wheel notch at the canvas center.
+ * `UiWheelUp`/`UiWheelDown` are a wheel notch at the canvas center or at the
+ * window point specified by an optional `@x:y` suffix.
  * `WindowResize@width:height` resizes this application's window, while
  * `WindowClose` queues the host close request.
  * The engine owns the tape position and held buttons so a scene replacement
@@ -432,6 +445,7 @@ private:
     };
     struct UiWheel {
         float y;
+        std::optional<std::pair<float, float>> position;
     };
     struct UiText {
         std::string text;
@@ -468,8 +482,10 @@ private:
             return Noop{};
         if (is_document_entry(code))
             return DocumentEntry{std::string(code)};
-        if (code == "UiWheelUp" || code == "UiWheelDown")
-            return UiWheel{code == "UiWheelUp" ? 1.f : -1.f};
+        const auto action = code.substr(0, code.find('@'));
+        if (action == "UiWheelUp" || action == "UiWheelDown")
+            return UiWheel{action == "UiWheelUp" ? 1.f : -1.f,
+                           pointer_position(code.substr(action.size()), "@")};
         if (code.starts_with("UiText@")) {
             const std::string_view hex = code.substr(7);
             if (hex.size() % 2 != 0)
@@ -551,11 +567,12 @@ private:
     }
 
     void dispatch_entry(const UiWheel& entry, SDL_Window* window, Engine& engine) const {
-        const auto [x, y] = canvas_center(engine);
+        const auto [x, y] = entry.position.value_or(canvas_center(engine));
         SDL_Event wheel{};
         wheel.type = SDL_EVENT_MOUSE_WHEEL;
         wheel.wheel.windowID = window_id(window);
         wheel.wheel.which = replay_ui_mouse_id;
+        wheel.wheel.reserved = engine.input_replay_modifiers;
         wheel.wheel.y = entry.y;
         wheel.wheel.mouse_x = x;
         wheel.wheel.mouse_y = y;
@@ -594,9 +611,10 @@ private:
 
     void dispatch_entry(const UiPointer& entry, SDL_Window* window, Engine& engine) const {
         const auto x = static_cast<float>(entry.x), y = static_cast<float>(entry.y);
-        queue_motion(window, engine, x, y,
-                     static_cast<float>(entry.x - engine.input_replay_pointer_x),
-                     static_cast<float>(entry.y - engine.input_replay_pointer_y));
+        const double dx = entry.x - engine.input_replay_pointer_x;
+        const double dy = entry.y - engine.input_replay_pointer_y;
+        if ((!entry.press && !entry.release) || dx != 0 || dy != 0)
+            queue_motion(window, engine, x, y, static_cast<float>(dx), static_cast<float>(dy));
         engine.input_replay_pointer_x = entry.x;
         engine.input_replay_pointer_y = entry.y;
         if (entry.press)
@@ -613,16 +631,42 @@ private:
             queue_button(window, engine, entry.button, false, x, y);
     }
 
-    void dispatch_entry(const KeyAction& entry, SDL_Window* window, Engine&) const {
+    static SDL_Keymod modifier_bit(SDL_Scancode code) {
+        switch (code) {
+        case SDL_SCANCODE_LCTRL:
+            return SDL_KMOD_LCTRL;
+        case SDL_SCANCODE_RCTRL:
+            return SDL_KMOD_RCTRL;
+        case SDL_SCANCODE_LSHIFT:
+            return SDL_KMOD_LSHIFT;
+        case SDL_SCANCODE_RSHIFT:
+            return SDL_KMOD_RSHIFT;
+        case SDL_SCANCODE_LALT:
+            return SDL_KMOD_LALT;
+        case SDL_SCANCODE_RALT:
+            return SDL_KMOD_RALT;
+        case SDL_SCANCODE_LGUI:
+            return SDL_KMOD_LGUI;
+        case SDL_SCANCODE_RGUI:
+            return SDL_KMOD_RGUI;
+        default:
+            return SDL_KMOD_NONE;
+        }
+    }
+
+    void dispatch_entry(const KeyAction& entry, SDL_Window* window, Engine& engine) const {
         SDL_Event key{};
         key.key.windowID = window_id(window);
         key.key.which = ~0u;
         key.key.scancode = entry.scancode;
-        key.key.mod = static_cast<SDL_Keymod>(entry.control ? SDL_KMOD_CTRL : SDL_KMOD_NONE);
-        key.key.key = SDL_GetKeyFromScancode(entry.scancode, key.key.mod, false);
+        auto& held = engine.input_replay_modifiers;
+        const auto bit = modifier_bit(entry.scancode);
         for (const bool down : {true, false}) {
             if (!(down ? entry.press : entry.release))
                 continue;
+            held = static_cast<SDL_Keymod>(down ? held | bit : held & ~bit);
+            key.key.mod = static_cast<SDL_Keymod>(held | (entry.control ? SDL_KMOD_CTRL : 0u));
+            key.key.key = SDL_GetKeyFromScancode(entry.scancode, key.key.mod, false);
             key.type = down ? SDL_EVENT_KEY_DOWN : SDL_EVENT_KEY_UP;
             key.key.down = down;
             queue(key);
@@ -653,6 +697,7 @@ private:
         motion.type = SDL_EVENT_MOUSE_MOTION;
         motion.motion.windowID = window_id(window);
         motion.motion.which = replay_ui_mouse_id;
+        motion.motion.reserved = engine.input_replay_modifiers;
         motion.motion.x = x;
         motion.motion.y = y;
         motion.motion.xrel = relative_x;
@@ -673,8 +718,11 @@ private:
         event.type = down ? SDL_EVENT_MOUSE_BUTTON_DOWN : SDL_EVENT_MOUSE_BUTTON_UP;
         event.button.windowID = window_id(window);
         event.button.which = replay_ui_mouse_id;
+        event.button.reserved = engine.input_replay_modifiers;
         event.button.button = button;
         event.button.down = down;
+        // A tape button is a single mouse press, not a keyboard activation (detail zero).
+        event.button.clicks = 1;
         event.button.x = x;
         event.button.y = y;
         queue(event);
@@ -789,6 +837,10 @@ inline std::string_view keyboard_event_code(SDL_Scancode scancode) {
         return "ControlLeft";
     case SDL_SCANCODE_RCTRL:
         return "ControlRight";
+    case SDL_SCANCODE_LGUI:
+        return "MetaLeft";
+    case SDL_SCANCODE_RGUI:
+        return "MetaRight";
     case SDL_SCANCODE_LALT:
         return "AltLeft";
     case SDL_SCANCODE_RALT:
@@ -1063,6 +1115,15 @@ inline double dom_mouse_buttons(SDL_MouseButtonFlags pressed) {
            ((pressed & SDL_BUTTON_X2MASK) != 0 ? 16.0 : 0.0);
 }
 
+inline PlatformMouseEvent platform_mouse_button(const SDL_MouseButtonEvent& button,
+                                                SDL_MouseButtonFlags pressed, double scale) {
+    return {.button = static_cast<double>(button.button - 1),
+            .buttons = dom_mouse_buttons(pressed),
+            .client_x = button.x * scale,
+            .client_y = button.y * scale,
+            .detail = static_cast<double>(button.clicks)};
+}
+
 /**
  * Preserve physical button state across SDL relative-mode motion packets.
  *
@@ -1116,35 +1177,9 @@ inline void sync_dom_mouse_capture(DomInput& input) {
 
 /** A release whose default was prevented never reaches retained UI; end its press there. */
 inline void end_withheld_ui_press(Engine& engine, const SDL_Event& event) {
-    if (event.type == SDL_EVENT_MOUSE_BUTTON_UP && engine.dom_input &&
-        engine.dom_input->end_withheld_press)
+    if (event.type == SDL_EVENT_MOUSE_BUTTON_UP && event.button.button == SDL_BUTTON_LEFT &&
+        engine.dom_input && engine.dom_input->end_withheld_press)
         engine.dom_input->end_withheld_press();
-}
-
-/**
- * Translate SDL's wheel distance into the pixel-mode delta a browser reports.
- *
- * SDL exposes wheel motion in scroll increments (one ordinary Windows mouse
- * notch is `1`), while Chromium's `WheelEvent.deltaY` for the same notch is
- * 100 CSS pixels with `deltaMode === DOM_DELTA_PIXEL`. Application code uses
- * that pixel value directly, so forwarding SDL's raw increment makes native
- * wheel controls roughly one hundred times less sensitive.
- */
-inline constexpr double browser_pixels_per_scroll_increment = 100.0;
-
-/** The axis of a `WheelEvent` delta. */
-enum class DomWheelAxis { x, y };
-
-/**
- * `WheelEvent.deltaX` or `deltaY` in that pixel mode: SDL's and the browser's horizontal axes
- * both point right, while SDL's vertical increment is positive away from the user and the
- * browser's delta positive toward the page's end.
- */
-inline double dom_wheel_delta(const SDL_MouseWheelEvent& event, DomWheelAxis axis) {
-    const double increment =
-        axis == DomWheelAxis::x ? static_cast<double>(event.x) : -static_cast<double>(event.y);
-    return (event.direction == SDL_MOUSEWHEEL_FLIPPED ? -increment : increment) *
-           browser_pixels_per_scroll_increment;
 }
 
 inline void apply_pointer_lock_cursor(bool locked) {
@@ -1280,7 +1315,7 @@ inline std::shared_ptr<DomEventBatch> dom_drag_input(Engine& engine, const SDL_E
     const auto move_to = [&](float x, float y) {
         input.drag_x = x * engine.canvas_window_to_client_scale;
         input.drag_y = y * engine.canvas_window_to_client_scale;
-        auto path = input.hit_path ? input.hit_path(input.drag_x, input.drag_y) : dom_canvas_path();
+        auto path = input.hit_test ? input.hit_path(input.drag_x, input.drag_y) : dom_canvas_path();
         if (path.empty())
             throw std::logic_error("A file drag requires a DOM target path.");
         if (!input.drag_path.empty() && path.front() == input.drag_path.front())
@@ -1381,12 +1416,8 @@ inline void handle_platform_event(const SDL_Event& event, Engine& engine, bool i
     if (event.type == SDL_EVENT_MOUSE_BUTTON_DOWN || event.type == SDL_EVENT_MOUSE_BUTTON_UP) {
         update_tracked_mouse_button(event.button);
         const SDL_MouseButtonFlags pressed = tracked_mouse_buttons();
-        const PlatformMouseEvent mouse_event{
-            .button = static_cast<double>(event.button.button - 1),
-            .buttons = dom_mouse_buttons(pressed),
-            .client_x = event.button.x * engine.canvas_window_to_client_scale,
-            .client_y = event.button.y * engine.canvas_window_to_client_scale,
-        };
+        const auto mouse_event =
+            platform_mouse_button(event.button, pressed, engine.canvas_window_to_client_scale);
         if (runtime_trace_enabled()) {
             std::cerr << "[bblite trace] input mouse-button state="
                       << (event.type == SDL_EVENT_MOUSE_BUTTON_DOWN ? "down" : "up")
@@ -1455,19 +1486,20 @@ inline void append_touch_cancel(Engine& engine, DomEventBatch& batch, DomTouchCo
 /** What the platform reports beside a pointer packet: the keyboard modifiers and, from the
  * window's position, the screen coordinates. */
 inline void set_dom_pointer_context(double window_to_client, PlatformMouseEvent& pointer,
-                                    SDL_WindowID window_id) {
-    static_cast<PlatformModifierKeys&>(pointer) = dom_modifiers(SDL_GetModState());
-    if (auto* window = SDL_GetWindowFromID(window_id)) {
+                                    const SDL_Event& event) {
+    // SDL_PushEvent does not change the device state. Only replay mouse packets
+    // carry their own modifier snapshot across the Window mailbox.
+    const SDL_Keymod modifiers = is_replayed_ui_event(event)
+                                     ? static_cast<SDL_Keymod>(event.common.reserved)
+                                     : SDL_GetModState();
+    static_cast<PlatformModifierKeys&>(pointer) = dom_modifiers(modifiers);
+    if (auto* window = SDL_GetWindowFromEvent(&event)) {
         int x = 0, y = 0;
         if (SDL_GetWindowPosition(window, &x, &y)) {
             pointer.screen_x = x * window_to_client + pointer.client_x;
             pointer.screen_y = y * window_to_client + pointer.client_y;
         }
     }
-}
-inline void set_dom_pointer_context(const Engine& engine, PlatformMouseEvent& pointer,
-                                    SDL_WindowID window_id) {
-    set_dom_pointer_context(engine.canvas_window_to_client_scale, pointer, window_id);
 }
 
 /** Build an owned script input transaction before running native defaults.
@@ -1543,9 +1575,9 @@ inline std::shared_ptr<DomEventBatch> prepare_dom_platform_input(Engine& engine,
         pointer.movement_x = event.tfinger.dx * engine.canvas_client_width;
         pointer.movement_y = event.tfinger.dy * engine.canvas_client_height;
         pointer.pressure = released ? 0 : event.tfinger.pressure;
-        set_dom_pointer_context(engine, pointer, event.tfinger.windowID);
+        set_dom_pointer_context(engine.canvas_window_to_client_scale, pointer, event);
         if (down) {
-            contact.path = input.hit_path ? input.hit_path(pointer.client_x, pointer.client_y)
+            contact.path = input.hit_test ? input.hit_path(pointer.client_x, pointer.client_y)
                                           : dom_canvas_path();
             contact.start_x = pointer.client_x;
             contact.start_y = pointer.client_y;
@@ -1608,6 +1640,12 @@ inline std::shared_ptr<DomEventBatch> prepare_dom_platform_input(Engine& engine,
         const auto code = keyboard_event_code(event.key.scancode);
         const auto key =
             platform_keyboard_event(engine, code, event.key.repeat, dom_modifiers(event.key.mod));
+        // Keyboard focus is visible during capture, even if a listener cancels
+        // the key. Modifier shortcuts do not change the current indication.
+        if (event.type == SDL_EVENT_KEY_DOWN && !key.ctrl_key && !key.alt_key && !key.meta_key) {
+            engine.ui_focus_modality_keyboard = true;
+            set_ui_focus_visible(engine, true);
+        }
         auto path = input.focus_path ? input.focus_path() : dom_canvas_path();
         batch->add(
             dom_event(key, event.type == SDL_EVENT_KEY_DOWN ? "keydown" : "keyup", std::move(path)),
@@ -1616,49 +1654,38 @@ inline std::shared_ptr<DomEventBatch> prepare_dom_platform_input(Engine& engine,
                event.type == SDL_EVENT_MOUSE_BUTTON_UP || event.type == SDL_EVENT_MOUSE_WHEEL) {
         const bool move = event.type == SDL_EVENT_MOUSE_MOTION,
                    wheel = event.type == SDL_EVENT_MOUSE_WHEEL;
+        const auto scale = engine.canvas_window_to_client_scale;
         if (!move && !wheel)
             update_tracked_mouse_button(event.button);
-        PlatformMouseEvent pointer{
-            .button = move || wheel ? -1.0 : static_cast<double>(event.button.button - 1),
-            .buttons = dom_mouse_buttons(tracked_mouse_buttons()),
-            .client_x = (move    ? event.motion.x
-                         : wheel ? event.wheel.mouse_x
-                                 : event.button.x) *
-                        engine.canvas_window_to_client_scale,
-            .client_y = (move    ? event.motion.y
-                         : wheel ? event.wheel.mouse_y
-                                 : event.button.y) *
-                        engine.canvas_window_to_client_scale,
-            .movement_x = move ? static_cast<double>(event.motion.xrel) : 0,
-            .movement_y = move ? static_cast<double>(event.motion.yrel) : 0,
-            .delta_x = wheel ? dom_wheel_delta(event.wheel, DomWheelAxis::x) : 0,
-            .delta_y = wheel ? dom_wheel_delta(event.wheel, DomWheelAxis::y) : 0,
-            .detail = move || wheel ? 0.0 : static_cast<double>(event.button.clicks),
-            .pressure = tracked_mouse_buttons() == 0 ? 0.0 : 0.5,
-        };
+        const auto pressed = tracked_mouse_buttons();
+        auto pointer = move || wheel
+            ? PlatformMouseEvent{
+                  .button = -1,
+                  .buttons = dom_mouse_buttons(pressed),
+                  .client_x = (move ? event.motion.x : event.wheel.mouse_x) * scale,
+                  .client_y = (move ? event.motion.y : event.wheel.mouse_y) * scale,
+                  .movement_x = move ? static_cast<double>(event.motion.xrel) : 0,
+                  .movement_y = move ? static_cast<double>(event.motion.yrel) : 0,
+                  .delta_x = wheel ? dom_wheel_delta(event.wheel, DomWheelAxis::x) : 0,
+                  .delta_y = wheel ? dom_wheel_delta(event.wheel, DomWheelAxis::y) : 0,
+              }
+            : platform_mouse_button(event.button, pressed, scale);
+        pointer.pressure = pressed == 0 ? 0.0 : 0.5;
         if (move && engine.pointer_lock_canvas)
             trace_pointer_motion(engine, event.motion, pointer);
-        set_dom_pointer_context(engine, pointer,
-                                move    ? event.motion.windowID
-                                : wheel ? event.wheel.windowID
-                                        : event.button.windowID);
-        auto path =
-            input.hit_path ? input.hit_path(pointer.client_x, pointer.client_y)
-            : canvas_contains_client_point(engine, pointer)
-                ? dom_canvas_path()
-                : std::vector<DomEventTarget>{DomEventTarget::document(), DomEventTarget::window()};
+        set_dom_pointer_context(engine.canvas_window_to_client_scale, pointer, event);
+        auto hit = platform_pointer_hit(engine, pointer);
         batch =
             dom_pointer_input(engine,
                               move                                        ? DomPointerAction::Move
                               : wheel                                     ? DomPointerAction::Wheel
                               : event.type == SDL_EVENT_MOUSE_BUTTON_DOWN ? DomPointerAction::Down
                                                                           : DomPointerAction::Up,
-                              pointer, path);
-        if (event.type == SDL_EVENT_MOUSE_BUTTON_UP && event.button.button == SDL_BUTTON_LEFT &&
-            event.button.clicks == 2)
-            batch->add(dom_event(pointer, "dblclick", path), true);
-        if (event.type == SDL_EVENT_MOUSE_BUTTON_UP && event.button.button == SDL_BUTTON_RIGHT)
-            batch->add(dom_event(pointer, "contextmenu", path), true);
+                              pointer, hit.path, hit.scrollbar);
+        if (event.type == SDL_EVENT_MOUSE_BUTTON_UP && event.button.button == SDL_BUTTON_RIGHT) {
+            pointer.detail = 0;
+            batch->add(dom_event(pointer, "contextmenu", hit.path), true);
+        }
     } else if (event.type == SDL_EVENT_WINDOW_MOUSE_LEAVE) {
         batch = dom_pointer_input(engine, DomPointerAction::Leave, PlatformMouseEvent{}, {});
     } else if (event.type == SDL_EVENT_WINDOW_FOCUS_LOST ||

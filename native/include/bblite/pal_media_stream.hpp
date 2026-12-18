@@ -36,6 +36,11 @@ struct MediaStreamTrack {
     std::shared_ptr<MediaStreamTrackState> state = std::make_shared<MediaStreamTrackState>();
     /** The destination's samples an audio track carries; shared with its clones. */
     std::shared_ptr<MediaStreamAudioTap> audio;
+    // Canvas tracks share a source. A stopped track can still clone it while
+    // another live track retains the source, without retaining it itself.
+    struct CanvasSource {};
+    std::shared_ptr<CanvasSource> capture;
+    std::weak_ptr<CanvasSource> source;
 };
 using MediaStreamTrackHandle = std::shared_ptr<MediaStreamTrack>;
 
@@ -73,6 +78,8 @@ create_media_stream_track(std::string kind, std::shared_ptr<MediaStreamAudioTap>
     auto track = std::make_shared<MediaStreamTrack>();
     track->kind = std::move(kind);
     track->id = media_stream_identifier();
+    if (audio)
+        track->label = "MediaStreamAudioDestinationNode";
     track->audio = std::move(audio);
     return track;
 }
@@ -156,13 +163,16 @@ inline void media_stream_track_set_enabled(const MediaStreamTrackHandle& track, 
 /** `track.stop()`: ended for good; an audio track's readers fall silent. */
 inline void media_stream_track_stop(const MediaStreamTrackHandle& track) {
     track->state->live.store(false);
+    track->capture.reset();
 }
 
 /** `track.clone()`: the same source, with the track's own enabled and ready state. */
 inline MediaStreamTrackHandle media_stream_track_clone(const MediaStreamTrackHandle& track) {
     auto clone = create_media_stream_track(track->kind, track->audio);
     clone->label = track->label;
-    clone->state->live.store(track->state->live.load());
+    clone->source = track->source;
+    clone->capture = clone->source.lock();
+    clone->state->live.store(track->state->live.load() || clone->capture != nullptr);
     clone->state->enabled.store(track->state->enabled.load());
     return clone;
 }
@@ -180,10 +190,16 @@ inline MediaStreamHandle media_stream_clone(const MediaStreamHandle& stream) {
  * consumer encodes its frames (there is no media recording encoder).
  */
 inline MediaStreamHandle canvas_capture_stream(js::Nullable<double> frame_rate) {
-    if (frame_rate && (std::isnan(*frame_rate) || *frame_rate < 0))
+    if (frame_rate && !std::isfinite(*frame_rate))
+        throw js::NamedError("TypeError", "Expected a finite frame rate.");
+    if (frame_rate && *frame_rate < 0)
         throw js::make_dom_exception("Given frame rate is not supported.", "NotSupportedError");
     js::Array<MediaStreamTrackHandle> tracks;
-    tracks.push_back(create_media_stream_track("video"));
+    auto video = create_media_stream_track("video");
+    video->label = media_stream_identifier();
+    video->capture = std::make_shared<MediaStreamTrack::CanvasSource>();
+    video->source = video->capture;
+    tracks.push_back(std::move(video));
     return create_media_stream(tracks);
 }
 
@@ -196,17 +212,16 @@ inline bool media_recorder_type_supported(const std::string&) { return false; }
  * included. T is the never-constructed recorder.
  */
 template <typename T> T media_recorder_unsupported(const std::string& mime_type) {
-    return opaque_throw<T>(std::make_exception_ptr(js::make_dom_exception(
+    throw js::make_dom_exception(
         mime_type.empty()
             ? "Failed to construct 'MediaRecorder': no media recording encoder is available."
             : "Failed to construct 'MediaRecorder': Unsupported mimeType: " + mime_type,
-        "NotSupportedError")));
+        "NotSupportedError");
 }
 
 /** A member of a never-constructed recorder or recording event: unreachable by construction. */
 template <typename T> T uninhabited_member(std::string_view member) {
-    return opaque_throw<T>(std::make_exception_ptr(
-        std::logic_error(std::string(member) + " has no native instance to read.")));
+    throw std::logic_error(std::string(member) + " has no native instance to read.");
 }
 
 } // namespace bbl::pal

@@ -13,6 +13,7 @@ import {
 import {
     generationValue,
     type GenerationValue,
+    type EngineFacts,
     possibleValues,
     recordMember,
     UNKNOWN_AT_GENERATION,
@@ -46,6 +47,7 @@ import {
     WEB_STORAGE_AREAS,
 } from "../compiler/web-storage.js";
 import {
+    constructedEventFieldsCpp,
     eventParameterUse,
     eventRecordCpp,
     isRecordEventFamily,
@@ -136,10 +138,15 @@ import {
     snakeCase,
     stringLiteral as cppStringLiteral,
 } from "../cpp-literals.js";
-import { MEDIA_QUERY, windowViewportSizeCpp } from "../compiler/canvas.js";
+import {
+    IR_CANVAS_HEADER,
+    MEDIA_QUERY,
+    windowViewportSizeCpp,
+} from "../compiler/canvas.js";
 import {
     AUDIO_NODE_FACTORIES,
     AUDIO_PARAM_SCHEDULES,
+    MEDIA_STREAM_TRACK_LISTS,
 } from "../compiler/web-audio-members.js";
 import { webAudioMemberCall } from "../lowering/web-platform-schema.js";
 import { regexpConstruction } from "../compiler/regexp-unicode.js";
@@ -152,6 +159,7 @@ import {
     uiSetStylePropertyCpp,
 } from "../compiler/ui-style-properties.js";
 import {
+    IR_WEB_FILES_HEADER,
     uiElementLoadErrorListenerCpp,
     uiStyleSurfaceRefusal,
     uiStyleWrite,
@@ -163,8 +171,8 @@ import {
 } from "../compiler/math-intrinsics.js";
 
 import type ts from "typescript";
-import { mayReachToJson } from "../compiler/type-facts.js";
-import { jsonAbsenceCpp } from "../compiler/values/model.js";
+import { mayReachToJson, presentMembers } from "../compiler/type-facts.js";
+import { libraryName } from "../compiler/symbols.js";
 
 /**
  * How emission holds a value: unboxed, as a `bbl::ir::Value`, or (an
@@ -685,6 +693,22 @@ interface NativeIntrinsicRow {
     readonly spell: Speller;
     readonly features: readonly Feature[];
     readonly header?: string;
+    /** Boxed helpers used only in the body spelling the operation, never in declarations. */
+    readonly bodyHeader?: string;
+}
+
+/** A row factory for one body header: `shared` features precede each row's own. */
+function bodyHeaderRow(bodyHeader: string, shared: readonly Feature[] = []) {
+    return (
+        name: string,
+        spell: Speller,
+        features: readonly Feature[] = [],
+    ): NativeIntrinsicRow => ({
+        name,
+        spell,
+        features: [...shared, ...features],
+        bodyHeader,
+    });
 }
 
 const infinity = "std::numeric_limits<double>::infinity()";
@@ -1878,6 +1902,38 @@ function uiRows(): [string, Speller][] {
                 held: "void",
             };
         };
+    const insertSiblings =
+        (method: "before" | "after" | "replaceWith"): Speller =>
+        (call, spelling) => {
+            const nodes = plainArguments(
+                call,
+                spelling,
+                0,
+                Number.POSITIVE_INFINITY,
+            );
+            const eng = domEngine(spelling);
+            const target = element(
+                call.receiver,
+                spelling,
+                `ChildNode.${method} target`,
+            );
+            const items = nodes.map((arg) =>
+                arg.held === heldHandle("ui-element")
+                    ? arg.cpp
+                    : arg.held === "string"
+                      ? `bbl::ui_create_text_node(${eng}, ${arg.cpp})`
+                      : `[&](const bbl::ir::Value& v) -> bbl::UiElementHandle { return v.is<std::string>() ? bbl::ui_create_text_node(${eng}, bbl::ir::to_string(v)) : bbl::ir::unbox_engine<bbl::UiElementHandle>(v, "a DOM node"); }(${spelling.convert(arg, "value")})`,
+            );
+            const args = `${eng}, node, {${items.join(", ")}}`;
+            const insert =
+                method === "replaceWith"
+                    ? `bbl::ui_replace_with(${args})`
+                    : `bbl::ui_insert_siblings(${args}, ${method === "after" ? "true" : "false"})`;
+            return {
+                cpp: `[&](bbl::UiElementHandle node) { ${insert}; }(${target})`,
+                held: "void",
+            };
+        };
     const classList =
         (method: "add" | "remove" | "toggle"): Speller =>
         (call, spelling) => {
@@ -2182,6 +2238,49 @@ function uiRows(): [string, Speller][] {
             },
         ],
         [
+            "Node.prototype.cloneNode",
+            (call, spelling) => {
+                const [deep] = plainArguments(call, spelling, 0, 1);
+                const node = element(
+                    call.receiver,
+                    spelling,
+                    "cloneNode's node",
+                );
+                const depth = deep
+                    ? spelling.convert(deep, "boolean")
+                    : "false";
+                return {
+                    cpp: `bbl::ui_clone_node(${domEngine(spelling)}, ${node}, ${depth})`,
+                    held: heldHandle("ui-element"),
+                };
+            },
+        ],
+        [
+            "Element.prototype.insertAdjacentElement",
+            (call, spelling) => {
+                const [position, inserted] = plainArguments(
+                    call,
+                    spelling,
+                    2,
+                    2,
+                );
+                const target = element(
+                    call.receiver,
+                    spelling,
+                    "insertAdjacentElement's target",
+                );
+                const child = element(
+                    inserted,
+                    spelling,
+                    "insertAdjacentElement's element",
+                );
+                return {
+                    cpp: `bbl::ir::nullable_engine(bbl::ui_insert_adjacent_element(${domEngine(spelling)}, ${target}, ${spelling.string(position!)}, ${child}))`,
+                    held: "value",
+                };
+            },
+        ],
+        [
             "Node.prototype.insertBefore",
             (call, spelling) => {
                 const [child, ref] = plainArguments(call, spelling, 2, 2);
@@ -2203,33 +2302,24 @@ function uiRows(): [string, Speller][] {
             },
         ],
         [
-            "ChildNode.prototype.replaceWith",
+            "Element.prototype.scrollIntoView",
             (call, spelling) => {
-                const nodes = plainArguments(
-                    call,
-                    spelling,
-                    0,
-                    Number.POSITIVE_INFINITY,
-                );
-                const eng = domEngine(spelling);
+                const [arg] = plainArguments(call, spelling, 0, 1);
                 const target = element(
                     call.receiver,
                     spelling,
-                    "replaceWith's node",
+                    "scrollIntoView's element",
                 );
-                const items = nodes.map((arg) =>
-                    arg.held === heldHandle("ui-element")
-                        ? arg.cpp
-                        : arg.held === "string"
-                          ? `bbl::ui_create_text_node(${eng}, ${arg.cpp})`
-                          : `[&](const bbl::ir::Value& v) -> bbl::UiElementHandle { return v.is<std::string>() ? bbl::ui_create_text_node(${eng}, bbl::ir::to_string(v)) : bbl::ir::unbox_engine<bbl::UiElementHandle>(v, "a DOM node"); }(${spelling.convert(arg, "value")})`,
-                );
+                const engine = domEngine(spelling);
                 return {
-                    cpp: `bbl::ui_replace_with(${eng}, ${target}, {${items.join(", ")}})`,
+                    cpp: `[&](bbl::UiElementHandle node) { bbl::ir::scroll_into_view(${engine}, node, ${optionalValue(spelling, arg)}); }(${target})`,
                     held: "void",
                 };
             },
         ],
+        ["ChildNode.prototype.before", insertSiblings("before")],
+        ["ChildNode.prototype.after", insertSiblings("after")],
+        ["ChildNode.prototype.replaceWith", insertSiblings("replaceWith")],
         [
             "Node.prototype.appendChild",
             (call, spelling) => {
@@ -2291,55 +2381,8 @@ function uiRows(): [string, Speller][] {
                 };
             },
         ],
-        [
-            "Event",
-            (call, spelling) => {
-                const [type] = plainArguments(call, spelling, 1, 2);
-                return {
-                    cpp: `[](const std::string& t) { static const bbl::ir::Shape& s = bbl::ir::Shape::literal({"type"}); return bbl::ir::make_object(s, {bbl::ir::Value(t)}); }(${spelling.string(type!)})`,
-                    held: "value",
-                };
-            },
-        ],
-        [
-            "KeyboardEvent",
-            (call, spelling) => {
-                plainArguments(call, spelling, 1, 2);
-                return {
-                    cpp: "bbl::ir::make_literal()",
-                    held: "value",
-                };
-            },
-        ],
-        [
-            "EventTarget.prototype.dispatchEvent",
-            (call, spelling) => {
-                plainArguments(call, spelling, 1, 1);
-                return {
-                    cpp: "true",
-                    held: "boolean",
-                };
-            },
-        ],
         ["ParentNode.prototype.append", appendNodes(false)],
         ["ParentNode.prototype.replaceChildren", appendNodes(true)],
-        [
-            "ChildNode.prototype.after",
-            (call, spelling) => {
-                const target = element(
-                    call.receiver,
-                    spelling,
-                    "ChildNode.after target",
-                );
-                const nodes = plainArguments(call, spelling, 0, 16).map((arg) =>
-                    element(arg, spelling, "ChildNode.after node"),
-                );
-                return {
-                    cpp: `bbl::ui_insert_siblings(${domEngine(spelling)}, ${target}, {${nodes.join(", ")}}, true)`,
-                    held: "void",
-                };
-            },
-        ],
         [
             "Element.prototype.insertAdjacentHTML",
             (call, spelling) => {
@@ -2385,24 +2428,6 @@ function uiRows(): [string, Speller][] {
                 };
             },
         ],
-        // `new ImageData(rgba, width, height)`: its pixels (a
-        // Uint8ClampedArray, as the constructor takes) and its size, an
-        // object the program reads as the platform's.
-        [
-            "ImageData",
-            (call, spelling) => {
-                const [rgba, width, height] = plainArguments(
-                    call,
-                    spelling,
-                    3,
-                    3,
-                );
-                return {
-                    cpp: `[&](bbl::ir::Value data, double width, double height) { static const bbl::ir::Shape& shape = bbl::ir::Shape::literal({"data", "width", "height"}); return bbl::ir::make_object(shape, {std::move(data), bbl::ir::Value(width), bbl::ir::Value(height)}); }(${spelling.convert(rgba!, "value")}, ${spelling.number(width!)}, ${spelling.number(height!)})`,
-                    held: "value",
-                };
-            },
-        ],
         // `drawImage(source, ...)` from a canvas or img element, at two,
         // four or eight coordinates (`ui_canvas_draw_image`).
         [
@@ -2418,6 +2443,23 @@ function uiRows(): [string, Speller][] {
                     spelling.refuse(
                         "drawImage takes (image, dx, dy), (image, dx, dy, dw, dh) or (image, sx, sy, sw, sh, dx, dy, dw, dh).",
                     );
+                if (offscreen2DReceiver(spelling)) {
+                    if (
+                        intrinsicInterface(spelling.argument(0)) !==
+                        "ImageBitmap"
+                    )
+                        spelling.refuse(
+                            "Offscreen 2D drawImage requires an ImageBitmap source.",
+                        );
+                    return {
+                        cpp: `bbl::pal::offscreen_canvas_draw_image(bbl::ir::offscreen_context(${receiver(call, spelling, "value")}), bbl::ir::image_bitmap(${spelling.convert(source!, "value")}), ${coordinates.map((each) => spelling.number(each)).join(", ")})`,
+                        held: "void",
+                    };
+                }
+                if (intrinsicInterface(spelling.argument(0)) === "ImageBitmap")
+                    spelling.refuse(
+                        "Drawing an ImageBitmap requires an OffscreenCanvas 2D context.",
+                    );
                 return {
                     cpp: `bbl::ui_canvas_draw_image(${domEngine(spelling)}, ${element(call.receiver, spelling, "A 2D context")}, ${element(source, spelling, "drawImage's canvas or img source")}, ${coordinates.map((each) => spelling.number(each)).join(", ")})`,
                     held: "void",
@@ -2429,6 +2471,11 @@ function uiRows(): [string, Speller][] {
             "CanvasImageData.prototype.putImageData",
             (call, spelling) => {
                 const [image, dx, dy] = plainArguments(call, spelling, 3, 3);
+                if (offscreen2DReceiver(spelling))
+                    return {
+                        cpp: `bbl::ir::offscreen_put_image_data(${receiver(call, spelling, "value")}, ${spelling.convert(image!, "value")}, ${spelling.number(dx!)}, ${spelling.number(dy!)})`,
+                        held: "void",
+                    };
                 return {
                     cpp: `[&](const bbl::ir::Value image, double dx, double dy) { bbl::ir::PropertyCache data, width, height; bbl::ui_canvas_put_image_data(${domEngine(spelling)}, ${element(call.receiver, spelling, "A 2D context")}, bbl::ir::typed_array<bbl::js::ClampedByte>(bbl::ir::get(image, "data", data), "putImageData"), bbl::ir::to_number(bbl::ir::get(image, "width", width)), bbl::ir::to_number(bbl::ir::get(image, "height", height)), dx, dy); }(${spelling.convert(image!, "value")}, ${spelling.number(dx!)}, ${spelling.number(dy!)})`,
                     held: "void",
@@ -2438,6 +2485,13 @@ function uiRows(): [string, Speller][] {
         [
             "CanvasImageData.prototype.getImageData",
             (call, spelling) => {
+                if (offscreen2DReceiver(spelling)) {
+                    const coords = plainArguments(call, spelling, 4, 4);
+                    return {
+                        cpp: `bbl::ir::offscreen_image_data(${receiver(call, spelling, "value")}, ${coords.map((arg) => spelling.number(arg)).join(", ")})`,
+                        held: "value",
+                    };
+                }
                 const [sx, sy, sw, sh] = plainArguments(call, spelling, 4, 5);
                 return {
                     cpp: `[&](double sx, double sy, double sw, double sh) -> bbl::ir::Value { auto img = bbl::ui_canvas_get_image_data(${domEngine(spelling)}, ${element(call.receiver, spelling, "A 2D context")}, sx, sy, sw, sh); static const bbl::ir::Shape& s = bbl::ir::Shape::literal({"width", "height", "data"}); return bbl::ir::make_object(s, {bbl::ir::Value(img.width), bbl::ir::Value(img.height), bbl::ir::u8_value(img.data)}); }(${spelling.number(sx!)}, ${spelling.number(sy!)}, ${spelling.number(sw!)}, ${spelling.number(sh!)})`,
@@ -2458,6 +2512,22 @@ function uiRows(): [string, Speller][] {
                     ).map((argument, index) =>
                         spelling.convert(argument, method.parameters[index]!),
                     );
+                    if (offscreen2DReceiver(spelling)) {
+                        const ctx = receiver(call, spelling, "value");
+                        if (name === "fillRect")
+                            return {
+                                cpp: `bbl::ir::offscreen_fill_rect(${ctx}, ${args.join(", ")})`,
+                                held: "void",
+                            };
+                        if (name === "clearRect")
+                            return {
+                                cpp: `bbl::pal::retain_canvas_clear_rect(bbl::ir::offscreen_state(${ctx}), ${args.join(", ")})`,
+                                held: "void",
+                            };
+                        spelling.refuse(
+                            `Offscreen 2D ${name} is not supported.`,
+                        );
+                    }
                     return {
                         cpp: canvas2DCallCpp(
                             domEngine(spelling),
@@ -2674,6 +2744,10 @@ function uiRows(): [string, Speller][] {
                     if (
                         style === undefined &&
                         lowerAttr !== "href" &&
+                        !(
+                            lowerAttr === "type" &&
+                            spelling.receiverInterface() === "HTMLButtonElement"
+                        ) &&
                         UI_PROJECTED_ATTRIBUTES.has(lowerAttr)
                     )
                         spelling.refuse(
@@ -2852,34 +2926,54 @@ function uiRows(): [string, Speller][] {
                     "getComputedStyle's element",
                 );
                 const props = [
-                    ["display", "display"],
-                    ["opacity", "opacity"],
-                    ["visibility", "visibility"],
-                    ["zIndex", "z-index"],
-                    ["fontFamily", "font-family"],
-                    ["fontSize", "font-size"],
-                    ["fontWeight", "font-weight"],
-                    ["fontStyle", "font-style"],
-                    ["color", "color"],
-                    ["backgroundColor", "background-color"],
-                    ["position", "position"],
-                    ["pointerEvents", "pointer-events"],
-                    ["overflow", "overflow"],
-                    ["width", "width"],
-                    ["height", "height"],
-                ] as const;
-                const propEntries = props
+                    "display",
+                    "opacity",
+                    "visibility",
+                    "zIndex",
+                    "transform",
+                    "fontFamily",
+                    "fontSize",
+                    "fontWeight",
+                    "fontStyle",
+                    "color",
+                    "backgroundColor",
+                    "position",
+                    "pointerEvents",
+                    "overflow",
+                    "width",
+                    "height",
+                    "boxSizing",
+                    ...["Top", "Right", "Bottom", "Left"].flatMap((side) => [
+                        `padding${side}`,
+                        `border${side}Width`,
+                    ]),
+                ];
+                // CSSStyleDeclaration is live. Eagerly reading every exposed key
+                // also makes a Window flush layout for each newly requested key.
+                const getters = props
                     .map(
-                        ([, cssName]) =>
-                            `bbl::ir::Value(bbl::ui_computed_style(eng, el, "${cssName}"))`,
+                        (name) =>
+                            `bbl::ir::define_accessor(style, "${name}", reader("${cssStylePropertyName(name)}"), {});`,
                     )
-                    .join(", ");
-                const shapeKeys = [
-                    ...props.map(([jsName]) => `"${jsName}"`),
-                    '"getPropertyValue"',
-                ].join(", ");
+                    .join(" ");
                 return {
-                    cpp: `[&](bbl::Engine& eng, const bbl::UiElementHandle el) -> bbl::ir::Value { static const bbl::ir::Shape& shape = bbl::ir::Shape::literal({${shapeKeys}}); return bbl::ir::make_object(shape, {${propEntries}, bbl::ir::Value(bbl::ir::Function(bbl::js::make_closure(std::tuple<bbl::Engine*, bbl::UiElementHandle>{&eng, el}, [](auto& env, bbl::ir::Value, bbl::js::Array<bbl::ir::Value> args) -> bbl::ir::Value { const auto prop = args.size() > 0 ? bbl::ir::to_string(args[0]) : std::string{}; return bbl::ir::Value(bbl::ui_computed_style(*std::get<0>(env), std::get<1>(env), prop)); })))}); }(${engineCpp}, ${elCpp})`,
+                    cpp: [
+                        "[&](bbl::Engine& eng, bbl::UiElementHandle el) {",
+                        "auto style = bbl::ir::make_literal();",
+                        "const auto reader = [&](std::string_view key) {",
+                        "return bbl::ir::Value(bbl::ir::Function(bbl::js::make_closure(",
+                        "std::tuple<bbl::Engine*, bbl::UiElementHandle, std::string_view>{&eng, el, key},",
+                        "[](auto& env, bbl::ir::Value, bbl::js::Array<bbl::ir::Value> args) {",
+                        "auto [engine, element, name] = env;",
+                        "if (!name.empty()) return bbl::ir::Value(bbl::ui_computed_style(*engine, element, name));",
+                        "const auto prop = args.size() ? bbl::ir::to_string(args[0]) : std::string{};",
+                        "return bbl::ir::Value(bbl::ui_computed_style(*engine, element, prop));",
+                        "}))); };",
+                        getters,
+                        "bbl::ir::PropertyCache cache;",
+                        'bbl::ir::define(style, "getPropertyValue", reader({}), cache);',
+                        `return style; }(${engineCpp}, ${elCpp})`,
+                    ].join(" "),
                     held: "value",
                 };
             },
@@ -3230,16 +3324,13 @@ export const IR_GLOBAL_VALUES: ReadonlyMap<
     [
         "document",
         (spelling) => {
-            const engine = spelling.programEngine();
-            const hidden = engine ? `${engine}.document_hidden` : "false";
-            const vis = engine
-                ? documentVisibilityCpp(
-                      `${engine}.document_hidden`,
-                      "visibilityState",
-                  )
-                : 'std::string("visible")';
+            if (spelling.workerModule())
+                return spelling.refuse("A worker does not have a document.");
+            const engine = spelling.engine();
             return {
-                cpp: `[&]() -> bbl::ir::Value { static const bbl::ir::Shape& shape = bbl::ir::Shape::literal({"hidden", "visibilityState", "title", "fullscreenElement"}); return bbl::ir::make_object(shape, {bbl::ir::Value(${hidden}), bbl::ir::Value(${vis}), bbl::ir::Value(bbl::ir::document_title()), bbl::ir::Value(bbl::js::Null{})}); }()`,
+                cpp: engine
+                    ? `bbl::ir::document_object(${engine})`
+                    : "bbl::ir::standalone_document()",
                 held: "value",
             };
         },
@@ -3259,6 +3350,14 @@ export const IR_GLOBAL_VALUES: ReadonlyMap<
         }),
     ],
     ["isSecureContext", () => ({ cpp: "true", held: "boolean" })],
+    ["crossOriginIsolated", () => ({ cpp: "false", held: "boolean" })],
+    [
+        "ArrayBuffer",
+        () => ({
+            cpp: "bbl::ir::class_value(bbl::ir::array_buffer_class)",
+            held: "value",
+        }),
+    ],
     [
         "Object.prototype",
         () => ({
@@ -3267,7 +3366,6 @@ export const IR_GLOBAL_VALUES: ReadonlyMap<
         }),
     ],
     ["requestIdleCallback", () => ({ cpp: "bbl::ir::Value()", held: "value" })],
-    ["SharedArrayBuffer", () => ({ cpp: "bbl::ir::Value()", held: "value" })],
     [
         "Symbol.iterator",
         () => ({ cpp: 'std::string("@@iterator")', held: "string" }),
@@ -3474,6 +3572,26 @@ function mediaQueryListener(
     };
 }
 
+/** Structural listener interfaces may receive a DOM target or a program object.
+ * Feature reach and emission must make the same choice, including optional receivers. */
+export function structuralListenerName(
+    call: IrExpression,
+    host: EngineFacts | undefined,
+): string | undefined {
+    if (
+        !(host?.realm || host?.engine) ||
+        call.kind !== "call" ||
+        call.optional ||
+        call.callee.kind !== "method" ||
+        call.arguments.length < 2 ||
+        call.arguments.length > 3 ||
+        call.arguments.some((arg) => arg.spread)
+    )
+        return undefined;
+    const name = `EventTarget.prototype.${call.callee.name}`;
+    return ELEMENT_LISTENER_CHANGES.has(name) ? name : undefined;
+}
+
 /** The element listener changes a listener record may serve. */
 const ELEMENT_LISTENER_CHANGES: ReadonlySet<string> = new Set([
     "EventTarget.prototype.addEventListener",
@@ -3525,11 +3643,12 @@ function domListenerRows(): [string, Speller][] {
         );
     };
     const dynamicTargetPrelude = (
+        engine: string,
         methodName: string,
         jsMethodArgs: string,
         nativeListener = false,
     ): string =>
-        `${nativeListener ? "" : `if (raw_target.get_if<bbl::ir::ObjectRef>() && bbl::ir::has_property(raw_target, bbl::ir::Value(std::string(${cppStringLiteral(methodName)})))) { bbl::ir::MethodCache cache; static_cast<void>(bbl::ir::call_method(raw_target, ${cppStringLiteral(methodName)}, cache, bbl::js::Array<bbl::ir::Value>{${jsMethodArgs}})); return; } `}const bbl::DomEventTarget dom_target = [&]() -> bbl::DomEventTarget { if (const auto h = bbl::ir::engine_handle_if<bbl::UiElementHandle>(raw_target)) return bbl::DomEventTarget::node(h->value); if (const auto t = bbl::ir::engine_handle_if<bbl::DomEventTargetValue>(raw_target)) return t->target; if (raw_target.get_if<bbl::ir::ObjectRef>()) return bbl::DomEventTarget::window(); throw bbl::js::NamedError("TypeError", bbl::ir::type_of(raw_target) + " is not an EventTarget"); }(); `;
+        `${nativeListener ? "" : `if (raw_target.get_if<bbl::ir::ObjectRef>() && bbl::ir::has_property(raw_target, bbl::ir::Value(std::string(${cppStringLiteral(methodName)})))) { bbl::ir::MethodCache cache; static_cast<void>(bbl::ir::call_method(raw_target, ${cppStringLiteral(methodName)}, cache, bbl::js::Array<bbl::ir::Value>{${jsMethodArgs}})); return; } `}const auto dom_target = bbl::ir::require_event_target(${engine}, raw_target); `;
     const listenerTail = (params: {
         readonly addBody: string;
         readonly removeBody: string;
@@ -3573,6 +3692,7 @@ function domListenerRows(): [string, Speller][] {
             : addBody;
         const prelude = resolvedTarget.dynamic
             ? dynamicTargetPrelude(
+                  engineCpp,
                   methodName,
                   [
                       eventTypeValueCpp,
@@ -3781,7 +3901,7 @@ function domListenerRows(): [string, Speller][] {
                 );
                 if (windowDom) {
                     return {
-                        cpp: `[&](const bbl::ir::Value target) { if (target.get_if<bbl::ir::ObjectRef>() && bbl::ir::has_property(target, bbl::ir::Value(std::string("${methodName}")))) { bbl::ir::MethodCache cache; static_cast<void>(bbl::ir::call_method(target, "${methodName}", cache, bbl::js::Array<bbl::ir::Value>{${methodArgs}})); } else { ${windowDom.cpp}; } }(${receiver(call, spelling, "value")})`,
+                        cpp: `[&](const bbl::ir::Value target) { if (target.get_if<bbl::ir::ObjectRef>() && bbl::ir::has_property(target, bbl::ir::Value(std::string("${methodName}")))) { bbl::ir::MethodCache cache; static_cast<void>(bbl::ir::call_method(target, "${methodName}", cache, bbl::js::Array<bbl::ir::Value>{${methodArgs}})); } else if (target == bbl::ir::window_object()) { ${windowDom.cpp}; } else { throw bbl::js::NamedError("TypeError", "Expected a Window listener target."); } }(${receiver(call, spelling, "value")})`,
                         held: "void",
                     };
                 }
@@ -4318,8 +4438,7 @@ function domTargetChange(
  * engine, as an element's is; in an application realm, the window's error
  * and rejection reports (`window_on_application_error`) and its custom
  * events (`on_dom_custom`), each listener a function the call creates,
- * called with its event as a record (`application_error_value`,
- * `custom_event_value`).
+ * called with its error record or the original constructed event.
  */
 function windowListenerRows(): [string, Speller][] {
     const domChange = (
@@ -4440,8 +4559,7 @@ function windowListenerRows(): [string, Speller][] {
 
 /**
  * A custom event listener of the window or the document held as
- * `listener` (`on_dom_custom`), called with its event as a record
- * (`custom_event_value`), or its removal by the listener's identity.
+ * `listener` (`on_dom_custom`), or its removal by the listener's identity.
  */
 function customListenerChangeCpp(
     engine: string,
@@ -4912,6 +5030,11 @@ export function intrinsicCallFeatures(
     args: readonly IrArgument[],
     checker: ts.TypeChecker,
 ): readonly Feature[] {
+    if (
+        name === "createImageBitmap" &&
+        intrinsicInterface(args[0]?.value) !== "ImageData"
+    )
+        return ["browser:image-bitmap"];
     if (name === "JSON.stringify") {
         const value = args[0];
         return value &&
@@ -4996,10 +5119,326 @@ const WORKER_ROWS = workerRows();
 const WINDOW_LISTENER_ROWS = windowListenerRows();
 const WINDOW_OBJECT_ROWS = windowObjectRows();
 const WEB_STORAGE_ROWS = webStorageRows();
+/** The DOM library type, including a nullable context after a guard. */
+export function intrinsicInterface(
+    value: IrExpression | undefined,
+): string | undefined {
+    if (!value) return undefined;
+    const [type, ...others] = presentMembers(value.type);
+    return type && !others.length ? libraryName(type) : undefined;
+}
+
+const webFileRow = bodyHeaderRow(IR_WEB_FILES_HEADER, [
+    "platform:web-objects",
+    "browser:file",
+]);
+
+const OFFSCREEN_2D = "OffscreenCanvasRenderingContext2D";
+
+/** HTML and offscreen contexts share the Canvas* mixin declarations. */
+export function offscreen2DCall(
+    name: string,
+    receiver: IrExpression | undefined,
+): boolean {
+    return (
+        name.startsWith("Canvas") &&
+        intrinsicInterface(receiver) === OFFSCREEN_2D
+    );
+}
+
+/** Whether the spelled call's receiver is an offscreen 2D context. */
+function offscreen2DReceiver(spelling: IntrinsicSpelling): boolean {
+    return spelling.receiverInterface() === OFFSCREEN_2D;
+}
+
+function offscreenRows(): NativeIntrinsicRow[] {
+    const row = bodyHeaderRow(IR_CANVAS_HEADER);
+    return [
+        row("ImageData", (call, spelling) => {
+            const [first, second, third] = plainArguments(call, spelling, 2, 3);
+            return {
+                cpp: `bbl::ir::make_image_data(${spelling.convert(first!, "value")}, ${spelling.number(second!)}, ${optionalValue(spelling, third)})`,
+                held: "value",
+            };
+        }),
+        row("OffscreenCanvas", (call, spelling) => {
+            const [w, h] = plainArguments(call, spelling, 2, 2);
+            return {
+                cpp: `bbl::ir::make_offscreen_canvas(${spelling.number(w!)}, ${spelling.number(h!)})`,
+                held: "value",
+            };
+        }),
+        row("OffscreenCanvas.prototype.getContext", (call, spelling) => {
+            const [kind, settings] = plainArguments(call, spelling, 1, 2);
+            if (kind?.constant?.value !== "2d")
+                spelling.refuse(
+                    "OffscreenCanvas.getContext requires the known context '2d'.",
+                );
+            return {
+                cpp: `bbl::ir::offscreen_context_2d(${receiver(call, spelling, "value")}, ${optionalValue(spelling, settings)})`,
+                held: "value",
+            };
+        }),
+        row(
+            "OffscreenCanvas.prototype.convertToBlob",
+            (call, spelling) => {
+                const [settings] = plainArguments(call, spelling, 0, 1);
+                return {
+                    cpp: `bbl::ir::offscreen_blob(${receiver(call, spelling, "value")}, ${optionalValue(spelling, settings)})`,
+                    held: "value",
+                };
+            },
+            ["platform:web-objects", "image:canvas-encode"],
+        ),
+        row("createImageBitmap", (call, spelling) => {
+            const args = plainArguments(call, spelling, 1, 6);
+            const cropped = args.length >= 5;
+            if (args.length === 3 || args.length === 4)
+                spelling.refuse(
+                    "createImageBitmap requires a complete crop rectangle.",
+                );
+            const source = spelling.convert(args[0]!, "value");
+            const options = optionalValue(spelling, args[cropped ? 5 : 1]);
+            const kind = intrinsicInterface(spelling.argument(0));
+            if (kind === "Blob" || kind === "File") {
+                if (cropped)
+                    spelling.refuse(
+                        "Cropping an encoded Blob is not supported.",
+                    );
+                return {
+                    cpp: `bbl::ir::bitmap_from_blob(${source}, ${options})`,
+                    held: "value",
+                };
+            }
+            if (kind !== "ImageData")
+                spelling.refuse(
+                    "createImageBitmap requires ImageData or a Blob.",
+                );
+            const crop = cropped
+                ? `bbl::pal::ImageBitmapSourceRect{${args
+                      .slice(1, 5)
+                      .map((a) => spelling.number(a))
+                      .join(", ")}}`
+                : "std::nullopt";
+            return {
+                cpp: `bbl::ir::bitmap_from_data(${source}, ${crop}, ${options})`,
+                held: "value",
+            };
+        }),
+        row("ImageBitmap.prototype.close", (call, spelling) => {
+            plainArguments(call, spelling, 0, 0);
+            return {
+                cpp: `bbl::ir::image_bitmap(${receiver(call, spelling, "value")}).close()`,
+                held: "void",
+            };
+        }),
+    ];
+}
+
+function svgGeometryRows(): NativeIntrinsicRow[] {
+    const row = bodyHeaderRow("ir_dom_geometry.hpp");
+    return [
+        row(
+            "SVGGraphicsElement.prototype.getScreenCTM",
+            (call, spelling) => {
+                plainArguments(call, spelling, 0, 0);
+                return {
+                    cpp: `bbl::ir::screen_matrix(bbl::ui_svg_screen_ctm(${domEngine(spelling)}, ${element(call.receiver, spelling, "getScreenCTM's element")}))`,
+                    held: "value",
+                };
+            },
+            ["ui:rml"],
+        ),
+        row(
+            "SVGSVGElement.prototype.createSVGPoint",
+            (call, spelling) => {
+                plainArguments(call, spelling, 0, 0);
+                return {
+                    cpp: `(static_cast<void>(${element(call.receiver, spelling, "createSVGPoint's svg")}), bbl::ir::point_record(bbl::js::dom_point_origin()))`,
+                    held: "value",
+                };
+            },
+            ["ui:rml"],
+        ),
+        row("DOMPointReadOnly.prototype.matrixTransform", (call, spelling) => {
+            const [matrix] = plainArguments(call, spelling, 0, 1);
+            const type = intrinsicInterface(spelling.argument(0));
+            if (matrix && type !== "DOMMatrix" && type !== "DOMMatrixReadOnly")
+                spelling.refuse(
+                    "matrixTransform requires a 2D DOMMatrix or no argument.",
+                );
+            return {
+                cpp: `bbl::ir::transform_point(${receiver(call, spelling, "value")}, ${optionalValue(spelling, matrix)})`,
+                held: "value",
+            };
+        }),
+        row("DOMMatrixReadOnly.prototype.inverse", (call, spelling) => {
+            plainArguments(call, spelling, 0, 0);
+            return {
+                cpp: `bbl::ir::inverse_matrix(${receiver(call, spelling, "value")})`,
+                held: "value",
+            };
+        }),
+    ];
+}
+
+function indexedDbRows(): NativeIntrinsicRow[] {
+    const row = bodyHeaderRow("ir_indexed_db.hpp", [
+        "platform:web-objects",
+        "storage:indexeddb",
+    ]);
+    const method = (
+        name: string,
+        helper: string,
+        arity: number,
+        held: "value" | "void" = "value",
+    ) =>
+        row(name, (call, spelling) => {
+            const args = plainArguments(call, spelling, arity, arity);
+            const values = [
+                receiver(call, spelling, "value"),
+                ...args.map((arg) => spelling.convert(arg, "value")),
+            ];
+            return { cpp: `bbl::ir::${helper}(${values.join(", ")})`, held };
+        });
+    const namedStore = (name: string, helper: string) =>
+        row(name, (call, spelling) => {
+            const [store] = plainArguments(call, spelling, 1, 1);
+            return {
+                cpp: `bbl::ir::${helper}(${receiver(call, spelling, "value")}, ${spelling.string(store!)})`,
+                held: "value",
+            };
+        });
+    return [
+        row("indexedDB.open", (call, spelling) => {
+            const [name, version] = plainArguments(call, spelling, 1, 2);
+            return {
+                cpp: `bbl::ir::idb_open(${spelling.string(name!)}, ${optionalValue(spelling, version)})`,
+                held: "value",
+            };
+        }),
+        method("IDBDatabase.prototype.close", "idb_close", 0, "void"),
+        namedStore(
+            "IDBDatabase.prototype.createObjectStore",
+            "idb_create_object_store",
+        ),
+        row("IDBDatabase.prototype.transaction", (call, spelling) => {
+            const [stores, mode] = plainArguments(call, spelling, 1, 2);
+            return {
+                cpp: `bbl::ir::idb_transaction(${receiver(call, spelling, "value")}, ${spelling.convert(stores!, "value")}, ${optionalValue(spelling, mode)})`,
+                held: "value",
+            };
+        }),
+        namedStore("IDBTransaction.prototype.objectStore", "idb_object_store"),
+        method("IDBObjectStore.prototype.get", "idb_store_get", 1),
+        method("IDBObjectStore.prototype.put", "idb_store_put", 2),
+        method("IDBObjectStore.prototype.delete", "idb_store_delete", 1),
+        method(
+            "IDBObjectStore.prototype.openCursor",
+            "idb_store_open_cursor",
+            0,
+        ),
+        method(
+            "IDBCursor.prototype.continue",
+            "idb_cursor_continue",
+            0,
+            "void",
+        ),
+    ];
+}
+
+/** Constructed DOM events and their synchronous dispatch share the PAL's owned payload. */
+function syntheticEventRows(): NativeIntrinsicRow[] {
+    const row = bodyHeaderRow("ir_synthetic_events.hpp", [
+        "platform:web-objects",
+        "input:dom",
+        "ui:rml",
+        "data:json",
+    ]);
+    const constructors = {
+        Event: "Event",
+        KeyboardEvent: "Event",
+        MouseEvent: "Mouse",
+        PointerEvent: "Pointer",
+        WheelEvent: "Wheel",
+    };
+    return [
+        ...Object.entries(constructors).map(([name, kind]) =>
+            row(name, (call, spelling) => {
+                const [type, init] = plainArguments(call, spelling, 1, 2);
+                return {
+                    cpp: `bbl::ir::make_synthetic_event(${spelling.string(type!)}, ${optionalValue(spelling, init)}, bbl::DomInputEventKind::${kind}, ${name === "KeyboardEvent"}, ${constructedEventFieldsCpp(name)})`,
+                    held: "value",
+                };
+            }),
+        ),
+        ...[...DISPATCH_CUSTOM_EVENTS.values()].map(({ name, target }) =>
+            row(name, (call, spelling) => {
+                const [type, init] = plainArguments(call, spelling, 1, 2);
+                const event = type!.constant?.value;
+                if (typeof event !== "string" || !isCustomDomEventName(event))
+                    return spelling.refuse(
+                        "A dispatched CustomEvent's type is a custom event name generation knows.",
+                    );
+                return {
+                    cpp: `bbl::ir::dispatch_custom_event(${domEngine(spelling)}, bbl::DomEventTarget::${target}(), ${cppStringLiteral(event)}, ${optionalValue(spelling, init)})`,
+                    held: "boolean",
+                };
+            }),
+        ),
+        row("EventTarget.prototype.dispatchEvent", (call, spelling) => {
+            const [event] = plainArguments(call, spelling, 1, 1);
+            const surface = spelling.surfaceCanvasEngine();
+            const target = surface
+                ? "bbl::DomEventTarget::canvas()"
+                : receiver(call, spelling, "value");
+            return {
+                cpp: `bbl::ir::dispatch_event(${surface ?? domEngine(spelling)}, ${target}, ${spelling.convert(event!, "value")})`,
+                held: "boolean",
+            };
+        }),
+    ];
+}
+
 const NATIVE_INTRINSIC_ROWS: readonly NativeIntrinsicRow[] = [
+    {
+        name: "structuredClone",
+        spell: dynamicFunction("structured_clone", 1, 2, "value"),
+        features: [],
+        bodyHeader: "ir_clone.hpp",
+    },
+    ...syntheticEventRows(),
+    ...indexedDbRows(),
+    ...offscreenRows(),
+    ...svgGeometryRows(),
+
+    {
+        name: "HTMLCanvasElement.prototype.toDataURL",
+        features: ["ui:rml", "image:canvas-encode"],
+        spell(call, spelling) {
+            const [type, quality] = plainArguments(call, spelling, 0, 2);
+            if (spelling.engineCanvasReceiver() || spelling.surfaceClientBox())
+                spelling.refuse(
+                    "toDataURL requires a retained 2D canvas, not an engine surface.",
+                );
+            const canvas = element(call.receiver, spelling, "A canvas");
+            const mime = type ? spelling.string(type) : "std::nullopt";
+            // Canvas accepts only a number as the quality hint, without coercion.
+            const hint = !quality
+                ? "std::nullopt"
+                : quality.held === "number"
+                  ? quality.cpp
+                  : `[](const bbl::ir::Value& v) -> std::optional<double> { if (const auto* n = v.get_if<double>()) return *n; return std::nullopt; }(${spelling.convert(quality, "value")})`;
+            return {
+                cpp: `bbl::ui_canvas_to_data_url(${domEngine(spelling)}, ${canvas}, ${mime}, ${hint})`,
+                held: "string",
+            };
+        },
+    },
     ...webDataRows(),
     ...webStreamRows(),
     ...objectUrlRows(),
+    ...mediaStreamRows(),
     ...webAudioRows(),
     ...localeRows(),
 ];
@@ -5016,6 +5455,12 @@ export const IR_INTRINSIC_HEADERS: ReadonlyMap<string, string> = new Map(
     ),
 );
 
+export const IR_BODY_HEADERS: ReadonlyMap<string, string> = new Map(
+    NATIVE_INTRINSIC_ROWS.flatMap((row): [string, string][] =>
+        row.bodyHeader ? [[row.name, row.bodyHeader]] : [],
+    ),
+);
+
 /** The features an intrinsic's native operations need, reached where it is called. */
 export const INTRINSIC_FEATURES: ReadonlyMap<string, readonly Feature[]> =
     new Map([
@@ -5027,13 +5472,9 @@ export const INTRINSIC_FEATURES: ReadonlyMap<string, readonly Feature[]> =
             "HTMLTableElement.prototype.createTBody",
             "HTMLTableElement.prototype.createTHead",
             "HTMLTableSectionElement.prototype.insertRow",
-            "Element.prototype.insertAdjacentElement",
-            "Element.prototype.scrollIntoView",
             "Element.prototype.requestFullscreen",
-            "Node.prototype.cloneNode",
-            "SVGGraphicsElement.prototype.getScreenCTM",
-            "SVGSVGElement.prototype.createSVGPoint",
         ].map((name): [string, readonly Feature[]] => [name, ["ui:rml"]]),
+
         ...[...WORKER_ROWS.map(([name]) => name), "self"].map(
             (name): [string, readonly Feature[]] => [
                 name,
@@ -5050,12 +5491,6 @@ export const INTRINSIC_FEATURES: ReadonlyMap<string, readonly Feature[]> =
                 ? ["input:gamepad"]
                 : ["platform:window", "ui:rml"],
         ]),
-        ...[...DISPATCH_CUSTOM_EVENTS.values()].map(
-            ({ name }): [string, readonly Feature[]] => [
-                name,
-                ["input:dom", "data:json"],
-            ],
-        ),
         ...WEB_STORAGE_ROWS.map(([name]): [string, readonly Feature[]] => [
             name,
             [WEB_STORAGE_AREAS[webStorageArea(name)].feature],
@@ -6366,7 +6801,7 @@ function webDataRows(): NativeIntrinsicRow[] {
             return {
                 cpp: surface
                     ? `bbl::ir::make_dom_rect(0.0, 0.0, ${surface.width}, ${surface.height})`
-                    : `[](const bbl::UiClientRect& box) { return bbl::ir::make_dom_rect(box.left, box.top, box.offset_width, box.offset_height); }(bbl::ui_get_client_rect(${domEngine(spelling)}, ${element(call.receiver, spelling, "A measured element")}))`,
+                    : `[](const bbl::UiClientRect& box) { return bbl::ir::make_dom_rect(box.left, box.top, box.bounding_width, box.bounding_height); }(bbl::ui_get_client_rect(${domEngine(spelling)}, ${element(call.receiver, spelling, "A measured element")}))`,
                 held: "value",
             };
         }),
@@ -6388,14 +6823,8 @@ function objectUrlRows(): NativeIntrinsicRow[] {
                 `${name} outside an application realm is not spelled yet.`,
             );
     };
-    const row = (name: string, spell: Speller): NativeIntrinsicRow => ({
-        name,
-        spell,
-        header: "ir_web_files.hpp",
-        features: ["platform:web-objects", "browser:file"],
-    });
     return [
-        row("URL.createObjectURL", (call, spelling) => {
+        webFileRow("URL.createObjectURL", (call, spelling) => {
             inRealm("URL.createObjectURL", spelling);
             const [blob] = plainArguments(call, spelling, 1, 1);
             return {
@@ -6403,7 +6832,7 @@ function objectUrlRows(): NativeIntrinsicRow[] {
                 held: "string",
             };
         }),
-        row("URL.revokeObjectURL", (call, spelling) => {
+        webFileRow("URL.revokeObjectURL", (call, spelling) => {
             inRealm("URL.revokeObjectURL", spelling);
             const [url] = plainArguments(call, spelling, 1, 1);
             return {
@@ -6411,6 +6840,133 @@ function objectUrlRows(): NativeIntrinsicRow[] {
                 held: "void",
             };
         }),
+    ];
+}
+
+/** Canvas and stream objects need no audio graph. The graph factories share their handles. */
+function mediaStreamRows(): NativeIntrinsicRow[] {
+    const row = (
+        name: string,
+        spell: Speller,
+        bodyHeader?: string,
+    ): NativeIntrinsicRow => ({
+        name,
+        spell,
+        features: ["platform:media-stream"],
+        ...(bodyHeader ? { bodyHeader } : {}),
+    });
+    const stream = heldHandle("media-stream");
+    const track = heldHandle("media-stream-track");
+    return [
+        row(
+            "MediaStream",
+            (call, spelling) => {
+                const [source] = plainArguments(call, spelling, 0, 1);
+                return {
+                    cpp: source
+                        ? `bbl::ir::construct_media_stream(${spelling.convert(source, "value")})`
+                        : "bbl::pal::create_media_stream()",
+                    held: stream,
+                };
+            },
+            "ir_media_stream.hpp",
+        ),
+        row(
+            "HTMLCanvasElement.prototype.captureStream",
+            (call, spelling) => {
+                const [rate] = plainArguments(call, spelling, 0, 1);
+                return {
+                    cpp: `(static_cast<void>(${receiver(call, spelling, "value")}), bbl::ir::capture_stream(${optionalValue(spelling, rate)}))`,
+                    held: stream,
+                };
+            },
+            "ir_media_stream.hpp",
+        ),
+        ...MEDIA_STREAM_TRACK_LISTS.map(([name]) =>
+            row(`MediaStream.prototype.${name}`, (call, spelling) => {
+                plainArguments(call, spelling, 0, 0);
+                const list = webAudioMemberCall("MediaStream", name)(
+                    receiver(call, spelling, stream),
+                    [],
+                );
+                return { cpp: `bbl::ir::engine_array(${list})`, held: "value" };
+            }),
+        ),
+        ...(["addTrack", "removeTrack"] as const).map((name) =>
+            row(`MediaStream.prototype.${name}`, (call, spelling) => {
+                const [item] = plainArguments(call, spelling, 1, 1);
+                return {
+                    cpp: webAudioMemberCall("MediaStream", name)(
+                        receiver(call, spelling, stream),
+                        [spelling.convert(item!, track)],
+                    ),
+                    held: "void",
+                };
+            }),
+        ),
+        row("MediaStream.prototype.getTrackById", (call, spelling) => {
+            const [id] = plainArguments(call, spelling, 1, 1);
+            const found = webAudioMemberCall("MediaStream", "getTrackById")(
+                receiver(call, spelling, stream),
+                [spelling.string(id!)],
+            );
+            return { cpp: `bbl::ir::nullable_engine(${found})`, held: "value" };
+        }),
+        ...(
+            [
+                ["MediaStream", "clone", stream],
+                ["MediaStreamTrack", "clone", track],
+                ["MediaStreamTrack", "stop", track],
+            ] as const
+        ).map(([record, name, owner]) =>
+            row(`${record}.prototype.${name}`, (call, spelling) => {
+                plainArguments(call, spelling, 0, 0);
+                return {
+                    cpp: webAudioMemberCall(record, name)(
+                        receiver(call, spelling, owner),
+                        [],
+                    ),
+                    held: name === "stop" ? "void" : owner,
+                };
+            }),
+        ),
+        row(
+            "MediaRecorder.isTypeSupported",
+            (call, spelling) => {
+                const [type] = plainArguments(call, spelling, 1, 1);
+                return {
+                    cpp: `bbl::pal::media_recorder_type_supported(${spelling.string(type!)})`,
+                    held: "boolean",
+                };
+            },
+            "pal_media_stream.hpp",
+        ),
+        row(
+            "MediaRecorder",
+            (call, spelling) => {
+                const [source, options] = plainArguments(call, spelling, 1, 2);
+                return {
+                    cpp: `bbl::ir::construct_media_recorder(${spelling.convert(source!, stream)}, ${optionalValue(spelling, options)})`,
+                    held: "value",
+                };
+            },
+            "ir_media_stream.hpp",
+        ),
+        ...(["start", "stop", "pause", "resume", "requestData"] as const).map(
+            (name) =>
+                row(`MediaRecorder.prototype.${name}`, (call, spelling) => {
+                    const [time] = plainArguments(
+                        call,
+                        spelling,
+                        0,
+                        name === "start" ? 1 : 0,
+                    );
+                    return {
+                        cpp: `(static_cast<void>(${receiver(call, spelling, "value")}), static_cast<void>(${optionalValue(spelling, time)}), bbl::pal::uninhabited_member<void>("MediaRecorder.${name}"))`,
+                        held: "void",
+                    };
+                }),
+        ),
     ];
 }
 
@@ -6495,7 +7051,7 @@ function webAudioRows(): NativeIntrinsicRow[] {
             (call, spelling) => {
                 const [st] = plainArguments(call, spelling, 1, 1);
                 return {
-                    cpp: `bbl::pal::audio_create_media_stream_source(${context(call, spelling)}, bbl::ir::unbox_engine<std::shared_ptr<bbl::pal::MediaStream>>(${spelling.convert(st!, "value")}, "a media-stream"))`,
+                    cpp: `bbl::pal::audio_create_media_stream_source(${context(call, spelling)}, ${spelling.convert(st!, heldHandle("media-stream"))})`,
                     held: heldHandle("audio-node"),
                 };
             },
@@ -6663,21 +7219,10 @@ function webStreamRows(): NativeIntrinsicRow[] {
         header: "ir_web_streams.hpp",
         features: ["platform:web-objects", ...extra],
     });
-    const fileRow = (name: string, spell: Speller): NativeIntrinsicRow => ({
-        name,
-        spell,
-        header: "ir_web_files.hpp",
-        features: ["platform:web-objects", "browser:file"],
-    });
-    const compressionRow = (
-        name: string,
-        spell: Speller,
-    ): NativeIntrinsicRow => ({
-        name,
-        spell,
-        header: "ir_web_compression.hpp",
-        features: ["platform:web-objects", "platform:compression"],
-    });
+    const compressionRow = bodyHeaderRow("ir_web_compression.hpp", [
+        "platform:web-objects",
+        "platform:compression",
+    ]);
     const inRealm = (name: string, spelling: IntrinsicSpelling): void => {
         if (!spelling.realm())
             spelling.refuse(
@@ -6748,12 +7293,16 @@ function webStreamRows(): NativeIntrinsicRow[] {
             "Blob.prototype.stream",
             method("Blob.stream", "blob_stream", 0),
         ),
-        fileRow("Blob.prototype.text", method("Blob.text", "blob_text", 0)),
-        fileRow(
+        webFileRow("Blob.prototype.text", method("Blob.text", "blob_text", 0)),
+        webFileRow(
+            "Blob.prototype.arrayBuffer",
+            method("Blob.arrayBuffer", "blob_array_buffer", 0),
+        ),
+        webFileRow(
             "FileReader",
             construct("FileReader", () => "bbl::ir::make_file_reader()", 0, 0),
         ),
-        fileRow(
+        webFileRow(
             "FileReader.prototype.readAsText",
             method("FileReader.readAsText", "file_reader_read_as_text", 1),
         ),
@@ -7265,7 +7814,6 @@ export const IR_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
         "Object.defineProperties",
         dynamicFunction("object_define_properties", 2, 2, "value"),
     ],
-    ["structuredClone", dynamicFunction("structured_clone", 1, 2, "value")],
     [
         "Clipboard.prototype.writeText",
         (call, spelling) => {
@@ -7312,24 +7860,6 @@ export const IR_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
             };
         },
     ],
-    ...(
-        [
-            "PointerEvent",
-            "WheelEvent",
-            "KeyboardEvent",
-            "MouseEvent",
-            "Event",
-        ] as const
-    ).map((ctor): [string, Speller] => [
-        ctor,
-        (call, spelling) => {
-            const [type, init] = plainArguments(call, spelling, 1, 2);
-            return {
-                cpp: `bbl::ir::make_synthetic_event(${spelling.string(type!)}, ${optionalValue(spelling, init)})`,
-                held: "value",
-            };
-        },
-    ]),
     [
         "Event.prototype.composedPath",
         (call, spelling) => {
@@ -7345,7 +7875,7 @@ export const IR_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
         (call, spelling) => {
             plainArguments(call, spelling, 0, 0);
             return {
-                cpp: `bbl::ir::Value(bbl::js::Array<bbl::ir::Value>{${receiver(call, spelling, "value")}})`,
+                cpp: `bbl::ir::call_event_value_method(${receiver(call, spelling, "value")}, "getCoalescedEvents")`,
                 held: "value",
             };
         },
@@ -7391,49 +7921,6 @@ export const IR_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
         },
     ]),
     [
-        "MediaRecorder",
-        (call, spelling) => {
-            const args = plainArguments(call, spelling, 1, 2)
-                .map(
-                    (a) => `static_cast<void>(${spelling.convert(a, "value")})`,
-                )
-                .join(", ");
-            return {
-                cpp: `(${args}, []() -> bbl::ir::Value { static const bbl::ir::Shape& shape = bbl::ir::Shape::literal({"state", "mimeType"}); return bbl::ir::make_object(shape, {bbl::ir::Value(std::string("inactive")), bbl::ir::Value(std::string("video/mp4"))}); }())`,
-                held: "value",
-            };
-        },
-    ],
-    ...(["start", "stop", "pause", "resume"] as const).map(
-        (method): [string, Speller] => [
-            `MediaRecorder.prototype.${method}`,
-            (call, spelling) => {
-                const args = plainArguments(call, spelling, 0, 1)
-                    .map(
-                        (a) =>
-                            `static_cast<void>(${spelling.convert(a, "value")})`,
-                    )
-                    .join(", ");
-                return {
-                    cpp: `(static_cast<void>(${receiver(call, spelling, "value")})${args ? `, ${args}` : ""})`,
-                    held: "void",
-                };
-            },
-        ],
-    ),
-    ...(["getAudioTracks", "getTracks", "getVideoTracks"] as const).map(
-        (method): [string, Speller] => [
-            `MediaStream.prototype.${method}`,
-            (call, spelling) => {
-                plainArguments(call, spelling, 0, 0);
-                return {
-                    cpp: `(static_cast<void>(${receiver(call, spelling, "value")}), bbl::ir::Value(bbl::js::Array<bbl::ir::Value>{}))`,
-                    held: "value",
-                };
-            },
-        ],
-    ),
-    [
         "Image",
         (call, spelling) => {
             const args = plainArguments(call, spelling, 0, 2);
@@ -7451,20 +7938,6 @@ export const IR_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
                 .join(", ");
             return {
                 cpp: `${discarded ? `(${discarded}, ` : ""}bbl::ir::make_literal()${discarded ? ")" : ""}`,
-                held: "value",
-            };
-        },
-    ],
-    [
-        "createImageBitmap",
-        (call, spelling) => {
-            const args = plainArguments(call, spelling, 1, 6)
-                .map(
-                    (a) => `static_cast<void>(${spelling.convert(a, "value")})`,
-                )
-                .join(", ");
-            return {
-                cpp: `(${args}, bbl::ir::promise_resolve(bbl::ir::make_literal()))`,
                 held: "value",
             };
         },
@@ -7846,31 +8319,6 @@ export const IR_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
             };
         },
     ],
-    // The window's or the document's dispatch of a CustomEvent it
-    // constructs (`dispatchCustomEventsWhole`): its detail crosses as JSON,
-    // as the target's custom event listeners read it (`custom_event_value`).
-    ...[...DISPATCH_CUSTOM_EVENTS.values()].map(
-        ({ name: dispatch, target }): [string, Speller] => [
-            dispatch,
-            (call, spelling) => {
-                const [type, init] = plainArguments(call, spelling, 1, 2);
-                const name = type!.constant?.value;
-                if (typeof name !== "string" || !isCustomDomEventName(name))
-                    spelling.refuse(
-                        "A dispatched CustomEvent's type is a custom event name generation knows.",
-                    );
-                // A nullish init is none, as an absent one.
-                const absent = jsonAbsenceCpp("undefined");
-                const options = init
-                    ? `[](const bbl::ir::Value& init) { return bbl::ir::is_nullish(init) ? ${absent} : bbl::js::json_parse(bbl::ir::json_stringify(init)); }(${spelling.convert(init, "value")})`
-                    : absent;
-                return {
-                    cpp: `bbl::dispatch_custom_event(${domEngine(spelling)}, bbl::DomEventTarget::${target}(), bbl::custom_event_from_options(${cppStringLiteral(name as string)}, ${options}))`,
-                    held: "boolean",
-                };
-            },
-        ],
-    ),
     [
         "JSON.stringify",
         (call, spelling) => {
@@ -8157,16 +8605,6 @@ export const IR_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
         },
     ],
     [
-        "SharedArrayBuffer",
-        (call, spelling) => {
-            const [length] = plainArguments(call, spelling, 0, 1);
-            return {
-                cpp: `bbl::ir::make_array_buffer(${length ? spelling.number(length) : "0.0"})`,
-                held: "value",
-            };
-        },
-    ],
-    [
         "document.exitFullscreen",
         (_call, spelling) => ({
             cpp:
@@ -8211,127 +8649,18 @@ export const IR_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
         },
     ],
     [
-        "MediaRecorder.isTypeSupported",
-        (call, spelling) => {
-            const [mime] = plainArguments(call, spelling, 1, 1);
-            return {
-                cpp: `(static_cast<void>(${spelling.string(mime!)}), false)`,
-                held: "boolean",
-            };
-        },
-    ],
-    [
-        "MediaStream.prototype.addTrack",
-        (call, spelling) => {
-            const [track] = plainArguments(call, spelling, 1, 1);
-            return {
-                cpp: `(static_cast<void>(${receiver(call, spelling, "value")}), static_cast<void>(${spelling.convert(track!, "value")}))`,
-                held: "void",
-            };
-        },
-    ],
-    [
-        "MediaStreamTrack.prototype.stop",
-        (call, spelling) => ({
-            cpp: `static_cast<void>(${receiver(call, spelling, "value")})`,
-            held: "void",
-        }),
-    ],
-    [
-        "MediaStreamTrack.prototype.clone",
-        (call, spelling) => ({
-            cpp: `${receiver(call, spelling, "value")}`,
-            held: "value",
-        }),
-    ],
-    [
-        "Blob.prototype.arrayBuffer",
-        (call, spelling) => ({
-            cpp: `(static_cast<void>(${receiver(call, spelling, "value")}), bbl::ir::promise_resolve(bbl::ir::make_array_buffer(0.0)))`,
-            held: "value",
-        }),
-    ],
-    [
-        "HTMLCanvasElement.prototype.toDataURL",
-        (call, spelling) => {
-            const args = plainArguments(call, spelling, 0, 2);
-            const discard = args
-                .map(
-                    (a) =>
-                        `static_cast<void>(${spelling.convert(a, "value")}); `,
-                )
-                .join("");
-            return {
-                cpp: `[&]() { static_cast<void>(${receiver(call, spelling, "value")}); ${discard}return std::string("data:image/png;base64,"); }()`,
-                held: "string",
-            };
-        },
-    ],
-    [
-        "HTMLCanvasElement.prototype.captureStream",
-        (call, spelling) => {
-            const [fps] = plainArguments(call, spelling, 0, 1);
-            const discard = fps
-                ? `static_cast<void>(${spelling.number(fps)}); `
-                : "";
-            return {
-                cpp: `[&]() -> bbl::ir::Value { static_cast<void>(${receiver(call, spelling, "value")}); ${discard}static const bbl::ir::Shape& s = bbl::ir::Shape::literal({}); return bbl::ir::make_object(s, {}); }()`,
-                held: "value",
-            };
-        },
-    ],
-    [
         "CanvasImageData.prototype.createImageData",
         (call, spelling) => {
+            if (offscreen2DReceiver(spelling))
+                spelling.refuse(
+                    "Offscreen 2D createImageData is not supported.",
+                );
             const [w, h] = plainArguments(call, spelling, 1, 2);
             const wCpp = spelling.number(w!);
             const hCpp = h ? spelling.number(h) : wCpp;
             return {
                 cpp: `[&](double w, double h) -> bbl::ir::Value { static_cast<void>(${receiver(call, spelling, "value")}); const auto len = static_cast<double>(std::max<std::int64_t>(0, static_cast<std::int64_t>(w) * static_cast<std::int64_t>(h) * 4)); static const bbl::ir::Shape& s = bbl::ir::Shape::literal({"width", "height", "data"}); return bbl::ir::make_object(s, {bbl::ir::Value(w), bbl::ir::Value(h), bbl::ir::typed_value(bbl::js::TypedArray<std::uint8_t>(static_cast<std::size_t>(len)))}); }(${wCpp}, ${hCpp})`,
                 held: "value",
-            };
-        },
-    ],
-    [
-        "ImageBitmap.prototype.close",
-        (call, spelling) => ({
-            cpp: `static_cast<void>(${receiver(call, spelling, "value")})`,
-            held: "void",
-        }),
-    ],
-    [
-        "Node.prototype.cloneNode",
-        (call, spelling) => {
-            const [deep] = plainArguments(call, spelling, 0, 1);
-            const eng = domEngine(spelling);
-            const elCpp = element(call.receiver, spelling, "cloneNode's node");
-            const discard = deep
-                ? `static_cast<void>(${spelling.convert(deep, "value")}); `
-                : "";
-            return {
-                cpp: `[&]() { ${discard}const auto src = ${elCpp}; return ${uiCreateElementCpp(eng, `bbl::ui_tag_name(${eng}, src)`)}; }()`,
-                held: heldHandle("ui-element"),
-            };
-        },
-    ],
-    [
-        "Element.prototype.insertAdjacentElement",
-        (call, spelling) => {
-            const [position, inserted] = plainArguments(call, spelling, 2, 2);
-            const eng = domEngine(spelling);
-            const elCpp = element(
-                call.receiver,
-                spelling,
-                "insertAdjacentElement's target",
-            );
-            const insCpp = element(
-                inserted,
-                spelling,
-                "insertAdjacentElement's element",
-            );
-            return {
-                cpp: `[&](const std::string& pos, const bbl::UiElementHandle target, const bbl::UiElementHandle child) -> bbl::UiElementHandle { if (pos == "beforeend" || pos == "afterbegin") static_cast<void>(${uiAppendChildCpp(eng, "target", "child")}); return child; }(${spelling.string(position!)}, ${elCpp}, ${insCpp})`,
-                held: heldHandle("ui-element"),
             };
         },
     ],
@@ -8368,94 +8697,11 @@ export const IR_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
         }),
     ],
     [
-        "OffscreenCanvas",
-        (call, spelling) => {
-            const [w, h] = plainArguments(call, spelling, 2, 2);
-            return {
-                cpp: `[](double w, double h) -> bbl::ir::Value { static const bbl::ir::Shape& s = bbl::ir::Shape::literal({"width", "height"}); return bbl::ir::make_object(s, {bbl::ir::Value(w), bbl::ir::Value(h)}); }(${spelling.number(w!)}, ${spelling.number(h!)})`,
-                held: "value",
-            };
-        },
-    ],
-    [
-        "OffscreenCanvas.prototype.getContext",
-        (call, spelling) => {
-            const [id, opts] = plainArguments(call, spelling, 1, 2);
-            const discard = opts
-                ? `static_cast<void>(${spelling.convert(opts, "value")}), `
-                : "";
-            return {
-                cpp: `(static_cast<void>(${receiver(call, spelling, "value")}), static_cast<void>(${spelling.string(id!)}), ${discard}bbl::ir::Value(bbl::js::Null{}))`,
-                held: "value",
-            };
-        },
-    ],
-    [
-        "OffscreenCanvas.prototype.convertToBlob",
-        (call, spelling) => {
-            const [opts] = plainArguments(call, spelling, 0, 1);
-            const discard = opts
-                ? `static_cast<void>(${spelling.convert(opts, "value")}), `
-                : "";
-            return {
-                cpp: `(static_cast<void>(${receiver(call, spelling, "value")}), ${discard}bbl::ir::promise_resolve(bbl::ir::make_object(bbl::ir::Shape::literal({"size", "type"}), {bbl::ir::Value(0.0), bbl::ir::Value(std::string("image/png"))})))`,
-                held: "value",
-            };
-        },
-    ],
-    [
-        "SVGGraphicsElement.prototype.getScreenCTM",
-        (call, spelling) => ({
-            cpp: `(static_cast<void>(${element(call.receiver, spelling, "getScreenCTM's element")}), bbl::ir::make_object(bbl::ir::Shape::literal({"a", "b", "c", "d", "e", "f", "inverse"}), {bbl::ir::Value(1.0), bbl::ir::Value(0.0), bbl::ir::Value(0.0), bbl::ir::Value(1.0), bbl::ir::Value(0.0), bbl::ir::Value(0.0), bbl::ir::Value(bbl::ir::Function(bbl::js::make_closure(std::tuple<>{}, [](auto&, bbl::ir::Value self, bbl::js::Array<bbl::ir::Value>) -> bbl::ir::Value { return self; })))}))`,
-            held: "value",
-        }),
-    ],
-    [
-        "SVGSVGElement.prototype.createSVGPoint",
-        (call, spelling) => ({
-            cpp: `(static_cast<void>(${element(call.receiver, spelling, "createSVGPoint's svg")}), bbl::ir::make_object(bbl::ir::Shape::literal({"x", "y"}), {bbl::ir::Value(0.0), bbl::ir::Value(0.0)}))`,
-            held: "value",
-        }),
-    ],
-    [
-        "DOMPointReadOnly.prototype.matrixTransform",
-        (call, spelling) => {
-            const [mat] = plainArguments(call, spelling, 0, 1);
-            const discard = mat
-                ? `static_cast<void>(${spelling.convert(mat, "value")}); `
-                : "";
-            return {
-                cpp: `[&](const bbl::ir::Value& pt) -> bbl::ir::Value { ${discard}return pt; }(${receiver(call, spelling, "value")})`,
-                held: "value",
-            };
-        },
-    ],
-    [
-        "DOMMatrixReadOnly.prototype.inverse",
-        (call, spelling) => ({
-            cpp: `${receiver(call, spelling, "value")}`,
-            held: "value",
-        }),
-    ],
-    [
         "DateTimeFormat.prototype.resolvedOptions",
         (call, spelling) => ({
             cpp: `(static_cast<void>(${receiver(call, spelling, "value")}), bbl::ir::make_object(bbl::ir::Shape::literal({"locale", "timeZone"}), {bbl::ir::Value(std::string("en-US")), bbl::ir::Value(std::string("UTC"))}))`,
             held: "value",
         }),
-    ],
-    [
-        "Element.prototype.scrollIntoView",
-        (call, spelling) => {
-            const [arg] = plainArguments(call, spelling, 0, 1);
-            const discard = arg
-                ? `static_cast<void>(${spelling.convert(arg, "value")}), `
-                : "";
-            return {
-                cpp: `(static_cast<void>(${element(call.receiver, spelling, "scrollIntoView's element")}), ${discard}static_cast<void>(0))`,
-                held: "void",
-            };
-        },
     ],
     [
         "Element.prototype.requestFullscreen",
@@ -8473,118 +8719,6 @@ export const IR_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
             return {
                 cpp: `(static_cast<void>(${element(call.receiver, spelling, "requestFullscreen's element")}), ${discard}bbl::ir::promise_resolve())`,
                 held: "value",
-            };
-        },
-    ],
-    [
-        "indexedDB.open",
-        (call, spelling) => {
-            const [name, version] = plainArguments(call, spelling, 1, 2);
-            const discard = version
-                ? `static_cast<void>(${spelling.number(version)}); `
-                : "";
-            return {
-                cpp: `[&]() { ${discard}return bbl::ir::idb_open(${spelling.string(name!)}); }()`,
-                held: "value",
-            };
-        },
-    ],
-    [
-        "IDBDatabase.prototype.close",
-        (call, spelling) => ({
-            cpp: `static_cast<void>(${receiver(call, spelling, "value")})`,
-            held: "void",
-        }),
-    ],
-    [
-        "IDBDatabase.prototype.createObjectStore",
-        (call, spelling) => {
-            const [name, opts] = plainArguments(call, spelling, 1, 2);
-            const discard = opts
-                ? `static_cast<void>(${spelling.convert(opts, "value")}); `
-                : "";
-            return {
-                cpp: `[&]() { ${discard}return bbl::ir::idb_create_object_store(${receiver(call, spelling, "value")}, ${spelling.string(name!)}); }()`,
-                held: "value",
-            };
-        },
-    ],
-    [
-        "IDBDatabase.prototype.transaction",
-        (call, spelling) => {
-            const [stores, mode] = plainArguments(call, spelling, 1, 3);
-            return {
-                cpp: `bbl::ir::idb_transaction(${receiver(call, spelling, "value")}, ${spelling.convert(stores!, "value")}, ${mode ? spelling.convert(mode, "value") : "bbl::ir::Value()"})`,
-                held: "value",
-            };
-        },
-    ],
-    [
-        "IDBTransaction.prototype.objectStore",
-        (call, spelling) => {
-            const [name] = plainArguments(call, spelling, 1, 1);
-            return {
-                cpp: `bbl::ir::idb_object_store(${receiver(call, spelling, "value")}, ${spelling.string(name!)})`,
-                held: "value",
-            };
-        },
-    ],
-    [
-        "IDBObjectStore.prototype.get",
-        (call, spelling) => {
-            const [key] = plainArguments(call, spelling, 1, 1);
-            return {
-                cpp: `bbl::ir::idb_store_get(${receiver(call, spelling, "value")}, ${spelling.convert(key!, "value")})`,
-                held: "value",
-            };
-        },
-    ],
-    [
-        "IDBObjectStore.prototype.put",
-        (call, spelling) => {
-            const [value, key] = plainArguments(call, spelling, 1, 2);
-            return {
-                cpp: `bbl::ir::idb_store_put(${receiver(call, spelling, "value")}, ${spelling.convert(value!, "value")}, ${key ? spelling.convert(key, "value") : "bbl::ir::Value()"})`,
-                held: "value",
-            };
-        },
-    ],
-    [
-        "IDBObjectStore.prototype.delete",
-        (call, spelling) => {
-            const [key] = plainArguments(call, spelling, 1, 1);
-            return {
-                cpp: `bbl::ir::idb_store_delete(${receiver(call, spelling, "value")}, ${spelling.convert(key!, "value")})`,
-                held: "value",
-            };
-        },
-    ],
-    [
-        "IDBObjectStore.prototype.openCursor",
-        (call, spelling) => {
-            const args = plainArguments(call, spelling, 0, 2);
-            const discard = args
-                .map(
-                    (a) =>
-                        `static_cast<void>(${spelling.convert(a, "value")}); `,
-                )
-                .join("");
-            return {
-                cpp: `[&]() { ${discard}return bbl::ir::idb_store_open_cursor(${receiver(call, spelling, "value")}); }()`,
-                held: "value",
-            };
-        },
-    ],
-    [
-        "IDBCursor.prototype.continue",
-        (call, spelling) => {
-            const [key] = plainArguments(call, spelling, 0, 1);
-            const discard = key
-                ? `static_cast<void>(${spelling.convert(key, "value")}); `
-                : "";
-            return {
-                cpp: `[&]() { ${discard}bbl::ir::idb_cursor_continue(${receiver(call, spelling, "value")}); }()`,
-                held: "void",
             };
         },
     ],

@@ -6,14 +6,9 @@
 #include <cassert>
 #include <cstdio>
 
+#include "no-file-dialogs.hpp"
+
 namespace bbl::pal {
-bool save_file(Engine&, const FileDialogOptions&, std::span<const std::uint8_t>,
-               const std::function<void()>&) {
-    throw std::runtime_error("Unexpected fixture save dialog");
-}
-std::optional<SelectedFileSnapshot> choose_open_file(Engine&, const FileDialogOptions&) {
-    throw std::runtime_error("Unexpected fixture open dialog");
-}
 std::string asset_path(std::string_view) {
     throw std::runtime_error("Unexpected fixture asset read");
 }
@@ -48,7 +43,7 @@ int run() {
         // Window input prepares on the display and dispatches in the application's engine.
         Engine display;
         dom_input(display).event_types = engine.dom_input->event_types;
-        dom_input(display).hit_path = engine.dom_input->hit_path;
+        dom_input(display).hit_test = engine.dom_input->hit_test;
         const auto send = [&](SDL_EventType type, float x = 50, const char* file = nullptr) {
             SDL_Event event{};
             event.type = type;

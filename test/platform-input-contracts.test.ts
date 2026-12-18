@@ -192,6 +192,7 @@ int main() {
     expect_parse_error("UiText@00", "Text input replay contains invalid UTF-8 byte encoding.");
     expect_parse_error("UiText@zz", "Text input replay contains invalid UTF-8 byte encoding.");
     expect_parse_error("UiClick@10", "A coordinate input replay action requires @x:y.");
+    expect_parse_error("UiWheelUp@10", "A coordinate input replay action requires @x:y.");
     expect_parse_error("WindowResize@10:abc",
                        "A coordinate input replay action requires integer x:y values.");
 
@@ -278,6 +279,42 @@ int main() {
         assert(events[1].type == SDL_EVENT_MOUSE_WHEEL && events[1].wheel.y == -1.f);
     }
 
+    // A zoom or scroll can target a window point without moving the system cursor.
+    replay_source = "UiWheelUp@17:23,UiWheelDown@0:39";
+    PlatformInputReplay wheel_replay;
+    Engine wheel_engine;
+    wheel_replay.dispatch(0, window, wheel_engine);
+    wheel_replay.dispatch(1, window, wheel_engine);
+    {
+        const auto events = drain_events();
+        assert(events.size() == 2);
+        assert(events[0].type == SDL_EVENT_MOUSE_WHEEL && events[0].wheel.y == 1.f &&
+               events[0].wheel.mouse_x == 17.f && events[0].wheel.mouse_y == 23.f);
+        assert(events[1].type == SDL_EVENT_MOUSE_WHEEL && events[1].wheel.y == -1.f &&
+               events[1].wheel.mouse_x == 0.f && events[1].wheel.mouse_y == 39.f);
+    }
+
+    // Stationary button transitions must not append a zero-delta drag sample.
+    // An explicit move at the same point is still an input in its own right.
+    replay_source = "UiMove@12:20,+UiMouseLeft@12:20,UiMove@14:23,"
+                    "-UiMouseLeft@14:23,UiMove@14:23";
+    PlatformInputReplay drag;
+    Engine drag_engine;
+    for (long frame = 0; frame < 5; ++frame)
+        drag.dispatch(frame, window, drag_engine);
+    {
+        const auto events = drain_events();
+        assert(events.size() == 5);
+        assert(events[0].type == SDL_EVENT_MOUSE_MOTION && events[0].motion.state == 0);
+        assert(events[1].type == SDL_EVENT_MOUSE_BUTTON_DOWN);
+        assert(events[2].type == SDL_EVENT_MOUSE_MOTION &&
+               events[2].motion.state == SDL_BUTTON_LMASK &&
+               events[2].motion.xrel == 2 && events[2].motion.yrel == 3);
+        assert(events[3].type == SDL_EVENT_MOUSE_BUTTON_UP);
+        assert(events[4].type == SDL_EVENT_MOUSE_MOTION && events[4].motion.state == 0 &&
+               events[4].motion.xrel == 0 && events[4].motion.yrel == 0);
+    }
+
     // WindowResize@320:240 and WindowClose.
     all_replay.dispatch(5, window, engine);
     int resized_w = 0, resized_h = 0;
@@ -297,6 +334,9 @@ int main() {
     {
         const auto events = drain_events();
         assert(events.size() == 17);
+        for (const auto& event : events)
+            if (event.type == SDL_EVENT_MOUSE_BUTTON_DOWN || event.type == SDL_EVENT_MOUSE_BUTTON_UP)
+                assert(event.button.clicks == 1);
         assert(events[0].type == SDL_EVENT_MOUSE_MOTION && events[0].motion.xrel == 100.f);
         assert(events[1].type == SDL_EVENT_MOUSE_MOTION && events[1].motion.x == 10.f &&
                events[1].motion.y == 20.f);
@@ -341,6 +381,39 @@ int main() {
         assert(events[5].type == SDL_EVENT_KEY_UP && events[5].key.scancode == SDL_SCANCODE_A &&
                events[5].key.mod == SDL_KMOD_CTRL);
     }
+
+    // A resumed tape keeps held keys on its engine. The Window can consume the packets
+    // after the chord has ended, without borrowing or changing the live keyboard state.
+    const auto host_modifiers = SDL_GetModState();
+    replay_source = "+ControlLeft,+ControlRight,-ControlLeft,+ShiftRight,+AltLeft,+MetaRight,"
+                    "UiWheelUp@40:50,UiClick@33:44,-AltLeft,-ControlRight,UiMove@81:96,"
+                    "-MetaRight,-ShiftRight,MouseLeft";
+    Engine chord_engine;
+    sync_engine_canvas_size(window, chord_engine);
+    PlatformInputReplay first;
+    for (long frame = 0; frame < 5; ++frame)
+        first.dispatch(frame, window, chord_engine);
+    PlatformInputReplay resumed;
+    for (long frame = 5; frame < 14; ++frame)
+        resumed.dispatch(frame, window, chord_engine);
+    assert(SDL_GetModState() == host_modifiers);
+    int keys = 0, pointers = 0;
+    for (const auto& event : drain_events()) {
+        if (!is_replayed_ui_event(event))
+            continue;
+        if (event.type == SDL_EVENT_KEY_DOWN || event.type == SDL_EVENT_KEY_UP) {
+            ++keys;
+            if (keys == 3)
+                assert(event.key.mod == SDL_KMOD_RCTRL);
+            continue;
+        }
+        PlatformMouseEvent pointer{};
+        set_dom_pointer_context(1.0, pointer, event);
+        ++pointers;
+        assert(pointer.ctrl_key == (pointers <= 4) && pointer.alt_key == (pointers <= 4));
+        assert(pointer.shift_key == (pointers <= 5) && pointer.meta_key == (pointers <= 5));
+    }
+    assert(keys == 10 && pointers == 7);
 
     SDL_DestroyWindow(window);
     SDL_Quit();

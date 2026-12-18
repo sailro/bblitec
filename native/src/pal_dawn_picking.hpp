@@ -179,8 +179,15 @@ inline WGPUBindGroupLayout create_dawn_pick_thin_layout(WGPUDevice device) {
         {"picking-thin.vert", WGPUShaderStage_Vertex},
         {"picking-thin.frag", WGPUShaderStage_Fragment},
     }};
-    return create_dawn_reflected_layout(device, stages, 1,
-                                        {.dynamic_offsets = dawn_binding_bit(0)});
+    auto entries =
+        dawn_reflected_layout_entries(stages, 1, {.dynamic_offsets = dawn_binding_bit(0)});
+    // The thin module declares both bindings in both stages, but only
+    // the vertex stage can read the instance rows (getPickingTIMeshBGL).
+    for (auto& entry : entries) {
+        if (entry.binding == 1)
+            entry.visibility = WGPUShaderStage_Vertex;
+    }
+    return create_dawn_reflected_layout(device, entries, 1);
 }
 #endif
 

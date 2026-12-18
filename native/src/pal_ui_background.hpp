@@ -1,7 +1,9 @@
 #pragma once
 
+#include "pal_ui_style_properties.hpp"
 #include <RmlUi/Core/Element.h>
 #include <RmlUi/Core/PropertyDefinition.h>
+#include <RmlUi/Core/PropertySpecification.h>
 #include <RmlUi/Core/StyleSheetSpecification.h>
 #include <RmlUi/Core/Transform.h>
 #include <bblite/js_data.hpp>
@@ -28,11 +30,10 @@ inline void register_ui_background_properties() {
           std::pair{"bbl-background-repeat", "repeat"},
           std::pair{"bbl-background-origin", "padding-box"},
           std::pair{"bbl-background-attachment", "scroll"}, std::pair{"mask", "none"},
-          std::pair{"-webkit-mask", "none"}, std::pair{"mask-image", "none"},
-          std::pair{"-webkit-mask-image", "none"}, std::pair{"mask-size", "auto"},
-          std::pair{"-webkit-mask-size", "auto"}, std::pair{"mask-position", "0% 0%"},
-          std::pair{"-webkit-mask-position", "0% 0%"}, std::pair{"mask-repeat", "repeat"},
-          std::pair{"-webkit-mask-repeat", "repeat"}})
+          std::pair{"-webkit-mask", "none"}, std::pair{"bbl-mask-image", "none"},
+          std::pair{"mask-size", "auto"}, std::pair{"-webkit-mask-size", "auto"},
+          std::pair{"mask-position", "0% 0%"}, std::pair{"-webkit-mask-position", "0% 0%"},
+          std::pair{"mask-repeat", "repeat"}, std::pair{"-webkit-mask-repeat", "repeat"}})
         Rml::StyleSheetSpecification::RegisterProperty(name, initial, false).AddParser("string");
     // The position's two offsets, which animations interpolate, set through the shorthand once
     // the projection gives it both (ui_background_offsets).
@@ -75,8 +76,13 @@ inline Rml::String ui_background_offsets(std::string_view position) {
         tokens.pop_back();
     if (tokens.empty() || tokens.size() > 2)
         throw std::runtime_error("Unrepresented UI background position: " + std::string(position));
-    if (tokens.size() == 1)
+    if (tokens.size() == 1) {
+        // A CSS-wide keyword applies to both axes through the shorthand parser.
+        if (Rml::PropertySpecification::ParseCssWideKeyword(tokens.front()) !=
+            Rml::PropertySpecification::CssWideKeyword::None)
+            return tokens.front();
         tokens.emplace_back("center");
+    }
     if (tokens[0] == "top" || tokens[0] == "bottom" || tokens[1] == "left" || tokens[1] == "right")
         std::swap(tokens[0], tokens[1]);
     const auto offset = [](const std::string& token, std::string_view start,
@@ -116,8 +122,8 @@ inline bool ui_background_gradient(std::string_view image) {
     return start != std::string_view::npos && ui_background_gradient_at(image, start).has_value();
 }
 
-/** A comma-separated list of plain gradient images, each one layer without box tokens. */
-inline bool ui_background_gradient_layers(std::string_view value) {
+/** Recognize plain gradient layers. For a border-box repeat, emit each tile in padding-box coordinates. */
+inline bool ui_background_gradient_layers(std::string_view value, std::string* tiled = nullptr) {
     std::size_t index = 0;
     for (;;) {
         index = value.find_first_not_of(" \t\r\n", index);
@@ -126,6 +132,12 @@ inline bool ui_background_gradient_layers(std::string_view value) {
         const auto end = ui_background_gradient_at(value, index);
         if (!end)
             return false;
+        if (tiled) {
+            if (!tiled->empty())
+                *tiled += ',';
+            *tiled += value.substr(index, *end - index);
+            *tiled += " border-box repeat / 100% 100% / 0% 0% / padding-box";
+        }
         index = value.find_first_not_of(" \t\r\n", *end);
         if (index == std::string_view::npos)
             return true;
@@ -143,8 +155,9 @@ struct UiBackgroundUrlLayer {
     std::string color = "transparent";
 };
 
-/** Parses a single-layer CSS `background` shorthand carrying a `url(...)` image. */
-inline std::optional<UiBackgroundUrlLayer> ui_background_url_layer(std::string_view value) {
+/** Parses a single URL layer with the caller's defaults for omitted values. */
+inline std::optional<UiBackgroundUrlLayer>
+ui_background_url_layer(std::string_view value, UiBackgroundUrlLayer layer = {}) {
     std::vector<std::string> tokens;
     std::string current;
     int depth = 0;
@@ -201,7 +214,6 @@ inline std::optional<UiBackgroundUrlLayer> ui_background_url_layer(std::string_v
         return std::nullopt;
     flush();
 
-    UiBackgroundUrlLayer layer;
     bool found_url = false;
     bool after_slash = false;
     std::vector<std::string> pos_tokens;
@@ -339,61 +351,27 @@ struct UiScopedStyleProperty {
     }
 };
 
-/**
- * Extracts a `url(...)` alpha-mask decorator string (`bbl-mask://<r>,<g>,<b>,<a>/<url>`) from a
- * CSS `mask` / `-webkit-mask` / `mask-image` value, tinted by `tint`. Returns nullopt if no URL
- * is present.
- */
-inline std::optional<Rml::String> ui_mask_decorator(std::string_view mask_value,
-                                                    Rml::Colourb tint) {
-    const auto lower = js::string_lower(std::string(mask_value));
-    const std::size_t url_pos = lower.find("url(");
-    if (url_pos == std::string::npos)
-        return std::nullopt;
-    const std::size_t close_pos = mask_value.find(')', url_pos + 4);
-    if (close_pos == std::string::npos)
-        return std::nullopt;
-    std::string_view url = mask_value.substr(url_pos + 4, close_pos - (url_pos + 4));
-    while (!url.empty() && std::isspace(static_cast<unsigned char>(url.front())))
-        url.remove_prefix(1);
-    while (!url.empty() && std::isspace(static_cast<unsigned char>(url.back())))
-        url.remove_suffix(1);
-    if (url.size() >= 2 && ((url.front() == '"' && url.back() == '"') ||
-                            (url.front() == '\'' && url.back() == '\''))) {
-        url.remove_prefix(1);
-        url.remove_suffix(1);
-    }
-    if (url.empty())
-        return std::nullopt;
-    std::string mode = "contain";
-    if (lower.find("cover") != std::string::npos)
-        mode = "cover";
-    else if (lower.find("contain") != std::string::npos)
-        mode = "contain";
-    else if (lower.find("no-repeat") == std::string::npos &&
-             lower.find("repeat") != std::string::npos)
-        mode = "repeat";
-    std::string position = "50% 50%";
-    if (lower.find("left") != std::string::npos || lower.find("right") != std::string::npos ||
-        lower.find("top") != std::string::npos || lower.find("bottom") != std::string::npos) {
-        const std::string x = lower.find("left") != std::string::npos    ? "0%"
-                              : lower.find("right") != std::string::npos ? "100%"
-                                                                         : "50%";
-        const std::string y = lower.find("top") != std::string::npos      ? "0%"
-                              : lower.find("bottom") != std::string::npos ? "100%"
-                                                                          : "50%";
-        position = x + " " + y;
-    }
+/** Paint the alpha of one image in the element's background colour. */
+inline Rml::String ui_mask_decorator(std::string_view value, Rml::Colourb tint) {
+    UiBackgroundUrlLayer defaults;
+    defaults.position = "50% 50%";
+    defaults.repeat = "no-repeat";
+    const auto layer = ui_background_url_layer(value, std::move(defaults));
+    if (!layer)
+        throw std::runtime_error("A retained UI mask requires a single URL.");
+    const auto mode = layer->size == "cover" || layer->size == "contain" ? layer->size
+                      : layer->repeat == "repeat"                        ? "repeat"
+                                                                         : "contain";
     const std::string source = "bbl-mask://" + std::to_string(tint.red) + "," +
                                std::to_string(tint.green) + "," + std::to_string(tint.blue) + "," +
-                               std::to_string(tint.alpha) + "/" + std::string(url);
-    return "image(\"" + source + "\" " + mode + " " + position + ") padding-box";
+                               std::to_string(tint.alpha) + "/" + layer->image;
+    return "image(\"" + source + "\" " + mode + " " + layer->position + ") padding-box";
 }
 
 struct UiBackgroundElementState {
     Rml::ObserverPtr<Rml::Element> element;
-    UiScopedStyleProperty image, background_color, transform, opacity, pointer_events, display;
-    Rml::TransformPtr source_transform;
+    UiScopedStyleProperty image, transform, opacity, pointer_events, display;
+    Rml::TransformPtr base_transform, source_transform;
     float source_scale = 1;
 };
 
@@ -401,11 +379,15 @@ struct UiBackgroundElementState {
 class UiBackgroundStyles {
 public:
     void clear() {
+        changed_transforms.clear();
         states.clear();
         dynamic_elements.clear();
         ids_ready = false;
     }
-    bool sync(Rml::Element& document, bool full_walk = true, bool any_dirty = true) {
+    const auto& transform_changes() const { return changed_transforms; }
+
+    bool sync(Rml::Element& document, bool full_walk = true) {
+        changed_transforms.clear();
         if (!full_walk && dynamic_elements.empty())
             return false;
         ensure_ids();
@@ -414,15 +396,13 @@ public:
             dynamic_elements.clear();
             visit_subtree(document, false, true, changed);
             prune();
-        } else {
-            sync_dynamic(changed, any_dirty);
-            if (any_dirty)
-                prune();
-        }
+        } else
+            sync_dynamic(changed);
         return changed;
     }
 
     bool sync_subtrees(const std::vector<Rml::Element*>& roots) {
+        changed_transforms.clear();
         if (roots.empty() && dynamic_elements.empty())
             return false;
         ensure_ids();
@@ -432,7 +412,7 @@ public:
                 continue;
             visit_subtree(*root, ancestor_clipped(root->GetParentNode()), false, changed);
         }
-        sync_dynamic(changed, false);
+        sync_dynamic(changed);
         prune();
         return changed;
     }
@@ -455,49 +435,54 @@ private:
                 zc && zc->Get<float>() != 0)
                 clipped = true;
         }
-        sync_one(element, clipped, rebuild_dynamic, changed);
+        const bool dynamic = sync_one(element, clipped, changed);
+        // A delayed keyframe can introduce a transform without a base declaration.
+        if (dynamic || element.HasActiveAnimations()) {
+            if (rebuild_dynamic ||
+                std::none_of(dynamic_elements.begin(), dynamic_elements.end(),
+                             [&](const auto& entry) { return entry.element.get() == &element; }))
+                dynamic_elements.push_back(
+                    {element.GetObserverPtr(), element.HasActiveAnimations()});
+        }
         for (int index = 0; index < element.GetNumChildren(true); ++index)
             visit_subtree(*element.GetChild(index), clipped, rebuild_dynamic, changed);
     }
 
-    void sync_dynamic(bool& changed, bool any_dirty) {
-        for (auto& ref : dynamic_elements) {
-            if (!ref)
+    void sync_dynamic(bool& changed) {
+        for (auto& entry : dynamic_elements) {
+            if (!entry.element)
                 continue;
-            auto& element = *ref.get();
-            // On idle or localized frames, only elements running a CSS animation/transition
-            // can change transform/scale without an explicit DOM/style dirty pass.
-            if (!any_dirty && !element.HasActiveAnimations())
-                continue;
-            sync_one(element, ancestor_clipped(&element), false, changed);
+            auto& element = *entry.element.get();
+            // RmlUi releases the last animated property before our projection pass.
+            // Sample once after completion to restore the underlying declaration.
+            const bool was_animating =
+                std::exchange(entry.animating, element.HasActiveAnimations());
+            if (was_animating || entry.animating)
+                sync_one(element, ancestor_clipped(&element), changed);
         }
     }
 
     void prune() {
         std::erase_if(states, [](const auto& entry) { return !entry.second.element; });
-        std::erase_if(dynamic_elements, [](const auto& ref) { return !ref; });
+        std::erase_if(dynamic_elements, [](const auto& entry) { return !entry.element; });
     }
 
-    void sync_one(Rml::Element& element, bool clipped, bool rebuild_dynamic, bool& changed) {
+    bool sync_one(Rml::Element& element, bool clipped, bool& changed) {
         const Rml::Property* bg_image_prop =
             id_bg_image != Rml::PropertyId::Invalid ? element.GetProperty(id_bg_image) : nullptr;
-        const bool has_bg_image = bg_image_prop && bg_image_prop->Get<Rml::String>() != "none";
-        const Rml::Property* mask_prop = nullptr;
-        if (id_mask != Rml::PropertyId::Invalid)
-            mask_prop = element.GetProperty(id_mask);
-        if ((!mask_prop || mask_prop->Get<Rml::String>().empty() ||
-             mask_prop->Get<Rml::String>() == "none") &&
-            id_webkit_mask != Rml::PropertyId::Invalid)
-            mask_prop = element.GetProperty(id_webkit_mask);
-        if ((!mask_prop || mask_prop->Get<Rml::String>().empty() ||
-             mask_prop->Get<Rml::String>() == "none") &&
-            id_mask_image != Rml::PropertyId::Invalid)
-            mask_prop = element.GetProperty(id_mask_image);
-        if ((!mask_prop || mask_prop->Get<Rml::String>().empty() ||
-             mask_prop->Get<Rml::String>() == "none") &&
-            id_webkit_mask_image != Rml::PropertyId::Invalid)
-            mask_prop = element.GetProperty(id_webkit_mask_image);
-        const Rml::String mask = mask_prop ? mask_prop->Get<Rml::String>() : Rml::String{};
+        Rml::String image = bg_image_prop ? bg_image_prop->Get<Rml::String>() : Rml::String{};
+        const bool has_bg_image = bg_image_prop && image != "none";
+        Rml::String mask;
+        for (const auto id : {id_mask, id_webkit_mask, id_mask_image}) {
+            if (id == Rml::PropertyId::Invalid)
+                continue;
+            const auto* property = element.GetProperty(id);
+            if (!property)
+                continue;
+            mask = property->Get<Rml::String>();
+            if (!mask.empty() && mask != "none")
+                break;
+        }
         const bool has_mask = !mask.empty() && mask != "none";
         const bool has_bbl_transform = id_bbl_transform != Rml::PropertyId::Invalid &&
                                        element.GetLocalProperty(id_bbl_transform) != nullptr;
@@ -510,40 +495,17 @@ private:
                                    element.GetLocalProperty(authored_display_name) == nullptr;
         if (!(clipped || has_bg_image || has_mask || transformed || shrink_to_fit ||
               states.contains(&element)))
-            return;
-        const Rml::String image =
-            has_bg_image ? bg_image_prop->Get<Rml::String>() : Rml::String{"none"};
+            return false;
         const float scale = has_scale_prop ? element.GetProperty(id_scale)->Get<float>() : 1.0f;
         auto& state = states[&element];
         if (state.element != &element) {
             state = {};
             state.element = element.GetObserverPtr();
         }
-        if (clipped || transformed) {
-            if (rebuild_dynamic ||
-                std::none_of(dynamic_elements.begin(), dynamic_elements.end(),
-                             [&](const auto& ref) { return ref && ref.get() == &element; })) {
-                dynamic_elements.push_back(state.element);
-            }
-        }
         std::optional<Rml::String> decorator;
-        std::optional<Rml::String> masked_background_override;
         if (has_mask) {
-            // Read the authored background-color before our transparent override.
-            Rml::Colourb tint{255, 255, 255, 255};
-            if (state.background_color.applied) {
-                if (state.background_color.original &&
-                    state.background_color.original->unit == Rml::Unit::COLOUR)
-                    tint = state.background_color.original->Get<Rml::Colourb>();
-            } else {
-                const auto bg = element.GetComputedValues().background_color();
-                if (bg.alpha > 0)
-                    tint = bg;
-            }
-            if (auto masked = ui_mask_decorator(mask, tint)) {
-                decorator = std::move(*masked);
-                masked_background_override = "transparent";
-            }
+            const auto tint = element.GetProperty<Rml::Colourb>("background-color");
+            decorator = ui_mask_decorator(mask, tint);
         }
         if (!decorator && has_bg_image) {
             const auto size = id_bg_size != Rml::PropertyId::Invalid
@@ -554,22 +516,33 @@ private:
                                     : Rml::String{"repeat"};
             if (size == "0px 0px" || size == "0dp 0dp" || size == "0 0")
                 decorator = "none";
-            // Gradient layers fill their box, as they do for the auto, contain and cover
-            // sizes the surface admits: sized layers carry their own boxes, plain ones
-            // paint in the decorator's padding box, exact for a padding-box clip (a
-            // border-box clip's repetition under the border is not represented).
             else if (ui_background_gradient(image)) {
-                if (ui_background_gradient_layers(image) &&
-                    element.GetProperty(Rml::PropertyId::BackgroundClip)->Get<int>() == 2)
+                // A plain gradient is sized to the padding box. Its default repeat covers
+                // the border as well; explicitly sized layers already carry their own boxes.
+                const int clip = element.GetProperty(Rml::PropertyId::BackgroundClip)->Get<int>();
+                const auto& style = element.GetComputedValues();
+                const bool under_border =
+                    clip == 0 && repeat == "repeat" &&
+                    (style.border_top_width() > 0 || style.border_right_width() > 0 ||
+                     style.border_bottom_width() > 0 || style.border_left_width() > 0);
+                Rml::String tiled;
+                const bool plain =
+                    ui_background_gradient_layers(image, under_border ? &tiled : nullptr);
+                if (plain && clip == 2)
                     throw std::runtime_error("A content-box clip of padding-box gradient "
                                              "layers is not represented.");
-                decorator = image;
+                decorator = plain && under_border ? std::move(tiled) : std::move(image);
             } else {
                 if (repeat == "repeat" && size != "auto")
                     throw std::runtime_error("Repeating sized UI backgrounds are not represented.");
                 const auto position = ui_background_position(element);
                 // The style engine keeps the image path unquoted.
-                const auto source = '"' + image + '"';
+                Rml::String source = "\"";
+                if (ui_transform_layer(element))
+                    source += ui_layer_prefix;
+                if (ui_nearest_image_sampling(element))
+                    source += ui_nearest_prefix;
+                source += image + '"';
                 // An explicit size is a layer with its own box the image fills,
                 // placed at the position's offsets (RmlUi patch 0025).
                 if (size != "auto" && size != "contain" && size != "cover")
@@ -584,9 +557,7 @@ private:
             }
         }
         changed = state.image.set_string(element, "decorator", decorator) || changed;
-        changed = state.background_color.set_string(element, "background-color",
-                                                    masked_background_override) ||
-                  changed;
+        element.SetDecoratorReplacesBackgroundColor(has_mask);
         changed =
             state.opacity.set_string(element, "opacity",
                                      clipped ? std::optional<Rml::String>{"0"} : std::nullopt) ||
@@ -602,12 +573,16 @@ private:
                                                                      : "inline-block"}
                                     : std::nullopt) ||
                   changed;
+        bool transform_changed;
         if (transformed) {
+            // An independent scale may outlive the animated transform. Keep the
+            // original transform separate from the last projected keyframe.
+            if (!state.transform.applied)
+                state.base_transform =
+                    element.GetProperty(Rml::PropertyId::Transform)->Get<Rml::TransformPtr>();
             const auto source =
                 has_bbl_transform ? element.GetProperty(id_bbl_transform)->Get<Rml::TransformPtr>()
-                : state.transform.applied
-                    ? state.source_transform
-                    : element.GetProperty(Rml::PropertyId::Transform)->Get<Rml::TransformPtr>();
+                                  : state.base_transform;
             if (!state.transform.applied || state.source_transform != source ||
                 state.source_scale != scale) {
                 Rml::Transform::PrimitiveList primitives;
@@ -621,17 +596,21 @@ private:
                         ? *Rml::StyleSheetSpecification::GetProperty(Rml::PropertyId::Transform)
                                ->GetDefaultValue()
                         : Rml::Transform::MakeProperty(std::move(primitives));
-                changed =
-                    state.transform.set(element, Rml::PropertyId::Transform, property) || changed;
+                transform_changed =
+                    state.transform.set(element, Rml::PropertyId::Transform, property);
                 state.source_transform = source;
                 state.source_scale = scale;
             } else
-                changed = state.transform.set(element, Rml::PropertyId::Transform,
-                                              state.transform.applied) ||
-                          changed;
+                transform_changed = state.transform.set(element, Rml::PropertyId::Transform,
+                                                        state.transform.applied);
         } else
-            changed =
-                state.transform.set(element, Rml::PropertyId::Transform, std::nullopt) || changed;
+            transform_changed =
+                state.transform.set(element, Rml::PropertyId::Transform, std::nullopt);
+        if (transform_changed) {
+            changed_transforms.push_back(state.element);
+            changed = true;
+        }
+        return clipped || transformed;
     }
 
     void ensure_ids() {
@@ -642,8 +621,7 @@ private:
         id_bg_repeat = Rml::StyleSheetSpecification::GetPropertyId("bbl-background-repeat");
         id_mask = Rml::StyleSheetSpecification::GetPropertyId("mask");
         id_webkit_mask = Rml::StyleSheetSpecification::GetPropertyId("-webkit-mask");
-        id_mask_image = Rml::StyleSheetSpecification::GetPropertyId("mask-image");
-        id_webkit_mask_image = Rml::StyleSheetSpecification::GetPropertyId("-webkit-mask-image");
+        id_mask_image = Rml::StyleSheetSpecification::GetPropertyId("bbl-mask-image");
         id_scale = Rml::StyleSheetSpecification::GetPropertyId("scale");
         id_bbl_transform = Rml::StyleSheetSpecification::GetPropertyId("bbl-transform");
         id_zero_clip = Rml::StyleSheetSpecification::GetPropertyId("bbl-zero-clip");
@@ -656,12 +634,16 @@ private:
     Rml::PropertyId id_mask = Rml::PropertyId::Invalid;
     Rml::PropertyId id_webkit_mask = Rml::PropertyId::Invalid;
     Rml::PropertyId id_mask_image = Rml::PropertyId::Invalid;
-    Rml::PropertyId id_webkit_mask_image = Rml::PropertyId::Invalid;
     Rml::PropertyId id_scale = Rml::PropertyId::Invalid;
     Rml::PropertyId id_bbl_transform = Rml::PropertyId::Invalid;
     Rml::PropertyId id_zero_clip = Rml::PropertyId::Invalid;
     std::unordered_map<Rml::Element*, UiBackgroundElementState> states;
-    std::vector<Rml::ObserverPtr<Rml::Element>> dynamic_elements;
+    struct DynamicElement {
+        Rml::ObserverPtr<Rml::Element> element;
+        bool animating;
+    };
+    std::vector<DynamicElement> dynamic_elements;
+    std::vector<Rml::ObserverPtr<Rml::Element>> changed_transforms;
 };
 
 } // namespace bbl::pal

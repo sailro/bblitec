@@ -46,21 +46,21 @@
     {
       "library": "rmlui",
       "file": "native/patches/rmlui/0001-css-properties-and-values.patch",
-      "purpose": "CSS property definitions, IDs, units, value parsers, CSS-wide keywords, percentage math, portable number parsing and computed-value storage",
+      "purpose": "CSS property definitions, mix-blend-mode keywords, intrinsic width keywords, IDs, units, value parsers, font shorthand, CSS-wide keywords, percentage math, portable number parsing and computed-value storage",
       "upstream": { "state": "unsubmitted" },
       "variants": ["all"]
     },
     {
       "library": "rmlui",
       "file": "native/patches/rmlui/0002-css-selectors-and-cascade.patch",
-      "purpose": "Stylesheet parsing, functional selectors, !important cascade, CSS-wide keyword resolution, style-attribute updates and computed-style evaluation",
+      "purpose": "Element paint and positioned overflow metadata, stylesheet parsing, functional selectors, :has() subject indexing, !important cascade, CSS-wide keyword resolution, style-attribute updates, intrinsic width keywords, variable substitution defaults, unit and shorthand invalidation, zoom-independent scrollbar theme dimensions, computed paint change detection",
       "upstream": { "state": "unsubmitted" },
       "variants": ["all"]
     },
     {
       "library": "rmlui",
       "file": "native/patches/rmlui/0003-layout-block-inline-flex-and-grid.patch",
-      "purpose": "Block, inline, replaced, flex and grid formatting: shrink-to-fit, collapsible white space, containment, aspect-ratio, flex alignment/intrinsic sizing and CSS grid layout",
+      "purpose": "Block, balanced columns, inline, replaced, flex and grid formatting: intrinsic widths, shrink-to-fit, auto margins, positioned overflow, outline geometry and scrollbar negotiation, fixed containing blocks and will-change hints, adjoining block margins, button flow centering and baselines, fractional box sizing, spacing and insets, fractional text widths, inline kerning and layout-unit line boxes, collapsible white space, containment, aspect-ratio, positioned flex children, flex alignment with fractional centering and overflow, intrinsic sizing and CSS grid layout with fractional track remainders, subgrid gutter contributions and spanning growth limits",
       "upstream": { "state": "unsubmitted" },
       "variants": ["all"]
     },
@@ -74,28 +74,35 @@
     {
       "library": "rmlui",
       "file": "native/patches/rmlui/0005-dom-elements-scroll-and-forms.patch",
-      "purpose": "DOM elements, context, scrolling (overscroll axes, scrollbar-gutter), container queries, images (object-fit) and form/search controls",
+      "purpose": "DOM elements, shared paint reduction, scale-relative paint origins and retained geometry through viewport changes for containment, transform hints, scrollers and animated layers, separate paint and input matrices, batched local client-box projection, fractional inset positioning and relative offset reset, containing block and scroll range invalidation, static-position restoration, projected overflow clips and rounded box hit testing, outline clip ownership, select option ownership, focused button activation, canceled and detached press cleanup, inherited language selectors, scoped :has() and column layout invalidation, display-aware transitions and scrolling (programmatic offsets, overscroll axes, scrollbar-gutter, buttons, paging and thumb travel), container queries, images (object-fit), single-line input sizing, fallback glyph baselines and fractional editor lines, range steps and keyboard paging, and form/search controls",
       "upstream": { "state": "unsubmitted" },
       "variants": ["all"]
     },
     {
       "library": "rmlui",
       "file": "native/patches/rmlui/0006-backgrounds-borders-and-effects.patch",
-      "purpose": "Backgrounds, borders (dashed/double/image/percentage radii), sized/repeating decorators, box-shadow blur, clip-path, backdrop roots, group opacity and premultiplied colour rounding",
+      "purpose": "Backgrounds, local paint and transformed clip offsets, gradient tiles under borders, column rules, borders (dashed/double/image/percentage radii), contained image alignment, sized/repeating decorators, decorator-owned background fill, box-shadow blur, clip-path, backdrop roots, group opacity, isolated multiply and difference blending and premultiplied colour rounding",
       "upstream": { "state": "unsubmitted", "related": "https://github.com/mikke89/RmlUi/pull/962" },
       "variants": ["all"]
     },
     {
       "library": "rmlui",
       "file": "native/patches/rmlui/0007-fonts-and-text.patch",
-      "purpose": "Fractional font sizes/advances/kerning/letter-spacing, owning bounded font-face caches, subpixel raster origin, text wrapping/clamping and core CMake wiring",
+      "purpose": "Fractional font sizes/advances/kerning/letter-spacing, owning bounded font-face caches, bitmap strike selection, retained glyph origins, paint-matrix rasterization, local device-scale baselines, per-line shadow offsets and fractional shadow kernels, text wrapping/clamping and core CMake wiring",
       "upstream": { "state": "unsubmitted" },
       "variants": ["all"]
     },
     {
       "library": "rmlui",
       "file": "native/patches/rmlui/0008-animations-and-transitions.patch",
-      "purpose": "CSS animations, transitions, easing functions, shorthand/duration/delay longhands, inline transitions, transform key ownership and box-shadow/colour interpolation",
+      "purpose": "CSS animations, transitions, easing functions, shorthand/duration/delay longhands, inline transitions, typed filter interpolation and list equality, transform key ownership and box-shadow/colour interpolation",
+      "upstream": { "state": "unsubmitted" },
+      "variants": ["all"]
+    },
+    {
+      "library": "rmlui",
+      "file": "native/patches/rmlui/0009-inline-svg-rasterizer.patch",
+      "purpose": "Inline SVG scale-relative paint origin and rasterization callback with fractional viewport, CSS pixel density and retained filter inputs",
       "upstream": { "state": "unsubmitted" },
       "variants": ["all"]
     },

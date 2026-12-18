@@ -4,6 +4,7 @@
 // BSD-3-Clause notice: native/notices/Skia.txt.
 #if defined(_WIN32)
 #include "pal_win32_text.hpp"
+#include "pal_ui_font_system.hpp"
 #include "pal_ui_font_effect.hpp"
 #include <RmlUi/Core/CallbackTexture.h>
 #include <RmlUi/Core/FontEngineInterface.h>
@@ -23,6 +24,7 @@
 #include <list>
 #include <map>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <tuple>
 #include <unordered_map>
@@ -33,7 +35,7 @@ namespace bbl::pal {
 // The registered RmlUi engine retains color glyphs, fallback faces and effects.
 // Ordinary outline/bitmap text uses the same DirectWrite modes as Chromium's
 // SkScalerContext_DW, including default grid fitting in the legacy API.
-class Win32UiFontEngine final : public Rml::FontEngineInterface {
+class Win32UiFontEngine final : public Rml::FontEngineInterface, public UiFontCascade {
 public:
     struct CpuSample {
         std::uint64_t widths = 0, mapping = 0, shapes = 0, generated = 0, glyphs = 0;
@@ -107,12 +109,21 @@ private:
         Rml::Style::FontStyle style{};
         Rml::Style::FontWeight weight{};
         ComPtr<IDWriteFontFace> face;
+        // Preserve the actual file face for shaping. DirectWrite's simulated
+        // bold advance applies to native text-field sizing, not glyph paint.
+        ComPtr<IDWriteFontFace> text_metric_face;
         bool color = false;
+    };
+    struct GlyphTexture {
+        std::shared_ptr<Rml::CallbackTextureSource> texture;
+        Rml::Vector2f uv0{0, 0}, uv1{1, 1};
     };
     struct Glyph {
         Rml::Vector2f origin, dimensions;
+        // Filters consume the original DirectWrite mask. Apply contrast only
+        // when packing a texture for a particular paint colour.
         std::vector<Rml::byte> coverage;
-        std::unique_ptr<Rml::CallbackTextureSource> texture;
+        std::map<unsigned, GlyphTexture> textures;
     };
     using ShapeKey = std::tuple<std::string, std::string, Rml::Style::Direction,
                                 Rml::Style::FontKerning, std::uint32_t>;
@@ -161,13 +172,22 @@ private:
         SourceFace* source = nullptr;
         Rml::FontMetrics metrics{};
         DWRITE_RENDERING_MODE rendering = DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC;
-        std::map<std::tuple<UINT16, int, unsigned>, Glyph> glyphs;
+        std::map<std::pair<UINT16, int>, Glyph> glyphs;
         std::map<Rml::FontEffectsHandle, Rml::FontEffectList> effects;
         std::map<std::pair<Glyph*, std::size_t>, UiFontEffectRaster> effect_rasters;
         ShapeCacheMap shapes;
         ShapeLruList shape_lru;
         std::size_t shape_bytes = 0;
     };
+    // A family list holds its resolved faces alive, but owns no separate
+    // shaping cache or glyph textures. A single-family handle owns its face.
+    struct Selection {
+        std::shared_ptr<Face> primary;
+        std::vector<Rml::FontFaceHandle> chain;
+    };
+    static Selection& selection(const Rml::FontFaceHandle& handle) {
+        return *static_cast<Selection*>(handle.get());
+    }
     struct ScriptAnalysis final : IDWriteTextAnalysisSource, IDWriteTextAnalysisSink {
         const std::wstring& text;
         std::wstring locale;
@@ -292,7 +312,7 @@ private:
     }
     // Skia's three-bit luminance buckets and sRGB pre-blend. Coverage is
     // premultiplied once by RmlUi; the source foreground color stays separate.
-    static std::array<std::uint8_t, 256> make_coverage_table(unsigned green) {
+    static std::array<std::uint8_t, 256> make_coverage_table(unsigned green, float contrast) {
         const unsigned bucket = green >> 5;
         const float source =
             static_cast<float>((bucket << 5) | (bucket << 2) | (bucket >> 1)) / 255.f;
@@ -308,7 +328,7 @@ private:
         std::array<std::uint8_t, 256> result{};
         for (unsigned i = 0; i < result.size(); ++i) {
             const float raw = static_cast<float>(i) / 255.f;
-            const float alpha = raw + (1.f - raw) * (128.f / 255.f) * destination_linear * raw;
+            const float alpha = raw + (1.f - raw) * contrast * destination_linear * raw;
             const float corrected =
                 std::abs(source - destination) < 1.f / 256.f
                     ? alpha
@@ -320,17 +340,58 @@ private:
         }
         return result;
     }
-    static const std::array<std::uint8_t, 256>& coverage_table(unsigned green) {
-        static const auto tables = [] {
-            std::array<std::array<std::uint8_t, 256>, 8> result{};
-            for (unsigned bucket = 0; bucket < result.size(); ++bucket)
-                result[bucket] = make_coverage_table(bucket << 5);
-            return result;
-        }();
-        return tables[green >> 5];
+    // Pack only the misses of one shaped run. Retained meshes keep their original UVs
+    // and each render manager materializes the same immutable pixels on first use.
+    void pack_glyphs(const std::vector<Glyph*>& pending, unsigned bucket) const {
+        const auto& table = coverage_tables[bucket];
+        for (std::size_t first = 0; first < pending.size();) {
+            std::size_t end = first + 1;
+            int width = int(pending[first]->dimensions.x);
+            int height = int(pending[first]->dimensions.y);
+            auto area = pending[first]->coverage.size();
+            // Keep oversize glyphs standalone and cap padding for uneven glyph heights.
+            while (end < pending.size()) {
+                const auto next = Rml::Vector2i(pending[end]->dimensions);
+                const int w = width + 2 + next.x, h = std::max(height, next.y);
+                area += pending[end]->coverage.size();
+                if (w > 1024 || h > 128 || static_cast<std::size_t>(w) * h > 2 * area)
+                    break;
+                width = w;
+                height = h;
+                ++end;
+            }
+            std::vector<Rml::byte> pixels(static_cast<std::size_t>(width) * height * 4);
+            int left = 0;
+            for (std::size_t i = first; i < end; ++i) {
+                auto& glyph = *pending[i];
+                const auto size = Rml::Vector2i(glyph.dimensions);
+                // Duplicate the outer texel at each inner edge to preserve clamp-to-edge
+                // sampling even under fractional positioning and transforms.
+                for (int y = 0; y < std::min(height, size.y + 1); ++y)
+                    for (int x = left ? -1 : 0; x < std::min(width - left, size.x + 1); ++x) {
+                        const auto alpha = table[glyph.coverage[std::min(y, size.y - 1) * size.x +
+                                                                std::clamp(x, 0, size.x - 1)]];
+                        std::fill_n(pixels.data() + 4 * (std::size_t(y) * width + left + x), 4,
+                                    alpha);
+                    }
+                auto& packed = glyph.textures[bucket];
+                packed.uv0 = {float(left) / width, 0};
+                packed.uv1 = {float(left + size.x) / width, float(size.y) / height};
+                left += size.x + 2;
+            }
+            auto texture = std::make_shared<Rml::CallbackTextureSource>(
+                [pixels = std::move(pixels), width,
+                 height](const Rml::CallbackTextureInterface& out) {
+                    return out.GenerateTexture(pixels, {width, height});
+                });
+            for (std::size_t i = first; i < end; ++i)
+                pending[i]->textures.at(bucket).texture = texture;
+            first = end;
+        }
     }
-    Glyph& glyph(Face& face, UINT16 index, int quarter, unsigned green) {
-        const auto key = std::tuple{index, quarter, green >> 5};
+
+    Glyph& glyph(Face& face, UINT16 index, int quarter) {
+        const auto key = std::pair{index, quarter};
         if (auto found = face.glyphs.find(key); found != face.glyphs.end())
             return found->second;
         const CpuTimer timer(cpu_profile, cpu_sample.glyphs, cpu_sample.glyph_ms);
@@ -361,22 +422,11 @@ private:
             check(analysis->CreateAlphaTexture(DWRITE_TEXTURE_CLEARTYPE_3x1, &rect, mask.data(),
                                                static_cast<UINT32>(mask.size())),
                   "glyph coverage");
-            const auto& table = coverage_table(green);
-            std::vector<Rml::byte> pixels(static_cast<std::size_t>(width) * height * 4);
             value.coverage.resize(static_cast<std::size_t>(width) * height);
             for (std::size_t p = 0; p < mask.size() / 3; ++p) {
-                const auto alpha =
-                    table[(static_cast<unsigned>(mask[p * 3]) + mask[p * 3 + 1] + mask[p * 3 + 2]) /
-                          3];
-                value.coverage[p] = alpha;
-                for (unsigned c = 0; c < 4; ++c)
-                    pixels[p * 4 + c] = alpha;
+                value.coverage[p] = static_cast<std::uint8_t>(
+                    (static_cast<unsigned>(mask[p * 3]) + mask[p * 3 + 1] + mask[p * 3 + 2]) / 3);
             }
-            value.texture = std::make_unique<Rml::CallbackTextureSource>(
-                [pixels = std::move(pixels), width,
-                 height](const Rml::CallbackTextureInterface& out) {
-                    return out.GenerateTexture(pixels, {width, height});
-                });
         }
         return face.glyphs.emplace(key, std::move(value)).first->second;
     }
@@ -398,7 +448,7 @@ private:
     }
     struct CoverageSpan {
         Rml::StringView text;
-        bool supported;
+        Rml::FontFaceHandle selected;
     };
     static bool continues_cluster(UINT32 point, UINT32 previous, WORD type) {
         if (point == 0x200d || previous == 0x200d || (point >= 0xfe00 && point <= 0xfe0f) ||
@@ -409,8 +459,8 @@ private:
     // Only used after a coverage miss. Keep combining sequences together, then
     // coalesce adjacent clusters using the same renderer so ordinary text keeps
     // its shaping, weight and rasterization around missing characters.
-    static std::vector<CoverageSpan> coverage_spans(Rml::StringView text,
-                                                    const std::vector<UINT16>& mapped) {
+    std::vector<CoverageSpan> coverage_spans(Rml::FontFaceHandle primary, Rml::StringView text,
+                                             const std::vector<UINT16>& mapped) {
         std::vector<CoverageSpan> spans;
         const auto wide = utf8_to_wide(std::string_view(text.begin(), text.size()));
         if (!wide)
@@ -426,10 +476,23 @@ private:
         const auto append = [&](const char* end) {
             if (cluster == end)
                 return;
-            if (!spans.empty() && spans.back().supported == supported)
+            Rml::FontFaceHandle selected = supported ? primary : nullptr;
+            if (!selected) {
+                std::vector<UINT16> glyphs;
+                const auto& chain = selection(primary).chain;
+                for (std::size_t i = 1; i < chain.size(); ++i) {
+                    const auto& candidate = chain[i];
+                    auto& face = *selection(candidate).primary;
+                    if (face.source && indices(face, Rml::StringView(cluster, end), glyphs)) {
+                        selected = candidate;
+                        break;
+                    }
+                }
+            }
+            if (!spans.empty() && spans.back().selected == selected)
                 spans.back().text = Rml::StringView(spans.back().text.begin(), end);
             else
-                spans.push_back({Rml::StringView(cluster, end), supported});
+                spans.push_back({Rml::StringView(cluster, end), selected});
         };
         for (auto it = Rml::StringIteratorU8(text); it; ++it, ++index) {
             const auto point = static_cast<UINT32>(*it);
@@ -572,6 +635,15 @@ public:
                                   reinterpret_cast<IUnknown**>(factory.GetAddressOf())),
               "factory initialization");
         check(factory->CreateTextAnalyzer(&analyzer), "text analyzer initialization");
+        // The three subpixel samples become one alpha mask. Use the system's
+        // grayscale contrast, not the contrast for a ClearType display.
+        ComPtr<IDWriteRenderingParams> parameters;
+        check(factory->CreateRenderingParams(&parameters), "font rendering parameters");
+        ComPtr<IDWriteRenderingParams1> grayscale;
+        check(parameters.As(&grayscale), "grayscale rendering parameters");
+        const float contrast = grayscale->GetGrayscaleEnhancedContrast();
+        for (unsigned bucket = 0; bucket < coverage_tables.size(); ++bucket)
+            coverage_tables[bucket] = make_coverage_table(bucket << 5, contrast);
     }
     void Shutdown() override {
         ReleaseFontResources();
@@ -613,6 +685,14 @@ public:
         check(factory->CreateFontFace(face_type, 1, &raw, static_cast<UINT32>(index),
                                       DWRITE_FONT_SIMULATIONS_NONE, &source->face),
               "font face creation");
+        if (static_cast<int>(weight) >= 600) {
+            Table os2(source->face.Get(), DWRITE_MAKE_OPENTYPE_TAG('O', 'S', '/', '2'));
+            if (os2.length >= 6 && os2.u16(4) < 600)
+                check(factory->CreateFontFace(face_type, 1, &raw, static_cast<UINT32>(index),
+                                              DWRITE_FONT_SIMULATIONS_BOLD,
+                                              &source->text_metric_face),
+                      "simulated text field font");
+        }
         ComPtr<IDWriteFontFace2> color;
         source->color = SUCCEEDED(source->face.As(&color)) && color->IsColorFont();
         sources.push_back(std::move(source));
@@ -625,8 +705,10 @@ public:
         const auto handle = fallback.GetFontFaceHandle(family, style, weight, size);
         if (!handle)
             return {};
-        return faces.Get(handle.get(), [&]() -> std::shared_ptr<Face> {
-            auto result = std::make_shared<Face>();
+        return faces.Get({handle.get()}, [&]() {
+            auto choice = std::make_shared<Selection>();
+            auto& result = choice->primary;
+            result = std::make_shared<Face>();
             result->fallback_handle = handle;
             result->metrics = fallback.GetFontMetrics(handle);
             SourceFace* source = nullptr;
@@ -637,7 +719,7 @@ public:
                          std::abs(static_cast<int>(source->weight) - static_cast<int>(weight))))
                     source = candidate.get();
             if (!source || source->color)
-                return result;
+                return choice;
             result->source = source;
             DWRITE_FONT_METRICS original{};
             source->face->GetMetrics(&original);
@@ -649,23 +731,98 @@ public:
                 metrics.ascent + metrics.descent + std::round(original.lineGap * scale);
             metrics.x_height = original.xHeight * scale;
             result->rendering = rendering_mode(source->face.Get(), size);
-            return result;
+            return choice;
+        });
+    }
+    Rml::FontFaceHandle resolve_cascade(const std::vector<Rml::FontFaceHandle>& chain) override {
+        const auto& first = selection(chain.front()).primary;
+        if (!first->source)
+            return chain.front();
+        std::vector<const void*> key;
+        key.reserve(chain.size());
+        for (const auto& handle : chain)
+            key.push_back(handle.get());
+        return faces.Get(key, [&]() {
+            auto choice = std::make_shared<Selection>();
+            choice->primary = first;
+            choice->chain = chain;
+            return choice;
         });
     }
     Rml::FontEffectsHandle PrepareFontEffects(Rml::FontFaceHandle handle,
                                               const Rml::FontEffectList& effects) override {
-        auto& face = *static_cast<Face*>(handle.get());
+        auto& face = *selection(handle).primary;
         const auto result = fallback.PrepareFontEffects(face.fallback_handle, effects);
         face.effects.insert_or_assign(result, effects);
         return result;
     }
+    // A normal single-line editor centers the full line, including fallback
+    // faces, inside the primary font's line box. Layout and selection stay put.
+    float text_baseline_adjustment(const Rml::FontFaceHandle& handle,
+                                   Rml::StringView text) override {
+        if (!handle || text.empty() || selection(handle).chain.empty())
+            return 0.f;
+        auto& face = *selection(handle).primary;
+        std::vector<UINT16> mapped;
+        if (!face.source || indices(face, text, mapped))
+            return 0.f;
+        const auto baseline = [](const Rml::FontMetrics& m) {
+            return m.ascent + std::floor(.5f * (m.line_spacing - m.ascent - m.descent));
+        };
+        const float initial = baseline(face.metrics);
+        float above = initial, below = face.metrics.line_spacing - initial;
+        for (const auto& span : coverage_spans(handle, text, mapped)) {
+            if (!span.selected)
+                continue;
+            const auto& metrics = GetFontMetrics(span.selected);
+            const float ascent = baseline(metrics);
+            above = std::max(above, ascent);
+            below = std::max(below, metrics.line_spacing - ascent);
+        }
+        return above - initial - std::floor(.5f * (above + below - face.metrics.line_spacing));
+    }
+
+    // Chromium 152: TextFieldIntrinsicInlineSize (layout_box.cc), layout_text_control.cc
+    // and SimpleFontData's Windows metrics. See native/notices/Chromium.txt.
+    // The column advance excludes letter spacing. Reserve one wider glyph,
+    // then ceil the content width in layout pixels, before adding box edges.
+    std::optional<float> text_input_width(const Rml::FontFaceHandle& handle, int columns,
+                                          float density) const override {
+        if (!handle)
+            return std::nullopt;
+        const auto& face = *selection(handle).primary;
+        if (!face.source)
+            return std::nullopt;
+        ComPtr<IDWriteFontFace1> font;
+        const auto& metric_face =
+            face.source->text_metric_face ? face.source->text_metric_face : face.source->face;
+        check(metric_face.As(&font), "text field font metrics");
+        DWRITE_FONT_METRICS1 metrics{};
+        font->GetMetrics(&metrics);
+        const UINT32 characters[] = {'x', '0'};
+        UINT16 indices[2]{};
+        DWRITE_GLYPH_METRICS glyphs[2]{};
+        check(font->GetGlyphIndices(characters, 2, indices), "text field glyph mapping");
+        check(font->GetDesignGlyphMetrics(indices, 2, glyphs), "text field advances");
+        // The font cache keys layout sizes in hundredths of a CSS pixel.
+        const float size = std::floor(face.metrics.size / density * 100.f) / 100.f;
+        const float scale = size / metrics.designUnitsPerEm;
+        const float average = (indices[0] ? glyphs[0].advanceWidth : metrics.xHeight) * scale;
+        const float zero = glyphs[1].advanceWidth * scale;
+        if (indices[1] && average > 1.7f * zero)
+            return std::ceil(columns * zero) * density;
+        const float advance = std::max(average, std::round(average));
+        const float maximum = std::round((metrics.glyphBoxRight - metrics.glyphBoxLeft) * scale);
+        return std::ceil(columns * advance + std::max(0.f, maximum - advance)) * density;
+    }
+
     const Rml::FontMetrics& GetFontMetrics(Rml::FontFaceHandle handle) override {
-        return static_cast<Face*>(handle.get())->metrics;
+        return selection(handle).primary->metrics;
     }
     float GetStringWidth(Rml::FontFaceHandle handle, Rml::StringView text,
                          const Rml::TextShapingContext& context, Rml::Character prior) override {
         const CpuTimer timer(cpu_profile, cpu_sample.widths, cpu_sample.width_ms);
-        auto& face = *static_cast<Face*>(handle.get());
+        auto& face = *selection(handle).primary;
         if (face.source && prior != Rml::Character::Null) {
             char prefix_buf[8];
             std::size_t prefix_len = 0;
@@ -707,9 +864,10 @@ public:
                 return fallback.GetStringWidth(face.fallback_handle, text, context, prior);
             }
             float width = 0;
-            for (const auto& span : coverage_spans(text, scratch.glyphs)) {
-                if (span.supported)
-                    width += GetStringWidth(handle, span.text, context, Rml::Character::Null);
+            for (const auto& span : coverage_spans(handle, text, scratch.glyphs)) {
+                if (span.selected)
+                    width +=
+                        GetStringWidth(span.selected, span.text, context, Rml::Character::Null);
                 else {
                     if (cpu_profile)
                         ++cpu_sample.width_fallback;
@@ -727,7 +885,7 @@ public:
                          const Rml::TextShapingContext& context,
                          Rml::TexturedMeshList& meshes) override {
         const CpuTimer timer(cpu_profile, cpu_sample.generated, cpu_sample.generate_ms);
-        auto& face = *static_cast<Face*>(handle.get());
+        auto& face = *selection(handle).primary;
         const auto generate_fallback = [&](Rml::StringView span, Rml::Vector2f offset) {
             if (cpu_profile)
                 ++cpu_sample.generate_fallback;
@@ -745,31 +903,65 @@ public:
         const auto* run = shaped_run(face, text, context, scratch);
         if (!run) {
             float width = 0;
-            for (const auto& span : coverage_spans(text, scratch.glyphs)) {
+            for (const auto& span : coverage_spans(handle, text, scratch.glyphs)) {
+                const auto layer = effects && span.selected && span.selected != handle
+                                       ? PrepareFontEffects(span.selected, face.effects.at(effects))
+                                       : effects;
                 const float advance =
-                    span.supported ? GenerateString(manager, handle, effects, span.text, position,
-                                                    color, opacity, context, meshes)
-                                   : generate_fallback(span.text, position);
+                    span.selected ? GenerateString(manager, span.selected, layer, span.text,
+                                                   position, color, opacity, context, meshes)
+                                  : generate_fallback(span.text, position);
                 width += advance;
                 position.x += advance;
             }
             return width;
         }
+        struct Placement {
+            Glyph* glyph;
+            Rml::Vector2f origin;
+            std::size_t group;
+        };
+        std::map<Glyph*, std::size_t> groups;
+        std::vector<Placement> placements;
+        placements.reserve(run->glyphs.size());
+        std::vector<Glyph*> distinct;
+        for (std::size_t i = 0; i < run->glyphs.size(); ++i) {
+            const float x = position.x + run->positions[i].x;
+            const int packed = static_cast<int>(std::floor(x * 4 + .5f)),
+                      whole = static_cast<int>(std::floor(packed / 4.f)),
+                      quarter = packed - whole * 4;
+            auto& raster = glyph(face, run->glyphs[i], quarter);
+            if (raster.coverage.empty())
+                continue;
+            const auto [group, first] = groups.try_emplace(&raster, groups.size());
+            if (first)
+                distinct.push_back(&raster);
+            const auto origin = Rml::Vector2f(static_cast<float>(whole),
+                                              std::round(position.y + run->positions[i].y)) +
+                                raster.origin;
+            placements.push_back({&raster, origin, group->second});
+        }
+        const unsigned green =
+            color.alpha ? static_cast<unsigned>(color.green) * 255 / color.alpha : 0;
+        const unsigned foreground = green >> 5;
+        std::vector<Glyph*> pending;
+        const auto prepare = [&](unsigned bucket) {
+            pending.clear();
+            for (auto* glyph : distinct)
+                if (!glyph->textures.contains(bucket))
+                    pending.push_back(glyph);
+            pack_glyphs(pending, bucket);
+        };
+        prepare(foreground);
         const auto draw_layer = [&](const Rml::FontEffect* effect) {
-            std::map<Glyph*, std::size_t> groups;
-            for (std::size_t i = 0; i < run->glyphs.size(); ++i) {
-                const float x = position.x + run->positions[i].x;
-                const int packed = static_cast<int>(std::floor(x * 4 + .5f)),
-                          whole = static_cast<int>(std::floor(packed / 4.f)),
-                          quarter = packed - whole * 4;
-                auto& raster =
-                    glyph(face, run->glyphs[i], quarter,
-                          color.alpha ? static_cast<unsigned>(color.green) * 255 / color.alpha : 0);
-                if (!raster.texture)
-                    continue;
-                const auto origin = Rml::Vector2f(static_cast<float>(whole),
-                                                  std::round(position.y + run->positions[i].y)) +
-                                    raster.origin;
+            const unsigned bucket =
+                effect && !effect->HasUniqueTexture() ? effect->GetColour().green >> 5 : foreground;
+            if (bucket != foreground)
+                prepare(bucket);
+            const auto start = meshes.size();
+            for (const auto& [glyph_ptr, origin, group] : placements) {
+                auto& raster = *glyph_ptr;
+                const auto& packed = raster.textures.at(bucket);
                 if (effect) {
                     const auto key = std::pair{&raster, effect->GetFingerprint()};
                     auto found = face.effect_rasters.find(key);
@@ -784,19 +976,16 @@ public:
                             continue;
                         found = face.effect_rasters.emplace(key, std::move(*value)).first;
                     }
-                    ui_font_effect_mesh(manager, found->second, *raster.texture, origin, *effect,
-                                        opacity, meshes);
+                    ui_font_effect_mesh(manager, found->second, *packed.texture, origin, *effect,
+                                        opacity, meshes, packed.uv0, packed.uv1);
                     continue;
                 }
-                auto group = groups.find(&raster);
-                if (group == groups.end()) {
-                    const auto index = meshes.size();
+                if (start + group == meshes.size()) {
                     meshes.emplace_back();
-                    meshes.back().texture = raster.texture->GetTexture(manager);
-                    group = groups.emplace(&raster, index).first;
+                    meshes.back().texture = packed.texture->GetTexture(manager);
                 }
-                Rml::MeshUtilities::GenerateQuad(meshes[group->second].mesh, origin,
-                                                 raster.dimensions, color, {0, 0}, {1, 1});
+                Rml::MeshUtilities::GenerateQuad(meshes[start + group].mesh, origin,
+                                                 raster.dimensions, color, packed.uv0, packed.uv1);
             }
         };
         const auto draw_effects = [&](Rml::FontEffect::Layer layer) {
@@ -811,10 +1000,13 @@ public:
         return std::max(run->width, 0.f);
     }
     int GetVersion(Rml::FontFaceHandle handle) override {
-        return fallback.GetVersion(static_cast<Face*>(handle.get())->fallback_handle);
+        return fallback.GetVersion(selection(handle).primary->fallback_handle);
     }
     void ReleaseFontResources() override {
-        faces.Clear([](Face& face) {
+        faces.Clear([](Selection& choice) {
+            if (!choice.chain.empty())
+                return;
+            auto& face = *choice.primary;
             face.effect_rasters.clear();
             face.effects.clear();
             face.glyphs.clear();
@@ -829,8 +1021,9 @@ private:
     Rml::FontEngineInterface& fallback;
     ComPtr<IDWriteFactory> factory;
     ComPtr<IDWriteTextAnalyzer> analyzer;
+    std::array<std::array<std::uint8_t, 256>, 8> coverage_tables{};
     std::vector<std::unique_ptr<SourceFace>> sources;
-    Rml::FontFaceCache<const void*, Face> faces;
+    Rml::FontFaceCache<std::vector<const void*>, Selection> faces;
 };
 } // namespace bbl::pal
 #endif

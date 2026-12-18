@@ -7,13 +7,11 @@ import { compileAdaptations } from "../compiler/adaptations.js";
 import { gltfGroupFieldStore } from "../compiler/assignments.js";
 import { decodedAudioCodecs } from "../compiler/audio-surface.js";
 import { pinnedHandleKind } from "../compiler/data-types/pinned-handles.js";
-import { mirrorPublicDirUrls } from "../compiler/assets.js";
 import { packagedModuleUrl } from "../compiler/deployment.js";
 import { READ_PACKAGED_ARRAY_BUFFER } from "./synthetic-intrinsics.js";
 import {
     packagedFetchCandidate,
     packagedFetchCpp,
-    packagedFetchedFile,
     packagedResponseEntries,
     packagedResponsesRegistrationCpp,
 } from "../compiler/static-fetch.js";
@@ -83,7 +81,12 @@ import {
     passedFieldCalledFunctions,
     unview,
 } from "./engine.js";
-import { INTRINSIC_FEATURES, intrinsicCallFeatures } from "./intrinsics.js";
+import {
+    INTRINSIC_FEATURES,
+    intrinsicCallFeatures,
+    structuralListenerName,
+    offscreen2DCall,
+} from "./intrinsics.js";
 import type { IrExpression, IrFunction, IrLocal, IrProgram } from "./model.js";
 import {
     commitRefusals,
@@ -238,7 +241,7 @@ function reachOnce(
                         : expression.kind === "new-intrinsic" ||
                             expression.kind === "global"
                           ? expression.name
-                          : undefined;
+                          : structuralListenerName(expression, state.facts);
                 // A produced URL's revocation is generation's: the bake
                 // driver's page held the URL (`executedUrlLocal`).
                 const [revoked] =
@@ -270,10 +273,7 @@ function reachOnce(
                                           expression.node,
                                       ) ??
                                       patternUrls(state, url.value) ??
-                                      mirrorPublicDirUrls(
-                                          state.options,
-                                          "fetch",
-                                      ))
+                                      state.mirrorPublicDirUrls("fetch"))
                                     : undefined;
                             if (!urls)
                                 return refuse(
@@ -285,10 +285,7 @@ function reachOnce(
                             // the run computes.
                             const candidates = urls.map((each) => ({
                                 ...packagedFetchCandidate(
-                                    {
-                                        assetRegistry: state.assetRegistry,
-                                        options: state.options,
-                                    },
+                                    state,
                                     packagedModuleUrl(each),
                                 ),
                                 key: each,
@@ -296,14 +293,7 @@ function reachOnce(
                             state.fetchedFiles.set(
                                 expression,
                                 candidates.flatMap((candidate) =>
-                                    candidate.output
-                                        ? [
-                                              packagedFetchedFile(
-                                                  { options: state.options },
-                                                  candidate.logicalSource,
-                                              ),
-                                          ]
-                                        : [],
+                                    candidate.output ? [candidate.file] : [],
                                 ),
                             );
                             reachFeature(
@@ -344,10 +334,7 @@ function reachOnce(
                                     "A synchronous packaged ArrayBuffer read requires a known URL.",
                                 );
                             const candidate = packagedFetchCandidate(
-                                {
-                                    assetRegistry: state.assetRegistry,
-                                    options: state.options,
-                                },
+                                state,
                                 packagedModuleUrl(url),
                             );
                             if (!candidate.output)
@@ -714,6 +701,9 @@ function reachOnce(
         ...state.prepared.keys(),
         ...state.consumedOptions,
     ]);
+    const runtimeImages = [...hostPageMarkup.dynamicImageStores].some(
+        (fn) => !absorbed.has(fn),
+    );
     for (const { fn, expression, name } of state.intrinsicDemands)
         if (name !== undefined && !absorbed.has(fn))
             // A refusal of one call's features is that call's.
@@ -734,8 +724,12 @@ function reachOnce(
                         !hostPageMarkup.surface &&
                         receiver?.kind === "local" &&
                         state.facts.surfaceCanvases.has(receiver.local);
+                    const offscreen =
+                        expression.kind === "call" &&
+                        expression.callee.kind === "intrinsic" &&
+                        offscreen2DCall(name, expression.callee.receiver);
                     for (const feature of INTRINSIC_FEATURES.get(name) ?? [])
-                        if (!surface || feature !== "ui:rml")
+                        if (!(surface || offscreen) || feature !== "ui:rml")
                             reachFeature(state, feature, expression.node);
                     if (expression.kind === "call")
                         for (const feature of intrinsicCallFeatures(
@@ -744,6 +738,14 @@ function reachOnce(
                             state.checker,
                         ))
                             reachFeature(state, feature, expression.node);
+                    // An object URL can supply an img's pixels without a
+                    // packaged file. Downloads alone need no raster codecs.
+                    if (runtimeImages && name === "URL.createObjectURL")
+                        reachFeature(
+                            state,
+                            "browser:image-bitmap",
+                            expression.node,
+                        );
                     // A decode's decoders, those of the files its bytes may
                     // be (`decodedAudioCodecs`).
                     if (
@@ -992,7 +994,12 @@ function reachOnce(
             builder.programId = variants[0]?.programId ?? 0;
         }
     }
-    const hostUiLines = [...hostPageMarkup.lines];
+    // Intrinsic calls can reach the document after the host markup pass.
+    const hostUiLines =
+        state.options.hostPage?.hostUi?.languageOnly &&
+        !state.features.has("ui:rml")
+            ? []
+            : [...hostPageMarkup.lines];
     if (
         state.facts.realm &&
         state.options.mirrorPublicDir &&
@@ -1001,16 +1008,13 @@ function reachOnce(
             state.features.has("audio:static-sound") ||
             state.features.has("audio:streaming-sound"))
     ) {
-        const urls = mirrorPublicDirUrls(state.options, "fetch");
+        const urls = state.mirrorPublicDirUrls("fetch");
         if (urls && urls.length > 0) {
             const candidates = urls
                 .map((requested) => ({
                     logicalSource: requested,
                     output: packagedFetchCandidate(
-                        {
-                            assetRegistry: state.assetRegistry,
-                            options: state.options,
-                        },
+                        state,
                         packagedModuleUrl(requested),
                     ).output,
                 }))
@@ -1059,6 +1063,7 @@ function reachOnce(
         ]),
         nodeParameterKinds: state.nodeParameterKinds,
         passedHandleParameters: state.passedHandleParameters,
+        pickInputs: state.pickInputs,
         keyedStores: state.keyedStores,
         shaderViewDerivations: state.shaderViewDerivations,
         jsRandomReached: state.jsRandomReached,

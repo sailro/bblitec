@@ -3,10 +3,10 @@
  * and billboard operation reach (`src/ir/engine-reach.ts`).
  */
 import ts from "typescript";
+import { reachPickOptions } from "./pick-discard.js";
 import { configureDecoderBase } from "../compiler/asset-decoders.js";
 import {
     assetPathCpp,
-    mirrorPublicDirUrls,
     executedModuleReference,
     resolveBundledAsset,
     splatContainerByLoader,
@@ -1474,6 +1474,7 @@ export function operation(
     for (const feature of (propertyVariant ?? contextVariant)?.features ??
         reached.features)
         reachFeature(state, feature, call.node);
+    if (name === "pickAsync") reachPickOptions(state, argument(call, 3));
     if (reached.audioLibraryRoot)
         state.sceneManifest.recordAudioLibraryRoot(name);
     if (contextVariant)
@@ -1766,7 +1767,7 @@ export function operation(
                     ? (selectedUrls(state, sourceArg) ??
                       (typeof generationUrl(state, sourceArg) !== "string"
                           ? (patternUrls(state, sourceArg) ??
-                            mirrorPublicDirUrls(state.options, "gltf"))
+                            state.mirrorPublicDirUrls("gltf"))
                           : undefined))
                     : undefined;
             if (urls && sourceArg) {

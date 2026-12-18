@@ -5,7 +5,7 @@
 import ts from "typescript";
 import { registerSceneTopology } from "../compiler/admissions.js";
 import { CompileError } from "../compiler/compile-error.js";
-import { assetPathCpp, mirrorPublicDirUrls } from "../compiler/assets.js";
+import { assetPathCpp } from "../compiler/assets.js";
 import {
     recordMaterialDraw,
     runsForEveryRenderable,
@@ -276,7 +276,6 @@ import {
     awaitedCalls,
     generationUrl,
     knownString,
-    objectUrlArgument,
     objectUrlHandleCpp,
     patternUrls,
     realmTextureLoadCpp,
@@ -297,6 +296,7 @@ import {
     numberLanes,
     objectField,
     objectFields,
+    objectUrlArgument,
     possibleExpressions,
     possibleObjectFields,
     programCallee,
@@ -4357,7 +4357,7 @@ export function reachRenderOperation(
                 selectedUrls(state, url) ??
                 (url && typeof generationUrl(state, url) !== "string"
                     ? (patternUrls(state, url) ??
-                      mirrorPublicDirUrls(state.options, "texture"))
+                      state.mirrorPublicDirUrls("texture"))
                     : undefined);
             const known = urls ? undefined : knownString(state, call, 1, name);
             const asset =
@@ -6899,7 +6899,7 @@ export function reachRenderOperation(
                 ) {
                     knownUrl = trial.value;
                 } else if (
-                    (mirrorPublicDirUrls(state.options, "env")?.length ?? 0) > 0
+                    (state.mirrorPublicDirUrls("env")?.length ?? 0) > 0
                 ) {
                     knownUrl = undefined;
                 } else if (compileError !== undefined) {
@@ -6928,7 +6928,7 @@ export function reachRenderOperation(
                         dynamicEnvUrls = selTrial.value;
                     }
                 }
-                dynamicEnvUrls ??= mirrorPublicDirUrls(state.options, "env");
+                dynamicEnvUrls ??= state.mirrorPublicDirUrls("env");
             }
             const url =
                 typeof knownUrl === "string"
@@ -6955,10 +6955,7 @@ export function reachRenderOperation(
                                   imageCodecForFileName(each) !== undefined,
                           );
                           if (moduleUrls.length > 0) return moduleUrls;
-                          return (
-                              mirrorPublicDirUrls(state.options, "texture") ??
-                              []
-                          );
+                          return state.mirrorPublicDirUrls("texture") ?? [];
                       })()
                     : undefined;
             const known = environmentOptions(

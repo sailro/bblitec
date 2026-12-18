@@ -1702,42 +1702,51 @@ export function runRmlUiFixture(
         `/external:I${join(rml, "include")}`,
         `/external:I${join(rml, "Backends")}`,
     ];
-    // Units that read no fixture macro compile under one command, so every
-    // RmlUi fixture after the first restores their objects from the cache.
-    const shared = [
-        "native/src/pal_system_fonts.cpp",
-        join(rml, "Backends/RmlUi_Platform_SDL.cpp"),
-    ].map((source) => {
+    // Cache each unit separately. A fixture edit must not recompile the
+    // PAL, but feature macros and include paths still distinguish its objects.
+    const compile = (source: string, flags: readonly string[]): string => {
         runNativeFixtureCompiler(tools, [
             "/O2",
-            ...rmlFlags,
+            ...flags,
             "/c",
             source,
             `/Fo:${output}/`,
         ]);
         return join(output, `${basename(source, ".cpp")}.obj`);
-    });
+    };
+    const shared = [
+        "native/src/pal_system_fonts.cpp",
+        join(rml, "Backends/RmlUi_Platform_SDL.cpp"),
+    ].map((source) => compile(source, rmlFlags));
     const fixtureSource = `test/fixtures/${name}-check.cpp`;
-    const includesUiRml = /#include\s+"pal_ui_rml\.cpp"/.test(
-        readFileSync(fixtureSource, "utf8"),
-    );
-    runNativeFixtureCompiler(tools, [
-        "/O2",
+    // The Window presentation harness includes the UI unit for its callers.
+    const includesUiRml =
+        /#include\s+"(?:pal_ui_rml\.cpp|window-host-fixture\.hpp)"/.test(
+            readFileSync(fixtureSource, "utf8"),
+        );
+    const flags = [
         "/DBBLITE_HAS_UI=1",
         `/DBBLITE_HAS_IMAGE_DECODER=${options.imageDecoder ? 1 : 0}`,
         ...Object.entries(options.macros ?? {}).map(
             ([macro, value]) => `/D${macro}=${value}`,
         ),
         ...rmlFlags,
-        `/Fo:${output}/`,
-        `/Fe:${executable}`,
         "/I",
         "native/src",
         ...(options.includeDirectories ?? []).flatMap((path) => ["/I", path]),
+    ];
+    const objects = [
         fixtureSource,
         ...(includesUiRml ? uiRmlSiblingSources : []),
+        ...(options.macros?.BBLITE_SEPARATE_RUNTIME_UNITS
+            ? ["native/src/js_gc.cpp"]
+            : []),
         // The UI unit links the image unit, as `ui:rml` does.
         "native/src/pal_image.cpp",
+    ].map((source) => compile(source, flags));
+    runNativeFixtureCompiler(tools, [
+        `/Fe:${executable}`,
+        ...objects,
         ...shared,
         "/link",
         join(rml, "lib/rmlui.lib"),

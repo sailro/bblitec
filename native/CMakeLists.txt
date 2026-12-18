@@ -319,6 +319,7 @@ if(BBLITE_NATIVE_CACHE_ACTIVE)
     bblite_content_addressed_application_sources(
         BBLITE_APPLICATION_UNITS
         BBLITE_APPLICATION_WITH_APP_HEADER
+        BBLITE_APPLICATION_PREAMBLE_UNITS
         ${BBLITE_APPLICATION_UNITS}
     )
 else()
@@ -352,7 +353,6 @@ target_sources(
     "${BBLITE_NATIVE_ROOT}/src/pal_build_stamp.cpp"
     ${BBLITE_RUNTIME_SOURCES}
     ${BBLITE_GENERATED_UNITS}
-    ${BBLITE_APPLICATION_UNITS}
 )
 target_link_libraries(bblite_native PRIVATE bblite_features bblite_pal_common)
 # Build-option macros are defined here; every feature-keyed macro is a
@@ -379,38 +379,7 @@ target_compile_definitions(bblite_core INTERFACE
 )
 target_compile_definitions(bblite_core INTERFACE BBLITE_GPU_SHADER_DIR="shaders")
 
-if(EXISTS "${BBLITE_GENERATED_DIR}/assets")
-    # Deployed through a stamp-driven custom command so incremental builds are
-    # true no-ops when generated assets did not change, while CONFIGURE_DEPENDS
-    # re-globs on added/removed files and DEPENDS re-syncs whenever an asset's
-    # bytes change in place.
-    file(GLOB_RECURSE bblite_asset_files CONFIGURE_DEPENDS "${BBLITE_GENERATED_DIR}/assets/*")
-    # CMake 3.24/3.25 lack the content-comparing directory command.
-    if(CMAKE_VERSION VERSION_LESS 3.26)
-        set(bblite_asset_copy copy_directory)
-    else()
-        set(bblite_asset_copy copy_directory_if_different)
-    endif()
-    get_property(bblite_is_multi_config GLOBAL PROPERTY GENERATOR_IS_MULTI_CONFIG)
-    if(bblite_is_multi_config)
-        set(bblite_assets_stamp "${CMAKE_CURRENT_BINARY_DIR}/.bblite_assets-$<CONFIG>.stamp")
-    else()
-        set(bblite_assets_stamp "${CMAKE_CURRENT_BINARY_DIR}/.bblite_assets.stamp")
-    endif()
-    add_custom_command(
-        OUTPUT "${bblite_assets_stamp}"
-        DEPENDS ${bblite_asset_files}
-        COMMAND
-            "${CMAKE_COMMAND}" -E ${bblite_asset_copy}
-            "${BBLITE_GENERATED_DIR}/assets"
-            "$<TARGET_FILE_DIR:bblite_native>/assets"
-        COMMAND "${CMAKE_COMMAND}" -E touch "${bblite_assets_stamp}"
-        COMMENT "Syncing generated assets"
-        VERBATIM
-    )
-    add_custom_target(bblite_assets ALL DEPENDS "${bblite_assets_stamp}")
-    add_dependencies(bblite_assets bblite_native)
-endif()
+include("${BBLITE_NATIVE_ROOT}/asset-deployment.cmake")
 
 include("${BBLITE_NATIVE_ROOT}/shader-deployment.cmake")
 
@@ -1122,6 +1091,18 @@ if(BBLITE_PCH AND (NOT BBLITE_NATIVE_CACHE_ACTIVE OR CMAKE_CXX_COMPILER_ID STREQ
     endif()
 endif()
 
+# Amortize the scene-specific PCH only on large applications. Keep it
+# separate from the cross-scene PCH and out of workers and standalone units.
+list(LENGTH BBLITE_APPLICATION_PREAMBLE_UNITS BBLITE_PREAMBLE_COUNT)
+if(BBLITE_SHARED_PCH AND NOT BBLITE_MINSIZE AND BBLITE_PREAMBLE_COUNT GREATER_EQUAL 64)
+    add_library(bblite_application OBJECT ${BBLITE_APPLICATION_PREAMBLE_UNITS})
+    target_link_libraries(bblite_application PRIVATE bblite_features)
+    list(REMOVE_ITEM BBLITE_APPLICATION_UNITS ${BBLITE_APPLICATION_PREAMBLE_UNITS})
+endif()
+if(BBLITE_APPLICATION_UNITS)
+    target_sources(bblite_native PRIVATE ${BBLITE_APPLICATION_UNITS})
+endif()
+
 # Generated headers. Without the object cache every unit reads the tree in
 # place. Under it, the entry, build stamp, and application units referencing
 # application.hpp read the generated tree in place; every repository unit,
@@ -1130,7 +1111,7 @@ endif()
 # closure names (native-header-cache.cmake), so its compile line and
 # dependencies follow what it reads, and a scene-invariant PAL unit's line is
 # the same in every scene whose activation macros it reads agree. The
-# precompiled header must have no generated inputs.
+# cross-scene precompiled header must have no generated inputs.
 if(BBLITE_NATIVE_CACHE_ACTIVE)
     set_source_files_properties(
         "${BBLITE_ENTRY_SOURCE}"
@@ -1166,6 +1147,16 @@ if(BBLITE_NATIVE_CACHE_ACTIVE)
             HEADERS ${BBLITE_PCH_HEADERS}
             EXCEPTION_TYPES ${BBLITE_PCH_EXCEPTION_TYPES}
         )
+        if(TARGET bblite_application)
+            bblite_shared_pch(
+                APPLICATION
+                NAME bblite_application_pch
+                TARGETS bblite_application
+                HEADERS ${BBLITE_PCH_HEADERS} "${BBLITE_GENERATED_DIR}/sources/application.hpp"
+                EXCEPTION_TYPES ${BBLITE_PCH_EXCEPTION_TYPES}
+            )
+            target_sources(bblite_native PRIVATE $<TARGET_OBJECTS:bblite_application>)
+        endif()
     endif()
 else()
     target_include_directories(bblite_features INTERFACE "${BBLITE_GENERATED_DIR}/upstream/include")

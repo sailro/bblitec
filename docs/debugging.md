@@ -88,8 +88,12 @@ npm run scene -- check <check-id> [--backend sdl_gpu|dawn] [--phase <id>] [--kee
 - `checks/<id>.json` defines phases (frames, input, env) and expectations (captures, state, images, logs); plugins in
   `checks/plugins/`. A twin builds the unchanged no-query source. `observe.captureReady` selects the awaited dataset flag.
 - Prefer numeric checks where small missing objects could pass image gates.
-- Input tape: one entry per frame (a Window realm's engine frame while a canvas renders), queued as SDL events the
-  next frame's drain delivers (`PlatformInputReplay`); `-` or `UiIdle@0:0` idles; `<entry>*<n>` repeats. A Window
+- Input tape: `PlatformInputReplay` queues one entry per frame for the next SDL event drain. A Window with a live
+  canvas advances once per new presented sequence, not for skipped sequences. `-` or `UiIdle@0:0` idles; `<entry>*<n>` repeats.
+  With `BBLITE_WINDOW_TRACE=1` and `BBLITE_RUNTIME_TRACE_INTERVAL=1`, match each `capture-frame` to `replay-next`,
+  the next zero-based tape index after dispatch. The captured image precedes that dispatch.
+  `UiMove@x:y` always sends motion. Coordinate button entries send motion only when the position changes.
+  `UiWheelUp` and `UiWheelDown` target the canvas center; append `@x:y` for a window point. A Window
   realm's document answers `Dataset@key=value` (primary canvas data attribute), `GlobalCall@name` (a function the
   program hung on the Window) and `DeviceLoss` (recovery builds).
 - Scene149 resized reference uses unchanged-module startup at 960x600 (live resize throws in the pin).
@@ -132,7 +136,7 @@ Artifact suffix `gpu` means SDL_GPU; CLI values are `sdl_gpu`/`dawn`.
 | `BBLITE_ANIMATION_SEEK_SECONDS`, `BBLITE_FRAME_DELTA_MS`                       | Deterministic pose/timing; pre-start timers keep wall time                                               |
 | `BBLITE_MSAA=1`, `BBLITE_CAPTURE_UI=0`                                         | Single-sample; canvas-only                                                                               |
 | `BBLITE_INPUT_REPLAY`, `BBLITE_RUNTIME_TRACE`, `BBLITE_RUNTIME_TRACE_INTERVAL` | Input tape; state trace                                                                                  |
-| `BBLITE_WINDOW_TRACE`, `BBLITE_CAPTURE_ENGINE_FRAMES=1`                        | Worker presentation trace; `BBLITE_SCREENSHOT_FRAME` counts engine frames                                |
+| `BBLITE_WINDOW_TRACE`, `BBLITE_CAPTURE_ENGINE_FRAMES=1`                        | Window trace; `1` starts capture and replay on the first engine frame when an engine is present          |
 | `BBLITE_UI_STYLE_TRACE`, `BBLITE_PHYSICS_TRACE`, `BBLITE_TRACE_PHYSICS_RAYS`   | UI boxes, body poses per step, ray queries                                                               |
 | `BBLITE_CPU_PROFILE`, `BBLITE_MEM_PROFILE`                                     | CPU stages and memory every 30 frames; memory also each page UI target allocation and run mix            |
 | `BBLITE_PHYSICS_PAIR_PROFILE=1`                                                | With CPU profile: narrow-phase time per shape pair                                                       |

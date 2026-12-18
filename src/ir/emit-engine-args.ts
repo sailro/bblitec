@@ -119,7 +119,7 @@ export interface EngineEmission {
         value: EngineOperand,
         site: IrExpression,
         operator?: IrBinaryOperator | IrLogicalOperator,
-    ): string;
+    ): EngineSpelled;
     /**
      * `delete object.<name>` on a view of a handle-held object (a DOM
      * element's dataset entry), as a statement; undefined for another.
@@ -238,6 +238,11 @@ export interface EngineOperand {
     readonly cpp: string;
     readonly expression: IrExpression;
     readonly handle?: EngineObjectKind;
+    /** Apply a shared stylesheet dispatcher to this local at the store site. */
+    readonly applyStyleSheet?: (
+        body: (element: string) => string,
+        css: string,
+    ) => string | undefined;
     /** An object literal operand's field, spelled when asked. */
     readonly field?: (name: string) => EngineOperand | undefined;
     /**
@@ -359,12 +364,14 @@ export interface EngineOperand {
 }
 
 /**
- * What an engine operation or read yields: its C++ and its handle kind, if
+ * What an engine operation, read or store yields: its C++ and its handle kind, if
  * it yields a handle; `value` where it yields a dynamic value (a realm
  * engine's start, a promise).
  */
 export interface EngineSpelled {
     readonly cpp: string;
+    /** Header required by this expression, not by the shared declarations. */
+    readonly bodyHeader?: string;
     readonly handle?: EngineObjectKind;
     readonly value?: true;
     /** The JavaScript primitive a native field read yields, which emission converts to the held form. */

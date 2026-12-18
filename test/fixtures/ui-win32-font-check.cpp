@@ -1,7 +1,11 @@
 #include <bblite/pal_system_fonts.hpp>
 #include <RmlUi/Core.h>
 #include "pal_ui_font_win32.hpp"
+#include "pal_ui_style_properties.hpp"
+#include "pal_ui_font_system.hpp"
+#include <array>
 #include <cassert>
+#include <cmath>
 #include <iostream>
 #include <map>
 
@@ -40,13 +44,31 @@ struct Recorder final : Rml::RenderInterface {
     void SetScissorRegion(Rml::Rectanglei) override {}
 };
 
+// The default font engine keys effect layers by instance. Repainting a translated
+// label must not allocate another layer for the same device-scale effect.
+struct CountingEffect final : Rml::FontEffectInstancer {
+    Rml::PropertyId offset = RegisterProperty("offset", "0px", true).AddParser("length").GetId();
+    std::vector<int> offsets;
+    CountingEffect() {
+        RegisterShorthand("font-effect", "offset", Rml::ShorthandType::FallThrough);
+    }
+    Rml::SharedPtr<Rml::FontEffect>
+    InstanceFontEffect(const Rml::String&, const Rml::PropertyDictionary& properties) override {
+        offsets.push_back(properties.GetProperty(offset)->Get<int>());
+        return Rml::MakeShared<Rml::FontEffect>();
+    }
+};
+
 int main() {
     assert(_putenv_s("BBLITE_CPU_PROFILE", "1") == 0);
-    Recorder recorder;
+    Recorder recorder, secondary;
     Rml::SystemInterface system;
     Rml::SetSystemInterface(&system);
     Rml::SetRenderInterface(&recorder);
     assert(Rml::Initialise());
+    bbl::pal::register_ui_style_properties();
+    CountingEffect count;
+    Rml::Factory::RegisterFontEffectInstancer("count", &count);
     bbl::pal::Win32UiFontEngine engine(*Rml::GetFontEngineInterface());
     Rml::SetFontEngineInterface(&engine);
     for (const auto family : {"Consolas", "Segoe UI"}) {
@@ -157,6 +179,53 @@ int main() {
     auto* layout = Rml::CreateContext("font-coverage", {320, 100});
     assert(layout);
     {
+        bbl::pal::SystemUiFontEngine system_fonts(engine, "segoe ui");
+        const auto font = [&](const std::string& list) {
+            return system_fonts.GetFontFaceHandle(list, Rml::Style::FontStyle::Normal,
+                                                  Rml::Style::FontWeight::Bold, 13);
+        };
+        auto first = font("Consolas"), second = font("Segoe UI");
+        auto mixed = font("Consolas, Missing-Family, Segoe UI");
+        auto width = [&](auto face, const Rml::String& text) {
+            return engine.GetStringWidth(face, text, context, Rml::Character::Null);
+        };
+        const Rml::String text = "\u05d0";
+        engine.take_cpu_sample();
+        const auto expected = width(second, text);
+        assert(expected > 0 && engine.take_cpu_sample().width_fallback == 0);
+        const auto total = width(mixed, "A" + text + "B");
+        const auto actual = width(mixed, text);
+        assert(engine.take_cpu_sample().width_fallback == 0 && actual == expected);
+        assert(std::abs(total - expected - width(first, "A") - width(first, "B")) < 0.0001f);
+        Rml::TexturedMeshList meshes;
+        engine.GenerateString(layout->GetRenderManager(), mixed, 0, text, {0, 20},
+                              Rml::Colourb{10, 10, 10}.ToPremultiplied(), 1, context, meshes);
+        assert(!meshes.empty() && engine.take_cpu_sample().generate_fallback == 0);
+        // Changing only the fallback list must not duplicate the primary face's
+        // glyph textures, or leak a fallback into single-family handles.
+        const auto plain = [&](const Rml::FontFaceHandle& face) {
+            Rml::TexturedMeshList out;
+            engine.GenerateString(layout->GetRenderManager(), face, 0, "Q", {0, 20},
+                                  Rml::Colourb{10, 10, 10}.ToPremultiplied(), 1, context, out);
+            assert(out.size() == 1);
+            return out.front().texture;
+        };
+        assert(first == font("Consolas, consolas"));
+        assert(mixed != first);
+        assert(mixed == font("Consolas, Segoe UI"));
+        assert(mixed == font("Consolas, Segoe UI, Consolas"));
+        assert(mixed != font("Segoe UI, Consolas"));
+        assert(plain(first) == plain(mixed));
+        std::weak_ptr<void> alternate = second;
+        second.reset();
+        for (int i = 0; i < 48; ++i)
+            assert(engine.GetFontFaceHandle("segoe ui", Rml::Style::FontStyle::Normal,
+                                            Rml::Style::FontWeight::Bold, 19.f + i));
+        assert(!alternate.expired() && width(mixed, text) == expected);
+        width(first, text);
+        assert(engine.take_cpu_sample().width_fallback == 1);
+    }
+    {
         // A missing emoji must not change the renderer of the surrounding text.
         const Rml::String tool = "\xf0\x9f\x9b\xa0";
         const auto color = Rml::Colourb{230, 237, 243}.ToPremultiplied();
@@ -223,6 +292,66 @@ int main() {
         assert(meshes.size() > retained); // Adding a line must preserve earlier line meshes.
     }
     {
+        auto* other = Rml::CreateContext("second-renderer", {320, 100}, &secondary);
+        assert(other);
+        const auto color = Rml::Colourb{80, 237, 243}.ToPremultiplied();
+        const auto generate = [&](Rml::Context& target, Rml::StringView text) {
+            Rml::TexturedMeshList result;
+            engine.GenerateString(target.GetRenderManager(), consolas, 0, text, {-0.25f, 20}, color,
+                                  1, context, result);
+            return result;
+        };
+        auto run = generate(*layout, "MgW");
+        assert(run.size() == 3);
+        // Keep individual glyph placement, but share one immutable coverage texture.
+        assert(run[0].texture == run[1].texture && run[1].texture == run[2].texture);
+        auto copy = generate(*other, "MgW");
+        assert(copy.size() == run.size() && copy.front().texture != run.front().texture);
+        const auto draw = [&](Rml::Context& target, Rml::TexturedMeshList& list) {
+            for (auto& item : list) {
+                auto geometry = target.GetRenderManager().MakeGeometry(std::move(item.mesh));
+                geometry.Render({}, item.texture);
+            }
+        };
+        draw(*other, copy);
+        assert(secondary.textures.size() == 1);
+        const auto& strip = secondary.textures.begin()->second;
+        const auto texel = [&](int x, int y) { return strip.bytes.at(4 * (y * strip.size.x + x)); };
+        int left = 0;
+        for (const auto& item : run) {
+            const auto& vertices = item.mesh.vertices;
+            assert(vertices.size() == 4);
+            const auto first = vertices[0].tex_coord, last = vertices[2].tex_coord;
+            const auto size = Rml::Vector2i(vertices[2].position - vertices[0].position);
+            const int right = left + size.x;
+            assert(first.y == 0 && std::lround(first.x * strip.size.x) == left);
+            assert(std::lround(last.x * strip.size.x) == right);
+            assert(std::lround(last.y * strip.size.y) == size.y);
+            // Bilinear sampling must see the same clamp as a standalone glyph.
+            for (int y = 0; y < size.y; ++y) {
+                if (left)
+                    assert(texel(left - 1, y) == texel(left, y));
+                if (right < strip.size.x)
+                    assert(texel(right, y) == texel(right - 1, y));
+            }
+            if (size.y < strip.size.y)
+                for (int x = left; x < right; ++x)
+                    assert(texel(x, size.y) == texel(x, size.y - 1));
+            left = right + 2;
+        }
+        assert(left == strip.size.x + 2);
+        auto extended = generate(*layout, "MgWQD");
+        assert(extended.size() == 5 && extended[3].texture != run.front().texture);
+        for (std::size_t i = 0; i < run.size(); ++i) {
+            assert(extended[i].texture == run[i].texture);
+            assert(extended[i].mesh == run[i].mesh);
+        }
+        const auto old_count = recorder.textures.size();
+        draw(*layout, run);
+        assert(recorder.textures.size() == old_count + 1);
+        assert(recorder.textures.rbegin()->second.bytes == strip.bytes);
+    }
+    {
         auto* document = layout->CreateDocument();
         document->SetAttribute("style", "font-family:segoe ui;font-size:13px;line-height:17px;");
         document->SetInnerRML("<div id='positioned' style='position:absolute;'>A</div>");
@@ -258,6 +387,165 @@ int main() {
                 }
             }
         }
+        // At half scale an ordinary glyph is rasterized at device size. A separately
+        // composited layer instead scales its original bitmap. Neither changes layout.
+        positioned->SetProperty("left", "12px");
+        positioned->SetProperty("top", "22px");
+        positioned->SetProperty("transform-origin", "0 0");
+        layout->Update();
+        const auto size = positioned->GetBox().GetSize();
+        const auto face = text->GetFontFaceHandle();
+        struct RasterCase {
+            const char* transform;
+            const char* change;
+            float device_size;
+        };
+        const RasterCase cases[] = {
+            {"scale(0.5)", "auto", 6.5f},    {"scale(0.5)", "opacity, transform", 0},
+            {"scale(0.5)", "auto", 6.5f},    {"scale(0.75)", "auto", 9.75f},
+            {"scale(0.5, 0.75)", "auto", 0}, {"rotate(12deg)", "auto", 0},
+            {"scale(0.5)", "auto", 6.5f},
+        };
+        for (const auto& test : cases) {
+            const bool layer = test.device_size == 0;
+            const auto device_face =
+                layer ? face
+                      : engine.GetFontFaceHandle("segoe ui", Rml::Style::FontStyle::Normal,
+                                                 Rml::Style::FontWeight::Normal, test.device_size);
+            assert(device_face);
+            assert(positioned->SetProperty("transform", test.transform));
+            assert(positioned->SetProperty("will-change", test.change));
+            layout->Update();
+            recorder.drawn.clear();
+            layout->Render();
+            assert(positioned->GetBox().GetSize() == size && text->GetFontFaceHandle() == face);
+            const auto* transform = text->GetTransformMatrix();
+            assert(transform);
+            const auto device = [&](Rml::Vector2f point) {
+                const auto p = *transform * Rml::Vector4f(point.x, point.y, 0, 1);
+                return Rml::Vector2f(p.x, p.y);
+            };
+            const auto origin = text->GetAbsoluteOffset() + text->GetLines().at(0).position;
+            Rml::TexturedMeshList expected;
+            engine.GenerateString(
+                layout->GetRenderManager(), device_face, 0, "A", layer ? origin : device(origin),
+                text->GetComputedValues().color().ToPremultiplied(), 1, context, expected);
+            assert(expected.size() == 1 && recorder.drawn.size() == 4);
+            for (std::size_t index = 0; index < recorder.drawn.size(); ++index) {
+                const auto actual = recorder.drawn[index].position;
+                const auto wanted = expected[0].mesh.vertices[index].position;
+                const auto error = (layer ? actual : device(actual)) - wanted;
+                assert(std::abs(error.x) < 0.0001f && std::abs(error.y) < 0.0001f);
+            }
+            engine.take_cpu_sample();
+            recorder.drawn.clear();
+            layout->Render();
+            assert(recorder.drawn.size() == 4 && engine.take_cpu_sample().generated == 0);
+        }
+        assert(text->SetProperty("font-effect", "count(4px)"));
+        layout->Update();
+        layout->Render();
+        assert(!count.offsets.empty() && count.offsets.back() == 2);
+        const auto initial = count.offsets.size();
+        // Evict the device size from the hot set while its geometry is on screen.
+        std::weak_ptr<void> retained = engine.GetFontFaceHandle(
+            "segoe ui", Rml::Style::FontStyle::Normal, Rml::Style::FontWeight::Normal, 6.5f);
+        for (int i = 0; i != 48; ++i)
+            assert(engine.GetFontFaceHandle("segoe ui", Rml::Style::FontStyle::Normal,
+                                            Rml::Style::FontWeight::Normal, 20.f + i));
+        assert(!retained.expired());
+        for (const char* left : {"12.25px", "12.5px", "12.75px", "12px"}) {
+            assert(positioned->SetProperty("left", left));
+            layout->Update();
+            layout->Render();
+        }
+        assert(count.offsets.size() == initial);
+        assert(positioned->SetProperty("transform", "scale(0.75)"));
+        layout->Update();
+        layout->Render();
+        assert(count.offsets.back() == 3);
+        assert(positioned->SetProperty("transform", "scale(0.5)"));
+        layout->Update();
+        layout->Render();
+        assert(count.offsets.size() == initial + 1);
+        assert(text->SetProperty("font-effect", "shadow(2px 4px #000)"));
+        layout->Update();
+        recorder.drawn.clear();
+        layout->Render();
+        assert(recorder.drawn.size() == 8);
+        for (int i = 0; i < 4; ++i)
+            assert(recorder.drawn[i].position - recorder.drawn[i + 4].position ==
+                   Rml::Vector2f(2, 4));
+        // Odd line spacing at half scale alternates the snapped displacement
+        // of a one-pixel shadow. CSS pixel lengths arrive as dp as well as px.
+        assert(positioned->SetProperty("white-space", "pre"));
+        text->SetText("A\nA");
+        for (const char* effect :
+             {"shadow(0px 1px black)", "shadow(0dp 1dp black)", "glow(0dp 1dp 0dp 1dp black)"}) {
+            assert(text->SetProperty("font-effect", effect));
+            layout->Update();
+            recorder.drawn.clear();
+            layout->Render();
+            assert(text->GetLines().size() == 2 && recorder.drawn.size() == 16);
+            float total = 0;
+            for (std::size_t i = 0; i < 2; ++i) {
+                const float y = std::round(text->GetLines()[i].position.y);
+                const float dy = std::round((y + 1) * .5f) - std::round(y * .5f);
+                total += dy;
+                for (std::size_t j = 0; j < 4; ++j) {
+                    const auto k = 8 * i + j;
+                    assert(recorder.drawn[k].position - recorder.drawn[k + 4].position ==
+                           Rml::Vector2f(0, 2 * dy));
+                }
+            }
+            assert(total == 1);
+        }
+        text->SetText("A");
+        positioned->RemoveProperty("white-space");
+        // A valid 1px outline must remain drawable even below half scale.
+        assert(text->SetProperty("font-effect", "outline(1px black)"));
+        assert(positioned->SetProperty("transform", "scale(0.375)"));
+        layout->Update();
+        recorder.drawn.clear();
+        layout->Render();
+        assert(recorder.drawn.size() == 8);
+        text->RemoveProperty("font-effect");
+        positioned->RemoveProperty("transform");
+        positioned->RemoveProperty("will-change");
+        layout->Update();
+        // A 1px shadow blur has sigma 0.5. Check the actual premultiplied
+        // impulse response, independently of platform glyph hinting.
+        assert(text->SetProperty("font-effect", "glow(0px 1px 0px 0px black)"));
+        layout->Update();
+        {
+            const auto* property = text->GetProperty(Rml::PropertyId::FontEffect);
+            assert(property);
+            const auto effects = property->Get<Rml::FontEffectsPtr>();
+            assert(effects && effects->list.size() == 1);
+            Rml::FontGlyph glyph;
+            const Rml::byte ink = 255;
+            glyph.bitmap_data = &ink;
+            glyph.bitmap_dimensions = {1, 1};
+            const auto& blur = *effects->list.front();
+            Rml::Vector2i origin{0, 0}, dimensions{1, 1};
+            assert(blur.GetGlyphMetrics(origin, dimensions, glyph));
+            assert(origin == Rml::Vector2i(-2, -2) && dimensions == Rml::Vector2i(5, 5));
+            std::array<Rml::byte, 100> pixels{};
+            blur.GenerateGlyphTexture(pixels.data(), dimensions, 20, glyph);
+            for (int c = 0; c < 4; ++c) {
+                assert(pixels[48 + c] >= 157 && pixels[48 + c] <= 160);
+                assert(pixels[44 + c] >= 18 && pixels[44 + c] <= 20);
+                assert(pixels[44 + c] == pixels[52 + c]);
+            }
+            dimensions = {16384, 1};
+            bool refused = false;
+            try {
+                blur.GetGlyphMetrics(origin, dimensions, glyph);
+            } catch (const std::runtime_error&) {
+                refused = true;
+            }
+            assert(refused);
+        }
         for (const char* effect : {"shadow(2px 3px #000)", "glow(0px 4px 1px 2px #123456)"}) {
             assert(text->SetProperty("font-effect", effect));
             layout->Update();
@@ -269,16 +557,42 @@ int main() {
             const auto effects = engine.PrepareFontEffects(face, list->list);
             Rml::TexturedMeshList plain, decorated;
             const auto color = Rml::Colourb{230, 237, 243}.ToPremultiplied();
-            const auto width = engine.GenerateString(layout->GetRenderManager(), face, 0, "AV",
+            const auto width = engine.GenerateString(layout->GetRenderManager(), face, 0, "VZ",
                                                      {10.25f, 30.75f}, color, 1, context, plain);
             engine.take_cpu_sample();
             const auto decorated_width =
-                engine.GenerateString(layout->GetRenderManager(), face, effects, "AV",
+                engine.GenerateString(layout->GetRenderManager(), face, effects, "VZ",
                                       {10.25f, 30.75f}, color, 1, context, decorated);
-            assert(engine.take_cpu_sample().generate_fallback == 0);
+            const auto stats = engine.take_cpu_sample();
+            assert(stats.generate_fallback == 0 && stats.glyphs == 0);
             assert(width == decorated_width && decorated.size() > plain.size());
-            if (!list->list.front()->HasUniqueTexture())
-                assert(decorated.front().texture == plain.front().texture);
+            assert(plain.size() == 2 && decorated.size() == 4);
+            assert(plain[0].texture == plain[1].texture);
+            // A shadow's coverage must not depend on the foreground colour.
+            Rml::TexturedMeshList dark, changed;
+            const auto black = Rml::Colourb{0, 0, 0}.ToPremultiplied();
+            engine.GenerateString(layout->GetRenderManager(), face, 0, "VZ", {10.25f, 30.75f},
+                                  black, 1, context, dark);
+            engine.GenerateString(layout->GetRenderManager(), face, effects, "VZ", {10.25f, 30.75f},
+                                  black, 1, context, changed);
+            assert(engine.take_cpu_sample().glyphs == 0);
+            assert(dark.size() == plain.size() && changed.size() == decorated.size());
+            for (std::size_t i = 0; i < plain.size(); ++i) {
+                const auto& shadow = decorated[i];
+                assert(shadow.texture == changed[i].texture);
+                assert(shadow.mesh == changed[i].mesh);
+                assert(shadow.texture != plain[i].texture);
+                if (list->list.front()->HasUniqueTexture()) {
+                    assert(shadow.texture != dark[i].texture);
+                    assert(shadow.mesh.vertices[0].tex_coord == Rml::Vector2f(0, 0));
+                    assert(shadow.mesh.vertices[2].tex_coord == Rml::Vector2f(1, 1));
+                } else {
+                    assert(shadow.texture == dark[i].texture);
+                    for (std::size_t j = 0; j < 4; ++j)
+                        assert(shadow.mesh.vertices[j].tex_coord ==
+                               dark[i].mesh.vertices[j].tex_coord);
+                }
+            }
             // Applying a shadow must leave the foreground glyphs, shaping,
             // quarter-pixel coverage and advance unchanged.
             for (std::size_t index = 0; index < plain.size(); ++index) {
@@ -288,6 +602,57 @@ int main() {
             }
         }
     }
+    {
+        auto* document = layout->CreateDocument();
+        document->SetAttribute("style", "font-family:consolas;font-size:10px;line-height:12px;");
+        document->Show();
+        const auto check_lines = [&](const char* content, const char* width, float height) {
+            document->SetInnerRML(Rml::String("<div id='wrap' style='display:block;width:") +
+                                  width + "px'>" + content + "</div>");
+            layout->Update();
+            auto* box = document->GetElementById("wrap");
+            assert(box && box->GetBox().GetSize().y == height);
+        };
+        // Eight glyphs advance 43.984375px. Measure the remaining line space
+        // before pixel snapping, including after a preceding inline fragment.
+        check_lines("red blue", "43.875", 24);
+        check_lines("red blue", "43.984375", 12);
+        check_lines("red    blue  ", "44.125", 12);
+        check_lines("red blue sky", "43.875", 36);
+        check_lines("<span style='display:inline'>red</span> blue", "43.875", 24);
+        check_lines("<span style='display:inline'>red</span> blue", "44.125", 12);
+        check_lines("unsplittable", "43.875", 12);
+        // Chromium reserves whole 1/64px units per shaped run. The next
+        // flex item sees that same edge, including after trimming spaces.
+        const auto check_width = [&](const char* style, const char* text, float width) {
+            document->SetInnerRML(
+                Rml::String("<div id='row' style='display:flex;width:240px;gap:12px'>"
+                            "<div id='label' style='white-space:nowrap;flex:0 0 auto;") +
+                style + "'>" + text +
+                "</div><div id='track' style='flex:1 1 auto;height:12px'></div></div>");
+            layout->Update();
+            auto* label = document->GetElementById("label");
+            auto* track = document->GetElementById("track");
+            auto* row = document->GetElementById("row");
+            assert(label && track && row);
+            assert(label->GetBox().GetSize().x == width);
+            assert(track->GetAbsoluteOffset(Rml::BoxArea::Border).x -
+                       row->GetAbsoluteOffset(Rml::BoxArea::Border).x ==
+                   width + 12);
+            assert(track->GetBox().GetSize().x == 228 - width);
+        };
+        check_width("font-size:12.5px", "Sample", 41.25f);
+        check_width("font-size:12.5px", "Sample   ", 41.25f);
+        check_width("font-size:13px", "<span style='display:inline'>A</span>B", 14.3125f);
+        check_width("font-size:10px", "<span style='display:inline;font-size:11px'>xy</span>AB",
+                    23.109375f);
+        // Equal shaping on both sides preserves the W-o kerning pair.
+        check_width("font-family:segoe ui;font-size:13px",
+                    "<span style='display:inline'>W</span>ord gaps", 62.421875f);
+        document->Close();
+        layout->Update();
+    }
+    Rml::RemoveContext("second-renderer");
     Rml::RemoveContext("font-coverage");
     Rml::ReleaseFontResources();
     const auto reloaded = engine.GetFontFaceHandle("segoe ui", Rml::Style::FontStyle::Normal,
@@ -297,6 +662,6 @@ int main() {
     assert(measured(reloaded, "Cache", context) == cache_width);
     assert(engine.take_cpu_sample().shapes == 1); // Released handles retain no shaped runs.
     Rml::Shutdown();
-    assert(recorder.textures.empty());
+    assert(recorder.textures.empty() && secondary.textures.empty());
     std::cout << "ui-win32-font-check: ok\n";
 }

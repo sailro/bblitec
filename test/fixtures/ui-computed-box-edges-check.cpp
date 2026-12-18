@@ -39,10 +39,12 @@ int main() try {
         ui_append_to_root(engine, bordered);
         // A first read requests the style; the next layout serializes it.
         static_cast<void>(ui_computed_style(engine, plate, "box-sizing"));
-        static_cast<void>(ui_computed_style(engine, bordered, "box-sizing"));
         pal::UiRmlRuntime runtime(engine, window, 640, 480);
         pal::update_ui_rml_runtime(runtime, 640, 480);
         expect(ui_computed_style(engine, plate, "box-sizing"), "content-box", "the initial sizing");
+        // A first subscription after layout also needs a snapshot without an unrelated edit.
+        static_cast<void>(ui_computed_style(engine, bordered, "box-sizing"));
+        pal::update_ui_rml_runtime(runtime, 640, 480);
         expect(ui_computed_style(engine, bordered, "box-sizing"), "border-box",
                "a declared sizing");
         expect(ui_computed_style(engine, plate, "padding-top"), "3px", "the top padding");

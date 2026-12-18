@@ -34,9 +34,14 @@ import { holdsOnly } from "../compiler/type-facts.js";
 import {
     createsFormControls,
     parseAuthoredMarkup,
+    svgCreationFeatures,
+    SVG_NAMESPACE,
     type UiAuthoredMarkupNode,
 } from "../compiler/ui-authored-markup.js";
-import { WINDOW_DOCUMENT_ENGINE_CPP } from "../compiler/ui-operations.js";
+import {
+    isUiChildCollection,
+    WINDOW_DOCUMENT_ENGINE_CPP,
+} from "../compiler/ui-operations.js";
 import {
     lowerUiStaticMarkup,
     uiMarkupChunks,
@@ -59,10 +64,14 @@ import {
     type EngineOperation,
     type SpelledField,
 } from "../engine-operations.js";
-import { parseHtmlFragments } from "../host-page-parser.js";
+import {
+    parseHtmlFragments,
+    parseHtmlFragment,
+    type HtmlFragmentNode,
+} from "../host-page-parser.js";
 import { loweredLibraryUrlSources } from "../lowered-library-operations.js";
 import { uiSelectorId } from "../ui-selector.js";
-import { domViewOf, elementTypeTag } from "./emit-dom.js";
+import { childCollectionKeys, domViewOf, elementTypeTag } from "./emit-dom.js";
 import {
     functionCppName,
     STORE_SPELLING_KIND,
@@ -459,11 +468,13 @@ function reachInnerMarkup(
     program: IrProgram,
     {
         checker,
+        elementTag,
         storeSpellings,
         lowering,
         location,
     }: {
         readonly checker: ts.TypeChecker;
+        readonly elementTag: (object: IrExpression) => string | undefined;
         readonly storeSpellings: PathSpellings<IrExpression, StoreSpelling>;
         readonly lowering: (
             store: IrExpression,
@@ -572,11 +583,25 @@ function reachInnerMarkup(
             ] as const;
         }),
     );
+    // Parse SVG fragments in their receiver's namespace. In an HTML template,
+    // a bare <image> would become an HTML <img> and lose its SVG semantics.
+    const svgStores = new Set(
+        stores.filter((store) => {
+            return (
+                store.target.kind === "property" &&
+                elementTag(store.target.object) === "svg"
+            );
+        }),
+    );
+    const fragment = (store: (typeof stores)[number], html: string) =>
+        svgStores.has(store) ? "<svg>" + html + "</svg>" : html;
     // One browser session parses every known markup.
     parseHtmlFragments([
-        ...[...markups.values()].flatMap((each) => each ?? []),
+        ...[...markups].flatMap(([store, each]) =>
+            (each ?? []).map((html) => fragment(store, html)),
+        ),
         ...[...adjacentMarkups.values()].flatMap((each) => each ?? []),
-        ...[...flats.values()].map((flat) => flat.source),
+        ...[...flats].map(([store, flat]) => fragment(store, flat.source)),
     ]);
     const ownerOf = (object: IrExpression): IrLocal | undefined => {
         const read = unview(object);
@@ -586,7 +611,7 @@ function reachInnerMarkup(
             ? read.local
             : undefined;
     };
-    // The owners whose markup creates form controls: retained elements,
+    // The owners whose markup creates retained elements,
     // which a run-time query walks.
     const authored = new Set<IrLocal>();
     // The elements whose markup is lowered, not retained.
@@ -611,11 +636,24 @@ function reachInnerMarkup(
         const owner = ownerOf(store.target.object);
         if (owner) directInnerHtmlOwners.add(owner);
     }
+    // A child collection needs the actual nodes, including text, not the
+    // renderer-only markup used for unobserved static content.
+    const collectionOwners = new Set<IrLocal>();
     let needsRetainedTree = false;
     if (location.realm) {
         for (const fn of program.functions) {
             if (needsRetainedTree) break;
             walkFunction(fn, (expression) => {
+                if (
+                    (expression.kind === "property" &&
+                        isUiChildCollection(expression.name)) ||
+                    (expression.kind === "element" &&
+                        childCollectionKeys(expression.index.type))
+                ) {
+                    const owner = ownerOf(expression.object);
+                    if (owner && directInnerHtmlOwners.has(owner))
+                        collectionOwners.add(owner);
+                }
                 if (
                     needsRetainedTree ||
                     expression.kind !== "call" ||
@@ -633,15 +671,40 @@ function reachInnerMarkup(
     }
     const reachRuntimeInnerHtmlFeatures = (
         store: IrExpression & { kind: "assign" },
+        svg: boolean,
     ): void => {
-        if (store.target.kind !== "property") return;
         const ctx = lowering(store, 0);
-        const receiverTag =
-            createdElementTag(store.target.object) ??
-            elementTypeTag(
-                checker.getNonNullableType(store.target.object.type),
-            );
-        let hasSvg = receiverTag === "svg";
+        const visit = (nodes: readonly HtmlFragmentNode[]): void => {
+            for (const node of nodes) {
+                if (!node.tag) continue;
+                if (node.namespace === SVG_NAMESPACE) {
+                    for (const feature of svgCreationFeatures(node.tag))
+                        ctx.reachFeature(feature);
+                    const href =
+                        node.tag === "image"
+                            ? node.attributes?.href
+                            : undefined;
+                    if (
+                        href &&
+                        !href.startsWith("data:") &&
+                        uiMarkupChunks(href).every(
+                            (chunk) => typeof chunk === "string",
+                        )
+                    )
+                        ctx.registerImageSource(href);
+                }
+                if (node.children) visit(node.children);
+            }
+        };
+        const sources = markups.get(store);
+        if (sources) {
+            for (const source of sources)
+                visit(parseHtmlFragment(fragment(store, source)));
+            return;
+        }
+        const flat = flats.get(store);
+        if (flat) visit(parseHtmlFragment(fragment(store, flat.source)));
+        let hasSvg = svg;
         let hasSvgImage = false;
         const scanText = (text: string): void => {
             if (
@@ -659,7 +722,6 @@ function reachInnerMarkup(
                 for (const s of expr.strings) scanText(s);
             }
         }).expression(store.value);
-        for (const html of markups.get(store) ?? []) scanText(html);
         if (hasSvg) ctx.reachFeature("ui:inline-svg");
         if (hasSvgImage) ctx.reachFeature("ui:svg-image");
     };
@@ -682,8 +744,9 @@ function reachInnerMarkup(
                     });
                     return;
                 }
+                const svg = svgStores.has(store);
                 const spellRuntime = () => {
-                    reachRuntimeInnerHtmlFeatures(store);
+                    reachRuntimeInnerHtmlFeatures(store, svg);
                     storeSpellings.set(store, {
                         kind: STORE_SPELLING_KIND.runtimeInnerHtml,
                     });
@@ -691,6 +754,8 @@ function reachInnerMarkup(
                 };
                 if (
                     needsRetainedTree ||
+                    svg ||
+                    (owner && collectionOwners.has(owner)) ||
                     (location.realm && !flat && knownMarkup === undefined)
                 ) {
                     spellRuntime();
@@ -1039,25 +1104,12 @@ function reachInnerMarkup(
         });
 }
 
-/**
- * Whether a loader's URL is an object URL: `URL.createObjectURL(...)`, or a
- * local nothing reassigns it initializes (`objectUrlArgument`).
- */
-export function objectUrlArgument(value: IrExpression | undefined): boolean {
-    const call = value && heldValue(value);
-    return (
-        call?.kind === "call" &&
-        call.callee.kind === "intrinsic" &&
-        call.callee.name === "URL.createObjectURL"
-    );
-}
-
-/** The object URL a loader's URL operand names (`bbl::ir::object_url_handle`). */
+/** The object URL a loader's URL operand names (`bbl::js::object_url_handle`). */
 export function objectUrlHandleCpp(
     call: IrExpression,
     url: SpelledField,
 ): string {
-    return `bbl::ir::object_url_handle(${
+    return `bbl::js::object_url_handle(${
         url.text?.() ??
         refuse(call.node, "A loader's object URL is a string here.")
     })`;
@@ -1090,7 +1142,13 @@ function flatString(
             source += known;
             return true;
         }
-        if (read.kind === "binary" && read.operator === "+")
+        // Only split concatenation. Numeric addition inside a hole must
+        // finish before its result is converted to text.
+        if (
+            read.kind === "binary" &&
+            read.operator === "+" &&
+            holdsOnly(read.type, ["string"])
+        )
             return add(read.left) && add(read.right);
         if (read.kind === "template")
             return read.strings.every((text, index) => {
@@ -1406,13 +1464,7 @@ export function libraryUrlSources(
             .filter(({ named }) => source.accepts(named))
             .map(({ requested, named }) => ({
                 logicalSource: requested,
-                output: packagedFetchCandidate(
-                    {
-                        assetRegistry: state.assetRegistry,
-                        options: state.options,
-                    },
-                    named,
-                ).output,
+                output: packagedFetchCandidate(state, named).output,
             }))
             .filter((candidate) => candidate.output !== "");
         if (candidates.length === 0) {
@@ -1523,17 +1575,22 @@ export function hasWindowNavigationInRealm(state: ReachState): boolean {
 export function reachUiPostPasses(state: ReachState): {
     readonly lines: string[];
     readonly surface: boolean;
+    readonly dynamicImageStores: ReadonlySet<IrFunction>;
 } {
+    const dynamicImageStores = new Set<IrFunction>();
     // A created <style> element's text is its sheet, lowered at generation
     // (`UiStyleLowering`): the element held
     // in a local from its creation, or in a field every store of which
     // creates one (`buildFieldElementTags`), which its text's stores name.
     const fieldTags = buildFieldElementTags(state.program);
     const heldCreations = new Set<IrExpression>();
-    /** The tag of the element a field read holds (`buildFieldElementTags`). */
-    const heldFieldTag = (object: IrExpression): string | undefined => {
+    const elementTag = (object: IrExpression): string | undefined => {
         const read = unview(object);
-        return read.kind === "property" ? fieldTags.get(read.name) : undefined;
+        return (
+            createdElementTag(read) ??
+            (read.kind === "property" ? fieldTags.get(read.name) : undefined) ??
+            elementTypeTag(state.checker.getNonNullableType(object.type))
+        );
     };
     for (const fn of state.program.functions)
         walkFunction(
@@ -1764,16 +1821,18 @@ export function reachUiPostPasses(state: ReachState): {
                         }
                         return;
                     }
-                    // An img's src: every source the store may select packaged; the
-                    // store sets the source the run selects. A store whose sources
-                    // generation cannot find is refused where it is spelled.
-                    const sources =
+                    // Known img sources are packaged. A dynamic source can
+                    // also name a Blob created in this realm.
+                    if (
                         expression.target.name === "src" &&
                         expression.operator === undefined &&
                         elementTypeTag(expression.target.object.type) === "img"
-                            ? imageSources(state, expression.value)
-                            : undefined;
-                    if (sources) {
+                    ) {
+                        const sources = imageSources(state, expression.value);
+                        if (!sources) {
+                            dynamicImageStores.add(fn);
+                            return;
+                        }
                         for (const source of sources)
                             state.assetRegistry.registerImageSource(source);
                         const known = generationValue(expression.value);
@@ -1795,13 +1854,7 @@ export function reachUiPostPasses(state: ReachState): {
                     if (
                         (expression.target.name !== "textContent" &&
                             expression.target.name !== "innerText") ||
-                        (createdElementTag(expression.target.object) ??
-                            heldFieldTag(expression.target.object) ??
-                            elementTypeTag(
-                                state.checker.getNonNullableType(
-                                    expression.target.object.type,
-                                ),
-                            )) !== "style"
+                        elementTag(expression.target.object) !== "style"
                     )
                         return;
                     const sheet =
@@ -1881,18 +1934,12 @@ export function reachUiPostPasses(state: ReachState): {
                     });
                     state.storeSpellings.set(expression, {
                         kind: STORE_SPELLING_KIND.styleSheet,
-                        includesSetText: true,
-                        statements: (engine, element, text) => {
-                            const branches = loweredSheets
-                                .map(
-                                    ({ source, lowered }, index) =>
-                                        `${index === 0 ? "if" : "else if"} (bbl_css == ${stringLiteral(source)}) { ${state.uiStyles.uiStyleSheetCpp(engine, element, lowered).join(" ")} }`,
-                                )
-                                .join(" ");
-                            return [
-                                `[&](const std::string& bbl_css) { ${branches} bbl::ui_set_text(${engine}, ${element}, bbl_css); }(${text ?? '""'});`,
-                            ];
-                        },
+                        dynamic: true,
+                        statements: (engine, element) =>
+                            loweredSheets.map(
+                                ({ source, lowered }, index) =>
+                                    `${index === 0 ? "if" : "else if"} (bbl_css == ${stringLiteral(source)}) { ${state.uiStyles.uiStyleSheetCpp(engine, element, lowered).join(" ")} }`,
+                            ),
                     });
                 },
                 () => undefined,
@@ -1936,6 +1983,7 @@ export function reachUiPostPasses(state: ReachState): {
             }
         });
     reachInnerMarkup(state.program, {
+        elementTag,
         checker: state.checker,
         storeSpellings: state.storeSpellings,
         location: {
@@ -1971,7 +2019,8 @@ export function reachUiPostPasses(state: ReachState): {
      */
     const page = state.options.hostPage;
     const hostPage = (): { lines: string[]; surface: boolean } => {
-        if (page?.hostUi && !state.facts.realm && !state.facts.engine)
+        const requiresDocument = page?.hostUi && !page.hostUi.languageOnly;
+        if (requiresDocument && !state.facts.realm && !state.facts.engine)
             refuse(
                 state.sourceFile,
                 "A host page's markup in a program without an engine or a document realm is not lowered by the IR pipeline yet.",
@@ -1981,7 +2030,7 @@ export function reachUiPostPasses(state: ReachState): {
         const engine = state.facts.realm
             ? WINDOW_DOCUMENT_ENGINE_CPP
             : STORED_ENGINE_CPP;
-        if (page?.hostUi) reachFeature(state, "ui:rml", state.sourceFile);
+        if (requiresDocument) reachFeature(state, "ui:rml", state.sourceFile);
         // A presentation host presents its primary canvas.
         if (state.facts.presentationHost)
             for (const feature of [
@@ -2109,5 +2158,5 @@ export function reachUiPostPasses(state: ReachState): {
             );
         }
     }
-    return hostPageMarkup;
+    return { ...hostPageMarkup, dynamicImageStores };
 }

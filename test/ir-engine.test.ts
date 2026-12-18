@@ -5,12 +5,14 @@ import {
     mkdtempSync,
     readFileSync,
     rmSync,
+    utimesSync,
     writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test, { type TestContext } from "node:test";
 import { gzipSync } from "node:zlib";
+import { contentKey } from "../src/content-key.js";
 import { nativeModuleUrl } from "../src/compiler/deployment.js";
 import type ts from "typescript";
 import { CompileError } from "../src/compiler/compile-error.js";
@@ -24,6 +26,10 @@ import {
     buildIrNative,
     featureMacroFlags,
     HEADLESS_REALM_FLAGS,
+    irRuntimeMacroFlags,
+    OBSERVE_CONSOLE_FLAGS,
+    optionalNativeFixtureTools,
+    runGeneratedProgram,
     runNativeFixtureCompiler,
 } from "./native-fixture.js";
 import { assertLines, engineProgram, lowered, staged } from "./ir-fixture.js";
@@ -115,6 +121,19 @@ test("settles the entry wrapper's engine awaits and erases the canvas and its in
         dump,
         /dataset|performance\.now|getElementById|await\(/,
     );
+});
+
+test("dropping several instrumentation writes keeps helpers still used by the entry", () => {
+    const { dump } = staged(
+        engineProgram(`    function shared(n: number): string { return String(n); }
+    function first(): string { return shared(1); }
+    function second(): string { return first() + shared(2); }
+    canvas.dataset.first = first();
+    canvas.dataset.second = second();
+    console.log(shared(3));`),
+    );
+    assert.match(dump, /function shared@/);
+    assert.doesNotMatch(dump, /dataset|function (first|second)@/);
 });
 
 test("follows an entry helper called with options, which generation reads through its parameter", () => {
@@ -304,7 +323,7 @@ function spelledStatements(
                 value.target.name,
                 operand(value.value),
                 value,
-            );
+            ).cpp;
         return `${operand(value).cpp};`;
     };
     const main = ir.functions.find((fn) => fn.name === "main");
@@ -1205,6 +1224,7 @@ main().catch(console.error);
         "materials.unshift(createPbrMaterial({}));",
         "const alias = materials; alias.length = 0;",
         "keep(materials);",
+        "function reset(): void { materials.length = 0; } if (canvas.width) reset();",
     ])
         assert.throws(
             () => compileIrSource(source(extra), { fileName: "pushed.ts" }),
@@ -1388,7 +1408,7 @@ main().catch(console.error);
     // reads the count the frame's call raised.
     assert.match(
         cpp,
-        /\[&\]\(\) \{ const auto (t\d+) = [^;]*frameFor[^;]*; const auto (t\d+) = \w*tint\([^;]*; const bbl::js::Ref<native_\d+>& (t\d+) = \2; return bbl::add_sprite_2d_index\([^;]*, \1, [^;]*\3->f0_0/,
+        /\[&\]\(\) \{ const auto (t\d+_\d+) = [^;]*frameFor[^;]*; const auto (t\d+_\d+) = \w*tint\([^;]*; const bbl::js::Ref<native_\d+>& (t\d+_\d+) = \2; return bbl::add_sprite_2d_index\([^;]*, \1, [^;]*\3->f0_0/,
     );
 });
 
@@ -1875,7 +1895,7 @@ main().catch(console.error);
     );
     assert.match(
         cpp,
-        /bbl::update_sprite_2d_index\([^;]*bbl::ir::unbox_engine<bbl::Sprite2DLayerHandle>\(bbl::ir::get\(\w+, "layer"/,
+        /bbl::update_sprite_2d_index\([^;]*bbl::ir::unbox_engine<bbl::Sprite2DLayerHandle>\(bbl::ir::get_in\(\w+, "layer"/,
     );
     // The patch names its color alone: every other field keeps the slot's.
     assert.match(
@@ -1988,7 +2008,7 @@ main().catch(console.error);
     assert.doesNotMatch(cpp, /__hook|createElementNS/);
     assert.match(cpp, /bbl::enable_flow_graph_pointer_picking\(/);
     assert.ok(manifest.features.includes("flow-graph:interactivity"));
-    // A hook the program reads back stays on global_window.
+    // A hook the program reads back stays on the Window.
     const kept = compileIrSource(
         source(
             "console.log(typeof (window as unknown as { __hook?: unknown }).__hook);",
@@ -2277,6 +2297,10 @@ main().catch(console.error);
         ['shared.delete("lit");', undefined],
         ["shared.clear();", undefined],
         [
+            "function reset(): void { shared.clear(); } if (canvas.width) reset();",
+            undefined,
+        ],
+        [
             "shared.set(String(canvas.width), createStandardMaterial());",
             undefined,
         ],
@@ -2351,6 +2375,30 @@ main().catch(console.error);
     );
 });
 
+test("shares identical shader programs across names but separates render state on the same stages", () => {
+    const { manifest } = compileIrSource(
+        engineProgram(
+            `    const vertexSource = "@vertex fn mainVertex(input: VertexInput) -> @builtin(position) vec4<f32> { return vec4<f32>(input.position, 1.0); }";
+    const fragmentSource = "@fragment fn mainFragment() -> @location(0) vec4<f32> { return vec4<f32>(1.0); }";
+    createShaderMaterial({ name: "paint", vertexSource, fragmentSource, attributes: ["position"], depthWrite: true });
+    createShaderMaterial({ name: "paint", vertexSource, fragmentSource, attributes: ["position"], depthWrite: false });
+    createShaderMaterial({ name: "alias", vertexSource, fragmentSource, attributes: ["position"], depthWrite: true });`,
+            { imports: ["createShaderMaterial"] },
+        ),
+        { fileName: "shader-identity.ts" },
+    );
+    assert.deepEqual(
+        manifest.customShaderPrograms.map(({ name, depthWrite }) => [
+            name,
+            depthWrite,
+        ]),
+        [
+            ["paint", true],
+            ["paint-1", false],
+        ],
+    );
+});
+
 test("binds a shader material's texture at the sampler slot its program declares", () => {
     const source = (sampler: string) => `import {
     addToScene, startEngine, createEngine, createSceneContext, createArcRotateCamera,
@@ -2417,12 +2465,15 @@ test("passes a node material's textures under the binding names the call keys th
         fileName: file,
         publicDir: resolve("corpus/babylon-lite/lab/public"),
     });
-    for (const name of ["AtlasUV", "TriAtlas", "BiAtlas"])
-        assert.match(
+    const atlas =
+        /bbl::StoredTexture (l\d+_\d+_atlas) = bbl::load_file_texture\(/.exec(
             cpp,
-            new RegExp(
-                `bbl::node_material_texture\\("${name}", l\\d+_atlas\\)`,
-            ),
+        );
+    assert.ok(atlas);
+    for (const name of ["AtlasUV", "TriAtlas", "BiAtlas"])
+        assert.ok(
+            cpp.includes(`bbl::node_material_texture("${name}", ${atlas[1]})`),
+            name,
         );
 });
 
@@ -2531,7 +2582,7 @@ main().catch(console.error);
     });
     assert.match(
         cpp,
-        /bbl::set_node_input_texture\(bbl::ir::unbox_engine<bbl::NodeInputHandle>\(bbl::ir::get\(.*bbl::node_material_inputs\(\w+, \w+material\)\), "albedo", \w+\), "a node-input"\), /,
+        /bbl::set_node_input_texture\(bbl::ir::unbox_engine<bbl::NodeInputHandle>\(bbl::ir::get_in\(.*bbl::node_material_inputs\(\w+, \w+material\)\), "albedo", \w+\), "a node-input"\), /,
     );
     assert.ok(manifest.features.includes("material:node-inputs"));
     assert.throws(
@@ -2786,7 +2837,7 @@ test("unrolls a loop over a decoded graph's blocks at generation, one load per t
         assert.match(
             cpp,
             new RegExp(
-                `bbl::node_material_texture\\("${name}", bbl::ir::unbox_engine<bbl::StoredTexture>\\(bbl::ir::(?:get|field)\\(l\\d+_textures, (?:shape_\\d+\\(\\), \\d+, )?"${name}"`,
+                `bbl::node_material_texture\\("${name}", bbl::ir::unbox_engine<bbl::StoredTexture>\\(bbl::ir::(?:get|field)_in\\(l\\d+_textures, (?:shape_\\d+\\(\\), \\d+, )?"${name}"`,
             ),
         );
     }
@@ -3399,6 +3450,7 @@ main().catch(console.error);
         cpp,
         [
             "bbl::pal::window_defer_capture_until_canvas_ready();",
+            "realm.loop().await_engine_clock();",
             'static_cast<void>(bbl::ui_primary_canvas(bbl::pal::window_document_engine(), "renderCanvas"));',
             "bbl::pal::update_window_document();",
             "bbl::ir::start_entry(&bbl_program::entry);",
@@ -4919,6 +4971,98 @@ test("builds a ground from a height map, lit by rect area lights parented to a p
         "material:pbr-gamma-albedo",
     ] as const)
         assert.ok(manifest.features.includes(feature), feature);
+});
+
+test("branch folding sees a bare return in a loop but not a closure's return", () => {
+    const { dump } = staged(`import { lengthVec3 } from "babylon-lite";
+lengthVec3({ x: 1, y: 0, z: 0 });
+function pick(k: number) {
+    try {
+        for (let i = 0; i < k; i++) if (i === 1) return;
+    } finally { console.log(k); }
+    return { ready: true };
+}
+function always(k: number) {
+    const read = () => { if (k === 2) return 7; return 0; };
+    return { ready: true, n: read() };
+}
+for (const k of [1, 2]) {
+    const p = pick(k);
+    if (p?.ready) console.log(11);
+    const q = always(k);
+    if (q.ready) console.log(12); else console.log(13);
+}`);
+    assert.match(
+        dump,
+        /if optional-chain\(property\?\(local\(p#\d+\), ready\)\)/,
+    );
+    assert.match(dump, /constant\(12\)/);
+    assert.doesNotMatch(dump, /constant\(13\)/);
+});
+
+test("Vec3 output writes survive aliasing and repeated engine reads", (t) => {
+    const { cpp, manifest } = compileIrSource(
+        `import { addVec3ToRef, lengthVec3, scaleVec3ToRef } from "babylon-lite";
+function run() {
+    const out = { x: 0, y: 0, z: 0 };
+    const alias = out;
+    addVec3ToRef({ x: 1, y: 2, z: 0 }, { x: 2, y: 2, z: 0 }, alias);
+    console.log(lengthVec3(alias), lengthVec3(out));
+    scaleVec3ToRef(alias, 2, out);
+    console.log(lengthVec3(out));
+}
+run();`,
+        { fileName: "vector-outputs.ts" },
+    );
+    assert.doesNotMatch(cpp, /bbl_length_vec3\(bbl::Vec3d\{0\.0, 0\.0, 0\.0\}/);
+    const tools = optionalNativeFixtureTools(false);
+    if (!tools) {
+        t.diagnostic(
+            "Native compiler unavailable: checked emitted operands only.",
+        );
+        return;
+    }
+    const output = runGeneratedProgram(
+        tools,
+        "ir-engine-native/vector-outputs",
+        cpp,
+        {
+            flags: [
+                ...irRuntimeMacroFlags(manifest.features),
+                ...OBSERVE_CONSOLE_FLAGS,
+            ],
+        },
+    );
+    assert.equal(output, "5 5\n10\n");
+});
+
+test("navigation path endpoints read the coordinates that successful queries wrote", () => {
+    const { cpp } = compileIrSource(
+        `import { computePath, createNavigationPluginAsync, disposeNavigationPlugin, findClosestPointWithinInto } from "babylon-lite";
+async function run() {
+    const plugin = await createNavigationPluginAsync();
+    const a = { x: 0, y: 0, z: 0 }, b = { x: 0, y: 0, z: 0 };
+    const extents = { x: 3, y: 4, z: 5 };
+    function plan() {
+        const start = a, end = b;
+        if (!findClosestPointWithinInto(plugin, { x: 1, y: 0, z: 2 }, extents, start) ||
+            !findClosestPointWithinInto(plugin, { x: 4, y: 0, z: 6 }, extents, end)) return;
+        console.log(computePath(plugin, start, end).length);
+    }
+    plan();
+    disposeNavigationPlugin(plugin);
+}
+void run();`,
+        { fileName: "path-outputs.ts" },
+    );
+    const call = cpp
+        .split("\n")
+        .find((line) => line.includes("nav_compute_path("));
+    assert.ok(call);
+    assert.doesNotMatch(call, /Vec3d\{0\.0, 0\.0, 0\.0\}/);
+    for (const axis of ["x", "y", "z"])
+        assert.equal(call.split(`"${axis}"`).length - 1, 2);
+    assert.match(cpp, /Vec3d\{3\.0, 4\.0, 5\.0\}/);
 });
 
 test("runs the pinned Vec3 math: fresh records, numbers, and writes through out", () => {
@@ -10167,7 +10311,10 @@ main().catch(console.error);
     );
     // A view also read for a field the engine has not stays the dynamic
     // local the run answers reads of.
-    assert.match(cpp, /bbl::ir::get\([^;]*"tag"/);
+    assert.match(
+        cpp,
+        /bbl::ir::unbox_optional<std::string>\(bbl::ir::get_in\(\w+, "tag"/,
+    );
     // The scene's, read only for its native field, is the scene.
     assert.match(cpp, /\w+\.topology_rebuild_pending/);
     buildIrNative(t, "ir-engine-native/material-view", cpp, manifest.features);
@@ -12187,6 +12334,71 @@ main().catch(console.error);
     for (const feature of ["loader:gltf-cpu-tangents", "mesh:geometry-access"])
         assert.ok(manifest.features.includes(feature), feature);
 });
+test("mirrored fetches see nested additions and removals between compilations", (t) => {
+    const directory = mkdtempSync(join(tmpdir(), "bblite-mirror-"));
+    t.after(() => rmSync(directory, { recursive: true, force: true }));
+    const nested = join(directory, "nested");
+    mkdirSync(nested);
+    const options = {
+        ...hostUiOptions(
+            { elements: [{ tag: "div", attributes: { id: "output" } }] },
+            { fileName: join(directory, "entry.ts") },
+        ),
+        publicDir: directory,
+        mirrorPublicDir: true,
+    };
+    const files = () =>
+        compileIrSource(
+            `async function read(): Promise<void> {
+    const output = document.getElementById("output")!;
+    output.textContent = await (await fetch(output.textContent!)).text();
+}
+void read();`,
+            options,
+        ).manifest.assets.map((asset) => asset.source);
+    writeFileSync(join(nested, "a.bin"), "a");
+    assert.deepEqual(files(), ["nested/a.bin"]);
+    writeFileSync(join(nested, "b.bin"), "b");
+    assert.deepEqual(files(), ["nested/a.bin", "nested/b.bin"]);
+    rmSync(join(nested, "a.bin"));
+    assert.deepEqual(files(), ["nested/b.bin"]);
+});
+
+test("packaged fetches share a file across requests but not across compilations", (t) => {
+    const directory = mkdtempSync(join(tmpdir(), "bblite-fetch-"));
+    t.after(() => rmSync(directory, { recursive: true, force: true }));
+    const compile = () =>
+        compileIrSource(
+            `async function read(): Promise<void> {
+    const output = document.getElementById("output")!;
+    output.textContent = await (await fetch("/data.bin?first")).text();
+    console.log(await (await fetch("/data.bin?second")).text());
+    console.log(await (await fetch("/data.bin?first")).text());
+}
+void read();`,
+            {
+                ...hostUiOptions(
+                    {
+                        elements: [
+                            { tag: "div", attributes: { id: "output" } },
+                        ],
+                    },
+                    { fileName: join(directory, "entry.ts") },
+                ),
+                publicDir: directory,
+                siteUrl: "http://localhost/",
+            },
+        );
+    assert.equal(compile().manifest.assets.length, 0);
+    writeFileSync(join(directory, "data.bin"), "payload");
+    const { cpp, manifest } = compile();
+    assert.equal(manifest.assets.length, 1);
+    assert.match(cpp, /data\.bin\?first/);
+    assert.match(cpp, /data\.bin\?second/);
+    rmSync(join(directory, "data.bin"));
+    assert.equal(compile().manifest.assets.length, 0);
+});
+
 test("reads a run-time packaged fetch's body as text and as JSON in a realm", (t) => {
     const { cpp, manifest } = compileIrSource(
         `import { createEngine, createSceneContext, registerScene, startEngine } from "babylon-lite";
@@ -12741,6 +12953,47 @@ void main();
     ])
         assert.match(cpp, pattern);
 });
+test("object URL texture keys follow local bytes across same-size edits with restored mtime", (t) => {
+    const directory = mkdtempSync(join(tmpdir(), "bblite-content-"));
+    t.after(() => rmSync(directory, { recursive: true, force: true }));
+    const path = join(directory, "input.bin");
+    const time = new Date(1_700_000_000_000);
+    const source = engineProgram(
+        `    const bytes = await (await fetch("/input.bin")).arrayBuffer();
+    const url = URL.createObjectURL(new Blob([bytes]));
+    const map = await loadKtx2Texture2D(engine, url, false);
+    console.log(map.width);`,
+        { imports: ["loadKtx2Texture2D"] },
+    ).replace(
+        "await startEngine(engine);",
+        'await startEngine(engine);\n    canvas.dataset.ready = "true";',
+    );
+    const options = {
+        ...hostUiOptions(
+            {
+                elements: [
+                    { tag: "canvas", attributes: { id: "renderCanvas" } },
+                ],
+            },
+            { fileName: join(directory, "entry.ts") },
+        ),
+        publicDir: directory,
+    };
+    for (const value of [1, 2, 1]) {
+        const bytes = Buffer.from("ab4b5458203230bb0d0a1a0a00", "hex");
+        bytes[bytes.length - 1] = value;
+        writeFileSync(path, bytes);
+        utimesSync(path, time, time);
+        const { manifest } = compileIrSource(source, options);
+        assert.deepEqual(
+            manifest.assets
+                .filter((asset) => asset.kind === "ktx2")
+                .map((asset) => asset.output),
+            [`content/${contentKey(bytes)}.ktx`],
+        );
+    }
+});
+
 test("loads textures from object URLs in a realm as promises, stores them as diffuse textures at run time, and hoists a conditional's await", () => {
     const { cpp, manifest } = compileIrSource(
         `import { addToScene, createArcRotateCamera, createEngine, createPlane, createSceneContext, createStandardMaterial, loadKtx2Texture2D, loadTexture2D, registerScene, startEngine } from "babylon-lite";
@@ -12798,7 +13051,7 @@ void main();
         /#include <bblite\/ir_web_files\.hpp>/,
         /bbl::ir::create_object_url\(/,
         /bbl::ir::revoke_object_url\(/,
-        /bbl::ir::promise_boxed\(bbl::pal::rejecting_load\(\[&\] \{ return bbl::pal::load_realm_ktx2_texture\([^;]*bbl::js::object_url_ktx2_path\(bbl::pal::window_document_engine\(\), bbl::ir::object_url_handle\(/,
+        /bbl::ir::promise_boxed\(bbl::pal::rejecting_load\(\[&\] \{ return bbl::pal::load_realm_ktx2_texture\([^;]*bbl::js::object_url_ktx2_path\(bbl::pal::window_document_engine\(\), bbl::js::object_url_handle\(/,
         // The PNG's srgb is the run's, its other options generation's.
         /bbl::pal::load_realm_file_texture\([^;]*bbl::js::object_url_image\([^;]*bbl::TextureAddressMode::repeat[^;]*, false, (?!true|false)[^,]+, false\)/,
         /bbl::set_standard_diffuse_texture\(/,
@@ -14841,7 +15094,7 @@ test("builds markup of form controls as retained elements, and reads the locatio
     assert.match(cpp, /bbl::ui_set_attribute\([^;]*"href", /);
     assert.match(
         cpp,
-        /bbl::dispatch_custom_event\([^;]*bbl::DomEventTarget::window\(\), bbl::custom_event_from_options\("panel-ready", /,
+        /bbl::ir::dispatch_custom_event\([^;]*bbl::DomEventTarget::window\(\), "panel-ready", /,
     );
     assert.doesNotMatch(cpp, /replaceState/);
     // The controls are retained elements, which a run-time query walks.
@@ -15775,10 +16028,7 @@ console.log(source !== window.parent);
     );
     // Natively the window is top level: the framed branch is gone.
     assert.doesNotMatch(cpp, /postMessage|framed/);
-    assert.match(
-        cpp,
-        /inline const bbl::ir::Value& global_window\(\) \{ struct Slot \{ bbl::ir::Value value\{bbl::ir::make_literal\(\)\}; \}; return bbl::js::realm_scratch<Slot>\(\)\.value; \}/,
-    );
+    assert.match(cpp, /bbl::ir::window_object\(\)/);
     assert.throws(
         () =>
             compileIrSource(
@@ -15807,13 +16057,10 @@ console.log(injected);
 `,
         { fileName: "window-own-properties.ts" },
     );
-    assert.match(
-        cpp,
-        /inline const bbl::ir::Value& global_window\(\) \{ struct Slot \{ bbl::ir::Value value\{bbl::ir::make_literal\(\)\}; \}; return bbl::js::realm_scratch<Slot>\(\)\.value; \}/,
-    );
+    assert.match(cpp, /bbl::ir::window_object\(\)/);
     // A property nothing on the page sets is absent natively.
     assert.doesNotMatch(cpp, /__INJECTED_KB/);
-    assert.match(cpp, /g2_hooks\.init\(global_window\(\)\);/);
+    assert.match(cpp, /g2_hooks\.init\(bbl::ir::window_object\(\)\);/);
     assert.match(
         cpp,
         /bbl::ir::set\(t\d+, "readCount", g3_readCount\.ref\("readCount"\), cache_1\)/,
@@ -17184,6 +17431,58 @@ main().catch(console.error);
     });
 });
 
+test("a Lite engine tap adopts its audio context and disposes the stream without static sound playback", (t) => {
+    const body = `const context = new AudioContext();
+const audio = await createAudioEngineAsync({ audioContext: context, volume: 0.25 });
+if (audio.audioContext !== context) throw new Error("context");
+const tap = createAudioEngineMediaStream(audio);
+const stream = tap.stream;
+if (stream.getAudioTracks()[0]!.kind !== "audio" || !stream.active) throw new Error("capture");
+disposeAudioEngineMediaStream(tap);
+if (stream.active) throw new Error("live");`;
+    const imports = [
+        "createAudioEngineAsync",
+        "createAudioEngineMediaStream",
+        "disposeAudioEngineMediaStream",
+    ];
+    for (const realm of [false, true]) {
+        const source = engineProgram(
+            realm
+                ? `window.addEventListener("pointerdown", async () => { ${body} });`
+                : body,
+            { imports },
+        );
+        const { cpp, manifest } = compileIrSource(
+            realm
+                ? source.replace(
+                      "await startEngine(engine);",
+                      'await startEngine(engine); canvas.dataset.ready = "true";',
+                  )
+                : source,
+            { fileName: "tap.ts" },
+        );
+        assert.deepEqual(manifest.audioLibraryRoots, imports);
+        assert.ok(!manifest.features.includes("audio:static-sound"));
+        assert.match(cpp, /\.audio_context = \w+_context;/);
+        assert.match(cpp, /\.volume = 0\.25;/);
+        assert.match(cpp, /->stream;/);
+        assert.match(cpp, /bbl::dispose_audio_engine_media_stream\(/);
+        buildIrNative(
+            t,
+            "ir-engine-native/audio-tap-" + (realm ? "realm" : "settled"),
+            cpp,
+            manifest.features,
+            {
+                flags: featureMacroFlags(manifest.features),
+                emit: {
+                    ...DEFAULT_UPSTREAM_EMIT_OPTIONS,
+                    audioLibraryRoots: manifest.audioLibraryRoots ?? [],
+                },
+            },
+        );
+    }
+});
+
 test("plays Web Audio through the Lite audio engine in a realm: packaged clips fetched and decoded, a graph of gains and looping sources, its parameters written each frame", (t) => {
     const { cpp, manifest } = compileIrSource(
         `import { createAudioEngineAsync, createEngine, createSceneContext, createSoundSourceAsync, onBeforeRender, registerScene, startEngine, unlockAudioEngineAsync, type AudioEngine } from "babylon-lite";
@@ -17521,7 +17820,7 @@ window.addEventListener("keydown", (event: KeyboardEvent) => {
     );
     assert.match(
         cpp,
-        /bbl::ir::box_engine\(bbl::dom_target_value\(bbl::dom_event_owner\(event\), bbl::dom_event_state\(event\)\.exposed_target\(\)\)\)/,
+        /bbl::ir::event_target_value\(bbl::dom_target_value\(bbl::dom_event_owner\(event\), bbl::dom_event_state\(event\)\.exposed_target\(\)\)\)/,
     );
     assert.match(
         cpp,
@@ -17682,8 +17981,14 @@ test("compiles a worker application: each module worker its realm, messages clon
         writeFileSync(
             join(directory, "echo-worker.ts"),
             `const ctx = self as unknown as Worker;
-ctx.addEventListener("message", (ev: MessageEvent<{ type: string; value: number }>) => {
-    if (ev.data.type === "ping") ctx.postMessage({ type: "pong", value: ev.data.value + 1 });
+ctx.addEventListener("message", (ev: MessageEvent<{ type: "ping"; value: number } | { type: "resize"; canvas: OffscreenCanvas; width: number }>) => {
+    const msg = ev.data;
+    if (msg.type === "ping") ctx.postMessage({ type: "pong", value: msg.value + 1 });
+    else {
+        const canvas = msg.canvas;
+        canvas.width = msg.width;
+        canvas.height = 10;
+    }
 });
 `,
         );
@@ -17717,6 +18022,11 @@ main().catch(console.error);
             /#include <bblite\/ir_worker\.hpp>/,
         ])
             assert.match(application, pattern);
+        assert.doesNotMatch(application, /await_engine_clock/);
+        // A transferred canvas has no local constructor to pull in the setter's header.
+        assert.doesNotMatch(application, /#include <bblite\/ir_canvas\.hpp>/);
+        assert.match(module[1], /bbl::ir::set_offscreen_dimension\(/);
+        assert.match(module[1], /#include <bblite\/ir_canvas\.hpp>/);
         // The module's code in its namespace, its entry the worker's.
         for (const pattern of [
             new RegExp(`namespace ${namespace} \\{`),
@@ -18350,6 +18660,315 @@ void main();
     assert.ok(
         manifest.features.includes("material:shader-declaration-lists"),
         "reading samplerDecls/uniformDecls activates material:shader-declaration-lists",
+    );
+});
+
+function compilePick(body: string, publicDir?: string) {
+    return compileIrSource(
+        `import { createEngine, createSceneContext, createGpuPicker, pickAsync, type Mesh, type PickDiscardRule } from "babylon-lite";
+const canvas = document.getElementById("c") as HTMLCanvasElement;
+const engine = await createEngine(canvas);
+const scene = createSceneContext(engine);
+const picker = createGpuPicker(scene);
+const choose = Math.random() > 0.5;
+${body}`,
+        {
+            fileName: "pick-options.ts",
+            ...(publicDir
+                ? {
+                      ...hostUiOptions({
+                          elements: [
+                              { tag: "canvas", attributes: { id: "c" } },
+                          ],
+                      }),
+                      publicDir,
+                  }
+                : {}),
+        },
+    );
+}
+
+test("pickAsync records both discard branches once and keeps storage callbacks live", () => {
+    const { cpp, manifest } = compilePick(`
+const mask = new Float32Array([0, 1]);
+const rule: PickDiscardRule = {
+    key: "coverage", wgsl: "predicate",
+    storage: [{ name: "mask", type: "array<f32>", data: (mesh: Mesh) => mesh.pickable ? mask.subarray(1) : null }],
+};
+const other = { key: "offset", wgsl: "second", worldAdjustWgsl: "adjust" };
+const hit = await pickAsync(picker, 0, 0, { discard: choose ? rule : other, ...(choose ? { debugLabel: "pick" } : {}) });
+mask[1] = 0;
+const next = await pickAsync(picker, 0, 0, { discard: rule });
+console.log(hit.hit, next.hit);`);
+    assert.deepEqual(manifest.pickDiscardRules, [
+        {
+            key: "coverage",
+            wgsl: "predicate",
+            storage: [{ name: "mask", type: "array<f32>", vertex: false }],
+        },
+        {
+            key: "offset",
+            wgsl: "second",
+            worldAdjustWgsl: "adjust",
+            storage: [],
+        },
+    ]);
+    assert.match(cpp, /typed_subarray/);
+    assert.match(cpp, /gpu_pick_with_options/);
+});
+
+test("pickAsync composes partial records without running their storage callbacks", () => {
+    const { manifest } = compilePick(`
+interface Part {
+    label: string;
+    slots: { name: string; fetch: (mesh: Mesh) => Float32Array }[];
+}
+function part(label: string, fetch: (mesh: Mesh) => Float32Array): Part {
+    return { label, slots: [{ name: label + "Buffer", fetch }] };
+}
+function build(parts: readonly Part[]): PickDiscardRule {
+    const key = parts.map(p => p.label).join("_");
+    const storage = parts.flatMap(p => p.slots).map((slot, i) => ({
+        name: slot.name, type: "array<f32>", vertex: i > 0, data: (mesh: Mesh) => slot.fetch(mesh),
+    }));
+    return { key, wgsl: "shader " + key, storage };
+}
+function owner() {
+    const item = part("one", () => { throw new Error("not at generation"); });
+    return { item, get count() { throw new Error("unrelated getter"); } };
+}
+const shared = [owner().item];
+const a = build(shared);
+const b = build([...shared, part("two", () => new Float32Array([1]))]);
+await pickAsync(picker, 0, 0, { discard: choose ? a : b });`);
+    const first = { name: "oneBuffer", type: "array<f32>", vertex: false };
+    assert.deepEqual(manifest.pickDiscardRules, [
+        { key: "one", wgsl: "shader one", storage: [first] },
+        {
+            key: "one_two",
+            wgsl: "shader one_two",
+            storage: [
+                first,
+                { name: "twoBuffer", type: "array<f32>", vertex: true },
+            ],
+        },
+    ]);
+});
+
+test("pickAsync resolves shared option spreads and callback-backed factories through aliases", () => {
+    const { manifest } = compilePick(`
+function make(data: (mesh: Mesh) => Float32Array) {
+    return { key: "pulse", wgsl: "live", storage: [{ name: "values", type: "array<f32>", data }] };
+}
+const pulse = make(() => new Float32Array([1]));
+const fallback = { key: "other", wgsl: "plain" };
+const selected = choose ? pulse : fallback;
+const alias = selected;
+const common = { filter: (mesh: Mesh) => mesh.pickable !== false };
+const opts = { ...common, discard: alias };
+await pickAsync(picker, 0, 0, { ...opts, debugLabel: "test" });
+common.filter = () => true;
+await pickAsync(picker, 0, 0, common);`);
+    assert.deepEqual(
+        manifest.pickDiscardRules.map((rule) => rule.key),
+        ["pulse", "other"],
+    );
+    assert.equal(manifest.pickDiscardRules[0]?.storage[0]?.name, "values");
+    assert.throws(
+        () =>
+            compilePick(`
+const rule = {key:"a",wgsl:"x"};
+const alias = rule;
+alias.key = "b";
+await pickAsync(picker, 1, 2, {discard:rule});`),
+        /mutated discard/,
+    );
+});
+
+test("pickAsync follows only the last discard field, including spreads through locals", () => {
+    const { manifest } = compilePick(`
+const a = {discard: {key:"a",wgsl:"x"}};
+const b = {discard: {key:"b",wgsl:"y"}};
+const extra = {debugLabel:"test"};
+await pickAsync(picker, 0, 0, {...a, ...b, ...extra, discard: undefined});
+await pickAsync(picker, 0, 0, {...a, ...b});
+await pickAsync(picker, 0, 0, {...b, ...(choose ? a : extra)});`);
+    assert.deepEqual(
+        manifest.pickDiscardRules.map((r) => r.key),
+        ["b", "a"],
+    );
+});
+
+test("pickAsync refuses indirect writes to a saved discard rule", () => {
+    for (const write of [
+        'const v = choose ? a : b; v.key = "new";',
+        'const box = { rule:a }; box.rule.key = "new";',
+        'const box = { rule:a }; const v=box.rule; v.key = "new";',
+        'function mutate(r: {key:string}){r.key = "new"} mutate(a);',
+        'const entries = [a]; entries[0].key = "new";',
+        'for (const item of [a,b]) item.key = "new";',
+        'Object.assign(a, {key:"new"});',
+        'const v=Object.assign({}, {rule:a}); v.rule.key = "new";',
+        'const list = [b]; list.push(a); list[1].key = "new";',
+        'const holder={rule:b}; holder.rule=a; holder.rule.key = "new";',
+        'function pass(v:typeof a){edit(v)} function edit(v:{key:string}){v.key="new"} pass(a);',
+        'function edit(v:{rule:{key:string}}){v.rule.key="new"} edit({rule:a});',
+        'function id(x:{key:string}){return x} id(a).key="new";',
+    ])
+        assert.throws(
+            () =>
+                compilePick(`
+const a = {key:"a",wgsl:"x"};
+const b = {key:"b",wgsl:"y"};
+${write}
+await pickAsync(picker, 0, 0, {discard:a});`),
+            /mutated discard/,
+        );
+});
+
+test("pickAsync keeps independent objects distinct across calls and overriding spreads", () => {
+    const { manifest } = compilePick(`
+type Rule={key:string,wgsl:string};
+const a:Rule={key:"a",wgsl:"x"};
+const b:Rule={key:"b",wgsl:"y"};
+function id(v:Rule){return v}
+const fromA=id(a);
+const fromB=id(b);
+fromB.key="other";
+const holder={rule:a};
+const copy={...holder,rule:b};
+copy.rule.wgsl="changed";
+console.log(fromA.key);
+await pickAsync(picker,0,0,{discard:a});`);
+    assert.deepEqual(
+        manifest.pickDiscardRules.map((r) => r.key),
+        ["a"],
+    );
+});
+
+test("pickAsync checks projected builder arguments and storage layouts for indirect writes", () => {
+    assert.throws(
+        () =>
+            compilePick(`
+const input={label:"a"};
+function change(v:{label:string}){v.label="b"}
+function make(v:{label:string}){return {key:v.label,wgsl:"x"}}
+change(input);
+await pickAsync(picker,0,0,{discard:make(input)});`),
+        /mutated discard/,
+    );
+    assert.throws(
+        () =>
+            compilePick(`
+const slot = {name:"mask",type:"array<u32>",data:()=>new Uint32Array([1])};
+const rule = {key:"a",wgsl:"x",storage:[slot]};
+function rename(v:{name:string}){v.name="other"}
+rename(rule.storage[0]);
+await pickAsync(picker,0,0,{discard:rule});`),
+        /mutated discard/,
+    );
+});
+
+test("pickAsync leaves unused runtime fields out of partial factory argument bindings", () => {
+    const { manifest } = compilePick(`
+const clock={time:1};
+function tick(c:typeof clock){c.time++}
+tick(clock);
+function factory(opts:{clock:typeof clock,read:()=>boolean}){
+    return {part:{key:"one",wgsl:"x"},clock:opts.clock,get active(){return opts.read()}};
+}
+const owner=factory({clock,read:()=>choose});
+function build(part:{key:string,wgsl:string}){return {key:part.key,wgsl:part.wgsl}}
+await pickAsync(picker,0,0,{discard:build(owner.part)});`);
+    assert.deepEqual(
+        manifest.pickDiscardRules.map((r) => r.key),
+        ["one"],
+    );
+});
+
+test("pickAsync keeps mutable callbacks out of the static rule layout", () => {
+    const { manifest } = compilePick(`
+const slot={name:"mask",type:"array<u32>",data:()=>new Uint32Array([1])};
+const rule = {key:"live",wgsl:"x",storage:[slot]};
+const options = {discard:rule, filter:(m: Mesh)=>m.pickable !== false, debugLabel:"before"};
+rule.storage[0].data = () => new Uint32Array([2]);
+Object.assign(slot,{data:()=>new Uint32Array([3])});
+options.filter = () => true;
+options.debugLabel="after";
+await pickAsync(picker, 0, 0, options);`);
+    assert.deepEqual(
+        manifest.pickDiscardRules.map((r) => r.key),
+        ["live"],
+    );
+});
+
+test("pickAsync refuses conflicting rule keys and runtime shader text", () => {
+    assert.throws(
+        () =>
+            compilePick(`
+const a = { key: "same", wgsl: "a" }, b = { key: "same", wgsl: "b" };
+await pickAsync(picker, 1, 2, { discard: choose ? a : b });`),
+        /share the key 'same'/,
+    );
+    assert.throws(
+        () =>
+            compilePick(`
+await pickAsync(picker, 1, 2, { discard: { key: "a", wgsl: String(Math.random()) } });`),
+        /pickAsync.*wgsl/,
+    );
+});
+
+test("pickAsync reads shader constants through a packaged loader without erasing the fetch", () => {
+    const directory = mkdtempSync(join(tmpdir(), "bblite-pick-"));
+    try {
+        for (const scale of [3, 5]) {
+            writeFileSync(
+                join(directory, "settings.json"),
+                JSON.stringify({ projection: { scale } }),
+            );
+            const { cpp, manifest } = compilePick(
+                `
+async function load(url: string) {
+    const result = await fetch(url);
+    return await result.json() as { projection: { scale: number } };
+}
+function build(parts: readonly { source: number }[]) {
+    return { key: "shift", wgsl: parts.map(p => p.source).join("") };
+}
+const settings = await load("/settings.json");
+const rule = build([{ source: settings.projection.scale }]);
+await pickAsync(picker, 0, 0, { discard: rule });
+canvas.dataset.ready = "true";`,
+                directory,
+            );
+            assert.equal(manifest.pickDiscardRules[0]?.wgsl, String(scale));
+            assert.match(cpp, /fetch_packaged/);
+        }
+    } finally {
+        rmSync(directory, { recursive: true, force: true });
+    }
+});
+
+test("pickAsync never substitutes runtime fields or getter results into a builder", () => {
+    assert.throws(
+        () =>
+            compilePick(`
+function build(opts: { source: string }) {
+    try { return { key: "key", wgsl: opts.source }; }
+    catch { return { key: "key", wgsl: "fallback" }; }
+}
+const rule = build({ source: String(Math.random()) });
+await pickAsync(picker, 0, 0, { discard: rule });`),
+        /runtime field/,
+    );
+    assert.throws(
+        () =>
+            compilePick(`
+function build() {
+    return { key: "key", get wgsl() { return "getter"; } };
+}
+await pickAsync(picker, 0, 0, { discard: build() });`),
+        /pickAsync.*wgsl/,
     );
 });
 

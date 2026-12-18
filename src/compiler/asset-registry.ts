@@ -19,7 +19,6 @@ import {
     readFilePrefix,
     urlFilePath,
 } from "../asset-source.js";
-import { statSync } from "node:fs";
 import { resolve } from "node:path";
 import type { AssetDecoderConfiguration } from "../asset-decoders.js";
 import type { CompileAsset, Feature } from "./types.js";
@@ -42,27 +41,12 @@ export interface AssetRegistryOwnerContext
     readonly features: ReadonlySet<Feature>;
 }
 
-/**
- * Registers packaged assets and records what generation stamps on them: decoder configuration,
- * glTF container order and camera activation, the selected material variant, the unlit arm, and
- * imported roots whose hierarchy setParent moved.
- */
 /** A KTX2 image packaged bytes hold, under its content key (`contentKey`). */
 interface ContentImage {
     /** Its path in the zip archive holding it; none for a whole file. */
     readonly member?: string;
     readonly key: string;
 }
-
-/**
- * The KTX2 images each packaged source holds, with the local
- * file's modification time and size they were read at: pure functions of
- * those bytes, kept across compiles.
- */
-const contentImagesBySource = new Map<
-    string,
-    { readonly stamp: string; readonly images: readonly ContentImage[] }
->();
 
 /**
  * The KTX2 images a packaged source holds, whole, as members of a zip archive,
@@ -74,50 +58,43 @@ function contentImages(
     entryFileName: string,
 ): readonly ContentImage[] {
     const local = localAssetPath(source, resolve(entryFileName));
-    const status = local ? statSync(local) : undefined;
-    const stamp = status ? `${status.mtimeMs}:${status.size}` : "";
-    const key = local ?? source;
-    const known = contentImagesBySource.get(key);
-    if (known?.stamp === stamp) return known.images;
     const prefix = local ? readFilePrefix(local, ZIP_MINIMUM_BYTES) : undefined;
-    const images =
-        prefix && !isKtx2(prefix) && !isZip(prefix) && !isGlb(prefix)
-            ? []
-            : [
-                  ...packagedFiles(
-                      readAssetBytesSync(source, entryFileName),
-                      source,
-                  ),
-              ].flatMap((file) => {
-                  if (isKtx2(file.bytes)) {
-                      return [
+    if (prefix && !isKtx2(prefix) && !isZip(prefix) && !isGlb(prefix))
+        return [];
+    return [
+        ...packagedFiles(readAssetBytesSync(source, entryFileName), source),
+    ].flatMap((file) => {
+        if (isKtx2(file.bytes)) {
+            return [
+                {
+                    ...(file.member === undefined
+                        ? {}
+                        : { member: file.member }),
+                    key: contentKey(file.bytes),
+                },
+            ];
+        }
+        if (file.member === undefined && isGlb(file.bytes)) {
+            return glbEmbeddedImages(file.bytes).flatMap((embedded) =>
+                isKtx2(embedded.bytes)
+                    ? [
                           {
-                              ...(file.member === undefined
-                                  ? {}
-                                  : { member: file.member }),
-                              key: contentKey(file.bytes),
+                              member: embedded.member,
+                              key: contentKey(embedded.bytes),
                           },
-                      ];
-                  }
-                  if (file.member === undefined && isGlb(file.bytes)) {
-                      return glbEmbeddedImages(file.bytes).flatMap(
-                          (embedded) =>
-                              isKtx2(embedded.bytes)
-                                  ? [
-                                        {
-                                            member: embedded.member,
-                                            key: contentKey(embedded.bytes),
-                                        },
-                                    ]
-                                  : [],
-                      );
-                  }
-                  return [];
-              });
-    contentImagesBySource.set(key, { stamp, images });
-    return images;
+                      ]
+                    : [],
+            );
+        }
+        return [];
+    });
 }
 
+/**
+ * Registers packaged assets and records what generation stamps on them: decoder configuration,
+ * glTF container order and camera activation, the selected material variant, the unlit arm, and
+ * imported roots whose hierarchy setParent moved.
+ */
 export class AssetRegistry {
     constructor(private readonly context: AssetRegistryOwnerContext) {}
 

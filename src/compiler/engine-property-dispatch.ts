@@ -8,7 +8,16 @@
  * a single property list so they cannot drift.
  */
 import { stringLiteral } from "../cpp-literals.js";
-import { UI_REFLECTED_ATTRIBUTES } from "./ui-operations.js";
+import {
+    materialRecordField,
+    materialRecordProperties,
+    materialSourceStoreCpp,
+} from "./assignments.js";
+import {
+    UI_CHILD_COLLECTIONS,
+    UI_REFLECTED_ATTRIBUTES,
+    uiInputModeCpp,
+} from "./ui-operations.js";
 
 /** The generated C++20 detail header carrying dynamic property dispatchers. */
 export const ENGINE_PROPERTY_DISPATCH_PATH =
@@ -56,7 +65,40 @@ const UI_STRING_REFLECTED_KEYS: readonly string[] = [
     "name",
 ];
 
+/** Dynamic views share the material writer's source double and render lane. */
+function materialSourceProperties(): DynamicPropertyEntry[] {
+    const properties: DynamicPropertyEntry[] = [];
+    for (const name of materialRecordProperties()) {
+        const field = materialRecordField(name);
+        if (
+            !field?.source ||
+            field.value !== "number" ||
+            typeof field.field !== "string"
+        )
+            continue;
+        const source = `rec.${field.source}`;
+        const present = { when: `${source}.has_value()` };
+        properties.push({
+            keys: [name],
+            get: `${source} ? Value(*${source}) : Value()`,
+            set: [
+                materialSourceStoreCpp(
+                    "rec",
+                    field.field,
+                    field.source,
+                    "unbox<double>(value)",
+                ),
+                "++rec.ubo_version;",
+            ],
+            has: present,
+            inKeys: present,
+        });
+    }
+    return properties;
+}
+
 const MATERIAL_PROPERTIES: readonly DynamicPropertyEntry[] = [
+    ...materialSourceProperties(),
     {
         keys: ["name"],
         get: "Value(rec.name)",
@@ -594,11 +636,16 @@ const UI_ELEMENT_PROPERTIES: readonly DynamicPropertyEntry[] = [
         has: "always",
     },
     {
-        keys: ["type"],
-        getBody: [
-            'std::string t = ui_get_attribute(ui_engine, ui, "type");',
-            'return Value(t.empty() ? std::string("text") : std::move(t));',
+        keys: ["inputMode"],
+        get: `Value(${uiInputModeCpp("ui_engine", "ui")})`,
+        set: [
+            'ui_set_attribute(ui_engine, ui, "inputmode", to_string(value));',
         ],
+        has: "always",
+    },
+    {
+        keys: ["type"],
+        get: "Value(ui_element_type(ui_engine, ui))",
         set: [
             'ui_set_attribute(ui_engine, ui, "type",',
             "                 is_nullish(value) ? std::string{} : to_string(value));",
@@ -687,18 +734,11 @@ const UI_ELEMENT_PROPERTIES: readonly DynamicPropertyEntry[] = [
         has: "always",
     },
     {
-        keys: ["children", "childNodes"],
+        keys: UI_CHILD_COLLECTIONS,
         getBody: [
-            'const bool elements_only = (key == "children");',
-            "Array<Value> out;",
-            "if (const auto* rec = handle_find(ui_engine.ui_elements, ui)) {",
-            "    for (const UiElementHandle child : rec->children) {",
-            "        if (const auto* child_rec = handle_find(ui_engine.ui_elements, child);",
-            '            child_rec && (!elements_only || child_rec->tag != "#text"))',
-            "            out.push_back(box_engine(child));",
-            "    }",
-            "}",
-            "return Value(std::move(out));",
+            "if (!handle_find(ui_engine.ui_elements, ui))",
+            "    return Value(Array<Value>{});",
+            'return engine_array(ui_element_children(ui_engine, ui, key == "children"));',
         ],
         has: "always",
     },
@@ -932,9 +972,9 @@ const UI_ELEMENT_PROPERTIES: readonly DynamicPropertyEntry[] = [
             "    static const Shape& rect_shape =",
             '        Shape::literal({"left", "top", "right", "bottom", "width", "height", "x", "y"});',
             "    return make_object(rect_shape,",
-            "                       {Value(r.left), Value(r.top), Value(r.left + r.width),",
-            "                        Value(r.top + r.height), Value(r.width), Value(r.height),",
-            "                        Value(r.left), Value(r.top)});",
+            "                       {Value(r.left), Value(r.top), Value(r.left + r.bounding_width),",
+            "                        Value(r.top + r.bounding_height), Value(r.bounding_width),",
+            "                        Value(r.bounding_height), Value(r.left), Value(r.top)});",
             "});",
         ],
         has: "always",

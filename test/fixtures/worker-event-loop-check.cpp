@@ -200,10 +200,16 @@ void held_fixed_animation_clock() {
         loop.request_animation_frame(frame);
     };
     loop.post([&] {
+        require(!loop.awaiting_engine_clock(), "An ordinary worker must retain wall time");
+        loop.await_engine_clock();
+        require(loop.awaiting_engine_clock() && !loop.fixed_animation_time(),
+                "Setup must hold only the performance epoch");
         loop.use_fixed_animation_time(10, /*held=*/true);
         loop.set_timeout([&] { order.push_back(stamp("timeout", loop.now())); }, 10);
-        loop.on_rendering_update(
-            [&] { order.push_back(stamp("render", loop.fixed_animation_time().value_or(-1))); });
+        loop.on_rendering_update([&] {
+            require(!loop.awaiting_engine_clock(), "Engine startup did not select the frame clock");
+            order.push_back(stamp("render", loop.fixed_animation_time().value_or(-1)));
+        });
         loop.request_animation_frame(frame);
     });
     while (loop.poll()) {
@@ -379,6 +385,32 @@ void computation_without_graphics() {
         require(completed.load() == 64 && received == 0, "Computation depended on parent dispatch");
     });
     worker.join();
+}
+
+void interval_overrun() {
+    EventLoop loop;
+    EventLoop::TimerId interval = 0;
+    int ticks = 0;
+    int before_timeout = 0;
+    loop.run([&] {
+        interval = loop.set_timer(
+            [&] {
+                if (++ticks == 1) {
+                    // The next interval has already fallen due when the callback
+                    // schedules this timeout. Do not start a fresh delay on return.
+                    std::this_thread::sleep_for(65ms);
+                    loop.set_timer(
+                        [&] {
+                            before_timeout = ticks;
+                            loop.clear_timer(interval);
+                            loop.close();
+                        },
+                        0ms);
+                }
+            },
+            25ms, true);
+    });
+    require(before_timeout == 2, "Overdue intervals must coalesce ahead of a later timeout");
 }
 
 void timers_and_errors() {
@@ -720,6 +752,7 @@ int main(int argc, char** argv) {
         animation_receipt_cancellation();
         computation_without_graphics();
         timers_and_errors();
+        interval_overrun();
         terminate_busy_and_release_on_owner();
         terminate_idle_and_before_initialization();
         closing_before_cleanup();

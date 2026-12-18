@@ -15,6 +15,7 @@ import {
     type IrExpression,
     type IrFunction,
     type IrLayout,
+    type IrLocal,
     type IrProgram,
     type IrRepresentation,
     type IrStored,
@@ -121,7 +122,7 @@ export interface NativeUsesContext {
     readonly isCandidate: (value: Allocation) => boolean;
     readonly find: (value: Allocation) => Allocation;
     readonly escape: (value: Allocation, reason: string) => void;
-    readonly holds: (value: object) => readonly Allocation[];
+    readonly holds: (value: IrExpression | IrLocal) => readonly Allocation[];
     readonly fieldNames: (layouts: readonly IrLayout[]) => string[];
     readonly lacked: (layouts: readonly IrLayout[], name: string) => boolean;
     readonly keys: (layout: IrLayout) => string;
@@ -260,9 +261,10 @@ export function checkNativeUses(context: NativeUsesContext): NativeUsesResult {
         );
     // The uses native code spells, by the expression used.
     const uses = new Map<IrExpression, (value: Allocation) => boolean>();
+    const allowAll = () => true;
     const use = (
         value: IrExpression | undefined,
-        allowed: (native: Allocation) => boolean = () => true,
+        allowed: (native: Allocation) => boolean = allowAll,
     ): void => {
         if (value) uses.set(value, allowed);
     };
@@ -572,6 +574,18 @@ export function checkNativeUses(context: NativeUsesContext): NativeUsesResult {
                   name,
               ) !== undefined);
 
+    // A struct's field list only answers `key in object` when every literal
+    // starts with that key or none can acquire it. A stored undefined is
+    // distinct from a missing property, even in an optional slot.
+    const fixedPresence = (native: Allocation, key: string): boolean => {
+        if (!isLayout(native)) return false;
+        const root = find(native);
+        return (
+            !candidateFieldNamesByRoot.get(root)?.has(key) ||
+            !lacked(candidateLayoutsByRoot.get(root) ?? [native], key)
+        );
+    };
+
     // A literal whose group's literals all hold the same fields from the
     // start: a spread or `Object.values` reads each.
     const fixedFields = (native: Allocation): boolean =>
@@ -716,14 +730,20 @@ export function checkNativeUses(context: NativeUsesContext): NativeUsesResult {
     };
 
     const singleActiveRoot = (expr: IrExpression): boolean => {
-        const h = holds(expr).filter(isCandidate);
-        const narrowed =
-            expr.kind === "local" && expr.type !== expr.local.type
-                ? h.filter((each) =>
-                      matchesNarrowedType(checker, each, expr.type, fieldsOf),
-                  )
-                : h;
-        return new Set(narrowed.map((each) => find(each))).size <= 1;
+        const narrow = expr.kind === "local" && expr.type !== expr.local.type;
+        let root: Allocation | undefined;
+        for (const each of holds(expr)) {
+            if (!isCandidate(each)) continue;
+            if (
+                narrow &&
+                !matchesNarrowedType(checker, each, expr.type, fieldsOf)
+            )
+                continue;
+            const group = find(each);
+            if (root && root !== group) return false;
+            root = group;
+        }
+        return true;
     };
 
     for (const fn of program.functions)
@@ -992,7 +1012,7 @@ export function checkNativeUses(context: NativeUsesContext): NativeUsesResult {
                                             searchesEquality
                                                 ? (native) =>
                                                       !isFunction(native)
-                                                : () => true,
+                                                : allowAll,
                                         );
                                         if (
                                             value.callee.kind === "intrinsic" &&
@@ -1926,16 +1946,18 @@ export function checkNativeUses(context: NativeUsesContext): NativeUsesResult {
                         // or a constant-key property check on a native struct/variant.
                         else if (value.operator === "in") {
                             const leftConst = unview(value.left);
-                            const constKey =
-                                leftConst.kind === "constant" &&
-                                typeof leftConst.value === "string";
+                            const key =
+                                leftConst.kind === "constant"
+                                    ? leftConst.value
+                                    : undefined;
                             use(value.left, isJsonSite);
                             use(
                                 value.right,
                                 (native) =>
                                     dictionary(value.left)(native) ||
                                     isJsonSite(native) ||
-                                    (constKey && isLayout(native)),
+                                    (typeof key === "string" &&
+                                        fixedPresence(native, key)),
                             );
                         } else if (value.operator !== "instanceof") {
                             use(value.left, isJsonSite);
@@ -2002,7 +2024,7 @@ export function checkNativeUses(context: NativeUsesContext): NativeUsesResult {
                             statement.value,
                             fn.async
                                 ? (native) => !isPromiseSite(native)
-                                : () => true,
+                                : allowAll,
                         );
                         return;
                     case "expression":
@@ -2061,6 +2083,7 @@ export function checkNativeUses(context: NativeUsesContext): NativeUsesResult {
     for (const fn of program.functions)
         walkFunction(fn, (value) => {
             const allowed = uses.get(value);
+            if (allowed === allowAll) return;
             const allHeld = holds(value).filter(isCandidate);
             if (allHeld.length === 0) return;
             let active = allHeld;
@@ -2074,12 +2097,12 @@ export function checkNativeUses(context: NativeUsesContext): NativeUsesResult {
                 )
                     active = narrowed;
             }
+            let reason: string | undefined;
             for (const each of active)
-                if (!(allowed?.(each) ?? false))
-                    escape(
-                        each,
-                        `a use native code does not spell: ${value.kind} in ${useContext(value.node)} at ${site(value.node)}`,
-                    );
+                if (!allowed?.(each)) {
+                    reason ??= `a use native code does not spell: ${value.kind} in ${useContext(value.node)} at ${site(value.node)}`;
+                    escape(each, reason);
+                }
         });
 
     return {

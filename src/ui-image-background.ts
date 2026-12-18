@@ -69,6 +69,9 @@ export function uiBackgroundImageSource(value: string): string | undefined {
  * PAL's registered `bbl-` ones, which it paints as a decorator.
  */
 export function nativeUiImageProperty(property: string): string {
+    // RmlUi's mask-image is a native decorator list, not a CSS URL.
+    if (property === "mask-image" || property === "-webkit-mask-image")
+        return "bbl-mask-image";
     if (supportedUiImageBackground(property, "inherit") !== undefined)
         return `bbl-${property}`;
     return property === "transform" ? "bbl-transform" : property;

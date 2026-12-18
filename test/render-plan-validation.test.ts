@@ -5,7 +5,17 @@ import test from "node:test";
 import { discoverWindowsBuildTools } from "../src/development-tools.js";
 import { LoweringContext } from "../src/lowering/context.js";
 import { RendererLowerer } from "../src/lowering/renderer-lowerer.js";
-import { cppFunction, runFixtureExecutable } from "./native-fixture.js";
+import {
+    cppFunction,
+    cppSection,
+    optionalNativeFixtureTools,
+    runNativeFixtureCompiler,
+    runFixtureExecutable,
+} from "./native-fixture.js";
+import {
+    fixtureShaderProgram,
+    reachedFixtureProgram,
+} from "./shader-program-fixtures.js";
 import { runFixtureCompiler } from "./native-fixture-cache.js";
 
 test(
@@ -86,6 +96,76 @@ int main() {
             ],
             resolve("."),
         );
+        runFixtureExecutable(executable);
+    },
+);
+
+const native = optionalNativeFixtureTools(false);
+test(
+    "large shader tables preserve source lifetimes, indices and defaults across batches",
+    { skip: !native },
+    () => {
+        const base = reachedFixtureProgram(fixtureShaderProgram("alpha-card"));
+        const shaderPrograms = Array.from({ length: 35 }, (_, i) => ({
+            ...base,
+            name: `variant${i}`,
+            vertexSource: `// ${i}\n${base.vertexSource}`,
+            fragmentSource:
+                "// " + "x".repeat(12004) + "\n" + base.fragmentSource,
+            drawReachable: false,
+        }));
+        const lowerer = new RendererLowerer(new LoweringContext());
+        const renderer = lowerer.lowerRenderPlan({
+            shaderPrograms,
+            shaderDeclarationLists: true,
+        });
+        const withoutSources = lowerer.lowerRenderPlan({ shaderPrograms });
+        assert.doesNotMatch(withoutSources.source, /shader_sources/);
+        const directory = resolve(
+            "artifacts",
+            "render-plan-validation",
+            "tables",
+        );
+        mkdirSync(directory, { recursive: true });
+        const source = join(directory, "tables.cpp");
+        const executable = join(directory, "tables.exe");
+        writeFileSync(
+            source,
+            `
+#include <bblite/runtime.hpp>
+#include <bblite/js_data.hpp>
+#include <cassert>
+namespace bbl::upstream {
+${cppSection(renderer.header, "enum class ShaderSystemMatrix", "const ShaderVariantInfo& shader_variant_info(")}
+${cppFunction(renderer.source, "const ShaderVariantInfo& shader_variant_info(")}
+}
+int main() {
+    using namespace bbl::upstream;
+    static_assert(shader_variant_count() == 35);
+    const auto& last = shader_variant_info(34);
+    for (std::uint32_t i = 0; i < shader_variant_count(); ++i) {
+        const auto& info = shader_variant_info(i);
+        assert(info.name == "variant" + std::to_string(i));
+        assert(info.vertex_source == "// " + std::to_string(i) + "\\n" + ${JSON.stringify(base.vertexSource)});
+        assert(info.fragment_source.data() == last.fragment_source.data());
+        assert(info.fragment_source == "// " + std::string(12004, 'x') + "\\n" + ${JSON.stringify(base.fragmentSource)});
+        assert(info.uniform_slots.at(2).defaults.at(0) == 0.5f);
+        assert(!info.draw_reachable);
+    }
+    assert(&last == &shader_variant_info(34));
+    try { shader_variant_info(35); }
+    catch (const std::runtime_error& error) {
+        return std::string_view(error.what()) == "Unknown shader variant id." ? 0 : 1;
+    }
+    return 1;
+}
+`,
+        );
+        runNativeFixtureCompiler(native!, [
+            source,
+            `/Fe:${executable}`,
+            `/Fo:${join(directory, "tables.obj")}`,
+        ]);
         runFixtureExecutable(executable);
     },
 );

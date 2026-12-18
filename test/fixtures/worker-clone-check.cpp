@@ -1,4 +1,5 @@
-#include <bblite/js_structured_clone.hpp>
+#include <bblite/ir_clone.hpp>
+#include <bblite/pal_clone_storage.hpp>
 
 #include <cmath>
 #include <iostream>
@@ -36,6 +37,110 @@ struct Record {
         visit(children);
     }
 };
+
+enum class Copy { local, message, transfer };
+
+ir::Value program_copy(const ir::Value& source, const ir::Value& buffer, Copy method) {
+    if (method == Copy::local)
+        return ir::structured_clone(source);
+    js::BufferTransfer item(ir::array_buffer_of(buffer, "transfer"));
+    pal::Transferable* list[]{&item};
+    auto message = method == Copy::transfer ? js::serialize_message(source, list)
+                                            : js::serialize_message(source);
+    pal::CloneReader reader(std::move(message));
+    return js::clone_read<ir::Value>(reader, reader.root());
+}
+
+void program_view_aliases(Copy method, bool view_first) {
+    const js::CollectOnExit collect;
+    const auto bytes = ir::make_typed<std::uint8_t>(ir::Value(16.0));
+    const auto buffer = ir::get(bytes, "buffer");
+    const auto offset = ir::make_typed<std::uint8_t>(buffer, ir::Value(4.0), ir::Value(6.0));
+    const auto distinct = ir::make_typed<std::uint8_t>(buffer, ir::Value(4.0), ir::Value(6.0));
+    const auto date = ir::make_date(42.0);
+    ir::set_element(bytes, 4.0, 7.0);
+    const ir::Value source(js::Array<ir::Value>{view_first ? bytes : buffer, bytes, offset, buffer,
+                                                bytes, buffer, date, date, distinct});
+    const auto copy = program_copy(source, buffer, method);
+    const bool transfer = method == Copy::transfer;
+    require(ir::length_of(bytes) == (transfer ? 0.0 : 16.0), "Wrong transfer detachment");
+    if (!transfer)
+        ir::set_element(bytes, 4.0, 9.0);
+
+    const auto at = [&](double i) { return ir::element(copy, i); };
+    require(at(1) == at(4) && at(1) != bytes && at(1) != at(2), "Lost typed array identity");
+    require(at(8) != at(2) && ir::get(at(8), "buffer") == at(3),
+            "Separate views of the same range must remain distinct");
+    require(at(3) == at(5) && at(3) != buffer, "Lost buffer identity");
+    require(ir::get(at(1), "buffer") == at(3) && ir::get(at(2), "buffer") == at(3),
+            "Views must share the received buffer object");
+    require(at(6) == at(7) && at(6) != date, "Lost date identity");
+    require(ir::element_number(at(2), 0.0) == 7.0 && ir::length_of(at(2)) == 6.0,
+            "Lost view range or snapshot");
+    ir::set_element(at(2), 0.0, 10.0);
+    require(ir::element_number(at(1), 4.0) == 10.0, "Views lost their shared bytes");
+    require(transfer || ir::element_number(bytes, 4.0) == 9.0, "Receiver changed sender");
+}
+
+#if BBLITE_WEB_OBJECTS
+void program_data_view(Copy method) {
+    const js::CollectOnExit collect;
+    const auto buffer = ir::make_array_buffer(16);
+    const auto view = ir::make_data_view(buffer, ir::Value(3.0), ir::Value(5.0));
+    const auto blob = ir::make_blob_bytes({3, 5, 7}, "text/plain");
+    const auto other = ir::structured_clone(blob);
+    const auto file = ir::blob_value(js::Blob::from_bytes({0, 7, 255}, "text/plain", "café.txt"));
+    const ir::Value source(js::Array<ir::Value>{view, buffer, view, blob, blob, other, file, file});
+    const auto copy = program_copy(source, buffer, method);
+    const auto received = ir::element(copy, 3.0);
+    require(received != blob && received == ir::element(copy, 4.0) &&
+                ir::instance_of(received, ir::blob_class),
+            "Lost Blob identity or type");
+    require(received != ir::element(copy, 5.0), "Distinct Blobs with equal data became aliases");
+    const auto received_file = ir::element(copy, 6.0);
+    require(received_file != file && received_file == ir::element(copy, 7.0) &&
+                ir::instance_of(received_file, ir::file_class) &&
+                ir::instance_of(received_file, ir::blob_class),
+            "Lost File identity or Blob inheritance");
+    require(ir::get(received, "name").is<ir::Undefined>() && !ir::has_own(received_file, "name"),
+            "File name must be inherited only by files");
+    const auto stored = pal::serialize_for_storage(js::serialize_message(copy));
+    pal::CloneReader reader(pal::deserialize_from_storage(stored));
+    const auto restored = js::clone_read<ir::Value>(reader, reader.root());
+    const auto restored_file = ir::element(restored, 6.0);
+    require(ir::get(received_file, "name") == ir::Value(std::string("café.txt")) &&
+                ir::get(restored_file, "name") == ir::get(received_file, "name") &&
+                ir::get(restored_file, "type") == ir::get(blob, "type") &&
+                ir::get(restored_file, "size") == ir::Value(3.0) &&
+                ir::detail::host_of<js::Blob>(restored_file, "restored file").bytes() ==
+                    std::vector<std::uint8_t>({0, 7, 255}) &&
+                ir::get(ir::element(restored, 3.0), "name").is<ir::Undefined>(),
+            "File metadata or ordinary Blob changed in storage");
+    const auto first = ir::element(copy, 0.0);
+    require(first == ir::element(copy, 2.0) && first != view, "Lost DataView identity");
+    require(ir::get(first, "buffer") == ir::element(copy, 1.0), "Lost DataView buffer");
+    require(ir::get(first, "byteOffset") == ir::Value(3.0) &&
+                ir::get(first, "byteLength") == ir::Value(5.0),
+            "Lost DataView range");
+}
+#endif
+
+void stored_array_properties() {
+    const js::RealmScope realm;
+    const js::CollectOnExit collect;
+    const ir::Value array = ir::make_array({ir::Value(ir::Hole{}), ir::Value()});
+    ir::PropertyCache cache;
+    ir::set(array, "self", array, cache);
+    ir::PropertyCache integer;
+    ir::set(array, "big", ir::Value(js::BigInt::from_string("-123456789012345678901")), integer);
+    const auto stored = pal::serialize_for_storage(js::serialize_message(array));
+    pal::CloneReader reader(pal::deserialize_from_storage(stored));
+    const auto copy = js::clone_read<ir::Value>(reader, reader.root());
+    require(copy != array && ir::get(copy, "self") == copy, "Stored array lost cycle");
+    require(ir::length_of(copy) == 2 && !ir::has_own(copy, "0") && ir::has_own(copy, "1"),
+            "A hole is not an explicit undefined");
+    require(ir::get(copy, "big") == ir::get(array, "big"), "BigInt changed in storage");
+}
 
 void graph_clone() {
     const js::CollectOnExit collect;
@@ -172,6 +277,14 @@ void indexed_properties() {
 int main() {
     try {
         graph_clone();
+        stored_array_properties();
+        for (auto method : {Copy::message, Copy::transfer, Copy::local}) {
+            for (bool view_first : {false, true})
+                program_view_aliases(method, view_first);
+#if BBLITE_WEB_OBJECTS
+            program_data_view(method);
+#endif
+        }
         transfers();
         serialization_before_detachment();
         optional_properties();

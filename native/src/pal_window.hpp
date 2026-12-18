@@ -27,6 +27,32 @@ inline std::atomic<bool>& window_input_focus() {
     return focused;
 }
 
+/**
+ * Translate SDL's wheel distance into the pixel-mode delta a browser reports.
+ *
+ * SDL exposes wheel motion in scroll increments (one ordinary Windows mouse
+ * notch is `1`), while Chromium's `WheelEvent.deltaY` for the same notch is
+ * 100 CSS pixels with `deltaMode === DOM_DELTA_PIXEL`. Application code uses
+ * that pixel value directly, so forwarding SDL's raw increment makes native
+ * wheel controls roughly one hundred times less sensitive.
+ */
+inline constexpr double browser_pixels_per_scroll_increment = 100.0;
+
+/** The axis of a `WheelEvent` delta. */
+enum class DomWheelAxis { x, y };
+
+/**
+ * `WheelEvent.deltaX` or `deltaY` in that pixel mode: SDL's and the browser's horizontal axes
+ * both point right, while SDL's vertical increment is positive away from the user and the
+ * browser's delta positive toward the page's end.
+ */
+inline double dom_wheel_delta(const SDL_MouseWheelEvent& event, DomWheelAxis axis) {
+    const double increment =
+        axis == DomWheelAxis::x ? static_cast<double>(event.x) : -static_cast<double>(event.y);
+    return (event.direction == SDL_MOUSEWHEEL_FLIPPED ? -increment : increment) *
+           browser_pixels_per_scroll_increment;
+}
+
 class SdlWindowRun;
 // SDL rendering is thread-affine. Keep this PAL-only context off the public,
 // backend-neutral Engine record; nested runs restore their caller's context.

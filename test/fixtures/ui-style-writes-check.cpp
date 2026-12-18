@@ -17,6 +17,12 @@ int main() {
     {
         Engine engine;
         const auto panel = ui_create_element(engine, "div");
+        // Semicolons inside strings and functions are not declaration boundaries.
+        ui_set_attribute(engine, panel, "style",
+                         "--Tag:'ab;cd';--tag:var(--other, 'a;b');width:1px;WIDTH:2px !important;");
+        assert(ui_get_style_property(engine, panel, "--Tag") == "'ab;cd'");
+        assert(ui_get_style_property(engine, panel, "--tag") == "var(--other, 'a;b')");
+        assert(ui_get_style_property(engine, panel, "width") == "2px");
         const std::string authored =
             "display:block;width:100px;padding:1px 2px 3px 4px;overflow-wrap:anywhere;";
         ui_set_attribute(engine, panel, "style", authored);
@@ -103,6 +109,7 @@ int main() {
         ui_add_class_style(engine, sheet, "subgrid-card", "grid-row:2;align-self:stretch;");
         ui_add_class_style(engine, sheet, "baseline-grid",
                            "display:grid;grid-template-columns:80px 1fr;align-items:baseline;");
+        ui_add_class_style(engine, sheet, "font-value", "font:800 11.5px / 1.2 var(--face);");
         ui_add_class_style(engine, sheet, "mix-dot",
                            "width:16px;height:16px;"
                            "background:radial-gradient(circle at 34% 28%, "
@@ -155,9 +162,9 @@ int main() {
         const auto bgrid = ui_create_element(engine, "div");
         ui_set_attribute(engine, bgrid, "class", "baseline-grid");
         const auto b1 = ui_create_element(engine, "div");
-        ui_set_text(engine, b1, "Key");
+        ui_set_style_property(engine, b1, "height", "12px");
         const auto b2 = ui_create_element(engine, "div");
-        ui_set_text(engine, b2, "Value");
+        ui_set_style_property(engine, b2, "height", "20px");
         ui_append_child(engine, bgrid, b1);
         ui_append_child(engine, bgrid, b2);
         ui_append_to_root(engine, bgrid);
@@ -179,6 +186,54 @@ int main() {
         ui_append_to_root(engine, svg);
 
         update();
+
+        const auto top = [&](UiElementHandle h) {
+            return runtime.projected_elements.at(h.value).element->GetAbsoluteOffset().y;
+        };
+        // Empty grid items synthesize their baselines at their bottom edges.
+        assert(top(b1) - top(b2) == 8.f);
+        ui_set_attribute(engine, b1, "style",
+                         "font-size:10.5px;font-weight:700;line-height:1.2;font-family:Consolas;");
+        ui_set_attribute(engine, b2, "style",
+                         "font-size:11.5px;font-weight:800;line-height:1.2;font-family:Consolas;");
+        ui_set_text(engine, b1, "Key");
+        ui_set_text(engine, b2, "Value");
+        update();
+#if defined(_WIN32)
+        assert(top(b1) - top(b2) == 1.f);
+        assert(runtime.projected_elements.at(bgrid.value).element->GetBox().GetSize().y ==
+               13.796875f);
+#endif
+        // The shorthand resets inherited style, weight, kerning and leading. The
+        // variable family must not defer just part of a stylesheet declaration.
+        ui_set_attribute(engine, bgrid, "style",
+                         "--face:Consolas;font-style:italic;font-weight:bold;font-kerning:none;"
+                         "line-height:2;");
+        ui_set_attribute(engine, b1, "style", "font:700 10.5px/1.2 Consolas;");
+        ui_set_attribute(engine, b2, "style", "");
+        ui_set_attribute(engine, b2, "class", "font-value");
+        update();
+        auto* key = runtime.projected_elements.at(b1.value).element;
+        auto* value = runtime.projected_elements.at(b2.value).element;
+        const auto& font = key->GetComputedValues();
+        assert(font.font_style() == Rml::Style::FontStyle::Normal);
+        assert(font.font_kerning() == Rml::Style::FontKerning::Auto);
+        assert(font.font_weight() == Rml::Style::FontWeight::Bold);
+        assert(font.font_size() == 10.5f && std::abs(key->GetLineHeight() - 12.6f) < .001f);
+        assert(value->GetComputedValues().font_size() == 11.5f);
+        assert(std::abs(value->GetLineHeight() - 13.8f) < .001f);
+#if defined(_WIN32)
+        assert(top(b1) - top(b2) == 1.f);
+#endif
+        ui_set_style_property(engine, b1, "font", "700 italic 12px / 150% 'Segoe UI', sans-serif");
+        update();
+        assert(font.font_style() == Rml::Style::FontStyle::Italic);
+        assert(font.font_size() == 12 && key->GetLineHeight() == 18);
+        ui_set_style_property(engine, b1, "font", "12px Consolas");
+        update();
+        assert(font.font_style() == Rml::Style::FontStyle::Normal);
+        assert(font.font_weight() == Rml::Style::FontWeight::Normal);
+        assert(font.line_height().inherit_type == Rml::Style::LineHeight::Normal);
 
         auto* chip_txt_raw = runtime.projected_elements.at(chip_txt.value).element;
         assert(chip_txt_raw != nullptr);

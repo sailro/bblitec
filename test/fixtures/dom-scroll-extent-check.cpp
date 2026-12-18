@@ -4,24 +4,7 @@
 #include "pal_ui_rml.cpp"
 #include <cassert>
 
-namespace bbl::pal {
-std::string asset_path(std::string_view) {
-    throw std::runtime_error("Unexpected fixture asset read");
-}
-std::string environment_variable(const char*) { return {}; }
-double performance_milliseconds() { return 0; }
-Engine& window_document_engine() {
-    static Engine document;
-    return document;
-}
-int run_window_application(WorkerEntry initialize, EngineOptions) {
-    const js::RealmScope scope;
-    EventLoop loop;
-    WorkerRealm realm(loop);
-    loop.run([&] { initialize(realm); });
-    return 0;
-}
-} // namespace bbl::pal
+#include "ui-headless-fixture.hpp"
 
 int main() {
     using namespace bbl;
@@ -39,6 +22,33 @@ int main() {
         assert(box.scroll_height == 50 && box.height == 20);
         assert(box.scroll_width == 40 && box.width == 40);
         assert(fit.scroll_height == 30 && fit.height == 30);
+
+        const auto viewport = ui_get_element_by_id(engine, "viewport");
+        const auto tile = ui_get_element_by_id(engine, "tile");
+        const auto check = [&](double width, double height, double left, double top) {
+            pal::update_ui_rml_runtime(runtime, 640, 480);
+            const auto rect = ui_get_client_rect(engine, viewport).unzoomed();
+            assert(rect.scroll_width == width && rect.scroll_height == height);
+            assert(ui_scroll_offset(engine, viewport, true) == left);
+            assert(ui_scroll_offset(engine, viewport, false) == top);
+        };
+        check(184, 426, 64, 350);
+        // Keep a cached absolute child, change only its insets, and clamp on shrink.
+        ui_set_style_property(engine, viewport, "left", "155px");
+        check(184, 426, 64, 350);
+        ui_set_style_property(engine, tile, "top", "520px");
+        check(184, 546, 64, 350);
+        ui_set_style_property(engine, tile, "left", "8px");
+        ui_set_style_property(engine, tile, "top", "3px");
+        check(120, 76, 0, 0);
+        // A percentage width uses the client area after scrollbar negotiation.
+        ui_set_style_property(engine, viewport, "overflow", "auto");
+        ui_set_style_property(engine, viewport, "scrollbar-width", "thin");
+        ui_set_style_property(engine, tile, "width", "100%");
+        ui_set_style_property(engine, tile, "top", "400px");
+        check(118, 426, 0, 0);
+        ui_set_style_property(engine, tile, "top", "3px");
+        check(128, 66, 0, 0);
     }
     SDL_DestroyWindow(window);
     SDL_Quit();

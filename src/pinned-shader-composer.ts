@@ -33,11 +33,8 @@ import { existsSync, readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { pathToFileURL } from "node:url";
 import { dirname, join, resolve, relative } from "node:path";
-import {
-    findRepositoryRoot,
-    readUpstreamPin,
-    sharedUpstreamStore,
-} from "./upstream-source.js";
+import { compilerRepositoryRoot } from "./repository-root.js";
+import { readUpstreamPin, sharedUpstreamStore } from "./upstream-source.js";
 
 /**
  * The WebGPU flag namespaces, installed before the first pinned import.
@@ -70,7 +67,7 @@ export function pinnedLibraryRoot(): string {
     // exports only its entry point, so `require.resolve` cannot reach the
     // individual modules, and the pin is the provenance the rest of generation
     // already reads.
-    const repositoryRoot = findRepositoryRoot();
+    const repositoryRoot = compilerRepositoryRoot();
     const pin = readUpstreamPin(repositoryRoot);
     const packageRoot = resolve(
         repositoryRoot,

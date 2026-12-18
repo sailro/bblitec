@@ -470,7 +470,7 @@ function nativeLocation(
  *
  * Covers explicit `engineRead` rules (including multi-feature lists, native
  * definitions, and record-field spellings), barrier properties, handle
- * collections, helper rules, and numeric access rules. Returns undefined for
+ * collections, helper rules, and numeric or handle access rules. Returns undefined for
  * plain `record`/`field` reads whose boxing depends on the read's TS type
  * (`fieldLocation`), lowered library records, and reach-recorded contextual
  * reads.
@@ -591,16 +591,18 @@ export function enginePropertyReadRule(
             };
     }
     for (const rule of rules) {
-        if ("access" in rule && rule.access && rule.value === "number") {
-            const access = rule.access;
+        if (!("access" in rule) || !rule.access) continue;
+        const { access, value } = rule;
+        if (value === "number" || isEngineObjectKind(value))
             return {
-                features: NO_FEATURES,
+                features: ruleFeatures(rule),
                 spell: (ownerCpp) => ({
                     cpp: access(ownerCpp),
-                    primitive: "number",
+                    ...(value === "number"
+                        ? { primitive: value }
+                        : { handle: value }),
                 }),
             };
-        }
     }
     return undefined;
 }
@@ -1469,6 +1471,13 @@ function buildPropertyRules(): readonly PropertyRule[] {
             property: "stream",
             value: "media-stream",
             helper: "bbl::pal::audio_destination_stream",
+            feature: "audio:media-stream",
+        },
+        {
+            owner: "audio-node",
+            property: "mediaStream",
+            value: "media-stream",
+            helper: "bbl::pal::audio_source_stream",
             feature: "audio:media-stream",
         },
         // MediaStream and MediaStreamTrack (`bblite/pal_media_stream.hpp`).

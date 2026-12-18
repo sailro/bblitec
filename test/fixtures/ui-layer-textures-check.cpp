@@ -1,13 +1,6 @@
 #include "pal_ui_rml.cpp"
+#include "ui-headless-fixture.hpp"
 #include <cassert>
-
-namespace bbl::pal {
-std::string asset_path(std::string_view) {
-    throw std::runtime_error("Unexpected fixture asset read");
-}
-std::string environment_variable(const char*) { return {}; }
-double performance_milliseconds() { return 0; }
-} // namespace bbl::pal
 
 int main() {
     using namespace bbl;
@@ -80,6 +73,20 @@ int main() {
     // Pixels on a shared triangle edge receive exactly one source-over blend.
     assert((pixel(first_texture, 10, 10) == std::array<std::uint8_t, 4>{128, 0, 0, 128}));
     recorder.begin_frame(64, 64, {0, 0, 64, 64});
+    // A clipped image should not be uploaded until it contributes geometry.
+    // The same handle can become visible later, even in this frame.
+    recorder.EnableClipMask(true);
+    recorder.RenderToClipMask(Rml::ClipMaskOperation::Set, hole, {32, 32});
+    recorder.RenderGeometry(full, {}, saved);
+    assert(recorder.frame.textures.empty());
+    recorder.EnableClipMask(false);
+    const auto hidden = recorder.PushLayer();
+    recorder.RenderGeometry(full, {}, saved);
+    recorder.EnableClipMask(true);
+    recorder.CompositeLayers(hidden, 0, Rml::BlendMode::Blend, {});
+    recorder.PopLayer();
+    recorder.EnableClipMask(false);
+    assert(recorder.frame.textures.empty() && recorder.frame.operations.empty());
     recorder.RenderGeometry(full, {}, saved);
     assert(recorder.frame.textures[0].id == first_texture.id &&
            recorder.frame.textures[0].rgba == first_texture.rgba);

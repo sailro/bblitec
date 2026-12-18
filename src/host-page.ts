@@ -584,8 +584,7 @@ function hostPageFromDocument(
 
     const htmlAttributes = html.attributes ?? {};
     const bodyAttributes = body.attributes ?? {};
-    // The document language alone has no native rendering.
-    const hasDocument =
+    const requiresDocument =
         viewportFitCover ||
         elements.some(
             (node) => node.tag !== undefined || !isWhitespace(node.text),
@@ -602,9 +601,12 @@ function hostPageFromDocument(
         entryUrl,
         ...(loader ? { loader } : {}),
         ...(startup.length ? { startup } : {}),
-        ...(hasDocument
+        ...(requiresDocument || htmlAttributes.lang !== undefined
             ? {
                   hostUi: {
+                      ...(!requiresDocument
+                          ? { languageOnly: true as const }
+                          : {}),
                       ...(viewportFitCover
                           ? { viewportFitCover: true as const }
                           : {}),

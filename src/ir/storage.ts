@@ -84,8 +84,8 @@ export function analyzeStorage(
     checker: ts.TypeChecker,
     engineObjects = true,
     bakedVideos = false,
+    flow = buildStorageFlow(program, checker),
 ): IrStorage {
-    const flow = buildStorageFlow(program, checker);
     const resolver = createRepresentationResolver(
         program,
         checker,
@@ -358,7 +358,7 @@ export function analyzeStorage(
         closedMethodOnly: (fn) => natives.closedMethodOnly.has(fn),
         closedMethodClosure: (fn) => natives.closedMethodClosures.has(fn),
         layouts: (value) =>
-            [...(storedNode(value)?.values ?? [])]
+            (storedNode(value)?.values ?? [])
                 .filter(isLayout)
                 .sort((left, right) => left.id - right.id),
         report: () => {
@@ -369,7 +369,7 @@ export function analyzeStorage(
             const placeReason = (
                 held: IrRepresentation,
                 type: ts.Type,
-                values: ReadonlySet<Allocation>,
+                values: readonly Allocation[],
             ): string | undefined => {
                 switch (held.kind) {
                     case "dynamic":
@@ -382,9 +382,9 @@ export function analyzeStorage(
                     case "object":
                     case "array":
                     case "function": {
-                        if (values.size === 0)
+                        if (values.length === 0)
                             return `a value the analysis does not follow, ${typeText(type)}`;
-                        const dynamicOnes = [...values].filter((value) =>
+                        const dynamicOnes = values.filter((value) =>
                             natives.dynamic.has(value),
                         );
                         return dynamicOnes.length === 0
@@ -407,7 +407,7 @@ export function analyzeStorage(
                     const reason = placeReason(
                         representation(local),
                         local.type,
-                        nodes.get(local)?.values ?? new Set(),
+                        nodes.get(local)?.values ?? [],
                     );
                     if (reason)
                         lines.push(
@@ -439,7 +439,7 @@ export function analyzeStorage(
                         ? (placeReason(
                               representationOf(checker, type, bakedVideos),
                               type,
-                              values,
+                              [...values],
                           ) ??
                           `its stores give ${slot.stores.join(", ") || "nothing"}`)
                         : `undeclared field (stores give ${slot.stores.join(", ") || "nothing"})`;

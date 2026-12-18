@@ -12,6 +12,7 @@ test("Window file actions keep realm state private and service dialogs during in
             BBLITE_OFFSCREEN_SURFACES: 1,
             BBLITE_HAS_DOM_INPUT: 1,
             BBLITE_HAS_BROWSER_FILE: 1,
+            BBLITE_WEB_OBJECTS: 1,
             BBLITE_HAS_PBR_RENDERER: 0,
             BBLITE_HAS_SDL_GPU: 1,
             BBLITE_HAS_DAWN: 0,

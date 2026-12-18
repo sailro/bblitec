@@ -2,8 +2,6 @@ import {
     deformPickingHeader,
     type DeformPickingShader,
     pickDiscardHeader,
-    pickDiscardPipelines,
-    pickDiscardStem,
     type PickDiscardShader,
     vatPickingHeader,
     type VatPickingShader,
@@ -4330,30 +4328,30 @@ ${shadow.blurFragmentWgsl}`,
                     pickDiscardHeader(discardVariants),
                 );
             }
-            for (const [index, variant] of discardVariants.entries()) {
-                for (const pipeline of pickDiscardPipelines) {
-                    const wgsl = variant[pipeline];
-                    if (wgsl === undefined) continue;
-                    const [module, builder] =
-                        variant.advanced ||
-                        pipeline === "thin" ||
-                        pipeline === "thinDetailed"
-                            ? [
-                                  "src/picking/picking-advanced-shader.ts",
-                                  "pickingShaderVariantSource",
-                              ]
-                            : pipeline === "detailed"
-                              ? [
-                                    "src/picking/picking-detailed-pipeline.ts",
-                                    "shader",
-                                ]
-                              : [
-                                    "src/picking/picking-shader.ts",
-                                    "pickingShaderSource",
-                                ];
+            for (const variant of discardVariants) {
+                for (const {
+                    stem,
+                    wgsl,
+                    advanced,
+                    detailed,
+                } of variant.pipelines) {
+                    const [module, builder] = advanced
+                        ? [
+                              "src/picking/picking-advanced-shader.ts",
+                              "pickingShaderVariantSource",
+                          ]
+                        : detailed
+                          ? [
+                                "src/picking/picking-detailed-pipeline.ts",
+                                "shader",
+                            ]
+                          : [
+                                "src/picking/picking-shader.ts",
+                                "pickingShaderSource",
+                            ];
                     for (const stage of ["vert", "frag"] as const) {
                         composedShaders.push({
-                            output: `upstream/shaders/${pickDiscardStem(index, pipeline)}.${stage}.native.wgsl`,
+                            output: `upstream/shaders/${stem}.${stage}.native.wgsl`,
                             data: `// ${context.provenance(module, builder)}
 ${wgsl}`,
                             family: "picking",

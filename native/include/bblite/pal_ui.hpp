@@ -120,8 +120,9 @@ enum class UiTreeRead {
     NextNode
 };
 double ui_child_count(Engine& engine, UiElementHandle node, bool elements_only);
-/** `element.children` now: its element children in order, a fresh array. */
-js::Array<UiElementHandle> ui_element_children(Engine& engine, UiElementHandle node);
+/** The current children in order; childNodes also materializes the text nodes. */
+js::Array<UiElementHandle> ui_element_children(Engine& engine, UiElementHandle node,
+                                               bool elements_only = true);
 js::Nullable<UiElementHandle> ui_tree_element(Engine& engine, UiElementHandle node,
                                               UiTreeRead read);
 std::string ui_text_content(Engine& engine, UiElementHandle node);
@@ -141,7 +142,7 @@ UiClientRect ui_get_client_rect(Engine& engine, UiElementHandle element);
 /** The element's content box as `ui_get_client_rect` measures its border box, in CSS pixels. */
 UiContentBox ui_get_content_box(Engine& engine, UiElementHandle element);
 /**
- * `getScreenCTM()` of an SVG element: its root's user space (viewBox, xMidYMid meet) in viewport
+ * `getScreenCTM()` of an SVG element: its root's user space (viewBox, preserveAspectRatio) in viewport
  * CSS pixels; none for an element outside the document.
  */
 js::Nullable<js::DomMatrixHandle> ui_svg_screen_ctm(Engine& engine, UiElementHandle element);
@@ -172,6 +173,8 @@ js::Array<UiElementHandle> ui_query_markup_all(Engine&, UiElementHandle,
 std::string ui_get_attribute(Engine& engine, UiElementHandle element, std::string_view name);
 /** The element's lowercase tag name (e.g. "div", "img", "#text"). */
 std::string ui_tag_name(Engine& engine, UiElementHandle element);
+/** The type IDL value, including input and button keyword defaults. */
+std::string ui_element_type(Engine& engine, UiElementHandle element);
 /** The element's DOM `tagName`/`nodeName`: ASCII-uppercased unless it starts with `#` (e.g. `#text`). */
 [[nodiscard]] inline std::string ui_upper_tag_name(Engine& engine, UiElementHandle element) {
     std::string tag = ui_tag_name(engine, element);
@@ -291,6 +294,8 @@ void ui_insert_siblings(Engine& engine, UiElementHandle node,
 js::Nullable<UiElementHandle> ui_insert_adjacent_element(Engine& engine, UiElementHandle target,
                                                          std::string_view where,
                                                          UiElementHandle element);
+/** Queue the converted scroll dictionary for projection in call order. */
+void ui_scroll_into_view(Engine& engine, UiElementHandle element, UiScrollIntoView request);
 /** Element.scrollIntoView(options); invalid enum values throw TypeError. */
 void ui_scroll_into_view(Engine& engine, UiElementHandle element, std::string_view block,
                          std::string_view inline_axis, std::string_view behavior);
@@ -425,6 +430,8 @@ struct UiRenderVertex {
     float v = 0.0f;
 };
 
+inline constexpr std::string_view ui_canvas_prefix = "bbl-canvas://";
+
 struct UiRenderTexture {
     std::uint64_t id = 0;
     std::uint32_t width = 0;
@@ -457,6 +464,8 @@ struct UiFilter {
     float offset_x = 0, offset_y = 0;
 };
 
+enum class UiBlendMode { Normal, Multiply, Difference };
+
 /** Layer composites stay in source order, between recorded geometry draws. */
 struct UiLayerComposite {
     std::uint32_t source = 0, destination = 0;
@@ -464,6 +473,11 @@ struct UiLayerComposite {
     std::int32_t left = 0, top = 0;
     std::uint32_t width = 0, height = 0;
     std::vector<UiFilter> filters;
+    UiBlendMode blend = UiBlendMode::Normal;
+
+    bool reads_layer(std::uint32_t layer) const {
+        return source == layer || (destination == layer && blend == UiBlendMode::Difference);
+    }
 };
 
 struct UiRenderOperation {
@@ -537,7 +551,7 @@ inline bool ui_frame_reads_target(const UiRenderFrame& frame) {
     if (!frame.backdrops.empty())
         return true;
     for (const auto& composite : frame.composites)
-        if (composite.source == 0)
+        if (composite.reads_layer(0))
             return true;
     return false;
 }

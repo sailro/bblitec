@@ -19,6 +19,8 @@ inline const char* text_blend_factor_name(BlendFactor factor) {
         return "dst";
     case BlendFactor::dst_alpha:
         return "dst-alpha";
+    case BlendFactor::one_minus_dst_alpha:
+        return "one-minus-dst-alpha";
     }
     throw std::runtime_error("Unmapped text blend factor.");
 }

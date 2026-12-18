@@ -5,8 +5,8 @@
 // renders, and each is verified separately because each fails
 // differently:
 //
-//   * the compiled inputs (generated C++ plus the handwritten native
-//     sources) -- digested here and embedded in the executable, so a
+//   * the compiled inputs (generated C++, native sources and maintained
+//     library patches) -- digested here and embedded in the executable, so a
 //     binary built from older sources reports a different stamp;
 //   * the deployed payload (the compiled renderers' shaders and the
 //     assets copied beside the executable) -- compared file by file,
@@ -26,6 +26,7 @@ import {
     existsSync,
     readFileSync,
     readdirSync,
+    rmSync,
     realpathSync,
     statSync,
 } from "node:fs";
@@ -94,11 +95,16 @@ function nativeBuildFiles(repositoryRoot: string): string[] {
     ];
 }
 
-/** The handwritten native sources every configuration is built from. */
+/** Native inputs shared across configurations, including patch order and overlay sources. */
 function nativeSourceFiles(repositoryRoot: string): string[] {
     const nativeRoot = resolve(repositoryRoot, "native");
     const tracked = nativeBuildFiles(repositoryRoot);
-    for (const directory of ["src", "include"]) {
+    for (const directory of [
+        "src",
+        "include",
+        "patches",
+        "vcpkg-overlay-ports",
+    ]) {
         for (const path of relativeFiles(resolve(nativeRoot, directory))) {
             tracked.push(`${directory}/${path}`);
         }
@@ -109,32 +115,24 @@ function nativeSourceFiles(repositoryRoot: string): string[] {
 /**
  * Digest the compiled inputs of a generated scene. The result is
  * independent of the build configuration, so every build directory built
- * from this tree reports the same stamp. `generatedInputs` is the
- * generated half already known to be current -- a stamp refresh over a
- * tree whose generated files were just proved unchanged passes the
- * previous listing's entries and digests only the native sources.
+ * from this tree reports the same stamp. The listing beside the generated
+ * sources is diagnostic output, not proof of what is currently on disk.
  */
 export function computeBuildStamp(
     generatedDirectory: string,
     repositoryRoot = process.cwd(),
-    generatedInputs?: readonly StampInput[],
 ): BuildStamp {
     const inputs: StampInput[] = [];
-    if (generatedInputs) {
-        inputs.push(...generatedInputs);
-    } else {
-        for (const path of compiledGeneratedFiles(generatedDirectory)) {
-            inputs.push({
-                path: `generated/${path}`,
-                // This path also handles explicit post-generation changes,
-                // including same-size writes within one filesystem clock tick.
-                sha256: digest(readFileSync(resolve(generatedDirectory, path))),
-            });
-        }
+    for (const path of compiledGeneratedFiles(generatedDirectory)) {
+        inputs.push({
+            path: `generated/${path}`,
+            // Also covers same-size writes within one filesystem clock tick.
+            sha256: digest(readFileSync(resolve(generatedDirectory, path))),
+        });
     }
     // The native source set is the same for every scene and a population
     // run stamps every scene in one process; the digest cache reads the
-    // ~2.5 MB of handwritten sources once rather than 229 times.
+    // shared native inputs once rather than once per scene.
     for (const path of nativeSourceFiles(repositoryRoot)) {
         inputs.push({
             path: `native/${path}`,
@@ -208,6 +206,7 @@ export function executableDeployedShaderSuffixes(
 /** One directory a build deploys beside its executable. */
 interface DeployedPayload {
     label: "shaders" | "assets";
+    stamp: string;
     source: string;
     deployed: string;
     /** Whether the build deploys this source file (a `/`-separated relative path). */
@@ -233,6 +232,7 @@ export function deployedPayloads(
     return [
         {
             label: "shaders",
+            stamp: resolve(buildDirectory, "bblite-shaders-deployed.stamp"),
             source: resolve(generatedDirectory, "upstream/shaders"),
             deployed: resolve(executableDirectory, "shaders"),
             deploys: (path) =>
@@ -243,6 +243,13 @@ export function deployedPayloads(
         },
         {
             label: "assets",
+            stamp: resolve(
+                buildDirectory,
+                resolve(executableDirectory) ===
+                    resolve(buildDirectory, "Release")
+                    ? ".bblite_assets-Release.stamp"
+                    : ".bblite_assets.stamp",
+            ),
             source: resolve(generatedDirectory, "assets"),
             deployed: resolve(executableDirectory, "assets"),
             deploys: () => true,
@@ -320,8 +327,9 @@ function orphansAgainst(
 export function payloadOrphans(
     payload: Pick<DeployedPayload, "source" | "deployed" | "deploys">,
     deployedFiles: readonly string[] = relativeFiles(payload.deployed),
+    expected = expectedPayload(payload),
 ): string[] {
-    const orphans = orphansAgainst(expectedPayload(payload), deployedFiles);
+    const orphans = orphansAgainst(expected, deployedFiles);
     if (orphans.length > 0 && !existsSync(payload.source)) {
         // The caller deletes every returned path. With no generated directory
         // and no prior inventory we cannot establish who wrote these files.
@@ -330,6 +338,34 @@ export function payloadOrphans(
         );
     }
     return orphans;
+}
+
+/**
+ * Ninja tracks the generated sources, but the deploy commands output a
+ * single stamp. A removed copy or an edit with its mtime restored must
+ * invalidate that stamp. Only compare bytes for files touched since sync.
+ */
+export function invalidateStaleDeployment(
+    payload: DeployedPayload,
+    expected = expectedPayload(payload),
+): void {
+    const { stamp } = payload;
+    const marker = statSync(stamp, { throwIfNoEntry: false });
+    if (!marker) return;
+    for (const name of expected) {
+        const source = resolve(payload.source, name);
+        const destination = resolve(payload.deployed, name);
+        const copy = statSync(destination, { throwIfNoEntry: false });
+        if (
+            !copy ||
+            ((copy.ctimeMs > marker.mtimeMs ||
+                statSync(source).ctimeMs > marker.mtimeMs) &&
+                !readFileSync(source).equals(readFileSync(destination)))
+        ) {
+            rmSync(stamp, { force: true });
+            return;
+        }
+    }
 }
 
 function readCacheBytes(buildDirectory: string): Buffer | undefined {
@@ -556,7 +592,9 @@ function hasNewerGeneratedSources(
         if (!existsSync(directory)) continue;
         for (const file of relativeFiles(directory)) {
             if (!/\.(?:cpp|cxx|cc|c)$/i.test(file)) continue;
-            if (statSync(resolve(directory, file)).mtimeMs > generationTime) {
+            // A restored mtime must not leave the graph pointing at an old cached copy.
+            const { mtimeMs, ctimeMs } = statSync(resolve(directory, file));
+            if (Math.max(mtimeMs, ctimeMs) > generationTime) {
                 return true;
             }
         }

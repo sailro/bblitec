@@ -77,7 +77,10 @@ export const PROJECTED_UI_STYLE_PROPERTIES = new Set<string>([
     "clip",
     "clip-path",
     "clear",
+    "break-inside",
     "column-gap",
+    "column-rule",
+    "columns",
     "cursor",
     "display",
     "-webkit-box-orient",
@@ -91,6 +94,7 @@ export const PROJECTED_UI_STYLE_PROPERTIES = new Set<string>([
     "grid-auto-rows",
     "grid-auto-flow",
     "isolation",
+    "mix-blend-mode",
     "container-type",
     "grid-template-rows",
     "flex",
@@ -176,6 +180,7 @@ export const PROJECTED_UI_STYLE_PROPERTIES = new Set<string>([
     "vertical-align",
     "visibility",
     "white-space",
+    "will-change",
     "word-break",
     "word-wrap",
     "width",
@@ -202,7 +207,6 @@ export const INERT_UI_STYLE_PROPERTIES = new Set<string>([
     "scroll-snap-type",
     "touch-action",
     "user-select",
-    "will-change",
 ]);
 
 /**
@@ -215,9 +219,6 @@ export const INERT_UI_STYLE_PROPERTIES = new Set<string>([
 export const DEGRADED_UI_STYLE_PROPERTIES = new Set<string>([
     "-webkit-backdrop-filter",
     "backdrop-filter",
-    "break-inside",
-    "column-rule",
-    "columns",
     "font-feature-settings",
     "font-variant-numeric",
     "text-indent",
@@ -298,6 +299,11 @@ export function auditsUiStyleValue(nativeProperty: string): boolean {
             "transition-duration",
             "grid-area",
             "grid-template-areas",
+            "container-type",
+            "columns",
+            "column-rule",
+            "break-inside",
+            "mix-blend-mode",
             "clip-path",
         ].includes(nativeProperty) || isUiLayoutProperty(nativeProperty)
     );

@@ -2,26 +2,33 @@ import assert from "node:assert/strict";
 import {
     mkdirSync,
     readFileSync,
+    renameSync,
     rmSync,
     utimesSync,
     writeFileSync,
 } from "node:fs";
 import { resolve } from "node:path";
-import { afterEach, beforeEach, test } from "node:test";
+import { afterEach, beforeEach, mock, test } from "node:test";
 import {
     buildStampHeaderPath,
     buildStampInputsPath,
+    computeBuildStamp,
 } from "../src/build-stamp.js";
 import {
     compilerClosureFiles,
+    compilerFingerprint,
+    currentPackaging,
     generationIsCurrent,
     generationOutputFingerprint,
     generationStampPath,
     historicalGenerationCostMs,
+    packagingFingerprint,
+    publicDirectoryMembership,
     recordGeneration,
     refreshBuildStamp,
 } from "../src/generation-stamp.js";
 import { compilerDistSource } from "../src/repository-root.js";
+import { contentFingerprint } from "../src/tooling/records.js";
 
 // The skip is only as safe as its miss conditions, so each one is
 // exercised over a synthetic generated tree: no record, an edited input,
@@ -65,13 +72,31 @@ beforeEach(() => {
         resolve(scene.output, "upstream", "shaders", "a.native.wgsl"),
         "// wgsl\n",
     );
-    // Written before "the compiler ran", so a record can be taken.
-    touchBack(source, 5);
+    // Advance the simulated compiler clock, not the file times: status
+    // time cannot be backdated by utimes, and a write can share this tick.
+    const now = Date.now;
+    mock.method(Date, "now", () => now() + 500);
 });
 
 afterEach(() => {
+    mock.restoreAll();
     rmSync(root, { recursive: true, force: true });
     rmSync(generationStampPath(scene.id), { force: true });
+});
+
+test("a same-size edit with restored mtime invalidates a stamp in the same process", () => {
+    const fixed = new Date(1_700_000_000_000);
+    const write = (value: number): void => {
+        writeFileSync(source, `export const probe = ${value};\n`);
+        utimesSync(source, fixed, fixed);
+    };
+    write(1);
+    assert.equal(recordGeneration(scene, arguments_, Date.now()), true);
+    assert.equal(generationIsCurrent(scene, arguments_), true);
+    write(2);
+    assert.equal(generationIsCurrent(scene, arguments_), false);
+    write(1);
+    assert.equal(generationIsCurrent(scene, arguments_), true);
 });
 
 test("a scene is regenerated until a record proves its inputs and outputs", () => {
@@ -103,6 +128,86 @@ test("a scene is regenerated until a record proves its inputs and outputs", () =
         "int main() { return 1; }\n",
     );
     assert.equal(generationIsCurrent(scene, arguments_), false);
+});
+
+test("packaging keys depend on ordered data, not object sharing or array storage", () => {
+    const key = (data: unknown, payload = "a") =>
+        packagingFingerprint(data, new Map([["source", payload]]));
+    const point = { x: 1 };
+    assert.equal(key([point, point]), key([{ x: 1 }, { x: 1 }]));
+    assert.equal(key([1, 1]), key(Array<number>(2).fill(1)));
+    assert.notEqual(key({ x: 1, y: 2 }), key({ y: 2, x: 1 }));
+    assert.notEqual(key({}), key({}, "b"));
+    assert.notEqual(key({}), key({ x: undefined }));
+    const distinct = [
+        0,
+        -0,
+        NaN,
+        Infinity,
+        -Infinity,
+        null,
+        undefined,
+        "#undefined",
+        "#-0",
+        "#NaN",
+    ];
+    assert.equal(
+        new Set(distinct.map((value) => key([value]))).size,
+        distinct.length,
+    );
+    assert.notEqual(key(Array(1)), key([undefined]));
+    assert.equal(key(new Set([1])), undefined);
+});
+
+test("packaging needs the same projection, options, file bytes and intact outputs", () => {
+    const file = resolve(root, "data.bin");
+    writeFileSync(file, "A");
+    touchBack(file, 5);
+    const packaging = { projection: "first", files: [file] };
+    assert.ok(recordGeneration(scene, arguments_, Date.now(), { packaging }));
+    writeFileSync(source, "console.log(2);");
+    assert.equal(generationIsCurrent(scene, arguments_), false);
+    const current = () => currentPackaging(scene, arguments_, "first");
+    assert.deepEqual(current(), packaging);
+    assert.equal(currentPackaging(scene, arguments_, "second"), undefined);
+    assert.equal(
+        currentPackaging(scene, [...arguments_, "--other"], "first"),
+        undefined,
+    );
+    writeFileSync(file, "B");
+    touchBack(file, 5);
+    assert.equal(current(), undefined);
+    writeFileSync(file, "A");
+    assert.deepEqual(current(), packaging);
+    rmSync(resolve(scene.output, "upstream/src/engine.cpp"));
+    assert.equal(current(), undefined);
+});
+
+test("replacing a source with a directory invalidates generation", () => {
+    assert.ok(recordGeneration(scene, arguments_, Date.now()));
+    rmSync(source);
+    mkdirSync(source);
+    assert.equal(generationIsCurrent(scene, arguments_), false);
+    assert.equal(recordGeneration(scene, arguments_, Date.now()), false);
+});
+
+test("losing a generated file or a nested mirror member invalidates generation", () => {
+    const directory = resolve(root, "public");
+    mkdirSync(resolve(directory, "nested"), { recursive: true });
+    const asset = resolve(directory, "nested/file.json");
+    writeFileSync(asset, "{}");
+    const invocation = () => [
+        publicDirectoryMembership(directory),
+        ...arguments_,
+    ];
+    assert.ok(recordGeneration(scene, invocation(), Date.now()));
+    assert.ok(generationIsCurrent(scene, invocation()));
+    rmSync(asset);
+    assert.equal(generationIsCurrent(scene, invocation()), false);
+    writeFileSync(asset, "{}");
+    assert.ok(generationIsCurrent(scene, invocation()));
+    rmSync(resolve(scene.output, "main.cpp"));
+    assert.equal(generationIsCurrent(scene, invocation()), false);
 });
 
 test("the shader compiler's products and the stamp pair move without a miss", () => {
@@ -144,6 +249,14 @@ test("an input written while generation ran leaves no record", () => {
     assert.equal(recordGeneration(scene, arguments_, startedAt), false);
     assert.equal(generationIsCurrent(scene, arguments_), false);
 
+    touchBack(source, 60);
+    assert.equal(recordGeneration(scene, arguments_, startedAt), false);
+    assert.equal(generationIsCurrent(scene, arguments_), false);
+
+    rmSync(source);
+    assert.equal(recordGeneration(scene, arguments_, startedAt), false);
+    assert.equal(generationIsCurrent(scene, arguments_), false);
+
     // A manifest without an input list proves nothing either way.
     writeFileSync(resolve(scene.output, "manifest.json"), "{}");
     assert.equal(recordGeneration(scene, arguments_, Date.now()), false);
@@ -158,34 +271,60 @@ test("the output digest sees a touched file and ignores what it excludes", () =>
     assert.equal(generationOutputFingerprint(scene.output), touched);
 });
 
+test("shader-like assets and same-mtime replacements count as generation outputs", () => {
+    const assets = resolve(scene.output, "assets");
+    mkdirSync(assets);
+    const before = generationOutputFingerprint(scene.output);
+    const time = new Date(1_700_000_000_000);
+    for (const name of ["texture.spv", "shader-compiler.json", "data.bin"]) {
+        const path = resolve(assets, name);
+        writeFileSync(path, "aa");
+        utimesSync(path, time, time);
+        const first = generationOutputFingerprint(scene.output);
+        assert.notEqual(first, before, name);
+        const temporary = path + ".tmp";
+        writeFileSync(temporary, "bb");
+        utimesSync(temporary, time, time);
+        renameSync(temporary, path);
+        assert.notEqual(generationOutputFingerprint(scene.output), first, name);
+        rmSync(path);
+        assert.equal(generationOutputFingerprint(scene.output), before);
+    }
+});
+
+test("a cache hit repairs a valid JSON listing missing compiled inputs", () => {
+    refreshBuildStamp(scene.output);
+    assert.ok(recordGeneration(scene, arguments_, Date.now()));
+    const listing = resolve(scene.output, buildStampInputsPath);
+    writeFileSync(listing, JSON.stringify({ inputs: [] }));
+    assert.ok(generationIsCurrent(scene, arguments_));
+    assert.equal(refreshBuildStamp(scene.output), true);
+    assert.deepEqual(
+        JSON.parse(readFileSync(listing, "utf8")),
+        computeBuildStamp(scene.output),
+    );
+    assert.equal(refreshBuildStamp(scene.output), false);
+});
+
 test("post-compilation materialization refreshes the generated input digests", () => {
     refreshBuildStamp(scene.output);
     const path = resolve(scene.output, "upstream", "src", "shape_geometry.cpp");
     const sameTimestamp = new Date(1_000_000);
     writeFileSync(path, "const float shape[] = {1.0f};\n");
     utimesSync(path, sameTimestamp, sameTimestamp);
-    assert.equal(
-        refreshBuildStamp(scene.output, { generatedInputsChanged: true }),
-        true,
-    );
+    assert.equal(refreshBuildStamp(scene.output), true);
     const first = readFileSync(
         resolve(scene.output, buildStampHeaderPath),
         "utf8",
     );
     writeFileSync(path, "const float shape[] = {2.0f};\n");
     utimesSync(path, sameTimestamp, sameTimestamp);
-    assert.equal(
-        refreshBuildStamp(scene.output, { generatedInputsChanged: true }),
-        true,
-    );
+    assert.equal(refreshBuildStamp(scene.output), true);
     assert.notEqual(
         readFileSync(resolve(scene.output, buildStampHeaderPath), "utf8"),
         first,
     );
-    assert.equal(
-        refreshBuildStamp(scene.output, { generatedInputsChanged: true }),
-        false,
-    );
+    assert.equal(refreshBuildStamp(scene.output), false);
 });
 
 test("the record keeps what the generation cost, for the next stage's schedule", () => {
@@ -257,12 +396,43 @@ test("a --scene stamp invalidates when the scene's compile options change", () =
         ),
         false,
     );
+});
 
+test("the emitted compiler reaches generation but not the scene command", () => {
     const closure = compilerClosureFiles(compilerDistSource());
-    if (closure !== undefined) {
-        assert.ok(
-            closure.some((file) => file.endsWith("scene-registry.js")),
-            "compilerClosureFiles must include scene-registry.js so registry edits invalidate stamps",
-        );
-    }
+    assert.ok(closure, "the emitted compiler graph must resolve");
+    assert.ok(closure.some((file) => file.endsWith("cli-generate.js")));
+    assert.ok(
+        closure.some((file) => file.endsWith("scene-registry.js")),
+        "compilerClosureFiles must include scene-registry.js so registry edits invalidate stamps",
+    );
+    assert.ok(!closure.some((file) => file.endsWith("scene-command.js")));
+});
+
+test("the compiler fingerprint retraces changed edges but ignores unrelated tools", () => {
+    const dist = resolve(root, "dist");
+    mkdirSync(dist);
+    const write = (file: string, text: string) => {
+        const path = resolve(dist, file);
+        writeFileSync(path, text);
+        const fixed = new Date(1_700_000_000_000);
+        utimesSync(path, fixed, fixed);
+    };
+    write("bblitec.js", 'import "./cli.js";');
+    write("cli.js", 'import "./a.js";');
+    write("a.js", "export const x = 1;");
+    write("b.js", "export const x = 2;");
+    const fingerprint = () => compilerFingerprint(dist, root);
+    const original = fingerprint();
+    write("b.js", "export const x = 3;");
+    assert.equal(fingerprint(), original);
+    write("cli.js", 'import "./b.js";');
+    const changed = fingerprint();
+    assert.notEqual(changed, original);
+    write("b.js", "export const x = 4;");
+    assert.notEqual(fingerprint(), changed);
+    write("cli.js", 'import "./a.js";');
+    assert.equal(fingerprint(), original);
+    rmSync(resolve(dist, "a.js"));
+    assert.equal(fingerprint(), contentFingerprint([dist]));
 });

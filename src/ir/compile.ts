@@ -76,7 +76,9 @@ import {
     type IrRefusal,
     type RecordedRefusal,
 } from "./refusal.js";
+import { buildStorageFlow } from "./storage-flow.js";
 import { analyzeStorage } from "./storage.js";
+import { validatePickInputs } from "./pick-discard.js";
 import { registerSourceFiles } from "./shader-builders.js";
 import { hasWindowNavigationInIr } from "./engine-reach-ui.js";
 
@@ -259,6 +261,10 @@ function lowerIr(
             bakedReadbacks,
         ),
     );
+    const flow = buildStorageFlow(ir, checker);
+    refusalOrigin("engine", () =>
+        validatePickInputs(ir, reach.pickInputs, flow),
+    );
     return {
         ir,
         facts,
@@ -267,6 +273,7 @@ function lowerIr(
             checker,
             facts.engine || facts.realm,
             programBakesVideos(checker, program),
+            flow,
         ),
         parts: {
             features: reach.features,
@@ -489,7 +496,7 @@ function engineOriginated(
                 ? engine(() =>
                       emission.write(object, name, value, site, operator),
                   )
-                : written;
+                : { cpp: written };
         },
         vectorComponentRead: (object, vector, component) =>
             engine(() =>
@@ -669,13 +676,11 @@ function engineProgram(
                               }
                             : {}),
                     }),
-                    // A worker application's: its workers' entries, the
-                    // messaging and cloning of program values.
                     ...(lowered.workers
-                        ? [
-                              lowered.workers.declarations(),
-                              "#include <bblite/ir_worker.hpp>",
-                          ]
+                        ? [lowered.workers.declarations()]
+                        : []),
+                    ...(lowered.facts.messaging
+                        ? ["#include <bblite/ir_worker.hpp>"]
                         : []),
                     meshProfileFallbackCpp(includes),
                     // The IR's engine helpers (`ir_engine.hpp`), in every
@@ -723,7 +728,11 @@ function engineProgram(
                     return `void initialize([[maybe_unused]] bbl::pal::WorkerRealm& realm) {\n${entry}\n}\n`;
                 return lowered.facts.realm
                     ? windowApplicationMainCpp({
-                          body: realmBody(lowered.reach.hostUi, entry),
+                          body: realmBody(
+                              lowered.reach.hostUi,
+                              entry,
+                              lowered.facts.engineLocal !== undefined,
+                          ),
                           waitForCanvasReady: lowered.facts.canvasReadyGate,
                           windowOptions: engineOptionsCpp(
                               stringLiteral(window.title),
@@ -766,8 +775,14 @@ ${entry}
  * page's, and its primary canvas under each id the program looks it up
  * by), the document brought up to date, then the entry.
  */
-function realmBody(document: readonly string[], entry: string): string {
+function realmBody(
+    document: readonly string[],
+    entry: string,
+    hasEngine: boolean,
+): string {
     return [
+        // The renderer feature belongs to the whole binary, including worker modules.
+        ...(hasEngine ? ["        realm.loop().await_engine_clock();"] : []),
         "        static_cast<void>(bbl::ir::install_engine_object_reads(bbl::pal::window_document_engine()));",
         ...document.map((line) => `        ${line}`),
         ...(document.length > 0

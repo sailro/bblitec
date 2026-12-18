@@ -115,13 +115,13 @@ test("BD-1: historicalBuildCostMs reads build.ninja to filter stale .ninja_log o
         join(directory, ".ninja_log"),
         [
             "# ninja log v5",
-            "0\t900\t100\tactive.obj\ta1",
+            "0\t900\t100\tobjects/active.obj\ta1",
             "0\t4000\t200\torphan.obj\ta2",
         ].join("\n") + "\n",
     );
     writeFileSync(
         join(directory, "build.ninja"),
-        "build active.obj: CXX active.cpp\n",
+        "build objects\\active.obj: CXX active.cpp\n",
     );
     assert.equal(historicalBuildCostMs(directory, "Ninja"), 900);
 });
@@ -306,6 +306,8 @@ test("BD-3: compilerClosureFiles traces static, dynamic, require, and URL bridge
     write(
         "cli.js",
         `import { compile } from "./bblitec.js";
+const source = 'await import("./pinned-example.js")';
+const template = \`import { x } from "./other-example.js";\`;
 // import "./commented-out.js";
 /* import "./block-comment.js"; */
 export const run = compile;
@@ -345,6 +347,8 @@ export async function compile() {
         "dynamic-dep.js",
         "side-effect.js",
     ]);
+    write("dynamic-dep.js", 'requireModule("./missing.js");');
+    assert.equal(compilerClosureFiles(root), undefined);
 });
 
 // ---------------------------------------------------------------------------
@@ -976,13 +980,26 @@ test("BD-6 & BD-4: generatorWouldReconfigure detects missing ccache, missing cac
     utimesSync(cachedUnit, past, past);
     assert.equal(generatorWouldReconfigure(buildDir, genDir, root), false);
 
+    // A cached copy also has to move when a source is rewritten with an old mtime.
+    const configured = new Date(Date.now() - 10_000);
+    utimesSync(checkCache, configured, configured);
+    writeFileSync(genCpp, "int y;\n");
+    utimesSync(genCpp, past, past);
+    assert.equal(generatorWouldReconfigure(buildDir, genDir, root), true);
+    utimesSync(checkCache, future, future);
+    assert.equal(generatorWouldReconfigure(buildDir, genDir, root), false);
+
     // 4. Missing BBLITE_CCACHE binary triggers reconfigure (BD-6).
     rmSync(ccacheBin);
     assert.equal(generatorWouldReconfigure(buildDir, genDir, root), true);
 });
 
-test("BD-6: bblite_assets in native/CMakeLists.txt uses stamp-driven custom command", () => {
-    const cmake = readFileSync("native/CMakeLists.txt", "utf8");
+test("BD-6: bblite_assets uses a stamp-driven custom command", () => {
+    assert.match(
+        readFileSync("native/CMakeLists.txt", "utf8"),
+        /include\("\$\{BBLITE_NATIVE_ROOT\}\/asset-deployment\.cmake"\)/,
+    );
+    const cmake = readFileSync("native/asset-deployment.cmake", "utf8");
     assert.match(cmake, /bblite_assets_stamp/);
     assert.match(
         cmake,
@@ -1127,6 +1144,23 @@ test(
         mkdirSync(join(genDir, "sources/sub"), { recursive: true });
         const withHeader = join(genDir, "sources/sub/scene_part.cpp");
         const standalone = join(genDir, "sources/standalone.cpp");
+        const conditional = join(genDir, "sources/conditional.cpp");
+        const local = join(genDir, "sources/local.cpp");
+        const bomHeader = join(genDir, "sources/sub/bom.cpp");
+        const bomLocal = join(genDir, "sources/sub/bom-local.cpp");
+        writeFileSync(bomHeader, '\uFEFF#include "../application.hpp"\n');
+        writeFileSync(
+            bomLocal,
+            '\uFEFF#include "local.hpp"\n#include "../application.hpp"\n',
+        );
+        writeFileSync(
+            local,
+            '#include "application.hpp"\r\nint v = 1;\r\n  # include "local.hpp"\r\n',
+        );
+        writeFileSync(
+            conditional,
+            '#define LOCAL_OPTION 1\n#include "application.hpp"\n',
+        );
         writeFileSync(
             withHeader,
             '#include "../application.hpp"\nint part() { return 1; }\n',
@@ -1142,8 +1176,8 @@ test(
                 `set(BBLITE_NATIVE_ROOT "${cmakePath(resolve("native"))}")`,
                 `set(BBLITE_GENERATED_DIR "${cmakePath(genDir)}")`,
                 `include("${cmakePath(resolve("native/native-header-cache.cmake"))}")`,
-                `bblite_content_addressed_application_sources(ALL_OUT APP_OUT "${cmakePath(withHeader)}" "${cmakePath(standalone)}")`,
-                `file(WRITE "${cmakePath(outFile)}" "ALL=\${ALL_OUT}\\nAPP=\${APP_OUT}\\n")`,
+                `bblite_content_addressed_application_sources(ALL_OUT APP_OUT PREAMBLE "${cmakePath(withHeader)}" "${cmakePath(standalone)}" "${cmakePath(conditional)}" "${cmakePath(bomHeader)}" "${cmakePath(bomLocal)}" "${cmakePath(local)}")`,
+                `file(WRITE "${cmakePath(outFile)}" "ALL=\${ALL_OUT}\\nAPP=\${APP_OUT}\\nPREAMBLE=\${PREAMBLE}\\n")`,
             ].join("\n") + "\n",
         );
         runCmakeScript(script);
@@ -1158,10 +1192,22 @@ test(
         );
         const allOut = (lines.ALL ?? "").split(";").filter(Boolean);
         const appOut = (lines.APP ?? "").split(";").filter(Boolean);
-        assert.equal(allOut.length, 2);
-        assert.equal(appOut.length, 1);
+        assert.equal(allOut.length, 6);
+        assert.equal(appOut.length, 5);
+        assert.equal(allOut.at(-2), cmakePath(bomLocal));
+        assert.equal(appOut.at(-2), cmakePath(bomLocal));
+        assert.equal(allOut.at(-1), cmakePath(local));
+        assert.equal(appOut.at(-1), cmakePath(local));
+        assert.deepEqual(lines.PREAMBLE?.split(";"), [appOut[0], appOut[2]]);
+        assert.equal(
+            readFileSync(appOut[2]!, "utf8").replaceAll("\r\n", "\n"),
+            '\uFEFF#include "application.hpp"\n',
+        );
         const normalizedCopy = readFileSync(appOut[0]!, "utf8");
-        assert.match(normalizedCopy, /#include "application\.hpp"/);
+        assert.equal(
+            normalizedCopy.replaceAll("\r\n", "\n"),
+            '#include "application.hpp"\nint part() { return 1; }\n',
+        );
         assert.doesNotMatch(normalizedCopy, /\.\.\/application\.hpp/);
     },
 );

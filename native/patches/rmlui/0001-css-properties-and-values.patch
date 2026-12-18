@@ -1,7 +1,7 @@
-CSS property definitions, identifiers, units, value parsers and computed-value
-storage: grid, table, containment, aspect-ratio, clip-path, border-style,
+CSS property definitions, mix-blend-mode keywords, identifiers, units, value parsers and computed-value
+storage: intrinsic width keywords, grid, table, columns, containment, aspect-ratio, clip-path, border-style,
 border-image longhands, visibility, object-fit, overflow-wrap, flex order,
-legacy line-clamp, CSS zoom, sized/repeating decorators, CSS-wide keywords
+legacy line-clamp, percentage line heights, CSS zoom, sized/repeating decorators, CSS-wide keywords
 (inherit, initial, unset, revert), percentage math (calc/min/max/clamp),
 time/duration/delay longhands, strict colour function parsing, quoted CSS
 lists, var() substitution filtering, border-width snapping, and locale-
@@ -20,7 +20,7 @@ index 23724bc..b1b18b3 100644
 +    find_package(boost_charconv CONFIG REQUIRED)
 +endif()
 diff --git a/Include/RmlUi/Core/ComputedValues.h b/Include/RmlUi/Core/ComputedValues.h
-index 45a4826..07f5101 100644
+index 45a4826..812c4cf 100644
 --- a/Include/RmlUi/Core/ComputedValues.h
 +++ b/Include/RmlUi/Core/ComputedValues.h
 @@ -5,6 +5,7 @@
@@ -41,6 +41,15 @@ index 45a4826..07f5101 100644
  
  			width_type(LengthPercentageAuto::Auto), height_type(LengthPercentageAuto::Auto),
  
+@@ -32,7 +34,7 @@ namespace Style {
+ 			padding_left_type(LengthPercentage::Length),
+ 
+ 			top_type(LengthPercentageAuto::Auto), right_type(LengthPercentageAuto::Auto), bottom_type(LengthPercentageAuto::Auto),
+-			left_type(LengthPercentageAuto::Auto), z_index_type(NumberAuto::Auto)
++			left_type(LengthPercentageAuto::Auto), z_index_type(NumberAuto::Auto), width_keyword(WidthKeyword::Auto)
+ 		{}
+ 
+ 		Display display : 4;
 @@ -46,6 +48,7 @@ namespace Style {
  
  		bool has_decorator : 1;
@@ -49,7 +58,15 @@ index 45a4826..07f5101 100644
  
  		LengthPercentageAuto::Type width_type : 2, height_type : 2;
  
-@@ -98,6 +101,8 @@ namespace Style {
+@@ -54,6 +57,7 @@ namespace Style {
+ 		LengthPercentageAuto::Type top_type : 2, right_type : 2, bottom_type : 2, left_type : 2;
+ 
+ 		NumberAuto::Type z_index_type : 1;
++		WidthKeyword width_keyword : 2;
+ 
+ 		float width_value = 0;
+ 		float height_value = 0;
+@@ -98,6 +102,8 @@ namespace Style {
  		float font_size = 12.f;
  
  		float opacity = 1;
@@ -58,7 +75,7 @@ index 45a4826..07f5101 100644
  		Colourb color = Colourb(255, 255, 255);
  
  		FontWeight font_weight : 10;
-@@ -117,7 +122,7 @@ namespace Style {
+@@ -117,7 +123,7 @@ namespace Style {
  
  		Direction direction : 2;
  
@@ -67,7 +84,7 @@ index 45a4826..07f5101 100644
  		float line_height = 12.f * 1.2f;
  		float line_height_inherit = 1.2f;
  
-@@ -135,7 +140,7 @@ namespace Style {
+@@ -135,7 +141,7 @@ namespace Style {
  
  			flex_basis_type(LengthPercentageAuto::Auto), row_gap_type(LengthPercentage::Length), column_gap_type(LengthPercentage::Length),
  
@@ -76,7 +93,7 @@ index 45a4826..07f5101 100644
  
  			has_mask_image(false), has_filter(false), has_backdrop_filter(false), has_box_shadow(false), text_overflow(TextOverflow::Clip)
  		{}
-@@ -153,7 +158,7 @@ namespace Style {
+@@ -153,7 +159,7 @@ namespace Style {
  		VerticalAlign::Type vertical_align_type : 4;
  		Drag drag : 3;
  		TabIndex tab_index : 1;
@@ -85,7 +102,7 @@ index 45a4826..07f5101 100644
  
  		bool has_mask_image : 1;
  		bool has_filter : 1;
-@@ -179,9 +184,14 @@ namespace Style {
+@@ -179,9 +185,14 @@ namespace Style {
  		float flex_basis = 0;
  		float row_gap = 0, column_gap = 0;
  
@@ -101,7 +118,7 @@ index 45a4826..07f5101 100644
  	};
  
  	class ComputedValues : NonCopyMoveable {
-@@ -191,20 +201,20 @@ namespace Style {
+@@ -191,20 +202,22 @@ namespace Style {
  		// clang-format off
  
  		// -- Common --
@@ -119,6 +136,8 @@ index 45a4826..07f5101 100644
 -		LengthPercentageAuto right()               const { return LengthPercentageAuto(common.right_type, common.right_value); }
 -		LengthPercentageAuto bottom()              const { return LengthPercentageAuto(common.bottom_type, common.bottom_value); }
 -		LengthPercentageAuto left()                const { return LengthPercentageAuto(common.left_type, common.left_value); }
++		WidthKeyword width_keyword()       const { return common.width_keyword; }
++		bool width_auto()                   const { return common.width_type == Width::Auto && common.width_keyword == WidthKeyword::Auto; }
 +		LengthPercentageAuto width()               const { return WithCalc(PropertyId::Width, LengthPercentageAuto(common.width_type, common.width_value)); }
 +		LengthPercentageAuto height()              const { return WithCalc(PropertyId::Height, LengthPercentageAuto(common.height_type, common.height_value)); }
 +		LengthPercentageAuto margin_top()          const { return WithCalc(PropertyId::MarginTop, LengthPercentageAuto(common.margin_top_type, common.margin_top_value)); }
@@ -136,7 +155,7 @@ index 45a4826..07f5101 100644
  		NumberAuto           z_index()             const { return NumberAuto(common.z_index_type, common.z_index_value); }
  		float                border_top_width()    const { return (float)common.border_top_width; }
  		float                border_right_width()  const { return (float)common.border_right_width; }
-@@ -223,6 +233,10 @@ namespace Style {
+@@ -223,6 +236,10 @@ namespace Style {
  		Colourb              border_right_color()  const { return common.border_right_color; }
  		Colourb              border_bottom_color() const { return common.border_bottom_color; }
  		Colourb              border_left_color()   const { return common.border_left_color; }
@@ -147,7 +166,7 @@ index 45a4826..07f5101 100644
  		bool                 has_decorator()       const { return common.has_decorator; }
  
  		// -- Inherited --
-@@ -243,16 +257,18 @@ namespace Style {
+@@ -243,16 +260,18 @@ namespace Style {
  		WhiteSpace     white_space()      const { return inherited.white_space; }
  		WordBreak      word_break()       const { return inherited.word_break; }
  		Colourb        color()            const { return inherited.color; }
@@ -170,10 +189,11 @@ index 45a4826..07f5101 100644
  		VerticalAlign     vertical_align()             const { return VerticalAlign(rare.vertical_align_type, rare.vertical_align_length); }
  		const             AnimationList* animation()   const;
  		const             TransitionList* transition() const;
-@@ -266,30 +282,40 @@ namespace Style {
+@@ -266,30 +285,41 @@ namespace Style {
  		bool              has_local_transform()        const { return rare.has_local_transform; }
  		bool              has_local_perspective()      const { return rare.has_local_perspective; }
  		AlignContent      align_content()              const { return GetLocalPropertyKeyword(PropertyId::AlignContent, AlignContent::Stretch); }
++		MixBlendMode      mix_blend_mode()             const { return GetLocalPropertyKeyword(PropertyId::MixBlendMode, MixBlendMode::Normal); }
 +		Isolation         isolation()                  const { return GetLocalPropertyKeyword(PropertyId::Isolation, Isolation::Auto); }
 +	Contain           contain()                    const { return GetLocalPropertyKeyword(PropertyId::Contain, Contain::None); }
 +		AlignItems        justify_items()              const { return GetLocalPropertyKeyword(PropertyId::JustifyItems, AlignItems::Stretch); }
@@ -222,7 +242,7 @@ index 45a4826..07f5101 100644
  		bool              has_mask_image()             const { return rare.has_mask_image; }
  		bool              has_filter()                 const { return rare.has_filter; }
  		bool              has_backdrop_filter()        const { return rare.has_backdrop_filter; }
-@@ -297,20 +323,20 @@ namespace Style {
+@@ -297,20 +327,21 @@ namespace Style {
  
  		// -- Assignment --
  		// Common
@@ -240,6 +260,7 @@ index 45a4826..07f5101 100644
 -		void right              (LengthPercentageAuto value) { common.right_type          = value.type; common.right_value          = value.value; }
 -		void bottom             (LengthPercentageAuto value) { common.bottom_type         = value.type; common.bottom_value         = value.value; }
 -		void left               (LengthPercentageAuto value) { common.left_type           = value.type; common.left_value           = value.value; }
++		void width_keyword      (WidthKeyword value)         { common.width_keyword       = value; }
 +		void width              (LengthPercentageAuto value) { common.width_type          = value.type; common.width_value          = value.value; SetCalc(PropertyId::Width, value); }
 +		void height             (LengthPercentageAuto value) { common.height_type         = value.type; common.height_value         = value.value; SetCalc(PropertyId::Height, value); }
 +		void margin_top         (LengthPercentageAuto value) { common.margin_top_type     = value.type; common.margin_top_value     = value.value; SetCalc(PropertyId::MarginTop, value); }
@@ -257,7 +278,7 @@ index 45a4826..07f5101 100644
  		void z_index            (NumberAuto value)           { common.z_index_type        = value.type; common.z_index_value        = value.value; }
  		void border_top_width   (int16_t value)              { common.border_top_width    = value; }
  		void border_right_width (int16_t value)              { common.border_right_width  = value; }
-@@ -329,6 +355,10 @@ namespace Style {
+@@ -329,6 +360,10 @@ namespace Style {
  		void border_right_color (Colourb value)              { common.border_right_color  = value; }
  		void border_bottom_color(Colourb value)              { common.border_bottom_color = value; }
  		void border_left_color  (Colourb value)              { common.border_left_color   = value; }
@@ -268,7 +289,7 @@ index 45a4826..07f5101 100644
  		void has_decorator      (bool value)                 { common.has_decorator       = value; }
  		// Inherited
  		void font_face_handle  (FontFaceHandle value) { inherited.font_face_handle   = value; }
-@@ -347,37 +377,40 @@ namespace Style {
+@@ -347,37 +382,40 @@ namespace Style {
  		void word_break        (WordBreak value)      { inherited.word_break         = value; }
  		void color             (Colourb value)        { inherited.color              = value; }
  		void opacity           (float value)          { inherited.opacity            = value; }
@@ -321,7 +342,7 @@ index 45a4826..07f5101 100644
  		void has_mask_image            (bool value)              { rare.has_mask_image             = value; }
  		void has_filter                (bool value)              { rare.has_filter                 = value; }
  		void has_backdrop_filter       (bool value)              { rare.has_backdrop_filter        = value; }
-@@ -394,6 +427,33 @@ namespace Style {
+@@ -394,6 +432,33 @@ namespace Style {
  		void CopyInherited(const ComputedValues& parent) { inherited = parent.inherited; }
  
  	private:
@@ -356,7 +377,7 @@ index 45a4826..07f5101 100644
  		inline T GetLocalPropertyKeyword(PropertyId id, T default_value) const
  		{
 diff --git a/Include/RmlUi/Core/ID.h b/Include/RmlUi/Core/ID.h
-index d28c326..79e0587 100644
+index d28c326..0a29ed0 100644
 --- a/Include/RmlUi/Core/ID.h
 +++ b/Include/RmlUi/Core/ID.h
 @@ -16,6 +16,7 @@ enum class ShorthandId : uint8_t {
@@ -375,7 +396,7 @@ index d28c326..79e0587 100644
  	Background,
  	Font,
  	Gap,
-@@ -32,6 +34,10 @@ enum class ShorthandId : uint8_t {
+@@ -32,6 +34,11 @@ enum class ShorthandId : uint8_t {
  	Flex,
  	FlexFlow,
  	Nav,
@@ -383,10 +404,11 @@ index d28c326..79e0587 100644
 +	GridArea,
 +	BorderImage,
 +	BorderSpacing,
++	ColumnRule,
  
  	NumDefinedIds,
  	FirstCustomId = NumDefinedIds,
-@@ -64,6 +70,10 @@ enum class PropertyId : uint8_t {
+@@ -64,6 +71,10 @@ enum class PropertyId : uint8_t {
  	BorderRightColor,
  	BorderBottomColor,
  	BorderLeftColor,
@@ -397,7 +419,7 @@ index d28c326..79e0587 100644
  	BorderTopLeftRadius,
  	BorderTopRightRadius,
  	BorderBottomRightRadius,
-@@ -95,6 +105,7 @@ enum class PropertyId : uint8_t {
+@@ -95,6 +106,7 @@ enum class PropertyId : uint8_t {
  	Color,
  	CaretColor,
  	ImageColor,
@@ -405,7 +427,7 @@ index d28c326..79e0587 100644
  	FontFamily,
  	FontStyle,
  	FontWeight,
-@@ -106,13 +117,16 @@ enum class PropertyId : uint8_t {
+@@ -106,13 +118,16 @@ enum class PropertyId : uint8_t {
  	TextTransform,
  	WhiteSpace,
  	WordBreak,
@@ -423,7 +445,7 @@ index d28c326..79e0587 100644
  
  	Perspective,
  	PerspectiveOriginX,
-@@ -124,6 +138,10 @@ enum class PropertyId : uint8_t {
+@@ -124,6 +139,10 @@ enum class PropertyId : uint8_t {
  
  	Transition,
  	Animation,
@@ -434,7 +456,7 @@ index d28c326..79e0587 100644
  
  	Opacity,
  	PointerEvents,
-@@ -156,12 +174,41 @@ enum class PropertyId : uint8_t {
+@@ -156,12 +175,47 @@ enum class PropertyId : uint8_t {
  
  	RmlUi_Language,
  	RmlUi_Direction,
@@ -456,6 +478,7 @@ index d28c326..79e0587 100644
 +	AspectRatio,
 +	ClipPath,
 +	Isolation,
++	MixBlendMode,
 +	ContainerType,
 +	JustifyItems,
 +	JustifySelf,
@@ -466,6 +489,11 @@ index d28c326..79e0587 100644
 +	BorderSpacingX,
 +	BorderSpacingY,
 +	TableLayout,
++	Columns,
++	BreakInside,
++	ColumnRuleWidth,
++	ColumnRuleStyle,
++	ColumnRuleColor,
 +	Contain,
  
  	NumDefinedIds,
@@ -518,10 +546,10 @@ index 1f912ba..f6e335b 100644
  	bool forces_layout;
  
 diff --git a/Include/RmlUi/Core/PropertySpecification.h b/Include/RmlUi/Core/PropertySpecification.h
-index f15d2f8..c16366c 100644
+index f15d2f8..dd9b164 100644
 --- a/Include/RmlUi/Core/PropertySpecification.h
 +++ b/Include/RmlUi/Core/PropertySpecification.h
-@@ -27,7 +27,13 @@ enum class ShorthandType {
+@@ -27,7 +27,15 @@ enum class ShorthandType {
  	// Comma-separated list of properties or shorthands, the number of declared values must match the specified.
  	RecursiveCommaSeparated,
  	// The 'flex' shorthand has some special behavior but otherwise acts like 'FallThrough'.
@@ -529,6 +557,8 @@ index f15d2f8..c16366c 100644
 +	Flex,
 +	// Unordered longhands, resetting omitted components to their defaults.
 +	Unordered,
++	// Font style and weight, size, optional line height and family list.
++	Font,
 +	// 'grid-area': up to four slash-separated grid lines onto the row and column placements.
 +	GridArea,
 +	// 'border-image': source and slices / widths / outsets and repeat onto its longhands, omitted ones initial.
@@ -536,7 +566,7 @@ index f15d2f8..c16366c 100644
  };
  
  /**
-@@ -91,6 +97,18 @@ public:
+@@ -91,6 +99,18 @@ public:
  	/// Returns the properties of dictionary converted to a string.
  	String PropertiesToString(const PropertyDictionary& dictionary, bool include_name, char delimiter) const;
  
@@ -555,7 +585,7 @@ index f15d2f8..c16366c 100644
  private:
  	using Properties = Vector<UniquePtr<PropertyDefinition>>;
  	using Shorthands = Vector<UniquePtr<ShorthandDefinition>>;
-@@ -105,6 +123,9 @@ private:
+@@ -105,8 +125,11 @@ private:
  	PropertyIdSet property_ids_inherited;
  	PropertyIdSet property_ids_forcing_layout;
  
@@ -563,8 +593,11 @@ index f15d2f8..c16366c 100644
 +	void SetResetLonghands(ShorthandId id, Vector<PropertyId> longhands);
 +
  	enum class ParsePropertyResult { Success, ContainsVariable, Error };
- 	enum class SplitOption { None, Whitespace, Comma };
+-	enum class SplitOption { None, Whitespace, Comma };
++	enum class SplitOption { None, Whitespace, Comma, Font };
  	ParsePropertyResult ParsePropertyValues(StringList& values_list, const String& values, SplitOption split_option) const;
+ 
+ 	friend class Rml::StyleSheetSpecification;
 diff --git a/Include/RmlUi/Core/StyleSheetSpecification.h b/Include/RmlUi/Core/StyleSheetSpecification.h
 index ee72ac9..1bb0cd4 100644
 --- a/Include/RmlUi/Core/StyleSheetSpecification.h
@@ -592,7 +625,7 @@ index ee72ac9..1bb0cd4 100644
  	static ShorthandId GetShorthandId(const String& shorthand_name);
  	static const String& GetPropertyName(PropertyId id);
 diff --git a/Include/RmlUi/Core/StyleTypes.h b/Include/RmlUi/Core/StyleTypes.h
-index fca4660..1fe15ea 100644
+index fca4660..7a645e5 100644
 --- a/Include/RmlUi/Core/StyleTypes.h
 +++ b/Include/RmlUi/Core/StyleTypes.h
 @@ -1,21 +1,60 @@
@@ -656,7 +689,7 @@ index fca4660..1fe15ea 100644
  	};
  
  	struct NumberAuto {
-@@ -42,9 +81,19 @@ namespace Style {
+@@ -42,9 +81,20 @@ namespace Style {
  		TableRowGroup,
  		TableColumn,
  		TableColumnGroup,
@@ -672,12 +705,13 @@ index fca4660..1fe15ea 100644
 +	enum class BoxOrient : uint8_t { Horizontal, Vertical, InlineAxis, BlockAxis };
  	enum class Position : uint8_t { Static, Relative, Absolute, Fixed };
 +	enum class Isolation : uint8_t { Auto, Isolate };
++	enum class MixBlendMode : uint8_t { Normal, Multiply, Difference };
 +// CSS containment the box applies: layout and paint containment, without the 'style' and 'size' kinds.
 +enum class Contain : uint8_t { None, Layout, Paint, LayoutPaint };
  
  	using Top = LengthPercentageAuto;
  	using Right = LengthPercentageAuto;
-@@ -56,6 +105,9 @@ namespace Style {
+@@ -56,8 +106,12 @@ namespace Style {
  
  	enum class BoxSizing : uint8_t { ContentBox, BorderBox };
  
@@ -686,8 +720,11 @@ index fca4660..1fe15ea 100644
 +
  	using ZIndex = NumberAuto;
  
++	enum class WidthKeyword : uint8_t { Auto, MaxContent, FitContent };
  	using Width = LengthPercentageAuto;
-@@ -68,7 +120,7 @@ namespace Style {
+ 	using MinWidth = LengthPercentage;
+ 	using MaxWidth = LengthPercentage; // 'none' keyword converted to FLT_MAX length.
+@@ -68,7 +122,7 @@ namespace Style {
  
  	struct LineHeight {
  		float value = 12.f * 1.2f; // The computed value (length)
@@ -696,7 +733,7 @@ index fca4660..1fe15ea 100644
  		float inherit_value = 1.2f;
  		LineHeight() {}
  		LineHeight(float value, InheritType inherit_type, float inherit_value) :
-@@ -115,7 +167,7 @@ namespace Style {
+@@ -115,7 +169,7 @@ namespace Style {
  	enum class Drag : uint8_t { None, Drag, DragDrop, Block, Clone };
  	enum class TabIndex : uint8_t { None, Auto };
  	enum class Focus : uint8_t { None, Auto };
@@ -705,7 +742,7 @@ index fca4660..1fe15ea 100644
  	enum class PointerEvents : uint8_t { None, Auto };
  
  	using PerspectiveOrigin = LengthPercentage;
-@@ -124,13 +176,13 @@ namespace Style {
+@@ -124,13 +178,13 @@ namespace Style {
  	enum class OriginX : uint8_t { Left, Center, Right };
  	enum class OriginY : uint8_t { Top, Center, Bottom };
  
@@ -743,7 +780,7 @@ index 715d976..92cfd94 100644
  	LENGTH_PERCENT = LENGTH | PERCENT,
  	NUMBER_PERCENT = NUMBER | PERCENT,
 diff --git a/Source/Core/ComputeProperty.cpp b/Source/Core/ComputeProperty.cpp
-index 2dff457..ff09b8e 100644
+index 2dff457..90763ba 100644
 --- a/Source/Core/ComputeProperty.cpp
 +++ b/Source/Core/ComputeProperty.cpp
 @@ -3,6 +3,7 @@
@@ -790,17 +827,39 @@ index 2dff457..ff09b8e 100644
  	return ComputeLength(value, 0.f, 0.f, dp_ratio, vp_dimensions);
  }
  
-@@ -135,6 +138,9 @@ Style::Clip ComputeClip(const Property* property)
+@@ -135,23 +138,18 @@ Style::Clip ComputeClip(const Property* property)
  
  Style::LineHeight ComputeLineHeight(const Property* property, float font_size, float document_font_size, float dp_ratio, Vector2f vp_dimensions)
  {
+-	if (Any(property->unit & Unit::LENGTH))
+-	{
+-		float value = ComputeLength(property->GetNumericValue(), font_size, document_font_size, dp_ratio, vp_dimensions);
+-		return Style::LineHeight(value, Style::LineHeight::Length, value);
+-	}
+-
+-	float scale_factor = 1.0f;
 +	if (property->unit == Unit::KEYWORD)
 +		return Style::LineHeight(0.f, Style::LineHeight::Normal, 0.f);
-+
- 	if (Any(property->unit & Unit::LENGTH))
+ 
+-	switch (property->unit)
++	if (property->unit == Unit::NUMBER)
  	{
- 		float value = ComputeLength(property->GetNumericValue(), font_size, document_font_size, dp_ratio, vp_dimensions);
-@@ -171,10 +177,32 @@ Style::VerticalAlign ComputeVerticalAlign(const Property* property, float line_h
+-	case Unit::NUMBER: scale_factor = property->value.Get<float>(); break;
+-	case Unit::PERCENT: scale_factor = property->value.Get<float>() * 0.01f; break;
+-	default: RMLUI_ERRORMSG("Invalid unit for line-height");
++		const float factor = property->Get<float>();
++		return Style::LineHeight(font_size * factor, Style::LineHeight::Number, factor);
+ 	}
+ 
+-	float value = font_size * scale_factor;
+-	return Style::LineHeight(value, Style::LineHeight::Number, scale_factor);
++	const auto length = ComputeLengthPercentage(property, font_size, document_font_size, dp_ratio, vp_dimensions);
++	const float value = ResolveValue(length, font_size);
++	return Style::LineHeight(value, Style::LineHeight::Length, value);
+ }
+ 
+ Style::VerticalAlign ComputeVerticalAlign(const Property* property, float line_height, float font_size, float document_font_size, float dp_ratio,
+@@ -171,10 +169,32 @@ Style::VerticalAlign ComputeVerticalAlign(const Property* property, float line_h
  	return Style::VerticalAlign((Style::VerticalAlign::Type)property->Get<int>());
  }
  
@@ -833,7 +892,7 @@ index 2dff457..ff09b8e 100644
  	if (property->unit == Unit::PERCENT)
  		return LengthPercentage(LengthPercentage::Percentage, property->Get<float>());
  
-@@ -186,6 +214,12 @@ Style::LengthPercentageAuto ComputeLengthPercentageAuto(const Property* property
+@@ -186,6 +206,12 @@ Style::LengthPercentageAuto ComputeLengthPercentageAuto(const Property* property
  	Vector2f vp_dimensions)
  {
  	using namespace Style;
@@ -846,7 +905,7 @@ index 2dff457..ff09b8e 100644
  	if (property->unit == Unit::PERCENT)
  		return LengthPercentageAuto(LengthPercentageAuto::Percentage, property->Get<float>());
  	else if (property->unit == Unit::KEYWORD)
-@@ -223,6 +257,8 @@ Style::LengthPercentage ComputeOrigin(const Property* property, float font_size,
+@@ -223,6 +249,8 @@ Style::LengthPercentage ComputeOrigin(const Property* property, float font_size,
  Style::LengthPercentage ComputeMaxSize(const Property* property, float font_size, float document_font_size, float dp_ratio, Vector2f vp_dimensions)
  {
  	using namespace Style;
@@ -855,7 +914,7 @@ index 2dff457..ff09b8e 100644
  	if (Any(property->unit & Unit::KEYWORD))
  		return LengthPercentage(LengthPercentage::Length, FLT_MAX);
  	else if (Any(property->unit & Unit::PERCENT))
-@@ -240,7 +276,8 @@ uint16_t ComputeBorderWidth(float computed_length)
+@@ -240,7 +268,8 @@ uint16_t ComputeBorderWidth(float computed_length)
  	if (computed_length <= 1.f)
  		return 1;
  
@@ -1499,7 +1558,7 @@ index f336854..f540e0f 100644
  
  } // namespace Rml
 diff --git a/Source/Core/PropertySpecification.cpp b/Source/Core/PropertySpecification.cpp
-index c0f8bbe..d12faf4 100644
+index c0f8bbe..beecefc 100644
 --- a/Source/Core/PropertySpecification.cpp
 +++ b/Source/Core/PropertySpecification.cpp
 @@ -5,8 +5,10 @@
@@ -1648,10 +1707,11 @@ index c0f8bbe..d12faf4 100644
  	Property new_property;
  	if (!property_definition->ParseValue(new_property, property_values[0]))
  		return false;
-@@ -287,6 +376,24 @@ bool PropertySpecification::ParseShorthandDeclaration(PropertyDictionary& dictio
+@@ -287,7 +376,25 @@ bool PropertySpecification::ParseShorthandDeclaration(PropertyDictionary& dictio
  	if (!shorthand_definition)
  		return false;
  
+-	const SplitOption split_option =
 +	// A CSS-wide keyword on a shorthand is the value of every one of its longhands.
 +	if (const CssWideKeyword keyword = ParseCssWideKeyword(property_value); keyword != CssWideKeyword::None)
 +	{
@@ -1670,13 +1730,66 @@ index c0f8bbe..d12faf4 100644
 +		return true;
 +	}
 +
- 	const SplitOption split_option =
++	const SplitOption split_option = shorthand_definition->type == ShorthandType::Font ? SplitOption::Font :
  		(shorthand_definition->type == ShorthandType::RecursiveCommaSeparated ? SplitOption::Comma : SplitOption::Whitespace);
  
-@@ -307,19 +414,127 @@ bool PropertySpecification::ParseShorthandDeclaration(PropertyDictionary& dictio
+ 	StringList property_values;
+@@ -307,19 +414,179 @@ bool PropertySpecification::ParseShorthandDeclaration(PropertyDictionary& dictio
  	}
  	RMLUI_ASSERT(!property_values.empty());
  
++	if (shorthand_definition->type == ShorthandType::Font)
++	{
++		// CSS Fonts: optional style and weight, then size[/line-height] and a family list.
++		// Parse all components before changing the cascade. Omitted longhands reset.
++		Property style, weight, size, line, family;
++		size_t i = 0;
++		for (; i < property_values.size(); ++i)
++		{
++			const String& token = property_values[i];
++			if (GetProperty(PropertyId::FontSize)->ParseValue(size, token))
++				break;
++			if (i >= 2)
++				return false;
++			if (StringUtilities::ToLower(token) == "normal")
++				continue;
++			if (style.unit == Unit::UNKNOWN && GetProperty(PropertyId::FontStyle)->ParseValue(style, token))
++				continue;
++			if (weight.unit == Unit::UNKNOWN && GetProperty(PropertyId::FontWeight)->ParseValue(weight, token))
++				continue;
++			return false;
++		}
++		if (i + 1 >= property_values.size())
++			return false;
++		if (property_values[++i] == "/")
++		{
++			if (++i >= property_values.size() || !GetProperty(PropertyId::LineHeight)->ParseValue(line, property_values[i]))
++				return false;
++			++i;
++		}
++		String names;
++		for (; i < property_values.size(); ++i)
++		{
++			if (property_values[i] == "/")
++				return false;
++			if (!names.empty())
++				names += ' ';
++			names += property_values[i];
++		}
++		if (names.empty() || !GetProperty(PropertyId::FontFamily)->ParseValue(family, names))
++			return false;
++		const auto set = [&](PropertyId id, const Property& property) {
++			dictionary.SetProperty(id, property.unit == Unit::UNKNOWN ? *GetProperty(id)->GetInitialValue() : property);
++		};
++		set(PropertyId::FontStyle, style);
++		set(PropertyId::FontWeight, weight);
++		set(PropertyId::FontSize, size);
++		set(PropertyId::LineHeight, line);
++		set(PropertyId::FontFamily, family);
++		set(PropertyId::FontKerning, Property{});
++		return true;
++	}
++
 +	if (shorthand_definition->type == ShorthandType::GridArea)
 +	{
 +		// CSS Grid 8.4: row-start / column-start / row-end / column-end. An omitted
@@ -1804,7 +1917,17 @@ index c0f8bbe..d12faf4 100644
  			Property new_property;
  			bool result = true;
  			for (int i = 0; i < 3; i++)
-@@ -549,7 +764,7 @@ PropertySpecification::ParsePropertyResult PropertySpecification::ParsePropertyV
+@@ -517,7 +784,8 @@ PropertySpecification::ParsePropertyResult PropertySpecification::ParsePropertyV
+ 
+ 	const bool split_values = (split_option != SplitOption::None);
+ 	const bool split_by_comma = (split_option == SplitOption::Comma);
+-	const bool split_by_whitespace = (split_option == SplitOption::Whitespace);
++	const bool font = split_option == SplitOption::Font;
++	const bool split_by_whitespace = (split_option == SplitOption::Whitespace || font);
+ 
+ 	String value;
+ 
+@@ -549,7 +817,7 @@ PropertySpecification::ParsePropertyResult PropertySpecification::ParsePropertyV
  
  	enum ParseState { VALUE, VALUE_PARENTHESIS, VALUE_QUOTE, VALUE_QUOTE_ESCAPE_NEXT };
  	ParseState state = VALUE;
@@ -1813,7 +1936,30 @@ index c0f8bbe..d12faf4 100644
  	char open_quote_character = 0;
  	size_t character_index = 0;
  
-@@ -587,11 +802,11 @@ PropertySpecification::ParsePropertyResult PropertySpecification::ParsePropertyV
+@@ -570,6 +838,11 @@ PropertySpecification::ParsePropertyResult PropertySpecification::ParsePropertyV
+ 					value.clear();
+ 				}
+ 			}
++			else if (font && character == '/')
++			{
++				SubmitValue();
++				values_list.emplace_back("/");
++			}
+ 			else if ((split_by_comma && character == ',') || (split_by_whitespace && StringUtilities::IsWhitespace(character)))
+ 			{
+ 				SubmitValue();
+@@ -578,7 +851,9 @@ PropertySpecification::ParsePropertyResult PropertySpecification::ParsePropertyV
+ 			{
+ 				state = VALUE_QUOTE;
+ 				open_quote_character = character;
+-				if (split_by_whitespace)
++				if (font)
++					value += character;
++				else if (split_by_whitespace)
+ 					SubmitValue();
+ 				else if (split_by_comma)
+ 					value += character;
+@@ -587,11 +862,11 @@ PropertySpecification::ParsePropertyResult PropertySpecification::ParsePropertyV
  				else
  					return Error();
  			}
@@ -1828,7 +1974,7 @@ index c0f8bbe..d12faf4 100644
  				value += character;
  				state = VALUE_PARENTHESIS;
  			}
-@@ -603,16 +818,16 @@ PropertySpecification::ParsePropertyResult PropertySpecification::ParsePropertyV
+@@ -603,16 +878,16 @@ PropertySpecification::ParsePropertyResult PropertySpecification::ParsePropertyV
  		break;
  		case VALUE_PARENTHESIS:
  		{
@@ -1851,7 +1997,7 @@ index c0f8bbe..d12faf4 100644
  					state = VALUE;
  			}
  			else if (character == '"' || character == '\'')
-@@ -628,7 +843,7 @@ PropertySpecification::ParsePropertyResult PropertySpecification::ParsePropertyV
+@@ -628,10 +903,10 @@ PropertySpecification::ParsePropertyResult PropertySpecification::ParsePropertyV
  		{
  			if (character == open_quote_character)
  			{
@@ -1859,7 +2005,20 @@ index c0f8bbe..d12faf4 100644
 +				if (closing_brackets.empty())
  				{
  					state = VALUE;
- 					if (split_by_comma)
+-					if (split_by_comma)
++					if (split_by_comma || font)
+ 						value += character;
+ 					else
+ 						SubmitExactValue();
+@@ -654,7 +929,7 @@ PropertySpecification::ParsePropertyResult PropertySpecification::ParsePropertyV
+ 		break;
+ 		case VALUE_QUOTE_ESCAPE_NEXT:
+ 		{
+-			if (character == '"' || character == '\'' || character == '\\')
++			if (!font && (character == '"' || character == '\'' || character == '\\'))
+ 			{
+ 				value += character;
+ 			}
 diff --git a/Source/Core/StringUtilities.cpp b/Source/Core/StringUtilities.cpp
 index c515677..cb51887 100644
 --- a/Source/Core/StringUtilities.cpp
@@ -1912,7 +2071,7 @@ index c515677..cb51887 100644
  			if (!start_ptr)
  				start_ptr = ptr;
 diff --git a/Source/Core/StyleSheetSpecification.cpp b/Source/Core/StyleSheetSpecification.cpp
-index b7eda4a..1e023e6 100644
+index b7eda4a..f7ecaea 100644
 --- a/Source/Core/StyleSheetSpecification.cpp
 +++ b/Source/Core/StyleSheetSpecification.cpp
 @@ -1,6 +1,8 @@
@@ -2092,6 +2251,15 @@ index b7eda4a..1e023e6 100644
  	RegisterProperty(PropertyId::Position, "position", "static", false, true).AddParser("keyword", "static, relative, absolute, fixed");
  	RegisterProperty(PropertyId::Top, "top", "auto", false, false).AddParser("keyword", "auto").AddParser("length_percent").SetRelativeTarget(RelativeTarget::ContainingBlockHeight);
  	RegisterProperty(PropertyId::Right, "right", "auto", false, false).AddParser("keyword", "auto").AddParser("length_percent").SetRelativeTarget(RelativeTarget::ContainingBlockWidth);
+@@ -319,7 +388,7 @@ void StyleSheetSpecification::RegisterDefaultProperties()
+ 
+ 	RegisterProperty(PropertyId::ZIndex, "z-index", "auto", false, false).AddParser("keyword", "auto").AddParser("number");
+ 
+-	RegisterProperty(PropertyId::Width, "width", "auto", false, true).AddParser("keyword", "auto").AddParser("length_percent").SetRelativeTarget(RelativeTarget::ContainingBlockWidth);
++	RegisterProperty(PropertyId::Width, "width", "auto", false, true).AddParser("keyword", "auto, max-content, fit-content").AddParser("length_percent").SetRelativeTarget(RelativeTarget::ContainingBlockWidth);
+ 	RegisterProperty(PropertyId::MinWidth, "min-width", "0px", false, true).AddParser("length_percent").SetRelativeTarget(RelativeTarget::ContainingBlockWidth);
+ 	RegisterProperty(PropertyId::MaxWidth, "max-width", "none", false, true).AddParser("keyword", "none").AddParser("length_percent").SetRelativeTarget(RelativeTarget::ContainingBlockWidth);
+ 
 @@ -327,7 +396,8 @@ void StyleSheetSpecification::RegisterDefaultProperties()
  	RegisterProperty(PropertyId::MinHeight, "min-height", "0px", false, true).AddParser("length_percent").SetRelativeTarget(RelativeTarget::ContainingBlockHeight);
  	RegisterProperty(PropertyId::MaxHeight, "max-height", "none", false, true).AddParser("keyword", "none").AddParser("length_percent").SetRelativeTarget(RelativeTarget::ContainingBlockHeight);
@@ -2136,12 +2304,12 @@ index b7eda4a..1e023e6 100644
  
  	RegisterProperty(PropertyId::FontFamily, "font-family", "", true, true).AddParser("string");
  	RegisterProperty(PropertyId::FontStyle, "font-style", "normal", true, true).AddParser("keyword", "normal, italic");
-@@ -357,12 +439,15 @@ void StyleSheetSpecification::RegisterDefaultProperties()
+@@ -356,15 +438,22 @@ void StyleSheetSpecification::RegisterDefaultProperties()
+ 	RegisterProperty(PropertyId::FontSize, "font-size", "12px", true, true).AddParser("length").AddParser("length_percent").SetRelativeTarget(RelativeTarget::ParentFontSize);
  	RegisterProperty(PropertyId::FontKerning, "font-kerning", "auto", true, true).AddParser("keyword", "auto, normal, none");
  	RegisterProperty(PropertyId::LetterSpacing, "letter-spacing", "normal", true, true).AddParser("keyword", "normal").AddParser("length");
- 	RegisterShorthand(ShorthandId::Font, "font", "font-style, font-weight, font-size, font-family", ShorthandType::FallThrough);
-+	// CSS Fonts 4: the font shorthand also sets line-height and resets font-kerning.
-+	properties.SetResetLonghands(ShorthandId::Font, {PropertyId::LineHeight, PropertyId::FontKerning});
+-	RegisterShorthand(ShorthandId::Font, "font", "font-style, font-weight, font-size, font-family", ShorthandType::FallThrough);
++	RegisterShorthand(ShorthandId::Font, "font", "font-style, font-weight, font-size, line-height, font-family, font-kerning", ShorthandType::Font);
  
  	RegisterProperty(PropertyId::TextAlign, "text-align", "left", true, true).AddParser("keyword", "left, right, center, justify");
  	RegisterProperty(PropertyId::TextDecoration, "text-decoration", "none", true, false).AddParser("keyword", "none, underline, overline, line-through");
@@ -2151,8 +2319,16 @@ index b7eda4a..1e023e6 100644
 +	RegisterProperty(PropertyId::OverflowWrap, "overflow-wrap", "normal", true, true).AddParser("keyword", "normal, break-word, anywhere");
  
  	RegisterProperty(PropertyId::RowGap, "row-gap", "0px", false, true).AddParser("length_percent").SetRelativeTarget(RelativeTarget::ContainingBlockHeight);
++	RegisterProperty(PropertyId::Columns, "columns", "auto", false, true).AddParser("keyword", "auto").AddParser("number");
++	RegisterProperty(PropertyId::BreakInside, "break-inside", "auto", false, true).AddParser("keyword", "auto, avoid");
++	RegisterProperty(PropertyId::ColumnRuleWidth, "column-rule-width", "3px", false, false).AddParser("length");
++	RegisterProperty(PropertyId::ColumnRuleStyle, "column-rule-style", "none", false, false).AddParser("keyword", "none, solid");
++	RegisterProperty(PropertyId::ColumnRuleColor, "column-rule-color", "currentcolor", false, false).AddParser("keyword", "currentcolor").AddParser("color");
++	RegisterShorthand(ShorthandId::ColumnRule, "column-rule", "column-rule-width, column-rule-style, column-rule-color", ShorthandType::FallThrough);
  	RegisterProperty(PropertyId::ColumnGap, "column-gap", "0px", false, true).AddParser("length_percent").SetRelativeTarget(RelativeTarget::ContainingBlockHeight);
-@@ -382,7 +467,10 @@ void StyleSheetSpecification::RegisterDefaultProperties()
+ 	RegisterShorthand(ShorthandId::Gap, "gap", "row-gap, column-gap", ShorthandType::Replicate);
+ 
+@@ -382,7 +471,10 @@ void StyleSheetSpecification::RegisterDefaultProperties()
  	RegisterShorthand(ShorthandId::Nav, "nav", "nav-up, nav-right, nav-down, nav-left", ShorthandType::Box);
  
  	RegisterProperty(PropertyId::ScrollbarMargin, "scrollbar-margin", "0", false, false).AddParser("length");
@@ -2164,7 +2340,7 @@ index b7eda4a..1e023e6 100644
  	RegisterProperty(PropertyId::PointerEvents, "pointer-events", "auto", true, false).AddParser("keyword", "none, auto");
  
  	// Perspective and Transform specifications
-@@ -398,6 +486,10 @@ void StyleSheetSpecification::RegisterDefaultProperties()
+@@ -398,6 +490,10 @@ void StyleSheetSpecification::RegisterDefaultProperties()
  
  	RegisterProperty(PropertyId::Transition, "transition", "none", false, false).AddParser("transition");
  	RegisterProperty(PropertyId::Animation, "animation", "none", false, false).AddParser("animation");
@@ -2175,7 +2351,7 @@ index b7eda4a..1e023e6 100644
  
  	// Decorators and effects
  	RegisterProperty(PropertyId::Decorator, "decorator", "", false, false).AddParser("decorator");
-@@ -413,9 +505,43 @@ void StyleSheetSpecification::RegisterDefaultProperties()
+@@ -413,9 +509,44 @@ void StyleSheetSpecification::RegisterDefaultProperties()
  	RegisterProperty(PropertyId::FillImage, "fill-image", "", false, false).AddParser("string");
  
  	// Flexbox
@@ -2200,6 +2376,7 @@ index b7eda4a..1e023e6 100644
 +			PropertyId::BorderImageRepeat});
 +	RegisterProperty(PropertyId::AspectRatio, "aspect-ratio", "auto", false, true).AddParser("string");
 +	RegisterProperty(PropertyId::ClipPath, "clip-path", "none", false, false).AddParser("string");
++	RegisterProperty(PropertyId::MixBlendMode, "mix-blend-mode", "normal", false, false).AddParser("keyword", "normal, multiply, difference");
 +	RegisterProperty(PropertyId::Isolation, "isolation", "auto", false, false).AddParser("keyword", "auto, isolate");
 +	RegisterProperty(PropertyId::ContainerType, "container-type", "normal", false, true).AddParser("keyword", "normal, inline-size");
 +	RegisterProperty(PropertyId::JustifyItems, "justify-items", "stretch", false, true).AddParser("keyword", "flex-start, flex-end, center, baseline, stretch, start, end");
@@ -2222,7 +2399,7 @@ index b7eda4a..1e023e6 100644
  
  	RegisterProperty(PropertyId::FlexBasis, "flex-basis", "auto", false, true).AddParser("keyword", "auto").AddParser("length_percent");
  	RegisterProperty(PropertyId::FlexDirection, "flex-direction", "row", false, true).AddParser("keyword", "row, row-reverse, column, column-reverse");
-@@ -423,10 +549,10 @@ void StyleSheetSpecification::RegisterDefaultProperties()
+@@ -423,10 +554,10 @@ void StyleSheetSpecification::RegisterDefaultProperties()
  	RegisterProperty(PropertyId::FlexGrow, "flex-grow", "0", false, true).AddParser("number");
  	RegisterProperty(PropertyId::FlexShrink, "flex-shrink", "1", false, true).AddParser("number");
  	RegisterProperty(PropertyId::FlexWrap, "flex-wrap", "nowrap", false, true).AddParser("keyword", "nowrap, wrap, wrap-reverse");

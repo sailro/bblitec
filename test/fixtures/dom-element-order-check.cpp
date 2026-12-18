@@ -1,32 +1,21 @@
-#define main generated_main
+static void check_order();
+#define FIXTURE_APPLICATION_READY check_order
 #include "../../artifacts/dom-element-order/program.hpp"
-#undef main
+#undef FIXTURE_APPLICATION_READY
 #include "pal_ui_rml.cpp"
 #include "pal_platform_events.hpp"
 #include <cassert>
 #include <cmath>
 
-namespace bbl::pal {
-std::string asset_path(std::string_view) {
-    throw std::runtime_error("Unexpected fixture asset read");
-}
-std::string environment_variable(const char*) { return {}; }
-double performance_milliseconds() { return 0; }
-Engine& window_document_engine() {
-    static Engine document;
-    return document;
-}
-} // namespace bbl::pal
-#include "realm-application-fixture.hpp"
+#include "ui-headless-fixture.hpp"
 
-int main() {
+static void check_order() {
     using namespace bbl;
     assert(SDL_Init(SDL_INIT_VIDEO));
     SDL_Window* window = SDL_CreateWindow("DOM element order fixture", 640, 480, SDL_WINDOW_HIDDEN);
     assert(window);
     {
         auto& engine = pal::window_document_engine();
-        assert(generated_main() == 0);
         const auto log = ui_get_element_by_id(engine, "log");
         // Each insertion, refusal, tabIndex, scroll-option and event-path outcome, in order.
         assert(ui_element(engine, log).text == "RANSHDWQOTCM");
@@ -44,13 +33,26 @@ int main() {
         // Outside dispatch an event has no path.
         assert(dom_event_composed_path(create_custom_event("idle")).empty());
 
-        // Requests wait for the projection, in call order.
+        // This host attaches a projection only after entry. Requests keep their
+        // converted values in call order; invalid dictionaries queue nothing.
+        assert(engine.ui_scroll_requests.size() == 6);
+        const auto request = [&](std::size_t index) -> const UiScrollIntoView& {
+            return std::get<UiScrollIntoView>(engine.ui_scroll_requests.at(index).second);
+        };
+        assert(request(1).block == UiScrollIntoView::Alignment::Start &&
+               request(1).inline_axis == UiScrollIntoView::Alignment::Nearest);
+        assert(request(2).block == UiScrollIntoView::Alignment::End);
         const auto row2 = ui_get_element_by_id(engine, "row2");
         const auto requested =
             std::find_if(engine.ui_scroll_requests.begin(), engine.ui_scroll_requests.end(),
                          [&](const auto& request) { return request.first == row2; });
         assert(requested != engine.ui_scroll_requests.end() &&
                !std::get<UiScrollIntoView>(requested->second).smooth);
+        const auto row1 = ui_get_element_by_id(engine, "row1");
+        const auto& options = request(0);
+        assert(engine.ui_scroll_requests.front().first == row1 && options.nearest_container &&
+               options.block == UiScrollIntoView::Alignment::Center &&
+               options.inline_axis == UiScrollIntoView::Alignment::End && !options.smooth);
         pal::UiRmlRuntime runtime(engine, window, 640, 480);
         pal::update_ui_rml_runtime(runtime, 640, 480);
         assert(engine.ui_scroll_requests.empty());
@@ -111,5 +113,4 @@ int main() {
     }
     SDL_DestroyWindow(window);
     SDL_Quit();
-    return 0;
 }

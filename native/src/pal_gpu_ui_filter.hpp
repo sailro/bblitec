@@ -87,16 +87,16 @@ inline auto& resolve_ui_filter_layer(Layers& layers, UiTargetProfile& profile,
     return layer;
 }
 
-/** Layer-local pixel origin for copying a composite snapshot from its source layer. */
+/** Layer-local pixel origin for copying a composite snapshot from a layer. */
 struct UiFilterCopyOrigin {
     std::uint32_t x = 0;
     std::uint32_t y = 0;
 };
 
-template <class Composite>
-inline UiFilterCopyOrigin ui_filter_composite_source_origin(const UiRenderFrame& frame,
-                                                            const Composite& composite) {
-    const auto source_rect = ui_layer_target(frame, composite.source).rect;
+inline UiFilterCopyOrigin ui_filter_copy_origin(const UiRenderFrame& frame,
+                                                const UiLayerComposite& composite,
+                                                std::uint32_t layer) {
+    const auto source_rect = ui_layer_target(frame, layer).rect;
     return {static_cast<std::uint32_t>(composite.left - source_rect.x),
             static_cast<std::uint32_t>(composite.top - source_rect.y)};
 }
@@ -132,8 +132,11 @@ inline void execute_ui_filter_composite(Workspaces& workspaces, const UiRenderFr
     auto& workspace = ensure_ui_filter_workspace(workspaces, index);
     auto& textures = textures_of(workspace);
     textures.begin();
-    const UiFilterCopyOrigin origin = ui_filter_composite_source_origin(frame, composite);
-    copy_snapshot(source, textures, composite, origin);
+    copy_snapshot(source, textures.get(UiFilterSurface::Snapshot), composite,
+                  ui_filter_copy_origin(frame, composite, composite.source));
+    if (composite.blend == UiBlendMode::Difference)
+        copy_snapshot(destination, textures.get(UiFilterSurface::Backdrop), composite,
+                      ui_filter_copy_origin(frame, composite, composite.destination));
     const auto plan = ui_filter_plan(composite);
     if (!plan.draws.empty()) {
         ensure_pipeline();

@@ -45,7 +45,18 @@ test("packages external glTF buffers and images into a GLB", async () => {
                 materials: [{ normalTexture: { index: 0, scale: 0.35 } }],
             }),
         );
-        const glb = Buffer.from(await packageGltf("scene.gltf", directory));
+        const inputs = new Set<string>();
+        const glb = Buffer.from(
+            await packageGltf("scene.gltf", directory, false, [], {}, inputs),
+        );
+        assert.deepEqual(
+            inputs,
+            new Set(
+                ["scene.gltf", "mesh.bin", "textures/color.png"].map((file) =>
+                    join(directory, file),
+                ),
+            ),
+        );
         assert.equal(glb.readUInt32LE(0), 0x46546c67);
         const jsonLength = glb.readUInt32LE(12);
         const document = JSON.parse(

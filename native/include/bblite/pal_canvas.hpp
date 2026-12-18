@@ -131,13 +131,17 @@ public:
         return static_cast<bool>(run_);
     }
 
-    std::unique_ptr<TransferredResource> transfer() override {
+    void require_transferable() const {
         require_owner();
         if (detached_)
             throw DataCloneError("OffscreenCanvas is already detached.");
         if (run_ || context_2d_)
             throw InvalidCanvasState(
                 "An OffscreenCanvas with a rendering context cannot be transferred.");
+    }
+
+    std::unique_ptr<TransferredResource> transfer() override {
+        require_transferable();
         // Allocate before mutating the sender. The payload contains only
         // native resources and dimensions, not this source wrapper or refs.
         auto payload = std::make_unique<TransferredCanvas>(endpoint_, width_, height_);
@@ -324,7 +328,11 @@ template <> struct CloneCodec<std::shared_ptr<pal::OffscreenCanvas>> {
     static pal::CloneId write(pal::CloneWriter& writer, const Canvas& canvas) {
         if (!canvas)
             return writer.add(pal::CloneNull{});
-        return writer.transferable(*canvas);
+        const auto id = writer.transferable(*canvas);
+        // A canvas encountered in the graph must serialize before any entry is detached.
+        // Transfer-list-only entries are checked in order by transfer() instead.
+        canvas->require_transferable();
+        return id;
     }
     static Canvas read(pal::CloneReader& reader, pal::CloneId id) {
         if (std::holds_alternative<pal::CloneNull>(reader.node(id)))

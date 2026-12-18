@@ -188,10 +188,9 @@ export type StoreSpelling =
           readonly statements: (
               engine: string,
               element: string,
-              text?: string,
           ) => readonly string[];
-          /** True when `statements` already emits `ui_set_text` with the evaluated text. */
-          readonly includesSetText?: true;
+          /** The statements select the sheet by its once-evaluated text (`bbl_css`). */
+          readonly dynamic?: true;
       }
     /** `registerScene` through the scene's default render task (`DEFAULT_TASK_SCENE_REGISTRATION`). */
     | { readonly kind: "default-task-scene-registration" }

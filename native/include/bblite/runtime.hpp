@@ -23,6 +23,7 @@
 #include <cstring>
 #include <deque>
 #include <functional>
+#include <initializer_list>
 #include <list>
 #include <map>
 #include <limits>
@@ -223,7 +224,7 @@ struct PlatformTransitionEvent : PlatformEventFlags {
 };
 
 /** Browser-neutral mouse data delivered by the platform event loop. */
-enum class DomInputEventKind { Event, Mouse, Pointer, Input };
+enum class DomInputEventKind { Event, Mouse, Pointer, Input, Wheel };
 
 struct PlatformMouseEvent : PlatformEventFlags, PlatformModifierKeys {
     double button = 0.0;
@@ -249,7 +250,8 @@ struct PlatformMouseEvent : PlatformEventFlags, PlatformModifierKeys {
 
     [[nodiscard]] bool has_mouse_payload() const noexcept {
         return payload_kind == DomInputEventKind::Mouse ||
-               payload_kind == DomInputEventKind::Pointer;
+               payload_kind == DomInputEventKind::Pointer ||
+               payload_kind == DomInputEventKind::Wheel;
     }
     [[nodiscard]] const PlatformMouseEvent& mouse_payload() const {
         if (!has_mouse_payload())
@@ -330,8 +332,8 @@ struct PlatformDragEvent : PlatformEventFlags {
 };
 
 /**
- * Last computed retained-layout box: border-box position and client (padding minus scrollbar)
- * size as DOMRect's reached surface, and the border-box (offset) size.
+ * Last computed retained-layout box. The DOMRect uses the transformed border box;
+ * client, offset and scroll dimensions are layout metrics, before transforms.
  */
 struct UiClientRect {
     double left = 0.0;
@@ -347,7 +349,17 @@ struct UiClientRect {
     /** Width and height of the element's content including its overflow (scrollWidth/scrollHeight). */
     double scroll_width = 0.0;
     double scroll_height = 0.0;
+    double bounding_width = offset_width;
+    double bounding_height = offset_height;
     [[nodiscard]] bool operator==(const UiClientRect&) const = default;
+    /** Convert the whole box from layout pixels to CSS pixels. */
+    [[nodiscard]] UiClientRect scaled(double scale) const {
+        return {left * scale,           top * scale,           width * scale,
+                height * scale,         offset_width * scale,  offset_height * scale,
+                scroll_left * scale,    scroll_top * scale,    zoom,
+                scroll_width * scale,   scroll_height * scale, bounding_width * scale,
+                bounding_height * scale};
+    }
     /** Extents as offset, client and scroll reads report them: without the zoom. */
     [[nodiscard]] UiClientRect unzoomed() const {
         return {left,
@@ -360,7 +372,9 @@ struct UiClientRect {
                 scroll_top / zoom,
                 1.0,
                 scroll_width / zoom,
-                scroll_height / zoom};
+                scroll_height / zoom,
+                bounding_width,
+                bounding_height};
     }
 };
 
@@ -370,11 +384,19 @@ struct UiContentBox {
     double top = 0.0;
     double width = 0.0;
     double height = 0.0;
+    // For SVG, left/top are the projected origin and these are its CSS basis vectors.
+    // Width and height remain local lengths for the viewBox mapping.
+    float a = 1, b = 0, c = 0, d = 1;
+    [[nodiscard]] UiContentBox scaled(double scale) const {
+        return {left * scale, top * scale, width * scale, height * scale, a, b, c, d};
+    }
     [[nodiscard]] bool operator==(const UiContentBox&) const = default;
 };
 
 /** The computed style values an element's last layout serialized; empty when not rendered. */
 struct UiComputedStyle {
+    /** Focus eligibility needs the whole display chain, not just this element's CSS display. */
+    bool visible_in_tree = false;
     std::string display;
     std::string opacity;
     std::string transform;
@@ -395,6 +417,10 @@ struct UiScrollIntoView {
     Alignment block = Alignment::Start;
     Alignment inline_axis = Alignment::Nearest;
     bool smooth = false;
+    bool nearest_container = false;
+    static Alignment alignment(std::string_view value);
+    void set_behavior(std::string_view value);
+    void set_container(std::string_view value);
 };
 
 /** A scrollLeft/scrollTop write in CSS pixels; the projection clamps it to the scroll range. */
@@ -1599,6 +1625,7 @@ enum class BlendFactor {
     one_minus_src_alpha,
     dst,
     dst_alpha,
+    one_minus_dst_alpha,
 };
 
 struct BlendFactors {
@@ -5616,8 +5643,6 @@ struct UiElementRecord {
         double shadow_blur = 0.0;
     };
     struct CanvasState {
-        // Keep construction explicit while optional inspects this nested type.
-        CanvasState() {}
         double width = 300.0;
         double height = 150.0;
         CanvasDrawingState drawing;
@@ -5637,6 +5662,8 @@ struct UiElementRecord {
     bool script_started = false;
     bool script_force_async = true;
     std::string text;
+    /** Last mutation in the owning engine's record sequence. */
+    std::uint64_t record_revision = 0;
     /** Last plain-text change in the owning engine's UI text sequence. */
     std::uint64_t text_revision = 0;
     /** Static markup assigned through the reached element.innerHTML surface. */
@@ -5692,7 +5719,38 @@ struct UiElementRecord {
     bool computed_transform_requested = false;
     /** The custom properties a computed read names; the layout serializes their values. */
     std::vector<std::string> computed_custom_properties;
-    std::optional<CanvasState> canvas;
+    /** Only canvases need drawing state. A copied record owns a separate snapshot,
+     * including when the Window publishes it to another thread. */
+    class CanvasSlot {
+    public:
+        CanvasSlot() = default;
+        CanvasSlot(const CanvasSlot& other) { *this = other; }
+        CanvasSlot(CanvasSlot&&) noexcept = default;
+        CanvasSlot& operator=(CanvasSlot&&) noexcept = default;
+        CanvasSlot& operator=(const CanvasSlot& other) {
+            if (!other)
+                state.reset();
+            else if (state)
+                *state = *other;
+            else
+                state = std::make_unique<CanvasState>(*other);
+            return *this;
+        }
+
+        CanvasState& emplace() {
+            state = std::make_unique<CanvasState>();
+            return *state;
+        }
+        explicit operator bool() const noexcept { return bool(state); }
+        CanvasState* operator->() noexcept { return state.get(); }
+        const CanvasState* operator->() const noexcept { return state.get(); }
+        CanvasState& operator*() noexcept { return *state; }
+        const CanvasState& operator*() const noexcept { return *state; }
+
+    private:
+        std::unique_ptr<CanvasState> state;
+    };
+    CanvasSlot canvas;
     bool external_gpu_canvas = false;
     bool attached_to_root = false;
     /** `ui_pointer_hover`/`ui_pointer_active` as the UI projection's last update applied them. */
@@ -6325,12 +6383,19 @@ struct Engine {
     void (*ui_adopt_pointer_states)(Engine&) = nullptr;
     /** Any tree/text/style/listener mutation invalidates the PAL projection. */
     std::uint64_t ui_revision = 0;
+    /** UI revisions whose affected records are known to the Window display. */
+    std::uint64_t ui_record_revision = 0;
     std::uint64_t ui_text_revision = 0;
     std::uint64_t ui_canvas_revision = 0;
     /** Packaged images decoded for Canvas2D draws, by asset path, while a draw keeps them. */
     std::unordered_map<std::string, std::weak_ptr<const UiElementRecord::CanvasBitmap>>
         ui_canvas_bitmaps;
     std::uint64_t ui_style_revision = 0;
+    /** A raw UI revision or a mutation without a complete record set requires a full copy. */
+    bool ui_only_records_changed_since(std::uint64_t revision, std::uint64_t records) const {
+        return revision <= ui_revision && records <= ui_record_revision &&
+               ui_revision - revision == ui_record_revision - records;
+    }
     bool ui_only_text_changed_since(std::uint64_t revision, std::uint64_t text_revision) const {
         return revision <= ui_revision && text_revision <= ui_text_revision &&
                ui_revision - revision == ui_text_revision - text_revision;
@@ -6505,6 +6570,7 @@ struct Engine {
     /** Diagnostic input continues across renderer restarts and scene changes. */
     std::size_t input_replay_next_frame = 0;
     unsigned int input_replay_mouse_buttons = 0u;
+    std::uint16_t input_replay_modifiers = 0;
     double input_replay_pointer_x = 0.0;
     double input_replay_pointer_y = 0.0;
     std::vector<SpriteAtlasRecord> sprite_atlases;
@@ -6691,12 +6757,45 @@ engine_object_identity(const TransformNodeHandle& node) noexcept {
     return (std::uint64_t{element.generation} << 32) | element.value;
 }
 
+inline void mark_ui_changed(Engine& engine, bool style_changed = false) {
+    ++engine.ui_revision;
+    if (style_changed)
+        ++engine.ui_style_revision;
+}
+
+/** Native input, selection, resize and disclosure can edit a display record before
+ * the realm sees its event. Republish these even with an unchanged source revision. */
+inline bool ui_display_edits_record(const UiElementRecord& record) {
+    return record.tag == "input" || record.tag == "textarea" || record.tag == "option" ||
+           record.tag == "select" || record.tag == "details";
+}
+
+/** Use only when the mutation affects exactly these records. The Window can then
+ * publish them without copying unrelated nodes, including retained detached trees. */
+inline void mark_ui_records_changed(Engine& engine, std::initializer_list<UiElementHandle> handles,
+                                    bool style_changed = false) {
+    mark_ui_changed(engine, style_changed);
+    ++engine.ui_record_revision;
+    for (const auto handle : handles)
+        if (handle.value != invalid_handle)
+            handle_at(engine.ui_elements, handle).record_revision = engine.ui_record_revision;
+}
+
 /** Reconstructs the live generational handle for a UI element slot, or an invalid handle if absent/retired. */
 [[nodiscard]] inline UiElementHandle ui_element_handle_at(const Engine& engine,
                                                           std::uint32_t index) noexcept {
     if (index >= engine.ui_elements.size() || engine.ui_elements[index].retired)
         return {};
     return UiElementHandle{index, engine.ui_elements[index].generation};
+}
+
+[[nodiscard]] inline UiElementRecord::CanvasState& ui_canvas(Engine& engine,
+                                                             UiElementHandle element) {
+    UiElementRecord& record = handle_at(engine.ui_elements, element);
+    if (!record.canvas) {
+        throw std::runtime_error("Canvas2D operation requires a canvas element.");
+    }
+    return *record.canvas;
 }
 
 [[nodiscard]] inline ClusteredLight& clustered_light_at(Engine& engine,
@@ -11990,7 +12089,11 @@ GpuPickerHandle create_gpu_picker(Scene& scene);
 [[nodiscard]] std::string picked_node_name(const Engine& engine, const PickingInfo& info);
 [[nodiscard]] std::string picked_node_name(const PickingInfo& info);
 /** A picked scene node asserted to the pinned `Mesh` type. */
-[[nodiscard]] MeshHandle picked_mesh(const PickingInfo& info);
+[[nodiscard]] inline MeshHandle picked_mesh(const PickingInfo& info) {
+    return info.picked_kind == PickedNodeKind::mesh
+               ? MeshHandle{info.picked_index, info.state->picked_generation}
+               : MeshHandle{};
+}
 /** The same mesh as a handle of `engine`, which must be the pick's own engine. */
 [[nodiscard]] inline MeshHandle picked_mesh(const PickingInfo& info, const Engine& engine) {
     if (&picking_engine(info) != &engine)
@@ -12017,8 +12120,6 @@ PickingInfo gpu_pick(Engine& engine, GpuPickerHandle picker, double x, double y,
 /** The same pick under `pickAsync`'s options; see `Engine::PickOptions`. */
 PickingInfo gpu_pick(Engine& engine, GpuPickerHandle picker, double x, double y,
                      const Engine::PickOptions& options);
-/** Whether a `pickAsync` discard rule key was composed at generation (`BBLITE_PICK_DISCARD`). */
-[[nodiscard]] bool has_pick_discard_rule(std::string_view key);
 /**
  * `KHR_interactivity` (the generated flow-graph unit). The loader chains
  * `attach_flow_graphs` onto an interactive asset's scene setup, and

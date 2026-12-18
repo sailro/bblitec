@@ -219,7 +219,8 @@ int run() {
               "solid top and double left of double_left");
 
         // A dashed outline draws its ring's border dashed.
-        auto* ring_element = raw(outlined).QuerySelector("bbl-outline");
+        auto* ring_element =
+            runtime.projected_elements.at(outlined.value).outline_ring->element.get();
         check(ring_element, "ring_element");
         const auto& outline = ring_element->GetComputedValues();
         check(
@@ -270,6 +271,57 @@ int run() {
                 std::string(error.what()).find("Collapsed table borders") != std::string::npos;
         }
         check(refused, "4-sided collapsed table border must refuse");
+    }
+    {
+        Engine engine;
+        const auto tile = ui_create_element(engine, "div");
+        ui_set_attribute(engine, tile, "style",
+                         "position:absolute;width:24px;height:16px;background-color:blue;"
+                         "box-shadow:inset 0 0 0 1px red;");
+        ui_append_to_root(engine, tile);
+        pal::UiRmlRuntime runtime(engine, window, 640, 480);
+        const auto paint = [&]() -> const pal::UiRenderFrame& {
+            pal::update_ui_rml_runtime(runtime, 640, 480);
+            return pal::record_ui_rml_frame(runtime, 640, 480);
+        };
+        const auto& plain = paint();
+        check(plain.draws.size() == 1, "flat fill and inset share one cached draw");
+        ui_set_style_property(engine, tile, "bbl-background-image", "linear-gradient(white,green)");
+        const auto& layered = paint();
+        check(layered.draws.size() == 3 && !layered.draws.front().texture_id,
+              "background color, gradient, and inset paint in that order");
+        const auto& rim = layered.textures.back();
+        check(rim.id == layered.draws.back().texture_id && rim.width == 24 && rim.height == 16,
+              "the last draw holds the inset");
+        const auto& bytes = *rim.rgba;
+        check(bytes[8 * 24 * 4] == 255 && bytes[(8 * 24 + 12) * 4 + 3] == 0,
+              "the red edge remains visible without hiding the gradient");
+        ui_set_style_property(engine, tile, "bbl-background-image", "none");
+        check(paint().draws.size() == 1, "removing the gradient restores the flat fill");
+    }
+    {
+        Engine engine;
+        const auto tile = ui_create_element(engine, "div");
+        ui_set_attribute(engine, tile, "style",
+                         "position:absolute;left:260px;top:200px;width:120px;height:80px;"
+                         "border-radius:8px;box-shadow:0 0 0 120.1vmax rgba(0,0,0,0.5),"
+                         "0 0 6px 2px red,inset 0 0 0 4px blue;");
+        ui_append_to_root(engine, tile);
+        pal::UiRmlRuntime runtime(engine, window, 640, 480);
+        pal::update_ui_rml_runtime(runtime, 640, 480);
+        auto frame = pal::record_ui_rml_frame(runtime, 640, 480);
+        frame.operations.insert(frame.operations.begin(),
+                                {pal::UiRenderOperation::Kind::ResetLayer, 0, 0});
+        const auto pixels = pal::snapshot_ui_layer(frame, {}, 0, 0, 0, 640, 480);
+        const auto alpha = [&](int x, int y) { return pixels[(y * 640 + x) * 4 + 3]; };
+        check(alpha(320, 240) == 0, "a viewport-sized spread leaves the border box clear");
+        for (const int x : {1, 320, 638})
+            for (const int y : {1, 240, 478})
+                if (x != 320 || y != 240)
+                    check(within(alpha(x, y), 128, 1), "the spread covers each viewport edge");
+        const int blue = pixels[(240 * 640 + 262) * 4 + 2];
+        check(blue == 255, "the inset survives a large spread: " + std::to_string(blue));
+        check(pixels[(240 * 640 + 258) * 4] > 0, "the adjacent outer blur survives a large spread");
     }
     SDL_DestroyWindow(window);
     SDL_Quit();

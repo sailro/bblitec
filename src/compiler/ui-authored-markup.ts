@@ -288,7 +288,7 @@ const RETAINED_SVG_TAGS: ReadonlySet<string> = new Set([
     "image",
 ]);
 
-const SVG_NAMESPACE = "http://www.w3.org/2000/svg";
+export const SVG_NAMESPACE = "http://www.w3.org/2000/svg";
 
 /**
  * Why `createElementNS(namespace, tag)` refuses; undefined where it

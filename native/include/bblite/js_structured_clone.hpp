@@ -406,6 +406,8 @@ template <> struct CloneCodec<Date> {
 
 template <> struct CloneCodec<ArrayBuffer> {
     static pal::CloneId write(pal::CloneWriter& writer, const ArrayBuffer& value) {
+        if (value.detached())
+            throw pal::DataCloneError("A detached ArrayBuffer cannot be cloned.");
         // No other agent can share this realm's memory, as without cross-origin isolation.
         if (value.shared())
             throw pal::DataCloneError("A SharedArrayBuffer cannot be shared with another agent.");
@@ -505,7 +507,7 @@ template <typename T> struct CloneCodec<TypedArray<T>> {
                 TypedArray<T> owned(bytes.size() / sizeof(T));
                 if (!bytes.empty())
                     std::memcpy(owned.data(), bytes.data(), bytes.size());
-                reader.remember(view.buffer, ArrayBuffer(owned.storage()));
+                reader.remember(view.buffer, owned.buffer());
                 return owned;
             }
             // A view's byte length is a whole number of elements.
@@ -676,6 +678,8 @@ public:
     /** Serialization asks first: a buffer no transfer detaches throws before any is serialized. */
     [[nodiscard]] std::pair<const void*, pal::CloneIdentitySpace>
     transfer_identity() const override {
+        if (buffer_.detached())
+            throw pal::DataCloneError("A detached ArrayBuffer cannot be transferred.");
         if (buffer_.shared())
             throw pal::DataCloneError("A SharedArrayBuffer cannot be transferred.");
         if (!buffer_.detachable())
@@ -696,8 +700,7 @@ inline std::shared_ptr<pal::Transferable> transferable_buffer(ArrayBuffer buffer
 }
 
 /** A run-time transfer list's entries, as serialization takes them. */
-inline std::vector<pal::Transferable*>
-transfer_list(const Array<std::shared_ptr<pal::Transferable>>& list) {
+template <class List> std::vector<pal::Transferable*> transfer_list(const List& list) {
     std::vector<pal::Transferable*> entries;
     entries.reserve(list.size());
     for (const auto& entry : list)
@@ -714,9 +717,10 @@ pal::SerializedMessage serialize_message(const T& value,
 }
 
 /** `structuredClone(value)`: a deep copy keeping aliases and cycles, or a DataCloneError DOMException. */
-template <typename T> T structured_clone(const T& value) {
+template <typename T>
+T structured_clone(const T& value, std::span<pal::Transferable* const> transfers = {}) {
     try {
-        pal::CloneReader reader(serialize_message(value));
+        pal::CloneReader reader(serialize_message(value, transfers));
         return clone_read<T>(reader, reader.root());
     } catch (const pal::DataCloneError& error) {
         throw make_dom_exception(error.what(), "DataCloneError");

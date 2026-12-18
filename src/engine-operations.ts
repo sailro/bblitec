@@ -1683,6 +1683,8 @@ export type EngineArgument =
           readonly handleListElement?: EngineObjectKind;
           /** True when `spell` reads the outer argument as a boxed `bbl::ir::Value` instead of by fields. */
           readonly boxesBag?: true;
+          /** Fields the operation may write through the supplied object. */
+          readonly writesFields?: readonly string[];
           /** Field names whose values `spell` reads via `.boxed()` rather than natively. */
           readonly boxedFields?: readonly string[];
           /** Its native form, calling `engine()` only when the bag needs the program's engine. */
@@ -5401,6 +5403,7 @@ const VEC3_OPERAND = {
     out: {
         kind: "bag",
         boxesBag: true,
+        writesFields: ["x", "y", "z"],
         spell: (out) =>
             out.boxed?.() ??
             out.fail("A Vec3 operation's out is not held as a value here."),
@@ -5665,16 +5668,13 @@ function soundSourceDisposalCpp(source: string): string {
     return `bbl::dispose_sound_source(${source})`;
 }
 
-/** Field kind for an audio options struct whose fields are `bbl::js::Nullable<T>`. */
-type AudioOptionKind = "bool" | "number" | "string" | "vec3" | "vec4";
-
 /** Spells an audio option bag into its lowered C++ struct via declarative `typed-bag`. */
 function audioOptionsBag(
     structName: string,
     fields: readonly (readonly [
         tsName: string,
         cppName: string,
-        kind: AudioOptionKind,
+        kind: TypedBagFieldKind,
     ])[],
     optionalStruct = false,
 ): EngineArgument {
@@ -5769,14 +5769,34 @@ function audioEngineOperations(): Record<string, EngineOperation> {
             features: ["audio:pinned-engine"],
             audioLibraryRoot: true,
             parameters: [
-                {
-                    kind: "bag",
-                    spell: () => "0",
-                },
+                audioOptionsBag("bbl::AudioEngineOptions", [
+                    [
+                        "audioContext",
+                        "audio_context",
+                        {
+                            kind: "handle",
+                            handle: "audio-context",
+                            label: "an audio context",
+                        },
+                    ],
+                    [
+                        "parameterRampDuration",
+                        "parameter_ramp_duration",
+                        "number",
+                    ],
+                    ["volume", "volume", "number"],
+                    ["resumeOnInteraction", "resume_on_interaction", "bool"],
+                    ["resumeOnPause", "resume_on_pause", "bool"],
+                    [
+                        "resumeOnPauseRetryInterval",
+                        "resume_on_pause_retry_interval",
+                        "number",
+                    ],
+                ]),
             ],
             required: 0,
-            spell: (engine) =>
-                `bbl::ir::promise_boxed(${realmAudioEngineCpp(`${engine}.audio_session`, "bbl::AudioEngineOptions{}")})`,
+            spell: (engine, [options]) =>
+                `bbl::ir::promise_boxed(${realmAudioEngineCpp(`${engine}.audio_session`, options ?? "bbl::AudioEngineOptions{}")})`,
             value: true,
             synchronous: false,
         },
@@ -5874,6 +5894,15 @@ function audioEngineOperations(): Record<string, EngineOperation> {
             spellNoEngine: ([engine]) =>
                 `bbl::create_audio_engine_media_stream(${engine ?? ""})`,
             result: "audio-engine-media-stream",
+            synchronous: true,
+        },
+        disposeAudioEngineMediaStream: {
+            features: ["audio:engine-media-stream"],
+            audioLibraryRoot: true,
+            parameters: [handle("audio-engine-media-stream")],
+            required: 1,
+            spellNoEngine: ([stream]) =>
+                `bbl::dispose_audio_engine_media_stream(${stream ?? ""})`,
             synchronous: true,
         },
         createSoundSourceAsync: {
@@ -10394,15 +10423,7 @@ export const ENGINE_OPERATIONS = operations({
         parameters: [
             handle("mesh"),
             { kind: "number", precision: "double" },
-            {
-                kind: "bag",
-                boxesBag: true,
-                spell: (out) =>
-                    out.boxed?.() ??
-                    out.fail(
-                        "computeDeformedPositionToRef's out vector is held as a value here.",
-                    ),
-            },
+            VEC3_OPERAND.out,
         ],
         required: 3,
         spell: (engine, [mesh, vertexIndex, out]) =>

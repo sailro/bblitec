@@ -90,23 +90,33 @@ export function canvas2DCallCpp(
 export interface Canvas2DProperty {
     readonly native: string;
     readonly kind: Canvas2DValueKind;
+    /** Offscreen support: defaults to the native field unless a field or setter differs. */
+    readonly offscreen?: { readonly field?: string; readonly setter?: string };
 }
 
 /** The stored context properties, by their DOM name. */
 export const CANVAS_2D_PROPERTIES: ReadonlyMap<string, Canvas2DProperty> =
     new Map<string, Canvas2DProperty>([
-        ["fillStyle", { native: "fill_style", kind: "string" }],
+        ["fillStyle", { native: "fill_style", kind: "string", offscreen: {} }],
         ["strokeStyle", { native: "stroke_style", kind: "string" }],
         ["lineWidth", { native: "line_width", kind: "number" }],
         ["lineJoin", { native: "line_join", kind: "string" }],
         ["lineCap", { native: "line_cap", kind: "string" }],
         [
             "imageSmoothingEnabled",
-            { native: "image_smoothing", kind: "boolean" },
+            {
+                native: "image_smoothing",
+                kind: "boolean",
+                offscreen: { field: "image_smoothing_enabled" },
+            },
         ],
         [
             "imageSmoothingQuality",
-            { native: "image_smoothing_quality", kind: "string" },
+            {
+                native: "image_smoothing_quality",
+                kind: "string",
+                offscreen: { setter: "set_canvas_image_smoothing_quality" },
+            },
         ],
         ["font", { native: "font", kind: "string" }],
         ["textBaseline", { native: "text_baseline", kind: "string" }],
@@ -122,4 +132,34 @@ export function canvas2DStoreCpp(
     value: string,
 ): string {
     return `bbl::ui_canvas_set_${property.native}(${engine}, ${element}, ${value})`;
+}
+
+/** Only the properties with an offscreen field are supported on this context. */
+export function offscreen2DReadCpp(context: string, name: string) {
+    const property = CANVAS_2D_PROPERTIES.get(name);
+    if (!property?.offscreen) return undefined;
+    return {
+        cpp: `bbl::ir::offscreen_state(${context}).drawing.${property.offscreen.field ?? property.native}`,
+        held: property.kind,
+    };
+}
+
+export function offscreen2DStoreCpp(
+    context: string,
+    name: string,
+    value: string,
+): string | undefined {
+    const property = CANVAS_2D_PROPERTIES.get(name);
+    if (!property?.offscreen) return undefined;
+    const { field = property.native, setter } = property.offscreen;
+    const state = `bbl::ir::offscreen_state(${context})`;
+    const convert = {
+        boolean: "truthy",
+        string: "to_string",
+        number: "to_number",
+    }[property.kind];
+    const converted = `bbl::ir::${convert}(${value})`;
+    return setter
+        ? `bbl::pal::${setter}(${state}, ${converted})`
+        : `${state}.drawing.${field} = ${converted}`;
 }

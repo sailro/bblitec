@@ -54,12 +54,23 @@ import {
     stringLiteral,
 } from "../cpp-literals.js";
 import { sourceLocation } from "../source-location.js";
+import { typedArrayClassElementCpp } from "../compiler/data-types/typed-arrays.js";
 import type { WorkerCompilation } from "../compiler/types.js";
 import {
     domInstanceOfCpp,
     windowInterfaceTypeof,
 } from "../compiler/dom-targets.js";
-import { canvasSizeAxis, canvasSizeCpp } from "../compiler/canvas.js";
+import {
+    canvasSizeAxis,
+    canvasSizeCpp,
+    IR_CANVAS_HEADER,
+    offscreenCanvasSizeCpp,
+    offscreenCanvasSizeStoreCpp,
+} from "../compiler/canvas.js";
+import {
+    offscreen2DReadCpp,
+    offscreen2DStoreCpp,
+} from "../compiler/canvas-2d.js";
 import {
     jsConcat,
     jsNumberPart,
@@ -93,7 +104,11 @@ import {
     dynamicTypedConstruction,
     nativeArrayConstruction,
     IR_INTRINSIC_HEADERS,
+    IR_BODY_HEADERS,
+    offscreen2DCall,
+    intrinsicInterface,
     servedEventMethodCalls,
+    structuralListenerName,
     regexpLiteralCpp,
     closureOf,
     dictionaryOf,
@@ -228,11 +243,7 @@ import {
     STORED_ENGINE_CPP,
     STORED_ENGINE_HANDLE_CPP,
 } from "./engine-dispatch.js";
-import {
-    domViewOf,
-    FILE_INPUT_SELECTION_HEADER,
-    fileInputSelection,
-} from "./emit-dom.js";
+import { childCollectionKeys, domViewOf } from "./emit-dom.js";
 import {
     nativeUiStyleProperty,
     uiGetStylePropertyCpp,
@@ -739,6 +750,11 @@ interface EngineBinding {
 /** The function whose body is being spelled. */
 interface Scope {
     readonly function: IrFunction;
+    /** Helpers declared after the parameter prologue, keyed by their complete definition. */
+    dispatchers?: Map<string, string>;
+    /** Each selector read cache serves just one fixed property of one receiver. */
+    selectorReads?: Map<string, string>;
+    readonly selecting?: true;
     readonly result: Held;
     /** Whether `self`, the receiver, is in scope. */
     readonly self: boolean;
@@ -993,9 +1009,21 @@ function generationValueHas(value: IrExpression, name: string): boolean {
     );
 }
 
+function offscreenMember(site: {
+    readonly object: IrExpression;
+    readonly name: string;
+}): string | undefined {
+    const type = intrinsicInterface(site.object);
+    return type === "OffscreenCanvas" ||
+        type === "ImageBitmap" ||
+        type === "OffscreenCanvasRenderingContext2D"
+        ? type
+        : undefined;
+}
+
 /**
- * The web platform headers a program's rows reach (`IR_INTRINSIC_HEADERS` and
- * `FILE_INPUT_SELECTION_HEADER`), in the functions a run reaches (not `absorbed`).
+ * The shared web platform headers a program's rows and loaders reach,
+ * in the functions a run reaches (not `absorbed`).
  */
 function webHeaders(
     program: IrProgram,
@@ -1030,12 +1058,6 @@ function webHeaders(
                     }
                 } else if (expression.kind === "new-intrinsic")
                     add(expression.name);
-                // A file input's selection (`fileInputSelection`).
-                else if (
-                    expression.kind === "property" &&
-                    fileInputSelection(expression.object, expression.name)
-                )
-                    headers.add(FILE_INPUT_SELECTION_HEADER);
                 // A web global read as a value (`fetch`).
                 else if (expression.kind === "global") add(expression.name);
                 // An `instanceof` of a web class reads its table.
@@ -1046,10 +1068,18 @@ function webHeaders(
                 )
                     add(expression.right.name);
             });
-    return [...headers].sort();
+    return [...headers];
+}
+
+function headerIncludes(headers: readonly string[]): string[] {
+    return [...new Set(headers)]
+        .sort()
+        .map((header) => `#include <bblite/${header}>`);
 }
 
 class ProgramEmitter {
+    // Collected while spelling, so an inlined operation belongs to its caller's unit.
+    private readonly bodyHeaders: string[] = [];
     private readonly shapeNames = new Map<IrLayout, string>();
     /** The native structs storage holds object literals in, by id. */
     private readonly nativeStructs: ReadonlyMap<number, IrNativeStruct>;
@@ -1108,6 +1138,10 @@ class ProgramEmitter {
     private readonly usedClosureEnvs = new Set<number>();
     /** The names the program's accessors run for (`accessorNames`). */
     private readonly accessorNames: ReadonlySet<string>;
+    /** In multi-module programs a body edit must not renumber the next module. */
+    private readonly bindingIds = new Map<IrLocal, string>();
+    private scopePrefix = "";
+    private firstCache = 0;
     private temporaries = 0;
     private labels = 0;
     /** Active scopes tracking whether an IR `await` was emitted within them. */
@@ -1181,6 +1215,14 @@ class ProgramEmitter {
             }
         }
         for (const fn of program.functions) {
+            if (program.modules.length > 1) {
+                // Captures keep the declaring function’s prefix, even in another body.
+                let slot = 0;
+                for (const { local } of fn.parameters)
+                    this.bindingIds.set(local, `${fn.id}_${slot++}`);
+                for (const local of fn.locals)
+                    this.bindingIds.set(local, `${fn.id}_${slot++}`);
+            }
             this.functionNames.set(fn, functionCppName(fn));
             for (const captured of fn.captures) {
                 let list = this.capturingFunctions.get(captured);
@@ -1234,6 +1276,7 @@ class ProgramEmitter {
         );
         interface UnitPiece {
             readonly source: string;
+            readonly headers: readonly string[];
             readonly lines: readonly string[];
             readonly cacheStart: number;
             readonly cacheEnd: number;
@@ -1243,9 +1286,11 @@ class ProgramEmitter {
             spell: () => string[],
         ): UnitPiece => {
             const cacheStart = this.caches.length;
+            const headerStart = this.bodyHeaders.length;
             const lines = spell();
             const cacheEnd = this.caches.length;
-            return { source, lines, cacheStart, cacheEnd };
+            const headers = this.bodyHeaders.slice(headerStart);
+            return { source, lines, headers, cacheStart, cacheEnd };
         };
         const fnUnits = functions.map((fn) =>
             captureUnit(fn.declaration.getSourceFile().fileName, () =>
@@ -1324,7 +1369,7 @@ class ProgramEmitter {
                 (moduleParts[0]!.key !== entryKey ||
                     moduleParts[0]!.parts.length > 1));
 
-        const headerIncludes = [
+        const sharedIncludes = [
             ...(frame
                 ? [frame.head]
                 : [
@@ -1332,8 +1377,8 @@ class ProgramEmitter {
                   ]),
             "#include <bblite/ir_runtime.hpp>",
             // The web platform objects the program reaches (`WEB_HEADERS`).
-            ...webHeaders(this.program, this.engineProgram?.absorbed).map(
-                (header) => `#include <bblite/${header}>`,
+            ...headerIncludes(
+                webHeaders(this.program, this.engineProgram?.absorbed),
             ),
         ];
         const forwardDeclEntries: {
@@ -1452,7 +1497,8 @@ class ProgramEmitter {
                 ...entryLines,
             ];
             return [
-                ...headerIncludes,
+                ...sharedIncludes,
+                ...headerIncludes(this.bodyHeaders),
                 "",
                 ...(realm ? [`namespace ${realm} {`, ""] : []),
                 ...(frame?.scene ? [frame.scene] : []),
@@ -1526,7 +1572,7 @@ class ProgramEmitter {
         const sharedCacheNames = new Set<string>();
         const collectCaches = (lines: readonly string[]): void => {
             for (const line of lines) {
-                for (const m of line.matchAll(/\bcache_\d+\b/g))
+                for (const m of line.matchAll(/\bcache_\d+(?:_\d+)?\b/g))
                     sharedCacheNames.add(m[0]);
             }
         };
@@ -1594,6 +1640,7 @@ class ProgramEmitter {
         }
 
         const entryCacheStart = this.caches.length;
+        const entryHeaderStart = this.bodyHeaders.length;
         const hasControlExit = (block: IrBlock): boolean => {
             for (const stmt of block.statements) {
                 if (
@@ -1699,6 +1746,7 @@ class ProgramEmitter {
                     const localCaches = unitLocalCaches(chunk);
                     const wrappedPiece: UnitPiece = {
                         source: entryFile,
+                        headers: chunk.flatMap((p) => p.headers),
                         lines: [
                             `void ${stepName}() {`,
                             ...indent(chunk.flatMap((p) => p.lines)),
@@ -1952,7 +2000,7 @@ class ProgramEmitter {
 
         const applicationHpp = [
             "#pragma once",
-            ...headerIncludes,
+            ...sharedIncludes,
             "",
             ...(frame?.sceneRegistrationPrototype
                 ? [
@@ -2059,6 +2107,9 @@ class ProgramEmitter {
             const unitCpp = [
                 "// Generated by bblitec's IR pipeline. Do not edit.",
                 `#include "${includeRel}"`,
+                ...headerIncludes(
+                    unit.pieces.flatMap((piece) => piece.headers),
+                ),
                 "",
                 ...wrapRealm([
                     "namespace bbl_program {",
@@ -2091,6 +2142,9 @@ class ProgramEmitter {
         const mainCpp = [
             "// Generated by bblitec's IR pipeline. Do not edit.",
             `#include "${headerPath}"`,
+            ...(entryOutlined
+                ? []
+                : headerIncludes(this.bodyHeaders.slice(entryHeaderStart))),
             "",
             ...wrapRealm([
                 ...(frame?.scene ? [frame.scene] : []),
@@ -3417,12 +3471,86 @@ class ProgramEmitter {
         };
     }
 
+    private applyStyleSheet(
+        scope: Scope,
+        read: IrExpression & { kind: "local" },
+        receiver: string,
+        body: (element: string) => string,
+        css: string,
+    ): string | undefined {
+        // Only a plain local binds by reference without evaluating a receiver.
+        // Leave checked unboxing inside the dispatch, after the text expression.
+        const { node } = read;
+        const local = this.readLocal(read.local, scope, node);
+        const handle = heldHandle("ui-element");
+        if (
+            !local.identifier ||
+            (local.held !== "value" && !heldEquals(local.held, handle)) ||
+            this.convert(local.cpp, local.held, handle, node) !== receiver
+        )
+            return undefined;
+        return this.dispatchStyleSheet(scope, local, node, body, css);
+    }
+
+    private dispatchStyleSheet(
+        scope: Scope,
+        receiver: Spelled,
+        node: ts.Node,
+        body: (element: string) => string,
+        css: string,
+    ): string {
+        const target = this.convert(
+            "bbl_target",
+            receiver.held,
+            heldHandle("ui-element"),
+            node,
+        );
+        const definition = `[](const ${this.heldType(receiver.held)}& bbl_target, const std::string& bbl_css) { ${body(target)} }`;
+        return `${this.dispatcher(scope, "sheet", definition)}(${receiver.cpp}, ${css});`;
+    }
+
+    private dispatcher(
+        scope: Scope,
+        kind: "sheet" | "select",
+        definition: string,
+    ): string {
+        const helpers = (scope.dispatchers ??= new Map<string, string>());
+        let name = helpers.get(definition);
+        if (!name) {
+            name = `bbl_${kind}_${helpers.size}`;
+            helpers.set(definition, name);
+        }
+        return name;
+    }
+
     /** The object whose property an engine read or store takes (`engineOperand`'s `propertyObject`). */
     private propertyObjectOperand(
         expression: IrExpression,
         scope: Scope,
     ): EngineOperand {
-        return this.engineOperand(expression, scope, undefined, false, true);
+        const object = this.engineOperand(
+            expression,
+            scope,
+            undefined,
+            false,
+            true,
+        );
+        // A realm's document engine needs no capture. Entry statements can
+        // be outlined into separate units, unlike a function body.
+        const read = unview(expression);
+        if (
+            object.handle !== "ui-element" ||
+            read.kind !== "local" ||
+            !this.engineProgram?.facts.realm ||
+            scope.function === this.program.entry ||
+            !this.openBlocks.includes(scope.function.body)
+        )
+            return object;
+        return {
+            ...object,
+            applyStyleSheet: (body, css) =>
+                this.applyStyleSheet(scope, read, object.cpp, body, css),
+        };
     }
 
     /**
@@ -3619,12 +3747,14 @@ class ProgramEmitter {
         expression: IrExpression & { kind: "element" },
         scope: Scope,
     ): Spelled | undefined {
-        if (
-            !this.engineTypeOf(expression.object) ||
-            this.expressionHasEffects(expression.object)
-        )
+        const handle = this.engineTypeOf(expression.object);
+        if (!handle || this.expressionHasEffects(expression.object))
             return undefined;
-        const names = possibleValues(expression.index);
+        let names = possibleValues(expression.index);
+        // An indexed list can supply a bounded collection key without a single
+        // known index. Test the actual key, including a missing array entry.
+        if (!names && handle === "ui-element")
+            names = childCollectionKeys(expression.index.type);
         if (
             !names ||
             names.length === 0 ||
@@ -3761,6 +3891,11 @@ class ProgramEmitter {
             : undefined;
     }
 
+    private engineCpp(spelled: EngineSpelled): string {
+        if (spelled.bodyHeader) this.bodyHeaders.push(spelled.bodyHeader);
+        return spelled.cpp;
+    }
+
     /**
      * What an engine operation or read yields: its handle, a native field's
      * primitive converted to the form storage holds `expression` in, or a
@@ -3772,20 +3907,21 @@ class ProgramEmitter {
         held: Held,
         node: ts.Node,
     ): Spelled {
+        const cpp = this.engineCpp(spelled);
         const fill = spelled.meshWalkFill
             ? { meshWalkFill: spelled.meshWalkFill }
             : {};
         if (spelled.primitive)
             return {
-                cpp: this.convert(spelled.cpp, spelled.primitive, held, node),
+                cpp: this.convert(cpp, spelled.primitive, held, node),
                 held,
             };
         // No engine spelling yields a primitive that may be absent: a value
         // it yields there is a dynamic one.
         if (!spelled.handle && optionalOf(held))
-            return { cpp: spelled.cpp, held: "value", ...fill };
+            return { cpp, held: "value", ...fill };
         return {
-            cpp: spelled.cpp,
+            cpp,
             held: spelled.handle
                 ? heldHandle(spelled.handle)
                 : spelled.value
@@ -3959,6 +4095,40 @@ class ProgramEmitter {
         );
     }
 
+    /** Evaluate the DOM receiver before an RHS that can reassign it.
+     * The captured handle must not use a dispatcher closing over the old local.
+     */
+    private storeReceiver(
+        receiver: IrExpression,
+        rhs: IrExpression,
+        scope: Scope,
+        bindings: EngineBinding[],
+    ): EngineOperand {
+        const object = this.propertyObjectOperand(receiver, scope);
+        if (object.handle !== "ui-element" || !this.expressionHasEffects(rhs))
+            return object;
+        const cpp = this.temporary();
+        bindings.push({
+            expression: receiver,
+            statements: [`const auto ${cpp} = ${object.cpp};`],
+        });
+        return {
+            cpp,
+            expression: receiver,
+            handle: object.handle,
+            ...(object.applyStyleSheet && {
+                applyStyleSheet: (body, css) =>
+                    this.dispatchStyleSheet(
+                        scope,
+                        { cpp, held: heldHandle("ui-element") },
+                        receiver.node,
+                        body,
+                        css,
+                    ),
+            }),
+        };
+    }
+
     /** A store to a handle-held object's property, as a statement; undefined for another store. */
     private engineStore(value: IrExpression, scope: Scope): string | undefined {
         // A native node-particle system's scalar, named by its indices.
@@ -4038,30 +4208,37 @@ class ProgramEmitter {
             !this.engineTypeOf(value.target.object, true)
         )
             return undefined;
-        const object = this.propertyObjectOperand(value.target.object, scope);
         // A value read lane by lane whose read runs code is bound once
         // first, where reading the object runs none.
         const bindings: EngineBinding[] = [];
-        const write = this.engine(value.node, scope).write(
-            object,
-            value.target.name,
-            this.engineOperand(
-                value.value,
-                scope,
-                this.expressionHasEffects(value.target.object)
-                    ? undefined
-                    : bindings,
-            ),
-            value,
-            value.operator,
+        const object = this.storeReceiver(
+            value.target.object,
+            value.value,
+            scope,
+            bindings,
         );
-        return bindings.length === 0 || write === undefined
+        const write = this.engineCpp(
+            this.engine(value.node, scope).write(
+                object,
+                value.target.name,
+                this.engineOperand(
+                    value.value,
+                    scope,
+                    this.expressionHasEffects(value.target.object)
+                        ? undefined
+                        : bindings,
+                ),
+                value,
+                value.operator,
+            ),
+        );
+        return bindings.length === 0
             ? write
             : `{ ${bindings.flatMap((binding) => binding.statements).join(" ")} ${write} }`;
     }
 
     /**
-     * `object.name = <engine object>` whose value is read
+     * An engine property assignment whose value is read
      * (`const camera = (scene.camera = createArcRotateCamera(...))`): the
      * value bound once, stored through the engine spelling, and yielded;
      * undefined for another assignment.
@@ -4100,18 +4277,30 @@ class ProgramEmitter {
                 node,
                 "A store on an engine object whose receiver runs code, read as a value, is not spelled yet.",
             );
+        const bindings: EngineBinding[] = [];
+        const receiver = this.storeReceiver(
+            target.object,
+            expression.value,
+            scope,
+            bindings,
+        );
+        const capture = bindings
+            .flatMap((binding) => binding.statements)
+            .join(" ");
         const value = this.engineOperand(expression.value, scope);
         if (value.handle) {
             const stored = this.temporary();
-            const write = this.engine(node, scope).write(
-                this.propertyObjectOperand(target.object, scope),
-                target.name,
-                { ...value, cpp: stored },
-                expression,
-                undefined,
+            const write = this.engineCpp(
+                this.engine(node, scope).write(
+                    receiver,
+                    target.name,
+                    { ...value, cpp: stored },
+                    expression,
+                    undefined,
+                ),
             );
             return {
-                cpp: `[&]() { auto ${stored} = ${value.cpp}; ${write} return ${this.convert(stored, heldHandle(value.handle), kind, node)}; }()`,
+                cpp: `[&]() { ${capture}auto ${stored} = ${value.cpp}; ${write} return ${this.convert(stored, heldHandle(value.handle), kind, node)}; }()`,
                 held: kind,
             };
         }
@@ -4119,27 +4308,36 @@ class ProgramEmitter {
         if (
             spelled.held === "boolean" ||
             spelled.held === "number" ||
-            spelled.held === "string"
+            spelled.held === "string" ||
+            (receiver.handle === "ui-element" && spelled.held === "value")
         ) {
             const stored = this.temporary();
+            // The setter converts its input; the assignment yields the original value.
+            const bound = { cpp: stored, held: spelled.held };
             const operand: EngineOperand = {
+                boxed: () => this.boxed(bound, node),
+                stringified: () => this.stringOf(bound, node),
                 cpp: stored,
                 expression: expression.value,
                 ...(spelled.held === "boolean"
                     ? { asBoolean: () => stored }
                     : spelled.held === "number"
                       ? { asNumber: () => stored }
-                      : { text: () => stored }),
+                      : spelled.held === "string"
+                        ? { text: () => stored }
+                        : {}),
             };
-            const write = this.engine(node, scope).write(
-                this.propertyObjectOperand(target.object, scope),
-                target.name,
-                operand,
-                expression,
-                undefined,
+            const write = this.engineCpp(
+                this.engine(node, scope).write(
+                    receiver,
+                    target.name,
+                    operand,
+                    expression,
+                    undefined,
+                ),
             );
             return {
-                cpp: `[&]() { const auto ${stored} = ${spelled.cpp}; ${write} return ${this.convert(stored, spelled.held, kind, node)}; }()`,
+                cpp: `[&]() { ${capture}const auto ${stored} = ${spelled.cpp}; ${write} return ${this.convert(stored, spelled.held, kind, node)}; }()`,
                 held: kind,
             };
         }
@@ -4864,6 +5062,70 @@ class ProgramEmitter {
         };
     }
 
+    /** Large case splits can repeat the entire selector for each consumer.
+     * Only parameter tests are in scope at the start of the function body. */
+    private selectorScope(
+        scope: Scope,
+        branches: readonly { test: IrExpression }[],
+    ): Scope | undefined {
+        const fn = scope.function;
+        // Keep short chains inline. A function creating its own engine
+        // cannot refer to that local from the parameter prologue.
+        if (
+            branches.length < 16 ||
+            fn === this.program.entry ||
+            fn === this.engineProgram?.facts.engineLocal?.function ||
+            fn.async ||
+            fn.generator ||
+            !this.openBlocks.includes(fn.body)
+        )
+            return undefined;
+        const eligible = (test: IrExpression): boolean => {
+            const e = unview(test);
+            switch (e.kind) {
+                case "constant":
+                    return true;
+                case "local":
+                    return fn.parameters.some((p) => p.local === e.local);
+                case "property":
+                    return eligible(e.object);
+                case "logical":
+                case "binary":
+                    return eligible(e.left) && eligible(e.right);
+                case "unary":
+                    return eligible(e.operand);
+                default:
+                    return false;
+            }
+        };
+        if (!branches.every((b) => eligible(b.test))) return undefined;
+        scope.selectorReads ??= new Map();
+        return { ...scope, selecting: true };
+    }
+
+    /** Re-evaluate the ordered, short-circuiting tests on every use. Even when
+     * all arms have one spelling, getters may run, mutate a parameter or throw. */
+    private selectedBranch(
+        scope: Scope,
+        branches: readonly { test: Spelled; then: string }[],
+        otherwise: string,
+    ): string {
+        const tests = branches.map(
+            ({ test }, index) => `if (${test.cpp}) return ${index};`,
+        );
+        const select = this.dispatcher(
+            scope,
+            "select",
+            `[&]() -> int {\n${tests.join("\n")}\nreturn ${branches.length};\n}`,
+        );
+        if (branches.every(({ then }) => then === otherwise))
+            return `static_cast<void>(${select}());\nreturn ${otherwise};`;
+        const cases = branches.map(
+            ({ then }, index) => `case ${index}: return ${then};`,
+        );
+        return `switch (${select}()) {\n${cases.join("\n")}\ndefault: return ${otherwise};\n}`;
+    }
+
     /**
      * An expression's truthiness as a test: `&&`, `||` and `!` of
      * tests, short-circuiting as they do, with no value between.
@@ -5086,7 +5348,12 @@ class ProgramEmitter {
     // ── naming and scope ──────────────────────────────────────────────
 
     private localBaseName(local: IrLocal): string {
-        return `${this.globals.has(local) ? "g" : "l"}${local.id}_${identifier(local.name)}`;
+        const id =
+            this.program.modules.length > 1
+                ? this.bindingIds.get(local)
+                : local.id;
+        if (id === undefined) throw new Error("Missing emitted binding id.");
+        return `${this.globals.has(local) ? "g" : "l"}${id}_${identifier(local.name)}`;
     }
 
     private localName(local: IrLocal): string {
@@ -5246,7 +5513,7 @@ class ProgramEmitter {
     }
 
     private temporary(): string {
-        const name = `t${++this.temporaries}`;
+        const name = `t${this.scopePrefix}${++this.temporaries}`;
         this.unchanging.add(name);
         this.variableNames.add(name);
         return name;
@@ -5271,7 +5538,7 @@ class ProgramEmitter {
 
     /** A new inline cache for an access site, declared thread-local at namespace scope. */
     private cache(kind: "PropertyCache" | "MethodCache"): string {
-        const name = `cache_${this.caches.length}`;
+        const name = `cache_${this.scopePrefix}${this.caches.length - this.firstCache}`;
         this.caches.push({
             name,
             decl: `thread_local bbl::ir::${kind} ${name};`,
@@ -5649,6 +5916,12 @@ class ProgramEmitter {
     }
 
     private scopeOf(fn: IrFunction, result: Held): Scope {
+        if (this.program.modules.length > 1) {
+            this.scopePrefix = `${fn.id}_`;
+            this.temporaries = 0;
+            this.labels = 0;
+            this.firstCache = this.caches.length;
+        }
         return {
             function: fn,
             result,
@@ -5675,8 +5948,16 @@ class ProgramEmitter {
             if (!parameter.initializer && !this.celled(local)) return [];
             const kind = parameter.rest ? "value" : this.localHeld(local);
             const input = this.parameterName(parameter);
+            // Forwarding an optional struct can supply an empty reference
+            // inside an engaged argument. Only undefined selects the default.
+            const struct = structOf(kind);
+            const supplied =
+                struct !== undefined &&
+                this.nativeStruct(struct).absent === "undefined"
+                    ? `${input}.has_value() && *${input}`
+                    : `${input}.has_value()`;
             const value = parameter.initializer
-                ? `${input}.has_value() ? bbl::js::take_temporary(*${input}) : ${this.heldType(kind)}(${this.expression(parameter.initializer, kind, scope)})`
+                ? `${supplied} ? bbl::js::take_temporary(*${input}) : ${this.heldType(kind)}(${this.expression(parameter.initializer, kind, scope)})`
                 : `bbl::js::take_temporary(${input})`;
             return [this.declaration(local, value)];
         });
@@ -5792,8 +6073,20 @@ class ProgramEmitter {
 
     /** The body's statements, then its end: running off it returns undefined, which only a dynamic result holds. */
     private bodyStatements(fn: IrFunction, scope: Scope): string[] {
-        const body = this.block(fn.body, scope);
-        if (this.blockDefinitelyExits(fn.body)) return body;
+        const statements = this.block(fn.body, scope);
+        const prologue: string[] = [];
+        // Allocate real thread-local sites only after spelling succeeds. Engine
+        // operands may be spelled twice, rewinding speculative cache allocations.
+        for (const name of scope.selectorReads?.values() ?? [])
+            prologue.push(
+                `[[maybe_unused]] auto& ${name} = ${this.cache("PropertyCache")};`,
+            );
+        for (const [definition, name] of scope.dispatchers ?? [])
+            prologue.push(`const auto ${name} = ${definition};`);
+        const lines = prologue.length
+            ? prologue.concat(statements)
+            : statements;
+        if (this.blockDefinitelyExits(fn.body)) return lines;
         const exit = scope.async ? "co_return" : "return";
         const end = scope.generator
             ? ["co_return;"]
@@ -5806,7 +6099,7 @@ class ProgramEmitter {
                   : [
                         'throw bbl::ir::Unsupported("A function whose result is unboxed returned undefined.");',
                     ];
-        return [...body, ...end];
+        return [...lines, ...end];
     }
 
     /**
@@ -5975,7 +6268,7 @@ class ProgramEmitter {
             ? (options.localCacheStart ?? this.caches.length)
             : 0;
         for (let index = start; index < this.caches.length; ++index)
-            reset(`cache_${index}`);
+            reset(this.caches[index]!.name);
         if (options?.extraResets) resets.push(...options.extraResets);
         return resets;
     }
@@ -6547,7 +6840,7 @@ class ProgramEmitter {
         label: string | undefined,
         emit: (target: JumpTarget) => string[],
     ): string[] {
-        const index = ++this.labels;
+        const index = `${this.scopePrefix}${++this.labels}`;
         const target: JumpTarget = {
             kind,
             label,
@@ -7183,7 +7476,7 @@ class ProgramEmitter {
             ];
         };
         if (!statement.finalizer) return guarded();
-        const index = ++this.labels;
+        const index = `${this.scopePrefix}${++this.labels}`;
         const frame: FinallyFrame = {
             label: `finally_${index}`,
             completion: `completion_${index}`,
@@ -7350,13 +7643,17 @@ class ProgramEmitter {
                 ? natural.absent
                 : undefined;
         return {
-            cpp: this.convert(
-                natural.cpp,
-                natural.held,
-                kind,
-                expression.node,
-                natural.absent,
-            ),
+            // Only reuse a borrowed read. A native array's bounds check
+            // throws a catchable error; an invalid unbox must propagate.
+            cpp: natural.borrowed
+                ? this.converted(natural, kind, expression.node)
+                : this.convert(
+                      natural.cpp,
+                      natural.held,
+                      kind,
+                      expression.node,
+                      natural.absent,
+                  ),
             held: kind,
             ...(absent !== undefined ? { absent } : {}),
             ...awaited,
@@ -7550,7 +7847,7 @@ class ProgramEmitter {
                     expression.name,
                     node,
                     scope,
-                    expression.ownProperties === true,
+                    expression.windowUse !== undefined,
                 );
             case "class":
                 return {
@@ -7748,6 +8045,7 @@ class ProgramEmitter {
                     expression.name,
                     node,
                     expression,
+                    scope.selecting ? scope.selectorReads : undefined,
                 );
             }
             case "element": {
@@ -7906,6 +8204,7 @@ class ProgramEmitter {
                         },
                         node,
                         !key.effects || key.constant,
+                        expression.object.type,
                     ),
                 );
             }
@@ -8085,24 +8384,27 @@ class ProgramEmitter {
                     tail = tail.otherwise;
                 }
                 if (branches.length >= 4) {
+                    const selector = this.selectorScope(scope, branches);
                     const {
                         value: { emitted, otherwise },
                         awaitNode: branchAwait,
                     } = this.trackAwait(() => ({
                         emitted: branches.map((branch) => ({
-                            test: this.test(branch.test, scope),
+                            test: this.test(branch.test, selector ?? scope),
                             then: this.expression(branch.then, kind, scope),
                         })),
                         otherwise: this.expression(tail, kind, scope),
                     }));
                     if (branchAwait === undefined) {
-                        const body = [
-                            ...emitted.map(
-                                ({ test, then }) =>
-                                    `if (${test.cpp}) return ${then};`,
-                            ),
-                            `return ${otherwise};`,
-                        ].join("\n");
+                        const body = selector
+                            ? this.selectedBranch(scope, emitted, otherwise)
+                            : [
+                                  ...emitted.map(
+                                      ({ test, then }) =>
+                                          `if (${test.cpp}) return ${then};`,
+                                  ),
+                                  `return ${otherwise};`,
+                              ].join("\n");
                         return {
                             cpp: this.immediate(
                                 this.heldType(kind),
@@ -8321,7 +8623,35 @@ class ProgramEmitter {
         name: string,
         node: ts.Node,
         site?: { readonly object: IrExpression; readonly name: string },
+        selectorReads?: Map<string, string>,
     ): Spelled {
+        const canvas = site && offscreenMember(site);
+        if (canvas) {
+            this.bodyHeaders.push(IR_CANVAS_HEADER);
+            const self = this.boxed(object, node);
+            if (canvas === "OffscreenCanvasRenderingContext2D") {
+                if (name === "canvas")
+                    return {
+                        cpp: `bbl::ir::offscreen_context(${self})`,
+                        held: heldHandle("offscreen-canvas"),
+                    };
+                return (
+                    offscreen2DReadCpp(self, name) ??
+                    refuse(node, `Offscreen 2D ${name} is not supported.`)
+                );
+            } else if (name === "width" || name === "height") {
+                return {
+                    cpp:
+                        canvas === "ImageBitmap"
+                            ? `bbl::ir::image_bitmap(${self}).${name}()`
+                            : offscreenCanvasSizeCpp(
+                                  `bbl::ir::offscreen_canvas(${self})`,
+                                  name,
+                              ),
+                    held: "number",
+                };
+            }
+        }
         if (object.held === "string" && name === "length")
             return {
                 cpp: jsStringLength(object.cpp),
@@ -8479,7 +8809,12 @@ class ProgramEmitter {
                 numeric: `bbl::ir::field_number(${receiver}, ${field}, ${key})`,
                 checked: `bbl::ir::field_number_checked(${receiver}, ${field}, ${key})`,
             };
-        const cache = this.cache("PropertyCache");
+        let cache: string;
+        if (selectorReads) {
+            const read = `bbl::ir::get(${receiver}, ${key})`;
+            cache = selectorReads.get(read) ?? `bbl_read_${selectorReads.size}`;
+            selectorReads.set(read, cache);
+        } else cache = this.cache("PropertyCache");
         if (
             site &&
             site.name !== "setSinkId" &&
@@ -8559,6 +8894,26 @@ class ProgramEmitter {
         scope: Scope,
         site?: { readonly object: IrExpression; readonly name: string },
     ): string {
+        const canvas = site && offscreenMember(site);
+        if (
+            canvas === "OffscreenCanvas" &&
+            (name === "width" || name === "height")
+        )
+            return this.engineCpp(
+                offscreenCanvasSizeStoreCpp(
+                    `bbl::ir::offscreen_canvas(${object})`,
+                    name,
+                    `bbl::ir::to_number(${value})`,
+                ),
+            );
+        const stored =
+            canvas === "OffscreenCanvasRenderingContext2D"
+                ? offscreen2DStoreCpp(object, name, value)
+                : undefined;
+        if (stored) {
+            this.bodyHeaders.push(IR_CANVAS_HEADER);
+            return `${stored};`;
+        }
         const field = site && this.fieldSlot(site);
         return field
             ? `bbl::ir::set_field(${object}, ${field}, ${stringLiteral(name)}, ${value}${scope.strictness});`
@@ -8574,6 +8929,7 @@ class ProgramEmitter {
         index: Spelled,
         node: ts.Node,
         stateless = false,
+        receiverType?: ts.Type,
     ): Spelled {
         if (object.held === "json") {
             const key =
@@ -8610,6 +8966,11 @@ class ProgramEmitter {
         const receiver = simple
             ? this.receiver(object, node)
             : this.boxed(object, node);
+        // A type hint selects a guarded fast path, never a reinterpretation.
+        const lane =
+            receiverType && index.held === "number"
+                ? typedArrayClassElementCpp(libraryName(receiverType) ?? "")
+                : undefined;
         return {
             cpp: `bbl::ir::element(${receiver}, ${key})`,
             held: "value",
@@ -8618,7 +8979,7 @@ class ProgramEmitter {
                 : {}),
             ...(index.held === "number"
                 ? {
-                      numeric: `bbl::ir::element_number(${receiver}, ${key})`,
+                      numeric: `bbl::ir::element_number${lane ? `<${lane}>` : ""}(${receiver}, ${key})`,
                       checked: `bbl::ir::element_number_checked(${receiver}, ${key})`,
                   }
                 : {}),
@@ -8784,13 +9145,7 @@ class ProgramEmitter {
                 }
                 if (library.kind === "global") {
                     if (isTopLevelWindow(library.name)) {
-                        const windowObj =
-                            this.globalValues.get("window") ??
-                            this.firstUseGlobal(
-                                "window",
-                                "global_window",
-                                "bbl::ir::make_literal()",
-                            );
+                        const windowObj = "bbl::ir::window_object()";
                         const cache = this.cache("PropertyCache");
                         return {
                             prelude: [],
@@ -9654,16 +10009,18 @@ class ProgramEmitter {
                 const old = this.temporary();
                 const next = this.temporary();
                 const step = expression.operator === "++" ? "+" : "-";
-                const write = this.engine(node, scope).write(
-                    objOperand,
-                    target.name,
-                    {
-                        cpp: next,
+                const write = this.engineCpp(
+                    this.engine(node, scope).write(
+                        objOperand,
+                        target.name,
+                        {
+                            cpp: next,
+                            expression,
+                            asNumber: () => next,
+                        },
                         expression,
-                        asNumber: () => next,
-                    },
-                    expression,
-                    undefined,
+                        undefined,
+                    ),
                 );
                 return {
                     cpp: `[&]() { const auto ${obj} = ${receiver.cpp}; const double ${old} = ${read.cpp}; const double ${next} = ${old} ${step} 1.0; ${write} return ${this.convert(expression.prefix ? next : old, "number", kind, node)}; }()`,
@@ -10327,6 +10684,17 @@ class ProgramEmitter {
                 held: "boolean",
             };
         }
+        // The left operand is evaluated before resolving an absent constructor.
+        if (right?.kind === "unbound" && scope)
+            return {
+                cpp: `(static_cast<void>(${value}), static_cast<void>(${this.expression(right, undefined, scope)}), false)`,
+                held: "boolean",
+            };
+        if (right?.kind === "constant" && right.value === undefined)
+            return {
+                cpp: `(static_cast<void>(${value}), []() -> bool { throw bbl::js::NamedError("TypeError", "Right-hand side of instanceof is not an object"); }())`,
+                held: "boolean",
+            };
         const declarations = right?.type.getSymbol()?.getDeclarations() ?? [];
         const cls =
             right?.kind === "class"
@@ -10501,7 +10869,7 @@ class ProgramEmitter {
         name: string,
         node: ts.Node,
         scope: Scope,
-        ownProperties: boolean,
+        windowValue: boolean,
     ): Spelled {
         const value = IR_GLOBAL_VALUES.get(name)?.(
             this.intrinsicSpelling(node, scope),
@@ -10522,13 +10890,13 @@ class ProgramEmitter {
         if (accessor) return { cpp: accessor, held: "number" };
         // The Window, a top-level browsing context's every name of it
         // (`isTopLevelWindow`), compared by identity (`event.source !==
-        // window.parent`) or holding the program's own properties
-        // (`ownProperties`): one object for all of them. Any other use reads
+        // window.parent`), carrying program properties or forwarded as an
+        // EventTarget: one object for all of them. Any other use reads
         // members the object does not hold, so it refuses.
         if (isTopLevelWindow(name)) {
             const comparison = outermostWrapper(node).parent;
             if (
-                !ownProperties &&
+                !windowValue &&
                 (!ts.isBinaryExpression(comparison) ||
                     !equalityOperator(comparison.operatorToken.kind))
             )
@@ -10536,13 +10904,7 @@ class ProgramEmitter {
                     node,
                     `The Window (${name}) read as a value other than an identity comparison's operand is not spelled yet.`,
                 );
-            const window =
-                this.globalValues.get("window") ??
-                this.firstUseGlobal(
-                    "window",
-                    "global_window",
-                    "bbl::ir::make_literal()",
-                );
+            const window = "bbl::ir::window_object()";
             return { cpp: window, held: "value" };
         }
         const arity = IR_GLOBAL_FUNCTIONS.get(name);
@@ -12381,20 +12743,13 @@ class ProgramEmitter {
                         scope,
                         expression,
                     );
-                // Structural EventTarget interfaces (e.g. `{ addEventListener(...) }`)
-                // in a realm program may receive `window`, `document`, a `UiElementHandle`,
-                // or a plain JS mock object: dispatch through EventTarget.prototype.*
-                // which checks for a JS own method first and falls back to native DOM targets.
-                if (
-                    this.engineProgram?.facts.realm &&
-                    (callee.name === "addEventListener" ||
-                        callee.name === "removeEventListener") &&
-                    expression.arguments.length >= 2 &&
-                    expression.arguments.length <= 3 &&
-                    !expression.arguments.some((a) => a.spread)
-                ) {
+                const listener = structuralListenerName(
+                    expression,
+                    this.engineProgram?.facts,
+                );
+                if (listener) {
                     return this.intrinsicCall(
-                        `EventTarget.prototype.${callee.name}`,
+                        listener,
                         this.receiverOperand(callee.receiver, scope),
                         expression.arguments,
                         scope,
@@ -12570,12 +12925,17 @@ class ProgramEmitter {
         const boundName = evalOnce ? this.temporary() : undefined;
         const boundObject = boundName ? { ...object, cpp: boundName } : object;
         const stores = names.map((name) =>
-            engine.write(
-                boundObject,
-                name,
-                field(name) ??
-                    refuse(node, `Object.assign's ${name} is not read here.`),
-                expression,
+            this.engineCpp(
+                engine.write(
+                    boundObject,
+                    name,
+                    field(name) ??
+                        refuse(
+                            node,
+                            `Object.assign's ${name} is not read here.`,
+                        ),
+                    expression,
+                ),
             ),
         );
         const prelude = boundName
@@ -13785,18 +14145,14 @@ class ProgramEmitter {
                             callee.optional,
                             true,
                         );
-                        if (
-                            !link.optional &&
-                            this.engineProgram?.facts.realm &&
-                            (callee.name === "addEventListener" ||
-                                callee.name === "removeEventListener") &&
-                            link.arguments.length >= 2 &&
-                            link.arguments.length <= 3 &&
-                            !link.arguments.some((a) => a.spread)
-                        ) {
+                        const listener = structuralListenerName(
+                            link,
+                            this.engineProgram?.facts,
+                        );
+                        if (listener) {
                             return as(
                                 this.intrinsicCall(
-                                    `EventTarget.prototype.${callee.name}`,
+                                    listener,
                                     receiver,
                                     link.arguments,
                                     scope,
@@ -14023,13 +14379,7 @@ class ProgramEmitter {
                     call?.kind === "call" && call.callee.kind === "intrinsic"
                         ? call.callee.receiver
                         : undefined;
-                // An optional chain's receiver is its present value.
-                const [present, ...others] = receiver
-                    ? presentMembers(receiver.type)
-                    : [];
-                return present && others.length === 0
-                    ? libraryName(present.getSymbol())
-                    : undefined;
+                return intrinsicInterface(receiver);
             },
             surfaceCanvasEngine,
             surfaceClientBox: () => {
@@ -14549,6 +14899,14 @@ class ProgramEmitter {
         speller = IR_INTRINSICS.get(name),
     ): Spelled {
         const node = site.node;
+        const header = IR_BODY_HEADERS.get(name);
+        if (header) this.bodyHeaders.push(header);
+        if (
+            site.kind === "call" &&
+            site.callee.kind === "intrinsic" &&
+            offscreen2DCall(name, site.callee.receiver)
+        )
+            this.bodyHeaders.push(IR_CANVAS_HEADER);
         if (receiver) receiver = this.presentNativeOperand(receiver, node);
         // A native array's construction and methods are the native array's.
         const result = this.heldOf(site);

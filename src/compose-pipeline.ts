@@ -20,11 +20,7 @@ import {
 // emitter options are assembled" in a compile: the scene arms, the PBR
 // variant table composed through the pin per (material, mesh, scene arm),
 // the Standard family's composition, and the mesh-feature tables both key
-// on. Moved here from `cli.ts` as text motion (the monolith-remainder
-// audit item) along the same Context seam the compiler rounds used: the
-// context mirrors the host's names (`result`, `outputPath`, ...) so the
-// moved body reads exactly as it did inline, and the values the remainder
-// of `main` consumes travel back in the returned record.
+// on. Composition reads the same packaged documents as asset activation.
 import { dirname, resolve } from "node:path";
 import { executeModuleGraph } from "./executed-module-graph.js";
 import {
@@ -35,7 +31,8 @@ import {
 } from "./pinned-material-plugins.js";
 import { findRepositoryRoot } from "./upstream-source.js";
 import type { AssetFeatureJoin } from "./asset-feature-join.js";
-import { glbDocument } from "./gltf-document.js";
+import { gltfAssetDocument } from "./asset-specializer.js";
+import type { JsonRecord } from "./json-fields.js";
 import { nodeGeometryAssetRefusal } from "./node-geometry-assets.js";
 import type { CompileAsset, CompileResult } from "./compiler/types.js";
 import type { GeneratedTree } from "./generated-tree.js";
@@ -91,10 +88,9 @@ import {
     registerPinnedMeshOpacity,
 } from "./lowering/mesh-opacity.js";
 
-/** What the moved orchestration reads from `main`, under `main`'s names. */
 interface ComposePipelineContext {
     result: CompileResult;
-    outputPath: string;
+    documents: ReadonlyMap<string, JsonRecord>;
     /** What the assets joined, and the activation plan decided with it. */
     assetJoin: AssetFeatureJoin;
     tree: GeneratedTree;
@@ -399,7 +395,7 @@ function scenePbrMeshFeatureSets(
 // and the runtime selects the one its own light walk produces.
 export async function composeScenePipeline({
     result,
-    outputPath,
+    documents,
     assetJoin,
     tree,
 }: ComposePipelineContext): Promise<ComposedScenePipeline> {
@@ -458,7 +454,7 @@ export async function composeScenePipeline({
         CompileAsset,
         ReturnType<typeof gltfRenderableFeatures>
     >();
-    const gltfMaterialCountsByAsset = new Map<CompileAsset, number>();
+    const gltfMaterialCountsByAsset = new Map<CompileAsset, Promise<number>>();
     const gltfMaterialCompositionsByAsset = new Map<
         CompileAsset,
         ReturnType<typeof composeGltfMaterials>
@@ -624,7 +620,7 @@ export async function composeScenePipeline({
             let pendingFeatures = gltfRenderableFeaturesByAsset.get(asset);
             if (!pendingFeatures) {
                 pendingFeatures = gltfRenderableFeatures(
-                    resolve(outputPath, "assets", asset.output),
+                    gltfAssetDocument(documents, asset),
                 );
                 gltfRenderableFeaturesByAsset.set(asset, pendingFeatures);
             }
@@ -794,13 +790,12 @@ export async function composeScenePipeline({
               )
             : meshOpacity.decorate([await proceduralRenderableFeatures()]);
     const gltfMaterialCounts = await Promise.all(
-        gltfAssets.map(async (asset) => {
-            const cached = gltfMaterialCountsByAsset.get(asset);
-            if (cached !== undefined) return cached;
-            const count = await gltfMaterialCount(
-                resolve(outputPath, "assets", asset.output),
-            );
-            gltfMaterialCountsByAsset.set(asset, count);
+        gltfAssets.map((asset) => {
+            let count = gltfMaterialCountsByAsset.get(asset);
+            if (!count) {
+                count = gltfMaterialCount(gltfAssetDocument(documents, asset));
+                gltfMaterialCountsByAsset.set(asset, count);
+            }
             return count;
         }),
     );
@@ -910,7 +905,7 @@ export async function composeScenePipeline({
     let assetMetallicReflectanceRegistered = false;
     for (const [assetIndex, asset] of gltfAssets.entries()) {
         const materialIndexBase = assetMaterialBases[assetIndex]!;
-        const path = resolve(outputPath, "assets", asset.output);
+        const document = gltfAssetDocument(documents, asset);
         // The scene facts every material sees, plus the ones this container
         // alone carries: `setPbrUnlit` over its own flattened mesh list is
         // the container's, not the scene's, so it travels with the asset.
@@ -926,7 +921,7 @@ export async function composeScenePipeline({
                 ? {
                       sceneLightmap: {
                           materials: await gltfLightmapMaterials(
-                              glbDocument(path) ?? {},
+                              document,
                               asset.sceneLightmap.meshNamePredicate,
                               asset.selectedVariant,
                           ),
@@ -954,7 +949,7 @@ export async function composeScenePipeline({
         let pendingComposition = gltfMaterialCompositionsByAsset.get(asset);
         if (!pendingComposition) {
             pendingComposition = composeGltfMaterials(
-                path,
+                document,
                 assetComposeOptions,
             );
             gltfMaterialCompositionsByAsset.set(asset, pendingComposition);
@@ -964,7 +959,7 @@ export async function composeScenePipeline({
             (material) => material.metallicReflectanceRegistered,
         );
         const variants = await composeRenderableVariants(
-            path,
+            document,
             sceneArms,
             materialIndexBase,
             {
@@ -1007,7 +1002,7 @@ export async function composeScenePipeline({
         if (assetMaterialMeshFeatures.length > 0) {
             composedVariants.push(
                 ...(await composeRenderableVariants(
-                    path,
+                    document,
                     sceneArms,
                     materialIndexBase,
                     {
@@ -1022,7 +1017,7 @@ export async function composeScenePipeline({
         for (const materialView of dynamicCasterViews) {
             composedVariants.push(
                 ...(await composeRenderableVariants(
-                    path,
+                    document,
                     sceneArms,
                     materialIndexBase,
                     {
@@ -1562,15 +1557,12 @@ export async function composeScenePipeline({
     const nodeVariants: NodeVariantManifestEntry[] = [];
     if (result.manifest.nodeMaterials.length > 0 && geometryTasks.length > 0) {
         for (const asset of uniqueGltfAssets) {
-            const document = glbDocument(
-                resolve(outputPath, "assets", asset.output),
+            const reason = await nodeGeometryAssetRefusal(
+                gltfAssetDocument(documents, asset),
             );
-            const reason = document
-                ? await nodeGeometryAssetRefusal(document)
-                : "an unreadable glTF document";
             // The per-document half of the node-geometry rule in the
             // unsupported-combination table (`generation-refusal.ts`):
-            // evaluated here because only this walk has the documents.
+            // evaluated here for the node materials that reach geometry tasks.
             if (reason)
                 refuseGeneration(
                     "renderer:geometry-output",

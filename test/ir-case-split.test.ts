@@ -3,7 +3,9 @@ import test from "node:test";
 import { engineCallName, objectField, unview } from "../src/ir/engine.js";
 import type { IrExpression, IrFunction } from "../src/ir/model.js";
 import { walkFunction } from "../src/ir/walk.js";
-import { staged } from "./ir-fixture.js";
+import { selectedMaterial } from "../src/ir/engine-reach-materials.js";
+import type { Reached } from "../src/ir/engine-reach-state.js";
+import { engineProgram, staged } from "./ir-fixture.js";
 
 const VERTEX = `struct VertexOutput { @builtin(position) position: vec4<f32>, };
 @vertex fn mainVertex(input: VertexInput) -> VertexOutput {
@@ -38,6 +40,76 @@ function constantField(
     const value = field && unview(field);
     return value?.kind === "constant" ? value.value : undefined;
 }
+
+test("a split material helper receives its selector in nested calls and parameter defaults", () => {
+    for (const header of [
+        "function make(tint: number, inner?: unknown)",
+        "const make = (tint: number, inner?: unknown) =>",
+    ]) {
+        const { ir, dump } = staged(
+            engineProgram(
+                `    ${header} {
+        const mat = createPbrMaterial({});
+        setPbrMetallicReflectance(mat, { color: [1, tint, 0] });
+        return mat;
+    }
+    function other(mat = make(0.75)) { return mat; }
+    const a = createBox(engine);
+    a.material = make(0.25, make(0.5));
+    addToScene(scene, a);
+    const b = createBox(engine);
+    b.material = other();
+    addToScene(scene, b);`,
+                {
+                    imports: [
+                        "createPbrMaterial",
+                        "setPbrMetallicReflectance",
+                        "createBox",
+                        "addToScene",
+                    ],
+                },
+            ),
+            "split-default.ts",
+        );
+        const make = ir.functions.find((fn) => fn.name === "make");
+        assert.ok(make, dump);
+        assert.equal(make.parameters.length, 3, dump);
+        const calls: unknown[][] = [];
+        for (const fn of ir.functions)
+            walkFunction(fn, (expression) => {
+                if (expression.kind !== "call") return;
+                const callee = expression.callee;
+                const local = callee.kind === "value" && unview(callee.value);
+                if (
+                    !(callee.kind === "function" && callee.function === make) &&
+                    !(
+                        local &&
+                        local.kind === "local" &&
+                        local.local.name === "make"
+                    )
+                )
+                    return;
+                calls.push([
+                    fn.name,
+                    ...expression.arguments.map((arg) => {
+                        const value = unview(arg.value);
+                        if (value.kind === "call") return "nested";
+                        assert.equal(value.kind, "constant");
+                        return value.value;
+                    }),
+                ]);
+            });
+        assert.deepEqual(
+            calls,
+            [
+                ["main", 0.25, "nested", 0],
+                ["main", 0.5, undefined, 1],
+                ["other", 0.75, undefined, 2],
+            ],
+            dump,
+        );
+    }
+});
 
 test("splits createShaderMaterial across cooperating option paths, PRESENT records, and uniforms spreads", () => {
     const { ir, dump } = staged(
@@ -1002,6 +1074,36 @@ main().catch(console.error);
             dump,
         );
     }
+});
+
+test("shader choices combine overlapping variants but never hide an unknown or slotted material", () => {
+    const shader = (name: string): Reached => ({
+        kind: "material",
+        value: { kind: "material", cpp: "", sceneShaderVariant: name },
+    });
+    const first = selectedMaterial([shader("z"), shader("a")]);
+    const second = selectedMaterial([shader("b"), shader("z")]);
+    const selected = selectedMaterial([first, second, shader("a")]);
+    assert.ok(selected?.kind === "material");
+    assert.deepEqual(selected.value.possibleSceneShaderVariants, [
+        "a",
+        "b",
+        "z",
+    ]);
+    const single = selectedMaterial([shader("z"), shader("z"), shader("z")]);
+    assert.ok(single?.kind === "material");
+    assert.equal(single.value.sceneShaderVariant, "z");
+    assert.equal(selectedMaterial([first, undefined, second]), undefined);
+    const slotted: Reached = {
+        kind: "material",
+        value: {
+            kind: "material",
+            cpp: "",
+            sceneShaderVariant: "x",
+            sceneMaterialSlot: 0,
+        },
+    };
+    assert.equal(selectedMaterial([first, slotted, second]), undefined);
 });
 
 test("records multi-variant ShaderMaterial assignment onto an unknown-profile mesh with runtime layout check", () => {

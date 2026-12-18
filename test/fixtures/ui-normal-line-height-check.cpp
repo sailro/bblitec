@@ -1,11 +1,6 @@
 #include "pal_ui_rml.cpp"
+#include "ui-headless-fixture.hpp"
 #include <cassert>
-
-namespace bbl::pal {
-std::string asset_path(std::string_view) { throw std::runtime_error("Unexpected asset read"); }
-std::string environment_variable(const char*) { return {}; }
-double performance_milliseconds() { return 0; }
-} // namespace bbl::pal
 
 int main() {
     using namespace bbl;
@@ -49,6 +44,10 @@ int main() {
         update();
         assert(element(parent)->GetLineHeight() == 24);
         assert(element(child)->GetLineHeight() == 20);
+        ui_set_style_property(engine, parent, "line-height", "200%");
+        update();
+        assert(element(parent)->GetLineHeight() == 24);
+        assert(element(child)->GetLineHeight() == 24);
         ui_set_style_property(engine, parent, "line-height", "30px");
         update();
         assert(element(parent)->GetLineHeight() == 30);

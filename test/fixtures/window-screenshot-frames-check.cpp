@@ -1,7 +1,9 @@
 #include "pal_ui_rml.cpp"
 #include "window-frame-clock-fixture.hpp"
+#include <atomic>
 #include <cassert>
 #include <fstream>
+#include <sstream>
 
 static SDL_Window* hidden_window(const char* title, int width, int height, SDL_WindowFlags flags) {
     return SDL_CreateWindow(title, width, height, flags | SDL_WINDOW_HIDDEN);
@@ -35,6 +37,12 @@ namespace {
 const std::string final_path = "artifacts/window-screenshot-frames/final.png";
 std::string checkpoint_frames;
 bool capture_ui = false;
+bool engine_capture = false;
+bool retained_capture = false;
+std::atomic<bool> saw_canvas = false;
+#if BBLITE_HAS_ENGINE
+bool replayed_after_canvas = false;
+#endif
 bool reject_first_checkpoint = false;
 bool checked_cleanup = false;
 int presentation_count = 0;
@@ -61,6 +69,20 @@ void request_frame(bbl::pal::WorkerRealm& realm) {
         request_frame(realm);
     });
 }
+void draw_until_ready(bbl::pal::WorkerRealm& realm, bbl::UiElementHandle canvas, int remaining) {
+    realm.request_animation_frame([&realm, canvas, remaining](double) {
+        if (remaining > 0) {
+            draw_until_ready(realm, canvas, remaining - 1);
+            return;
+        }
+        auto& engine = bbl::pal::window_document_engine();
+        bbl::ui_set_attribute(engine, canvas, "data-ready", "true");
+        // A synchronous measurement can publish an intermediate layout before paint.
+        static_cast<void>(bbl::pal::window_element_size(canvas));
+        bbl::ui_canvas_set_fill_style(engine, canvas, "#0000ff");
+        bbl::ui_canvas_fill_rect(engine, canvas, 0, 0, 40, 40);
+    });
+}
 struct ReadyImage final : bbl::pal::OffscreenImage {};
 void request_ready_frame(bbl::pal::WorkerRealm& realm, bbl::UiElementHandle canvas,
                          std::shared_ptr<bbl::pal::OffscreenRun> run, int frame = 0) {
@@ -71,6 +93,21 @@ void request_ready_frame(bbl::pal::WorkerRealm& realm, bbl::UiElementHandle canv
         request_ready_frame(realm, canvas, run, frame + 1);
     });
 }
+#if BBLITE_HAS_ENGINE
+// Present the loading document for longer than the entire engine capture.
+void delayed_canvas(bbl::pal::WorkerRealm& realm, int remaining) {
+    realm.request_animation_frame([&realm, remaining](double) {
+        if (remaining > 0) {
+            delayed_canvas(realm, remaining - 1);
+            return;
+        }
+        auto& engine = bbl::pal::window_document_engine();
+        const auto canvas = bbl::ui_create_element(engine, "canvas");
+        bbl::ui_append_to_root(engine, canvas);
+        request_ready_frame(realm, canvas, bbl::pal::window_canvas(canvas)->rendering_context());
+    });
+}
+#endif
 } // namespace
 
 namespace bbl::pal {
@@ -83,6 +120,11 @@ std::string environment_variable(const char* name) {
         return std::to_string(frame_delta);
     if (key == "BBLITE_TEST_PASS")
         return "1";
+    if (key == "BBLITE_RUNTIME_TRACE_INTERVAL" ||
+        (engine_capture && (key == "BBLITE_CAPTURE_ENGINE_FRAMES" || key == "BBLITE_WINDOW_TRACE")))
+        return "1";
+    if (engine_capture && key == "BBLITE_INPUT_REPLAY")
+        return "KeyA";
     if (key == "BBLITE_MAX_FRAMES")
         return "9";
     if (key == "BBLITE_SCREENSHOT_FRAME")
@@ -104,8 +146,12 @@ struct ScreenshotPresenter final : WindowPresenter {
     OffscreenDevice graphics;
     OffscreenDevice& device() override { return graphics; }
     bool can_present() override { return true; }
-    bool present(std::span<const WindowCanvasFrame>, const UiRenderFrame& ui,
+    bool present(std::span<const WindowCanvasFrame> frames, const UiRenderFrame& ui,
                  const std::string& capture) override {
+        if (engine_capture && !frames.empty() && !saw_canvas.exchange(true)) {
+            assert(frames.front().frame.sequence == 1);
+            assert(!ui.draws.empty());
+        }
         if (!checked_cleanup && !checkpoint_frames.empty()) {
             for (const auto& checkpoint :
                  window_screenshot_checkpoints(checkpoint_frames, read_frame_options(), 6)) {
@@ -116,6 +162,12 @@ struct ScreenshotPresenter final : WindowPresenter {
         }
         if (!capture.empty()) {
             assert(ui.draws.empty() == !capture_ui);
+            if (retained_capture) {
+                assert(frames.empty());
+                assert(std::ranges::any_of(ui.vertices, [](const auto& v) {
+                    return v.red == 0 && v.green == 0 && v.blue == 255 && v.alpha == 255;
+                }));
+            }
             if (reject_first_checkpoint && capture != final_path) {
                 reject_first_checkpoint = false;
                 assert(!std::filesystem::exists(capture + ".build-stamp"));
@@ -200,6 +252,8 @@ int main() {
                            auto& loop = EventLoop::current();
                            std::this_thread::sleep_for(std::chrono::milliseconds(2));
                            entry_time = loop.now();
+                           // An engine in another realm does not own this Window's clock.
+                           assert(!loop.awaiting_engine_clock());
                            loop.set_timeout([&loop] { timer_time = loop.now(); }, 25);
                            request_frame(realm);
                        },
@@ -269,6 +323,25 @@ int main() {
                engine_options) == 0);
     assert(captures == std::vector<std::string>{final_path});
     assert(final_presentation >= 13);
+    // No GPU frame carries readiness for a retained Canvas2D.
+    captures.clear();
+    retained_capture = true;
+    assert(run_window_application(
+               [](WorkerRealm& realm) {
+                   window_defer_capture_until_canvas_ready();
+                   auto& engine = window_document_engine();
+                   const auto canvas = ui_create_element(engine, "canvas");
+                   ui_set_attribute(engine, canvas, "style", "width:40px;height:40px;");
+                   ui_append_to_root(engine, canvas);
+                   ui_canvas_set_width(engine, canvas, 40);
+                   ui_canvas_set_height(engine, canvas, 40);
+                   ui_canvas_set_fill_style(engine, canvas, "#ff0000");
+                   ui_canvas_fill_rect(engine, canvas, 0, 0, 40, 40);
+                   draw_until_ready(realm, canvas, 12);
+               },
+               engine_options) == 0);
+    assert(captures == std::vector<std::string>{final_path});
+    retained_capture = false;
     captures.clear();
     assert(run_window_application(
                [](WorkerRealm& realm) {
@@ -282,4 +355,29 @@ int main() {
                },
                engine_options) == 1);
     assert(captures.empty());
+
+#if BBLITE_HAS_ENGINE
+    engine_capture = true;
+    capture_ui = true;
+    checkpoint_frames = "2";
+    frame_delta = 10;
+    std::ostringstream trace;
+    auto* previous = std::cerr.rdbuf(trace.rdbuf());
+    const int status = run_window_application(
+        [](WorkerRealm& realm) {
+            on_dom_keyboard(
+                window_document_engine(), DomEventTarget::window(), "keydown", 1,
+                [](const PlatformKeyboardEvent&) { replayed_after_canvas = saw_canvas.load(); });
+            delayed_canvas(realm, 12);
+        },
+        engine_options);
+    std::cerr.rdbuf(previous);
+    assert(status == 0);
+    assert(saw_canvas && replayed_after_canvas);
+    assert((captures == std::vector<std::string>{parsed[1].path, final_path}));
+    // The single replay entry is exhausted before either screenshot.
+    const auto log = trace.str();
+    assert(log.find(" replay-next=1 capture-frame=2\n") != std::string::npos);
+    assert(log.find(" replay-next=1 capture-frame=6\n") != std::string::npos);
+#endif
 }

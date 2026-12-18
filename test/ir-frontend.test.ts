@@ -4,10 +4,31 @@ import { join, resolve } from "node:path";
 import test from "node:test";
 import { createCompilerProgram } from "../src/compiler/program.js";
 import { lowerProgram } from "../src/ir/frontend.js";
+import { freshLocalId } from "../src/ir/model.js";
 import { IrRefusal } from "../src/ir/refusal.js";
 import { walkFunction } from "../src/ir/walk.js";
 import { irCorpusPrograms } from "./language-construct-programs.js";
 import { assertLines, lowered } from "./ir-fixture.js";
+
+test("a fresh local id scans more bindings than a single call can take", () => {
+    const { program, checker, sourceFile } = createCompilerProgram(
+        "function echo(x: number) { return x; } echo(1);",
+        resolve("many-locals.ts"),
+    );
+    const ir = lowerProgram(program, checker, sourceFile);
+    const fn = ir.functions.find((each) => each.name === "echo")!;
+    const parameter = fn.parameters[0]!;
+    const count = 160_000;
+    // Grow the IR directly: parsing this many declarations isn't under test.
+    for (let id = 1; id <= count; id++)
+        fn.locals.push({ ...parameter.local, id });
+    assert.equal(freshLocalId(ir), count + 1);
+    fn.parameters.push({
+        ...parameter,
+        local: { ...parameter.local, id: count + 7 },
+    });
+    assert.equal(freshLocalId(ir), count + 8);
+});
 
 test("lowers literals, locals and operators", () => {
     assertLines(

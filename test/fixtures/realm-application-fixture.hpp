@@ -5,7 +5,8 @@
 // ApplicationErrors over the loop (it reports what none handles).
 // FIXTURE_APPLICATION_TIMEOUT_MS closes the loop after that long, reporting
 // "application did not finish" on stderr. FIXTURE_DEVICE_PIXEL_RATIO gives
-// the realm a Window's devicePixelRatio.
+// the realm a Window's devicePixelRatio. FIXTURE_APPLICATION_READY runs
+// synchronous host input before teardown, while the entry's bindings live.
 #ifdef FIXTURE_APPLICATION_ERRORS
 #include <bblite/pal_application_errors.hpp>
 #endif
@@ -46,7 +47,13 @@ int run_window_application(WorkerEntry initialize, EngineOptions) {
         },
         FIXTURE_APPLICATION_TIMEOUT_MS);
 #endif
-    loop.run([&] { initialize(realm); });
+    loop.run([&] {
+        initialize(realm);
+#ifdef FIXTURE_APPLICATION_READY
+        FIXTURE_APPLICATION_READY();
+        loop.close();
+#endif
+    });
 #ifdef FIXTURE_APPLICATION_ERRORS
     fixture_application_errors = nullptr;
 #endif
