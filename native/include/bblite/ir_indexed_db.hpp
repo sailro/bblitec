@@ -18,7 +18,7 @@ inline void idb_fire(const Value& target, std::string_view handler) {
     if (!listener.is<Function>())
         return;
     static const Shape& event = Shape::literal({"target"});
-    static_cast<void>(call(listener, target, Array<Value>{make_object(event, {target})}));
+    static_cast<void>(call(listener, target, Args{make_object(event, {target})}));
 }
 
 template <typename Handle>

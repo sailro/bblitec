@@ -22,37 +22,37 @@
 namespace bbl::ir {
 
 namespace detail {
-[[nodiscard]] inline Value construct_blob(Array<Value> arguments);
-[[nodiscard]] inline Value blob_stream_method(const Value& self, Array<Value> arguments);
-[[nodiscard]] inline Value blob_size(const Value& self, Array<Value> arguments);
-[[nodiscard]] inline Value blob_type(const Value& self, Array<Value> arguments);
-[[nodiscard]] inline Value file_name(const Value& self, Array<Value> arguments);
-[[nodiscard]] inline Value stream_pipe_through_method(const Value& self, Array<Value> arguments);
-[[nodiscard]] inline Value stream_locked(const Value& self, Array<Value> arguments);
-[[nodiscard]] inline Value construct_response(Array<Value> arguments);
-[[nodiscard]] inline Value response_array_buffer_method(const Value& self, Array<Value> arguments);
-[[nodiscard]] inline Value response_text_method(const Value& self, Array<Value> arguments);
-[[nodiscard]] inline Value response_json_method(const Value& self, Array<Value> arguments);
-[[nodiscard]] inline Value response_ok(const Value& self, Array<Value> arguments);
-[[nodiscard]] inline Value response_status(const Value& self, Array<Value> arguments);
-[[nodiscard]] inline Value response_status_text(const Value& self, Array<Value> arguments);
-[[nodiscard]] inline Value response_headers(const Value& self, Array<Value> arguments);
-[[nodiscard]] inline Value response_body(const Value& self, Array<Value> arguments);
-[[nodiscard]] inline Value stream_get_reader_method(const Value& self, Array<Value> arguments);
-[[nodiscard]] inline Value stream_cancel_method(const Value& self, Array<Value> arguments);
-[[nodiscard]] inline Value construct_readable_stream(Array<Value> arguments);
-[[nodiscard]] inline Value reader_read_method(const Value& self, Array<Value> arguments);
-[[nodiscard]] inline Value reader_cancel_method(const Value& self, Array<Value> arguments);
-[[nodiscard]] inline Value reader_release_lock_method(const Value& self, Array<Value> arguments);
-[[nodiscard]] inline Value controller_enqueue_method(const Value& self, Array<Value> arguments);
-[[nodiscard]] inline Value controller_close_method(const Value& self, Array<Value> arguments);
-[[nodiscard]] inline Value controller_error_method(const Value& self, Array<Value> arguments);
-[[nodiscard]] inline Value request_init_signal(const Value& self, Array<Value> arguments);
-[[nodiscard]] inline Value request_init_headers(const Value& self, Array<Value> arguments);
-[[nodiscard]] inline Value request_init_method(const Value& self, Array<Value> arguments);
-[[nodiscard]] inline Value request_init_body(const Value& self, Array<Value> arguments);
-[[nodiscard]] inline Value request_init_keepalive(const Value& self, Array<Value> arguments);
-[[nodiscard]] inline Value request_init_credentials(const Value& self, Array<Value> arguments);
+[[nodiscard]] inline Value construct_blob(Args arguments);
+[[nodiscard]] inline Value blob_stream_method(const Value& self, Args arguments);
+[[nodiscard]] inline Value blob_size(const Value& self, Args arguments);
+[[nodiscard]] inline Value blob_type(const Value& self, Args arguments);
+[[nodiscard]] inline Value file_name(const Value& self, Args arguments);
+[[nodiscard]] inline Value stream_pipe_through_method(const Value& self, Args arguments);
+[[nodiscard]] inline Value stream_locked(const Value& self, Args arguments);
+[[nodiscard]] inline Value construct_response(Args arguments);
+[[nodiscard]] inline Value response_array_buffer_method(const Value& self, Args arguments);
+[[nodiscard]] inline Value response_text_method(const Value& self, Args arguments);
+[[nodiscard]] inline Value response_json_method(const Value& self, Args arguments);
+[[nodiscard]] inline Value response_ok(const Value& self, Args arguments);
+[[nodiscard]] inline Value response_status(const Value& self, Args arguments);
+[[nodiscard]] inline Value response_status_text(const Value& self, Args arguments);
+[[nodiscard]] inline Value response_headers(const Value& self, Args arguments);
+[[nodiscard]] inline Value response_body(const Value& self, Args arguments);
+[[nodiscard]] inline Value stream_get_reader_method(const Value& self, Args arguments);
+[[nodiscard]] inline Value stream_cancel_method(const Value& self, Args arguments);
+[[nodiscard]] inline Value construct_readable_stream(Args arguments);
+[[nodiscard]] inline Value reader_read_method(const Value& self, Args arguments);
+[[nodiscard]] inline Value reader_cancel_method(const Value& self, Args arguments);
+[[nodiscard]] inline Value reader_release_lock_method(const Value& self, Args arguments);
+[[nodiscard]] inline Value controller_enqueue_method(const Value& self, Args arguments);
+[[nodiscard]] inline Value controller_close_method(const Value& self, Args arguments);
+[[nodiscard]] inline Value controller_error_method(const Value& self, Args arguments);
+[[nodiscard]] inline Value request_init_signal(const Value& self, Args arguments);
+[[nodiscard]] inline Value request_init_headers(const Value& self, Args arguments);
+[[nodiscard]] inline Value request_init_method(const Value& self, Args arguments);
+[[nodiscard]] inline Value request_init_body(const Value& self, Args arguments);
+[[nodiscard]] inline Value request_init_keepalive(const Value& self, Args arguments);
+[[nodiscard]] inline Value request_init_credentials(const Value& self, Args arguments);
 
 /** Append one Blob/BodyInit part's bytes (ArrayBuffer, TypedArray, DataView, Blob, or ToString). */
 inline void append_body_bytes(std::string& out, const Value& part, std::size_t max_bytes,
@@ -272,13 +272,13 @@ inline const Class response_class{"Response",
                     return js::Promise<js::PromiseVoid>::resolved(js::PromiseVoid{});
                 return settled(
                     call(pull, Value(),
-                         Array<Value>{detail::make_builtin(readable_stream_controller_class,
-                                                           HostObject(std::move(controller)))}));
+                         Args{detail::make_builtin(readable_stream_controller_class,
+                                                   HostObject(std::move(controller)))}));
             },
             [cancel, settled](js::Nullable<js::Error> reason) {
                 if (cancel.is<Undefined>())
                     return js::Promise<js::PromiseVoid>::resolved(js::PromiseVoid{});
-                return settled(call(cancel, Value(), Array<Value>{nullable_error(reason)}));
+                return settled(call(cancel, Value(), Args{nullable_error(reason)}));
             })));
 }
 
@@ -346,7 +346,7 @@ inline const Class response_class{"Response",
  */
 [[nodiscard]] inline Value fetch_function_value() {
     return Value(Function(
-        js::make_closure(std::tuple<>{}, [](auto&, Value, Array<Value> arguments) -> Value {
+        js::make_closure(std::tuple<>{}, [](auto&, Value, Args arguments) -> Value {
             return fetch_response(web_platform::fetch_response(
                 request_url(argument(arguments, 0)), request_init(argument(arguments, 1))));
         })));
@@ -490,104 +490,104 @@ inline Value controller_error(const Value& controller, const Value& reason = Val
 }
 
 namespace detail {
-inline Value construct_blob(Array<Value> arguments) {
+inline Value construct_blob(Args arguments) {
     return make_blob(argument(arguments, 0), argument(arguments, 1));
 }
-inline Value blob_stream_method(const Value& self, Array<Value>) { return blob_stream(self); }
-inline Value blob_size(const Value& self, Array<Value>) {
+inline Value blob_stream_method(const Value& self, Args) { return blob_stream(self); }
+inline Value blob_size(const Value& self, Args) {
     return Value(static_cast<double>(host_of<js::Blob>(self, "Blob.prototype.size").size()));
 }
-inline Value blob_type(const Value& self, Array<Value>) {
+inline Value blob_type(const Value& self, Args) {
     return Value(host_of<js::Blob>(self, "Blob.prototype.type").type());
 }
-inline Value file_name(const Value& self, Array<Value>) {
+inline Value file_name(const Value& self, Args) {
     const auto& name = host_of<js::Blob>(self, "File.prototype.name").name();
     if (!name)
         throw js::NamedError("TypeError",
                              "File.prototype.name called on an incompatible receiver.");
     return Value(*name);
 }
-inline Value stream_pipe_through_method(const Value& self, Array<Value> arguments) {
+inline Value stream_pipe_through_method(const Value& self, Args arguments) {
     return stream_pipe_through(self, argument(arguments, 0));
 }
-inline Value stream_locked(const Value& self, Array<Value>) {
+inline Value stream_locked(const Value& self, Args) {
     return Value(host_of<pal::BodyStream>(self, "ReadableStream.prototype.locked").locked());
 }
-inline Value construct_response(Array<Value> arguments) {
+inline Value construct_response(Args arguments) {
     return make_response(argument(arguments, 0), argument(arguments, 1));
 }
-inline Value request_init_signal(const Value& self, Array<Value>) {
+inline Value request_init_signal(const Value& self, Args) {
     const auto& init = host_of<web_platform::RequestInit>(self, "RequestInit.signal");
     return init.signal ? make_builtin(abort_signal_class, HostObject(init.signal)) : Value();
 }
-inline Value request_init_headers(const Value& self, Array<Value>) {
+inline Value request_init_headers(const Value& self, Args) {
     const auto& init = host_of<web_platform::RequestInit>(self, "RequestInit.headers");
     return init.headers ? make_builtin(headers_class, HostObject(*init.headers)) : Value();
 }
-inline Value request_init_method(const Value& self, Array<Value>) {
+inline Value request_init_method(const Value& self, Args) {
     const auto& init = host_of<web_platform::RequestInit>(self, "RequestInit.method");
     return init.method ? Value(*init.method) : Value();
 }
-inline Value request_init_body(const Value& self, Array<Value>) {
+inline Value request_init_body(const Value& self, Args) {
     const auto& init = host_of<web_platform::RequestInit>(self, "RequestInit.body");
     return init.body ? Value(*init.body) : Value();
 }
-inline Value request_init_keepalive(const Value& self, Array<Value>) {
+inline Value request_init_keepalive(const Value& self, Args) {
     const auto& init = host_of<web_platform::RequestInit>(self, "RequestInit.keepalive");
     return Value(init.keepalive);
 }
-inline Value request_init_credentials(const Value& self, Array<Value>) {
+inline Value request_init_credentials(const Value& self, Args) {
     const auto& init = host_of<web_platform::RequestInit>(self, "RequestInit.credentials");
     return init.credentials ? Value(*init.credentials) : Value();
 }
-inline Value construct_readable_stream(Array<Value> arguments) {
+inline Value construct_readable_stream(Args arguments) {
     return make_readable_stream(argument(arguments, 0));
 }
-inline Value response_status_text(const Value& self, Array<Value>) {
+inline Value response_status_text(const Value& self, Args) {
     return Value(host_of<pal::HttpResponse>(self, "Response.prototype.statusText")->status_text);
 }
-inline Value response_headers(const Value& self, Array<Value>) {
+inline Value response_headers(const Value& self, Args) {
     return make_builtin(
         headers_class,
         HostObject(host_of<pal::HttpResponse>(self, "Response.prototype.headers")->headers));
 }
 /** `response.body`: its stream, null for a response of none. */
-inline Value response_body(const Value& self, Array<Value>) {
+inline Value response_body(const Value& self, Args) {
     const auto& body = host_of<pal::HttpResponse>(self, "Response.prototype.body")->body;
     return body ? make_builtin(readable_stream_class, HostObject(*body)) : Value(Null{});
 }
-inline Value stream_get_reader_method(const Value& self, Array<Value>) {
+inline Value stream_get_reader_method(const Value& self, Args) {
     return stream_get_reader(self);
 }
-inline Value stream_cancel_method(const Value& self, Array<Value> arguments) {
+inline Value stream_cancel_method(const Value& self, Args arguments) {
     return stream_cancel(self, argument(arguments, 0));
 }
-inline Value reader_read_method(const Value& self, Array<Value>) { return reader_read(self); }
-inline Value reader_cancel_method(const Value& self, Array<Value> arguments) {
+inline Value reader_read_method(const Value& self, Args) { return reader_read(self); }
+inline Value reader_cancel_method(const Value& self, Args arguments) {
     return reader_cancel(self, argument(arguments, 0));
 }
-inline Value reader_release_lock_method(const Value& self, Array<Value>) {
+inline Value reader_release_lock_method(const Value& self, Args) {
     return reader_release_lock(self);
 }
-inline Value controller_enqueue_method(const Value& self, Array<Value> arguments) {
+inline Value controller_enqueue_method(const Value& self, Args arguments) {
     return controller_enqueue(self, argument(arguments, 0));
 }
-inline Value controller_close_method(const Value& self, Array<Value>) {
+inline Value controller_close_method(const Value& self, Args) {
     return controller_close(self);
 }
-inline Value controller_error_method(const Value& self, Array<Value> arguments) {
+inline Value controller_error_method(const Value& self, Args arguments) {
     return controller_error(self, argument(arguments, 0));
 }
-inline Value response_array_buffer_method(const Value& self, Array<Value>) {
+inline Value response_array_buffer_method(const Value& self, Args) {
     return response_array_buffer(self);
 }
-inline Value response_text_method(const Value& self, Array<Value>) { return response_text(self); }
-inline Value response_json_method(const Value& self, Array<Value>) { return response_json(self); }
+inline Value response_text_method(const Value& self, Args) { return response_text(self); }
+inline Value response_json_method(const Value& self, Args) { return response_json(self); }
 /** `response.status`, and `ok`: whether it is in 200-299. */
-inline Value response_status(const Value& self, Array<Value>) {
+inline Value response_status(const Value& self, Args) {
     return Value(host_of<pal::HttpResponse>(self, "Response.prototype.status")->status);
 }
-inline Value response_ok(const Value& self, Array<Value>) {
+inline Value response_ok(const Value& self, Args) {
     const double status = host_of<pal::HttpResponse>(self, "Response.prototype.ok")->status;
     return Value(status >= 200 && status <= 299);
 }

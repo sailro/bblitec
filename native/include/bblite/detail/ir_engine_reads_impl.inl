@@ -49,12 +49,12 @@ template <class Read, class Write, class Env>
     for (std::size_t axis = 0; axis < 3; ++axis) {
         auto getter = Value(Function(js::make_closure(
             std::pair<Env, std::size_t>{base, axis},
-            [](auto& env, Value, js::Array<Value>) -> Value {
+            [](auto& env, Value, Args) -> Value {
                 return Value(Read{}(env.first, env.second));
             })));
         auto setter = Value(Function(js::make_closure(
             std::pair<Env, std::size_t>{base, axis},
-            [](auto& env, Value, js::Array<Value> args) -> Value {
+            [](auto& env, Value, Args args) -> Value {
                 Write{}(env.first, env.second, to_number(argument(args, 0)));
                 return Value();
             })));
@@ -148,7 +148,7 @@ scene_node_get(const EngineObject& object, std::string_view key) {
     if (const auto* ctx = object.get_if<pal::AudioContextHandle>()) {
         if (key == "setSinkId") {
             const pal::AudioContextHandle handle = *ctx;
-            return ir::native_function([handle](Array<Value> args) -> Value {
+            return ir::native_function([handle](Args args) -> Value {
                 try {
                     pal::audio_set_sink_id(handle, to_string(argument(args, 0)));
                     return promise_resolve(Value());

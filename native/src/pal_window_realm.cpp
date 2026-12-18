@@ -1692,10 +1692,8 @@ void render_window_document() {
     // Waiting for the periodic document tick would lose its first capture frames.
     else if (host.layout_awaits_render || (host.capture_frame_count && !doc.canvases.empty()))
         publish_window_document(DocumentPublication::await_display);
-    else {
-        host.wake.notify_all();
+    else
         return;
-    }
     host.layout_awaits_render = false;
     host.wake.notify_all();
 }
@@ -1988,16 +1986,22 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                 std::shared_ptr<OffscreenDevice>(presenter, &presenter->device()),
                 capture_frame_count);
             services->location = location;
-            compositor_clock.set_notifier([services] {
+            const auto wake_window = [services] {
                 {
                     std::lock_guard lock(services->mutex);
                 }
                 services->wake.notify_all();
-            });
+            };
+            compositor_clock.set_notifier(wake_window);
+            services->inbox->set_animation_frame_notifier(wake_window);
             struct ClearClockNotifier {
                 WindowFrameClock& clock;
-                ~ClearClockNotifier() { clock.set_notifier({}); }
-            } clear_clock_notifier{compositor_clock};
+                EventLoop::Inbox& inbox;
+                ~ClearClockNotifier() {
+                    clock.set_notifier({});
+                    inbox.set_animation_frame_notifier({});
+                }
+            } clear_clock_notifier{compositor_clock, *services->inbox};
             Engine display;
             display.options = options;
             dom_input(display).canvas_background = false;

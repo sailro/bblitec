@@ -60,46 +60,46 @@ struct AbortControllerState {
 enum class DataViewLane { uint8, int8, uint16, int16, uint32, int32, float32, float64 };
 
 namespace detail {
-[[nodiscard]] inline Value construct_data_view(Array<Value> arguments);
+[[nodiscard]] inline Value construct_data_view(Args arguments);
 template <DataViewLane Lane>
-[[nodiscard]] Value data_view_get_method(const Value& self, Array<Value> arguments);
+[[nodiscard]] Value data_view_get_method(const Value& self, Args arguments);
 template <DataViewLane Lane>
-[[nodiscard]] Value data_view_set_method(const Value& self, Array<Value> arguments);
-[[nodiscard]] inline Value data_view_byte_length(const Value& self, Array<Value> arguments);
-[[nodiscard]] inline Value data_view_byte_offset(const Value& self, Array<Value> arguments);
-[[nodiscard]] inline Value data_view_buffer(const Value& self, Array<Value> arguments);
-[[nodiscard]] inline Value construct_text_decoder(Array<Value> arguments);
-[[nodiscard]] inline Value text_decoder_decode_method(const Value& self, Array<Value> arguments);
-[[nodiscard]] inline Value construct_text_encoder(Array<Value> arguments);
-[[nodiscard]] inline Value text_encoder_encode_method(const Value& self, Array<Value> arguments);
+[[nodiscard]] Value data_view_set_method(const Value& self, Args arguments);
+[[nodiscard]] inline Value data_view_byte_length(const Value& self, Args arguments);
+[[nodiscard]] inline Value data_view_byte_offset(const Value& self, Args arguments);
+[[nodiscard]] inline Value data_view_buffer(const Value& self, Args arguments);
+[[nodiscard]] inline Value construct_text_decoder(Args arguments);
+[[nodiscard]] inline Value text_decoder_decode_method(const Value& self, Args arguments);
+[[nodiscard]] inline Value construct_text_encoder(Args arguments);
+[[nodiscard]] inline Value text_encoder_encode_method(const Value& self, Args arguments);
 template <double DomRectState::* Member>
-[[nodiscard]] Value dom_rect_get(const Value& self, Array<Value> arguments);
+[[nodiscard]] Value dom_rect_get(const Value& self, Args arguments);
 template <double DomRectState::* Member>
-[[nodiscard]] Value dom_rect_set(const Value& self, Array<Value> arguments);
+[[nodiscard]] Value dom_rect_set(const Value& self, Args arguments);
 template <bool Horizontal, bool Far>
-[[nodiscard]] Value dom_rect_edge(const Value& self, Array<Value> arguments);
-[[nodiscard]] inline Value dom_rect_to_json(const Value& self, Array<Value> arguments);
-[[nodiscard]] inline Value construct_dom_rect(Array<Value> arguments);
+[[nodiscard]] Value dom_rect_edge(const Value& self, Args arguments);
+[[nodiscard]] inline Value dom_rect_to_json(const Value& self, Args arguments);
+[[nodiscard]] inline Value construct_dom_rect(Args arguments);
 template <std::string (js::Url::*Member)() const>
-[[nodiscard]] Value url_get(const Value& self, Array<Value> arguments);
+[[nodiscard]] Value url_get(const Value& self, Args arguments);
 template <void (js::Url::*Member)(std::string_view) const>
-[[nodiscard]] Value url_set(const Value& self, Array<Value> arguments);
-[[nodiscard]] inline Value url_search_params(const Value& self, Array<Value> arguments);
-[[nodiscard]] inline Value construct_url(Array<Value> arguments);
-[[nodiscard]] inline Value form_data_get_method(const Value& self, Array<Value> arguments);
-[[nodiscard]] inline Value form_data_get_all_method(const Value& self, Array<Value> arguments);
-[[nodiscard]] inline Value form_data_has_method(const Value& self, Array<Value> arguments);
-[[nodiscard]] inline Value form_data_set_method(const Value& self, Array<Value> arguments);
-[[nodiscard]] inline Value form_data_append_method(const Value& self, Array<Value> arguments);
-[[nodiscard]] inline Value form_data_delete_method(const Value& self, Array<Value> arguments);
-[[nodiscard]] inline Value construct_form_data(Array<Value> arguments);
-[[nodiscard]] inline Value abort_controller_signal(const Value& self, Array<Value> arguments);
-[[nodiscard]] inline Value abort_controller_abort_method(const Value& self, Array<Value> arguments);
-[[nodiscard]] inline Value abort_signal_aborted(const Value& self, Array<Value> arguments);
-[[nodiscard]] inline Value abort_signal_reason(const Value& self, Array<Value> arguments);
+[[nodiscard]] Value url_set(const Value& self, Args arguments);
+[[nodiscard]] inline Value url_search_params(const Value& self, Args arguments);
+[[nodiscard]] inline Value construct_url(Args arguments);
+[[nodiscard]] inline Value form_data_get_method(const Value& self, Args arguments);
+[[nodiscard]] inline Value form_data_get_all_method(const Value& self, Args arguments);
+[[nodiscard]] inline Value form_data_has_method(const Value& self, Args arguments);
+[[nodiscard]] inline Value form_data_set_method(const Value& self, Args arguments);
+[[nodiscard]] inline Value form_data_append_method(const Value& self, Args arguments);
+[[nodiscard]] inline Value form_data_delete_method(const Value& self, Args arguments);
+[[nodiscard]] inline Value construct_form_data(Args arguments);
+[[nodiscard]] inline Value abort_controller_signal(const Value& self, Args arguments);
+[[nodiscard]] inline Value abort_controller_abort_method(const Value& self, Args arguments);
+[[nodiscard]] inline Value abort_signal_aborted(const Value& self, Args arguments);
+[[nodiscard]] inline Value abort_signal_reason(const Value& self, Args arguments);
 [[nodiscard]] inline Value abort_signal_throw_if_aborted_method(const Value& self,
-                                                                Array<Value> arguments);
-[[nodiscard]] inline Value construct_abort_controller(Array<Value> arguments);
+                                                                Args arguments);
+[[nodiscard]] inline Value construct_abort_controller(Args arguments);
 } // namespace detail
 
 inline const Class data_view_class{
@@ -470,50 +470,50 @@ struct TextEncoderState {};
 }
 
 namespace detail {
-inline Value construct_data_view(Array<Value> arguments) {
+inline Value construct_data_view(Args arguments) {
     return make_data_view(argument(arguments, 0), argument(arguments, 1), argument(arguments, 2));
 }
-template <DataViewLane Lane> Value data_view_get_method(const Value& self, Array<Value> arguments) {
+template <DataViewLane Lane> Value data_view_get_method(const Value& self, Args arguments) {
     return Value(data_view_get<Lane>(self, argument(arguments, 0), argument(arguments, 1)));
 }
-template <DataViewLane Lane> Value data_view_set_method(const Value& self, Array<Value> arguments) {
+template <DataViewLane Lane> Value data_view_set_method(const Value& self, Args arguments) {
     data_view_set<Lane>(self, argument(arguments, 0), argument(arguments, 1),
                         argument(arguments, 2));
     return Value();
 }
-inline Value data_view_byte_length(const Value& self, Array<Value>) {
+inline Value data_view_byte_length(const Value& self, Args) {
     return Value(static_cast<double>(
         host_of<DataViewState>(self, "DataView.prototype.byteLength").view.byte_length()));
 }
-inline Value data_view_byte_offset(const Value& self, Array<Value>) {
+inline Value data_view_byte_offset(const Value& self, Args) {
     return Value(static_cast<double>(
         host_of<DataViewState>(self, "DataView.prototype.byteOffset").view.byte_offset()));
 }
-inline Value data_view_buffer(const Value& self, Array<Value>) {
+inline Value data_view_buffer(const Value& self, Args) {
     return host_of<DataViewState>(self, "DataView.prototype.buffer").buffer;
 }
-inline Value construct_text_decoder(Array<Value> arguments) {
+inline Value construct_text_decoder(Args arguments) {
     return make_text_decoder(argument(arguments, 0), argument(arguments, 1));
 }
-inline Value text_decoder_decode_method(const Value& self, Array<Value> arguments) {
+inline Value text_decoder_decode_method(const Value& self, Args arguments) {
     return Value(text_decoder_decode(self, argument(arguments, 0), argument(arguments, 1)));
 }
-inline Value construct_text_encoder(Array<Value>) { return make_text_encoder(); }
-inline Value text_encoder_encode_method(const Value& self, Array<Value> arguments) {
+inline Value construct_text_encoder(Args) { return make_text_encoder(); }
+inline Value text_encoder_encode_method(const Value& self, Args arguments) {
     const auto arg = argument(arguments, 0);
     return u8_value(
         text_encoder_encode(self, arg.is<Undefined>() ? std::string{} : to_string(arg)));
 }
-template <double DomRectState::* Member> Value dom_rect_get(const Value& self, Array<Value>) {
+template <double DomRectState::* Member> Value dom_rect_get(const Value& self, Args) {
     return Value(host_of<DomRectState>(self, "DOMRectReadOnly.prototype").*Member);
 }
 template <double DomRectState::* Member>
-Value dom_rect_set(const Value& self, Array<Value> arguments) {
+Value dom_rect_set(const Value& self, Args arguments) {
     host_of<DomRectState>(self, "DOMRect.prototype").*Member = to_number(argument(arguments, 0));
     return Value();
 }
 /** An edge: the lesser (near) or the greater (far) of the origin and the origin plus the size, NaN propagating. */
-template <bool Horizontal, bool Far> Value dom_rect_edge(const Value& self, Array<Value>) {
+template <bool Horizontal, bool Far> Value dom_rect_edge(const Value& self, Args) {
     const auto& rect = host_of<DomRectState>(self, "DOMRectReadOnly.prototype");
     const double origin = Horizontal ? rect.x : rect.y;
     const double end = origin + (Horizontal ? rect.width : rect.height);
@@ -521,7 +521,7 @@ template <bool Horizontal, bool Far> Value dom_rect_edge(const Value& self, Arra
         return Value(std::numeric_limits<double>::quiet_NaN());
     return Value(Far ? std::max(origin, end) : std::min(origin, end));
 }
-inline Value dom_rect_to_json(const Value& self, Array<Value>) {
+inline Value dom_rect_to_json(const Value& self, Args) {
     static const Shape& shape =
         Shape::literal({"x", "y", "width", "height", "top", "right", "bottom", "left"});
     return make_object(
@@ -531,32 +531,32 @@ inline Value dom_rect_to_json(const Value& self, Array<Value>) {
                 dom_rect_edge<false, false>(self, {}), dom_rect_edge<true, true>(self, {}),
                 dom_rect_edge<false, true>(self, {}), dom_rect_edge<true, false>(self, {})});
 }
-template <std::string (js::Url::*Member)() const> Value url_get(const Value& self, Array<Value>) {
+template <std::string (js::Url::*Member)() const> Value url_get(const Value& self, Args) {
     return Value((host_of<UrlState>(self, "URL.prototype").url.*Member)());
 }
 template <void (js::Url::*Member)(std::string_view) const>
-Value url_set(const Value& self, Array<Value> arguments) {
+Value url_set(const Value& self, Args arguments) {
     (host_of<UrlState>(self, "URL.prototype").url.*Member)(to_string(argument(arguments, 0)));
     return Value();
 }
 /** `url.searchParams`: one URLSearchParams object, which shares the URL's query. */
-inline Value url_search_params(const Value& self, Array<Value>) {
+inline Value url_search_params(const Value& self, Args) {
     auto& state = host_of<UrlState>(self, "URL.prototype.searchParams");
     if (state.search_params.is<Undefined>())
         state.search_params =
             make_builtin(search_params_class, SearchParamsState{state.url.search_params()});
     return state.search_params;
 }
-inline Value construct_url(Array<Value> arguments) {
+inline Value construct_url(Args arguments) {
     return url_of(argument(arguments, 0), argument(arguments, 1));
 }
 inline auto& form_data_entries(const Value& self, const char* method) {
     return host_of<FormDataState>(self, method).entries;
 }
-inline Value form_data_get_method(const Value& self, Array<Value> arguments) {
+inline Value form_data_get_method(const Value& self, Args arguments) {
     return form_data_get(self, to_string(argument(arguments, 0)));
 }
-inline Value form_data_get_all_method(const Value& self, Array<Value> arguments) {
+inline Value form_data_get_all_method(const Value& self, Args arguments) {
     const std::string name = to_string(argument(arguments, 0));
     Array<Value> values;
     for (const auto& [key, value] : form_data_entries(self, "FormData.prototype.getAll"))
@@ -564,14 +564,14 @@ inline Value form_data_get_all_method(const Value& self, Array<Value> arguments)
             values.push_back(Value(value));
     return Value(std::move(values));
 }
-inline Value form_data_has_method(const Value& self, Array<Value> arguments) {
+inline Value form_data_has_method(const Value& self, Args arguments) {
     const std::string name = to_string(argument(arguments, 0));
     const auto& entries = form_data_entries(self, "FormData.prototype.has");
     return Value(std::any_of(entries.begin(), entries.end(),
                              [&](const auto& entry) { return entry[0] == name; }));
 }
 /** `data.set(name, value)`: the first entry of the name takes the value, the others go; else appended. */
-inline Value form_data_set_method(const Value& self, Array<Value> arguments) {
+inline Value form_data_set_method(const Value& self, Args arguments) {
     const std::string name = to_string(argument(arguments, 0));
     std::string value = to_string(argument(arguments, 1));
     auto& entries = form_data_entries(self, "FormData.prototype.set");
@@ -589,51 +589,51 @@ inline Value form_data_set_method(const Value& self, Array<Value> arguments) {
         entries.push_back({name, std::move(value)});
     return Value();
 }
-inline Value form_data_append_method(const Value& self, Array<Value> arguments) {
+inline Value form_data_append_method(const Value& self, Args arguments) {
     form_data_entries(self, "FormData.prototype.append")
         .push_back({to_string(argument(arguments, 0)), to_string(argument(arguments, 1))});
     return Value();
 }
-inline Value form_data_delete_method(const Value& self, Array<Value> arguments) {
+inline Value form_data_delete_method(const Value& self, Args arguments) {
     const std::string name = to_string(argument(arguments, 0));
     std::erase_if(form_data_entries(self, "FormData.prototype.delete"),
                   [&](const auto& entry) { return entry[0] == name; });
     return Value();
 }
 /** `new FormData()`: no entries (a form's are `make_form_data`'s, which emission reads). */
-inline Value construct_form_data(Array<Value> arguments) {
+inline Value construct_form_data(Args arguments) {
     if (!argument(arguments, 0).is<Undefined>())
         throw js::NamedError("TypeError", "FormData's form is not an HTMLFormElement.");
     return make_form_data();
 }
-inline Value construct_dom_rect(Array<Value> arguments) {
+inline Value construct_dom_rect(Args arguments) {
     return dom_rect_of(argument(arguments, 0), argument(arguments, 1), argument(arguments, 2),
                        argument(arguments, 3));
 }
-inline Value abort_controller_signal(const Value& self, Array<Value>) {
+inline Value abort_controller_signal(const Value& self, Args) {
     return host_of<AbortControllerState>(self, "AbortController.prototype.signal").signal;
 }
 /** `controller.abort()`: a reason other than undefined is no native error yet. */
-inline Value abort_controller_abort_method(const Value& self, Array<Value> arguments) {
+inline Value abort_controller_abort_method(const Value& self, Args arguments) {
     const auto& state = host_of<AbortControllerState>(self, "AbortController.prototype.abort");
     if (!argument(arguments, 0).is<Undefined>())
         throw Unsupported("An AbortController's abort with a reason is not represented natively.");
     state.controller.abort();
     return Value();
 }
-inline Value abort_signal_aborted(const Value& self, Array<Value>) {
+inline Value abort_signal_aborted(const Value& self, Args) {
     return Value(host_of<js::AbortSignal>(self, "AbortSignal.prototype.aborted").aborted());
 }
 /** `signal.reason`: undefined until aborted, then the error as a `catch` binds it. */
-inline Value abort_signal_reason(const Value& self, Array<Value>) {
+inline Value abort_signal_reason(const Value& self, Args) {
     const auto reason = host_of<js::AbortSignal>(self, "AbortSignal.prototype.reason").reason();
     return reason.has_value() ? caught(*reason) : Value();
 }
-inline Value abort_signal_throw_if_aborted_method(const Value& self, Array<Value>) {
+inline Value abort_signal_throw_if_aborted_method(const Value& self, Args) {
     host_of<js::AbortSignal>(self, "AbortSignal.prototype.throwIfAborted").throw_if_aborted();
     return Value();
 }
-inline Value construct_abort_controller(Array<Value>) { return make_abort_controller(); }
+inline Value construct_abort_controller(Args) { return make_abort_controller(); }
 } // namespace detail
 
 namespace detail {

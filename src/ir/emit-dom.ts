@@ -398,7 +398,7 @@ export function uiElementRead(
     }
     if (name === "decode") {
         const decodeFn =
-            "bbl::ir::Value(bbl::ir::Function(bbl::js::make_closure(std::tuple<>{}, [](auto&, bbl::ir::Value, bbl::js::Array<bbl::ir::Value>) -> bbl::ir::Value { return bbl::ir::promise_resolve(); })))";
+            "bbl::ir::Value(bbl::ir::Function(bbl::js::make_closure(std::tuple<>{}, [](auto&, bbl::ir::Value, bbl::ir::Args) -> bbl::ir::Value { return bbl::ir::promise_resolve(); })))";
         if (declaresTags(object, ["img"]))
             return {
                 cpp: `(static_cast<void>(${object.cpp}), ${decodeFn})`,

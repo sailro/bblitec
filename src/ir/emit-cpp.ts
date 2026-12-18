@@ -1422,7 +1422,7 @@ class ProgramEmitter {
                 if (this.nativeClass(cls) === undefined) {
                     forwardDeclEntries.push({
                         names: [`${ctorName}_new`],
-                        text: `bbl::ir::Value ${ctorName}_new(bbl::js::Array<bbl::ir::Value> arguments);`,
+                        text: `bbl::ir::Value ${ctorName}_new(bbl::ir::Args arguments);`,
                     });
                 }
             }
@@ -2235,7 +2235,7 @@ class ProgramEmitter {
             this.hasUnboxableNativeSignature(method)
         ) {
             return [
-                `inline bbl::ir::Value ${name}(const bbl::ir::Value&, [[maybe_unused]] bbl::js::Array<bbl::ir::Value>) {`,
+                `inline bbl::ir::Value ${name}(const bbl::ir::Value&, [[maybe_unused]] bbl::ir::Args) {`,
                 '    throw bbl::ir::Unsupported("Closed-set interface method called dynamically.");',
                 "}",
             ];
@@ -2246,7 +2246,7 @@ class ProgramEmitter {
         ].join(", ")})`;
         const result = held(this.resultRepresentation(method));
         return [
-            `inline bbl::ir::Value ${name}(const bbl::ir::Value& self, [[maybe_unused]] bbl::js::Array<bbl::ir::Value> arguments) {`,
+            `inline bbl::ir::Value ${name}(const bbl::ir::Value& self, [[maybe_unused]] bbl::ir::Args arguments) {`,
             `    return ${this.convert(call, result, "value", method.declaration)};`,
             "}",
         ];
@@ -2276,13 +2276,13 @@ class ProgramEmitter {
         const name = this.constructorNames.get(cls)!;
         if (cls.construct && this.cellCaptures(cls.construct).length > 0)
             return [
-                `bbl::ir::Value ${name}_new([[maybe_unused]] bbl::js::Array<bbl::ir::Value> arguments) {`,
+                `bbl::ir::Value ${name}_new([[maybe_unused]] bbl::ir::Args arguments) {`,
                 '    throw bbl::ir::Unsupported("A capturing class constructor called dynamically is not represented.");',
                 "}",
                 "",
             ];
         return [
-            `bbl::ir::Value ${name}_new([[maybe_unused]] bbl::js::Array<bbl::ir::Value> arguments) {`,
+            `bbl::ir::Value ${name}_new([[maybe_unused]] bbl::ir::Args arguments) {`,
             `    auto self = bbl::ir::make_instance(${this.classNames.get(cls)!});`,
             `    ${name}(${["self", ...this.dynamicArguments(this.constructorParameters(cls), "arguments")].join(", ")});`,
             "    return self;",
@@ -10929,7 +10929,7 @@ class ProgramEmitter {
                     arity === "variadic"
                         ? [
                               {
-                                  cpp: "bbl::ir::Value(arguments)",
+                                  cpp: "bbl::ir::Value(arguments.to_array())",
                                   held: "value",
                                   spread: true,
                                   constant: undefined,
@@ -10948,7 +10948,7 @@ class ProgramEmitter {
             cpp: this.firstUseGlobal(
                 name,
                 `global_${this.globalValues.size}_${identifier(name)}`,
-                `bbl::ir::Function(bbl::js::make_closure(std::tuple<>{}, [](auto&, bbl::ir::Value, [[maybe_unused]] bbl::js::Array<bbl::ir::Value> arguments) -> bbl::ir::Value { return ${this.convert(spelled.cpp, spelled.held, "value", node)}; }))`,
+                `bbl::ir::Function(bbl::js::make_closure(std::tuple<>{}, [](auto&, bbl::ir::Value, [[maybe_unused]] bbl::ir::Args arguments) -> bbl::ir::Value { return ${this.convert(spelled.cpp, spelled.held, "value", node)}; }))`,
             ),
             held: "value",
         };
@@ -12125,8 +12125,8 @@ class ProgramEmitter {
                       node,
                   )};`;
         const makeClosure = tagged
-            ? `bbl::js::make_tagged_closure(&${fnName}_tag, ${envType}{${environment.join(", ")}}, []([[maybe_unused]] auto& environment, [[maybe_unused]] bbl::ir::Value self_, [[maybe_unused]] bbl::js::Array<bbl::ir::Value> arguments) -> bbl::ir::Value { ${body} })`
-            : `bbl::js::make_closure(${envType}{${environment.join(", ")}}, []([[maybe_unused]] auto& environment, [[maybe_unused]] bbl::ir::Value self_, [[maybe_unused]] bbl::js::Array<bbl::ir::Value> arguments) -> bbl::ir::Value { ${body} })`;
+            ? `bbl::js::make_tagged_closure(&${fnName}_tag, ${envType}{${environment.join(", ")}}, []([[maybe_unused]] auto& environment, [[maybe_unused]] bbl::ir::Value self_, [[maybe_unused]] bbl::ir::Args arguments) -> bbl::ir::Value { ${body} })`
+            : `bbl::js::make_closure(${envType}{${environment.join(", ")}}, []([[maybe_unused]] auto& environment, [[maybe_unused]] bbl::ir::Value self_, [[maybe_unused]] bbl::ir::Args arguments) -> bbl::ir::Value { ${body} })`;
         return {
             cpp: `bbl::ir::Value(bbl::ir::Function(${makeClosure}))`,
             held: "value",
@@ -12472,7 +12472,7 @@ class ProgramEmitter {
         return {
             operands,
             array: (values) =>
-                this.argumentArray(
+                this.argumentPack(
                     values.map((cpp, index) => ({
                         cpp,
                         spread: args[index]!.spread,
@@ -12491,6 +12491,20 @@ class ProgramEmitter {
      */
     private spreadSnapshot(value: string): string {
         return `bbl::ir::Value(bbl::ir::collect(${value}))`;
+    }
+
+    /** Stack argument pack for dynamic calls (no heap Array unless a spread is present). */
+    private argumentPack(
+        values: readonly {
+            readonly cpp: string;
+            readonly spread: boolean;
+            readonly awaitNode?: ts.Node;
+        }[],
+    ): string {
+        if (values.some((value) => value.spread))
+            return this.argumentArray(values);
+        if (values.length === 0) return "bbl::ir::Args{}";
+        return `std::array<bbl::ir::Value, ${values.length}>{${values.map((value) => value.cpp).join(", ")}}`;
     }
 
     /** A call's arguments (each a value's C++) as a `bbl::js::Array`, a spread's iteration appended. */
@@ -12602,7 +12616,7 @@ class ProgramEmitter {
                                 held: result,
                                 ...promise,
                             }),
-                            `bbl::js::Array<bbl::ir::Value> ${values} = ${array(operands.map((operand) => operand.cpp))}; ${result === "void" ? `${invoke};` : `return ${invoke};`}`,
+                            `const auto ${values} = ${array(operands.map((operand) => operand.cpp))}; ${result === "void" ? `${invoke};` : `return ${invoke};`}`,
                             receiverAwait ??
                                 operands.find((operand) => operand.awaitNode)
                                     ?.awaitNode,
@@ -13354,7 +13368,7 @@ class ProgramEmitter {
                     }
                 }
                 const fallback = canFallbackDynamic
-                    ? `return ${this.convert(`bbl::ir::call_method(object, ${key}, ${cache}, bbl::js::Array<bbl::ir::Value>{${values.map((val, index) => this.convert(val, normalizedArgs[index]!.held, "value", node, normalizedArgs[index]!.absent)).join(", ")}})`, "value", result, node)};`
+                    ? `return ${this.convert(`bbl::ir::call_method(object, ${key}, ${cache}, ${this.argumentPack(values.map((val, index) => ({ cpp: this.convert(val, normalizedArgs[index]!.held, "value", node, normalizedArgs[index]!.absent), spread: false })))})`, "value", result, node)};`
                     : `throw bbl::ir::Unsupported("Unexpected receiver in closed-set interface method call.");`;
                 return {
                     cpp: `[&](const bbl::ir::Value& object) -> ${returnType} { ${branches.join(" ")} ${fallback} }(${receiverValue!})`,
@@ -13422,7 +13436,7 @@ class ProgramEmitter {
             ),
         );
         const fast = `${fn}(${["object", ...values].join(", ")})`;
-        const slow = `bbl::ir::call_method(object, ${key}, ${cache}, bbl::js::Array<bbl::ir::Value>{${boxed.join(", ")}})`;
+        const slow = `bbl::ir::call_method(object, ${key}, ${cache}, ${this.argumentPack(boxed.map((cpp) => ({ cpp, spread: false })))})`;
         const receiverCpp = `bbl::ir::checked_receiver(${this.boxed(receiver, node)}, ${key})`;
         // The method's result held as its body holds it: an override's,
         // which the boxed call returns, is converted, checked, to it.

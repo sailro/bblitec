@@ -518,7 +518,7 @@ export function emitEngineRead(
             return { cpp: 'std::string("")', primitive: "string" };
         if (name === "destroy")
             return {
-                cpp: "bbl::ir::Value(bbl::ir::Function(bbl::js::make_closure(std::tuple<>{}, [](auto&, bbl::ir::Value, bbl::js::Array<bbl::ir::Value>) -> bbl::ir::Value { return bbl::ir::Value(); })))",
+                cpp: "bbl::ir::Value(bbl::ir::Function(bbl::js::make_closure(std::tuple<>{}, [](auto&, bbl::ir::Value, bbl::ir::Args) -> bbl::ir::Value { return bbl::ir::Value(); })))",
                 value: true,
             };
     }
@@ -539,7 +539,7 @@ export function emitEngineRead(
     }
     if (object.handle === "shadow-generator" && name === "_config") {
         return {
-            cpp: `[&](bbl::Engine& e, bbl::ShadowGeneratorHandle h) -> bbl::ir::Value { auto obj = bbl::ir::make_object(bbl::ir::Shape::literal({}), {}); bbl::ir::define_accessor(obj, "_forceRefreshEveryFrame", bbl::ir::Value(bbl::ir::Function(bbl::js::make_closure(std::tuple<bbl::Engine*, bbl::ShadowGeneratorHandle>{&e, h}, [](auto& env, bbl::ir::Value, bbl::js::Array<bbl::ir::Value>) -> bbl::ir::Value { return bbl::ir::Value(bbl::handle_at(std::get<0>(env)->shadow_generators, std::get<1>(env)).force_refresh_every_frame); }))), bbl::ir::Value(bbl::ir::Function(bbl::js::make_closure(std::tuple<bbl::Engine*, bbl::ShadowGeneratorHandle>{&e, h}, [](auto& env, bbl::ir::Value, bbl::js::Array<bbl::ir::Value> args) -> bbl::ir::Value { bbl::handle_at(std::get<0>(env)->shadow_generators, std::get<1>(env)).force_refresh_every_frame = bbl::ir::truthy(bbl::ir::argument(args, 0)); return bbl::ir::Value(); })))); return obj; }(${engine()}, ${object.cpp})`,
+            cpp: `[&](bbl::Engine& e, bbl::ShadowGeneratorHandle h) -> bbl::ir::Value { auto obj = bbl::ir::make_object(bbl::ir::Shape::literal({}), {}); bbl::ir::define_accessor(obj, "_forceRefreshEveryFrame", bbl::ir::Value(bbl::ir::Function(bbl::js::make_closure(std::tuple<bbl::Engine*, bbl::ShadowGeneratorHandle>{&e, h}, [](auto& env, bbl::ir::Value, bbl::ir::Args) -> bbl::ir::Value { return bbl::ir::Value(bbl::handle_at(std::get<0>(env)->shadow_generators, std::get<1>(env)).force_refresh_every_frame); }))), bbl::ir::Value(bbl::ir::Function(bbl::js::make_closure(std::tuple<bbl::Engine*, bbl::ShadowGeneratorHandle>{&e, h}, [](auto& env, bbl::ir::Value, bbl::ir::Args args) -> bbl::ir::Value { bbl::handle_at(std::get<0>(env)->shadow_generators, std::get<1>(env)).force_refresh_every_frame = bbl::ir::truthy(bbl::ir::argument(args, 0)); return bbl::ir::Value(); })))); return obj; }(${engine()}, ${object.cpp})`,
             value: true,
         };
     }
@@ -565,7 +565,7 @@ export function emitEngineRead(
         const field =
             name === "dispose" ? "dispose_override" : "record_override";
         return {
-            cpp: `[&](const bbl::FrameTaskRecord& t) -> bbl::ir::Value { return t.${field} ? bbl::ir::callback_value(t.${field}) : bbl::ir::Value(bbl::ir::Function(bbl::js::make_closure(std::tuple<>{}, [](auto&, bbl::ir::Value, bbl::js::Array<bbl::ir::Value>) -> bbl::ir::Value { return bbl::ir::Value(); }))); }(${recordAt(`${engine()}.frame_tasks`, object.cpp)})`,
+            cpp: `[&](const bbl::FrameTaskRecord& t) -> bbl::ir::Value { return t.${field} ? bbl::ir::callback_value(t.${field}) : bbl::ir::Value(bbl::ir::Function(bbl::js::make_closure(std::tuple<>{}, [](auto&, bbl::ir::Value, bbl::ir::Args) -> bbl::ir::Value { return bbl::ir::Value(); }))); }(${recordAt(`${engine()}.frame_tasks`, object.cpp)})`,
             value: true,
         };
     }

@@ -107,6 +107,13 @@ public:
             return animation_completed_serial_.load(std::memory_order_acquire) >= serial;
         }
 
+        void set_animation_frame_notifier(std::function<void()> notifier) {
+            auto holder = notifier ? std::make_shared<const std::function<void()>>(std::move(notifier))
+                                   : nullptr;
+            std::lock_guard lock(mutex_);
+            animation_frame_notifier_ = std::move(holder);
+        }
+
         bool post(std::unique_ptr<ExternalEvent> event) {
             if (!event)
                 throw std::invalid_argument("Cannot post an empty event.");
@@ -123,12 +130,16 @@ public:
         void terminate() noexcept {
             // The owner clears callback storage. Destroying it here could
             // release non-atomic JS identities on the requesting thread.
+            std::shared_ptr<const std::function<void()>> notifier;
             {
                 std::lock_guard lock(mutex_);
                 terminated_.store(true, std::memory_order_relaxed);
                 cancel_animation_frames();
+                notifier = animation_frame_notifier_;
             }
             wake_.notify_one();
+            if (notifier)
+                (*notifier)();
         }
 
         bool terminated() const noexcept { return terminated_.load(std::memory_order_relaxed); }
@@ -147,6 +158,7 @@ public:
         std::optional<Clock::time_point> animation_timestamp_;
         std::uint64_t animation_serial_ = 0, animation_active_serial_ = 0;
         std::atomic<std::uint64_t> animation_completed_serial_ = 0;
+        std::shared_ptr<const std::function<void()>> animation_frame_notifier_;
 
         // Called under mutex_. An active callback may still submit work while closing.
         void cancel_animation_frames() noexcept {
@@ -155,10 +167,17 @@ public:
         }
 
         void finish_animation_frame(std::uint64_t serial) noexcept {
-            std::lock_guard lock(mutex_);
-            animation_active_serial_ = 0;
-            animation_completed_serial_.store(closed_ || terminated() ? animation_serial_ : serial,
-                                              std::memory_order_release);
+            std::shared_ptr<const std::function<void()>> notifier;
+            {
+                std::lock_guard lock(mutex_);
+                animation_active_serial_ = 0;
+                animation_completed_serial_.store(
+                    closed_ || terminated() ? animation_serial_ : serial,
+                    std::memory_order_release);
+                notifier = animation_frame_notifier_;
+            }
+            if (notifier)
+                (*notifier)();
         }
     };
 
@@ -463,14 +482,18 @@ public:
     void close() {
         require_owner();
         std::deque<Inbox::QueuedTask> discarded;
+        std::shared_ptr<const std::function<void()>> notifier;
         {
             std::lock_guard lock(inbox_->mutex_);
             inbox_->closed_ = true;
             inbox_->animation_requested_ = false;
             inbox_->animation_timestamp_.reset();
             inbox_->cancel_animation_frames();
+            notifier = inbox_->animation_frame_notifier_;
             discarded.swap(inbox_->tasks_);
         }
+        if (notifier)
+            (*notifier)();
         timers_.clear();
         animation_callbacks_.clear();
         idle_requests_.clear();

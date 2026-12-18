@@ -165,7 +165,7 @@ export function lowerShaderUniformApi(context: LoweringContext): string {
     );
     const read = lowerPinnedBody(file, getter.body!.statements.slice(1), {
         bindings: new Map<string, PinnedBinding>([
-            ["name", { cpp: "name", type: "string" }],
+            ["name", { cpp: "std::string(name)", type: "string" }],
             [
                 "slot",
                 { cpp: "slot", type: "opaque", absentCpp: "slot == nullptr" },
@@ -202,7 +202,7 @@ export function lowerShaderUniformApi(context: LoweringContext): string {
         "Shader uniform slot lookup",
     );
     const writeBindings = new Map<string, PinnedBinding>([
-        ["name", { cpp: "name", type: "string" }],
+        ["name", { cpp: "std::string(name)", type: "string" }],
         ["slot", { cpp: "slot", type: "opaque", absentCpp: "slot == nullptr" }],
         [
             "slot.value",
@@ -356,9 +356,8 @@ ${defaultValues}
 ${normalization}
 }
 
-static ShaderUniformSlot* find_shader_uniform(ShaderUniformState& state, const std::string& name) {
-    const auto found = std::find_if(state.slots.begin(), state.slots.end(), [&](const auto& slot) { return slot.name == name; });
-    return found == state.slots.end() ? nullptr : &*found;
+static ShaderUniformSlot* find_shader_uniform(ShaderUniformState& state, std::string_view name) {
+    return state.find_by_name(name);
 }
 
 [[maybe_unused]] static double shader_material_alpha_cutoff(const MaterialRecord& material) {
@@ -367,17 +366,17 @@ ${alphaBody}
     return alphaCutoff;
 }
 
-ShaderUniformRead get_shader_uniform(Engine& engine, MaterialHandle material, const std::string& name) {
+ShaderUniformRead get_shader_uniform(Engine& engine, MaterialHandle material, std::string_view name) {
     auto& state = *shader_material(engine, material).shader_uniforms;
     auto* slot = find_shader_uniform(state, name);
 ${read}
 }
 
-static void set_shader_uniform_slot(ShaderUniformState& state, ShaderUniformSlot* slot, const std::string& name, const ShaderUniformInput& input) {
+static void set_shader_uniform_slot(ShaderUniformState& state, ShaderUniformSlot* slot, std::string_view name, const ShaderUniformInput& input) {
 ${write}
 }
 
-void set_shader_uniform_input(Engine& engine, MaterialHandle material, const std::string& name, const ShaderUniformInput& input) {
+void set_shader_uniform_input(Engine& engine, MaterialHandle material, std::string_view name, const ShaderUniformInput& input) {
     auto& state = *shader_material(engine, material).shader_uniforms;
     set_shader_uniform_slot(state, find_shader_uniform(state, name), name, input);
 }
@@ -474,6 +473,19 @@ export function lowerShaderUniformSnapshot(context: LoweringContext): string {
     );
     return `// ${context.provenance(renderModule, "updateCustomUbo")}
 // ${context.provenance(cachedModule, "writeCachedCustomUniforms")}
+static void copy_shader_uniform_slot(const MaterialRecord& material, const ShaderUniformSlot& slot) {
+    const std::size_t lane_count = slot.value.size();
+    if (slot.offset + lane_count > material.shader_uniform_values.size())
+        throw std::out_of_range("Shader uniform snapshot offset exceeds buffer.");
+    if (slot.value.owns_elements()) {
+        std::memcpy(material.shader_uniform_values.data() + slot.offset, slot.value.data(),
+                    lane_count * sizeof(float));
+    } else {
+        for (std::size_t lane = 0; lane < lane_count; ++lane)
+            material.shader_uniform_values[slot.offset + lane] = static_cast<float>(slot.value.load(lane));
+    }
+}
+
 static void update_shader_uniform_snapshot(const MaterialRecord& material) {
     if (!material.shader_uniforms) throw std::runtime_error("Shader uniform ownership is absent.");
     const auto& state = *material.shader_uniforms;
@@ -491,8 +503,7 @@ ${gate}
         if (shader_uniform_caching_enabled) {
 ${slotGate}
         }
-        for (std::size_t lane = 0; lane < slot.value.size(); ++lane)
-            material.shader_uniform_values.at(slot.offset + lane) = static_cast<float>(slot.value.load(lane));
+        copy_shader_uniform_slot(material, slot);
     }
 ${stamp}
 }
@@ -630,9 +641,7 @@ ${slotMark}
     }
 ${gate}
     for (const auto index : dirty) {
-        const auto& slot = state.slots[index];
-        for (std::size_t lane = 0; lane < slot.value.size(); ++lane)
-            material.shader_uniform_values.at(slot.offset + lane) = static_cast<float>(slot.value.load(lane));
+        copy_shader_uniform_slot(material, state.slots[index]);
     }
 ${tail}
 }

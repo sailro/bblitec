@@ -6489,7 +6489,7 @@ function textDataUpdateCpp(update: SpelledField): string {
  * reference and the offset.
  */
 function textWeightSetterValueCpp(): string {
-    return `bbl::ir::Value(bbl::ir::Function(bbl::js::make_closure(std::tuple<>{}, [](auto&, bbl::ir::Value, bbl::ir::Array<bbl::ir::Value> arguments) -> bbl::ir::Value { ${lazyWeightSetterCpp()}(bbl::ir::unbox_engine<bbl::TextData>(bbl::ir::argument(arguments, 0), "a TextData"), ${textRunRefCpp("bbl::ir::argument(arguments, 1)")}, bbl::ir::to_number(bbl::ir::argument(arguments, 2))); return bbl::ir::Value(); })))`;
+    return `bbl::ir::Value(bbl::ir::Function(bbl::js::make_closure(std::tuple<>{}, [](auto&, bbl::ir::Value, bbl::ir::Args arguments) -> bbl::ir::Value { ${lazyWeightSetterCpp()}(bbl::ir::unbox_engine<bbl::TextData>(bbl::ir::argument(arguments, 0), "a TextData"), ${textRunRefCpp("bbl::ir::argument(arguments, 1)")}, bbl::ir::to_number(bbl::ir::argument(arguments, 2))); return bbl::ir::Value(); })))`;
 }
 
 /**

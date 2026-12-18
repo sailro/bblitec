@@ -52,8 +52,8 @@ inline void revoke_object_url(const Value& url) {
 #endif
 
 namespace detail {
-[[nodiscard]] inline Value construct_file_reader(Array<Value> arguments);
-[[nodiscard]] inline Value file_reader_read_as_text(const Value& self, Array<Value> arguments);
+[[nodiscard]] inline Value construct_file_reader(Args arguments);
+[[nodiscard]] inline Value file_reader_read_as_text(const Value& self, Args arguments);
 } // namespace detail
 
 /**
@@ -70,7 +70,7 @@ inline const Class file_reader_class{"FileReader",
                                      {}};
 
 namespace detail {
-inline Value construct_file_reader(Array<Value>) {
+inline Value construct_file_reader(Args) {
     Value reader = make_builtin(file_reader_class, Internal{});
     for (const std::string_view name : {"result", "onload", "onerror"}) {
         PropertyCache cache;
@@ -78,7 +78,7 @@ inline Value construct_file_reader(Array<Value>) {
     }
     return reader;
 }
-inline Value file_reader_read_as_text(const Value& self, Array<Value> arguments) {
+inline Value file_reader_read_as_text(const Value& self, Args arguments) {
     const auto& bytes =
         host_of<js::Blob>(argument(arguments, 0), "FileReader.prototype.readAsText").bytes();
     PropertyCache result;
@@ -89,7 +89,7 @@ inline Value file_reader_read_as_text(const Value& self, Array<Value> arguments)
     PropertyCache load;
     const Value onload = get(self, "onload", load);
     if (onload.is<Function>())
-        static_cast<void>(call(onload, self, Array<Value>{}));
+        static_cast<void>(call(onload, self, Args{}));
     return Value();
 }
 } // namespace detail
@@ -99,7 +99,7 @@ inline Value file_reader_read_as_text(const Value& self, Array<Value> arguments)
 
 /** `reader.readAsText(blob)`. */
 inline Value file_reader_read_as_text(const Value& reader, const Value& blob) {
-    return detail::file_reader_read_as_text(reader, Array<Value>{blob});
+    return detail::file_reader_read_as_text(reader, Args{blob});
 }
 
 } // namespace bbl::ir

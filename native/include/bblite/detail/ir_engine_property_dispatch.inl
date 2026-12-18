@@ -395,7 +395,7 @@ stored_engine_get(const StoredEngine& se, std::string_view key) {
             return Value(Null{});
         return Value(Function(js::make_closure(
             std::tuple<js::Callback<void(double)>>{std::move(fn)},
-            [](auto& env, Value, js::Array<Value> args) -> Value {
+            [](auto& env, Value, Args args) -> Value {
                 std::get<0>(env)(to_number(argument(args, 0)));
                 return Value();
             })));
@@ -692,7 +692,7 @@ ui_element_get(Engine& engine, UiElementHandle ui, std::string_view key) {
 #if BBLITE_HAS_DOM_INPUT
     if (key == "setPointerCapture") {
         Engine* target_engine = &ui_engine;
-        return ir::native_function([target_engine, ui](Array<Value> args) -> Value {
+        return ir::native_function([target_engine, ui](Args args) -> Value {
             dom_set_pointer_capture(dom_target_value(*target_engine, DomEventTarget::node(ui.value)),
                                     to_number(argument(args, 0)));
             return Value();
@@ -702,7 +702,7 @@ ui_element_get(Engine& engine, UiElementHandle ui, std::string_view key) {
 #if BBLITE_HAS_DOM_INPUT
     if (key == "releasePointerCapture") {
         Engine* target_engine = &ui_engine;
-        return ir::native_function([target_engine, ui](Array<Value> args) -> Value {
+        return ir::native_function([target_engine, ui](Args args) -> Value {
             dom_release_pointer_capture(
                 dom_target_value(*target_engine, DomEventTarget::node(ui.value)),
                 to_number(argument(args, 0)));
@@ -713,7 +713,7 @@ ui_element_get(Engine& engine, UiElementHandle ui, std::string_view key) {
 #if BBLITE_HAS_DOM_INPUT
     if (key == "hasPointerCapture") {
         Engine* target_engine = &ui_engine;
-        return ir::native_function([target_engine, ui](Array<Value> args) -> Value {
+        return ir::native_function([target_engine, ui](Args args) -> Value {
             return Value(dom_has_pointer_capture(
                 dom_target_value(*target_engine, DomEventTarget::node(ui.value)),
                 to_number(argument(args, 0))));
@@ -722,21 +722,21 @@ ui_element_get(Engine& engine, UiElementHandle ui, std::string_view key) {
 #endif
     if (key == "focus") {
         Engine* target_engine = &ui_engine;
-        return ir::native_function([target_engine, ui](Array<Value>) -> Value {
+        return ir::native_function([target_engine, ui](Args) -> Value {
             ui_focus(*target_engine, ui);
             return Value();
         });
     }
     if (key == "blur") {
         Engine* target_engine = &ui_engine;
-        return ir::native_function([target_engine, ui](Array<Value>) -> Value {
+        return ir::native_function([target_engine, ui](Args) -> Value {
             ui_blur(*target_engine, ui);
             return Value();
         });
     }
     if (key == "getAttribute") {
         Engine* target_engine = &ui_engine;
-        return ir::native_function([target_engine, ui](Array<Value> args) -> Value {
+        return ir::native_function([target_engine, ui](Args args) -> Value {
             const std::string name = to_string(argument(args, 0));
             return ui_has_attribute(*target_engine, ui, name)
                        ? Value(ui_get_attribute(*target_engine, ui, name))
@@ -745,7 +745,7 @@ ui_element_get(Engine& engine, UiElementHandle ui, std::string_view key) {
     }
     if (key == "setAttribute") {
         Engine* target_engine = &ui_engine;
-        return ir::native_function([target_engine, ui](Array<Value> args) -> Value {
+        return ir::native_function([target_engine, ui](Args args) -> Value {
             ui_set_attribute(*target_engine, ui, to_string(argument(args, 0)),
                              to_string(argument(args, 1)));
             return Value();
@@ -753,20 +753,20 @@ ui_element_get(Engine& engine, UiElementHandle ui, std::string_view key) {
     }
     if (key == "removeAttribute") {
         Engine* target_engine = &ui_engine;
-        return ir::native_function([target_engine, ui](Array<Value> args) -> Value {
+        return ir::native_function([target_engine, ui](Args args) -> Value {
             ui_remove_attribute(*target_engine, ui, to_string(argument(args, 0)));
             return Value();
         });
     }
     if (key == "hasAttribute") {
         Engine* target_engine = &ui_engine;
-        return ir::native_function([target_engine, ui](Array<Value> args) -> Value {
+        return ir::native_function([target_engine, ui](Args args) -> Value {
             return Value(ui_has_attribute(*target_engine, ui, to_string(argument(args, 0))));
         });
     }
     if (key == "contains") {
         Engine* target_engine = &ui_engine;
-        return ir::native_function([target_engine, ui](Array<Value> args) -> Value {
+        return ir::native_function([target_engine, ui](Args args) -> Value {
             const Value other = argument(args, 0);
             const auto* obj = other.get_if<EngineObject>();
             const auto child = obj ? ui_handle_of(*obj) : std::nullopt;
@@ -798,7 +798,7 @@ ui_element_get(Engine& engine, UiElementHandle ui, std::string_view key) {
     }
     if (key == "getBoundingClientRect") {
         Engine* target_engine = &ui_engine;
-        return ir::native_function([target_engine, ui](Array<Value>) -> Value {
+        return ir::native_function([target_engine, ui](Args) -> Value {
             const auto r = ui_get_client_rect(*target_engine, ui);
             static const Shape& rect_shape =
                 Shape::literal({"left", "top", "right", "bottom", "width", "height", "x", "y"});

@@ -2609,7 +2609,7 @@ int main() {
     static js::Array<ir::Value> input;
     static const ir::Class conversion{
         "Conversion", nullptr,
-        {{"toString", [](const ir::Value&, js::Array<ir::Value>) {
+        {{"toString", [](const ir::Value&, ir::Args) {
              input.resize(2);
              input[1] = ir::Value(11.5);
              return ir::Value(std::string("6.25"));
@@ -2625,6 +2625,11 @@ int main() {
         assert(output.load(0) == 0 && output.load(1) == 6.25f && output.load(2) == 11.5f &&
                std::isnan(output.load(3)) && output.load(4) == 0);
     }
+    // An array-like need not be iterable. It reads length and the indexed properties.
+    const auto object = ir::make_object(ir::Shape::literal({"length", "0", "2"}),
+                                        {ir::Value(3.0), ir::Value(1.25), ir::Value(-3.0)});
+    ir::typed_set(ir::typed_value(output), object);
+    assert(output.load(0) == 1.25f && std::isnan(output.load(1)) && output.load(2) == -3.f);
     js::U8CArray bytes(5);
     const auto clamped = ir::typed_value(bytes);
     ir::typed_set(clamped, ir::typed_value(js::F64Array{-1, 2.5, 3.5, 300}), -0.5);

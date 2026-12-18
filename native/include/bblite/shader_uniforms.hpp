@@ -23,8 +23,17 @@ struct ShaderUniformRangeUpdates {
     std::vector<std::pair<std::weak_ptr<const SceneState>, js::Callback<void(double)>>> scenes;
 };
 
+struct ShaderUniformNameHash {
+    using is_transparent = void;
+    std::size_t operator()(std::string_view key) const noexcept {
+        return std::hash<std::string_view>{}(key);
+    }
+};
+
 struct ShaderUniformState {
     std::vector<ShaderUniformSlot> slots;
+    std::unordered_map<std::string, std::size_t, ShaderUniformNameHash, std::equal_to<>> name_to_slot;
+    std::vector<std::uint32_t> offset_to_slot;
     double version = 0;
     double ubo_version = 0;
     std::shared_ptr<ShaderUniformRangeUpdates> range_updates;
@@ -32,6 +41,41 @@ struct ShaderUniformState {
     std::vector<std::pair<std::uint32_t, std::vector<double>>> creation_lanes;
     /** A view's source's slots, whose version its uploads also follow. */
     std::shared_ptr<const ShaderUniformState> source;
+
+    void rebuild_indexes() {
+        name_to_slot.clear();
+        name_to_slot.reserve(slots.size());
+        std::uint32_t max_offset = 0;
+        bool has_offset = false;
+        for (std::size_t index = 0; index < slots.size(); ++index) {
+            name_to_slot[slots[index].name] = index;
+            if (slots[index].offset != invalid_handle) {
+                max_offset = std::max(max_offset, slots[index].offset);
+                has_offset = true;
+            }
+        }
+        offset_to_slot.assign(has_offset ? static_cast<std::size_t>(max_offset) + 1u : 0u,
+                              invalid_handle);
+        for (std::size_t index = 0; index < slots.size(); ++index) {
+            if (slots[index].offset != invalid_handle)
+                offset_to_slot[slots[index].offset] = static_cast<std::uint32_t>(index);
+        }
+    }
+
+    ShaderUniformSlot* find_by_name(std::string_view name) {
+        if (const auto found = name_to_slot.find(name); found != name_to_slot.end())
+            return &slots[found->second];
+        return nullptr;
+    }
+
+    ShaderUniformSlot* find_by_offset(std::uint32_t offset) {
+        if (offset < offset_to_slot.size()) {
+            const std::uint32_t index = offset_to_slot[offset];
+            if (index != invalid_handle)
+                return &slots[index];
+        }
+        return nullptr;
+    }
 };
 
 /** `material._uniformVersion` as an upload reads it: a view's follows its own and its source's. */
@@ -48,10 +92,42 @@ struct ShaderUniformUploadState {
 using ShaderUniformRead = std::variant<double, js::F32Array>;
 
 struct ShaderUniformInput {
-    std::size_t size_value;
-    std::function<double(std::size_t)> read;
-    std::size_t size() const { return size_value; }
-    double load(std::size_t index) const { return read(index); }
+    enum class Kind : std::uint8_t { scalar, f32, f64, callback };
+    Kind kind = Kind::scalar;
+    std::size_t size_value = 0;
+    double scalar_value = 0.0;
+    const void* data = nullptr;
+    double (*callback)(const void*, std::size_t) = nullptr;
+
+    static constexpr ShaderUniformInput from_scalar(double value) noexcept {
+        return {Kind::scalar, 1u, value, nullptr, nullptr};
+    }
+    static constexpr ShaderUniformInput from_f32(const float* values, std::size_t count) noexcept {
+        return {Kind::f32, count, 0.0, values, nullptr};
+    }
+    static constexpr ShaderUniformInput from_f64(const double* values, std::size_t count) noexcept {
+        return {Kind::f64, count, 0.0, values, nullptr};
+    }
+    static constexpr ShaderUniformInput
+    from_callback(const void* context, std::size_t count,
+                  double (*read)(const void*, std::size_t)) noexcept {
+        return {Kind::callback, count, 0.0, context, read};
+    }
+
+    std::size_t size() const noexcept { return size_value; }
+    double load(std::size_t index) const {
+        switch (kind) {
+        case Kind::scalar:
+            return scalar_value;
+        case Kind::f32:
+            return static_cast<double>(static_cast<const float*>(data)[index]);
+        case Kind::f64:
+            return static_cast<const double*>(data)[index];
+        case Kind::callback:
+            return callback(data, index);
+        }
+        return 0.0;
+    }
 };
 
 /**
@@ -82,33 +158,50 @@ void register_shader_slot_read(Engine& engine, MaterialHandle material, ShaderDe
 void install_shader_view_slots(Engine& engine, MaterialHandle view, ShaderDeclarationList list,
                                const std::vector<ShaderViewSlotEntry>& entries);
 
-ShaderUniformRead get_shader_uniform(Engine& engine, MaterialHandle material,
-                                     const std::string& name);
-void set_shader_uniform_input(Engine& engine, MaterialHandle material, const std::string& name,
+ShaderUniformRead get_shader_uniform(Engine& engine, MaterialHandle material, std::string_view name);
+void set_shader_uniform_input(Engine& engine, MaterialHandle material, std::string_view name,
                               const ShaderUniformInput& input);
 const std::vector<float>& shader_uniform_render_values(const MaterialRecord& material);
 void enable_shader_uniform_range_updates(Engine& engine, Scene& scene, MaterialHandle material);
 
 template <class Value>
-void set_shader_uniform(Engine& engine, MaterialHandle material, const std::string& name,
-                        const Value& value) {
+[[nodiscard]] ShaderUniformInput make_shader_uniform_input(const Value& value) noexcept {
     if constexpr (std::is_arithmetic_v<Value>) {
-        set_shader_uniform_input(engine, material, name, {1u, [&value](std::size_t) {
-                                                              return static_cast<double>(value);
-                                                          }});
+        return ShaderUniformInput::from_scalar(static_cast<double>(value));
     } else {
-        set_shader_uniform_input(engine, material, name,
-                                 {value.size(), [&value](std::size_t index) {
-                                      if constexpr (requires { value.load(index); })
-                                          return static_cast<double>(value.load(index));
-                                      else
-                                          return static_cast<double>(value[index]);
-                                  }});
+        if constexpr (requires { value.data(); value.size(); }) {
+            using Elem = std::remove_cv_t<std::remove_pointer_t<decltype(value.data())>>;
+            if constexpr (std::is_same_v<Elem, float> || std::is_same_v<Elem, double>) {
+                bool contiguous = true;
+                if constexpr (requires { value.owns_elements(); })
+                    contiguous = value.owns_elements();
+                if (contiguous) {
+                    if constexpr (std::is_same_v<Elem, float>)
+                        return ShaderUniformInput::from_f32(value.data(), value.size());
+                    else
+                        return ShaderUniformInput::from_f64(value.data(), value.size());
+                }
+            }
+        }
+        return ShaderUniformInput::from_callback(
+            &value, value.size(), [](const void* context, std::size_t index) {
+                const auto& held = *static_cast<const Value*>(context);
+                if constexpr (requires { held.load(index); })
+                    return static_cast<double>(held.load(index));
+                else
+                    return static_cast<double>(held[index]);
+            });
     }
 }
 
+template <class Value>
+void set_shader_uniform(Engine& engine, MaterialHandle material, std::string_view name,
+                        const Value& value) {
+    set_shader_uniform_input(engine, material, name, make_shader_uniform_input(value));
+}
+
 template <class... Values>
-void set_shader_uniform(Engine& engine, MaterialHandle material, const std::string& name,
+void set_shader_uniform(Engine& engine, MaterialHandle material, std::string_view name,
                         const std::variant<Values...>& value) {
     std::visit([&](const auto& item) { set_shader_uniform(engine, material, name, item); }, value);
 }

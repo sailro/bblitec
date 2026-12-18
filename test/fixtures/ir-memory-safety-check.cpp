@@ -56,7 +56,7 @@ void check_cpp1_concurrent_realms_and_restarts() {
     static const PrivateName static_secret{"#secret", &widget_class, true,
                                            PrivateName::Member::field};
     static const Method widget_method{
-        "ping", [](const Value&, Array<Value>) -> Value { return Value(42.0); }};
+        "ping", [](const Value&, Args) -> Value { return Value(42.0); }};
 
     // Sequential realm restarts on one thread must release all realm scratch and GC nodes.
     for (int iteration = 0; iteration < 3; ++iteration) {
@@ -220,7 +220,7 @@ void check_cpp2_ir_weak_collections() {
         const auto bytes = typed_value_from<std::uint8_t>(Array<double>{9.0, 7.0});
         const Value data(
             Function(js::make_closure(std::tuple{mesh_key, bytes},
-                                      [](auto& captures, Value self, Array<Value> args) -> Value {
+                                      [](auto& captures, Value self, Args args) -> Value {
                                           assert(truthy(get(self, "vertex")));
                                           if (!strict_equals(std::get<0>(captures), args[0]))
                                               return Value(js::Null{});
@@ -318,7 +318,7 @@ void check_cpp4_weak_engine_and_traced_dispatcher_cleanup() {
                 set(canvas, "dispatcher_listener",
                     Value(Function(js::make_closure(
                         std::tuple{dispatcher},
-                        [](auto&, Value, Array<Value>) -> Value { return Value(); }))),
+                        [](auto&, Value, Args) -> Value { return Value(); }))),
                     cache);
                 proxy_pointer_dispatchers(*engine).set(
                     js::WeakIdentity(*canvas.get_if<ObjectRef>()), dispatcher);
@@ -606,7 +606,7 @@ void check_cpp8_value_variant_lifecycle() {
         values.emplace_back(make_literal());
         values.emplace_back(make_array({Value(1.0), Value(2.0)}));
         values.emplace_back(Value(Function(js::make_closure(
-            std::tuple<>{}, [](auto&, Value, Array<Value>) -> Value { return Value(7.0); }))));
+            std::tuple<>{}, [](auto&, Value, Args) -> Value { return Value(7.0); }))));
         values.emplace_back(box_engine(MeshHandle{1, 0}));
 
         // Copy-assign and move-assign across all pairs of alternatives.

@@ -500,7 +500,7 @@ const STORED_ENGINE_PROPERTIES: readonly DynamicPropertyEntry[] = [
             "    return Value(Null{});",
             "return Value(Function(js::make_closure(",
             "    std::tuple<js::Callback<void(double)>>{std::move(fn)},",
-            "    [](auto& env, Value, js::Array<Value> args) -> Value {",
+            "    [](auto& env, Value, Args args) -> Value {",
             "        std::get<0>(env)(to_number(argument(args, 0)));",
             "        return Value();",
             "    })));",
@@ -816,7 +816,7 @@ const UI_ELEMENT_PROPERTIES: readonly DynamicPropertyEntry[] = [
         guard: "BBLITE_HAS_DOM_INPUT",
         getBody: [
             "Engine* target_engine = &ui_engine;",
-            "return ir::native_function([target_engine, ui](Array<Value> args) -> Value {",
+            "return ir::native_function([target_engine, ui](Args args) -> Value {",
             "    dom_set_pointer_capture(dom_target_value(*target_engine, DomEventTarget::node(ui.value)),",
             "                            to_number(argument(args, 0)));",
             "    return Value();",
@@ -829,7 +829,7 @@ const UI_ELEMENT_PROPERTIES: readonly DynamicPropertyEntry[] = [
         guard: "BBLITE_HAS_DOM_INPUT",
         getBody: [
             "Engine* target_engine = &ui_engine;",
-            "return ir::native_function([target_engine, ui](Array<Value> args) -> Value {",
+            "return ir::native_function([target_engine, ui](Args args) -> Value {",
             "    dom_release_pointer_capture(",
             "        dom_target_value(*target_engine, DomEventTarget::node(ui.value)),",
             "        to_number(argument(args, 0)));",
@@ -843,7 +843,7 @@ const UI_ELEMENT_PROPERTIES: readonly DynamicPropertyEntry[] = [
         guard: "BBLITE_HAS_DOM_INPUT",
         getBody: [
             "Engine* target_engine = &ui_engine;",
-            "return ir::native_function([target_engine, ui](Array<Value> args) -> Value {",
+            "return ir::native_function([target_engine, ui](Args args) -> Value {",
             "    return Value(dom_has_pointer_capture(",
             "        dom_target_value(*target_engine, DomEventTarget::node(ui.value)),",
             "        to_number(argument(args, 0))));",
@@ -855,7 +855,7 @@ const UI_ELEMENT_PROPERTIES: readonly DynamicPropertyEntry[] = [
         keys: ["focus"],
         getBody: [
             "Engine* target_engine = &ui_engine;",
-            "return ir::native_function([target_engine, ui](Array<Value>) -> Value {",
+            "return ir::native_function([target_engine, ui](Args) -> Value {",
             "    ui_focus(*target_engine, ui);",
             "    return Value();",
             "});",
@@ -866,7 +866,7 @@ const UI_ELEMENT_PROPERTIES: readonly DynamicPropertyEntry[] = [
         keys: ["blur"],
         getBody: [
             "Engine* target_engine = &ui_engine;",
-            "return ir::native_function([target_engine, ui](Array<Value>) -> Value {",
+            "return ir::native_function([target_engine, ui](Args) -> Value {",
             "    ui_blur(*target_engine, ui);",
             "    return Value();",
             "});",
@@ -877,7 +877,7 @@ const UI_ELEMENT_PROPERTIES: readonly DynamicPropertyEntry[] = [
         keys: ["getAttribute"],
         getBody: [
             "Engine* target_engine = &ui_engine;",
-            "return ir::native_function([target_engine, ui](Array<Value> args) -> Value {",
+            "return ir::native_function([target_engine, ui](Args args) -> Value {",
             "    const std::string name = to_string(argument(args, 0));",
             "    return ui_has_attribute(*target_engine, ui, name)",
             "               ? Value(ui_get_attribute(*target_engine, ui, name))",
@@ -890,7 +890,7 @@ const UI_ELEMENT_PROPERTIES: readonly DynamicPropertyEntry[] = [
         keys: ["setAttribute"],
         getBody: [
             "Engine* target_engine = &ui_engine;",
-            "return ir::native_function([target_engine, ui](Array<Value> args) -> Value {",
+            "return ir::native_function([target_engine, ui](Args args) -> Value {",
             "    ui_set_attribute(*target_engine, ui, to_string(argument(args, 0)),",
             "                     to_string(argument(args, 1)));",
             "    return Value();",
@@ -902,7 +902,7 @@ const UI_ELEMENT_PROPERTIES: readonly DynamicPropertyEntry[] = [
         keys: ["removeAttribute"],
         getBody: [
             "Engine* target_engine = &ui_engine;",
-            "return ir::native_function([target_engine, ui](Array<Value> args) -> Value {",
+            "return ir::native_function([target_engine, ui](Args args) -> Value {",
             "    ui_remove_attribute(*target_engine, ui, to_string(argument(args, 0)));",
             "    return Value();",
             "});",
@@ -913,7 +913,7 @@ const UI_ELEMENT_PROPERTIES: readonly DynamicPropertyEntry[] = [
         keys: ["hasAttribute"],
         getBody: [
             "Engine* target_engine = &ui_engine;",
-            "return ir::native_function([target_engine, ui](Array<Value> args) -> Value {",
+            "return ir::native_function([target_engine, ui](Args args) -> Value {",
             "    return Value(ui_has_attribute(*target_engine, ui, to_string(argument(args, 0))));",
             "});",
         ],
@@ -923,7 +923,7 @@ const UI_ELEMENT_PROPERTIES: readonly DynamicPropertyEntry[] = [
         keys: ["contains"],
         getBody: [
             "Engine* target_engine = &ui_engine;",
-            "return ir::native_function([target_engine, ui](Array<Value> args) -> Value {",
+            "return ir::native_function([target_engine, ui](Args args) -> Value {",
             "    const Value other = argument(args, 0);",
             "    const auto* obj = other.get_if<EngineObject>();",
             "    const auto child = obj ? ui_handle_of(*obj) : std::nullopt;",
@@ -967,7 +967,7 @@ const UI_ELEMENT_PROPERTIES: readonly DynamicPropertyEntry[] = [
         keys: ["getBoundingClientRect"],
         getBody: [
             "Engine* target_engine = &ui_engine;",
-            "return ir::native_function([target_engine, ui](Array<Value>) -> Value {",
+            "return ir::native_function([target_engine, ui](Args) -> Value {",
             "    const auto r = ui_get_client_rect(*target_engine, ui);",
             "    static const Shape& rect_shape =",
             '        Shape::literal({"left", "top", "right", "bottom", "width", "height", "x", "y"});',

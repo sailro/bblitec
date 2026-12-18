@@ -112,7 +112,7 @@ inline void scroll_into_view(Engine& engine, UiElementHandle node, const Value& 
     const Value filter = get(options, "filter");
     if (!is_nullish(filter)) {
         result.filter = [filter](MeshHandle mesh) {
-            return truthy(call(filter, Value(), Array<Value>{box_engine(mesh)}));
+            return truthy(call(filter, Value(), Args{box_engine(mesh)}));
         };
     }
     const Value ignore = get(options, "ignore");
@@ -162,8 +162,7 @@ inline void scroll_into_view(Engine& engine, UiElementHandle node, const Value& 
                 item.type = to_string(get(entry, "type"));
                 item.vertex = truthy(get(entry, "vertex"));
                 item.data = [entry](MeshHandle mesh) -> std::optional<std::vector<std::uint8_t>> {
-                    const Value data =
-                        call(get(entry, "data"), entry, Array<Value>{box_engine(mesh)});
+                    const Value data = call(get(entry, "data"), entry, Args{box_engine(mesh)});
                     if (is_nullish(data))
                         return std::nullopt;
                     const auto copy = [](const auto& view) {
@@ -386,13 +385,59 @@ inline void remember_engine_canvas(const Engine& engine, const Value& canvas) {
 /** A uniform's value held natively (a number, a typed array): as it is (`set_shader_uniform`). */
 template <class T> [[nodiscard]] T uniform_lanes(const T& value) { return value; }
 
+/** Stack-backed lane list for dynamic `set_shader_uniform` calls (inline up to mat4x4). */
+struct UniformLanes {
+    static constexpr std::size_t inline_capacity = 16;
+    std::array<double, inline_capacity> inline_values{};
+    std::vector<double> heap_values;
+    std::size_t count = 0;
+    bool use_heap = false;
+
+    void reserve(std::size_t n) {
+        if (n > inline_capacity) {
+            if (!use_heap && count > 0) {
+                heap_values.reserve(n);
+                heap_values.insert(heap_values.end(), inline_values.begin(),
+                                   inline_values.begin() + static_cast<std::ptrdiff_t>(count));
+            } else {
+                heap_values.reserve(n);
+            }
+            use_heap = true;
+        }
+    }
+    void push_back(double v) {
+        if (!use_heap && count < inline_capacity) {
+            inline_values[count++] = v;
+            return;
+        }
+        if (!use_heap) {
+            heap_values.reserve(count + 1);
+            heap_values.insert(heap_values.end(), inline_values.begin(),
+                               inline_values.begin() + static_cast<std::ptrdiff_t>(count));
+            use_heap = true;
+        }
+        heap_values.push_back(v);
+        ++count;
+    }
+    [[nodiscard]] std::size_t size() const noexcept { return count; }
+    [[nodiscard]] const double* data() const noexcept {
+        return use_heap ? heap_values.data() : inline_values.data();
+    }
+    [[nodiscard]] double operator[](std::size_t index) const noexcept { return data()[index]; }
+};
+
 /**
  * A uniform's value held dynamically: a number, or a list of numbers, as
  * `set_shader_uniform` reads lanes (its size and indices), each ToNumber.
  */
-[[nodiscard]] inline std::vector<double> uniform_lanes(const Value& value) {
+[[nodiscard]] inline UniformLanes uniform_lanes(const Value& value) {
+    if (const auto* number = value.get_if<double>()) {
+        UniformLanes lanes;
+        lanes.push_back(*number);
+        return lanes;
+    }
     if (const auto* values = value.get_if<Array<Value>>()) {
-        std::vector<double> lanes;
+        UniformLanes lanes;
         lanes.reserve(values->size());
         for (const Value& lane : *values)
             lanes.push_back(to_number(lane));
@@ -401,15 +446,13 @@ template <class T> [[nodiscard]] T uniform_lanes(const T& value) { return value;
     if (const auto* ref = value.get_if<ObjectRef>()) {
         if (const auto* typed = detail::typed_numbers_of((*ref)->internal)) {
             const std::size_t len = detail::typed_length(*typed);
-            std::vector<double> lanes;
+            UniformLanes lanes;
             lanes.reserve(len);
             for (std::size_t i = 0; i < len; ++i)
                 lanes.push_back(to_number(detail::typed_element(*typed, static_cast<double>(i))));
             return lanes;
         }
     }
-    if (value.is<double>())
-        return {to_number(value)};
     throw Unsupported("A uniform's value other than a number or a list of numbers is not set.");
 }
 
@@ -551,13 +594,13 @@ template <auto Read, auto Write>
         define_accessor(lane, axes[axis],
                         Value(Function(js::make_closure(
                             Environment{weak_engine, node, axis},
-                            [](auto& environment, Value, Array<Value>) -> Value {
+                            [](auto& environment, Value, Args) -> Value {
                                 const auto& [owner, at, index] = environment;
                                 return Value(lane_component(Read(*owner, at), index));
                             }))),
                         Value(Function(js::make_closure(
                             Environment{weak_engine, node, axis},
-                            [](auto& environment, Value, Array<Value> arguments) -> Value {
+                            [](auto& environment, Value, Args arguments) -> Value {
                                 const auto& [owner, at, index] = environment;
                                 Write(*owner, at, index,
                                       static_cast<Component>(to_number(argument(arguments, 0))));
@@ -567,7 +610,7 @@ template <auto Read, auto Write>
         **lane.get_if<ObjectRef>(), "set",
         Value(Function(js::make_closure(
             std::tuple<WeakEngine, SceneNodeHandle>{weak_engine, node},
-            [](auto& environment, Value self, Array<Value> arguments) -> Value {
+            [](auto& environment, Value self, Args arguments) -> Value {
                 const auto& [owner, at] = environment;
                 for (std::size_t axis = 0; axis < count; ++axis)
                     Write(*owner, at, axis,
@@ -924,7 +967,7 @@ inline void add_material_plugin_bound_textures(Engine& engine, MaterialHandle ma
                                                std::initializer_list<PluginSamplerNames> samplers) {
     const Value out = make_array({});
     MethodCache method;
-    static_cast<void>(call_method(plugin, "bindTextures", method, Array<Value>{out}));
+    static_cast<void>(call_method(plugin, "bindTextures", method, Args{out}));
     PropertyCache length;
     if (to_number(get(out, "length", length)) != static_cast<double>(samplers.size()))
         throw js::NamedError("TypeError", "A material plugin binds another count of textures than "
@@ -1038,7 +1081,7 @@ registered_pointer_dispatcher(Engine& engine, const Value& canvas, UtilityLayerH
     static const Shape& shape = Shape::literal({"includes"});
     const WeakEngine owner{engine};
     return make_object(
-        shape, {native_function([owner, drag](Array<Value> arguments) {
+        shape, {native_function([owner, drag](Args arguments) {
             const auto* object = arguments.empty() ? nullptr : arguments[0].get_if<EngineObject>();
             const auto* mesh = object ? object->get_if<MeshHandle>() : nullptr;
             return Value(mesh != nullptr && pointer_drag_has_collider(*owner, drag, *mesh));
@@ -1309,7 +1352,7 @@ inline void set_mesh_parent_value(Engine& engine, MeshHandle mesh, const Value& 
     static const Shape& shape = Shape::literal({"setSinkId"});
     return make_object(
         shape, {Value(Function(js::make_closure(
-                   std::tuple<>{}, [](auto&, Value self, Array<Value> args) -> Value {
+                   std::tuple<>{}, [](auto&, Value self, Args args) -> Value {
                        if (const auto* obj = self.get_if<EngineObject>()) {
                            if (const auto* ctx = obj->get_if<pal::AudioContextHandle>()) {
                                try {
@@ -1334,9 +1377,9 @@ inline void set_mesh_parent_value(Engine& engine, MeshHandle mesh, const Value& 
     static const Shape& md_shape =
         Shape::literal({"enumerateDevices", "addEventListener", "removeEventListener"});
     const auto noop = Value(Function(js::make_closure(
-        std::tuple<>{}, [](auto&, Value, Array<Value>) -> Value { return Value(); })));
+        std::tuple<>{}, [](auto&, Value, Args) -> Value { return Value(); })));
     const auto enumerate =
-        Value(Function(js::make_closure(std::tuple<>{}, [](auto&, Value, Array<Value>) -> Value {
+        Value(Function(js::make_closure(std::tuple<>{}, [](auto&, Value, Args) -> Value {
             Array<Value> list;
             for (const auto& info : pal::audio_enumerate_output_devices()) {
                 list.push_back(make_object(

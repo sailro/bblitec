@@ -1210,7 +1210,7 @@ export function spellShaderViewDerivationCpp(
                               ? `${lane.value}.0`
                               : String(lane.value),
                     );
-                    return `bbl::set_shader_uniform(${engineCpp}, ${viewCpp}, std::string(${stringLiteral(u.name)}), std::vector<double>{${laneExprs.join(", ")}});`;
+                    return `bbl::set_shader_uniform(${engineCpp}, ${viewCpp}, ${stringLiteral(u.name)}, std::array<double, ${laneExprs.length}>{${laneExprs.join(", ")}});`;
                 })
                 .join(" ");
             lines.push(

@@ -246,6 +246,7 @@ void bind_shader_view_slots(Engine& engine, MaterialHandle view) {
         record.shader_resource_version = 0;
         auto state = std::make_shared<ShaderUniformState>();
         state->slots = source.shader_uniforms->slots;
+        state->name_to_slot = source.shader_uniforms->name_to_slot;
         record.shader_uniforms = std::move(state);
     } else {
         ++record.shader_texture_version;
@@ -285,6 +286,7 @@ void bind_shader_view_slots(Engine& engine, MaterialHandle view) {
         }
         slot->offset = declared.offset;
     }
+    state.rebuild_indexes();
     record.shader_uniform_values = info.defaults;
     record.shader_uniform_values.resize(info.value_count, 0.0f);
     record.shader_uniform_upload.reset();
@@ -414,6 +416,7 @@ const shaderViewSlotInstallCpp = `void install_shader_view_slots(
             slot->offset = declared.offset;
         }
         state.slots = std::move(slots);
+        state.rebuild_indexes();
         ++state.version;
         record.shader_uniform_upload.reset();
         return;
@@ -872,6 +875,7 @@ MaterialHandle create_shader_material(
             slot.name, slot.type, slot.offset,
             normalize_shader_uniform_value(slot.name, slot.type, slot.count, values)});
     }
+    material.shader_uniforms->rebuild_indexes();
     return store_material_record(engine, std::move(material));
 }
 
@@ -891,9 +895,8 @@ void initialize_shader_uniform_values(
     Engine& engine, MaterialHandle material, std::uint32_t offset,
     std::uint32_t count, const float* values) {
     auto& record = shader_material(engine, material);
-    for (auto& slot : record.shader_uniforms->slots) {
-        if (slot.offset != offset) continue;
-        slot.value = normalize_shader_uniform_value(slot.name, slot.type, slot.value.size(), std::vector<float>(values, values + count));
+    if (auto* slot = record.shader_uniforms->find_by_offset(offset)) {
+        slot->value = normalize_shader_uniform_value(slot->name, slot->type, slot->value.size(), std::vector<float>(values, values + count));
         return;
     }
     throw std::runtime_error("Shader uniform initialization offset is absent.");
@@ -939,10 +942,9 @@ void set_shader_uniform_values(
     std::uint32_t count,
     const float* values) {
     auto& state = *shader_material(engine, material).shader_uniforms;
-    for (auto& slot : state.slots) {
-        if (slot.offset != offset) continue;
-        set_shader_uniform_slot(state, &slot, slot.name,
-            {count, [values](std::size_t index) { return static_cast<double>(values[index]); }});
+    if (auto* slot = state.find_by_offset(offset)) {
+        set_shader_uniform_slot(state, slot, slot->name,
+            ShaderUniformInput::from_f32(values, count));
         return;
     }
     throw std::runtime_error("Shader uniform write offset is absent.");
