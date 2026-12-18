@@ -1689,6 +1689,23 @@ console.log(copy.big === 123456789012345678901234567890n);
     return expectNodeOutput(t, "clone-entries", cpp, source);
 });
 
+test("truth tests read dynamic slots in place and run an accessor only once", (t) => {
+    const source = `
+const item = { enabled: true };
+const flags = [true, false];
+console.log(JSON.stringify(item), JSON.stringify(flags));
+let reads = 0;
+const other = { get enabled() { return ++reads === 1; } };
+function active(v: { enabled: boolean }) { return !v.enabled ? 0 : 1; }
+if (item.enabled && flags[0]) console.log(active(item), active(other), active(other), reads);
+`;
+    const { cpp } = compileIrSource(source, { fileName: "truth-reads.ts" });
+    assert.match(cpp, /bbl::ir::truthy\(bbl::ir::get_in\(/);
+    assert.match(cpp, /bbl::ir::truthy\(bbl::ir::field_in\(/);
+    assert.match(cpp, /bbl::ir::truthy\(bbl::ir::element_in\(/);
+    return expectNodeOutput(t, "truth-reads", cpp, source);
+});
+
 test("checked reads take their values before a later argument mutates the receiver", (t) => {
     const source = `
 const item = { label: "first", count: 7 };

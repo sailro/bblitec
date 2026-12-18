@@ -5199,7 +5199,10 @@ class ProgramEmitter {
                 cpp: `bbl::ir::truthy(bbl::ir::box_engine<${this.heldType(operand.held)}>(${operand.cpp}))`,
                 held: "boolean",
             };
-        return { cpp: `bbl::ir::truthy(${operand.cpp})`, held: "boolean" };
+        return {
+            cpp: `bbl::ir::truthy(${operand.borrowed ?? operand.cpp})`,
+            held: "boolean",
+        };
     }
 
     /**
