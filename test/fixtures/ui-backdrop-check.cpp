@@ -90,6 +90,11 @@ static void check_clip_replay() {
         assert(intersect_ui_masks(a, b) == reference_intersect(a, b));
         assert(subtract_ui_masks(a, b) == reference_subtract(a, b));
     }
+    for (int i = 0; i < 2000; ++i) {
+        const std::vector<UiClipTriangle> a{triangle()};
+        const std::vector<UiClipTriangle> successive{triangle(), triangle(), triangle()};
+        assert(subtract_ui_masks(a, successive) == reference_subtract(a, successive));
+    }
 
     std::vector<UiClipTriangle> round_mask;
     for (int i = 0; i < 32; ++i) {

@@ -97,10 +97,10 @@ struct UiClipScratch {
 
 inline bool ui_clip_triangles_overlap(const UiClipTriangle& a, const UiClipTriangle& b) {
     for (std::size_t axis = 0; axis < 2; ++axis) {
-        const auto minimum_a = std::min({a[0][axis], a[1][axis], a[2][axis]});
-        const auto maximum_a = std::max({a[0][axis], a[1][axis], a[2][axis]});
-        const auto minimum_b = std::min({b[0][axis], b[1][axis], b[2][axis]});
-        const auto maximum_b = std::max({b[0][axis], b[1][axis], b[2][axis]});
+        const auto minimum_a = std::min(std::min(a[0][axis], a[1][axis]), a[2][axis]);
+        const auto maximum_a = std::max(std::max(a[0][axis], a[1][axis]), a[2][axis]);
+        const auto minimum_b = std::min(std::min(b[0][axis], b[1][axis]), b[2][axis]);
+        const auto maximum_b = std::max(std::max(b[0][axis], b[1][axis]), b[2][axis]);
         // Touching bounds still pass through the existing clipping tolerances.
         if (maximum_a < minimum_b || maximum_b < minimum_a)
             return false;
@@ -142,23 +142,45 @@ inline std::vector<UiClipTriangle> intersect_ui_masks(const std::vector<UiClipTr
 inline std::vector<UiClipTriangle> subtract_ui_masks(std::vector<UiClipTriangle> left,
                                                      const std::vector<UiClipTriangle>& right) {
     UiClipScratch scratch;
+    std::vector<UiClipTriangle> remaining;
+    bool filtered = false;
     for (const auto& b : right) {
         const float orientation = ui_clip_side(b[0], b[1], b[2]);
         if (std::abs(orientation) < 1e-6f)
             continue;
         const float sign = orientation > 0 ? 1.f : -1.f;
-        std::vector<UiClipTriangle> remaining;
+        remaining.clear();
+        remaining.reserve(left.size());
         for (const auto& a : left) {
-            scratch.polygon.assign(a.begin(), a.end());
-            for (std::size_t edge = 0; edge < 3 && !scratch.polygon.empty(); ++edge) {
-                clip_ui_polygon(scratch.polygon, b[edge], b[(edge + 1) % 3], -sign,
-                                scratch.clipped);
+            bool whole = true;
+            for (std::size_t edge = 0; edge < 3; ++edge) {
+                const auto p = b[edge], q = b[(edge + 1) % 3];
+                if (whole) {
+                    // A separating edge preserves an uncut triangle. Once an edge cuts it,
+                    // keep the exact order of the outside pieces, even for disjoint masks.
+                    const float x = sign * ui_clip_side(p, q, a[0]);
+                    const float y = sign * ui_clip_side(p, q, a[1]);
+                    const float z = sign * ui_clip_side(p, q, a[2]);
+                    if (x > 0 && y > 0 && z > 0)
+                        continue;
+                    // Only previous passes have already applied the sliver tolerance.
+                    if (filtered && x < 0 && y < 0 && z < 0) {
+                        remaining.push_back(a);
+                        break;
+                    }
+                    scratch.polygon.assign(a.begin(), a.end());
+                    whole = false;
+                }
+                clip_ui_polygon(scratch.polygon, p, q, -sign, scratch.clipped);
                 triangulate_ui_polygon(remaining, scratch.clipped);
-                clip_ui_polygon(scratch.polygon, b[edge], b[(edge + 1) % 3], sign, scratch.clipped);
+                clip_ui_polygon(scratch.polygon, p, q, sign, scratch.clipped);
                 scratch.polygon.swap(scratch.clipped);
+                if (scratch.polygon.empty())
+                    break;
             }
         }
-        left = std::move(remaining);
+        left.swap(remaining);
+        filtered = true;
     }
     return left;
 }
