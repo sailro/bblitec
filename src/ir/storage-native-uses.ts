@@ -951,7 +951,6 @@ export function checkNativeUses(context: NativeUsesContext): NativeUsesResult {
                         if (direct(value)) useCallArgs(directFn(value));
                         else if (
                             value.callee.kind === "value" &&
-                            !value.optional &&
                             value.arguments.every(
                                 (argument) =>
                                     !argument.spread ||
@@ -961,8 +960,8 @@ export function checkNativeUses(context: NativeUsesContext): NativeUsesResult {
                                     )?.length ?? 0) > 0,
                             )
                         ) {
-                            // A native closure or FunctionRef is called directly with
-                            // what it takes (including native tuple spreads for single closures).
+                            // Optional calls test for absence before the same native
+                            // closure or FunctionRef call, including its arguments.
                             const closureHolders = holds(value.callee.value);
                             const validMulti =
                                 closureHolders.length <= 1 ||

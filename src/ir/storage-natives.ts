@@ -938,7 +938,9 @@ export function analyzeNativeAllocations(
                         markTracked(value.object);
                         break;
                     case "assign":
-                        markTracked(value.value);
+                    case "update":
+                        // Updating a field writes that key; it does not expose the receiver.
+                        if (value.kind === "assign") markTracked(value.value);
                         if (value.target.kind === "property") {
                             markTracked(value.target.object);
                             markOpenMethod(

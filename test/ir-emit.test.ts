@@ -3014,6 +3014,49 @@ console.log(
     return expectNodeOutput(t, "native-debox-parity", cpp, source);
 });
 
+test("updating a counter keeps interface dispatch arguments native", (t) => {
+    const source = `
+interface Item { values: Float32Array }
+interface Reader { read(item: Item): number }
+class IndexReader implements Reader {
+    index = 0;
+    read(item: Item) { return item.values[this.index++]!; }
+}
+const last: Reader = { read: item => item.values[2]! };
+function visit(reader: Reader, item: Item) { return reader.read(item); }
+const first = new IndexReader();
+const item = { values: new Float32Array([3, 5, 7]) };
+console.log(visit(first, item), visit(last, item), visit(first, item));
+`;
+    const { cpp } = compileIrSource(source, { fileName: "update-dispatch.ts" });
+    assert.match(cpp, /bbl::ir::calls_tagged_closure</);
+    assert.match(cpp, /bbl::js::Ref<native_\d+>&? \w+_item/);
+    assert.match(cpp, /bbl::ir::native_typed_from<float>\(/);
+    return expectNodeOutput(t, "update-dispatch", cpp, source);
+});
+
+test("optional native callbacks keep numeric buffers native and skip absent arguments", (t) => {
+    const source = `
+let calls = 0;
+function send(data: Float32Array, cb?: (values: Float32Array, n: number) => void) {
+    cb?.(data, ++calls);
+}
+const data = new Float32Array(2);
+send(data);
+send(data, (values, n) => { values[0] = n; });
+send(data, (values, n) => { values[1] = n + 4; });
+console.log(calls, data[0], data[1]);
+`;
+    const { cpp } = compileIrSource(source, {
+        fileName: "optional-dispatch.ts",
+    });
+    assert.match(
+        cpp,
+        /std::optional<bbl::js::FunctionRef<void\(bbl::js::TypedArray<float>, double\)>>/,
+    );
+    return expectNodeOutput(t, "optional-dispatch", cpp, source);
+});
+
 test("closed-set polymorphic interface dispatch matches Node across classes, capturing closures, and this-reading literals", (t) => {
     const source = `interface SimState {
     xs: Float32Array;
