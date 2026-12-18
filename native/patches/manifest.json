@@ -60,7 +60,7 @@
     {
       "library": "rmlui",
       "file": "native/patches/rmlui/0003-layout-block-inline-flex-and-grid.patch",
-      "purpose": "Block, balanced columns, inline, replaced, flex and grid formatting: intrinsic widths, shrink-to-fit, auto margins, positioned overflow, outline geometry and scrollbar negotiation, fixed containing blocks and will-change hints, adjoining block margins, button flow centering and baselines, fractional box sizing, spacing and insets, fractional text widths, inline kerning and layout-unit line boxes, collapsible white space, containment, aspect-ratio, positioned flex children, flex alignment with fractional centering and overflow, intrinsic sizing and CSS grid layout with fractional track remainders, subgrid gutter contributions and spanning growth limits",
+      "purpose": "Block, balanced columns, inline, replaced, flex and grid formatting: pass-local text lines, intrinsic widths, shrink-to-fit, auto margins, positioned overflow, outline geometry and scrollbar negotiation, fixed containing blocks and will-change hints, adjoining block margins, button flow centering and baselines, fractional box sizing, spacing and insets, fractional text widths, inline kerning and layout-unit line boxes, collapsible white space, containment, aspect-ratio, positioned flex children, flex alignment with fractional centering and overflow, intrinsic sizing and CSS grid layout with fractional track remainders, subgrid gutter contributions and spanning growth limits",
       "upstream": { "state": "unsubmitted" },
       "variants": ["all"]
     },
@@ -88,7 +88,7 @@
     {
       "library": "rmlui",
       "file": "native/patches/rmlui/0007-fonts-and-text.patch",
-      "purpose": "Zero-size font diagnostics, fractional font sizes/advances/kerning/letter-spacing, owning bounded font-face caches, bitmap strike selection, retained glyph origins, paint-matrix rasterization, local device-scale baselines, per-line shadow offsets and fractional shadow kernels, text wrapping/clamping and core CMake wiring",
+      "purpose": "Line cache invalidation, zero-size font diagnostics, fractional font sizes/advances/kerning/letter-spacing, owning bounded font-face caches, bitmap strike selection, retained glyph origins, paint-matrix rasterization, local device-scale baselines, per-line shadow offsets and fractional shadow kernels, text wrapping/clamping and core CMake wiring",
       "upstream": { "state": "unsubmitted" },
       "variants": ["all"]
     },

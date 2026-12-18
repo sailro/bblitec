@@ -399,6 +399,29 @@ int main() {
         measured(card, 176, "padding around the minimum width");
         measured(stack, 160, "the stack keeps its allocated width");
         measured(highlight, 174, "the highlighted row still overhangs");
+
+        // A flex item's intrinsic and final lines can have different constraints.
+        // Each insertion, text change and resize must use the current ones.
+        const auto line_height = [&](UiElementHandle item) {
+            update();
+            return element(item)->GetBox().GetSize(Rml::BoxArea::Content).y;
+        };
+        for (int i = 0; i < 3; ++i) {
+            const auto item =
+                make("width:65.5px;font-size:12px;font-family:Segoe UI;line-height:16px;"
+                     "white-space:pre-wrap;flex:none;");
+            ui_set_text(engine, item, "word word word word\nnext");
+            ui_append_child(engine, stack, item);
+            const float narrow = line_height(item);
+            assert(narrow >= 48);
+            ui_set_style_property(engine, item, "width", "159.5px");
+            assert(line_height(item) == 32);
+            ui_set_text(engine, item, "word");
+            assert(line_height(item) == 16);
+            ui_set_style_property(engine, item, "line-height", "19px");
+            assert(line_height(item) == 19);
+            ui_remove(engine, item);
+        }
         ui_remove(engine, anchor);
 
         // Without automatic minimums the items share the measured width.
