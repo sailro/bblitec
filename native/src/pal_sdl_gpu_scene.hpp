@@ -424,11 +424,26 @@ using GpuMesh =
 [[maybe_unused]] SDL_GPUBuffer* morph_storage_buffer_for(const GpuMesh& mesh,
                                                          const std::string& name);
 
+/** Morph-target storage buffer slots shared by name resolution and per-draw lookup. */
+enum class MorphStorageSlot : std::uint8_t { none, deltas, weights };
+inline MorphStorageSlot morph_storage_slot_for(std::string_view name) {
+#if BBLITE_GPU_MORPH_STORAGE
+    if (name == "morphDeltas")
+        return MorphStorageSlot::deltas;
+    if (name == "morph")
+        return MorphStorageSlot::weights;
+#else
+    static_cast<void>(name);
+#endif
+    return MorphStorageSlot::none;
+}
+
 /** Bind the contiguous vertex/matrix/colour stream prefix one composed arm uses. */
 [[maybe_unused]] void bind_composed_mesh_vertex_buffers(SDL_GPURenderPass* pass,
                                                         SDL_GPUBuffer* vertices,
                                                         SDL_GPUBuffer* instances,
-                                                        SDL_GPUBuffer* colors);
+                                                        SDL_GPUBuffer* colors,
+                                                        SdlPassUniformCache* pass_cache = nullptr);
 
 /** One exact local-space shader geometry shared by every matching draw. */
 struct SharedShaderGeometry {
@@ -1023,6 +1038,60 @@ struct GpuState : SdlGpuDevice {
     // Each variant's stage slot maps, read once from the `.slots` sidecars.
     std::vector<PinnedStageSlots> pinned_vertex_slots;
     std::vector<PinnedStageSlots> pinned_fragment_slots;
+    // Pre-resolved slot kinds parallel to `pinned_*_slots`, built once per variant
+    // in `ensure_pinned_slots` so per-draw binds avoid string compares and linear scans.
+    enum class PinnedUniformKind : std::uint8_t {
+        unknown,
+        scene,
+        lights,
+        mesh,
+        material,
+        vat,
+        gp,
+        shadow_params,
+        fog_self_shadow_space,
+        fog_params,
+        fog_control,
+        light_cookies,
+        clustered_light_params,
+        rect_area_emission_slots,
+        mesh_opacity,
+        velocity_block,
+    };
+    enum class PinnedStorageKind : std::uint8_t {
+        unknown,
+        gp,
+        fog_self_shadow_space,
+        fog_params,
+        fog_control,
+        light_cookies,
+        clustered_light_params,
+        rect_area_emission_slots,
+        mesh_opacity,
+        local_probe_data,
+        local_probe_grid,
+        morph,
+        velocity,
+    };
+    struct PinnedResolvedTexture {
+        enum class Kind : std::uint8_t {
+            fallback,
+            fog_self_shadow,
+            fog_integrated,
+            light_cookie,
+            material_slot,
+        };
+        Kind kind = Kind::fallback;
+        const upstream::MaterialTextureSlot* slot = nullptr;
+        GpuMeshSlotMembers mesh_members{};
+    };
+    struct PinnedResolvedStage {
+        std::vector<PinnedUniformKind> uniforms;
+        std::vector<PinnedResolvedTexture> textures;
+        std::vector<PinnedStorageKind> storage;
+    };
+    std::vector<PinnedResolvedStage> pinned_vertex_resolved;
+    std::vector<PinnedResolvedStage> pinned_fragment_resolved;
 #if BBLITE_PBR_SHADOWS
     // Each stage's composed shadow rows, parallel to the slot maps above
     // and filled beside them (`ensure_pinned_slots`), so a receiving draw
@@ -1146,9 +1215,38 @@ struct GpuState : SdlGpuDevice {
     // node-morph or shadow slot counts differ -- was the largest so far.
     std::vector<SDL_GPUBuffer*> storage_binding_scratch;
     SdlPassUniformCache pass_uniforms;
+    std::uint64_t encode_frame_serial = 0;
+#if BBLITE_PINNED_MATERIAL_VARIANTS
+    struct CachedMeshBlock {
+        std::uint64_t serial = 0;
+        const Scene* scene = nullptr;
+        upstream::MeshUniforms block{};
+    };
+    std::vector<CachedMeshBlock> mesh_block_cache;
+#endif
+#if BBLITE_PINNED_MATERIALS
+    struct CachedLightsBlock {
+        std::uint64_t serial = 0;
+        const Scene* scene = nullptr;
+        std::vector<std::uint8_t> bytes;
+    };
+    CachedLightsBlock pass_lights_cache;
+#endif
 #if BBLITE_PBR_VARIANTS > 0
-    // Reused packed PBR material uniform buffer across draws in `draw_pinned_variant`.
-    std::vector<std::uint8_t> pinned_material_scratch;
+    // Per-frame packed PBR material UBO cache indexed by material handle (+1 slot for null
+    // material), with a 2-way variant array per material (e.g. main + caster) so vector
+    // storage persists across frames with O(1) lookup and bounded size.
+    struct CachedMaterialVariant {
+        std::uint64_t serial = 0;
+        std::size_t variant = npos;
+        std::vector<std::uint8_t> bytes;
+    };
+    struct CachedMaterialSlot {
+        std::array<CachedMaterialVariant, 2> entries{};
+        std::uint8_t next_victim = 0;
+    };
+    std::vector<CachedMaterialSlot> pinned_material_cache;
+    CachedMaterialSlot pinned_null_material_cache;
     PinnedVariantCache pinned_variant_cache;
 #endif
     SDL_GPUTextureFormat frame_color_format = SDL_GPU_TEXTUREFORMAT_INVALID;
@@ -1581,7 +1679,12 @@ auto with_shadow_uniform_rows(const GpuState& state, const PinnedStageShadowRows
                               Resolve resolve) {
     return
         [&state, &rows, resolve](const std::string& block, std::size_t slot) -> PinnedStageBlock {
-            const PinnedStageBlock resolved = resolve(block);
+            const PinnedStageBlock resolved = [&]() -> PinnedStageBlock {
+                if constexpr (std::is_invocable_r_v<PinnedStageBlock, Resolve, std::size_t>)
+                    return resolve(slot);
+                else
+                    return resolve(block);
+            }();
             if (resolved.data != nullptr)
                 return resolved;
             return shadow_info_uniform_at(state, rows.uniforms[slot]);

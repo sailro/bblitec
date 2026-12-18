@@ -2217,9 +2217,22 @@ public:
                 gpu_error("SDL_AcquireGPUCommandBuffer shadow prefix");
         }
 #endif
+#if BBLITE_PINNED_MATERIALS
+        const auto cached_pinned_lights_block =
+            [&](const Scene& light_scene) -> const std::vector<std::uint8_t>& {
+            if (state.pass_lights_cache.serial != state.encode_frame_serial ||
+                state.pass_lights_cache.scene != &light_scene) {
+                state.pass_lights_cache.bytes = pinned_lights_block(light_scene, engine);
+                state.pass_lights_cache.scene = &light_scene;
+                state.pass_lights_cache.serial = state.encode_frame_serial;
+            }
+            return state.pass_lights_cache.bytes;
+        };
+#endif
         // Record staged frame uploads into the first command buffer of this
         // frame so every shadow, compute and color pass reads them in one submit.
         frame_buffer_uploads.record(command);
+        ++state.encode_frame_serial;
 #if BBLITE_PBR_VARIANTS > 0
         state.pinned_variant_cache.clear();
 #endif
@@ -2584,11 +2597,12 @@ public:
                         // NODE SHADOW define, not the node variant one -- a
                         // graph that neither casts nor receives never reaches a
                         // caster pass, and would otherwise pay for one.
-                        const std::vector<std::uint8_t> pass_lights_block =
+                        static const std::vector<std::uint8_t> empty_lights_block{};
+                        const auto& pass_lights_block =
 #if BBLITE_SHADOW_RECEIVERS && BBLITE_NODE_SHADOWS == 0
-                            shadow_generator ? std::vector<std::uint8_t>{} :
+                            shadow_generator ? empty_lights_block :
 #endif
-                                             pinned_lights_block(draw_context, engine);
+                                             cached_pinned_lights_block(draw_context);
 #if BBLITE_RECT_AREA_LIGHTS
                         prepare_area_lighting(state, draw_context, engine);
 #endif
@@ -2858,6 +2872,7 @@ public:
                                     task_pass, mesh.index_count,
                                     mesh.indirect_args ? 0u : mesh.instance_count(),
                                     mesh.indirect_args);
+                                state.pass_uniforms.reset_bindings();
                             }
                         };
 #if BBLITE_HAS_BILLBOARDS || BBLITE_EXTERNAL_RENDERABLES
@@ -4483,7 +4498,7 @@ public:
             // camera pushes the block its pass last wrote.
             upstream::SceneUniforms pass_scene_block =
                 write_pass_scene_block(pass_blocks.scene(scene), scene, engine, camera, matrix);
-            std::vector<std::uint8_t> pass_lights_block = pinned_lights_block(scene, engine);
+            const std::vector<std::uint8_t>& pass_lights_block = cached_pinned_lights_block(scene);
 #if BBLITE_RECT_AREA_LIGHTS
             prepare_area_lighting(state, scene, engine);
 #endif
@@ -4804,6 +4819,7 @@ public:
                     encode_sdl_gpu_indexed_draw(pass, mesh.index_count,
                                                 mesh.indirect_args ? 0u : mesh.instance_count(),
                                                 mesh.indirect_args);
+                    state.pass_uniforms.reset_bindings();
                 }
             };
 #if BBLITE_PINNED_BACKGROUNDS
@@ -4929,6 +4945,7 @@ public:
                         record_splat_pass(command, pass, engine, splat, frame_view,
                                           frame_projection, frame_camera_position,
                                           static_cast<double>(width), static_cast<double>(height));
+                        state.pass_uniforms.reset();
                     }
 #endif
                     break;

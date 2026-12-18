@@ -35,6 +35,12 @@ UiRenderRecorder::~UiRenderRecorder() {
  */
 void UiRenderRecorder::begin_frame(std::uint32_t width, std::uint32_t height,
                                    const PixelViewport& page) {
+    if (has_recorded_frame) {
+        // Drop shared_ptr ownership before swapping so retired textures can be pruned immediately.
+        frame.textures.clear();
+        std::swap(frame, previous_frame);
+    }
+    last_frame_unchanged = false;
     frame.width = width;
     frame.height = height;
     page_bounds = Rml::Rectanglei::FromPositionSize({page.x, page.y}, {page.width, page.height});
@@ -93,6 +99,45 @@ void UiRenderRecorder::paint_letterbox(Rml::ColourbPremultiplied color) {
     frame.draws.push_back(
         UiRenderDraw{first_index, static_cast<std::uint32_t>(frame.indices.size()) - first_index, 0,
                      0, 0, frame.width, frame.height, false, 0});
+}
+
+namespace {
+template <typename T>
+bool equal_trivially_copyable_vec(const std::vector<T>& a, const std::vector<T>& b) {
+    static_assert(std::is_trivially_copyable_v<T>);
+    return a.size() == b.size() &&
+           (a.empty() || std::memcmp(a.data(), b.data(), a.size() * sizeof(T)) == 0);
+}
+} // namespace
+
+void UiRenderRecorder::finish_frame() {
+    current_texture_keys.clear();
+    current_texture_keys.reserve(frame.textures.size());
+    for (const UiRenderTexture& tex : frame.textures) {
+        current_texture_keys.push_back({
+            tex.id,
+            tex.width,
+            tex.height,
+#if BBLITE_WORKERS
+            tex.external_canvas,
+#else
+            invalid_handle,
+#endif
+        });
+    }
+    last_frame_unchanged =
+        has_recorded_frame && frame.width == previous_frame.width &&
+        frame.height == previous_frame.height && frame.layer_count == previous_frame.layer_count &&
+        frame.composite_first_index == previous_frame.composite_first_index &&
+        current_texture_keys == previous_texture_keys &&
+        equal_trivially_copyable_vec(frame.indices, previous_frame.indices) &&
+        equal_trivially_copyable_vec(frame.vertices, previous_frame.vertices) &&
+        frame.draws == previous_frame.draws && frame.backdrops == previous_frame.backdrops &&
+        frame.composites == previous_frame.composites &&
+        frame.operations == previous_frame.operations &&
+        frame.bounded_layers == previous_frame.bounded_layers;
+    std::swap(previous_texture_keys, current_texture_keys);
+    has_recorded_frame = true;
 }
 
 /** The engine canvases this frame paints, each occluding until it paints. */
@@ -1638,6 +1683,7 @@ const UiRenderFrame& record_ui_rml_frame(UiRmlRuntime& runtime, std::uint32_t wi
         cpu.sample = {};
         ++cpu.frame;
     }
+    runtime.render_interface.finish_frame();
     return runtime.render_interface.frame;
 }
 

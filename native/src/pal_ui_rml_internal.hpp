@@ -1201,6 +1201,19 @@ public:
     void SetTransform(const Rml::Matrix4f* new_transform) override;
 
     UiRenderFrame frame;
+    UiRenderFrame previous_frame;
+    struct TextureKey {
+        std::uint64_t id = 0;
+        std::uint32_t width = 0;
+        std::uint32_t height = 0;
+        std::uint32_t external_canvas = invalid_handle;
+        bool operator==(const TextureKey&) const = default;
+    };
+    std::vector<TextureKey> previous_texture_keys;
+    std::vector<TextureKey> current_texture_keys;
+    bool has_recorded_frame = false;
+    bool last_frame_unchanged = false;
+    void finish_frame();
 
 private:
     struct Geometry {

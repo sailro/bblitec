@@ -967,6 +967,10 @@ const UiRenderFrame& cached_ui_rml_frame(const UiRmlRuntime& runtime) {
     return runtime.render_interface.frame;
 }
 
+bool ui_rml_last_frame_unchanged(const UiRmlRuntime& runtime) {
+    return runtime.render_interface.last_frame_unchanged;
+}
+
 void dispatch_ui_rml_scrolls(UiRmlRuntime& runtime) { runtime.dispatch_scrolled_elements(); }
 
 } // namespace pal

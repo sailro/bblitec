@@ -58,6 +58,7 @@ bool ui_rml_last_mutated(const UiRmlRuntime& runtime);
 double ui_rml_next_update_delay(const UiRmlRuntime& runtime);
 bool ui_rml_has_visible_animation(const UiRmlRuntime& runtime);
 const UiRenderFrame& cached_ui_rml_frame(const UiRmlRuntime& runtime);
+bool ui_rml_last_frame_unchanged(const UiRmlRuntime& runtime);
 namespace {
 struct WindowScreenshotCheckpoint {
     long frame;
@@ -2936,15 +2937,17 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                         overlapped_tick = true;
                     }
                     const double present_started = cpu_profile ? monotonic_milliseconds() : 0;
+                    const bool ui_frame_changed =
+                        must_record_ui && (!have_ui || !ui_rml_last_frame_unchanged(*ui));
                     ui_geometry_upload_pending |=
-                        must_record_ui || views.has_value() || canvas_capture.has_value();
+                        ui_frame_changed || views.has_value() || canvas_capture.has_value();
                     did_present = presenter->present_with_ui_change(
                         frames, views ? *views : visible, screenshot_path,
                         ui_geometry_upload_pending);
                     presentation_pending =
                         !did_present || !canvases_ready || canvas_capture.has_value();
                     if (did_present) {
-                        ui_geometry_upload_pending = false;
+                        ui_geometry_upload_pending = views.has_value() || canvas_capture.has_value();
                         if (!hold_ui)
                             ui_mutated_since_present = false;
                         last_present_ms = monotonic_milliseconds();

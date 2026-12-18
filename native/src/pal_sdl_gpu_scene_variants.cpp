@@ -323,7 +323,173 @@ GpuState::LocalCubemap* ensure_local_cubemap(GpuState& state, const MaterialReco
 }
 #endif
 
+#if BBLITE_PINNED_MATERIAL_VARIANTS
+namespace {
+const upstream::MeshUniforms& cached_pinned_mesh_block(GpuState& state, const Scene& scene,
+                                                       const Engine& engine, MeshHandle mesh) {
+    if (mesh.value >= state.mesh_block_cache.size())
+        state.mesh_block_cache.resize(std::max<std::size_t>(mesh.value + 1u, engine.meshes.size()));
+    auto& entry = state.mesh_block_cache[mesh.value];
+    if (entry.serial != state.encode_frame_serial || entry.scene != &scene) {
+        entry.block = pinned_mesh_block(scene, engine, mesh);
+        entry.scene = &scene;
+        entry.serial = state.encode_frame_serial;
+    }
+    return entry.block;
+}
+} // namespace
+#endif
+
 #if BBLITE_HAS_PBR_RENDERER && BBLITE_PBR_VARIANTS > 0
+namespace {
+GpuState::PinnedResolvedStage build_pinned_resolved_stage(const PinnedStageSlots& slots) {
+    GpuState::PinnedResolvedStage out;
+    out.uniforms.reserve(slots.uniforms.size());
+    for (const std::string& block : slots.uniforms) {
+        using K = GpuState::PinnedUniformKind;
+        K kind = K::unknown;
+        if (block == "scene")
+            kind = K::scene;
+        else if (block == "lights")
+            kind = K::lights;
+        else if (block == "mesh")
+            kind = K::mesh;
+        else if (block == "material")
+            kind = K::material;
+#if BBLITE_VAT
+        else if (block == "vat")
+            kind = K::vat;
+#endif
+        else if (block == "gp")
+            kind = K::gp;
+#if BBLITE_SHADOWS_ESM
+        else if (block == "shadowParams")
+            kind = K::shadow_params;
+#endif
+#if BBLITE_RENDERER_VOLUMETRIC_FOG
+        else if (block == "fogSelfShadowSpace")
+            kind = K::fog_self_shadow_space;
+        else if (block == "fogParams")
+            kind = K::fog_params;
+        else if (block == "fogControl")
+            kind = K::fog_control;
+#endif
+#if BBLITE_LIGHT_COOKIES
+        else if (block == "lightCookies")
+            kind = K::light_cookies;
+#endif
+#if BBLITE_HAS_CLUSTERED_LIGHTS
+        else if (block == "clusteredLightParams")
+            kind = K::clustered_light_params;
+#endif
+#if BBLITE_RECT_AREA_EMISSION
+        else if (block == upstream::rect_area_emission_slots_block)
+            kind = K::rect_area_emission_slots;
+#endif
+#if BBLITE_MESH_OPACITY || BBLITE_GEOMETRY_VELOCITY
+        else {
+            switch (feature_binding(block)) {
+#if BBLITE_MESH_OPACITY
+            case FeatureBinding::mesh_opacity:
+                kind = K::mesh_opacity;
+                break;
+#endif
+#if BBLITE_GEOMETRY_VELOCITY
+            case FeatureBinding::velocity_block:
+                kind = K::velocity_block;
+                break;
+#endif
+            default:
+                break;
+            }
+        }
+#endif
+        out.uniforms.push_back(kind);
+    }
+
+    out.textures.reserve(slots.textures.size());
+    for (const std::string& name : slots.textures) {
+        GpuState::PinnedResolvedTexture tex;
+        using K = GpuState::PinnedResolvedTexture::Kind;
+#if BBLITE_RENDERER_VOLUMETRIC_FOG
+        if (name == "fogSelfShadowVolume" || name == "fogSelfShadowSampler") {
+            tex.kind = K::fog_self_shadow;
+            out.textures.push_back(tex);
+            continue;
+        }
+        if (name == "integrated" || name == "integratedSampler") {
+            tex.kind = K::fog_integrated;
+            out.textures.push_back(tex);
+            continue;
+        }
+#endif
+#if BBLITE_LIGHT_COOKIES
+        if (name == "lightCookieTexture" || name == "lightCookieSampler") {
+            tex.kind = K::light_cookie;
+            out.textures.push_back(tex);
+            continue;
+        }
+#endif
+        if (const upstream::MaterialTextureSlot* slot = material_slot_for_binding(name)) {
+            tex.kind = K::material_slot;
+            tex.slot = slot;
+            if (slot->slot != upstream::material_texture_no_slot)
+                tex.mesh_members = mesh_slot_members(slot->source);
+        }
+        out.textures.push_back(tex);
+    }
+
+    out.storage.reserve(slots.storage.size());
+    for (const std::string& name : slots.storage) {
+        using K = GpuState::PinnedStorageKind;
+        K kind = K::unknown;
+        if (name == "gp")
+            kind = K::gp;
+#if BBLITE_RENDERER_VOLUMETRIC_FOG
+        else if (name == "fogSelfShadowSpace")
+            kind = K::fog_self_shadow_space;
+        else if (name == "fogParams")
+            kind = K::fog_params;
+        else if (name == "fogControl")
+            kind = K::fog_control;
+#endif
+#if BBLITE_LIGHT_COOKIES
+        else if (name == "lightCookies")
+            kind = K::light_cookies;
+#endif
+#if BBLITE_HAS_CLUSTERED_LIGHTS
+        else if (name == "clusteredLightParams")
+            kind = K::clustered_light_params;
+#endif
+#if BBLITE_RECT_AREA_EMISSION
+        else if (name == upstream::rect_area_emission_slots_block)
+            kind = K::rect_area_emission_slots;
+#endif
+#if BBLITE_MESH_OPACITY
+        else if (feature_binding(name) == FeatureBinding::mesh_opacity)
+            kind = K::mesh_opacity;
+#endif
+#if BBLITE_LOCAL_CUBEMAP
+        else if (name == "localProbeData")
+            kind = K::local_probe_data;
+        else if (name == "localProbeGrid")
+            kind = K::local_probe_grid;
+#endif
+#if BBLITE_GPU_MORPH_STORAGE
+        else if (morph_storage_slot_for(name) != MorphStorageSlot::none)
+            kind = K::morph;
+#endif
+#if BBLITE_GEOMETRY_VELOCITY
+        else if (const FeatureBinding fb = feature_binding(name);
+                 fb == FeatureBinding::velocity_block || fb == FeatureBinding::previous_morph)
+            kind = K::velocity;
+#endif
+        out.storage.push_back(kind);
+    }
+    return out;
+}
+} // namespace
+
 PinnedResource
 pinned_resource_for(GpuState& state, const GpuMesh& mesh, const std::string& name,
                     [[maybe_unused]] std::size_t variant,
@@ -332,22 +498,6 @@ pinned_resource_for(GpuState& state, const GpuMesh& mesh, const std::string& nam
                     [[maybe_unused]] bool fragment, [[maybe_unused]] std::size_t stage_slot,
                     [[maybe_unused]] const MaterialRecord* material,
                     [[maybe_unused]] const ShaderPassMatrices* pass) {
-#if BBLITE_RENDERER_VOLUMETRIC_FOG
-    if (name == "fogSelfShadowVolume" || name == "fogSelfShadowSampler") {
-        const auto [tex, samp] = volumetric_fog_active_self_shadow_texture(state);
-        return {tex, samp};
-    }
-    if (name == "integrated" || name == "integratedSampler") {
-        const auto [tex, samp] = volumetric_fog_active_integrated_texture(state);
-        return {tex, samp};
-    }
-#endif
-#if BBLITE_LIGHT_COOKIES
-    if (name == "lightCookieTexture" || name == "lightCookieSampler") {
-        const auto [tex, samp] = light_cookie_active_texture(state);
-        return {tex, samp};
-    }
-#endif
 #if BBLITE_HAS_MATERIAL_PLUGIN_TEXTURES
     if (material && mesh.shared_plugin_textures) {
         for (std::size_t index = 0; index < material->plugin_textures.size(); ++index) {
@@ -384,8 +534,33 @@ pinned_resource_for(GpuState& state, const GpuMesh& mesh, const std::string& nam
         }
     }
 #endif
-    const upstream::MaterialTextureSlot* slot = material_slot_for_binding(name);
-    if (slot != nullptr) {
+    const auto& resolved_stage =
+        (fragment ? state.pinned_fragment_resolved : state.pinned_vertex_resolved)[variant];
+    if (stage_slot >= resolved_stage.textures.size()) {
+        gpu_error(("pinned variant declares an out-of-range resource slot '" + name + "'.").c_str());
+        return {};
+    }
+    const GpuState::PinnedResolvedTexture& resolved = resolved_stage.textures[stage_slot];
+    using K = GpuState::PinnedResolvedTexture::Kind;
+    switch (resolved.kind) {
+#if BBLITE_RENDERER_VOLUMETRIC_FOG
+    case K::fog_self_shadow: {
+        const auto [tex, samp] = volumetric_fog_active_self_shadow_texture(state);
+        return {tex, samp};
+    }
+    case K::fog_integrated: {
+        const auto [tex, samp] = volumetric_fog_active_integrated_texture(state);
+        return {tex, samp};
+    }
+#endif
+#if BBLITE_LIGHT_COOKIES
+    case K::light_cookie: {
+        const auto [tex, samp] = light_cookie_active_texture(state);
+        return {tex, samp};
+    }
+#endif
+    case K::material_slot: {
+        const upstream::MaterialTextureSlot* slot = resolved.slot;
 #if BBLITE_LOCAL_CUBEMAP
         if (material && material->local_environment) {
             const auto& local = *state.local_cubemaps.at(material->local_environment.get());
@@ -397,9 +572,8 @@ pinned_resource_for(GpuState& state, const GpuMesh& mesh, const std::string& nam
         }
 #endif
         if (slot->slot != upstream::material_texture_no_slot) {
-            const GpuMeshSlotMembers members = mesh_slot_members(slot->source);
-            if (members.texture != nullptr) {
-                return {mesh.*members.texture, mesh.*members.sampler};
+            if (resolved.mesh_members.texture != nullptr) {
+                return {mesh.*resolved.mesh_members.texture, mesh.*resolved.mesh_members.sampler};
             }
         } else {
             const PinnedResource resource = state_resource_for(state, slot->source);
@@ -432,14 +606,15 @@ pinned_resource_for(GpuState& state, const GpuMesh& mesh, const std::string& nam
 #endif
 #endif
         }
+        break;
+    }
+    default:
+        break;
     }
 #if BBLITE_PBR_SHADOWS
     // The receiver's group 2, resolved from its own cached rows exactly as
-    // the Standard family's is: this backend binds by name, so group 2 joins
-    // the same lookup rather than being a separate bind call. Asked AFTER the
-    // slot table because the two name sets are disjoint and a material
-    // texture is the common case -- so an ordinary base-colour or ORM
-    // binding never pays for the shadow lookup at all.
+    // the Standard family's is. Asked after the material slot table because
+    // the two name sets are disjoint and material textures are the common case.
     if (const PinnedResource shadow =
             shadow_resource_at(state,
                                (fragment ? state.pinned_fragment_shadow_rows
@@ -457,6 +632,8 @@ void ensure_pinned_slots(GpuState& state, std::size_t variant) {
     if (state.pinned_vertex_slots.size() < upstream::pbr_variants.size()) {
         state.pinned_vertex_slots.resize(upstream::pbr_variants.size());
         state.pinned_fragment_slots.resize(upstream::pbr_variants.size());
+        state.pinned_vertex_resolved.resize(upstream::pbr_variants.size());
+        state.pinned_fragment_resolved.resize(upstream::pbr_variants.size());
 #if BBLITE_PBR_SHADOWS
         state.pinned_vertex_shadow_rows.resize(upstream::pbr_variants.size());
         state.pinned_fragment_shadow_rows.resize(upstream::pbr_variants.size());
@@ -469,6 +646,10 @@ void ensure_pinned_slots(GpuState& state, std::size_t variant) {
         read_pinned_stage_slots(pinned_stage_name(entry.vertex_shader));
     state.pinned_fragment_slots[variant] =
         read_pinned_stage_slots(pinned_stage_name(entry.fragment_shader));
+    state.pinned_vertex_resolved[variant] =
+        build_pinned_resolved_stage(state.pinned_vertex_slots[variant]);
+    state.pinned_fragment_resolved[variant] =
+        build_pinned_resolved_stage(state.pinned_fragment_slots[variant]);
 #if BBLITE_PBR_SHADOWS
     // The shadow rows each slot resolves to, cached beside the slots they
     // are parallel to and refreshed with them.
@@ -976,109 +1157,109 @@ void draw_pinned_variant(
     }
     const upstream::PbrVariantEntry& variant_entry = upstream::pbr_variants[pinned_variant];
     [[maybe_unused]] const MeshRecord& pinned_record = handle_at(engine.meshes, item.mesh);
-    const upstream::MeshUniforms pinned_mesh = pinned_mesh_block(scene, engine, draw.item.mesh);
-    auto& pinned_material = state.pinned_material_scratch;
-    pinned_material.assign(variant_entry.material_ubo_bytes, 0);
-    if (material) {
-        upstream::write_pbr_variant_material(pinned_variant, *material, pinned_material.data(),
-                                             pinned_material.size());
+    const upstream::MeshUniforms& pinned_mesh =
+        cached_pinned_mesh_block(state, scene, engine, draw.item.mesh);
+    GpuState::CachedMaterialSlot& mat_slot = [&]() -> GpuState::CachedMaterialSlot& {
+        if (!material)
+            return state.pinned_null_material_cache;
+        if (item.material.value >= state.pinned_material_cache.size()) {
+            state.pinned_material_cache.resize(
+                std::max<std::size_t>(item.material.value + 1u, engine.materials.size()));
+        }
+        return state.pinned_material_cache[item.material.value];
+    }();
+    GpuState::CachedMaterialVariant* mat_entry = nullptr;
+    for (auto& candidate : mat_slot.entries) {
+        if (candidate.serial == state.encode_frame_serial && candidate.variant == pinned_variant) {
+            mat_entry = &candidate;
+            break;
+        }
     }
+    if (!mat_entry) {
+        mat_entry = &mat_slot.entries[mat_slot.next_victim];
+        mat_slot.next_victim ^= 1u;
+        mat_entry->bytes.assign(variant_entry.material_ubo_bytes, 0);
+        if (material) {
+            upstream::write_pbr_variant_material(pinned_variant, *material,
+                                                 mat_entry->bytes.data(), mat_entry->bytes.size());
+        }
+        mat_entry->variant = pinned_variant;
+        mat_entry->serial = state.encode_frame_serial;
+    }
+    const auto& pinned_material = mat_entry->bytes;
 #if BBLITE_MESH_OPACITY
     upstream::MeshOpacityUniforms opacity_block{};
 #endif
-    // Each block at the slot the remap assigned it. The
-    // order is the `.slots` map's, because a stage can
-    // declare a block it never reads and Tint strips it.
-    const auto resolve = [&](const std::string& block) -> PinnedStageBlock {
-        if (block == "scene") {
+    const auto& vertex_resolved = state.pinned_vertex_resolved[pinned_variant];
+    const auto& fragment_resolved = state.pinned_fragment_resolved[pinned_variant];
+    const auto resolve_kind = [&](GpuState::PinnedUniformKind kind) -> PinnedStageBlock {
+        using K = GpuState::PinnedUniformKind;
+        switch (kind) {
+        case K::scene:
             return {&pinned_scene, sizeof(pinned_scene)};
-        }
-        if (block == "lights") {
+        case K::lights:
             return {pinned_lights.data(), pinned_lights.size()};
-        }
-        if (block == "mesh")
+        case K::mesh:
             return {&pinned_mesh, sizeof(pinned_mesh)};
-        if (block == "material") {
+        case K::material:
             return {pinned_material.data(), pinned_material.size()};
-        }
 #if BBLITE_VAT
-        // The pin's 32-byte vertex-visible VAT settings: params then clock,
-        // written by play/update on the record itself.
-        if (block == "vat") {
-            return {
-                pinned_record.vat.settings.data(),
-                pinned_record.vat.settings.size() * sizeof(float),
-            };
-        }
+        case K::vat:
+            return {pinned_record.vat.settings.data(),
+                    pinned_record.vat.settings.size() * sizeof(float)};
 #endif
-        if (block == "gp") {
-            // The geometry-params block: previous view-projection and
-            // camera near/far, built by the geometry task's caller.
+        case K::gp:
             if (!geometry_params) {
-                gpu_error("pinned variant declares gpUniforms outside a "
-                          "geometry task.");
+                gpu_error("pinned variant declares gpUniforms outside a geometry task.");
             }
             return {geometry_params, sizeof(*geometry_params)};
-        }
 #if BBLITE_SHADOWS_ESM
-        // The ESM caster's own block, the same lookup the Standard family
-        // makes: the two share the view's factory shape.
-        if (block == "shadowParams") {
+        case K::shadow_params:
             if (const GpuState::EsmBlur* blur = esm_caster_params_for(state, engine, material)) {
-                return {
-                    blur->params.data(),
-                    blur->params.size() * sizeof(float),
-                };
+                return {blur->params.data(), blur->params.size() * sizeof(float)};
             }
-        }
+            return {};
 #endif
 #if BBLITE_RENDERER_VOLUMETRIC_FOG
-        if (block == "fogSelfShadowSpace") {
+        case K::fog_self_shadow_space: {
             const auto bytes = volumetric_fog_active_self_shadow_space_bytes(state);
             return {bytes.data(), bytes.size()};
         }
-        if (block == "fogParams") {
+        case K::fog_params: {
             const auto bytes = volumetric_fog_active_params_bytes(state);
             return {bytes.data(), bytes.size()};
         }
-        if (block == "fogControl") {
+        case K::fog_control: {
             const auto bytes = volumetric_fog_active_transfer_control_bytes(state);
             return {bytes.data(), bytes.size()};
         }
 #endif
 #if BBLITE_LIGHT_COOKIES
-        if (block == "lightCookies") {
+        case K::light_cookies: {
             const auto bytes = light_cookie_active_uniform_bytes(state);
             return {bytes.data(), bytes.size()};
         }
 #endif
 #if BBLITE_HAS_CLUSTERED_LIGHTS
-        // The clustered field's params block. It belongs to the container
-        // the scene was given rather than to this material, which is why it
-        // resolves here and not through the material slot table.
-        if (block == "clusteredLightParams") {
+        case K::clustered_light_params:
             if (const ClusteredLightContainer* container =
                     upstream::clustered_container(engine, scene.clustered_lights)) {
-                return {
-                    container->params.data(),
-                    container->params.size() * sizeof(std::uint32_t),
-                };
+                return {container->params.data(),
+                        container->params.size() * sizeof(std::uint32_t)};
             }
-        }
+            return {};
 #endif
 #if BBLITE_RECT_AREA_EMISSION
-        if (block == upstream::rect_area_emission_slots_block)
+        case K::rect_area_emission_slots:
             return area_light_emission_slots_block(state);
 #endif
-#if BBLITE_MESH_OPACITY || BBLITE_GEOMETRY_VELOCITY
-        switch (feature_binding(block)) {
 #if BBLITE_MESH_OPACITY
-        case FeatureBinding::mesh_opacity:
+        case K::mesh_opacity:
             opacity_block = mesh_opacity_block(engine, item);
             return {&opacity_block, sizeof(opacity_block)};
 #endif
 #if BBLITE_GEOMETRY_VELOCITY
-        case FeatureBinding::velocity_block: {
+        case K::velocity_block: {
             if (!geometry_state)
                 gpu_error("pinned variant declares a velocity block outside a geometry task.");
             const upstream::PbrGeometryVelocity& pbr =
@@ -1089,28 +1270,25 @@ void draw_pinned_variant(
         default:
             return {};
         }
-#else
-        static_cast<void>(block);
-        return {};
-#endif
     };
 #if BBLITE_PBR_SHADOWS
-    // The cached rows parallel to this variant's slot lists; the walks
-    // below hand each resolver the slot index into them -- what turns the
-    // old per-name row walk into a read. The uniform fallback answers with
-    // the receiver block, one per shadow-casting light, by the cached row
-    // each slot resolved to, never by parsing the name.
     const PinnedStageShadowRows& vertex_shadow_rows =
         state.pinned_vertex_shadow_rows[pinned_variant];
     const PinnedStageShadowRows& fragment_shadow_rows =
         state.pinned_fragment_shadow_rows[pinned_variant];
-    const auto vertex_uniforms = with_shadow_uniform_rows(state, vertex_shadow_rows, resolve);
-    const auto fragment_uniforms = with_shadow_uniform_rows(state, fragment_shadow_rows, resolve);
+    const auto vertex_uniforms = with_shadow_uniform_rows(
+        state, vertex_shadow_rows,
+        [&](std::size_t slot) { return resolve_kind(vertex_resolved.uniforms[slot]); });
+    const auto fragment_uniforms = with_shadow_uniform_rows(
+        state, fragment_shadow_rows,
+        [&](std::size_t slot) { return resolve_kind(fragment_resolved.uniforms[slot]); });
 #else
-    const auto vertex_uniforms = [&](const std::string& block, std::size_t) {
-        return resolve(block);
+    const auto vertex_uniforms = [&](const std::string&, std::size_t slot) {
+        return resolve_kind(vertex_resolved.uniforms[slot]);
     };
-    const auto fragment_uniforms = vertex_uniforms;
+    const auto fragment_uniforms = [&](const std::string&, std::size_t slot) {
+        return resolve_kind(fragment_resolved.uniforms[slot]);
+    };
 #endif
     const PinnedStageSlots& pinned_vertex = state.pinned_vertex_slots[pinned_variant];
     const PinnedStageSlots& pinned_fragment = state.pinned_fragment_slots[pinned_variant];
@@ -1122,79 +1300,74 @@ void draw_pinned_variant(
             resource.sampler,
         };
     };
-    const auto fragment_storage = [&](const std::string& name,
-                                      [[maybe_unused]] std::size_t slot) -> SDL_GPUBuffer* {
-        if (name == "gp")
+    const auto fragment_storage = [&](const std::string&,
+                                      std::size_t slot) -> SDL_GPUBuffer* {
+        using K = GpuState::PinnedStorageKind;
+        switch (fragment_resolved.storage[slot]) {
+        case K::gp:
             return geometry_params_buffer;
 #if BBLITE_RENDERER_VOLUMETRIC_FOG
-        if (name == "fogSelfShadowSpace")
+        case K::fog_self_shadow_space:
             return volumetric_fog_active_self_shadow_space_buffer(state);
-        if (name == "fogParams")
+        case K::fog_params:
             return volumetric_fog_active_params_buffer(state);
-        if (name == "fogControl")
+        case K::fog_control:
             return volumetric_fog_active_transfer_control_buffer(state);
 #endif
 #if BBLITE_LIGHT_COOKIES
-        if (name == "lightCookies")
+        case K::light_cookies:
             return light_cookie_active_uniform_buffer(state);
 #endif
 #if BBLITE_HAS_CLUSTERED_LIGHTS
-        if (name == "clusteredLightParams")
+        case K::clustered_light_params:
             return state.clustered.params;
 #endif
 #if BBLITE_RECT_AREA_EMISSION
         // The slot block the shader compile demoted: the fragment's four
         // uniform slots go to scene, lights, mesh and material.
-        if (name == upstream::rect_area_emission_slots_block)
+        case K::rect_area_emission_slots:
             return area_light_emission_binding(state).slots;
 #endif
 #if BBLITE_MESH_OPACITY
-        if (feature_binding(name) == FeatureBinding::mesh_opacity)
+        case K::mesh_opacity:
             return mesh_opacity_storage(state, engine, item, mesh);
 #endif
 #if BBLITE_LOCAL_CUBEMAP
-        if (local_cubemap) {
-            if (name == "localProbeData")
-                return local_cubemap->uniform;
-            if (name == "localProbeGrid")
-                return local_cubemap->grid;
-        }
+        case K::local_probe_data:
+            return local_cubemap ? local_cubemap->uniform : nullptr;
+        case K::local_probe_grid:
+            return local_cubemap ? local_cubemap->grid : nullptr;
 #endif
+        default:
 #if BBLITE_PBR_SHADOWS
-        // The receiver blocks the shader compile demoted out of the
-        // uniform slots, the same way the geometry arms' gp block is:
-        // SDL_GPU caps those at four per stage and a receiving PBR
-        // fragment spends all four on scene, lights, mesh and material.
-        if (SDL_GPUBuffer* info =
-                shadow_info_buffer_at(state, fragment_shadow_rows.storage[slot])) {
-            return info;
-        }
+            // Receiver blocks demoted out of the fragment's four uniform slots.
+            if (SDL_GPUBuffer* info =
+                    shadow_info_buffer_at(state, fragment_shadow_rows.storage[slot])) {
+                return info;
+            }
 #endif
-        return nullptr;
+            return nullptr;
+        }
     };
     const auto vertex_storage = [&](const std::string& name,
-                                    [[maybe_unused]] std::size_t slot) -> SDL_GPUBuffer* {
-        // Cast unconditionally: which arms below compile is a capability
-        // question, and a compound negative would have to be re-derived
-        // every time one is added.
-        (void)name;
-        if (SDL_GPUBuffer* morph = morph_storage_buffer_for(mesh, name)) {
-            return morph;
-        }
+                                    std::size_t slot) -> SDL_GPUBuffer* {
+        using K = GpuState::PinnedStorageKind;
+        switch (vertex_resolved.storage[slot]) {
+        case K::morph:
+            return morph_storage_buffer_for(mesh, name);
 #if BBLITE_GEOMETRY_VELOCITY
-        if (SDL_GPUBuffer* velocity =
-                velocity_storage_for(state, geometry_state, item.mesh, name)) {
-            return velocity;
-        }
+        case K::velocity:
+            return velocity_storage_for(state, geometry_state, item.mesh, name);
 #endif
+        default:
 #if BBLITE_PBR_SHADOWS
-        // A receiver whose vertex stage also overflows the four uniform
-        // slots has its own receiver blocks demoted there too.
-        if (SDL_GPUBuffer* info = shadow_info_buffer_at(state, vertex_shadow_rows.storage[slot])) {
-            return info;
-        }
+            if (SDL_GPUBuffer* info =
+                    shadow_info_buffer_at(state, vertex_shadow_rows.storage[slot])) {
+                return info;
+            }
 #endif
-        return nullptr;
+            return nullptr;
+        }
     };
     const auto vertex_textures = [&](const std::string& name, std::size_t slot) {
 #if BBLITE_GEOMETRY_VELOCITY
@@ -1235,21 +1408,18 @@ void draw_pinned_variant(
                         &state.pass_uniforms);
     push_stage_uniforms(command, pinned_fragment, true, "pinned variant", fragment_uniforms,
                         &state.pass_uniforms);
-    bind_stage_textures(pass, pinned_fragment, true, "pinned variant fragment", fragment_textures);
+    bind_stage_textures(pass, pinned_fragment, true, "pinned variant fragment", fragment_textures,
+                        &state.pass_uniforms);
     bind_stage_storage(pass, pinned_fragment, true, "pinned variant fragment",
-                       state.storage_binding_scratch, fragment_storage);
-    // The vertex stage's own textures -- the skeleton
-    // arm's bone palette -- in the same `.slots` order as
-    // the fragment's, and its storage buffers -- the
-    // morph arms' deltas and weights, the same buffers
-    // the transcribed stage read.
+                       state.storage_binding_scratch, fragment_storage, &state.pass_uniforms);
     bind_stage_storage(pass, pinned_vertex, false, "pinned variant vertex",
-                       state.storage_binding_scratch, vertex_storage);
-    bind_stage_textures(pass, pinned_vertex, false, "pinned variant vertex", vertex_textures);
+                       state.storage_binding_scratch, vertex_storage, &state.pass_uniforms);
+    bind_stage_textures(pass, pinned_vertex, false, "pinned variant vertex", vertex_textures,
+                        &state.pass_uniforms);
     bind_composed_mesh_vertex_buffers(pass, mesh.vertices,
-                                      instanced_draw ? mesh.instances : nullptr, pinned_colors);
-    const SDL_GPUBufferBinding indices{mesh.indices, 0};
-    SDL_BindGPUIndexBuffer(pass, &indices, SDL_GPU_INDEXELEMENTSIZE_32BIT);
+                                      instanced_draw ? mesh.instances : nullptr, pinned_colors,
+                                      &state.pass_uniforms);
+    state.pass_uniforms.bind_index_buffer(pass, mesh.indices);
     encode_sdl_gpu_indexed_draw(pass, mesh.index_count,
                                 instanced_draw ? (mesh.indirect_args ? 0u : mesh.instance_count())
                                                : 1,
@@ -1635,7 +1805,8 @@ void draw_node_variant(GpuState& state, SDL_GPUCommandBuffer* command, SDL_GPURe
             }
 #endif
             return binding;
-        });
+        },
+        &state.pass_uniforms);
     bind_stage_textures(
         pass, state.node_fragment_slots[slot], true, "node variant fragment",
         [&](const std::string& name, std::size_t texture_slot) {
@@ -1651,7 +1822,8 @@ void draw_node_variant(GpuState& state, SDL_GPUCommandBuffer* command, SDL_GPURe
             }
 #endif
             return binding;
-        });
+        },
+        &state.pass_uniforms);
     // Storage resources survive register compaction by name. MorphTargetsBlock
     // contributes the vertex pair below; shadow receiver blocks can join the
     // same sidecar when the fragment has exhausted SDL_GPU's uniform slots.
@@ -1691,18 +1863,20 @@ void draw_node_variant(GpuState& state, SDL_GPUCommandBuffer* command, SDL_GPURe
                        state.storage_binding_scratch,
                        [&](const std::string& name, std::size_t storage_slot) {
                            return resolve_storage(name, false, storage_slot);
-                       });
+                       },
+                       &state.pass_uniforms);
     bind_stage_storage(pass, state.node_fragment_slots[slot], true, "node variant fragment",
                        state.storage_binding_scratch,
                        [&](const std::string& name, std::size_t storage_slot) {
                            return resolve_storage(name, true, storage_slot);
-                       });
+                       },
+                       &state.pass_uniforms);
     const bool instanced_draw = node_variant_instanced(view) &&
                                 pinned_record_instanced(handle_at(engine.meshes, draw.item.mesh));
     bind_composed_mesh_vertex_buffers(pass, mesh.vertices,
-                                      instanced_draw ? mesh.instances : nullptr, nullptr);
-    const SDL_GPUBufferBinding index_binding{mesh.indices, 0};
-    SDL_BindGPUIndexBuffer(pass, &index_binding, SDL_GPU_INDEXELEMENTSIZE_32BIT);
+                                      instanced_draw ? mesh.instances : nullptr, nullptr,
+                                      &state.pass_uniforms);
+    state.pass_uniforms.bind_index_buffer(pass, mesh.indices);
     encode_sdl_gpu_indexed_draw(pass, mesh.index_count,
                                 instanced_draw ? (mesh.indirect_args ? 0u : mesh.instance_count())
                                                : 1u,
@@ -1987,8 +2161,15 @@ void draw_standard_variant(
         bound_pipeline = variant_pipeline;
     }
     const MeshRecord& record = handle_at(engine.meshes, item.mesh);
-    const upstream::MeshUniforms pinned_mesh =
-        pinned_mesh_block(scene, engine, item.mesh, velocity_history);
+    upstream::MeshUniforms velocity_mesh_block{};
+    const upstream::MeshUniforms* pinned_mesh_ptr = nullptr;
+    if (velocity_history) {
+        velocity_mesh_block = pinned_mesh_block(scene, engine, item.mesh, velocity_history);
+        pinned_mesh_ptr = &velocity_mesh_block;
+    } else {
+        pinned_mesh_ptr = &cached_pinned_mesh_block(state, scene, engine, item.mesh);
+    }
+    const upstream::MeshUniforms& pinned_mesh = *pinned_mesh_ptr;
     const upstream::StandardMaterialUniforms material_block =
         standard_material_block(material, features);
     const upstream::StandardUvTransformUniforms uv_block = standard_uv_block(material, features);
@@ -2160,9 +2341,11 @@ void draw_standard_variant(
     const auto bind_textures = [&](bool fragment) {
         bind_stage_textures(
             pass, (fragment ? state.standard_fragment_slots : state.standard_vertex_slots)[variant],
-            fragment, "standard variant", [&](const std::string& name, std::size_t slot) {
+            fragment, "standard variant",
+            [&](const std::string& name, std::size_t slot) {
                 return textures(fragment, name, slot);
-            });
+            },
+            &state.pass_uniforms);
     };
     bind_textures(false);
     bind_textures(true);
@@ -2170,17 +2353,17 @@ void draw_standard_variant(
     // SDL_GPU caps those at four per stage and a geometry fragment spends all
     // four on scene, lights, mesh and mat.
     bind_stage_storage(pass, fragment_slots, true, "standard variant fragment",
-                       state.storage_binding_scratch, fragment_storage);
+                       state.storage_binding_scratch, fragment_storage, &state.pass_uniforms);
     // The morph arms' deltas and weights, by the pin's own names.
     bind_stage_storage(pass, vertex_slots, false, "standard variant vertex",
-                       state.storage_binding_scratch, vertex_storage);
+                       state.storage_binding_scratch, vertex_storage, &state.pass_uniforms);
     // The Standard families carry no glTF X-mirror: the pin's world is the
     // identity (or the record's parent TRS for a pool), so the baked vertex
     // buffer is the pin's own convention already.
     bind_composed_mesh_vertex_buffers(pass, mesh.vertices,
-                                      instanced_draw ? mesh.instances : nullptr, instance_colors);
-    const SDL_GPUBufferBinding index_binding{mesh.indices, 0};
-    SDL_BindGPUIndexBuffer(pass, &index_binding, SDL_GPU_INDEXELEMENTSIZE_32BIT);
+                                      instanced_draw ? mesh.instances : nullptr, instance_colors,
+                                      &state.pass_uniforms);
+    state.pass_uniforms.bind_index_buffer(pass, mesh.indices);
     encode_sdl_gpu_indexed_draw(pass, mesh.index_count,
                                 instanced_draw ? (mesh.indirect_args ? 0u : mesh.instance_count())
                                                : 1,

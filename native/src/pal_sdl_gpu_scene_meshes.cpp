@@ -41,10 +41,14 @@ void push_mesh_stage_blocks(SDL_GPUCommandBuffer* command, const Scene& scene, c
 
 SDL_GPUBuffer* morph_storage_buffer_for(const GpuMesh& mesh, const std::string& name) {
 #if BBLITE_GPU_MORPH_STORAGE
-    if (name == "morphDeltas")
+    switch (morph_storage_slot_for(name)) {
+    case MorphStorageSlot::deltas:
         return mesh.morph_deltas;
-    if (name == "morph")
+    case MorphStorageSlot::weights:
         return mesh.morph_weights;
+    case MorphStorageSlot::none:
+        return nullptr;
+    }
 #else
     (void)mesh;
     (void)name;
@@ -53,7 +57,8 @@ SDL_GPUBuffer* morph_storage_buffer_for(const GpuMesh& mesh, const std::string& 
 }
 
 void bind_composed_mesh_vertex_buffers(SDL_GPURenderPass* pass, SDL_GPUBuffer* vertices,
-                                       SDL_GPUBuffer* instances, SDL_GPUBuffer* colors) {
+                                       SDL_GPUBuffer* instances, SDL_GPUBuffer* colors,
+                                       SdlPassUniformCache* pass_cache) {
     std::array<SDL_GPUBufferBinding, vertex_streams.size()> bindings{};
     bindings[0] = SDL_GPUBufferBinding{vertices, 0};
     Uint32 count = 1;
@@ -64,6 +69,10 @@ void bind_composed_mesh_vertex_buffers(SDL_GPURenderPass* pass, SDL_GPUBuffer* v
             bindings[2] = SDL_GPUBufferBinding{colors, 0};
             count = 3;
         }
+    }
+    if (pass_cache) {
+        pass_cache->bind_vertex_buffers(pass, {bindings.data(), count});
+        return;
     }
     SDL_BindGPUVertexBuffers(pass, 0, bindings.data(), count);
 }

@@ -351,17 +351,34 @@ struct StageTextureBindingScratch {
     std::vector<SDL_GPUTexture*> storage;
 };
 
-/** Per-render-pass SDL_GPU uniform cache: skips byte-identical uniform pushes across draws. */
+/** Per-render-pass SDL_GPU bind cache: skips byte-identical uniforms and duplicate resource binds. */
 struct SdlPassUniformCache {
     struct Stage {
         std::array<std::vector<std::uint8_t>, 4> slots;
         std::array<bool, 4> valid{};
+        std::vector<SDL_GPUTextureSamplerBinding> samplers;
+        bool samplers_valid = false;
+        std::vector<SDL_GPUBuffer*> storage;
+        bool storage_valid = false;
     };
     std::array<Stage, 2> stages{};
+    std::array<SDL_GPUBufferBinding, 3> vertex_buffers{};
+    Uint32 vertex_buffer_count = 0;
+    SDL_GPUBuffer* index_buffer = nullptr;
+
+    void reset_bindings() noexcept {
+        for (Stage& stage : stages) {
+            stage.samplers_valid = false;
+            stage.storage_valid = false;
+        }
+        vertex_buffer_count = 0;
+        index_buffer = nullptr;
+    }
 
     void reset() noexcept {
         for (Stage& stage : stages)
             stage.valid.fill(false);
+        reset_bindings();
     }
 
     void push(SDL_GPUCommandBuffer* command, bool fragment, Uint32 slot, const void* data,
@@ -380,17 +397,81 @@ struct SdlPassUniformCache {
         else
             SdlGpuWriteDevice{}.write_vertex_uniform(command, slot, data, bytes);
     }
+
+    void bind_samplers(SDL_GPURenderPass* pass, bool fragment,
+                       std::span<const SDL_GPUTextureSamplerBinding> bindings) {
+        Stage& stage = stages[fragment ? 1u : 0u];
+        if (stage.samplers_valid && stage.samplers.size() == bindings.size() &&
+            std::equal(bindings.begin(), bindings.end(), stage.samplers.begin(),
+                       [](const SDL_GPUTextureSamplerBinding& a,
+                          const SDL_GPUTextureSamplerBinding& b) {
+                           return a.texture == b.texture && a.sampler == b.sampler;
+                       }))
+            return;
+        stage.samplers.assign(bindings.begin(), bindings.end());
+        stage.samplers_valid = true;
+        if (fragment)
+            SDL_BindGPUFragmentSamplers(pass, 0, bindings.data(),
+                                        static_cast<Uint32>(bindings.size()));
+        else
+            SDL_BindGPUVertexSamplers(pass, 0, bindings.data(),
+                                      static_cast<Uint32>(bindings.size()));
+    }
+
+    void bind_storage(SDL_GPURenderPass* pass, bool fragment,
+                      std::span<SDL_GPUBuffer* const> buffers) {
+        Stage& stage = stages[fragment ? 1u : 0u];
+        if (stage.storage_valid && stage.storage.size() == buffers.size() &&
+            std::equal(buffers.begin(), buffers.end(), stage.storage.begin()))
+            return;
+        stage.storage.assign(buffers.begin(), buffers.end());
+        stage.storage_valid = true;
+        if (fragment)
+            SDL_BindGPUFragmentStorageBuffers(pass, 0, buffers.data(),
+                                              static_cast<Uint32>(buffers.size()));
+        else
+            SDL_BindGPUVertexStorageBuffers(pass, 0, buffers.data(),
+                                            static_cast<Uint32>(buffers.size()));
+    }
+
+    void bind_vertex_buffers(SDL_GPURenderPass* pass,
+                             std::span<const SDL_GPUBufferBinding> bindings) {
+        if (bindings.size() <= vertex_buffers.size() && vertex_buffer_count == bindings.size() &&
+            std::equal(bindings.begin(), bindings.end(), vertex_buffers.begin(),
+                       [](const SDL_GPUBufferBinding& a, const SDL_GPUBufferBinding& b) {
+                           return a.buffer == b.buffer && a.offset == b.offset;
+                       }))
+            return;
+        SDL_BindGPUVertexBuffers(pass, 0, bindings.data(), static_cast<Uint32>(bindings.size()));
+        if (bindings.size() <= vertex_buffers.size()) {
+            std::copy(bindings.begin(), bindings.end(), vertex_buffers.begin());
+            vertex_buffer_count = static_cast<Uint32>(bindings.size());
+        } else {
+            vertex_buffer_count = 0;
+        }
+    }
+
+    void bind_index_buffer(SDL_GPURenderPass* pass, SDL_GPUBuffer* buffer) {
+        if (index_buffer == buffer)
+            return;
+        const SDL_GPUBufferBinding binding{buffer, 0};
+        SDL_BindGPUIndexBuffer(pass, &binding, SDL_GPU_INDEXELEMENTSIZE_32BIT);
+        index_buffer = buffer;
+    }
 };
 
 template <typename ResolveSampled, typename ResolveStorage>
 inline void bind_stage_textures(SDL_GPURenderPass* pass, const PinnedStageSlots& slots,
                                 bool fragment, const char* what,
                                 StageTextureBindingScratch& scratch, ResolveSampled resolve_sampled,
-                                ResolveStorage resolve_storage) {
+                                ResolveStorage resolve_storage,
+                                SdlPassUniformCache* pass_cache = nullptr) {
     if (!slots.textures.empty()) {
         auto& bindings = scratch.sampled;
         resolve_stage_textures(slots, what, bindings, resolve_sampled);
-        if (fragment) {
+        if (pass_cache) {
+            pass_cache->bind_samplers(pass, fragment, bindings);
+        } else if (fragment) {
             SDL_BindGPUFragmentSamplers(pass, 0, bindings.data(),
                                         static_cast<Uint32>(bindings.size()));
         } else {
@@ -424,11 +505,12 @@ inline void bind_stage_textures(SDL_GPURenderPass* pass, const PinnedStageSlots&
 
 template <typename Resolve>
 inline void bind_stage_textures(SDL_GPURenderPass* pass, const PinnedStageSlots& slots,
-                                bool fragment, const char* what, Resolve resolve) {
+                                bool fragment, const char* what, Resolve resolve,
+                                SdlPassUniformCache* pass_cache = nullptr) {
     // Reuse capacity across draws on the render thread instead of heap-allocating
     // binding vectors per stage per draw.
     static thread_local StageTextureBindingScratch scratch;
-    bind_stage_textures(pass, slots, fragment, what, scratch, resolve, resolve);
+    bind_stage_textures(pass, slots, fragment, what, scratch, resolve, resolve, pass_cache);
 }
 
 /**
@@ -459,10 +541,15 @@ inline void resolve_stage_storage(const PinnedStageSlots& slots, const char* wha
 template <typename Resolve>
 inline void bind_stage_storage(SDL_GPURenderPass* pass, const PinnedStageSlots& slots,
                                bool fragment, const char* what,
-                               std::vector<SDL_GPUBuffer*>& scratch, Resolve resolve) {
+                               std::vector<SDL_GPUBuffer*>& scratch, Resolve resolve,
+                               SdlPassUniformCache* pass_cache = nullptr) {
     if (slots.storage.empty())
         return;
     resolve_stage_storage(slots, what, scratch, resolve);
+    if (pass_cache) {
+        pass_cache->bind_storage(pass, fragment, scratch);
+        return;
+    }
     if (fragment) {
         SDL_BindGPUFragmentStorageBuffers(pass, 0, scratch.data(),
                                           static_cast<Uint32>(scratch.size()));
