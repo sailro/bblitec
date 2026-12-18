@@ -2463,6 +2463,65 @@ int main() {
 });
 
 test(
+    "boxed typed-array set preserves raw bits, overlapping views and offset errors",
+    { skip: !native },
+    () => {
+        const output = runGeneratedProgram(
+            native!,
+            "ir-emit/typed-set",
+            `#include <bblite/ir_runtime.hpp>
+#include <cassert>
+#include <cstdio>
+
+int main() {
+    using namespace bbl;
+    js::U32Array bits{0, 0x7f800123, 0x80000000, 42, 0};
+    const auto src = ir::typed_value(js::F32Array(bits.buffer(), 4, 2));
+    const auto dst = ir::typed_value(js::F32Array(bits.buffer(), 4, 3));
+    ir::typed_set(dst, src, 1.9);
+    assert(bits.load(2) == 0x7f800123 && bits.load(3) == 0x80000000);
+    ir::typed_set(src, ir::typed_subarray(dst, 1, 3), std::numeric_limits<double>::quiet_NaN());
+    assert(bits.load(1) == 0x7f800123 && bits.load(2) == 0x80000000);
+    const auto rejects = [](const ir::Value& target, const ir::Value& source, double offset, const char* name) {
+        try {
+            ir::typed_set(target, source, offset);
+            assert(false);
+        } catch (const js::NamedError& error) {
+            assert(error.name == name);
+        }
+    };
+    rejects(dst, src, 2, "RangeError");
+    rejects(dst, src, -1, "RangeError");
+    rejects(dst, src, std::numeric_limits<double>::infinity(), "RangeError");
+    assert(bits.load(3) == 0x80000000 && bits.load(4) == 0);
+    const auto empty = ir::typed_value(js::F32Array{});
+    ir::typed_set(dst, empty, 3);
+    rejects(dst, empty, 4, "RangeError");
+    static_cast<void>(bits.buffer().detach());
+    rejects(dst, empty, 0, "TypeError");
+    rejects(empty, src, 0, "TypeError");
+    js::U16Array words{1, 2, 3, 4};
+    ir::typed_set(ir::typed_value(words), ir::typed_value(js::TypedArray<std::uint8_t>(words.buffer(), 0, 4)));
+    js::U16Array alias{1, 2, 3, 4};
+    ir::native_typed_set(alias, js::TypedArray<std::uint8_t>(alias.buffer(), 0, 4));
+    for (std::size_t i = 0; i < words.size(); ++i)
+        assert(alias.load(i) == words.load(i));
+    js::U8CArray bytes(5);
+    const auto clamped = ir::typed_value(bytes);
+    ir::typed_set(clamped, ir::typed_value(js::F64Array{-1, 2.5, 3.5, 300}), -0.5);
+    ir::typed_set(clamped, ir::Value(js::Array<ir::Value>{ir::Value(7.0)}), 4);
+    assert(bytes.load(0) == 0 && bytes.load(1) == 2 && bytes.load(2) == 4 &&
+           bytes.load(3) == 255 && bytes.load(4) == 7);
+    std::printf("%u %u %u %u\\n", unsigned(words.load(0)), unsigned(words.load(1)),
+                unsigned(words.load(2)), unsigned(words.load(3)));
+}
+`,
+        );
+        assert.equal(output.trim(), "1 0 2 0");
+    },
+);
+
+test(
     "an engine operation's typed-array argument shares the value's buffer, of its element type",
     { skip: !native },
     () => {

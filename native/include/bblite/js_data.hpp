@@ -6755,36 +6755,34 @@ template <typename Values> inline Values typed_array_sort(Values values) {
     return values;
 }
 
-/**
- * `%TypedArray%.prototype.set(source, offset)` for two arrays of one kind.
- *
- * The spec copies `source` whole into `target` starting at `offset` and
- * raises a RangeError when the run would not fit, so no element is ever
- * written past the end. The refusal here is that RangeError, kept in
- * every build configuration the way `array_pop` keeps its emptiness
- * check: a run that does not fit is a scene bug, and it must not become
- * an out-of-bounds copy in a release parity build.
- */
+/** TypedArray.set checks the whole run before writing, even for an empty source. */
+[[nodiscard]] inline std::size_t typed_array_set_start(std::size_t length, std::size_t count,
+                                                       double offset) {
+    const auto start = to_index(offset);
+    if (!start || *start > length || count > length - *start) [[unlikely]]
+        throw NamedError("RangeError", "offset is out of bounds");
+    return *start;
+}
+
+/** Same-kind copies preserve raw bits, including NaN payloads, even for overlapping views. */
 template <typename T>
 inline void typed_array_set(TypedArray<T> target, const TypedArray<T>& source, double offset) {
-    const auto start = array_index(offset);
-    if (start > target.size() || source.size() > target.size() - start) [[unlikely]] {
-        throw std::runtime_error("TypedArray set does not fit the target array.");
-    }
-    if (source.empty())
-        return;
     auto target_bytes = target.buffer();
     const auto source_bytes = source.buffer();
+    target_bytes.require_attached();
+    source_bytes.require_attached();
+    const auto start = typed_array_set_start(target.size(), source.size(), offset);
+    if (source.empty())
+        return;
     std::memmove(target_bytes.data() + target.byte_offset() + start * sizeof(T),
                  source_bytes.data() + source.byte_offset(), source.size() * sizeof(T));
 }
 
 /** The same `set` for the Uint8Array view, whose storage is its own class. */
 inline void typed_array_set(U8Array target, const U8Array& source, double offset) {
-    const auto start = array_index(offset);
-    if (start > target.size() || source.size() > target.size() - start) [[unlikely]] {
-        throw std::runtime_error("TypedArray set does not fit the target array.");
-    }
+    target.buffer().require_attached();
+    source.buffer().require_attached();
+    const auto start = typed_array_set_start(target.size(), source.size(), offset);
     if (source.size() != 0)
         std::memmove(target.data() + start, source.data(), source.size());
 }
@@ -6792,10 +6790,7 @@ inline void typed_array_set(U8Array target, const U8Array& source, double offset
 /** The same `set`, over the owned storage a lowered pinned body keeps a typed array in. */
 template <typename T>
 inline void typed_array_set(std::vector<T>& target, const std::vector<T>& source, double offset) {
-    const auto start = array_index(offset);
-    if (start > target.size() || source.size() > target.size() - start) [[unlikely]] {
-        throw std::runtime_error("TypedArray set does not fit the target array.");
-    }
+    const auto start = typed_array_set_start(target.size(), source.size(), offset);
     std::copy(source.begin(), source.end(), target.begin() + static_cast<std::ptrdiff_t>(start));
 }
 

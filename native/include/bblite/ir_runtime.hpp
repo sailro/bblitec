@@ -3487,7 +3487,7 @@ struct TypedPropertyKey {
 }
 
 /** The numbers of a typed array `object` is; null for another value. */
-[[nodiscard]] inline TypedNumbers* typed_numbers(const Value& object) {
+[[nodiscard]] inline TypedNumbers* typed_values(const Value& object) {
     const auto* reference = object.get_if<ObjectRef>();
     return reference ? typed_numbers_of((*reference)->internal) : nullptr;
 }
@@ -3520,7 +3520,7 @@ template <typename Use> decltype(auto) with_index_key(double index, Use&& use) {
 [[nodiscard]] inline Value element(const Value& object, double index) {
     if (const auto* values = object.get_if<Array<Value>>(); values && detail::is_array_index(index))
         return detail::array_element(*values, index);
-    if (const auto* numbers = detail::typed_numbers(object))
+    if (const auto* numbers = detail::typed_values(object))
         return detail::typed_element(*numbers, index);
     // A literal keyed by ids: its own data property, read by its slot; an
     // id it lacks is undefined (no Object.prototype property is an index).
@@ -4216,7 +4216,7 @@ template <typename T>
 
 /** `object[index]` as `number_or_nan` reads it: a typed array's element without a value between. */
 [[nodiscard]] inline double element_number(const Value& object, double index) {
-    if (const auto* numbers = detail::typed_numbers(object))
+    if (const auto* numbers = detail::typed_values(object))
         return std::visit([&](const auto& values) { return js::number_at(values, index); },
                           *numbers);
     if (const auto* values = object.get_if<Array<Value>>();
@@ -4228,7 +4228,7 @@ template <typename T>
 /** Try the declared typed-array lane first; assertions need not match the live value. */
 template <typename T>
 [[nodiscard]] inline double element_number(const Value& object, double index) {
-    if (const auto* numbers = detail::typed_numbers(object))
+    if (const auto* numbers = detail::typed_values(object))
         if (const auto* values = std::get_if<js::TypedArray<T>>(numbers))
             return js::number_at(*values, index);
     return element_number(object, index);
@@ -4236,7 +4236,7 @@ template <typename T>
 
 /** `object[index]` as `unbox<double>` reads it: a typed array's element without a value between. */
 [[nodiscard]] inline double element_number_checked(const Value& object, double index) {
-    if (const auto* numbers = detail::typed_numbers(object)) {
+    if (const auto* numbers = detail::typed_values(object)) {
         const auto read = std::visit(
             [&](const auto& values) -> std::optional<double> {
                 if (!js::array_has_index(values, index))
@@ -4253,7 +4253,7 @@ template <typename T>
 /** `object[index] = number` for a numeric index and unboxed number: avoids boxing and `to_number`. */
 inline void set_element(const Value& object, double index, double number,
                         Strictness strictness = Strictness::strict) {
-    if (auto* numbers = detail::typed_numbers(object)) {
+    if (auto* numbers = detail::typed_values(object)) {
         std::visit([&](auto& values) { js::typed_array_write(values, index, number); }, *numbers);
         return;
     }
@@ -4276,7 +4276,7 @@ inline void set_element(const Value& object, double index, const Value& value,
         detail::store_element(*values, index, value, strictness);
         return;
     }
-    if (auto* numbers = detail::typed_numbers(object)) {
+    if (auto* numbers = detail::typed_values(object)) {
         const double number = to_number(value);
         std::visit([&](auto& values) { js::typed_array_write(values, index, number); }, *numbers);
         return;
@@ -4786,11 +4786,6 @@ template <typename T> [[nodiscard]] T& host_of(const Value& value, std::string_v
     throw js::NamedError("TypeError", std::string(what) + " called on an incompatible receiver.");
 }
 #endif
-
-[[nodiscard]] inline TypedNumbers* typed_values(const Value& value) {
-    auto* typed = internal_of<TypedArrayState>(value);
-    return typed ? &typed->numbers : nullptr;
-}
 
 /** A typed array of `cls` over `numbers`; `buffer` is its buffer's object when it has one. */
 [[nodiscard]] inline Value make_typed_object(const Class& cls, TypedNumbers numbers,
@@ -5696,9 +5691,8 @@ js::TypedArray<T> native_typed_fill(js::TypedArray<T> values, double value, doub
 namespace detail {
 template <typename T, typename Read>
 void native_typed_set_from(js::TypedArray<T>& target, std::size_t size, double offset, Read read) {
-    const std::size_t start = js::array_index(offset);
-    if (start > target.size() || size > target.size() - start)
-        throw js::NamedError("RangeError", "offset is out of bounds");
+    target.buffer().require_attached();
+    const auto start = js::typed_array_set_start(target.size(), size, offset);
     for (std::size_t i = 0; i < size; ++i)
         js::typed_array_write(target, static_cast<double>(start + i), read(i));
 }
@@ -5710,11 +5704,15 @@ void native_typed_set(js::TypedArray<T> target, const js::TypedArray<U>& source,
                       double offset = 0.0) {
     if constexpr (std::is_same_v<T, U>) {
         js::typed_array_set(target, source, offset);
-        return;
+    } else {
+        const auto buffer = source.buffer();
+        buffer.require_attached();
+        // Conversion can overwrite later source elements when the views alias.
+        const auto input = target.buffer() == buffer ? source.copy_range(0, source.size()) : source;
+        detail::native_typed_set_from(target, input.size(), offset, [&](std::size_t i) {
+            return static_cast<double>(input.load(i));
+        });
     }
-    detail::native_typed_set_from(target, source.size(), offset, [&](std::size_t i) {
-        return static_cast<double>(source.load(i));
-    });
 }
 
 template <typename T>
@@ -5732,23 +5730,19 @@ void native_typed_set(js::TypedArray<T> target, const Array<Value>& source, doub
 
 template <typename T>
 void native_typed_set(js::TypedArray<T> target, const Value& source, double offset = 0.0) {
-    const std::size_t start = js::array_index(offset);
-    if (const auto* obj = source.get_if<ObjectRef>()) {
-        if (const auto* typed = detail::typed_numbers_of((*obj)->internal)) {
-            std::visit([&](const auto& src) { native_typed_set(target, src, offset); }, *typed);
-            return;
-        }
+    if (const auto* typed = detail::typed_values(source)) {
+        std::visit([&](const auto& src) { native_typed_set(target, src, offset); }, *typed);
+        return;
     }
     if (const auto* arr = source.get_if<Array<Value>>()) {
         native_typed_set(target, *arr, offset);
         return;
     }
-    const std::size_t len = static_cast<std::size_t>(std::max(0.0, length_of(source)));
-    if (start > target.size() || len > target.size() - start)
-        throw js::NamedError("RangeError", "offset is out of bounds");
-    for (std::size_t i = 0; i < len; ++i)
-        js::typed_array_write(target, static_cast<double>(start + i),
-                              to_number(element(source, static_cast<double>(i))));
+    const double length = std::max(0.0, js::to_integer_or_infinity(length_of(source)));
+    const auto len = js::buffer_view_index(length);
+    detail::native_typed_set_from(target, len, offset, [&](std::size_t i) {
+        return to_number(element(source, static_cast<double>(i)));
+    });
 }
 
 /** `values.map(callback, thisArg)` of a native typed array: a new typed array of the same element type. */
@@ -6124,17 +6118,29 @@ template <typename Result> [[nodiscard]] Value nav_raycast_value(const Result& r
 /** `typed.set(source, offset)`: the source's numbers written from `offset`. */
 inline void typed_set(const Value& typed, const Value& source, double offset = 0.0) {
     auto& numbers = typed_numbers(typed, "set");
+    if (const auto* input = detail::typed_values(source)) {
+        if (numbers.index() == input->index()) {
+            std::visit(
+                [&](auto& target) {
+                    using View = std::decay_t<decltype(target)>;
+                    js::typed_array_set(target, std::get<View>(*input), offset);
+                },
+                numbers);
+            return;
+        }
+        // Snapshot the numbers before conversion: the views can overlap. Two visits
+        // avoid instantiating a conversion loop for every source/destination pair.
+        const auto values = std::visit(
+            [](const auto& src) {
+                src.buffer().require_attached();
+                return js::typed_array_number_list(src);
+            },
+            *input);
+        std::visit([&](auto& target) { native_typed_set(target, values, offset); }, numbers);
+        return;
+    }
     const auto values = collect(source);
-    const auto start = js::to_index(offset);
-    if (!start || *start + values.size() > detail::typed_length(numbers))
-        throw js::NamedError("RangeError", "offset is out of bounds");
-    std::visit(
-        [&](auto& target) {
-            for (std::size_t index = 0; index < values.size(); ++index)
-                js::typed_array_write(target, static_cast<double>(*start + index),
-                                      to_number(values[index]));
-        },
-        numbers);
+    std::visit([&](auto& target) { native_typed_set(target, values, offset); }, numbers);
 }
 
 /** `typed.subarray(begin, end)`: a view of the same elements, and of the same buffer object. */
@@ -8078,7 +8084,7 @@ inline void define_own_property(const Value& target, const std::string& name,
     const auto reject = [&]() {
         throw js::NamedError("TypeError", "Cannot redefine property: " + name);
     };
-    if (const auto* numbers = typed_numbers(target)) {
+    if (const auto* numbers = typed_values(target)) {
         const auto key = typed_property_key(name);
         if (key.numeric) {
             if (!key.index || *key.index >= typed_length(*numbers) || desc.accessor() ||
