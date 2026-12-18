@@ -1069,10 +1069,44 @@ PinnedPbrMaterialRow pinned_pbr_material_row(const Engine& engine, MaterialHandl
     drawn.composed_pbr_row = row.index;
     return row;
 }
-} // namespace
 
-PinnedVariantKey pinned_variant_key(const Scene& scene, const Engine& engine,
-                                    const upstream::RenderDrawCommand& draw) {
+PinnedSceneVariantContext build_pinned_scene_variant_context(const Scene& scene,
+                                                             const Engine& engine) {
+    PinnedSceneVariantContext ctx;
+    ctx.scene_has_shadows = upstream::pinned_scene_has_shadows(engine, scene);
+    ctx.tone_mapping = scene.environment.tone_mapping_enabled;
+    ctx.has_environment = scene.environment.has_irradiance;
+#if BBLITE_SHADOW_RECEIVERS
+    for_each_shadow_generator(scene, engine,
+                              [&](ShadowGeneratorHandle handle, LightHandle, std::size_t slot) {
+                                  if (slot >= 10)
+                                      return;
+                                  const auto& gen = handle_at(engine.shadow_generators, handle);
+                                  std::uint32_t code = 0u;
+                                  switch (gen.filter) {
+                                  case ShadowFilter::esm_directional:
+                                      code = 1u;
+                                      break;
+                                  case ShadowFilter::pcf_directional:
+                                  case ShadowFilter::pcf_spot:
+                                      code = gen.receiver_plane_bias ? 4u : 2u;
+                                      break;
+                                  case ShadowFilter::csm_directional:
+                                      code = 3u;
+                                      break;
+                                  }
+                                  ctx.shadow_filter |= (code << (slot * 3u));
+                              });
+#endif
+#if BBLITE_RECT_AREA_LIGHTS
+    ctx.area_lighting = upstream::scene_rect_area_lighting(scene);
+#endif
+    return ctx;
+}
+
+PinnedVariantKey pinned_variant_key_impl(const Scene& scene, const Engine& engine,
+                                         const upstream::RenderDrawCommand& draw,
+                                         const PinnedSceneVariantContext* cached_ctx) {
     PinnedVariantKey key;
     if (draw.item.material_kind != upstream::RenderMaterialKind::pbr) {
         key.refusal = "the draw names no PBR material";
@@ -1146,9 +1180,12 @@ PinnedVariantKey pinned_variant_key(const Scene& scene, const Engine& engine,
         key.mesh_features |= mesh_feature_extra(draw.item);
         const std::size_t receive_shadows =
             static_cast<std::size_t>(upstream::pinned_msh_receive_shadows);
-        if (upstream::pinned_material_receives_shadows(
-                key.material_view != 0u, record.receives_shadows,
-                upstream::pinned_scene_has_shadows(engine, scene))) {
+        const bool scene_has_shadows =
+            cached_ctx ? cached_ctx->scene_has_shadows
+                       : upstream::pinned_scene_has_shadows(engine, scene);
+        if (upstream::pinned_material_receives_shadows(key.material_view != 0u,
+                                                       record.receives_shadows,
+                                                       scene_has_shadows)) {
             key.mesh_features |= receive_shadows;
         } else {
             key.mesh_features &= ~receive_shadows;
@@ -1167,81 +1204,61 @@ PinnedVariantKey pinned_variant_key(const Scene& scene, const Engine& engine,
         (key.mesh_features & static_cast<std::size_t>(upstream::pinned_msh_receive_shadows)) != 0);
     if (key.light_mode != 1)
         key.single_light_type = "";
-    key.tone_mapping = scene.environment.tone_mapping_enabled;
-    key.has_environment = scene.environment.has_irradiance;
+    key.tone_mapping =
+        cached_ctx ? cached_ctx->tone_mapping : scene.environment.tone_mapping_enabled;
+    key.has_environment =
+        cached_ctx ? cached_ctx->has_environment : scene.environment.has_irradiance;
 #if BBLITE_SHADOW_RECEIVERS
     if ((key.mesh_features & static_cast<std::size_t>(upstream::pinned_msh_receive_shadows)) != 0) {
-        for_each_shadow_generator(scene, engine,
-                                  [&](ShadowGeneratorHandle handle, LightHandle, std::size_t slot) {
-                                      if (slot >= 10)
-                                          return;
-                                      const auto& gen = handle_at(engine.shadow_generators, handle);
-                                      std::uint32_t code = 0u;
-                                      switch (gen.filter) {
-                                      case ShadowFilter::esm_directional:
-                                          code = 1u;
-                                          break;
-                                      case ShadowFilter::pcf_directional:
-                                      case ShadowFilter::pcf_spot:
-                                          code = gen.receiver_plane_bias ? 4u : 2u;
-                                          break;
-                                      case ShadowFilter::csm_directional:
-                                          code = 3u;
-                                          break;
-                                      }
-                                      key.shadow_filter |= (code << (slot * 3u));
-                                  });
+        if (cached_ctx) {
+            key.shadow_filter = cached_ctx->shadow_filter;
+        } else {
+            for_each_shadow_generator(
+                scene, engine,
+                [&](ShadowGeneratorHandle handle, LightHandle, std::size_t slot) {
+                    if (slot >= 10)
+                        return;
+                    const auto& gen = handle_at(engine.shadow_generators, handle);
+                    std::uint32_t code = 0u;
+                    switch (gen.filter) {
+                    case ShadowFilter::esm_directional:
+                        code = 1u;
+                        break;
+                    case ShadowFilter::pcf_directional:
+                    case ShadowFilter::pcf_spot:
+                        code = gen.receiver_plane_bias ? 4u : 2u;
+                        break;
+                    case ShadowFilter::csm_directional:
+                        code = 3u;
+                        break;
+                    }
+                    key.shadow_filter |= (code << (slot * 3u));
+                });
+        }
     }
 #endif
 #if BBLITE_RECT_AREA_LIGHTS
-    key.area_lighting = upstream::scene_rect_area_lighting(scene);
+    key.area_lighting =
+        cached_ctx ? cached_ctx->area_lighting : upstream::scene_rect_area_lighting(scene);
 #endif
     key.resolved = true;
     return key;
 }
 
-std::string pinned_variant_request(const PinnedVariantKey& key, std::size_t geometry_task) {
+std::size_t pinned_variant_from_key(const Scene& scene, const Engine& engine,
+                                    const upstream::RenderDrawCommand& draw,
+                                    std::size_t geometry_task, const PinnedVariantKey& key,
+                                    PinnedVariantKey* key_out) {
+    if (key_out)
+        *key_out = key;
     if (!key.resolved)
-        return "no key: " + key.refusal;
-    return "material " + std::to_string(key.material_index) + ", view " +
-           std::to_string(key.material_view) + ", mesh features " +
-           std::to_string(key.mesh_features) + ", light mode " + std::to_string(key.light_mode) +
-           ", single light '" + std::string(key.single_light_type) + "'" + ", tone mapping " +
-           (key.tone_mapping ? "on" : "off") + ", environment " +
-           (key.has_environment ? "on" : "off") +
-#if BBLITE_RECT_AREA_LIGHTS
-           ", area lighting " + std::to_string(key.area_lighting) +
-#endif
-           (key.shadow_filter != 0u ? ", shadow filter " + std::to_string(key.shadow_filter)
-                                    : std::string()) +
-           ", geometry task " +
-           (geometry_task == npos ? std::string("none") : std::to_string(geometry_task));
-}
-
-std::size_t
-pinned_variant_for_draw(const Scene& scene, const Engine& engine,
-                        const upstream::RenderDrawCommand& draw,
-                        // The geometry-output task the draw belongs to, npos for the colour
-                        // passes: the selector table keys on it, so a geometry draw resolves
-                        // its own MRT arm and never a colour variant.
-                        std::size_t geometry_task,
-                        // Filled with the key the lookup used, so a miss reports that key
-                        // rather than a second derivation of it.
-                        PinnedVariantKey* key_out) {
-    if (upstream::pbr_variants.empty()) {
         return npos;
-    }
     // An animated node moves through its world, which every variant's mesh
     // block carries; an instanced mesh resolves the pin's own thin-instance
     // arm -- its renderable features carry MSH_HAS_THIN_INSTANCES -- and the
     // draw binds the per-instance matrix buffer as the arm's second stream.
     const bool has_bones = draw.item.mesh.value < engine.meshes.size() &&
                            !handle_at(engine.meshes, draw.item.mesh).bone_matrices.empty();
-    const PinnedVariantKey key = pinned_variant_key(scene, engine, draw);
-    if (key_out)
-        *key_out = key;
-    if (!key.resolved)
-        return npos;
     // Every light mode. All three read the same lights block, whose writers index
     // the pin's own light world matrix; the block itself was diffed against the
     // browser's (`artifacts/capture/scene7/buffers.json`, 1040 bytes beside the
@@ -1276,6 +1293,8 @@ pinned_variant_for_draw(const Scene& scene, const Engine& engine,
                                       throw std::runtime_error(std::string(refusal));
                               });
     }
+#else
+    (void)scene;
 #endif
     // A skeleton variant needs the palette to exist or the deformation is
     // lost.
@@ -1283,6 +1302,71 @@ pinned_variant_for_draw(const Scene& scene, const Engine& engine,
     if (skeleton_variant && !has_bones) {
         return npos;
     }
+    return variant;
+}
+} // namespace
+
+PinnedVariantKey pinned_variant_key(const Scene& scene, const Engine& engine,
+                                    const upstream::RenderDrawCommand& draw) {
+    return pinned_variant_key_impl(scene, engine, draw, nullptr);
+}
+
+std::string pinned_variant_request(const PinnedVariantKey& key, std::size_t geometry_task) {
+    if (!key.resolved)
+        return "no key: " + key.refusal;
+    return "material " + std::to_string(key.material_index) + ", view " +
+           std::to_string(key.material_view) + ", mesh features " +
+           std::to_string(key.mesh_features) + ", light mode " + std::to_string(key.light_mode) +
+           ", single light '" + std::string(key.single_light_type) + "'" + ", tone mapping " +
+           (key.tone_mapping ? "on" : "off") + ", environment " +
+           (key.has_environment ? "on" : "off") +
+#if BBLITE_RECT_AREA_LIGHTS
+           ", area lighting " + std::to_string(key.area_lighting) +
+#endif
+           (key.shadow_filter != 0u ? ", shadow filter " + std::to_string(key.shadow_filter)
+                                    : std::string()) +
+           ", geometry task " +
+           (geometry_task == npos ? std::string("none") : std::to_string(geometry_task));
+}
+
+std::size_t
+pinned_variant_for_draw(const Scene& scene, const Engine& engine,
+                        const upstream::RenderDrawCommand& draw,
+                        // The geometry-output task the draw belongs to, npos for the colour
+                        // passes: the selector table keys on it, so a geometry draw resolves
+                        // its own MRT arm and never a colour variant.
+                        std::size_t geometry_task,
+                        // Filled with the key the lookup used, so a miss reports that key
+                        // rather than a second derivation of it.
+                        PinnedVariantKey* key_out) {
+    if (upstream::pbr_variants.empty()) {
+        return npos;
+    }
+    const PinnedVariantKey key = pinned_variant_key_impl(scene, engine, draw, nullptr);
+    return pinned_variant_from_key(scene, engine, draw, geometry_task, key, key_out);
+}
+
+std::size_t pinned_variant_for_draw_cached(PinnedVariantCache& cache, const Scene& scene,
+                                           const Engine& engine,
+                                           const upstream::RenderDrawCommand& draw,
+                                           std::size_t geometry_task, PinnedVariantKey* key_out) {
+    if (upstream::pbr_variants.empty() ||
+        draw.item.material_kind != upstream::RenderMaterialKind::pbr) {
+        return pinned_variant_for_draw(scene, engine, draw, geometry_task, key_out);
+    }
+    const PinnedVariantCache::Key cache_key{&scene, geometry_task, draw.item.mesh.value,
+                                            draw.item.material.value,
+                                            mesh_feature_extra(draw.item)};
+    if (const auto found = cache.entries.find(cache_key); found != cache.entries.end())
+        return found->second;
+    auto [ctx_it, inserted] = cache.scenes.try_emplace(&scene);
+    if (inserted)
+        ctx_it->second = build_pinned_scene_variant_context(scene, engine);
+    const PinnedVariantKey key = pinned_variant_key_impl(scene, engine, draw, &ctx_it->second);
+    const std::size_t variant =
+        pinned_variant_from_key(scene, engine, draw, geometry_task, key, key_out);
+    if (variant != npos)
+        cache.entries.emplace(cache_key, variant);
     return variant;
 }
 #endif

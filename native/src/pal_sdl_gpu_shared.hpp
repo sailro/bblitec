@@ -351,6 +351,37 @@ struct StageTextureBindingScratch {
     std::vector<SDL_GPUTexture*> storage;
 };
 
+/** Per-render-pass SDL_GPU uniform cache: skips byte-identical uniform pushes across draws. */
+struct SdlPassUniformCache {
+    struct Stage {
+        std::array<std::vector<std::uint8_t>, 4> slots;
+        std::array<bool, 4> valid{};
+    };
+    std::array<Stage, 2> stages{};
+
+    void reset() noexcept {
+        for (Stage& stage : stages)
+            stage.valid.fill(false);
+    }
+
+    void push(SDL_GPUCommandBuffer* command, bool fragment, Uint32 slot, const void* data,
+              Uint32 bytes) {
+        Stage& stage = stages[fragment ? 1u : 0u];
+        auto& cached = stage.slots[slot];
+        if (stage.valid[slot] && cached.size() == bytes &&
+            (bytes == 0 || std::memcmp(cached.data(), data, bytes) == 0))
+            return;
+        cached.resize(bytes);
+        if (bytes > 0)
+            std::memcpy(cached.data(), data, bytes);
+        stage.valid[slot] = true;
+        if (fragment)
+            SdlGpuWriteDevice{}.write_fragment_uniform(command, slot, data, bytes);
+        else
+            SdlGpuWriteDevice{}.write_vertex_uniform(command, slot, data, bytes);
+    }
+};
+
 template <typename ResolveSampled, typename ResolveStorage>
 inline void bind_stage_textures(SDL_GPURenderPass* pass, const PinnedStageSlots& slots,
                                 bool fragment, const char* what,
@@ -471,13 +502,19 @@ struct PinnedStageBlock {
  */
 template <typename Resolve>
 inline void push_stage_uniforms(SDL_GPUCommandBuffer* command, const PinnedStageSlots& slots,
-                                bool fragment, const char* what, Resolve resolve) {
+                                bool fragment, const char* what, Resolve resolve,
+                                SdlPassUniformCache* pass_uniforms = nullptr) {
     for (std::size_t slot = 0; slot < slots.uniforms.size(); ++slot) {
         const PinnedStageBlock block = resolve(slots.uniforms[slot], slot);
         if (!block.data) {
             gpu_error((std::string(what) + " declares an unmapped uniform block '" +
                        slots.uniforms[slot] + "'.")
                           .c_str());
+        }
+        if (pass_uniforms) {
+            pass_uniforms->push(command, fragment, static_cast<Uint32>(slot), block.data,
+                                static_cast<Uint32>(block.bytes));
+            continue;
         }
         if (fragment) {
             SdlGpuWriteDevice{}.write_fragment_uniform(

@@ -1145,6 +1145,12 @@ struct GpuState : SdlGpuDevice {
     // one allocation, its capacity following whichever stage shape --
     // node-morph or shadow slot counts differ -- was the largest so far.
     std::vector<SDL_GPUBuffer*> storage_binding_scratch;
+    SdlPassUniformCache pass_uniforms;
+#if BBLITE_PBR_VARIANTS > 0
+    // Reused packed PBR material uniform buffer across draws in `draw_pinned_variant`.
+    std::vector<std::uint8_t> pinned_material_scratch;
+    PinnedVariantCache pinned_variant_cache;
+#endif
     SDL_GPUTextureFormat frame_color_format = SDL_GPU_TEXTUREFORMAT_INVALID;
     SDL_GPUTextureFormat depth_format = SDL_GPU_TEXTUREFORMAT_D16_UNORM;
     SDL_GPUSampleCount sample_count = SDL_GPU_SAMPLECOUNT_1;

@@ -975,7 +975,8 @@ void draw_pinned_variant(
     const upstream::PbrVariantEntry& variant_entry = upstream::pbr_variants[pinned_variant];
     [[maybe_unused]] const MeshRecord& pinned_record = handle_at(engine.meshes, item.mesh);
     const upstream::MeshUniforms pinned_mesh = pinned_mesh_block(scene, engine, draw.item.mesh);
-    std::vector<std::uint8_t> pinned_material(variant_entry.material_ubo_bytes, 0);
+    auto& pinned_material = state.pinned_material_scratch;
+    pinned_material.assign(variant_entry.material_ubo_bytes, 0);
     if (material) {
         upstream::write_pbr_variant_material(pinned_variant, *material, pinned_material.data(),
                                              pinned_material.size());
@@ -1228,8 +1229,10 @@ void draw_pinned_variant(
         return;
     }
 #endif
-    push_stage_uniforms(command, pinned_vertex, false, "pinned variant", vertex_uniforms);
-    push_stage_uniforms(command, pinned_fragment, true, "pinned variant", fragment_uniforms);
+    push_stage_uniforms(command, pinned_vertex, false, "pinned variant", vertex_uniforms,
+                        &state.pass_uniforms);
+    push_stage_uniforms(command, pinned_fragment, true, "pinned variant", fragment_uniforms,
+                        &state.pass_uniforms);
     bind_stage_textures(pass, pinned_fragment, true, "pinned variant fragment", fragment_textures);
     bind_stage_storage(pass, pinned_fragment, true, "pinned variant fragment",
                        state.storage_binding_scratch, fragment_storage);
@@ -1243,11 +1246,8 @@ void draw_pinned_variant(
     bind_stage_textures(pass, pinned_vertex, false, "pinned variant vertex", vertex_textures);
     bind_composed_mesh_vertex_buffers(pass, mesh.vertices,
                                       instanced_draw ? mesh.instances : nullptr, pinned_colors);
-    const SDL_GPUBufferBinding pinned_index_binding{
-        mesh.indices,
-        0,
-    };
-    SDL_BindGPUIndexBuffer(pass, &pinned_index_binding, SDL_GPU_INDEXELEMENTSIZE_32BIT);
+    const SDL_GPUBufferBinding indices{mesh.indices, 0};
+    SDL_BindGPUIndexBuffer(pass, &indices, SDL_GPU_INDEXELEMENTSIZE_32BIT);
     encode_sdl_gpu_indexed_draw(pass, mesh.index_count,
                                 instanced_draw ? (mesh.indirect_args ? 0u : mesh.instance_count())
                                                : 1,
@@ -1558,9 +1558,9 @@ void draw_node_variant(GpuState& state, SDL_GPUCommandBuffer* command, SDL_GPURe
     const auto fragment_uniforms = vertex_uniforms;
 #endif
     push_stage_uniforms(command, state.node_vertex_slots[slot], false, "node variant",
-                        vertex_uniforms);
+                        vertex_uniforms, &state.pass_uniforms);
     push_stage_uniforms(command, state.node_fragment_slots[slot], true, "node variant",
-                        fragment_uniforms);
+                        fragment_uniforms, &state.pass_uniforms);
     // Two kinds of name reach a node stage's sampler slots. The graph's own
     // `TextureBlock` bindings are declared `nodeTex_<name>` / `nodeSamp_<name>`
     // around the sanitized block name, so they resolve against the images the
@@ -2152,9 +2152,9 @@ void draw_standard_variant(
     }
 #endif
     push_stage_uniforms(command, state.standard_vertex_slots[variant], false, "standard variant",
-                        vertex_uniforms);
+                        vertex_uniforms, &state.pass_uniforms);
     push_stage_uniforms(command, state.standard_fragment_slots[variant], true, "standard variant",
-                        fragment_uniforms);
+                        fragment_uniforms, &state.pass_uniforms);
     const auto bind_textures = [&](bool fragment) {
         bind_stage_textures(
             pass, (fragment ? state.standard_fragment_slots : state.standard_vertex_slots)[variant],

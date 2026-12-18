@@ -76,23 +76,35 @@ inline namespace sdl_scene {
 #if BBLITE_HAS_PBR_RENDERER
 #if BBLITE_THIN_INSTANCES
 void bind_sdl_thin_buffers(GpuState& state, GpuMesh& row, const GpuHandle& args) {
-    const auto matrix = std::dynamic_pointer_cast<SdlStorageBuffer>(row.thin_pool->gpu_buffer);
-    if (!matrix || !matrix->buffer)
-        throw std::runtime_error("Thin-instance matrix buffer is unavailable on this device.");
-    if (row.instances != matrix->buffer && row.instances && !row.instance_owner)
-        state.kept_buffers.release(state.device, row.instances);
-    row.instances = matrix->buffer;
-    row.instance_owner = matrix;
+    if (row.instance_owner.get() != row.thin_pool->gpu_buffer.get() || !row.instance_owner ||
+        row.instances != static_cast<const SdlStorageBuffer*>(row.instance_owner.get())->buffer) {
+        const auto matrix = std::dynamic_pointer_cast<SdlStorageBuffer>(row.thin_pool->gpu_buffer);
+        if (!matrix || !matrix->buffer)
+            throw std::runtime_error("Thin-instance matrix buffer is unavailable on this device.");
+        if (row.instances != matrix->buffer && row.instances && !row.instance_owner)
+            state.kept_buffers.release(state.device, row.instances);
+        row.instances = matrix->buffer;
+        row.instance_owner = matrix;
+    }
 #if BBLITE_GPU_INSTANCE_COLORS
-    const auto colors =
-        std::dynamic_pointer_cast<SdlStorageBuffer>(row.thin_pool->color_gpu_buffer);
-    row.instance_colors = colors ? colors->buffer : nullptr;
-    row.instance_color_owner = colors;
+    if (row.instance_color_owner.get() != row.thin_pool->color_gpu_buffer.get() ||
+        (row.instance_color_owner &&
+         row.instance_colors !=
+             static_cast<const SdlStorageBuffer*>(row.instance_color_owner.get())->buffer)) {
+        const auto colors =
+            std::dynamic_pointer_cast<SdlStorageBuffer>(row.thin_pool->color_gpu_buffer);
+        row.instance_colors = colors ? colors->buffer : nullptr;
+        row.instance_color_owner = colors;
+    }
 #endif
-    const auto indirect = std::dynamic_pointer_cast<SdlStorageBuffer>(args);
-    if (args && (!indirect || !indirect->buffer))
-        throw std::runtime_error("Thin-instance indirect buffer is unavailable on this device.");
-    row.indirect_args = indirect ? indirect->buffer : nullptr;
+    if (!args) {
+        row.indirect_args = nullptr;
+    } else {
+        const auto* indirect = dynamic_cast<const SdlStorageBuffer*>(args.get());
+        if (!indirect || !indirect->buffer)
+            throw std::runtime_error("Thin-instance indirect buffer is unavailable on this device.");
+        row.indirect_args = indirect->buffer;
+    }
 }
 #else
 void bind_sdl_thin_buffers(GpuState&, GpuMesh&, const GpuHandle&) {}
@@ -1938,6 +1950,9 @@ public:
                     }
                     if (streamed[draw.item_index])
                         continue;
+                    const MeshRecord& palette_mesh = handle_at(engine.meshes, draw.item.mesh);
+                    if (palette_mesh.bone_matrices.empty() && !palette_mesh.has_vat)
+                        continue;
                     bool skeleton_draw = false;
 #if BBLITE_STANDARD_SKELETON
                     if (draw.item.material_kind == upstream::RenderMaterialKind::standard) {
@@ -1956,8 +1971,7 @@ public:
                         // Copy passes must precede render passes for baked
                         // palettes as well as live palettes.
                         if (pinned_variant_vat(palette_variant)) {
-                            write_pinned_vat_texture(state, meshes[draw.item_index],
-                                                     handle_at(engine.meshes, draw.item.mesh),
+                            write_pinned_vat_texture(state, meshes[draw.item_index], palette_mesh,
                                                      engine);
                             streamed[draw.item_index] = true;
                             continue;
@@ -1968,8 +1982,7 @@ public:
 #endif
                     if (!skeleton_draw)
                         continue;
-                    write_pinned_bone_texture(state, meshes[draw.item_index],
-                                              handle_at(engine.meshes, draw.item.mesh));
+                    write_pinned_bone_texture(state, meshes[draw.item_index], palette_mesh);
                     streamed[draw.item_index] = true;
                 }
             };
@@ -2207,6 +2220,9 @@ public:
         // Record staged frame uploads into the first command buffer of this
         // frame so every shadow, compute and color pass reads them in one submit.
         frame_buffer_uploads.record(command);
+#if BBLITE_PBR_VARIANTS > 0
+        state.pinned_variant_cache.clear();
+#endif
         current_frame().graph = scene.has_frame_passes();
 #if BBLITE_HAS_UI && !BBLITE_WORKERS
         current_frame().ui_frame = &record_ui_rml_frame(*data_.resources.ui_runtime, width, height);
@@ -2578,6 +2594,7 @@ public:
 #endif
 #endif
                         SDL_GPUGraphicsPipeline* bound_pipeline = nullptr;
+                        state.pass_uniforms.reset();
                         const auto draw_list = [&](const auto& list) {
                             for (const upstream::RenderDrawCommand& draw : list.commands) {
                                 if (!upstream::render_item_draws_now(draw.item, engine))
@@ -2612,8 +2629,10 @@ public:
                                                             geometry_task->geometry.shader_index)
                                                       : npos;
                                     pal::PinnedVariantKey pinned_key;
-                                    const std::size_t pinned_variant = pinned_variant_for_draw(
-                                        draw_context, engine, draw, task_shader, &pinned_key);
+                                    const std::size_t pinned_variant =
+                                        pinned_variant_for_draw_cached(
+                                            state.pinned_variant_cache, draw_context, engine, draw,
+                                            task_shader, &pinned_key);
                                     if (pinned_variant == npos) {
                                         gpu_error(
                                             ("PBR draw for mesh " +
@@ -2786,19 +2805,11 @@ public:
                                             shader_stage_block_floats(block, shader_pass_matrices,
                                                                       *material,
                                                                       shader_block_scratch);
-                                            if (fragment_stage) {
-                                                SdlGpuWriteDevice{}.write_fragment_uniform(
-                                                    command, 0, shader_block_scratch.data(),
-                                                    static_cast<Uint32>(
-                                                        shader_block_scratch.size() *
-                                                        sizeof(float)));
-                                            } else {
-                                                SdlGpuWriteDevice{}.write_vertex_uniform(
-                                                    command, 0, shader_block_scratch.data(),
-                                                    static_cast<Uint32>(
-                                                        shader_block_scratch.size() *
-                                                        sizeof(float)));
-                                            }
+                                            state.pass_uniforms.push(
+                                                command, fragment_stage, 0,
+                                                shader_block_scratch.data(),
+                                                static_cast<Uint32>(shader_block_scratch.size() *
+                                                                    sizeof(float)));
                                         };
                                     push_stage_block(shader_info.vertex, false);
                                     push_stage_block(shader_info.fragment, true);
@@ -2839,12 +2850,9 @@ public:
                                             block_is_shared_scene_matrix(shader_info.vertex);
                                     }
                                 }
-                                const SDL_GPUBufferBinding index_binding{
-                                    mesh.indices,
-                                    0,
-                                };
                                 bind_mesh_vertex_buffers(task_pass, mesh);
-                                SDL_BindGPUIndexBuffer(task_pass, &index_binding,
+                                const SDL_GPUBufferBinding indices{mesh.indices, 0};
+                                SDL_BindGPUIndexBuffer(task_pass, &indices,
                                                        SDL_GPU_INDEXELEMENTSIZE_32BIT);
                                 encode_sdl_gpu_indexed_draw(
                                     task_pass, mesh.index_count,
@@ -2860,6 +2868,7 @@ public:
                                                                               command, task_pass),
                                             engine, index);
                             bound_pipeline = nullptr;
+                            state.pass_uniforms.reset();
                             scene_matrix_bound = false;
 #endif
                         };
@@ -2880,12 +2889,14 @@ public:
                                                      draw_context, engine, draw_camera, draw_matrix,
                                                      *draw_pass_matrices.view));
                             bound_pipeline = nullptr;
+                            state.pass_uniforms.reset();
                         }
 #endif
 #if BBLITE_RENDERER_VOLUMETRIC_FOG
                         if (after_opaque) {
                             task_pass = (*after_opaque)();
                             bound_pipeline = nullptr;
+                            state.pass_uniforms.reset();
                         }
 #endif
 #if BBLITE_HAS_BILLBOARDS || BBLITE_EXTERNAL_RENDERABLES
@@ -2922,6 +2933,7 @@ public:
                                     record_billboard_pass(command, task_pass, engine,
                                                           state.billboard_passes[index], *block);
                                     bound_pipeline = nullptr;
+                                    state.pass_uniforms.reset();
                                     scene_matrix_bound = false;
 #endif
                                 },
@@ -2933,6 +2945,7 @@ public:
                                                  draw_list, [&] {
                                                      task_pass = (*resume_pass)();
                                                      bound_pipeline = nullptr;
+                                                     state.pass_uniforms.reset();
                                                  });
                         } else {
                             draw_list(draw_lists.transparent);
@@ -4548,6 +4561,7 @@ public:
                 if (depth_info.stencil_store_op == SDL_GPU_STOREOP_STORE)
                     depth_info.stencil_load_op = SDL_GPU_LOADOP_LOAD;
                 pass = SDL_BeginGPURenderPass(command, &color_info, 1, &depth_info);
+                state.pass_uniforms.reset();
                 set_pass_camera_viewport(pass, scene, engine, camera, width, height);
                 bound_pipeline = nullptr;
                 scene_matrix_bound = false;
@@ -4575,6 +4589,7 @@ public:
                         engine, index) > 0)
                     pass_drawn = true;
                 bound_pipeline = nullptr;
+                state.pass_uniforms.reset();
                 scene_matrix_bound = false;
 #endif
             };
@@ -4629,7 +4644,9 @@ public:
                     pal::PinnedVariantKey pinned_key;
                     const std::size_t pinned_variant =
                         item.material_kind == upstream::RenderMaterialKind::pbr
-                            ? pinned_variant_for_draw(*pass_scene, engine, draw, npos, &pinned_key)
+                            ? pinned_variant_for_draw_cached(state.pinned_variant_cache,
+                                                             *pass_scene, engine, draw, npos,
+                                                             &pinned_key)
                             : npos;
                     if (item.material_kind == upstream::RenderMaterialKind::pbr &&
                         pinned_variant == npos) {
@@ -4747,17 +4764,10 @@ public:
                                     return;
                                 shader_stage_block_floats(block, shader_pass_matrices, *material,
                                                           shader_block_scratch);
-                                if (fragment_stage) {
-                                    SdlGpuWriteDevice{}.write_fragment_uniform(
-                                        command, 0, shader_block_scratch.data(),
-                                        static_cast<Uint32>(shader_block_scratch.size() *
-                                                            sizeof(float)));
-                                } else {
-                                    SdlGpuWriteDevice{}.write_vertex_uniform(
-                                        command, 0, shader_block_scratch.data(),
-                                        static_cast<Uint32>(shader_block_scratch.size() *
-                                                            sizeof(float)));
-                                }
+                                state.pass_uniforms.push(
+                                    command, fragment_stage, 0, shader_block_scratch.data(),
+                                    static_cast<Uint32>(shader_block_scratch.size() *
+                                                        sizeof(float)));
                             };
                         push_stage_block(shader_info.vertex, false);
                         push_stage_block(shader_info.fragment, true);
@@ -4787,12 +4797,9 @@ public:
                             scene_matrix_bound = block_is_shared_scene_matrix(shader_info.vertex);
                         }
                     }
-                    const SDL_GPUBufferBinding index_binding{
-                        mesh.indices,
-                        0,
-                    };
                     bind_mesh_vertex_buffers(pass, mesh);
-                    SDL_BindGPUIndexBuffer(pass, &index_binding, SDL_GPU_INDEXELEMENTSIZE_32BIT);
+                    const SDL_GPUBufferBinding indices{mesh.indices, 0};
+                    SDL_BindGPUIndexBuffer(pass, &indices, SDL_GPU_INDEXELEMENTSIZE_32BIT);
                     encode_sdl_gpu_indexed_draw(pass, mesh.index_count,
                                                 mesh.indirect_args ? 0u : mesh.instance_count(),
                                                 mesh.indirect_args);
@@ -4810,6 +4817,7 @@ public:
                     draw_background_arm(command, pass, state.background_arm(*kind),
                                         pass_scene_block);
                     pass_drawn = true;
+                    state.pass_uniforms.reset();
                     scene_matrix_bound = false;
                 };
 #endif
@@ -4832,6 +4840,7 @@ public:
 #endif
             for (const upstream::RenderStage stage : render_plan.stages) {
                 bound_pipeline = nullptr;
+                state.pass_uniforms.reset();
                 switch (stage) {
                 case upstream::RenderStage::skybox:
                     // The sub-order comes from the shared
@@ -4892,6 +4901,7 @@ public:
                                                       state.billboard_passes[index], block);
                                 pass_drawn = true;
                                 bound_pipeline = nullptr;
+                                state.pass_uniforms.reset();
                                 scene_matrix_bound = false;
 #endif
                             },
