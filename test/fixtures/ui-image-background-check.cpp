@@ -54,7 +54,7 @@ int main() try {
         const auto child = ui_create_element(engine, "button");
         ui_set_attribute(
             engine, child, "style",
-            "position:absolute;left:0px;top:0px;width:100px;height:80px;border-width:0px;padding:0px;bbl-background-image:inherit;bbl-background-size:contain;bbl-background-repeat:inherit;bbl-background-position:inherit;background-color:inherit;scale:0.5;bbl-transform:translate(10px, 20px);");
+            "position:absolute;left:0px;top:0px;width:100px;height:80px;border-width:0px;padding:0px;bbl-background-image:inherit;bbl-background-size:contain;bbl-background-repeat:inherit;bbl-background-position:inherit;background-color:inherit;scale:0.5;transform:translate(10px, 20px);");
         ui_append_child(engine, parent, child);
         const auto unstyled = ui_create_element(engine, "span");
         ui_append_child(engine, parent, unstyled);
@@ -128,10 +128,25 @@ int main() try {
                std::string::npos);
         assert(rawChild->GetComputedValues().background_color() == Rml::Colourb(0x12, 0x34, 0x56));
         const auto transform = rawChild->GetProperty<Rml::TransformPtr>("transform");
-        assert(transform && transform->GetNumPrimitives() == 2);
-        assert(transform->GetPrimitive(0).type == Rml::TransformPrimitive::SCALE2D);
-        assert(transform->GetPrimitive(0).scale_2d.values[0] == 0.5f);
-        assert(transform->GetPrimitive(1).type == Rml::TransformPrimitive::TRANSLATE2D);
+        // The first style pass must compose scale before the transform list without
+        // writing either value back into the other property's declaration.
+        const auto center =
+            rawChild->GetAbsoluteOffset(Rml::BoxArea::Border) + Rml::Vector2f(50, 40);
+        const auto check_scale = [&](float scale) {
+            const auto* matrix = rawChild->EnsureTransformMatrix();
+            assert(matrix);
+            const auto point = *matrix * Rml::Vector4f(center.x, center.y, 0, 1);
+            assert(point.x == center.x + scale * 10 && point.y == center.y + scale * 20);
+            assert((*matrix)[0][0] == scale && (*matrix)[1][1] == scale);
+        };
+        check_scale(0.5f);
+        rawChild->SetProperty("scale", "0.25");
+        runtime.context->Update();
+        check_scale(0.25f);
+        rawChild->SetProperty("scale", "0.5");
+        update();
+        assert(transform && transform->GetNumPrimitives() == 1);
+        assert(transform->GetPrimitive(0).type == Rml::TransformPrimitive::TRANSLATE2D);
         const auto normalTransform = rawNormal->GetProperty<Rml::TransformPtr>("transform");
         const auto normalDecorator = rawNormal->GetProperty("decorator")->ToString();
         assert(normalTransform && normalTransform->GetNumPrimitives() == 1);
@@ -210,7 +225,7 @@ int main() try {
         assert(runtime.context->GetElementAtPoint({75, 65}) != rawChild);
         ui_set_style_property(engine, parent, "bbl-zero-clip", "0");
         ui_set_style_property(engine, child, "scale", "1");
-        ui_set_style_property(engine, child, "bbl-transform", "none");
+        ui_set_style_property(engine, child, "transform", "none");
         ui_set_style_property(engine, child, "bbl-background-image", "none");
         update();
         assert(rawParent->GetComputedValues().group_opacity() == 1);
@@ -243,12 +258,14 @@ int main() try {
         update();
         assert(raw(image)->GetProperty("decorator")->ToString().find("linear-gradient") !=
                std::string::npos);
-        assert(raw(scaled)->GetProperty<Rml::TransformPtr>("transform"));
+        assert(raw(scaled)->GetComputedValues().has_local_transform());
+        assert(!raw(scaled)->GetProperty<Rml::TransformPtr>("transform"));
         ui_remove_attribute(engine, image, "style");
         ui_set_style_property(engine, scaled, "scale", "1");
         ui_set_attribute(engine, parent, "class", "changed");
         update();
         assert(!raw(image)->GetLocalProperty("decorator"));
+        assert(!raw(scaled)->GetComputedValues().has_local_transform());
         assert(!raw(scaled)->GetProperty<Rml::TransformPtr>("transform"));
 
         // CSS URL masks must not go through RmlUi's native mask-image decorator parser.

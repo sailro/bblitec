@@ -1,7 +1,7 @@
 CSS property definitions, mix-blend-mode keywords, identifiers, units, value parsers and computed-value
 storage: intrinsic width keywords, grid, table, columns, inline-size containment, aspect-ratio, clip-path, border-style,
 border-image longhands, visibility, object-fit, overflow-wrap, flex order,
-legacy line-clamp, percentage line heights, CSS zoom, sized/repeating decorators, CSS-wide keywords
+legacy line-clamp, percentage line heights, CSS zoom, independent scale, sized/repeating decorators, CSS-wide keywords
 (inherit, initial, unset, revert), percentage math (calc/min/max/clamp),
 time/duration/delay longhands, strict colour function parsing, quoted CSS
 lists, var() substitution filtering, border-width snapping, and locale-
@@ -20,7 +20,7 @@ index 23724bc..b1b18b3 100644
 +    find_package(boost_charconv CONFIG REQUIRED)
 +endif()
 diff --git a/Include/RmlUi/Core/ComputedValues.h b/Include/RmlUi/Core/ComputedValues.h
-index 45a4826..ee538be 100644
+index 45a4826..ef55654 100644
 --- a/Include/RmlUi/Core/ComputedValues.h
 +++ b/Include/RmlUi/Core/ComputedValues.h
 @@ -5,6 +5,7 @@
@@ -105,7 +105,12 @@ index 45a4826..ee538be 100644
  
  		bool has_mask_image : 1;
  		bool has_filter : 1;
-@@ -179,9 +187,14 @@ namespace Style {
+@@ -175,13 +183,19 @@ namespace Style {
+ 		float transform_origin_x = 50.f;
+ 		float transform_origin_y = 50.f;
+ 		float transform_origin_z = 0.0f;
++		float scale = 1.f;
+ 
  		float flex_basis = 0;
  		float row_gap = 0, column_gap = 0;
  
@@ -121,7 +126,7 @@ index 45a4826..ee538be 100644
  	};
  
  	class ComputedValues : NonCopyMoveable {
-@@ -191,20 +204,22 @@ namespace Style {
+@@ -191,20 +205,22 @@ namespace Style {
  		// clang-format off
  
  		// -- Common --
@@ -158,7 +163,7 @@ index 45a4826..ee538be 100644
  		NumberAuto           z_index()             const { return NumberAuto(common.z_index_type, common.z_index_value); }
  		float                border_top_width()    const { return (float)common.border_top_width; }
  		float                border_right_width()  const { return (float)common.border_right_width; }
-@@ -223,7 +238,12 @@ namespace Style {
+@@ -223,7 +239,12 @@ namespace Style {
  		Colourb              border_right_color()  const { return common.border_right_color; }
  		Colourb              border_bottom_color() const { return common.border_bottom_color; }
  		Colourb              border_left_color()   const { return common.border_left_color; }
@@ -171,7 +176,7 @@ index 45a4826..ee538be 100644
  
  		// -- Inherited --
  		String         font_family()      const;
-@@ -243,16 +263,18 @@ namespace Style {
+@@ -243,16 +264,18 @@ namespace Style {
  		WhiteSpace     white_space()      const { return inherited.white_space; }
  		WordBreak      word_break()       const { return inherited.word_break; }
  		Colourb        color()            const { return inherited.color; }
@@ -194,8 +199,13 @@ index 45a4826..ee538be 100644
  		VerticalAlign     vertical_align()             const { return VerticalAlign(rare.vertical_align_type, rare.vertical_align_length); }
  		const             AnimationList* animation()   const;
  		const             TransitionList* transition() const;
-@@ -266,30 +288,41 @@ namespace Style {
- 		bool              has_local_transform()        const { return rare.has_local_transform; }
+@@ -263,33 +286,45 @@ namespace Style {
+ 		TransformOrigin   transform_origin_x()         const { return LengthPercentage(rare.transform_origin_x_type, rare.transform_origin_x); }
+ 		TransformOrigin   transform_origin_y()         const { return LengthPercentage(rare.transform_origin_y_type, rare.transform_origin_y); }
+ 		float             transform_origin_z()         const { return rare.transform_origin_z; }
+-		bool              has_local_transform()        const { return rare.has_local_transform; }
++		float             scale()                      const { return rare.scale; }
++		bool              has_local_transform()        const { return rare.has_local_transform || rare.scale != 1.f; }
  		bool              has_local_perspective()      const { return rare.has_local_perspective; }
  		AlignContent      align_content()              const { return GetLocalPropertyKeyword(PropertyId::AlignContent, AlignContent::Stretch); }
 +		MixBlendMode      mix_blend_mode()             const { return GetLocalPropertyKeyword(PropertyId::MixBlendMode, MixBlendMode::Normal); }
@@ -247,7 +257,7 @@ index 45a4826..ee538be 100644
  		bool              has_mask_image()             const { return rare.has_mask_image; }
  		bool              has_filter()                 const { return rare.has_filter; }
  		bool              has_backdrop_filter()        const { return rare.has_backdrop_filter; }
-@@ -297,20 +330,21 @@ namespace Style {
+@@ -297,20 +332,21 @@ namespace Style {
  
  		// -- Assignment --
  		// Common
@@ -283,7 +293,7 @@ index 45a4826..ee538be 100644
  		void z_index            (NumberAuto value)           { common.z_index_type        = value.type; common.z_index_value        = value.value; }
  		void border_top_width   (int16_t value)              { common.border_top_width    = value; }
  		void border_right_width (int16_t value)              { common.border_right_width  = value; }
-@@ -329,7 +363,12 @@ namespace Style {
+@@ -329,7 +365,12 @@ namespace Style {
  		void border_right_color (Colourb value)              { common.border_right_color  = value; }
  		void border_bottom_color(Colourb value)              { common.border_bottom_color = value; }
  		void border_left_color  (Colourb value)              { common.border_left_color   = value; }
@@ -296,7 +306,7 @@ index 45a4826..ee538be 100644
  		// Inherited
  		void font_face_handle  (FontFaceHandle value) { inherited.font_face_handle   = value; }
  		void font_size         (float value)          { inherited.font_size          = value; }
-@@ -347,37 +386,40 @@ namespace Style {
+@@ -347,37 +388,41 @@ namespace Style {
  		void word_break        (WordBreak value)      { inherited.word_break         = value; }
  		void color             (Colourb value)        { inherited.color              = value; }
  		void opacity           (float value)          { inherited.opacity            = value; }
@@ -327,6 +337,7 @@ index 45a4826..ee538be 100644
  		void transform_origin_z        (float value)             { rare.transform_origin_z         = value; }
  		void perspective               (float value)             { rare.perspective                = value; }
  		void has_local_perspective     (bool value)              { rare.has_local_perspective      = value; }
++		void scale                     (float value)             { rare.scale                      = value; }
  		void has_local_transform       (bool value)              { rare.has_local_transform        = value; }
 -		void border_top_left_radius    (float value)             { rare.border_top_left_radius     = (int16_t)value; }
 -		void border_top_right_radius   (float value)             { rare.border_top_right_radius    = (int16_t)value; }
@@ -349,7 +360,7 @@ index 45a4826..ee538be 100644
  		void has_mask_image            (bool value)              { rare.has_mask_image             = value; }
  		void has_filter                (bool value)              { rare.has_filter                 = value; }
  		void has_backdrop_filter       (bool value)              { rare.has_backdrop_filter        = value; }
-@@ -394,6 +436,33 @@ namespace Style {
+@@ -394,6 +439,33 @@ namespace Style {
  		void CopyInherited(const ComputedValues& parent) { inherited = parent.inherited; }
  
  	private:
@@ -384,7 +395,7 @@ index 45a4826..ee538be 100644
  		inline T GetLocalPropertyKeyword(PropertyId id, T default_value) const
  		{
 diff --git a/Include/RmlUi/Core/ID.h b/Include/RmlUi/Core/ID.h
-index d28c326..0a29ed0 100644
+index d28c326..8b8eae5 100644
 --- a/Include/RmlUi/Core/ID.h
 +++ b/Include/RmlUi/Core/ID.h
 @@ -16,6 +16,7 @@ enum class ShorthandId : uint8_t {
@@ -434,7 +445,7 @@ index d28c326..0a29ed0 100644
  	FontFamily,
  	FontStyle,
  	FontWeight,
-@@ -106,13 +118,16 @@ enum class PropertyId : uint8_t {
+@@ -106,17 +118,21 @@ enum class PropertyId : uint8_t {
  	TextTransform,
  	WhiteSpace,
  	WordBreak,
@@ -452,7 +463,12 @@ index d28c326..0a29ed0 100644
  
  	Perspective,
  	PerspectiveOriginX,
-@@ -124,6 +139,10 @@ enum class PropertyId : uint8_t {
+ 	PerspectiveOriginY,
++	Scale,
+ 	Transform,
+ 	TransformOriginX,
+ 	TransformOriginY,
+@@ -124,6 +140,10 @@ enum class PropertyId : uint8_t {
  
  	Transition,
  	Animation,
@@ -463,7 +479,7 @@ index d28c326..0a29ed0 100644
  
  	Opacity,
  	PointerEvents,
-@@ -156,12 +175,47 @@ enum class PropertyId : uint8_t {
+@@ -156,12 +176,47 @@ enum class PropertyId : uint8_t {
  
  	RmlUi_Language,
  	RmlUi_Direction,
@@ -2087,7 +2103,7 @@ index c515677..cb51887 100644
  			if (!start_ptr)
  				start_ptr = ptr;
 diff --git a/Source/Core/StyleSheetSpecification.cpp b/Source/Core/StyleSheetSpecification.cpp
-index b7eda4a..f7ecaea 100644
+index b7eda4a..ee4108b 100644
 --- a/Source/Core/StyleSheetSpecification.cpp
 +++ b/Source/Core/StyleSheetSpecification.cpp
 @@ -1,6 +1,8 @@
@@ -2356,7 +2372,15 @@ index b7eda4a..f7ecaea 100644
  	RegisterProperty(PropertyId::PointerEvents, "pointer-events", "auto", true, false).AddParser("keyword", "none, auto");
  
  	// Perspective and Transform specifications
-@@ -398,6 +490,10 @@ void StyleSheetSpecification::RegisterDefaultProperties()
+@@ -390,6 +482,7 @@ void StyleSheetSpecification::RegisterDefaultProperties()
+ 	RegisterProperty(PropertyId::PerspectiveOriginX, "perspective-origin-x", "50%", false, false).AddParser("keyword", "left, center, right").AddParser("length_percent");
+ 	RegisterProperty(PropertyId::PerspectiveOriginY, "perspective-origin-y", "50%", false, false).AddParser("keyword", "top, center, bottom").AddParser("length_percent");
+ 	RegisterShorthand(ShorthandId::PerspectiveOrigin, "perspective-origin", "perspective-origin-x, perspective-origin-y", ShorthandType::FallThrough);
++	RegisterProperty(PropertyId::Scale, "scale", "1", false, false).AddParser("number");
+ 	RegisterProperty(PropertyId::Transform, "transform", "none", false, false).AddParser("transform");
+ 	RegisterProperty(PropertyId::TransformOriginX, "transform-origin-x", "50%", false, false).AddParser("keyword", "left, center, right").AddParser("length_percent");
+ 	RegisterProperty(PropertyId::TransformOriginY, "transform-origin-y", "50%", false, false).AddParser("keyword", "top, center, bottom").AddParser("length_percent");
+@@ -398,6 +491,10 @@ void StyleSheetSpecification::RegisterDefaultProperties()
  
  	RegisterProperty(PropertyId::Transition, "transition", "none", false, false).AddParser("transition");
  	RegisterProperty(PropertyId::Animation, "animation", "none", false, false).AddParser("animation");
@@ -2367,7 +2391,7 @@ index b7eda4a..f7ecaea 100644
  
  	// Decorators and effects
  	RegisterProperty(PropertyId::Decorator, "decorator", "", false, false).AddParser("decorator");
-@@ -413,9 +509,44 @@ void StyleSheetSpecification::RegisterDefaultProperties()
+@@ -413,9 +510,44 @@ void StyleSheetSpecification::RegisterDefaultProperties()
  	RegisterProperty(PropertyId::FillImage, "fill-image", "", false, false).AddParser("string");
  
  	// Flexbox
@@ -2415,7 +2439,7 @@ index b7eda4a..f7ecaea 100644
  
  	RegisterProperty(PropertyId::FlexBasis, "flex-basis", "auto", false, true).AddParser("keyword", "auto").AddParser("length_percent");
  	RegisterProperty(PropertyId::FlexDirection, "flex-direction", "row", false, true).AddParser("keyword", "row, row-reverse, column, column-reverse");
-@@ -423,10 +554,10 @@ void StyleSheetSpecification::RegisterDefaultProperties()
+@@ -423,10 +555,10 @@ void StyleSheetSpecification::RegisterDefaultProperties()
  	RegisterProperty(PropertyId::FlexGrow, "flex-grow", "0", false, true).AddParser("number");
  	RegisterProperty(PropertyId::FlexShrink, "flex-shrink", "1", false, true).AddParser("number");
  	RegisterProperty(PropertyId::FlexWrap, "flex-wrap", "nowrap", false, true).AddParser("keyword", "nowrap, wrap, wrap-reverse");

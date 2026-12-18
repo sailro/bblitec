@@ -74,5 +74,5 @@ export function nativeUiImageProperty(property: string): string {
         return "bbl-mask-image";
     if (supportedUiImageBackground(property, "inherit") !== undefined)
         return `bbl-${property}`;
-    return property === "transform" ? "bbl-transform" : property;
+    return property;
 }

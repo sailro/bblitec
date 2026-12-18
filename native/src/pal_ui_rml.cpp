@@ -655,8 +655,7 @@ void substitute_css(const Rml::String& property, Rml::String& value) {
     // percentage scale factors over var() remain.
     constexpr std::string_view pending[] = {"calc(", "min(", "max(", "clamp(", "bbl-css-color("};
     const bool has_scale_percent =
-        (property == "transform" || property == "bbl-transform" || property == "scale") &&
-        value.find('%') != Rml::String::npos;
+        (property == "transform" || property == "scale") && value.find('%') != Rml::String::npos;
     const bool has_font_family =
         property == "font-family" &&
         (value.find(',') != Rml::String::npos || value.find("system-ui") != Rml::String::npos ||
@@ -913,9 +912,10 @@ void update_ui_rml_runtime(UiRmlRuntime& runtime, std::uint32_t width, std::uint
     const bool gradient_changed = runtime.update_gradient_text();
     if (gradient_changed)
         runtime.context->Update();
-    runtime.last_update_mutated = ui_dirty || background_changed || scrolled || has_scroll_events ||
-                                  canvas_layout_changed || gradient_changed ||
-                                  runtime.last_metrics_changed;
+    runtime.last_update_mutated = ui_dirty || background_changed ||
+                                  !runtime.background_styles.transform_changes().empty() ||
+                                  scrolled || has_scroll_events || canvas_layout_changed ||
+                                  gradient_changed || runtime.last_metrics_changed;
     cpu.split(cpu.sample.outlines, checkpoint);
 #if BBLITE_HAS_DOM_INPUT
     if (!defer_scroll_dispatch && (runtime.last_update_mutated || layout_changed || animated ||

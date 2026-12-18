@@ -1597,8 +1597,6 @@ export class UiStyleLowering {
                 literal.toLowerCase() === "none"
             ) {
                 literal = "1";
-            } else if (property === "transition") {
-                literal = literal.replace(/\btransform\b/g, "bbl-transform");
             } else if (
                 property === "transform-origin" &&
                 /(?:calc|min|max|clamp)\(/i.test(literal) &&

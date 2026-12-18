@@ -1,4 +1,4 @@
-Fonts and text layout/rasterization: line cache invalidation, zero-size font diagnostics, fractional CSS font sizes, fractional
+Fonts and text layout/rasterization: scaled text hosts, line cache invalidation, zero-size font diagnostics, fractional CSS font sizes, fractional
 FreeType advances, on-demand kerning and letter-spacing through word wrapping,
 selection and geometry, owning FontFaceHandle with bounded caches and
 bitmap strike selection and shared fallback bitmaps (registered in Source/Core/CMakeLists.txt alongside
@@ -273,7 +273,7 @@ index ea0628a..7e98b8f 100644
  	const FontMetrics& metrics = font_engine_interface->GetFontMetrics(font_face_handle);
  	const RenderBox render_box = element->GetRenderBox(element_data.paint_area);
 diff --git a/Source/Core/ElementText.cpp b/Source/Core/ElementText.cpp
-index fe1dd2e..ae055aa 100644
+index fe1dd2e..2f44ddf 100644
 --- a/Source/Core/ElementText.cpp
 +++ b/Source/Core/ElementText.cpp
 @@ -11,34 +11,96 @@
@@ -447,7 +447,7 @@ index fe1dd2e..ae055aa 100644
 +	{
 +		if (ElementUtilities::IsTransformLayer(*parent))
 +			return {};
-+		if (!host && parent->GetComputedValues().transform())
++		if (!host && parent->GetComputedValues().has_local_transform())
 +			host = parent;
 +	}
 +	if (!host)

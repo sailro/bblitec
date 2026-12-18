@@ -925,7 +925,8 @@ void UiSvgRootElement::OnRender() {
     // A transform hint on an ancestor composites its children from local
     // texels. The SVG's own viewport and hit-test transform stay unchanged.
     if (active_ui_runtime && active_ui_runtime->context == GetContext() && GetTransformMatrix() &&
-        !HasAttribute("src") && !GetComputedValues().transform() && !ui_transform_layer(*this)) {
+        !HasAttribute("src") && !GetComputedValues().has_local_transform() &&
+        !ui_transform_layer(*this)) {
         for (auto* parent = GetParentNode(); parent; parent = parent->GetParentNode()) {
             if (ui_transform_layer(*parent)) {
                 auto& recorder = active_ui_runtime->render_interface;
@@ -940,7 +941,7 @@ void UiSvgRootElement::OnRender() {
                 return;
             }
             // An intervening transform rasterizes the child in another space.
-            if (parent->GetComputedValues().transform())
+            if (parent->GetComputedValues().has_local_transform())
                 break;
         }
     }

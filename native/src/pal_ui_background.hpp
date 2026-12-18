@@ -19,9 +19,6 @@
 namespace bbl::pal {
 
 inline void register_ui_background_properties() {
-    Rml::StyleSheetSpecification::RegisterProperty("bbl-transform", "none", false)
-        .AddParser("transform");
-    Rml::StyleSheetSpecification::RegisterProperty("scale", "1", false).AddParser("number");
     Rml::StyleSheetSpecification::RegisterProperty("bbl-zero-clip", "0", false).AddParser("number");
     // The image longhands the PAL paints as a decorator, at their CSS initial values; the cascade
     // resolves their CSS-wide keywords (RmlUi patch 0066).
@@ -370,12 +367,12 @@ inline Rml::String ui_mask_decorator(std::string_view value, Rml::Colourb tint) 
 
 struct UiBackgroundElementState {
     Rml::ObserverPtr<Rml::Element> element;
-    UiScopedStyleProperty image, transform, opacity, pointer_events, display;
-    Rml::TransformPtr base_transform, source_transform;
-    float source_scale = 1;
+    UiScopedStyleProperty image, opacity, pointer_events, display;
+    Rml::TransformPtr transform;
+    float scale = 1;
 };
 
-/** Bound image backgrounds, individual scale, and zero-area clipping retain CSS layout. */
+/** Bound image backgrounds and zero-area clipping retain CSS layout. */
 class UiBackgroundStyles {
 public:
     void clear() {
@@ -484,11 +481,8 @@ private:
                 break;
         }
         const bool has_mask = !mask.empty() && mask != "none";
-        const bool has_bbl_transform = id_bbl_transform != Rml::PropertyId::Invalid &&
-                                       element.GetLocalProperty(id_bbl_transform) != nullptr;
-        const bool has_scale_prop =
-            id_scale != Rml::PropertyId::Invalid && element.GetLocalProperty(id_scale) != nullptr;
-        const bool transformed = has_bbl_transform || has_scale_prop;
+        const auto& computed = element.GetComputedValues();
+        const bool transformed = computed.has_local_transform();
         static const Rml::String abs_inline_name = "--bbl-absolute-inline";
         static const Rml::String authored_display_name = "--bbl-authored-display";
         const bool shrink_to_fit = element.GetLocalProperty(abs_inline_name) != nullptr &&
@@ -496,7 +490,6 @@ private:
         if (!(clipped || has_bg_image || has_mask || transformed || shrink_to_fit ||
               states.contains(&element)))
             return false;
-        const float scale = has_scale_prop ? element.GetProperty(id_scale)->Get<float>() : 1.0f;
         auto& state = states[&element];
         if (state.element != &element) {
             state = {};
@@ -573,42 +566,13 @@ private:
                                                                      : "inline-block"}
                                     : std::nullopt) ||
                   changed;
-        bool transform_changed;
-        if (transformed) {
-            // An independent scale may outlive the animated transform. Keep the
-            // original transform separate from the last projected keyframe.
-            if (!state.transform.applied)
-                state.base_transform =
-                    element.GetProperty(Rml::PropertyId::Transform)->Get<Rml::TransformPtr>();
-            const auto source =
-                has_bbl_transform ? element.GetProperty(id_bbl_transform)->Get<Rml::TransformPtr>()
-                                  : state.base_transform;
-            if (!state.transform.applied || state.source_transform != source ||
-                state.source_scale != scale) {
-                Rml::Transform::PrimitiveList primitives;
-                if (scale != 1)
-                    primitives.emplace_back(Rml::Transforms::Scale2D{scale});
-                if (source)
-                    primitives.insert(primitives.end(), source->GetPrimitives().begin(),
-                                      source->GetPrimitives().end());
-                const auto property =
-                    primitives.empty()
-                        ? *Rml::StyleSheetSpecification::GetProperty(Rml::PropertyId::Transform)
-                               ->GetDefaultValue()
-                        : Rml::Transform::MakeProperty(std::move(primitives));
-                transform_changed =
-                    state.transform.set(element, Rml::PropertyId::Transform, property);
-                state.source_transform = source;
-                state.source_scale = scale;
-            } else
-                transform_changed = state.transform.set(element, Rml::PropertyId::Transform,
-                                                        state.transform.applied);
-        } else
-            transform_changed =
-                state.transform.set(element, Rml::PropertyId::Transform, std::nullopt);
-        if (transform_changed) {
+        // A running or just-finished transform moves descendant client boxes even
+        // without a DOM edit. Observe its computed value; never write it back.
+        const auto transform = transformed ? computed.transform() : nullptr;
+        if (state.transform != transform || state.scale != computed.scale()) {
+            state.transform = transform;
+            state.scale = computed.scale();
             changed_transforms.push_back(state.element);
-            changed = true;
         }
         return clipped || transformed;
     }
@@ -622,8 +586,6 @@ private:
         id_mask = Rml::StyleSheetSpecification::GetPropertyId("mask");
         id_webkit_mask = Rml::StyleSheetSpecification::GetPropertyId("-webkit-mask");
         id_mask_image = Rml::StyleSheetSpecification::GetPropertyId("bbl-mask-image");
-        id_scale = Rml::StyleSheetSpecification::GetPropertyId("scale");
-        id_bbl_transform = Rml::StyleSheetSpecification::GetPropertyId("bbl-transform");
         id_zero_clip = Rml::StyleSheetSpecification::GetPropertyId("bbl-zero-clip");
         ids_ready = true;
     }
@@ -634,8 +596,6 @@ private:
     Rml::PropertyId id_mask = Rml::PropertyId::Invalid;
     Rml::PropertyId id_webkit_mask = Rml::PropertyId::Invalid;
     Rml::PropertyId id_mask_image = Rml::PropertyId::Invalid;
-    Rml::PropertyId id_scale = Rml::PropertyId::Invalid;
-    Rml::PropertyId id_bbl_transform = Rml::PropertyId::Invalid;
     Rml::PropertyId id_zero_clip = Rml::PropertyId::Invalid;
     std::unordered_map<Rml::Element*, UiBackgroundElementState> states;
     struct DynamicElement {

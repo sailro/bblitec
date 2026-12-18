@@ -378,8 +378,8 @@ int main() try {
                            "width:40px;height:30px;background:white;--level:1;"
                            "filter:brightness(var(--level));transition:filter 500ms ease;");
         ui_set_style_keyframes(engine, sheet,
-                               "@keyframes pulse{0%,100%{bbl-transform:translateX(0px);}"
-                               "25%,50%{bbl-transform:translateX(4px);filter:hue-rotate(-60deg) "
+                               "@keyframes pulse{0%,100%{transform:translateX(0px);}"
+                               "25%,50%{transform:translateX(4px);filter:hue-rotate(-60deg) "
                                "saturate(2) brightness(1.2);}}");
         ui_add_class_style(engine, sheet, "pulse", "animation:pulse 400ms linear;");
         const auto panel = ui_create_element(engine, "div");
