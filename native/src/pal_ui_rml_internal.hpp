@@ -1726,7 +1726,7 @@ struct UiRmlRuntime {
     void project_select_selection(Rml::Element& raw, UiElementHandle handle);
 
     bool mark_reachable(UiElementHandle handle, std::vector<std::uint8_t>& reachable, bool sparse,
-                        bool ancestor_changed = false);
+                        bool ancestor_changed = false, bool dom_input_unchanged = false);
 
     bool sync_element(Rml::Element& parent, UiElementHandle handle,
                       bool force_style_recheck = true);
@@ -1738,6 +1738,24 @@ struct UiRmlRuntime {
     void sync_projected_root_order();
 
     bool has_pointer_listeners(UiElementHandle handle, const UiElementRecord& record) const;
+
+    void set_projected_element(std::uint32_t index, Rml::Element* raw, std::string_view tag) {
+        auto& projected = projected_elements[index];
+        if (projected.element && projected.element != raw)
+            event_targets.erase(projected.element);
+        projected.element = raw;
+        if (raw && tag != "#text")
+            event_targets[raw] = DomEventTarget::node(index);
+    }
+
+    void reset_projected_slot(std::uint32_t index) {
+        auto& projected = projected_elements[index];
+        if (projected.element)
+            event_targets.erase(projected.element);
+        projected = {};
+    }
+
+    void run_pass2_private_style_recheck();
     bool sync_private_style(UiElementHandle handle, bool properties_changed = false);
     bool update_element(UiElementHandle handle, bool force_style_recheck = true);
 
@@ -1914,12 +1932,17 @@ struct UiRmlRuntime {
     std::vector<std::uint32_t> connected_indices;
     std::unordered_map<Rml::Element*, DomEventTarget> event_targets;
     std::vector<ProjectedGradientText> gradient_text;
+    std::unordered_set<Rml::Element*> gradient_text_hosts;
     bool gradient_text_dirty = true;
     bool sheet_has_text_gradient = false;
     bool sheet_has_interaction_text_gradient = false;
     mutable bool inline_has_text_gradient = false;
     bool style_trace_written = false;
-    Rml::ElementList svg_elements;
+    struct ProjectedSvgEntry {
+        Rml::Element* element = nullptr;
+        std::uint32_t index = invalid_handle;
+    };
+    std::vector<ProjectedSvgEntry> svg_elements;
     /** An inline SVG root and which of its axes the markup gave a percentage viewport. */
     struct PercentageSvgViewport {
         Rml::Element* element = nullptr;
@@ -1933,6 +1956,9 @@ struct UiRmlRuntime {
     std::uint64_t projected_revision = ~std::uint64_t{0};
     std::uint64_t projected_text_revision = 0;
     std::uint64_t projected_record_revision = 0;
+    std::uint64_t projected_dom_input_revision = ~std::uint64_t{0};
+    bool has_synced_tree = false;
+    bool has_svg_external_inputs = false;
     std::uint64_t projected_focus_revision = ~std::uint64_t{0};
     UiElementHandle projected_focused{};
     std::uint64_t projected_text_selection_revision = 0;

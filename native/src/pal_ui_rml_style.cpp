@@ -2420,64 +2420,88 @@ bool UiRmlRuntime::refresh_gradient_text() {
     if (!gradient_text_dirty)
         return false;
     gradient_text_dirty = false;
-    if (!sheet_has_text_gradient && !inline_has_text_gradient && gradient_text.empty())
+    if (!sheet_has_text_gradient && !inline_has_text_gradient && gradient_text.empty() &&
+        gradient_text_hosts.empty())
         return false;
+    static const Rml::PropertyId gradient_id =
+        Rml::StyleSheetSpecification::GetPropertyId("bbl-text-gradient");
+    static const Rml::PropertyId gradient_scale_id =
+        Rml::StyleSheetSpecification::GetPropertyId("bbl-text-gradient-scale");
     bool mutated = false;
     gradient_text.clear();
-    Rml::ElementList elements;
-    document->QuerySelectorAll(elements, "*");
-    for (Rml::Element* element : elements) {
-        if (element->GetTagName().starts_with("bbl-gradient-"))
-            continue;
-        const Rml::String palette = element->GetProperty<Rml::String>("bbl-text-gradient");
-        ProjectedGradientText projected;
-        projected.element = element;
-        projected.gradient_text_colors = gradient_text_colors(palette);
-        const bool enabled = projected.gradient_text_colors.size() > 1;
-        for (int index = 0; index < element->GetNumChildren(); ++index) {
-            Rml::Element* child = element->GetChild(index);
-            if (enabled) {
-                if (const auto* text = rmlui_dynamic_cast<Rml::ElementText*>(child)) {
-                    const std::string value = text->GetText();
-                    auto run = document->CreateElement("bbl-gradient-run");
-                    for (const std::string& character : js::string_characters(value)) {
-                        auto glyph = document->CreateElement("bbl-gradient-glyph");
-                        // An isolated whitespace-only inline box otherwise
-                        // collapses to nothing between adjacent glyph boxes.
-                        glyph->AppendChild(
-                            document->CreateTextNode(character == " " ? "\xC2\xA0" : character));
-                        run->AppendChild(std::move(glyph));
+    std::unordered_set<Rml::Element*> next_hosts;
+    const auto visit = [&](const auto& self, Rml::Element* element) -> void {
+        if (!element || element->GetTagName().starts_with("bbl-gradient-"))
+            return;
+        const Rml::Property* prop =
+            gradient_id != Rml::PropertyId::Invalid && element->GetLocalProperty(gradient_id)
+                ? element->GetProperty(gradient_id)
+                : nullptr;
+        const bool had_host = gradient_text_hosts.contains(element);
+        if (prop || had_host) {
+            const Rml::String palette = prop ? prop->Get<Rml::String>() : Rml::String{};
+            ProjectedGradientText projected;
+            projected.element = element;
+            projected.gradient_text_colors = gradient_text_colors(palette);
+            const bool enabled = projected.gradient_text_colors.size() > 1;
+            bool has_run = false;
+            for (int index = 0; index < element->GetNumChildren(); ++index) {
+                Rml::Element* child = element->GetChild(index);
+                if (enabled) {
+                    if (const auto* text = rmlui_dynamic_cast<Rml::ElementText*>(child)) {
+                        const std::string value = text->GetText();
+                        auto run = document->CreateElement("bbl-gradient-run");
+                        for (const std::string& character : js::string_characters(value)) {
+                            auto glyph = document->CreateElement("bbl-gradient-glyph");
+                            // An isolated whitespace-only inline box otherwise
+                            // collapses to nothing between adjacent glyph boxes.
+                            glyph->AppendChild(
+                                document->CreateTextNode(character == " " ? "\xC2\xA0" : character));
+                            run->AppendChild(std::move(glyph));
+                        }
+                        child = run.get();
+                        element->ReplaceChild(std::move(run), element->GetChild(index));
+                        mutated = true;
                     }
-                    child = run.get();
-                    element->ReplaceChild(std::move(run), element->GetChild(index));
-                    mutated = true;
+                }
+                if (child->GetTagName() != "bbl-gradient-run")
+                    continue;
+                has_run = true;
+                for (int glyph_index = 0; glyph_index < child->GetNumChildren(); ++glyph_index) {
+                    Rml::Element* glyph = child->GetChild(glyph_index);
+                    if (enabled)
+                        projected.gradient_text_elements.push_back(glyph);
+                    else {
+                        glyph->RemoveProperty("color");
+                        mutated = true;
+                    }
                 }
             }
-            if (child->GetTagName() != "bbl-gradient-run")
-                continue;
-            for (int glyph_index = 0; glyph_index < child->GetNumChildren(); ++glyph_index) {
-                Rml::Element* glyph = child->GetChild(glyph_index);
-                if (enabled)
-                    projected.gradient_text_elements.push_back(glyph);
-                else {
-                    glyph->RemoveProperty("color");
-                    mutated = true;
-                }
+            if (has_run)
+                next_hosts.insert(element);
+            if (!projected.gradient_text_elements.empty()) {
+                const Rml::Property* scale_prop =
+                    gradient_scale_id != Rml::PropertyId::Invalid &&
+                            element->GetLocalProperty(gradient_scale_id)
+                        ? element->GetProperty(gradient_scale_id)
+                        : nullptr;
+                const Rml::String scale_value =
+                    scale_prop ? scale_prop->Get<Rml::String>() : Rml::String{"100%"};
+                char* end = nullptr;
+                const double scale = std::strtod(scale_value.c_str(), &end);
+                projected.scale = end != scale_value.c_str() && scale > 0.0 ? scale / 100.0 : 1.0;
+                projected.rendered_colors.resize(projected.gradient_text_elements.size(),
+                                                 invalid_handle);
+                projected.rendered_positions.resize(projected.gradient_text_elements.size());
+                projected.rendered_half_extents.resize(projected.gradient_text_elements.size());
+                gradient_text.push_back(std::move(projected));
             }
         }
-        if (!projected.gradient_text_elements.empty()) {
-            const Rml::String scale_value =
-                element->GetProperty<Rml::String>("bbl-text-gradient-scale");
-            char* end = nullptr;
-            const double scale = std::strtod(scale_value.c_str(), &end);
-            projected.scale = end != scale_value.c_str() && scale > 0.0 ? scale / 100.0 : 1.0;
-            projected.rendered_colors.resize(projected.gradient_text_elements.size(),
-                                             invalid_handle);
-            projected.rendered_positions.resize(projected.gradient_text_elements.size());
-            projected.rendered_half_extents.resize(projected.gradient_text_elements.size());
-            gradient_text.push_back(std::move(projected));
-        }
-    }
+        for (int index = 0; index < element->GetNumChildren(); ++index)
+            self(self, element->GetChild(index));
+    };
+    visit(visit, document);
+    gradient_text_hosts = std::move(next_hosts);
     return mutated;
 }
 

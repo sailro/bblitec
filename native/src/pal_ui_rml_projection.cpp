@@ -336,7 +336,7 @@ void UiRmlRuntime::clear_markup_descendants(UiElementHandle owner) {
     for (const UiElementHandle child : ui_element(engine, owner).markup_children) {
         clear_markup_descendants(child);
         if (child.value < projected_elements.size()) {
-            handle_at(projected_elements, child) = {};
+            reset_projected_slot(child.value);
         }
     }
 }
@@ -361,9 +361,8 @@ void UiRmlRuntime::bind_markup_descendant(UiElementHandle owner, Rml::Element& o
             continue;
         if (raw->GetTagName() != record.tag)
             break;
-        ProjectedUiElement& projected = handle_at(projected_elements, child);
-        projected = {};
-        projected.element = raw;
+        reset_projected_slot(child.value);
+        set_projected_element(child.value, raw, record.tag);
         return;
     }
     throw std::runtime_error("RmlUi could not bind lowered static markup node " +
@@ -405,11 +404,13 @@ void UiRmlRuntime::append_element(Rml::Element& parent, UiElementHandle handle) 
     if (ui_svg_shape(record))
         throw std::runtime_error("An SVG shape can render only inside a retained SVG root.");
     if (record.tag == "#text") {
+        reset_projected_slot(handle.value);
         ProjectedUiElement& projected = handle_at(projected_elements, handle);
-        projected = {};
         projected.text_wrapped = text_node_wrapped(record);
-        projected.element =
-            parent.AppendChild(create_text_content(record.text, projected.text_wrapped));
+        set_projected_element(
+            handle.value,
+            parent.AppendChild(create_text_content(record.text, projected.text_wrapped)),
+            record.tag);
         projected.text = record.text;
         projected.parent = record.parent;
         return;
@@ -433,9 +434,9 @@ void UiRmlRuntime::append_element(Rml::Element& parent, UiElementHandle handle) 
             throw std::logic_error("The canvas instancer returned an incompatible element.");
         canvas->bind(*this, handle);
     }
+    reset_projected_slot(handle.value);
     ProjectedUiElement& projected = handle_at(projected_elements, handle);
-    projected = {};
-    projected.element = raw;
+    set_projected_element(handle.value, raw, record.tag);
     for (const auto& [name, source_value] : record.attributes) {
         const auto projected_name = projected_attribute_name(record, name);
         if (name == "style" || !projected_name)
@@ -532,7 +533,7 @@ void UiRmlRuntime::project_select_selection(Rml::Element& raw, UiElementHandle h
 }
 
 bool UiRmlRuntime::mark_reachable(UiElementHandle handle, std::vector<std::uint8_t>& reachable,
-                                  bool sparse, bool ancestor_changed) {
+                                  bool sparse, bool ancestor_changed, bool dom_input_unchanged) {
     if (handle.value >= reachable.size() || handle_at(reachable, handle))
         return true;
     handle_at(reachable, handle) = 1;
@@ -542,14 +543,19 @@ bool UiRmlRuntime::mark_reachable(UiElementHandle handle, std::vector<std::uint8
     // Pointer listeners can change independently of the records in a Window snapshot.
     const bool changed = !sparse || record.record_revision > projected_record_revision ||
                          projected.parent != record.parent;
+    const bool pointer_changed =
+        (!sparse || changed || !dom_input_unchanged) &&
+        projected.had_pointer_listeners != has_pointer_listeners(handle, record);
     bool dirty =
         changed || (!projected.element && !ui_svg_shape(record)) ||
         (projected.svg_drawing && (ancestor_changed || projected.svg_drawing->external_inputs)) ||
-        projected.had_pointer_listeners != has_pointer_listeners(handle, record);
+        pointer_changed;
     for (const UiElementHandle child : record.markup_children)
-        dirty |= mark_reachable(child, reachable, sparse, ancestor_changed || changed);
+        dirty |= mark_reachable(child, reachable, sparse, ancestor_changed || changed,
+                                dom_input_unchanged);
     for (const UiElementHandle child : record.children)
-        dirty |= mark_reachable(child, reachable, sparse, ancestor_changed || changed);
+        dirty |= mark_reachable(child, reachable, sparse, ancestor_changed || changed,
+                                dom_input_unchanged);
     projected.branch_changed = dirty;
     return dirty;
 }
@@ -588,7 +594,7 @@ void UiRmlRuntime::clear_projected_subtree(UiElementHandle handle) {
     for (const UiElementHandle child : handle_at(engine.ui_elements, handle).children) {
         clear_projected_subtree(child);
     }
-    handle_at(projected_elements, handle) = {};
+    reset_projected_slot(handle.value);
 }
 
 void UiRmlRuntime::sync_child_order(Rml::Element& parent,
@@ -1284,6 +1290,8 @@ void UiRmlRuntime::sync_svg_element(UiElementHandle handle, Rml::Element& raw,
     // reuse their markup: the resource can change independently of the DOM.
     if (!has_image)
         next.rules.assign(matched_inputs.begin(), matched_inputs.end());
+    if (next.external_inputs)
+        has_svg_external_inputs = true;
     drawing.svg_drawing = std::make_unique<UiSvgDrawing>(std::move(next));
 }
 
@@ -1291,6 +1299,7 @@ void UiRmlRuntime::record_projected_revisions() {
     projected_revision = engine.ui_revision;
     projected_text_revision = engine.ui_text_revision;
     projected_record_revision = engine.ui_record_revision;
+    projected_dom_input_revision = engine.dom_input ? engine.dom_input->revision : 0u;
 }
 
 bool UiRmlRuntime::sync_text_updates() {
@@ -1379,12 +1388,14 @@ bool UiRmlRuntime::sync_inline_updates() {
     }
     const bool sparse =
         engine.ui_only_records_changed_since(projected_revision, projected_record_revision);
+    const bool dom_input_unchanged =
+        (engine.dom_input ? engine.dom_input->revision : 0u) == projected_dom_input_revision;
     std::vector<std::uint32_t> dirty_indices;
     for (std::uint32_t index = 0; index < engine.ui_elements.size(); ++index) {
         const auto& record = engine.ui_elements[index];
         const auto& projected = projected_elements[index];
         if (sparse && record.record_revision <= projected_record_revision) {
-            if (projected.element &&
+            if (!dom_input_unchanged && projected.element &&
                 projected.had_pointer_listeners !=
                     has_pointer_listeners(UiElementHandle{index, record.generation}, record))
                 return fail("pointer-listeners", &record);
@@ -1524,109 +1535,7 @@ bool UiRmlRuntime::sync_inline_updates() {
     return true;
 }
 
-void UiRmlRuntime::sync_tree() {
-    ensure_projection_size();
-    if (engine.ui_document_roots.active()) {
-        const auto& roots = engine.ui_document_roots;
-        projected_elements.at(roots.html.value).element = document;
-        projected_elements.at(roots.head.value).element = document_head;
-        projected_elements.at(roots.body.value).element = document_body;
-    }
-    // Compute branch dirtiness in the reach walk. A stylesheet pass, initial projection,
-    // or untracked mutation still visits every node.
-    const bool sparse =
-        !private_style_rules_dirty && engine.ui_revision != projected_revision &&
-        engine.ui_only_records_changed_since(projected_revision, projected_record_revision);
-    auto& reachable = reachable_scratch;
-    reachable.assign(engine.ui_elements.size(), 0);
-    for (const UiElementHandle handle : engine.ui_root_children) {
-        if (handle.value < engine.ui_elements.size() &&
-            handle_at(engine.ui_elements, handle).attached_to_root) {
-            mark_reachable(handle, reachable, sparse);
-        }
-    }
-    // The picker never outlives the projected control which owns its value.
-    if (color_popup && !color_popup->closed()) {
-        const auto owner = std::find_if(
-            projected_elements.begin(), projected_elements.end(),
-            [&](const auto& projected) { return projected.element == color_popup->input(); });
-        if (owner == projected_elements.end() ||
-            !reachable[static_cast<std::size_t>(owner - projected_elements.begin())])
-            color_popup->close();
-    }
-
-    // Detach moved nodes before pruning their former ancestors. The
-    // retained handles keep the same Rml elements, listeners and state.
-    for (const auto index : connected_indices) {
-        const auto& projected = projected_elements[index];
-        const auto& record = engine.ui_elements[index];
-        if (!projected.element || !reachable[index] || projected.parent == record.parent ||
-            record.markup_owner.value != invalid_handle)
-            continue;
-        auto* parent = projected.element->GetParentNode();
-        // Materializing document roots gives previously top-level children a
-        // retained parent without moving them in the Rml tree.
-        if (parent && record.parent.value != invalid_handle &&
-            parent == handle_at(projected_elements, record.parent).element)
-            continue;
-        if (parent)
-            pending_reparents.emplace(index, parent->RemoveChild(projected.element));
-    }
-
-    const bool full_style_recheck = private_style_rules_dirty;
-    sync_updated_count = 0;
-    sync_resolved_count = 0;
-    tree_structure_or_selector_changed = false;
-    svg_structure_changed = false;
-    dirty_selector_handles.clear();
-    for (const auto index : connected_indices) {
-        if (reachable[index])
-            continue;
-        // A detached node can remain script-visible. Clear its last measurements
-        // once, including SVG children that have no Rml element of their own.
-        auto& record = engine.ui_elements[index];
-        record.client_rect = {};
-        record.content_box = {};
-        record.computed_style = {};
-        record.pointer_states = 0;
-        if (!projected_elements[index].element)
-            continue;
-        if (record.svg_namespace)
-            svg_structure_changed = true;
-        const UiElementHandle parent = record.parent;
-        if (parent.value != invalid_handle && parent.value < reachable.size() &&
-            !handle_at(reachable, parent)) {
-            continue;
-        }
-        Rml::Element* raw = projected_elements[index].element;
-        Rml::Element* raw_parent = raw->GetParentNode();
-        if (raw_parent) {
-            Rml::ElementPtr removed = raw_parent->RemoveChild(raw);
-        }
-        tree_structure_or_selector_changed = true;
-        if (parent.value != invalid_handle && parent.value < engine.ui_elements.size())
-            dirty_selector_handles.push_back(parent);
-        clear_projected_subtree(UiElementHandle{index, record.generation});
-    }
-
-    for (const UiElementHandle handle : engine.ui_root_children) {
-        if (handle.value >= engine.ui_elements.size())
-            continue;
-        const std::uint32_t index = handle.value;
-        if (!engine.ui_elements[index].attached_to_root)
-            continue;
-        if (engine.ui_elements[index].tag == "style")
-            continue;
-        if (handle == engine.ui_document_roots.html)
-            update_element(handle, full_style_recheck);
-        else
-            sync_element(*document_body, handle, full_style_recheck);
-    }
-    if (!pending_reparents.empty())
-        throw std::runtime_error("A moved UI element has no projected parent.");
-    sync_projected_root_order();
-    // Materialization, source attributes and reparenting finish before compound
-    // private declarations inspect the same completed tree as RmlUi.
+void UiRmlRuntime::run_pass2_private_style_recheck() {
     if (tree_structure_or_selector_changed && !dirty_selector_handles.empty()) {
         std::vector<std::uint8_t> recheck_roots(projected_elements.size(), 0);
         std::vector<UiElementHandle> pass2_roots;
@@ -1714,17 +1623,242 @@ void UiRmlRuntime::sync_tree() {
     } else {
         last_sync_dirty_roots = dirty_selector_handles;
     }
+}
+
+void UiRmlRuntime::sync_tree() {
+    ensure_projection_size();
+    if (engine.ui_document_roots.active()) {
+        const auto& roots = engine.ui_document_roots;
+        set_projected_element(roots.html.value, document, "html");
+        set_projected_element(roots.head.value, document_head, "head");
+        set_projected_element(roots.body.value, document_body, "body");
+    }
+    // Compute branch dirtiness in the reach walk. A stylesheet pass, initial projection,
+    // or untracked mutation still visits every node.
+    const bool sparse =
+        !private_style_rules_dirty && engine.ui_revision != projected_revision &&
+        engine.ui_only_records_changed_since(projected_revision, projected_record_revision);
+    const bool dom_input_unchanged =
+        (engine.dom_input ? engine.dom_input->revision : 0u) == projected_dom_input_revision;
+
+    // Sparse non-structural fast path: when only attributes, classes, styles, SVG shapes,
+    // or listeners changed on existing reachable nodes, skip full-tree reachability,
+    // reparent, prune, and connected-list scans.
+    if (sparse && has_synced_tree && !has_svg_external_inputs &&
+        projected_elements.size() == engine.ui_elements.size() &&
+        reachable_scratch.size() == engine.ui_elements.size() &&
+        projected_root_children == engine.ui_root_children) {
+        std::vector<std::uint32_t> dirty_indices;
+        bool structural = false;
+        for (std::uint32_t index = 0; index < engine.ui_elements.size(); ++index) {
+            const auto& record = engine.ui_elements[index];
+            const auto& projected = projected_elements[index];
+            const bool rev_dirty = record.record_revision > projected_record_revision;
+            if (!rev_dirty) {
+                if (!dom_input_unchanged && projected.element &&
+                    projected.had_pointer_listeners !=
+                        has_pointer_listeners(UiElementHandle{index, record.generation}, record)) {
+                    dirty_indices.push_back(index);
+                }
+                continue;
+            }
+            if (record.retired) {
+                if (projected.element || reachable_scratch[index]) {
+                    structural = true;
+                    break;
+                }
+                continue;
+            }
+            if (!projected.element) {
+                if (record.attached_to_root && record.tag != "style") {
+                    structural = true;
+                    break;
+                }
+                if (ui_svg_shape(record) && reachable_scratch[index]) {
+                    if (projected.parent != record.parent ||
+                        projected.child_order != record.children) {
+                        structural = true;
+                        break;
+                    }
+                    dirty_indices.push_back(index);
+                } else if (reachable_scratch[index]) {
+                    structural = true;
+                    break;
+                }
+                continue;
+            }
+            if (record.tag == "style" || projected.parent != record.parent ||
+                projected.child_order != record.children || projected.inner_rml != record.inner_rml ||
+                projected.markup_content_overridden != record.markup_content_overridden) {
+                structural = true;
+                break;
+            }
+            if (reachable_scratch[index])
+                dirty_indices.push_back(index);
+        }
+        if (!structural) {
+            sync_updated_count = 0;
+            sync_resolved_count = 0;
+            tree_structure_or_selector_changed = false;
+            svg_structure_changed = false;
+            dirty_selector_handles.clear();
+            std::vector<std::uint32_t> dirty_svg_roots;
+            bool computed_style_list_dirty = false;
+            for (const std::uint32_t index : dirty_indices) {
+                const auto& record = engine.ui_elements[index];
+                const UiElementHandle handle{index, record.generation};
+                if (record.computed_style_requested &&
+                    std::find(connected_computed_style_indices.begin(),
+                              connected_computed_style_indices.end(),
+                              index) == connected_computed_style_indices.end()) {
+                    computed_style_list_dirty = true;
+                }
+                if (ui_svg_shape(record)) {
+                    if (const auto root = svg_root_of(handle);
+                        root && projected_elements[root->value].element) {
+                        if (std::find(dirty_svg_roots.begin(), dirty_svg_roots.end(),
+                                      root->value) == dirty_svg_roots.end()) {
+                            dirty_svg_roots.push_back(root->value);
+                        }
+                    }
+                    continue;
+                }
+                projected_elements[index].branch_changed = true;
+                update_element(handle, false);
+                projected_elements[index].branch_changed = false;
+            }
+            for (const std::uint32_t root_index : dirty_svg_roots) {
+                if (std::find(dirty_indices.begin(), dirty_indices.end(), root_index) !=
+                    dirty_indices.end())
+                    continue;
+                const auto& root_rec = engine.ui_elements[root_index];
+                sync_svg_element(UiElementHandle{root_index, root_rec.generation},
+                                 *projected_elements[root_index].element, false, true);
+            }
+            run_pass2_private_style_recheck();
+            if (computed_style_list_dirty) {
+                connected_computed_style_indices.clear();
+                for (const std::uint32_t index : connected_indices) {
+                    if (engine.ui_elements[index].computed_style_requested)
+                        connected_computed_style_indices.push_back(index);
+                }
+            }
+            last_sync_was_full = false;
+            record_projected_revisions();
+            return;
+        }
+    }
+
+    auto& reachable = reachable_scratch;
+    reachable.assign(engine.ui_elements.size(), 0);
+    for (const UiElementHandle handle : engine.ui_root_children) {
+        if (handle.value < engine.ui_elements.size() &&
+            handle_at(engine.ui_elements, handle).attached_to_root) {
+            mark_reachable(handle, reachable, sparse, false, dom_input_unchanged);
+        }
+    }
+    // The picker never outlives the projected control which owns its value.
+    if (color_popup && !color_popup->closed()) {
+        const auto owner = std::find_if(
+            projected_elements.begin(), projected_elements.end(),
+            [&](const auto& projected) { return projected.element == color_popup->input(); });
+        if (owner == projected_elements.end() ||
+            !reachable[static_cast<std::size_t>(owner - projected_elements.begin())])
+            color_popup->close();
+    }
+
+    // Detach moved nodes before pruning their former ancestors. The
+    // retained handles keep the same Rml elements, listeners and state.
+    for (const auto index : connected_indices) {
+        const auto& projected = projected_elements[index];
+        const auto& record = engine.ui_elements[index];
+        if (!projected.element || !reachable[index] || projected.parent == record.parent ||
+            record.markup_owner.value != invalid_handle)
+            continue;
+        auto* parent = projected.element->GetParentNode();
+        // Materializing document roots gives previously top-level children a
+        // retained parent without moving them in the Rml tree.
+        if (parent && record.parent.value != invalid_handle &&
+            parent == handle_at(projected_elements, record.parent).element)
+            continue;
+        if (parent)
+            pending_reparents.emplace(index, parent->RemoveChild(projected.element));
+    }
+
+    const bool full_style_recheck = private_style_rules_dirty;
+    sync_updated_count = 0;
+    sync_resolved_count = 0;
+    tree_structure_or_selector_changed = false;
+    svg_structure_changed = false;
+    bool pruned_any = false;
+    dirty_selector_handles.clear();
+    for (const auto index : connected_indices) {
+        if (reachable[index])
+            continue;
+        // A detached node can remain script-visible. Clear its last measurements
+        // once, including SVG children that have no Rml element of their own.
+        auto& record = engine.ui_elements[index];
+        record.client_rect = {};
+        record.content_box = {};
+        record.computed_style = {};
+        record.pointer_states = 0;
+        if (!projected_elements[index].element)
+            continue;
+        pruned_any = true;
+        if (record.svg_namespace)
+            svg_structure_changed = true;
+        const UiElementHandle parent = record.parent;
+        if (parent.value != invalid_handle && parent.value < reachable.size() &&
+            !handle_at(reachable, parent)) {
+            continue;
+        }
+        Rml::Element* raw = projected_elements[index].element;
+        Rml::Element* raw_parent = raw->GetParentNode();
+        if (raw_parent) {
+            Rml::ElementPtr removed = raw_parent->RemoveChild(raw);
+        }
+        tree_structure_or_selector_changed = true;
+        if (parent.value != invalid_handle && parent.value < engine.ui_elements.size())
+            dirty_selector_handles.push_back(parent);
+        clear_projected_subtree(UiElementHandle{index, record.generation});
+    }
+    if (pruned_any) {
+        for (const auto index : connected_indices) {
+            if (!reachable[index] && projected_elements[index].element)
+                reset_projected_slot(index);
+        }
+    }
+
+    for (const UiElementHandle handle : engine.ui_root_children) {
+        if (handle.value >= engine.ui_elements.size())
+            continue;
+        const std::uint32_t index = handle.value;
+        if (!engine.ui_elements[index].attached_to_root)
+            continue;
+        if (engine.ui_elements[index].tag == "style")
+            continue;
+        if (handle == engine.ui_document_roots.html)
+            update_element(handle, full_style_recheck);
+        else
+            sync_element(*document_body, handle, full_style_recheck);
+    }
+    if (!pending_reparents.empty())
+        throw std::runtime_error("A moved UI element has no projected parent.");
+    sync_projected_root_order();
+    // Materialization, source attributes and reparenting finish before compound
+    // private declarations inspect the same completed tree as RmlUi.
+    run_pass2_private_style_recheck();
     last_sync_was_full = full_style_recheck;
     private_style_rules_dirty = false;
     if (full_style_recheck || svg_structure_changed)
         refresh_svg_elements();
     // Detaching a subtree from the DOM need not destroy its RmlUi elements.
     // Reclaim listeners only after the dispatcher has released them.
-    std::erase_if(listeners, [](const auto& listener) { return listener->unused(); });
+    if (pruned_any)
+        std::erase_if(listeners, [](const auto& listener) { return listener->unused(); });
     connected_indices.clear();
     connected_canvas_indices.clear();
     connected_computed_style_indices.clear();
-    event_targets.clear();
     for (std::uint32_t index = 0; index < reachable.size(); ++index) {
         if (!reachable[index])
             continue;
@@ -1734,10 +1868,8 @@ void UiRmlRuntime::sync_tree() {
             connected_canvas_indices.push_back(index);
         if (rec.computed_style_requested)
             connected_computed_style_indices.push_back(index);
-        // Neither a text node nor its anonymous flex/grid box is a hit-test element.
-        if (auto* element = projected_elements[index].element; element && rec.tag != "#text")
-            event_targets.emplace(element, DomEventTarget::node(index));
     }
+    has_synced_tree = true;
     projected_root_children = engine.ui_root_children;
     record_projected_revisions();
 }
@@ -2068,10 +2200,21 @@ void UiRmlRuntime::svg_client_rect(UiElementHandle handle, UiElementRecord& reco
 }
 
 void UiRmlRuntime::refresh_svg_elements() {
+    Rml::ElementList raw_svgs;
+    document->GetElementsByTagName(raw_svgs, "svg");
     svg_elements.clear();
-    document->GetElementsByTagName(svg_elements, "svg");
+    svg_elements.reserve(raw_svgs.size());
     percentage_viewport_svg_elements.clear();
-    for (Rml::Element* element : svg_elements) {
+    has_svg_external_inputs = false;
+    for (Rml::Element* element : raw_svgs) {
+        const auto found = event_targets.find(element);
+        const std::uint32_t index = found == event_targets.end() ? invalid_handle : found->second.element;
+        svg_elements.push_back({element, index});
+        if (index != invalid_handle && index < projected_elements.size() &&
+            projected_elements[index].svg_drawing &&
+            projected_elements[index].svg_drawing->external_inputs) {
+            has_svg_external_inputs = true;
+        }
         const bool width = element->HasAttribute("data-bbl-viewport-width");
         const bool height = element->HasAttribute("data-bbl-viewport-height");
         if (width || height)
@@ -2093,19 +2236,20 @@ bool UiRmlRuntime::sync_svg_computed_styles() {
     check_percentage_svg_viewports();
     bool changed = false;
     // A shape edit or focus rule can change the paint without changing the root list.
-    for (Rml::Element* element : svg_elements) {
+    for (const ProjectedSvgEntry& entry : svg_elements) {
+        Rml::Element* element = entry.element;
         // Initial projection precedes attachment. After layout, inherited
         // typography can change glyph cells, and color can change mixed paints
         // and drop shadows even when the plugin's XML stays the same.
-        const auto found = event_targets.find(element);
-        const auto* projected =
-            found == event_targets.end() ? nullptr : &projected_elements.at(found->second.element);
+        const auto* projected = entry.index < projected_elements.size()
+                                    ? &projected_elements[entry.index]
+                                    : nullptr;
         const auto* drawing = projected ? projected->svg_drawing.get() : nullptr;
         if (drawing &&
             (drawing->inputs.color != element->GetComputedValues().color() ||
              drawing->inputs.parent_ignores_pointer != svg_parent_ignores_pointer(*element) ||
              (drawing->inputs.text && *drawing->inputs.text != svg_text_style(*element)))) {
-            sync_svg_element(ui_element_handle_at(engine, found->second.element), *element, false);
+            sync_svg_element(ui_element_handle_at(engine, entry.index), *element, false);
             drawing = projected->svg_drawing.get();
             changed = true;
         }
