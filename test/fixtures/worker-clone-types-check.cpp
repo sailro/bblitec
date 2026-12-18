@@ -1,4 +1,5 @@
 #include <bblite/js_structured_clone.hpp>
+#include <bblite/pal_clone_storage.hpp>
 
 #include <cmath>
 #include <iostream>
@@ -86,13 +87,42 @@ struct ArrayAndBuffer {
 /** The first whole-buffer typed array receives owned elements the buffer then aliases. */
 void whole_buffer_array_owns_elements() {
     const js::F64Array doubles{0.5, -0.0};
-    pal::CloneReader reader(
-        js::serialize_message(ArrayAndBuffer{doubles, js::ArrayBuffer(doubles)}));
+    auto message = js::serialize_message(ArrayAndBuffer{doubles, js::ArrayBuffer(doubles)});
+    const auto stored = pal::serialize_for_storage(message);
+    pal::CloneReader reader(std::move(message));
+    const auto view = reader.get<pal::CloneView>(reader.property(reader.root(), "doubles"));
+    const auto* snapshot = reader.get<pal::CloneBuffer>(view.buffer).bytes().data();
     const auto copy = js::clone_read<ArrayAndBuffer>(reader, reader.root());
+    require(std::as_bytes(std::span(copy.doubles.data(), copy.doubles.size())).data() == snapshot,
+            "Receiving a whole typed snapshot copied its elements again");
+    require(copy.doubles.data() != doubles.data(), "The snapshot retained sender memory");
+    pal::CloneReader restored(pal::deserialize_from_storage(stored));
+    const auto disk = js::clone_read<ArrayAndBuffer>(restored, restored.root());
+    require(disk.doubles.buffer() == disk.buffer && disk.doubles.load(0) == 0.5 &&
+                std::signbit(disk.doubles.load(1)),
+            "Stored typed snapshot lost bytes or aliases");
     require(copy.doubles.data()[0] == 0.5 && std::signbit(copy.doubles.data()[1]),
             "Owned Float64Array elements were not received");
     require(!(copy.doubles == doubles), "Received typed array kept the sender identity");
     require(copy.doubles.buffer() == copy.buffer, "An owned typed array and its buffer split");
+}
+
+/** The receiver can decode the raw buffer before the array that supplied the snapshot. */
+void buffer_first() {
+    js::F32Array source{1.5F, -0.0F};
+    auto message = js::serialize_message(source);
+    source.store(0, 7.0F);
+    std::jthread worker([message = std::move(message)]() mutable {
+        pal::CloneReader reader(std::move(message));
+        const auto view = reader.get<pal::CloneView>(reader.root());
+        const auto buffer = js::clone_read<js::ArrayBuffer>(reader, view.buffer);
+        auto copy = js::clone_read<js::F32Array>(reader, reader.root());
+        require(copy.buffer() == buffer && copy.load(0) == 1.5F && std::signbit(copy.load(1)),
+                "Buffer-first decode lost the posted snapshot");
+        copy.store(0, 0.0F);
+    });
+    worker.join();
+    require(source.load(0) == 7.0F, "The receiver wrote the sender's elements");
 }
 
 /** Empty buffers transfer once. The same rule holds through every owner and view. */
@@ -242,6 +272,7 @@ int main() {
     try {
         views_share_one_buffer();
         whole_buffer_array_owns_elements();
+        buffer_first();
         detached_buffers();
         borrowed_buffers();
         views_refuse_malformed_messages();

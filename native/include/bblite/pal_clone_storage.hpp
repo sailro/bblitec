@@ -163,9 +163,10 @@ private:
                         out.u32(id);
                     }
                 } else if constexpr (std::is_same_v<Node, CloneBuffer>) {
+                    const auto bytes = value.bytes();
                     out.tag(CloneStorageTag::buffer);
-                    out.size(value.bytes.size());
-                    out.bytes(value.bytes.data(), value.bytes.size());
+                    out.size(bytes.size());
+                    out.bytes(bytes.data(), bytes.size());
                 } else if constexpr (std::is_same_v<Node, CloneTransfer>) {
                     throw DataCloneError("A transferred value has no stored form.");
                 } else if constexpr (std::is_same_v<Node, CloneMap>) {
