@@ -51,6 +51,8 @@
 
 namespace bbl::pal {
 const std::vector<std::uint32_t>& ui_rml_connected_indices(const UiRmlRuntime& runtime);
+const std::vector<std::uint32_t>& ui_rml_metric_indices(const UiRmlRuntime& runtime);
+void set_ui_rml_metric_target(UiRmlRuntime& runtime, UiElementHandle target);
 bool ui_rml_last_metrics_changed(const UiRmlRuntime& runtime);
 bool ui_rml_last_mutated(const UiRmlRuntime& runtime);
 double ui_rml_next_update_delay(const UiRmlRuntime& runtime);
@@ -178,6 +180,7 @@ struct MessageBoxRequest {
     std::string error;
 };
 struct DocumentSnapshot {
+    UiElementHandle metric_target{};
     struct TextUpdate {
         UiElementHandle element;
         std::string text;
@@ -260,13 +263,16 @@ struct LayoutElements {
 
 struct LayoutSnapshot {
     LayoutElements elements;
+    // A targeted snapshot also carries canvases and computed-style subscriptions.
+    UiElementHandle metric_target{};
     std::uint32_t width = 0, height = 0;
     double pixel_ratio = 1;
     ScreenMetrics screen;
     InputCapabilities input;
     bool equals(const LayoutSnapshot& other) const {
         return width == other.width && height == other.height && pixel_ratio == other.pixel_ratio &&
-               screen == other.screen && input == other.input && elements == other.elements;
+               screen == other.screen && input == other.input &&
+               metric_target == other.metric_target && elements == other.elements;
     }
 };
 
@@ -1548,7 +1554,7 @@ void apply_host_layout(WindowDocument& doc, const std::shared_ptr<const LayoutSn
     }
 }
 
-void publish_window_document(DocumentPublication mode) {
+void publish_window_document(DocumentPublication mode, UiElementHandle metric_target = {}) {
     auto& doc = current_document();
     auto& host = *doc.host;
     const bool wait = mode != DocumentPublication::post;
@@ -1605,8 +1611,14 @@ void publish_window_document(DocumentPublication mode) {
     // empty delta waits for its update.
     const bool current = host.next_update && host.time == host.next_update->milliseconds &&
                          !host.next_update->due(*time);
-    if (!snapshot &&
-        (mode == DocumentPublication::query || (mode == DocumentPublication::render && !current))) {
+    // Only a publication carrying edits can narrow readback. A different read
+    // of the same revision completes the layout once, as does a normal frame.
+    const bool incomplete = host.layout && host.layout->metric_target.value != invalid_handle &&
+                            host.layout->metric_target != metric_target;
+    if (snapshot) {
+        snapshot->metric_target = metric_target;
+    } else if (publish && (incomplete || mode == DocumentPublication::query ||
+                           (mode == DocumentPublication::render && !current))) {
         snapshot = std::make_unique<DocumentSnapshot>();
         snapshot->text_updates.emplace();
     }
@@ -1731,14 +1743,16 @@ std::optional<DomEventTarget> window_element_at(double x, double y) {
     return std::exchange(doc.host->hit_target, std::nullopt);
 }
 UiClientRect window_element_size(UiElementHandle element) {
-    update_window_document();
+    sync_ui_packaged_responses();
+    publish_window_document(DocumentPublication::await_display, element);
     const auto& layout = current_document().layout;
     if (!layout || element.value >= layout->elements.size())
         throw std::out_of_range("Window element has no layout box.");
     return handle_at(layout->elements, element).rectangle.scaled(1.0 / layout->pixel_ratio);
 }
 UiContentBox window_element_content_box(UiElementHandle element) {
-    update_window_document();
+    sync_ui_packaged_responses();
+    publish_window_document(DocumentPublication::await_display, element);
     const auto& layout = current_document().layout;
     if (!layout || element.value >= layout->elements.size())
         throw std::out_of_range("Window element has no layout box.");
@@ -2184,6 +2198,7 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                     hit_point = services->hit_point;
                 }
                 const bool had_snapshot = snapshot != nullptr;
+                next_layout.metric_target = snapshot ? snapshot->metric_target : UiElementHandle{};
                 // Under the fixed capture clock CSS animations run at the
                 // application realm's latest published or rendered time.
                 if (updated_time)
@@ -2205,6 +2220,7 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                 supply_ui_rml_media_device(*ui, std::nullopt, next_layout.input);
                 if (input_time)
                     set_ui_rml_time(*ui, input_time);
+                set_ui_rml_metric_target(*ui, next_layout.metric_target);
                 update_ui_rml_runtime(*ui, width, height, true);
                 if (input_time)
                     set_ui_rml_time(*ui, std::nullopt);
@@ -2260,7 +2276,7 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                     layout->elements.size() != display.ui_elements.size();
                 const auto& connected = ui_rml_connected_indices(*ui);
                 if (layout_inputs_changed) {
-                    next_layout.elements.capture(display.ui_elements, &connected);
+                    next_layout.elements.capture(display.ui_elements, &ui_rml_metric_indices(*ui));
                     if (!layout || !layout->equals(next_layout))
                         layout = std::make_shared<LayoutSnapshot>(next_layout);
                 }

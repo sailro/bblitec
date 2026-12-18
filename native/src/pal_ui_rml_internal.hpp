@@ -2017,6 +2017,8 @@ struct UiRmlRuntime {
     UiSelectTopLayer select_top_layer;
     double canvas_render_ms = 0;
     bool canvas_layout_changed = false;
+    UiElementHandle metric_target{};
+    bool metrics_partial = false;
     std::vector<std::uint32_t> tracked_metric_indices;
     std::vector<std::uint8_t> metric_visit_scratch;
     bool last_metrics_changed = true;

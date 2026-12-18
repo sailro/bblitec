@@ -928,6 +928,14 @@ const std::vector<std::uint32_t>& ui_rml_connected_indices(const UiRmlRuntime& r
     return runtime.connected_indices;
 }
 
+void set_ui_rml_metric_target(UiRmlRuntime& runtime, UiElementHandle target) {
+    runtime.metric_target = target;
+}
+
+const std::vector<std::uint32_t>& ui_rml_metric_indices(const UiRmlRuntime& runtime) {
+    return runtime.metrics_partial ? runtime.tracked_metric_indices : runtime.connected_indices;
+}
+
 bool ui_rml_last_metrics_changed(const UiRmlRuntime& runtime) {
     return runtime.last_metrics_changed;
 }

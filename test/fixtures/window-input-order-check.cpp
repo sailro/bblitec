@@ -1034,6 +1034,16 @@ int main() {
                 ui_set_style_property(owner, kept, "height", "19px");
                 ui_append_child(owner, panel, kept);
                 assert(window_element_size(kept).offset_height == 19);
+                // A synchronous measurement need not publish the rest of the tree.
+                // A different clean read can still recover its current geometry.
+                const auto measured = current_document().layout;
+                assert(measured->elements.slots.at(kept.value) != 0);
+                assert(measured->elements.slots.at(panel.value) == 0);
+                assert(measured->elements.slots.at(canvas.value) != 0);
+                assert(window_element_size(kept).offset_height == 19);
+                assert(current_document().layout == measured);
+                assert(window_element_content_box(panel).height == 19);
+                assert(window_element_size(button).offset_width == 80);
                 assert(ui_computed_style(owner, kept, "display") == "block");
                 ui_remove(owner, kept);
                 assert(window_element_size(kept).offset_height == 0);

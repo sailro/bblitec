@@ -509,10 +509,11 @@ static double ui_layout_css_scale(const Engine& engine) {
 }
 
 UiClientRect ui_get_client_rect(Engine& engine, UiElementHandle element) {
-    // An SVG child's box is its drawn geometry's bounds, which the runtime measures.
-    if (engine.ui_measure_element && !pal::ui_svg_shape(ui_element(engine, element)))
-        return engine.ui_measure_element(engine, element);
     UiElementRecord& record = ui_element(engine, element);
+    // Window measurements include SVG children: their drawn bounds are resolved
+    // on the display along with the other client rectangles.
+    if (engine.ui_measure_element)
+        return engine.ui_measure_element(engine, element);
     record.client_rect_requested = true;
     return record.client_rect.scaled(ui_layout_css_scale(engine));
 }

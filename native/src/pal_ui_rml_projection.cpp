@@ -1962,12 +1962,19 @@ void UiRmlRuntime::sync_client_rects(bool all_elements,
         }
         return updated;
     };
-    if (all_elements) {
+    // Flush a pending measurement before the next ordinary update even if no
+    // more edits arrive. Canvas presentation always needs current content boxes.
+    if (all_elements || metrics_partial || metric_target.value != invalid_handle) {
+        metrics_partial = metric_target.value != invalid_handle;
         tracked_metric_indices.clear();
         for (const auto index : connected_indices) {
             const UiElementRecord& record = engine.ui_elements[index];
-            if (!record.retired &&
-                (record.client_rect_requested || record.computed_style_requested))
+            if (record.retired)
+                continue;
+            if (metrics_partial && index != metric_target.value && record.tag != "canvas" &&
+                !record.computed_style_requested)
+                continue;
+            if (metrics_partial || record.client_rect_requested || record.computed_style_requested)
                 tracked_metric_indices.push_back(index);
             update_one(index, true);
         }
