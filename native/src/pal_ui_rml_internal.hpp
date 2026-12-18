@@ -1347,7 +1347,7 @@ public:
 
 template <typename Base> class UiTextHost final : public Base {
 public:
-    using Base::Base;
+    explicit UiTextHost(const Rml::String& tag) : Base(tag) { this->UseDemandUpdates(); }
 
 private:
     void OnPropertyChange(const Rml::PropertyIdSet& changed) override;

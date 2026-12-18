@@ -1,4 +1,4 @@
-Backgrounds, borders, shadows, decorators and compositing effects:
+Backgrounds, borders, shadows, decorators and compositing effects and update invalidation:
 decorator-owned background colour, column rules, border-box background painting and border overlays, local paint offsets and transformed background clipping, elliptical
 percentage border radii, border-style (none, hidden, solid, dashed, double),
 raster border-image slices/longhands, contained image alignment, sized/origin-clipped/axis-repeating
@@ -1011,7 +1011,7 @@ index d0ffcaf6a..aecd5bfde 100644
  	StableMap<BackgroundType, Background> backgrounds;
  };
 diff --git a/Source/Core/ElementEffects.cpp b/Source/Core/ElementEffects.cpp
-index bac382b..7e560c7 100644
+index bac382b..dea6f5a 100644
 --- a/Source/Core/ElementEffects.cpp
 +++ b/Source/Core/ElementEffects.cpp
 @@ -1,13 +1,19 @@
@@ -1318,7 +1318,7 @@ index bac382b..7e560c7 100644
  		if (!filters.empty() || !mask_images.empty())
  		{
  			ApplyClippingRegion(PropertyId::Filter);
-@@ -298,23 +488,88 @@ void ElementEffects::RenderEffects(RenderStage render_stage)
+@@ -298,25 +488,91 @@ void ElementEffects::RenderEffects(RenderStage render_stage)
  				render_manager->PushLayer();
  
  				for (int i = (int)mask_images.size() - 1; i >= 0; i--)
@@ -1412,9 +1412,12 @@ index bac382b..7e560c7 100644
 +
  void ElementEffects::DirtyEffects()
  {
++	element->RequestUpdate();
  	effects_dirty = true;
+ }
+ 
 diff --git a/Source/Core/ElementEffects.h b/Source/Core/ElementEffects.h
-index d46a377..12c07a6 100644
+index d46a377..35720fa 100644
 --- a/Source/Core/ElementEffects.h
 +++ b/Source/Core/ElementEffects.h
 @@ -1,7 +1,10 @@
@@ -1428,7 +1431,15 @@ index d46a377..12c07a6 100644
  
  namespace Rml {
  
-@@ -29,7 +32,23 @@ public:
+@@ -21,6 +24,7 @@ public:
+ 	~ElementEffects();
+ 
+ 	void InstanceEffects();
++	bool NeedsUpdate() const { return effects_dirty; }
+ 
+ 	void RenderEffects(RenderStage render_stage);
+ 
+@@ -29,7 +33,23 @@ public:
  	// Mark the element data of effects as dirty.
  	void DirtyEffectsData();
  
@@ -1452,7 +1463,7 @@ index d46a377..12c07a6 100644
  	// Releases existing element data of effects, and regenerates it.
  	void ReloadEffectsData();
  	// Releases all existing effects and their element data.
-@@ -39,6 +58,15 @@ private:
+@@ -39,6 +59,15 @@ private:
  		SharedPtr<const Decorator> decorator;
  		DecoratorDataHandle decorator_data;
  		BoxArea paint_area;
@@ -1468,7 +1479,7 @@ index d46a377..12c07a6 100644
  	};
  	using DecoratorEntryList = Vector<DecoratorEntry>;
  
-@@ -60,6 +88,14 @@ private:
+@@ -60,6 +89,14 @@ private:
  	bool effects_dirty = false;
  	// If set, element data of all decorators need to be regenerated.
  	bool effects_data_dirty = false;
