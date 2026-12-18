@@ -1657,9 +1657,12 @@ void render_window_document() {
     // Waiting for the periodic document tick would lose its first capture frames.
     else if (host.layout_awaits_render || (host.capture_frame_count && !doc.canvases.empty()))
         publish_window_document(DocumentPublication::await_display);
-    else
+    else {
+        host.wake.notify_all();
         return;
+    }
     host.layout_awaits_render = false;
+    host.wake.notify_all();
 }
 } // namespace
 
@@ -1950,6 +1953,16 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                 std::shared_ptr<OffscreenDevice>(presenter, &presenter->device()),
                 capture_frame_count);
             services->location = location;
+            compositor_clock.set_notifier([services] {
+                {
+                    std::lock_guard lock(services->mutex);
+                }
+                services->wake.notify_all();
+            });
+            struct ClearClockNotifier {
+                WindowFrameClock& clock;
+                ~ClearClockNotifier() { clock.set_notifier({}); }
+            } clear_clock_notifier{compositor_clock};
             Engine display;
             display.options = options;
             dom_input(display).canvas_background = false;
@@ -2169,34 +2182,53 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
             double last_present_ms = 0.0;
             double last_hidden_anim_ms = 0.0;
             bool ui_recorded_valid = false;
+            bool ui_geometry_upload_pending = true;
             int recorded_width = 0, recorded_height = 0;
             bool recorded_canvas_focused = false, recorded_ui_focus_visible = false;
             UiElementHandle recorded_focused_element{};
-            const auto update_layout = [&] {
-                if (!SDL_GetWindowSizeInPixels(window.get(), &width, &height))
-                    throw std::runtime_error(SDL_GetError());
-                if (width <= 0 || height <= 0)
-                    return false;
+            struct TakenDocument {
                 std::unique_ptr<DocumentSnapshot> snapshot;
                 std::uint64_t revision = 0;
                 std::optional<std::pair<double, double>> hit_point;
-                {
-                    std::lock_guard lock(services->mutex);
-                    snapshot = std::move(services->pending);
-                    revision = services->requested;
-                    updated_time = services->time;
-                    if (fixed_clock || services->input_posted == services->input_handled)
-                        input_time.reset();
-                    else if (!input_time || sampled_input != services->input_handled) {
-                        sampled_input = services->input_handled;
-                        input_time = performance_milliseconds();
-                    }
-                    // A timed paint (e.g. the caret) need not change the tree or its metrics.
-                    if (updated_time && services->next_update &&
-                        services->next_update->due(*updated_time))
-                        ui_mutated_since_present = true;
-                    hit_point = services->hit_point;
+                int width = 0, height = 0;
+            };
+            const auto take_document_locked = [&](int w, int h) -> TakenDocument {
+                TakenDocument taken;
+                taken.snapshot = std::move(services->pending);
+                taken.revision = services->requested;
+                taken.width = w;
+                taken.height = h;
+                updated_time = services->time;
+                if (fixed_clock || services->input_posted == services->input_handled)
+                    input_time.reset();
+                else if (!input_time || sampled_input != services->input_handled) {
+                    sampled_input = services->input_handled;
+                    input_time = performance_milliseconds();
                 }
+                // A timed paint (e.g. the caret) need not change the tree or its metrics.
+                if (updated_time && services->next_update &&
+                    services->next_update->due(*updated_time))
+                    ui_mutated_since_present = true;
+                taken.hit_point = services->hit_point;
+                return taken;
+            };
+            const auto update_layout = [&](std::optional<TakenDocument> pre_taken = std::nullopt) {
+                TakenDocument taken;
+                if (pre_taken) {
+                    width = pre_taken->width;
+                    height = pre_taken->height;
+                    taken = std::move(*pre_taken);
+                } else {
+                    if (!SDL_GetWindowSizeInPixels(window.get(), &width, &height))
+                        throw std::runtime_error(SDL_GetError());
+                    if (width <= 0 || height <= 0)
+                        return false;
+                    std::lock_guard lock(services->mutex);
+                    taken = take_document_locked(width, height);
+                }
+                auto& snapshot = taken.snapshot;
+                const std::uint64_t revision = taken.revision;
+                const auto& hit_point = taken.hit_point;
                 const bool had_snapshot = snapshot != nullptr;
                 next_layout.metric_target = snapshot ? snapshot->metric_target : UiElementHandle{};
                 // Under the fixed capture clock CSS animations run at the
@@ -2573,31 +2605,114 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                 if (finished)
                     break;
                 const double input_finished = cpu_profile ? monotonic_milliseconds() : 0;
+                const auto latch_heartbeat = [&] {
+                    if (batched_repaints && compositor_clock.available()) {
+                        if (const auto timestamp = compositor_clock.take_latest())
+                            next_repaint = timestamp;
+                    }
+                };
+                const auto wait_for_compositor_or_request = [&] {
+                    std::unique_lock lock(services->mutex);
+                    services->wake.wait_for(lock, std::chrono::milliseconds(1), [&] {
+                        return finished || compositor_clock.has_latest() ||
+                               display_request_pending() || services->hit_point.has_value() ||
+                               (repaint_batch && repaint_batch->ready());
+                    });
+                };
+                // Release completed image leases before waking their producers, and latch any
+                // pending compositor heartbeat so a finished live frame can tick immediately.
+                const bool presenter_ready = presenter->can_present();
+                latch_heartbeat();
+                const bool interactive_live_canvas =
+                    !fixed_clock && frame_options.frame_budget() == 0 && !latest.empty();
                 bool layout_requested = !layout || polled_any_event || fixed_clock;
-                if (!layout_requested) {
-                    int cur_w = 0, cur_h = 0;
-                    if (!SDL_GetWindowSizeInPixels(window.get(), &cur_w, &cur_h) ||
-                        cur_w != width || cur_h != height)
-                        layout_requested = true;
+                int cur_w = width, cur_h = height;
+                if (!SDL_GetWindowSizeInPixels(window.get(), &cur_w, &cur_h) || cur_w != width ||
+                    cur_h != height)
+                    layout_requested = true;
+                bool overlapped_tick = false;
+                bool pre_frames_taken = false;
+                std::vector<WindowCanvasFrame> frames;
+                bool canvases_ready = false;
+                bool document_ready = false;
+                bool canvas_updated = false;
+                const auto collect_canvas_frames_locked = [&] {
+                    std::size_t presenting = 0;
+                    for (const auto& [index, canvas] : services->canvases) {
+                        if (!canvas->surface->presenting()) {
+                            if (latest.erase(index))
+                                presentation_pending = true;
+                            continue;
+                        }
+                        ++presenting;
+                        if (auto frame = canvas->surface->take_frame()) {
+                            latest.insert_or_assign(index, std::move(*frame));
+                            canvas_updated = true;
+                        }
+                        if (const auto found = latest.find(index);
+                            found != latest.end() && index < layout->elements.size()) {
+                            frames.push_back({UiElementHandle{index}, found->second});
+                            WindowCanvasFrame& entry = frames.back();
+                            // A frozen canvas draws no later frame, so its source readiness
+                            // is read now rather than at the publication it may predate.
+                            if (canvas->surface->frozen()) {
+                                entry.frozen = true;
+                                entry.frame.capture_ready = canvas->surface->capture_ready_now();
+                            }
+                        }
+                    }
+                    canvases_ready = services->completed > 0 && frames.size() == presenting;
+                    document_ready = services->capture_ready->load() &&
+                                     services->completed > services->capture_after_revision &&
+                                     monotonic_milliseconds() >= services->capture_after_ms;
+                };
+                std::optional<TakenDocument> pre_taken;
+                if (batched_repaints && !fixed_clock && interactive_live_canvas &&
+                    frame_options.screenshot_path.empty() && presenter_ready && next_repaint &&
+                    repaint_batch && repaint_batch->ready() && layout && cur_w > 0 && cur_h > 0) {
+                    bool can_overlap = false;
+                    {
+                        std::lock_guard lock(services->mutex);
+                        if (!services->layout_awaits_render && !services->hit_point.has_value()) {
+                            collect_canvas_frames_locked();
+                            const bool doc_pending = services->requested > services->completed ||
+                                                     services->pending != nullptr;
+                            if (doc_pending)
+                                layout_requested = true;
+                            pre_frames_taken = true;
+                            can_overlap =
+                                canvas_updated || !canvases_ready || !ui_recorded_valid ||
+                                recorded_width != cur_w || recorded_height != cur_h ||
+                                ui_mutated_since_present || presentation_pending || doc_pending;
+                            if (can_overlap)
+                                pre_taken = take_document_locked(cur_w, cur_h);
+                        }
+                    }
+                    if (pre_frames_taken)
+                        services->wake.notify_all();
+                    if (can_overlap) {
+                        repaint_batch = services->animation_frames->tick(*next_repaint);
+                        next_repaint.reset();
+                        overlapped_tick = true;
+                    }
                 }
-                if (!layout_requested) {
+                if (!layout_requested && !overlapped_tick) {
                     std::lock_guard lock(services->mutex);
                     if (services->requested > services->completed ||
                         services->hit_point.has_value() || services->pending != nullptr)
                         layout_requested = true;
                 }
                 const double now_ms = monotonic_milliseconds();
-                const bool interactive_live_canvas =
-                    !fixed_clock && frame_options.frame_budget() == 0 && !latest.empty();
                 const double anim_interval_ms = ui_has_visible_anim ? 16.0 : 100.0;
                 const double anim_anchor_ms =
                     ui_has_visible_anim ? last_present_ms : last_hidden_anim_ms;
                 const bool anim_due =
                     std::isfinite(ui_next_update_due_ms) &&
-                    (!repaint_batch || repaint_batch->ready()) && now_ms >= ui_next_update_due_ms &&
+                    (overlapped_tick || !repaint_batch || repaint_batch->ready()) &&
+                    now_ms >= ui_next_update_due_ms &&
                     (!interactive_live_canvas || now_ms - anim_anchor_ms >= anim_interval_ms);
                 if (layout_requested || anim_due) {
-                    if (!update_layout()) {
+                    if (!update_layout(std::move(pre_taken))) {
                         SDL_Delay(1);
                         continue;
                     }
@@ -2609,14 +2724,12 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                     }
                 }
                 const double layout_finished = cpu_profile ? monotonic_milliseconds() : 0;
-                // Release completed image leases before waking their producers.
-                const bool presenter_ready = presenter->can_present();
-                if (batched_repaints) {
+                if (batched_repaints && !overlapped_tick) {
                     if (!compositor_clock.available()) {
                         if (!repaint_batch)
                             next_repaint = EventLoop::Clock::now();
-                    } else if (const auto timestamp = compositor_clock.take_latest()) {
-                        next_repaint = timestamp;
+                    } else {
+                        latch_heartbeat();
                     }
                     if (!repaint_batch && next_repaint) {
                         repaint_batch = services->animation_frames->tick(*next_repaint);
@@ -2636,61 +2749,35 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                                 return finished || repaint_batch->ready() ||
                                        services->requested > services->completed;
                             });
-                        } else if (compositor_clock.available())
-                            compositor_clock.wait_for(std::chrono::milliseconds(1));
-                        else
+                        } else if (compositor_clock.available()) {
+                            wait_for_compositor_or_request();
+                        } else {
                             SDL_Delay(1);
+                        }
                         continue;
                     }
                 }
-                std::vector<WindowCanvasFrame> frames;
-                bool canvases_ready = false;
-                bool document_ready = false;
-                bool canvas_updated = false;
-                {
-                    std::lock_guard lock(services->mutex);
-                    // A frame its realm ended without publishing presents
-                    // after the display's update at its time.
-                    if (batched_repaints && fixed_clock && services->time != updated_time)
-                        continue;
-                    if ((frame_options.max_frames > 0 || !frame_options.screenshot_path.empty()) &&
-                        !services->capture_failure.empty())
-                        throw std::runtime_error("Source canvas initialization failed: " +
-                                                 services->capture_failure);
-                    std::size_t presenting = 0;
-                    for (const auto& [index, canvas] : services->canvases) {
-                        if (!canvas->surface->presenting()) {
-                            if (latest.erase(index))
-                                presentation_pending = true;
+                if (!pre_frames_taken) {
+                    {
+                        std::lock_guard lock(services->mutex);
+                        // A frame its realm ended without publishing presents
+                        // after the display's update at its time.
+                        if (batched_repaints && fixed_clock && services->time != updated_time)
                             continue;
-                        }
-                        ++presenting;
-                        if (auto frame = canvas->surface->take_frame()) {
-                            latest.insert_or_assign(index, std::move(*frame));
-                            canvas_updated = true;
-                        }
-                        if (const auto found = latest.find(index);
-                            found != latest.end() && index < layout->elements.size()) {
-                            frames.push_back({UiElementHandle{index}, found->second});
-                            WindowCanvasFrame& entry = frames.back();
-                            // A frozen canvas draws no later frame, so its
-                            // source readiness is read now rather than at
-                            // the publication it may predate.
-                            if (canvas->surface->frozen()) {
-                                entry.frozen = true;
-                                entry.frame.capture_ready = canvas->surface->capture_ready_now();
-                            }
-                        }
+                        if ((frame_options.max_frames > 0 ||
+                             !frame_options.screenshot_path.empty()) &&
+                            !services->capture_failure.empty())
+                            throw std::runtime_error("Source canvas initialization failed: " +
+                                                     services->capture_failure);
+                        collect_canvas_frames_locked();
                     }
-                    canvases_ready = services->completed > 0 && frames.size() == presenting;
-                    document_ready = services->capture_ready->load() &&
-                                     services->completed > services->capture_after_revision &&
-                                     monotonic_milliseconds() >= services->capture_after_ms;
+                    services->wake.notify_all();
                 }
-                services->wake.notify_all();
                 // A synchronous layout is not a completed paint. In particular a retained
                 // Canvas2D has no GPU frame of its own to carry the readiness marker.
-                const bool hold_ui = services->layout_awaits_render;
+                // An early overlapped tick already verified !layout_awaits_render before releasing
+                // the next batch, so keep that latched decision for this frame.
+                const bool hold_ui = !overlapped_tick && services->layout_awaits_render.load();
                 const bool source_ready =
                     document_ready && !hold_ui &&
                     std::all_of(frames.begin(), frames.end(),
@@ -2726,8 +2813,9 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                 const bool capture = canvases_ready && source_ready &&
                                      !frame_options.screenshot_path.empty() &&
                                      (capture_ready || checkpoint_ready);
-                if (presenter_ready && interactive_live_canvas && !layout_requested && !anim_due &&
-                    canvas_updated && ui_has_visible_anim && std::isfinite(ui_next_update_due_ms) &&
+                if (!overlapped_tick && presenter_ready && interactive_live_canvas &&
+                    !layout_requested && !anim_due && canvas_updated && ui_has_visible_anim &&
+                    std::isfinite(ui_next_update_due_ms) &&
                     monotonic_milliseconds() >= ui_next_update_due_ms) {
                     if (update_layout() && ui_has_visible_anim)
                         ui_mutated_since_present = true;
@@ -2747,7 +2835,6 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                      !frames.empty() && !frozen && !presentation_pending &&
                      (hold_ui || !ui_mutated_since_present));
                 bool did_present = false;
-                bool overlapped_tick = false;
                 double record_ms = 0, present_ms = 0;
                 if (presenter_ready && !skip_redundant_present) {
                     const double record_started = cpu_profile ? monotonic_milliseconds() : 0;
@@ -2798,18 +2885,24 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                     const auto views = window_canvas_views(visible, frames);
                     // Overlap only a real pending heartbeat with submission. An
                     // idle clock or a retry is not another animation frame.
-                    if (interactive_live_canvas && !capture && next_repaint && repaint_batch &&
-                        repaint_batch->ready()) {
+                    if (!overlapped_tick && !next_repaint)
+                        latch_heartbeat();
+                    if (!overlapped_tick && interactive_live_canvas && !capture && next_repaint &&
+                        repaint_batch && repaint_batch->ready()) {
                         repaint_batch = services->animation_frames->tick(*next_repaint);
                         next_repaint.reset();
                         overlapped_tick = true;
                     }
                     const double present_started = cpu_profile ? monotonic_milliseconds() : 0;
-                    did_present =
-                        presenter->present(frames, views ? *views : visible, screenshot_path);
+                    ui_geometry_upload_pending |=
+                        must_record_ui || views.has_value() || canvas_capture.has_value();
+                    did_present = presenter->present_with_ui_change(
+                        frames, views ? *views : visible, screenshot_path,
+                        ui_geometry_upload_pending);
                     presentation_pending =
                         !did_present || !canvases_ready || canvas_capture.has_value();
                     if (did_present) {
+                        ui_geometry_upload_pending = false;
                         if (!hold_ui)
                             ui_mutated_since_present = false;
                         last_present_ms = monotonic_milliseconds();
@@ -2892,8 +2985,8 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                                display_request_pending() || services->hit_point.has_value();
                     });
                 } else if (compositor_clock.available()) {
-                    if (!did_present || !next_repaint)
-                        compositor_clock.wait_for(std::chrono::milliseconds(1));
+                    if (!did_present || (!next_repaint && !overlapped_tick))
+                        wait_for_compositor_or_request();
                 } else {
                     SDL_Delay(1);
                 }

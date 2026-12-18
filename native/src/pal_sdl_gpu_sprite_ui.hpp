@@ -74,8 +74,10 @@ struct SpriteUiSdlResources {
     std::vector<SpriteUiSdlLayer> group_layers;
     UiTargetProfile profile{"sdl_gpu"};
     std::unordered_map<std::uint64_t, UiCachedTexture<SDL_GPUTexture*>> textures;
+    std::unique_ptr<GpuBufferUploadBatch> uploads;
     std::uint32_t vertex_capacity = 0;
     std::uint32_t index_capacity = 0;
+    bool geometry_uploaded = false;
 };
 
 /** The single-sample texture pipeline in the target's format. */
@@ -351,7 +353,7 @@ inline void render_sprite_ui_sdl_gpu_frame(
     SDL_GPUTextureFormat target_format, SpriteUiSdlResources& ui, const UiRenderFrame& frame,
     ExternalTexture external_texture = nullptr, SpriteUiSdlCpuSample* cpu_sample = nullptr,
     std::optional<SDL_GPUSampleCount> layer_samples = std::nullopt,
-    std::optional<SDL_FColor> destination_clear = std::nullopt) {
+    std::optional<SDL_FColor> destination_clear = std::nullopt, bool geometry_dirty = true) {
     const double started = cpu_sample ? monotonic_milliseconds() : 0;
     const auto released = prune_ui_texture_cache(
         ui.textures, [device](SDL_GPUTexture* texture) { SDL_ReleaseGPUTexture(device, texture); });
@@ -383,11 +385,13 @@ inline void render_sprite_ui_sdl_gpu_frame(
         static_cast<std::uint32_t>(frame.vertices.size() * sizeof(UiRenderVertex));
     const std::uint32_t index_bytes =
         static_cast<std::uint32_t>(frame.indices.size() * sizeof(std::uint32_t));
+    const bool recreate_vertices = !ui.vertices || ui.vertex_capacity < vertex_bytes;
+    const bool recreate_indices = !ui.indices || ui.index_capacity < index_bytes;
     if (cpu_sample) {
         cpu_sample->vertex_bytes = vertex_bytes;
         cpu_sample->index_bytes = index_bytes;
-        cpu_sample->geometry_buffers_created += !ui.vertices || ui.vertex_capacity < vertex_bytes;
-        cpu_sample->geometry_buffers_created += !ui.indices || ui.index_capacity < index_bytes;
+        cpu_sample->geometry_buffers_created += recreate_vertices;
+        cpu_sample->geometry_buffers_created += recreate_indices;
     }
     ensure_sprite_ui_sdl_gpu_buffer(device, ui.vertices, ui.vertex_capacity, vertex_bytes,
                                     SDL_GPU_BUFFERUSAGE_VERTEX);
@@ -395,9 +399,16 @@ inline void render_sprite_ui_sdl_gpu_frame(
                                     SDL_GPU_BUFFERUSAGE_INDEX);
 
     const double resources_finished = cpu_sample ? monotonic_milliseconds() : 0;
-    GpuBufferUploadBatch uploads{device};
-    uploads.update(ui.vertices, frame.vertices.data(), vertex_bytes);
-    uploads.update(ui.indices, frame.indices.data(), index_bytes);
+    if (!ui.uploads)
+        ui.uploads = std::make_unique<GpuBufferUploadBatch>(device);
+    GpuBufferUploadBatch& uploads = *ui.uploads;
+    const bool upload_geometry =
+        geometry_dirty || !ui.geometry_uploaded || recreate_vertices || recreate_indices;
+    if (upload_geometry) {
+        uploads.update(ui.vertices, frame.vertices.data(), vertex_bytes);
+        uploads.update(ui.indices, frame.indices.data(), index_bytes);
+        ui.geometry_uploaded = true;
+    }
     const double geometry_uploaded = cpu_sample ? monotonic_milliseconds() : 0;
     for (const UiRenderTexture& source_texture : frame.textures) {
         if (ui.textures.contains(source_texture.id) || !source_texture.rgba) {
@@ -488,6 +499,13 @@ inline void render_sprite_ui_sdl_gpu_frame(
                     SdlGpuWriteDevice{}.write_vertex_uniform(command, 1, translation.data(),
                                                              sizeof(translation));
                     UiReachedRect reached;
+                    SDL_GPUGraphicsPipeline* bound_pipeline = nullptr;
+                    SDL_GPUTexture* bound_texture = nullptr;
+                    SDL_GPUSampler* bound_sampler = nullptr;
+                    bool has_bound_scissor = false;
+                    SDL_Rect bound_scissor{};
+                    std::uint64_t cached_texture_id = 0;
+                    SDL_GPUTexture* cached_texture = nullptr;
                     for (std::size_t draw_index = run; draw_index < run_end; ++draw_index) {
                         const UiRenderDraw& draw = frame.draws[draw_index];
                         const std::optional<UiScissorRect> scissor =
@@ -498,23 +516,47 @@ inline void render_sprite_ui_sdl_gpu_frame(
                                             scissor->height};
                         if (layered)
                             reached.add(frame, draw, *scissor);
-                        SDL_SetGPUScissor(pass, &clip);
+                        SDL_GPUTexture* texture = nullptr;
                         if (draw.texture_id) {
-                            const auto owned = ui.textures.find(draw.texture_id);
-                            SDL_GPUTexture* texture =
-                                owned == ui.textures.end() ? nullptr : owned->second.resource;
-                            if constexpr (!std::is_same_v<ExternalTexture, std::nullptr_t>) {
-                                if (!texture)
-                                    texture = external_texture(draw.texture_id);
+                            if (draw.texture_id == cached_texture_id) {
+                                texture = cached_texture;
+                            } else {
+                                const auto owned = ui.textures.find(draw.texture_id);
+                                texture = owned == ui.textures.end() ? nullptr
+                                                                     : owned->second.resource;
+                                if constexpr (!std::is_same_v<ExternalTexture, std::nullptr_t>) {
+                                    if (!texture)
+                                        texture = external_texture(draw.texture_id);
+                                }
+                                cached_texture_id = draw.texture_id;
+                                cached_texture = texture;
                             }
                             if (!texture)
                                 continue;
-                            SDL_BindGPUGraphicsPipeline(pass, texture_pipeline);
-                            const SDL_GPUTextureSamplerBinding texture_binding{
-                                texture, draw.nearest_sampling ? ui.nearest_sampler : ui.sampler};
-                            SDL_BindGPUFragmentSamplers(pass, 0, &texture_binding, 1);
-                        } else {
-                            SDL_BindGPUGraphicsPipeline(pass, ui.color_pipeline);
+                        }
+                        if (!has_bound_scissor || clip.x != bound_scissor.x ||
+                            clip.y != bound_scissor.y || clip.w != bound_scissor.w ||
+                            clip.h != bound_scissor.h) {
+                            SDL_SetGPUScissor(pass, &clip);
+                            bound_scissor = clip;
+                            has_bound_scissor = true;
+                        }
+                        SDL_GPUGraphicsPipeline* const next_pipeline =
+                            texture ? texture_pipeline : ui.color_pipeline;
+                        if (bound_pipeline != next_pipeline) {
+                            SDL_BindGPUGraphicsPipeline(pass, next_pipeline);
+                            bound_pipeline = next_pipeline;
+                        }
+                        if (texture) {
+                            SDL_GPUSampler* const sampler =
+                                draw.nearest_sampling ? ui.nearest_sampler : ui.sampler;
+                            if (bound_texture != texture || bound_sampler != sampler) {
+                                const SDL_GPUTextureSamplerBinding texture_binding{texture,
+                                                                                   sampler};
+                                SDL_BindGPUFragmentSamplers(pass, 0, &texture_binding, 1);
+                                bound_texture = texture;
+                                bound_sampler = sampler;
+                            }
                         }
                         count_gpu_draw(SDL_DrawGPUIndexedPrimitives, pass, draw.index_count, 1,
                                        draw.first_index, 0, 0);

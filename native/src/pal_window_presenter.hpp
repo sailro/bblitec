@@ -61,6 +61,11 @@ public:
     virtual bool can_present() = 0;
     virtual bool present(std::span<const WindowCanvasFrame> frames, const UiRenderFrame& ui,
                          const std::string& capture) = 0;
+    virtual bool present_with_ui_change(std::span<const WindowCanvasFrame> frames,
+                                        const UiRenderFrame& ui, const std::string& capture,
+                                        bool /*ui_changed*/) {
+        return present(frames, ui, capture);
+    }
 };
 std::shared_ptr<WindowPresenter> create_window_sdl_gpu_presenter(SDL_Window* window);
 std::shared_ptr<WindowPresenter> create_window_dawn_presenter(SDL_Window* window);

@@ -61,6 +61,10 @@ public:
     }
     bool present(std::span<const WindowCanvasFrame> frames, const UiRenderFrame& ui,
                  const std::string& capture) override {
+        return present_with_ui_change(frames, ui, capture, true);
+    }
+    bool present_with_ui_change(std::span<const WindowCanvasFrame> frames, const UiRenderFrame& ui,
+                                const std::string& capture, bool ui_changed) override {
         const double started = cpu_profile_ ? monotonic_milliseconds() : 0;
         SdlGpuCommand command{SDL_AcquireGPUCommandBuffer(device_.get())};
         if (!command)
@@ -108,7 +112,7 @@ public:
         SpriteUiSdlCpuSample ui_sample;
         render_sprite_ui_sdl_gpu_frame(device_.get(), command, destination, format, ui_, ui,
                                        external_texture, cpu_profile_ ? &ui_sample : nullptr,
-                                       ui_samples_, target.clear_color);
+                                       ui_samples_, target.clear_color, ui_changed);
         const double ui_recorded = cpu_profile_ ? monotonic_milliseconds() : 0;
         UiSdlReadableSurface::present(command, destination, swapchain, width, height);
         const double blit_recorded = cpu_profile_ ? monotonic_milliseconds() : 0;

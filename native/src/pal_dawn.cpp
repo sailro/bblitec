@@ -1807,9 +1807,6 @@ public:
         }
 #endif
 
-        // Queue writes land with the next submit; there is no batch to close.
-        void submit_uploads() {}
-
         void mark_uploaded() {
             run.current_frame().uploaded = run.data_.cpu_profile ? monotonic_milliseconds() : 0.0;
         }

@@ -1887,7 +1887,7 @@ public:
 
 #if BBLITE_TEXTURE_PIXEL_WRITES
         // The frame's pixels-texture regions, staged into its upload batch
-        // and so submitted with it, before the frame's own command buffer.
+        // and recorded into the frame's first command buffer before any pass.
         void upload_pixels_texture_writes() {
             rows.state.shared_material_images.upload_pixels_writes(
                 [&](OwnedSdlTexture& image, std::span<const std::uint8_t> texels,
@@ -1897,8 +1897,6 @@ public:
                 });
         }
 #endif
-
-        void submit_uploads() { rows.uploads.submit(); }
 
         void mark_uploaded() {
             run.current_frame().uploaded = run.data_.cpu_profile ? monotonic_milliseconds() : 0.0;
@@ -2206,6 +2204,9 @@ public:
                 gpu_error("SDL_AcquireGPUCommandBuffer shadow prefix");
         }
 #endif
+        // Record staged frame uploads into the first command buffer of this
+        // frame so every shadow, compute and color pass reads them in one submit.
+        frame_buffer_uploads.record(command);
         current_frame().graph = scene.has_frame_passes();
 #if BBLITE_HAS_UI && !BBLITE_WORKERS
         current_frame().ui_frame = &record_ui_rml_frame(*data_.resources.ui_runtime, width, height);
@@ -2270,7 +2271,7 @@ public:
                     // buffer; publish that rewrite before any caster or colour
                     // draw in this command buffer reads it.
                     sync_shader_storage_buffers(state, engine, frame_buffer_uploads);
-                    frame_buffer_uploads.submit();
+                    frame_buffer_uploads.record(command);
 #endif
                     SdlGpuWriteDevice{}.write_vertex_uniform(command, 0, graph_matrix.data(),
                                                              sizeof(graph_matrix));

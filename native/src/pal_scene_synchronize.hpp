@@ -567,7 +567,7 @@ struct SceneSyncOutcome {
  * `shared_shader_material_count()`, `rebuild_task_draw_lists()`,
  * `mesh_rows()` (the `sync_plan_mesh_rows` writes), `refresh_shader_textures()`, `publish_storage()`,
  * `upload_pixels_texture_writes()` (pixels-texture writes builds only),
- * `submit_uploads()`, `mark_uploaded()`, `settle_pass(outcome)` (the
+ * `mark_uploaded()`, `settle_pass(outcome)` (the
  * frame's own copy of the pass, which the later steps and the encode read),
  * `stream_bone_palettes()`, `mark_capture(topology_updated)`,
  * `update_text(outcome)`,
@@ -661,7 +661,6 @@ SceneSyncOutcome synchronize_scene(SceneSyncState<Mesh>& sync, Backend& backend)
     // Their pixels-texture writes, likewise ahead of every draw that samples one.
     backend.upload_pixels_texture_writes();
 #endif
-    backend.submit_uploads();
     backend.mark_uploaded();
     // Control hooks ran in the source scene callback list.
     CameraRecord* camera = scene_pass_camera(engine, scene);
