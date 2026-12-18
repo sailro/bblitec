@@ -1358,7 +1358,6 @@ export function analyzeNativeAllocations(
 
     const {
         typedCopies,
-        typedCopySources,
         equalityPairs,
         setQueries,
         boxedValueSources,
@@ -3219,19 +3218,6 @@ export function analyzeNativeAllocations(
                 escapeAll(
                     copied,
                     "a typed array copied to or from a dynamic one",
-                );
-        }
-        for (const [target, source] of typedCopySources) {
-            const targetHeld = holds(target);
-            if (
-                targetHeld.length === 0 ||
-                targetHeld.some(
-                    (each) => !isCandidate(each) || escaped.has(find(each)),
-                )
-            )
-                escapeAll(
-                    holds(source),
-                    "a typed array copied into a dynamic one",
                 );
         }
         const isDynamicValueSide = (expr: IrExpression): boolean => {

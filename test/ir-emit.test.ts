@@ -1799,6 +1799,32 @@ sample(box.values, 0);
     return expectNodeOutput(t, "typed-number", cpp, source);
 });
 
+test("typed-array set reads native sources even when the destination escapes", (t) => {
+    const source = `
+function copy(dst: Float32Array, src: Float32Array) { dst.set(src, 1); }
+const out = new Float32Array(7);
+console.log(JSON.stringify(out));
+const input = new Float32Array([0, 1.5, 2]);
+copy(out, input.subarray(1));
+out.set(new Uint16Array([257, 513]), 3);
+const tail: number[] = [7, 8];
+out.set(tail, 5);
+input[1] = 9;
+console.log(out.join(), input[1]);
+`;
+    const { cpp } = compileIrSource(source, {
+        fileName: "typed-set-source.ts",
+    });
+    assert.match(
+        cpp,
+        /bbl::ir::Value& \w+_dst, .*bbl::js::TypedArray<float> \w+_src/,
+    );
+    assert.match(cpp, /bbl::js::typed_array_subarray\(/);
+    assert.match(cpp, /bbl::ir::native_typed_from<std::uint16_t>\(/);
+    assert.match(cpp, /Binding<bbl::js::Array<double>>&? \w+_tail/);
+    return expectNodeOutput(t, "typed-set-source", cpp, source);
+});
+
 test("moves a typed array's run within it, overlapping either way, as Node does", (t) => {
     const source = `
 const colors = new Float32Array([1, 2, 3, 4, 5, 6, 7, 8]);

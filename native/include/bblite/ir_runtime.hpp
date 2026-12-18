@@ -6115,6 +6115,13 @@ template <typename Result> [[nodiscard]] Value nav_raycast_value(const Result& r
         typed_numbers(typed, "join"));
 }
 
+/** A boxed destination can read a native array without owning or boxing its elements. */
+template <typename Source>
+void typed_set(const Value& typed, const Source& source, double offset = 0.0) {
+    std::visit([&](auto& target) { native_typed_set(target, source, offset); },
+               typed_numbers(typed, "set"));
+}
+
 /** `typed.set(source, offset)`: the source's numbers written from `offset`. */
 inline void typed_set(const Value& typed, const Value& source, double offset = 0.0) {
     auto& numbers = typed_numbers(typed, "set");

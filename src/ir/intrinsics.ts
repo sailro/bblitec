@@ -1325,6 +1325,36 @@ export function typedArrayMethod(
         : undefined;
 }
 
+/** TypedArray.set can read a native source independently of the destination's storage. */
+const typedSet: Speller = (call, spelling) => {
+    const args = plainArguments(call, spelling, 1, 2);
+    const source = args[0]!;
+    const offset = args[1] ? spelling.number(args[1]) : "0.0";
+    const lane = typedOf(call.receiver?.held ?? "value");
+    const target =
+        lane === undefined
+            ? receiver(call, spelling, "value")
+            : call.receiver!.cpp;
+    const sourceLane = typedOf(source.held);
+    if (lane !== undefined && lane === sourceLane)
+        return {
+            cpp: jsTypedArraySet(target, source.cpp, offset),
+            held: "void",
+        };
+    const elements = elementsOf(source.held);
+    const input =
+        sourceLane !== undefined ||
+        elements === "number" ||
+        elements === "value"
+            ? source.cpp
+            : spelling.convert(source, "value");
+    const helper = lane === undefined ? "typed_set" : "native_typed_set";
+    return {
+        cpp: `bbl::ir::${helper}(${target}, ${input}, ${offset})`,
+        held: "void",
+    };
+};
+
 /**
  * The methods of a native typed array (storage's typed array), by method
  * (`typedArrayMethod`): its fill (each element stored), a range of it (a
@@ -1367,37 +1397,7 @@ export const NATIVE_TYPED_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
             held: call.receiver!.held,
         }),
     ]),
-    [
-        "set",
-        (call, spelling) => {
-            const source = call.arguments[0]!;
-            const offset = call.arguments[1]
-                ? spelling.convert(call.arguments[1], "number")
-                : "0.0";
-            if (
-                typedOf(source.held) !== undefined &&
-                typedOf(source.held) === typedOf(call.receiver!.held)
-            )
-                return {
-                    cpp: jsTypedArraySet(
-                        call.receiver!.cpp,
-                        source.cpp,
-                        offset,
-                    ),
-                    held: "void",
-                };
-            const sourceCpp =
-                typedOf(source.held) !== undefined ||
-                elementsOf(source.held) === "number" ||
-                elementsOf(source.held) === "value"
-                    ? source.cpp
-                    : spelling.convert(source, "value");
-            return {
-                cpp: `bbl::ir::native_typed_set(${call.receiver!.cpp}, ${sourceCpp}, ${offset})`,
-                held: "void",
-            };
-        },
-    ],
+    ["set", typedSet],
     [
         "map",
         (call, spelling) => ({
@@ -6429,10 +6429,7 @@ function typedArrayRows(): [string, Speller][] {
                 `${name}.prototype.join`,
                 arrayMethod("typed_join", ["string"], 0, "string"),
             ],
-            [
-                `${name}.prototype.set`,
-                arrayMethod("typed_set", ["value", "number"], 1, "void"),
-            ],
+            [`${name}.prototype.set`, typedSet],
             [
                 `${name}.prototype.indexOf`,
                 arrayMethod("typed_index_of", ["value", "number"], 1, "number"),

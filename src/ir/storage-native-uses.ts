@@ -131,7 +131,6 @@ export interface NativeUsesContext {
 
 export interface NativeUsesResult {
     readonly typedCopies: readonly [IrExpression, IrExpression][];
-    readonly typedCopySources: readonly [IrExpression, IrExpression][];
     readonly equalityPairs: readonly [IrExpression, IrExpression][];
     readonly setQueries: readonly [IrExpression, IrExpression][];
     readonly boxedValueSources: readonly IrExpression[];
@@ -185,9 +184,6 @@ export function checkNativeUses(context: NativeUsesContext): NativeUsesResult {
     // The typed arrays copied one into the other (`slice`/`subarray`/`map`):
     // native together, or dynamic together.
     const typedCopies: [IrExpression, IrExpression][] = [];
-    // One-way typed array copy sources (`target.set(source)`): a dynamic
-    // `target` escapes `source`, while a dynamic `source` leaves `target` native.
-    const typedCopySources: [IrExpression, IrExpression][] = [];
     // Equality comparisons (`===`, `!==`, `==`, `!=`): a native allocation
     // compared against a dynamic value escapes so reference equality boxes cleanly.
     const equalityPairs: [IrExpression, IrExpression][] = [];
@@ -678,6 +674,21 @@ export function checkNativeUses(context: NativeUsesContext): NativeUsesResult {
             if (isArraySite(held)) notTuples.add(held);
     };
 
+    // TypedArray.from and .set read the numbers without retaining the source.
+    const useNumericSource = (source: IrExpression): void => {
+        const element = arrayElementType(checker, source.type);
+        const numericArray =
+            element !== undefined &&
+            representationOf(checker, element, bakedVideos).kind === "number";
+        use(
+            source,
+            (native) =>
+                (isTypedSite(native) && native.type !== DATA_VIEW) ||
+                (numericArray && isArraySite(native)),
+        );
+        if (numericArray) breakTuple(source);
+    };
+
     // A struct at a key its type names its fields of.
     const keyed = (key: IrExpression) => (native: Allocation) =>
         isLayout(native) && keyedFields(key, native) !== undefined;
@@ -1122,20 +1133,9 @@ export function checkNativeUses(context: NativeUsesContext): NativeUsesResult {
                                 (argument) => !argument.spread,
                             )
                         ) {
-                            // A typed array's copy of another typed array or dynamic array-like,
-                            // at an offset (`native_typed_set` handles any element type or Value).
                             use(value.callee.receiver, isTypedSite);
-                            use(
-                                value.arguments[0]!.value,
-                                (native) =>
-                                    isTypedSite(native) &&
-                                    native.type !== DATA_VIEW,
-                            );
+                            useNumericSource(value.arguments[0]!.value);
                             use(value.arguments[1]?.value);
-                            typedCopySources.push([
-                                value.callee.receiver!,
-                                value.arguments[0]!.value,
-                            ]);
                         } else if (
                             value.callee.kind === "intrinsic" &&
                             typedMethod(value.callee, "map") &&
@@ -1221,28 +1221,7 @@ export function checkNativeUses(context: NativeUsesContext): NativeUsesResult {
                             value.arguments.length === 1 &&
                             !value.arguments[0]!.spread
                         ) {
-                            // `Float32Array.from(source)` reads a native numeric
-                            // array or typed array directly via `typed_value_from`.
-                            const fromElement = arrayElementType(
-                                checker,
-                                value.arguments[0]!.value.type,
-                            );
-                            const numericArray =
-                                fromElement !== undefined &&
-                                representationOf(
-                                    checker,
-                                    fromElement,
-                                    bakedVideos,
-                                ).kind === "number";
-                            use(
-                                value.arguments[0]!.value,
-                                (native) =>
-                                    (isTypedSite(native) &&
-                                        native.type !== DATA_VIEW) ||
-                                    (numericArray && isArraySite(native)),
-                            );
-                            if (numericArray)
-                                breakTuple(value.arguments[0]!.value);
+                            useNumericSource(value.arguments[0]!.value);
                         } else if (
                             value.callee.kind === "intrinsic" &&
                             mapMethodCall(value) &&
@@ -2107,7 +2086,6 @@ export function checkNativeUses(context: NativeUsesContext): NativeUsesResult {
 
     return {
         typedCopies,
-        typedCopySources,
         equalityPairs,
         setQueries,
         boxedValueSources,
