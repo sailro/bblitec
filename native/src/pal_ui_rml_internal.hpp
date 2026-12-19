@@ -388,27 +388,31 @@ inline void release_browser_file_subtree(Engine& engine, UiElementHandle element
 }
 #endif
 
+/** Invoke `callback(token)` for each ASCII whitespace-delimited token in `text`. */
+template <typename Callback>
+inline void for_each_whitespace_token(std::string_view text, Callback&& callback) {
+    std::size_t pos = 0;
+    while (pos < text.size()) {
+        while (pos < text.size() && std::isspace(static_cast<unsigned char>(text[pos])))
+            ++pos;
+        const std::size_t begin = pos;
+        while (pos < text.size() && !std::isspace(static_cast<unsigned char>(text[pos])))
+            ++pos;
+        if (begin < pos)
+            callback(text.substr(begin, pos - begin));
+    }
+}
+
 inline bool ui_record_has_class(const UiElementRecord& record, std::string_view class_name) {
     const auto attribute = record.attributes.find("class");
     if (attribute == record.attributes.end())
         return false;
-    const std::string_view classes = attribute->second;
-    std::size_t position = 0;
-    while (position < classes.size()) {
-        while (position < classes.size() &&
-               std::isspace(static_cast<unsigned char>(classes[position]))) {
-            ++position;
-        }
-        const std::size_t begin = position;
-        while (position < classes.size() &&
-               !std::isspace(static_cast<unsigned char>(classes[position]))) {
-            ++position;
-        }
-        if (begin < position && classes.substr(begin, position - begin) == class_name) {
-            return true;
-        }
-    }
-    return false;
+    bool matched = false;
+    for_each_whitespace_token(attribute->second, [&](std::string_view token) {
+        if (!matched && token == class_name)
+            matched = true;
+    });
+    return matched;
 }
 
 inline bool ui_activation_disabled(const UiElementRecord& record) {
@@ -2052,6 +2056,15 @@ struct UiRmlRuntime {
     std::unique_ptr<UiScrollListener> scroll_listener;
     /** Elements whose inline animation declarations the last projection changed. */
     std::vector<UiElementHandle> animation_changed_elements;
+    /** Morphed elements whose CSS transitions are suppressed for the current style update. */
+    std::vector<Rml::ObserverPtr<Rml::Element>> transition_suppressed_elements;
+    void clear_morphed_transition_suppressions() {
+        for (const auto& obs : transition_suppressed_elements) {
+            if (Rml::Element* el = obs.get())
+                el->SetSuppressTransitions(false);
+        }
+        transition_suppressed_elements.clear();
+    }
     std::string css_font_family;
     std::unique_ptr<SystemUiFontEngine> system_fonts;
     std::string css_sans_family;
@@ -2143,6 +2156,7 @@ struct UiRmlRuntime {
     struct UiSelectorInvalidationSet {
         std::unordered_set<std::string, TransparentStringHash, std::equal_to<>> classes;
         std::unordered_set<std::string, TransparentStringHash, std::equal_to<>> ids;
+        std::unordered_set<std::string, TransparentStringHash, std::equal_to<>> tags;
         std::unordered_set<std::string, TransparentStringHash, std::equal_to<>> attributes;
         bool match_all = false;
         bool match_checked = false;
@@ -2152,6 +2166,7 @@ struct UiRmlRuntime {
         void clear() {
             classes.clear();
             ids.clear();
+            tags.clear();
             attributes.clear();
             match_all = false;
             match_checked = false;
@@ -2160,7 +2175,7 @@ struct UiRmlRuntime {
         }
         bool empty() const {
             return !match_all && !match_checked && !match_disabled && !match_lang &&
-                   classes.empty() && ids.empty() && attributes.empty();
+                   classes.empty() && ids.empty() && tags.empty() && attributes.empty();
         }
         bool matches_class(std::string_view name) const {
             return match_all || (!classes.empty() && classes.contains(name));
@@ -2177,6 +2192,38 @@ struct UiRmlRuntime {
                 return true;
             return !attributes.empty() && attributes.contains(lower_name);
         }
+        bool matches_record(const UiElementRecord& record) const {
+            if (match_all)
+                return true;
+            if (!tags.empty() &&
+                tags.contains(record.svg_namespace ? record.tag : js::string_lower(record.tag)))
+                return true;
+            if (!ids.empty()) {
+                if (const auto it = record.attributes.find("id");
+                    it != record.attributes.end() && ids.contains(it->second))
+                    return true;
+            }
+            if (!classes.empty()) {
+                if (const auto it = record.attributes.find("class");
+                    it != record.attributes.end()) {
+                    bool matched = false;
+                    for_each_whitespace_token(it->second, [&](std::string_view token) {
+                        if (!matched && classes.contains(token))
+                            matched = true;
+                    });
+                    if (matched)
+                        return true;
+                }
+            }
+            if (!attributes.empty()) {
+                for (const auto& [name, val] : record.attributes) {
+                    static_cast<void>(val);
+                    if (attributes.contains(js::string_lower(name)))
+                        return true;
+                }
+            }
+            return false;
+        }
     };
 
     void mark_structural_dirty(UiElementHandle handle) {
@@ -2186,6 +2233,10 @@ struct UiRmlRuntime {
         dirty_decoration_subtree_handles.push_back(handle);
         dirty_decoration_sibling_handles.push_back(handle);
     }
+
+    void mark_child_order_dirty_from(UiElementHandle parent, std::size_t common_prefix,
+                                     bool old_empty,
+                                     const std::vector<UiElementHandle>& new_order);
 
     void mark_child_order_dirty(UiElementHandle parent,
                                 const std::vector<UiElementHandle>& old_order,
@@ -2231,6 +2282,7 @@ struct UiRmlRuntime {
     UiSelectorInvalidationSet private_sibling_inv;
     UiSelectorInvalidationSet decoration_descendant_inv;
     UiSelectorInvalidationSet decoration_sibling_inv;
+    UiSelectorInvalidationSet tail_sibling_inv;
 
     bool any_intrinsic_dirty = false;
     bool has_intrinsic_min_width = false;
@@ -2281,6 +2333,19 @@ struct UiRmlRuntime {
                 append_unique(self, *dirty_self);
             if (roots.size() + self.size() > 256)
                 promote_full();
+        }
+
+        void replace_handle(UiElementHandle old_h, UiElementHandle new_h) noexcept {
+            if (!active || full)
+                return;
+            for (UiElementHandle& h : roots) {
+                if (h == old_h)
+                    h = new_h;
+            }
+            for (UiElementHandle& h : self) {
+                if (h == old_h)
+                    h = new_h;
+            }
         }
 
         void clear() noexcept {
@@ -2372,9 +2437,11 @@ struct UiRmlRuntime {
     bool default_prevented = false;
     bool projecting = false;
     bool native_focus_pending = false;
-    // Focus only signals a pending chain change, independent of the target.
+    // Focus only signals a pending chain change; click resolves its target dynamically via event_targets.
     UiEventListener focus_listener{
         engine, {}, "focus", default_prevented, projecting, native_focus_pending, event_targets};
+    UiEventListener click_listener{
+        engine, {}, "click", default_prevented, projecting, native_focus_pending, event_targets};
     /** The Tab direction (1, -1) or press RmlUi handles now, which focuses an SVG root's stop. */
     int tab_direction = 0;
     bool pressing = false;

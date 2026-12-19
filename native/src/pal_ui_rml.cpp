@@ -786,6 +786,7 @@ void update_ui_rml_runtime(UiRmlRuntime& runtime, std::uint32_t width, std::uint
         if (runtime.restore_stopped_animation_declarations())
             runtime.context->Update(false);
     }
+    runtime.clear_morphed_transition_suppressions();
     bool root_font_changed = runtime.sync_root_font_math();
     cpu.split(cpu.sample.context, checkpoint);
     // When measuring a single target without active container queries, pending

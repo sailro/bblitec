@@ -1054,14 +1054,29 @@ void apply_document(Engine& engine, DocumentSnapshot snapshot,
             ui_canvas(engine, update.element) = std::move(update.state);
         return;
     }
+    const auto assign_preserving_pointer = [](UiElementRecord& dst, UiElementRecord&& src) {
+        const bool same_live = !dst.retired && !src.retired && dst.generation == src.generation;
+        const std::uint8_t prev_pointer = dst.pointer_states;
+        dst = std::move(src);
+        if (same_live)
+            dst.pointer_states = prev_pointer;
+    };
     if (snapshot.slot_count) {
         // A sparse delivery is one display revision. Source and display clocks differ:
         // several realm edits may be delivered together, after local input or a full snapshot.
         ++engine.ui_record_revision;
         grow_geometric(engine.ui_elements, *snapshot.slot_count);
         for (std::size_t i = 0; i < snapshot.indices.size(); ++i)
-            engine.ui_elements[snapshot.indices[i]] = std::move(snapshot.elements[i]);
+            assign_preserving_pointer(engine.ui_elements[snapshot.indices[i]],
+                                      std::move(snapshot.elements[i]));
     } else {
+        const std::size_t shared = std::min(engine.ui_elements.size(), snapshot.elements.size());
+        for (std::size_t i = 0; i < shared; ++i) {
+            const auto& prev = engine.ui_elements[i];
+            auto& next = snapshot.elements[i];
+            if (!prev.retired && !next.retired && prev.generation == next.generation)
+                next.pointer_states = prev.pointer_states;
+        }
         engine.ui_elements = std::move(snapshot.elements);
     }
     engine.ui_root_children = std::move(snapshot.roots);
@@ -2373,6 +2388,7 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
             LayoutSnapshot next_layout;
             std::shared_ptr<const LayoutSnapshot> layout;
             std::vector<std::uint8_t> next_pointer_states;
+            std::vector<std::uint32_t> active_pointer_indices;
             std::shared_ptr<const std::vector<std::uint8_t>> pointer_states;
             const auto canvas_at = [&](double x, double y) -> UiElementHandle {
                 for (std::size_t index = 0;
@@ -2630,12 +2646,29 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                         layout = std::make_shared<LayoutSnapshot>(next_layout);
                     published_layout = layout;
                 }
-                if (!pointer_states || pointer_states->size() != display.ui_elements.size() ||
-                    ui_rml_last_hover_changed(*ui) || ui_rml_last_sync_pruned(*ui)) {
+                bool active_pointer_stale = false;
+                if (pointer_states && targeted_flush) {
+                    for (const std::uint32_t idx : active_pointer_indices) {
+                        if (idx >= display.ui_elements.size() ||
+                            display.ui_elements[idx].pointer_states != (*pointer_states)[idx]) {
+                            active_pointer_stale = true;
+                            break;
+                        }
+                    }
+                }
+                if (!pointer_states || ui_rml_last_hover_changed(*ui) || active_pointer_stale ||
+                    (!targeted_flush &&
+                     (pointer_states->size() != display.ui_elements.size() ||
+                      ui_rml_last_sync_pruned(*ui)))) {
                     const auto& connected = ui_rml_connected_indices(*ui);
                     next_pointer_states.assign(display.ui_elements.size(), 0);
-                    for (const auto index : connected)
-                        next_pointer_states[index] = display.ui_elements[index].pointer_states;
+                    active_pointer_indices.clear();
+                    for (const auto index : connected) {
+                        const std::uint8_t state = display.ui_elements[index].pointer_states;
+                        next_pointer_states[index] = state;
+                        if (state != 0)
+                            active_pointer_indices.push_back(index);
+                    }
                     if (!pointer_states || *pointer_states != next_pointer_states)
                         pointer_states =
                             std::make_shared<const std::vector<std::uint8_t>>(next_pointer_states);

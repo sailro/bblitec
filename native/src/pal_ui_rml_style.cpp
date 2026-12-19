@@ -1821,7 +1821,81 @@ void UiRmlRuntime::sync_style_sheet(bool viewport_changed) {
     private_sibling_inv.clear();
     decoration_descendant_inv.clear();
     decoration_sibling_inv.clear();
+    tail_sibling_inv.clear();
     {
+        const auto collect_tail_sibling = [&](const UiStyleRule& rule, std::size_t) {
+            if (tail_sibling_inv.match_all || rule.selector != UiStyleSelectorKind::Sequence)
+                return;
+            const auto tests_have_tail = [](const auto& self,
+                                            const std::vector<UiSelectorTest>& tests,
+                                            bool& non_terminal_hit) -> bool {
+                for (const UiSelectorTest& t : tests) {
+                    if (t.kind == UiSelectorTestKind::OnlyChild ||
+                        t.kind == UiSelectorTestKind::NthLastChild)
+                        return true;
+                    if (t.kind == UiSelectorTestKind::Has) {
+                        for (const auto& alt : t.alternatives)
+                            for (const UiSelectorStep& st : alt)
+                                if (self(self, st.tests, non_terminal_hit)) {
+                                    non_terminal_hit = true;
+                                    return true;
+                                }
+                    } else if (t.kind == UiSelectorTestKind::Not ||
+                               t.kind == UiSelectorTestKind::Is ||
+                               t.kind == UiSelectorTestKind::Where) {
+                        for (const auto& alt : t.alternatives) {
+                            for (std::size_t si = 0; si < alt.size(); ++si) {
+                                if (self(self, alt[si].tests, non_terminal_hit)) {
+                                    if (si + 1 < alt.size())
+                                        non_terminal_hit = true;
+                                    return true;
+                                }
+                            }
+                        }
+                    }
+                }
+                return false;
+            };
+            const auto index_step = [&](const UiSelectorStep& step) {
+                for (const UiSelectorTest& t : step.tests) {
+                    if (t.kind == UiSelectorTestKind::Id && !t.name.empty()) {
+                        tail_sibling_inv.ids.insert(t.name);
+                        return;
+                    }
+                }
+                for (const UiSelectorTest& t : step.tests) {
+                    if (t.kind == UiSelectorTestKind::Class && !t.name.empty()) {
+                        tail_sibling_inv.classes.insert(t.name);
+                        return;
+                    }
+                }
+                for (const UiSelectorTest& t : step.tests) {
+                    if (t.kind == UiSelectorTestKind::Tag && !t.name.empty()) {
+                        tail_sibling_inv.tags.insert(js::string_lower(t.name));
+                        return;
+                    }
+                }
+                for (const UiSelectorTest& t : step.tests) {
+                    if ((t.kind == UiSelectorTestKind::Attribute ||
+                         t.kind == UiSelectorTestKind::Equals) &&
+                        !t.name.empty()) {
+                        tail_sibling_inv.attributes.insert(js::string_lower(t.name));
+                        return;
+                    }
+                }
+                tail_sibling_inv.match_all = true;
+            };
+            for (const UiSelectorStep& step : rule.sequence) {
+                bool non_terminal_hit = false;
+                if (tests_have_tail(tests_have_tail, step.tests, non_terminal_hit)) {
+                    if (non_terminal_hit) {
+                        tail_sibling_inv.match_all = true;
+                        return;
+                    }
+                    index_step(step);
+                }
+            }
+        };
         const auto collect_sequence_invalidation =
             [](const auto& self, const std::vector<UiSelectorStep>& steps,
                UiSelectorInvalidationSet& desc_inv, UiSelectorInvalidationSet& sib_inv,
@@ -1951,11 +2025,17 @@ void UiRmlRuntime::sync_style_sheet(bool viewport_changed) {
                 return;
             }
         };
-        for (const UiStyleRule* rule : private_rule_sources)
+        for (std::size_t sorted_idx = 0; sorted_idx < private_order.size(); ++sorted_idx) {
+            const UiStyleRule* rule = private_rule_sources[private_order[sorted_idx]];
             collect_rule_invalidation(*rule, private_descendant_inv, private_sibling_inv, false);
-        for (const UiStyleRule* rule : generated_rule_sources)
+            collect_tail_sibling(*rule, cached_private_style_rules[sorted_idx].rule_order);
+        }
+        for (std::size_t idx = 0; idx < generated_rule_sources.size(); ++idx) {
+            const UiStyleRule* rule = generated_rule_sources[idx];
             collect_rule_invalidation(*rule, decoration_descendant_inv, decoration_sibling_inv,
                                       false);
+            collect_tail_sibling(*rule, cached_generated_rules[idx].rule_order);
+        }
         for (std::size_t idx = 0; idx < element_rule_sources.size(); ++idx) {
             const UiStyleRule* rule = element_rule_sources[idx];
             bool declares_inherited_or_clip = false;
@@ -1990,9 +2070,12 @@ void UiRmlRuntime::sync_style_sheet(bool viewport_changed) {
                     any_rule_uses_nth_last = true;
                 collect_rule_invalidation(*rule, decoration_descendant_inv, decoration_sibling_inv,
                                           declares_inherited_or_clip);
-            } else if (!any_rule_uses_nth_last && cached_element_rules[idx].svg_external_inputs &&
-                       selector_uses_nth_last(cached_element_rules[idx].rule_order)) {
-                any_rule_uses_nth_last = true;
+                collect_tail_sibling(*rule, cached_element_rules[idx].rule_order);
+            } else if (cached_element_rules[idx].svg_external_inputs) {
+                if (!any_rule_uses_nth_last &&
+                    selector_uses_nth_last(cached_element_rules[idx].rule_order))
+                    any_rule_uses_nth_last = true;
+                collect_tail_sibling(*rule, cached_element_rules[idx].rule_order);
             }
         }
     }

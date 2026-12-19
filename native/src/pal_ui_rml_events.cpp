@@ -71,24 +71,36 @@ void UiEventListener::ProcessEvent(Rml::Event& event) {
         dispatch_form_event(engine, element, "search");
         return;
     }
+    UiElementHandle target = element;
+    if (target.value == invalid_handle) {
+        const auto found = event_targets.find(event.GetCurrentElement());
+        if (found == event_targets.end() || found->second.element >= engine.ui_elements.size() ||
+            engine.ui_elements[found->second.element].retired)
+            return;
+        target = ui_element_handle_at(engine, found->second.element);
+    }
     if (::bbl::pal::runtime_trace_enabled()) {
-        std::cerr << "[bblite trace] ui-event type=" << event_type << " element=" << element.value
-                  << " tag=" << ui_element(engine, element).tag << '\n';
+        std::cerr << "[bblite trace] ui-event type=" << event_type << " element=" << target.value
+                  << " tag=" << ui_element(engine, target).tag << '\n';
     }
     if (event_type == "click") {
         if (ui_scrollbar_hit(event.GetTargetElement()))
+            return;
+        if (!ui_needs_click_listener(engine, ui_element(engine, target)))
             return;
         bool first_listener = true;
         for (auto* cursor = event.GetTargetElement(); cursor && cursor != event.GetCurrentElement();
              cursor = cursor->GetParentNode()) {
             const auto found = event_targets.find(cursor);
-            if (found != event_targets.end() &&
-                ui_needs_click_listener(engine, engine.ui_elements.at(found->second.element))) {
-                first_listener = false;
-                break;
+            if (found != event_targets.end() && found->second.element < engine.ui_elements.size()) {
+                const auto& cursor_rec = engine.ui_elements[found->second.element];
+                if (!cursor_rec.retired && ui_needs_click_listener(engine, cursor_rec)) {
+                    first_listener = false;
+                    break;
+                }
             }
         }
-        if (!dispatch_ui_click(engine, element, true, first_listener)) {
+        if (!dispatch_ui_click(engine, target, true, first_listener)) {
             default_prevented = true;
             event.StopPropagation();
         }
@@ -295,7 +307,7 @@ void UiRmlRuntime::attach_listeners(ProjectedUiElement& projected, UiElementHand
         projected.event_listeners_attached["focus"] = true;
     }
     if (!projected.click_listener_attached && ui_needs_click_listener(engine, record)) {
-        add_listener("click", "click");
+        projected.element->AddEventListener(Rml::EventId::Click, &click_listener);
         projected.click_listener_attached = true;
     }
     for (const auto& [event, callbacks] : record.event_callbacks) {
