@@ -260,6 +260,32 @@ int main() {
     bbl::retire_mesh_record(engine, last);
     const auto after = stored(7.0f);
     assert(after.value != last.value && !bbl::handle_find(engine.meshes, clone));
+    // Live records keep their own share of the lease, so transient find_mesh_name
+    // calls allocate once and do not queue released_mesh_names until retirement.
+    engine.released_mesh_names->clear();
+    const auto transient = stored(8.0f);
+    {
+        const bbl::MeshName a = bbl::find_mesh_name(engine, transient);
+        const bbl::MeshName b = bbl::find_mesh_name(engine, transient);
+        assert(a && a == b);
+    }
+    assert(engine.released_mesh_names->empty());
+    assert(!bbl::handle_at(engine.meshes, transient).names.expired());
+    const std::size_t free_before = engine.free_mesh_slots.size();
+    bbl::retire_mesh_record(engine, transient);
+    assert(engine.free_mesh_slots.size() == free_before + 1 &&
+           engine.free_mesh_slots.back() == transient.value);
+    // Repeated transient names on a retired unpinned mesh drain released_mesh_names
+    // rather than growing the queue without bound.
+    for (int i = 0; i < 8; ++i) {
+        const bbl::MeshName transient_retired = bbl::find_mesh_name(engine, transient);
+        assert(transient_retired);
+    }
+    assert(engine.released_mesh_names->size() <= 1);
+    const auto reused_transient = stored(9.0f);
+    assert(reused_transient.value == transient.value &&
+           reused_transient.generation == transient.generation + 1);
+    assert(!bbl::find_mesh_name(engine, transient));
     std::puts("mesh-name-reclamation: ok");
 }
 `,

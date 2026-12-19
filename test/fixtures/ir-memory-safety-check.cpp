@@ -683,6 +683,104 @@ void check_cpp9_object_slots_and_tagged_closure_retention() {
     assert(js::gc::registry.nodes.empty());
 }
 
+void check_cpp10_boxed_mesh_lease_and_weak_identity() {
+    {
+        const js::RealmScope realm;
+        Engine engine;
+        const auto reads = install_engine_object_reads(engine);
+        engine.materials.emplace_back();
+
+        const auto make_mesh = [&](std::size_t matrix_floats) {
+            MeshRecord record;
+            record.material = MaterialHandle{0, 0};
+            if (matrix_floats > 0) {
+                auto pool = std::make_shared<ThinInstancePoolData>();
+                pool->matrices = js::F32Array(matrix_floats);
+                pool->capacity = static_cast<double>(matrix_floats / 16);
+                record.thin_instances = std::move(pool);
+            }
+            return store_mesh_record(engine, std::move(record));
+        };
+
+        const MeshHandle m0 = make_mesh(32);
+        const Value registered = make_map();
+        js::WeakMap<double> ranges;
+        const Value seen = make_weak_set();
+        {
+            const Value boxed = box_engine(m0);
+            static_cast<void>(map_set(registered, boxed, box_engine(MaterialHandle{0, 0})));
+            ranges.set(weak_key_identity(boxed), 42.0);
+            static_cast<void>(weak_set_add(seen, weak_key_identity(boxed)));
+        }
+
+        // Retiring m0 while registered holds a boxed key keeps its slot and thinInstances readable.
+        retire_mesh_record(engine, m0);
+        assert(engine.free_mesh_slots.empty());
+        const MeshHandle m1 = make_mesh(0);
+        assert(m1.value != m0.value);
+
+        {
+            Iteration it(collection_iterator(registered, IteratorState::Kind::keys));
+            const auto next = it.next();
+            assert(next.has_value());
+            PropertyCache ti_cache, mat_cache, matrices_cache, len_cache;
+            const Value ti = get(*next, "thinInstances", ti_cache);
+            assert(!is_nullish(ti));
+            const Value matrices = get(ti, "matrices", matrices_cache);
+            assert(to_number(get(matrices, "length", len_cache)) == 32.0);
+            const Value mat = get(*next, "material", mat_cache);
+            const MaterialHandle expected_mat{0, 0};
+            assert(unbox_engine<MaterialHandle>(mat, "material") == expected_mat);
+            const auto found = ranges.get(weak_key_identity(*next));
+            assert(found.has_value() && *found == 42.0);
+            assert(weak_collection_has(seen, weak_key_identity(*next)));
+            assert(collection_delete(registered, *next));
+        }
+
+        // Once the last strong box is dropped, store_mesh_record reclaims m0's slot and expires weak entries.
+        const MeshHandle m2 = make_mesh(0);
+        assert(m2.value == m0.value && m2.generation == m0.generation + 1);
+        assert(!ranges.get(weak_key_identity(box_engine(m0))).has_value());
+        assert(!weak_collection_has(seen, weak_key_identity(box_engine(m0))));
+        assert(!ranges.get(weak_key_identity(box_engine(m2))).has_value());
+
+        // Boxing the stale handle does not throw or pin, and reading through it still refuses.
+        const Value stale = box_engine(m0);
+        bool refused = false;
+        try {
+            PropertyCache cache;
+            static_cast<void>(get(stale, "thinInstances", cache));
+        } catch (const std::out_of_range&) {
+            refused = true;
+        }
+        assert(refused);
+
+        // A mesh held only by weak collections (native WeakMap + dynamic WeakSet) frees its slot on retire.
+        const MeshHandle m_weak = make_mesh(16);
+        {
+            const Value boxed = box_engine(m_weak);
+            ranges.set(weak_key_identity(boxed), 99.0);
+            static_cast<void>(weak_set_add(seen, weak_key_identity(boxed)));
+        }
+        retire_mesh_record(engine, m_weak);
+        assert(engine.free_mesh_slots.size() == 1 && engine.free_mesh_slots[0] == m_weak.value);
+        // Weak lookup before slot reuse still resolves while the retired record sits in its slot,
+        // and drops its temporary pin once the boxed lookup key dies.
+        {
+            const Value lookup = box_engine(m_weak);
+            const auto found_before = ranges.get(weak_key_identity(lookup));
+            assert(found_before.has_value() && *found_before == 99.0);
+            assert(weak_collection_has(seen, weak_key_identity(lookup)));
+        }
+        const MeshHandle m_reused = make_mesh(0);
+        assert(m_reused.value == m_weak.value && m_reused.generation == m_weak.generation + 1);
+        assert(!ranges.get(weak_key_identity(box_engine(m_weak))).has_value());
+        assert(!weak_collection_has(seen, weak_key_identity(box_engine(m_weak))));
+    }
+    assert(js::gc::registry.nodes.empty());
+    assert(js::gc::registry.weak_maps == 0);
+}
+
 } // namespace
 
 int main() {
@@ -695,6 +793,7 @@ int main() {
     check_cpp7_generators_and_coroutine_teardown();
     check_cpp8_value_variant_lifecycle();
     check_cpp9_object_slots_and_tagged_closure_retention();
+    check_cpp10_boxed_mesh_lease_and_weak_identity();
     std::cout << "ok\n";
     return 0;
 }

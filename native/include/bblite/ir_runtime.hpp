@@ -108,6 +108,24 @@ struct Hole {
  */
 namespace detail {
 template <typename T> inline constexpr char engine_object_tag = 0;
+struct NoEngineObjectLease {};
+template <typename T>
+[[nodiscard]] inline NoEngineObjectLease engine_object_lease(const T&) noexcept {
+    return {};
+}
+template <typename T>
+[[nodiscard]] inline std::optional<js::WeakIdentity>
+engine_object_weak_identity(const T&) noexcept {
+    return std::nullopt;
+}
+template <typename T> [[nodiscard]] inline auto acquire_engine_object_lease(const T& handle) {
+    return engine_object_lease(handle);
+}
+template <typename T>
+[[nodiscard]] inline std::optional<js::WeakIdentity>
+resolve_engine_object_weak_identity(const T& handle) {
+    return engine_object_weak_identity(handle);
+}
 } // namespace detail
 
 class EngineObject {
@@ -126,6 +144,9 @@ public:
     // Its copies share one handle: a handle owning traced edges (a scene's
     // state) is one managed node, traced once whatever holds a copy.
     void gc_trace(const js::TraceVisitor& visitor) const { visitor(held_); }
+    [[nodiscard]] std::optional<js::WeakIdentity> weak_identity() const {
+        return held_->weak_identity();
+    }
     [[nodiscard]] js::WeakKey weak_key() const {
         return js::WeakKey::from_value(
             &typeid(EngineObject), held_->hash(), held_,
@@ -147,6 +168,7 @@ private:
         virtual ~Base() = default;
         [[nodiscard]] virtual bool equals(const Base& other) const = 0;
         [[nodiscard]] virtual std::size_t hash() const = 0;
+        [[nodiscard]] virtual std::optional<js::WeakIdentity> weak_identity() const = 0;
         virtual void gc_trace_key(const js::TraceVisitor& visitor) const = 0;
     };
     // A handle's identity: its own equality, else its bytes where they are its whole value
@@ -155,12 +177,19 @@ private:
     static constexpr bool identified =
         std::equality_comparable<T> || std::has_unique_object_representations_v<T>;
     template <typename T> struct Held final : Base {
-        explicit Held(T value) : Base(&detail::engine_object_tag<T>), handle(std::move(value)) {
+        explicit Held(T value)
+            : Base(&detail::engine_object_tag<T>), handle(std::move(value)),
+              lease(detail::acquire_engine_object_lease(handle)) {
             if constexpr (!identified<T>)
                 throw Unsupported("An engine object whose handle has no identity is held in a "
                                   "dynamic place.");
         }
         T handle;
+        BBLITE_NO_UNIQUE_ADDRESS
+        decltype(detail::acquire_engine_object_lease(std::declval<const T&>())) lease{};
+        [[nodiscard]] std::optional<js::WeakIdentity> weak_identity() const override {
+            return detail::resolve_engine_object_weak_identity(handle);
+        }
         [[nodiscard]] bool equals(const Base& other) const override {
             if (other.type_tag != &detail::engine_object_tag<T>)
                 return false;
@@ -1330,6 +1359,8 @@ struct Collection {
             return js::WeakIdentity(array->retained_storage());
         if (const auto* function = key.get_if<Function>())
             return function->weak_identity();
+        if (const auto* engine = key.get_if<EngineObject>())
+            return engine->weak_identity();
         return std::nullopt;
     }
     [[nodiscard]] std::optional<std::size_t> find(const Value& key) const {
@@ -1363,8 +1394,8 @@ struct Collection {
                 weak_entries->set(*identity, value);
                 return;
             }
-            // An engine object is an object too; its handle, its identity, has no
-            // lifetime a weak entry could follow, so its entry lasts with the collection.
+            // An engine object without a runtime weak identity (no record lifetime to
+            // follow) keeps its entry with the collection.
             if (!key.is<EngineObject>())
                 throw js::NamedError("TypeError", kind == Kind::weak_map
                                                       ? "Invalid value used as weak map key"
@@ -2969,12 +3000,7 @@ struct ProgramCallable<Return(Args...), Convert> {
                       std::is_same_v<Return, bool>,
                   "Unsupported program callback return type.");
     Value function;
-#if defined(_MSC_VER)
-    [[msvc::no_unique_address]]
-#else
-    [[no_unique_address]]
-#endif
-    Convert convert{};
+    BBLITE_NO_UNIQUE_ADDRESS Convert convert{};
 
     Return operator()(Args... arguments) const {
         if constexpr (std::is_same_v<Convert, detail::BoxArguments>) {

@@ -57,6 +57,34 @@ namespace bbl::ir {
 #define BBLITE_IR_ENGINE_INLINE inline
 #endif
 
+namespace detail {
+[[nodiscard]] inline WeakEngine& reads_engine() {
+    // Each realm's thread runs its own engine, cleared on RealmScope teardown.
+    struct Slot {
+        WeakEngine engine;
+    };
+    return js::realm_scratch<Slot>().engine;
+}
+} // namespace detail
+} // namespace bbl::ir
+
+namespace bbl {
+[[nodiscard]] inline MeshName engine_object_lease(const MeshHandle& mesh) {
+    Engine* engine = ir::detail::reads_engine().try_get();
+    return engine ? find_mesh_name(*engine, mesh) : MeshName{};
+}
+
+[[nodiscard]] inline std::optional<std::weak_ptr<const void>>
+engine_object_weak_identity(const MeshHandle& mesh) {
+    Engine* engine = ir::detail::reads_engine().try_get();
+    if (!engine || !mesh_handle_current(*engine, mesh))
+        return std::nullopt;
+    return mesh_weak_identity(*engine, mesh);
+}
+} // namespace bbl
+
+namespace bbl::ir {
+
 /**
  * A pick's `pickedMesh` as a program value: the mesh or splat mesh it hit,
  * null for a miss and for a billboard sprite (the pin hangs that on
@@ -226,7 +254,6 @@ inline void scroll_into_view(Engine& engine, UiElementHandle node, const Value& 
 }
 
 namespace detail {
-[[nodiscard]] inline WeakEngine& reads_engine();
 
 /**
  * Widens a DOM event target (`DomEventTargetValue`) referencing an element,
@@ -702,14 +729,6 @@ scene_node_lane(Engine& engine, const SceneNodeHandle& node, std::string_view ke
 }
 
 namespace detail {
-
-[[nodiscard]] inline WeakEngine& reads_engine() {
-    // Each realm's thread runs its own engine, cleared on RealmScope teardown.
-    struct Slot {
-        WeakEngine engine;
-    };
-    return js::realm_scratch<Slot>().engine;
-}
 
 [[nodiscard]] BBLITE_IR_ENGINE_INLINE std::optional<Value>
 scene_node_name(Engine& engine, const SceneNodeHandle& node);

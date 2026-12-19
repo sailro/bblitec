@@ -3775,6 +3775,8 @@ struct MeshRecord {
     bool slot_offered = false;
     /** The lease the tables that name this mesh share (`name_mesh`). */
     std::weak_ptr<const MeshNameLease> names;
+    /** A live record's own share of `names`: naming a live mesh allocates once. */
+    MeshName live_name;
     /** Bumped each time `store_mesh_record` reuses this slot. */
     std::uint32_t generation = 0;
     /**
@@ -8054,35 +8056,6 @@ inline void offer_retired_mesh_slot(Engine& engine, MeshHandle mesh) {
     }
 }
 
-/**
- * A share of `mesh`'s name lease for a table that keeps reading it after
- * `removeFromScene` (`MeshNameLease`). A retired mesh named again takes its
- * slot back if it was offered; one whose slot a later mesh already took
- * refuses, as every touch through such a kept handle does.
- */
-inline MeshName name_mesh(Engine& engine, MeshHandle mesh) {
-    MeshRecord& record = handle_at(engine.meshes, mesh);
-    if (MeshName shared = record.names.lock()) {
-        return shared;
-    }
-    if (record.slot_offered) {
-        std::erase(engine.free_mesh_slots, mesh.value);
-        record.slot_offered = false;
-    }
-    MeshName lease = std::make_shared<const MeshNameLease>(engine, mesh.value, mesh.generation);
-    record.names = lease;
-    return lease;
-}
-
-inline std::vector<MeshName> name_meshes(Engine& engine, const std::vector<MeshHandle>& meshes) {
-    std::vector<MeshName> names;
-    names.reserve(meshes.size());
-    for (const MeshHandle mesh : meshes) {
-        names.push_back(name_mesh(engine, mesh));
-    }
-    return names;
-}
-
 /** Offers the slots of the retired meshes whose last table name ended. */
 inline void reclaim_mesh_names(Engine& engine) {
     ReleasedMeshNames& released = *engine.released_mesh_names;
@@ -8091,6 +8064,58 @@ inline void reclaim_mesh_names(Engine& engine) {
         released.pop_back();
         offer_retired_mesh_slot(engine, MeshHandle{slot, generation});
     }
+}
+
+/**
+ * A share of `mesh`'s name lease for a table or boxed program value that keeps
+ * reading it after `removeFromScene` (`MeshNameLease`). A live record keeps its
+ * own share (`live_name`) so transient boxes reuse one lease; a retired mesh
+ * named again drains pending releases and takes its slot back if it was offered.
+ */
+inline MeshName name_mesh_record(Engine& engine, MeshRecord& record, MeshHandle mesh) {
+    if (MeshName shared = record.names.lock()) {
+        return shared;
+    }
+    if (record.retired) {
+        reclaim_mesh_names(engine);
+    }
+    if (record.slot_offered) {
+        std::erase(engine.free_mesh_slots, mesh.value);
+        record.slot_offered = false;
+    }
+    MeshName lease = std::make_shared<const MeshNameLease>(engine, mesh.value, mesh.generation);
+    record.names = lease;
+    if (!record.retired) {
+        record.live_name = lease;
+    }
+    return lease;
+}
+
+inline MeshName name_mesh(Engine& engine, MeshHandle mesh) {
+    return name_mesh_record(engine, handle_at(engine.meshes, mesh), mesh);
+}
+
+/** `name_mesh` for a handle that may be stale: no name once a later mesh took the slot. */
+inline MeshName find_mesh_name(Engine& engine, MeshHandle mesh) {
+    MeshRecord* record = handle_find(engine.meshes, mesh);
+    return record ? name_mesh_record(engine, *record, mesh) : MeshName{};
+}
+
+/**
+ * What a boxed mesh (`ir::EngineObject`) holds and exposes to weak collections;
+ * defined alongside `ir::detail::reads_engine()` in `ir_engine.hpp`.
+ */
+[[nodiscard]] inline MeshName engine_object_lease(const MeshHandle& mesh);
+[[nodiscard]] inline std::optional<std::weak_ptr<const void>>
+engine_object_weak_identity(const MeshHandle& mesh);
+
+inline std::vector<MeshName> name_meshes(Engine& engine, const std::vector<MeshHandle>& meshes) {
+    std::vector<MeshName> names;
+    names.reserve(meshes.size());
+    for (const MeshHandle mesh : meshes) {
+        names.push_back(name_mesh(engine, mesh));
+    }
+    return names;
 }
 
 /**
@@ -8142,6 +8167,7 @@ inline MeshHandle store_mesh_record(Engine& engine, MeshRecord record) {
         stored_mesh_composition_row(engine, record.composition_feature_row);
     // A clone copies its source's record, not the tables naming the source.
     record.names.reset();
+    record.live_name.reset();
     reclaim_mesh_names(engine);
     if (!engine.free_mesh_slots.empty()) {
         const std::uint32_t slot = engine.free_mesh_slots.back();
@@ -8178,6 +8204,7 @@ inline void retire_mesh_record(
         return;
     }
     record.retired = true;
+    record.live_name.reset();
     const std::uint32_t geometry = std::exchange(record.geometry, invalid_handle);
     if (geometry < engine.geometries.size()) {
         ModelGeometry& shared = engine.geometries[geometry];

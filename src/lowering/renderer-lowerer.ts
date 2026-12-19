@@ -2374,6 +2374,13 @@ ${
                 return item.mesh == entry.mesh;
             });
         if (found == items.end()) {
+            // A queued explicit task mesh retired by removeFromScene before task
+            // recording has released its geometry, so build_render_plan omits its
+            // GPU row until onBeforeRender detaches it with removeMeshFromTask.
+            const auto* mesh = current_mesh_record(engine, entry.mesh);
+            if (mesh && mesh->retired) {
+                continue;
+            }
             throw std::runtime_error("Explicit render task mesh has no native GPU row.");
         }
         const std::uint32_t item_index =

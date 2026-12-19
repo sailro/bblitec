@@ -10,6 +10,12 @@
 #include <bblite/js_realm_state.hpp>
 #include <bblite/dom_event_state.hpp>
 
+#if defined(_MSC_VER)
+#define BBLITE_NO_UNIQUE_ADDRESS [[msvc::no_unique_address]]
+#else
+#define BBLITE_NO_UNIQUE_ADDRESS [[no_unique_address]]
+#endif
+
 // Plain-data JavaScript runtime support for compiled scene logic: dynamic
 // arrays, nullable objects, readonly views, all-number tuples, JavaScript
 // Math semantics, and the deterministic seeded Math.random replacement.
@@ -3988,12 +3994,7 @@ struct MapCursor {
     std::optional<InsertionOrderedIterator<std::pair<K, V>, true>> cursor;
     using ProjectorStorage = std::conditional_t<std::is_same_v<EntryProjector, std::nullptr_t>,
                                                 NoMapEntryProjector, EntryProjector>;
-#if defined(_MSC_VER)
-    [[msvc::no_unique_address]]
-#else
-    [[no_unique_address]]
-#endif
-    ProjectorStorage project_entry{};
+    BBLITE_NO_UNIQUE_ADDRESS ProjectorStorage project_entry{};
     Nullable<Yield> operator()() {
         if (!values)
             return {};
