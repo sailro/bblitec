@@ -4031,7 +4031,7 @@ export function shaderUniformByNameCpp(
     value: string,
 ): string {
     const view = /^std::string\(("(?:[^"\\]|\\.)*")\)$/.exec(name);
-    return `bbl::set_shader_uniform(${engine}, ${material}, ${view ? `std::string_view(${view[1]})` : name}, ${value})`;
+    return `bbl::set_shader_uniform(${engine}, ${material}, ${view ? `bbl::ShaderUniformName(${view[1]})` : name}, ${value})`;
 }
 
 /**

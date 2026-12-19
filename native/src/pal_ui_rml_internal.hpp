@@ -1003,8 +1003,8 @@ struct ProjectedUiElement {
     std::vector<UiSvgHitShape> svg_hits;
     std::optional<std::array<double, 4>> svg_view_box;
     UiScopedStyleProperty svg_pointer_events;
-    std::unordered_map<std::string, std::string> attributes;
-    std::unordered_map<std::string, std::string> style_properties;
+    FlatStringMap<std::string> attributes;
+    FlatStringMap<std::string> style_properties;
     std::vector<std::string> style_property_order;
     std::string resolved_style;
     std::string outline;
@@ -1023,7 +1023,7 @@ struct ProjectedUiElement {
     bool click_listener_attached = false;
     bool had_pointer_listeners = false;
     bool branch_changed = true;
-    std::unordered_map<std::string, bool> event_listeners_attached;
+    FlatStringMap<bool> event_listeners_attached;
 };
 
 struct ProjectedGradientText {

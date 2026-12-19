@@ -848,24 +848,110 @@ WindowDocument& current_document() {
     return *document;
 }
 
+inline UiElementRecord clone_ui_record_for_display(const UiElementRecord& source,
+                                                   ListenerNames& names) {
+    UiElementRecord native;
+    native.retired = source.retired;
+    native.generation = source.generation;
+    native.record_revision = source.record_revision;
+    if (source.retired) {
+        native.client_rect_requested = true;
+        return native;
+    }
+    native.media = source.media;
+    native.tag = source.tag;
+    native.svg_namespace = source.svg_namespace;
+    native.script_started = source.script_started;
+    native.script_force_async = source.script_force_async;
+    native.text = source.text;
+    native.inner_rml = source.inner_rml;
+    native.attributes = source.attributes;
+    native.attribute_order = source.attribute_order;
+    native.checked = source.checked;
+    native.selected = source.selected;
+    native.style_properties = source.style_properties;
+    native.style_property_order = source.style_property_order;
+    native.style_rules = source.style_rules;
+    native.style_keyframes = source.style_keyframes;
+    native.parent = source.parent;
+    native.children = source.children;
+    native.markup_owner = source.markup_owner;
+    native.markup_node_id = source.markup_node_id;
+    native.markup_begin = source.markup_begin;
+    native.markup_end = source.markup_end;
+    native.markup_content_overridden = source.markup_content_overridden;
+    native.markup_children = source.markup_children;
+    native.client_rect = source.client_rect;
+    native.content_box = source.content_box;
+    native.client_rect_requested = true;
+    native.computed_style = source.computed_style;
+    native.computed_style_requested = source.computed_style_requested;
+    native.computed_transform_requested = source.computed_transform_requested;
+    native.computed_custom_properties = source.computed_custom_properties;
+    native.canvas = source.canvas;
+    native.external_gpu_canvas = source.external_gpu_canvas;
+    native.attached_to_root = source.attached_to_root;
+    native.pointer_states = source.pointer_states;
+#if BBLITE_HAS_BROWSER_FILE
+    // Only immutable pixels cross to the display, never the realm's mutable
+    // request or URL registry. Pending and revoked URLs have nothing to paint.
+    if (const auto& image = source.image_request; image && js::is_object_url(image->source)) {
+        if (image->bitmap) {
+            native.image_request = std::make_shared<UiImageRequest>();
+            native.image_request->bitmap = image->bitmap;
+        } else {
+            native.attributes.erase("src");
+        }
+    }
+#endif
+    names.click = !source.click_callbacks.empty();
+    for (const auto& [name, callbacks] : source.event_callbacks)
+        if (!callbacks->empty())
+            names.events.push_back(name);
+    const auto input_type = native.attributes.find("type");
+    if ((native.tag == "input" || native.tag == "textarea" || native.tag == "select") &&
+        (input_type == native.attributes.end() || input_type->second != "file") &&
+        std::find(names.events.begin(), names.events.end(), "input") == names.events.end())
+        names.events.push_back("input");
+#if BBLITE_HAS_BROWSER_FILE
+    // File callbacks, selections and object URLs belong to the application, not its
+    // display snapshot. A visible control forwards activation to that same owner.
+    names.click = names.click || source.file_input || !source.download_name.empty();
+#endif
+    return native;
+}
+
 std::unique_ptr<DocumentSnapshot>
 snapshot_document(const Engine& engine, std::optional<std::uint64_t> text_since = std::nullopt,
                   std::uint64_t canvas_since = 0,
                   std::optional<std::uint64_t> records_since = std::nullopt,
                   std::vector<std::uint8_t>* published_retired = nullptr,
-                  bool include_display_edits = true, bool include_dom_input = true) {
+                  bool include_display_edits = true, bool include_dom_input = true,
+                  const std::vector<std::uint32_t>* dirty_candidates = nullptr) {
     auto snapshot = std::make_unique<DocumentSnapshot>();
     if (text_since) {
         auto& updates = snapshot->text_updates.emplace();
-        for (std::uint32_t index = 0; index < engine.ui_elements.size(); ++index) {
-            const auto& record = engine.ui_elements[index];
-            if (record.retired)
-                continue;
-            const UiElementHandle handle{index, record.generation};
-            if (record.text_revision > *text_since)
-                updates.push_back({handle, record.text});
-            if (record.canvas && record.canvas->draw_revision > canvas_since)
-                snapshot->canvas_updates.push_back({handle, *record.canvas});
+        if (dirty_candidates && canvas_since == engine.ui_canvas_revision) {
+            for (const std::uint32_t index : *dirty_candidates) {
+                if (index >= engine.ui_elements.size())
+                    continue;
+                const auto& record = engine.ui_elements[index];
+                if (record.retired)
+                    continue;
+                if (record.text_revision > *text_since)
+                    updates.push_back({UiElementHandle{index, record.generation}, record.text});
+            }
+        } else {
+            for (std::uint32_t index = 0; index < engine.ui_elements.size(); ++index) {
+                const auto& record = engine.ui_elements[index];
+                if (record.retired)
+                    continue;
+                const UiElementHandle handle{index, record.generation};
+                if (record.text_revision > *text_since)
+                    updates.push_back({handle, record.text});
+                if (record.canvas && record.canvas->draw_revision > canvas_since)
+                    snapshot->canvas_updates.push_back({handle, *record.canvas});
+            }
         }
         return snapshot;
     }
@@ -873,7 +959,9 @@ snapshot_document(const Engine& engine, std::optional<std::uint64_t> text_since 
         grow_geometric(*published_retired, engine.ui_elements.size(), std::uint8_t{0});
     if (records_since) {
         snapshot->slot_count = engine.ui_elements.size();
-        for (std::uint32_t index = 0; index < engine.ui_elements.size(); ++index) {
+        const auto visit_candidate = [&](std::uint32_t index) {
+            if (index >= engine.ui_elements.size())
+                return;
             const auto& record = engine.ui_elements[index];
             const bool newly_retired =
                 record.retired && (!published_retired || !(*published_retired)[index]);
@@ -882,6 +970,20 @@ snapshot_document(const Engine& engine, std::optional<std::uint64_t> text_since 
                 snapshot->indices.push_back(index);
             if (published_retired)
                 (*published_retired)[index] = record.retired ? 1 : 0;
+        };
+        if (dirty_candidates) {
+            for (const std::uint32_t index : *dirty_candidates)
+                visit_candidate(index);
+            if (include_display_edits) {
+                for (const std::uint32_t index : engine.ui_form_elements) {
+                    if (index < engine.ui_dirty_marks.size() && engine.ui_dirty_marks[index])
+                        continue;
+                    visit_candidate(index);
+                }
+            }
+        } else {
+            for (std::uint32_t index = 0; index < engine.ui_elements.size(); ++index)
+                visit_candidate(index);
         }
     } else if (published_retired) {
         for (std::uint32_t index = 0; index < engine.ui_elements.size(); ++index)
@@ -892,44 +994,8 @@ snapshot_document(const Engine& engine, std::optional<std::uint64_t> text_since 
     snapshot->listeners.reserve(count);
     for (std::size_t slot = 0; slot < count; ++slot) {
         const auto& source = engine.ui_elements[records_since ? snapshot->indices[slot] : slot];
-        auto& native = snapshot->elements.emplace_back(source);
-        native.text_revision = 0;
-        native.image_request.reset();
-#if BBLITE_HAS_BROWSER_FILE
-        // Only immutable pixels cross to the display, never the realm's mutable
-        // request or URL registry. Pending and revoked URLs have nothing to paint.
-        if (const auto& image = source.image_request; image && js::is_object_url(image->source)) {
-            if (image->bitmap) {
-                native.image_request = std::make_shared<UiImageRequest>();
-                native.image_request->bitmap = image->bitmap;
-            } else {
-                native.attributes.erase("src");
-            }
-        }
-#endif
         ListenerNames names;
-        names.click = !native.click_callbacks.empty();
-        for (const auto& [name, callbacks] : native.event_callbacks)
-            if (!callbacks->empty())
-                names.events.push_back(name);
-        const auto input_type = native.attributes.find("type");
-        if ((native.tag == "input" || native.tag == "textarea" || native.tag == "select") &&
-            (input_type == native.attributes.end() || input_type->second != "file") &&
-            std::find(names.events.begin(), names.events.end(), "input") == names.events.end())
-            names.events.push_back("input");
-        native.click_callbacks.clear();
-        native.event_callbacks.clear();
-#if BBLITE_HAS_BROWSER_FILE
-        // File callbacks, selections and object URLs belong to the application, not its
-        // display snapshot. A visible control forwards activation to that same owner.
-        names.click = names.click || native.file_input || !native.download_name.empty();
-        native.file_change_callbacks.reset();
-        native.selected_file = {};
-        native.file_input = false;
-        native.download_url = {};
-        native.download_name.clear();
-#endif
-        native.client_rect_requested = true;
+        snapshot->elements.push_back(clone_ui_record_for_display(source, names));
         snapshot->listeners.push_back(std::move(names));
     }
     snapshot->roots = engine.ui_root_children;
@@ -1714,7 +1780,7 @@ void publish_window_document(DocumentPublication mode, UiElementHandle metric_ta
                     doc.published_text_selection_revision != doc.engine.ui_text_selection_revision)
             ? snapshot_document(doc.engine, text_since, doc.published_canvas_revision,
                                 records_since, &doc.published_retired, include_display_edits,
-                                include_dom_input)
+                                include_dom_input, &doc.engine.ui_dirty_elements)
             : nullptr;
     std::unique_lock lock(host.mutex);
     if (host.stopping)
@@ -1751,8 +1817,10 @@ void publish_window_document(DocumentPublication mode, UiElementHandle metric_ta
         doc.published_focus_revision = doc.engine.ui_focus_revision;
         doc.published_text_selection_revision = doc.engine.ui_text_selection_revision;
         doc.published_input_revision = input_revision;
-        if (!is_text_only)
+        if (!is_text_only) {
             doc.published_display_edit_epoch = display_edit_epoch;
+            drain_ui_dirty_elements(doc.engine);
+        }
         const auto revision = ++host.requested;
         host.wake.notify_all();
         if (wait)

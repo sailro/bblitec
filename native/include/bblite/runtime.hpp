@@ -5566,6 +5566,117 @@ struct UiStyleRule {
 using UiEventListeners = PlatformEventListeners<void(const PlatformMouseEvent&)>;
 
 /**
+ * Compact, zero-allocation, noexcept-movable string-keyed map for small DOM maps
+ * (attributes, inline style declarations, event listeners). Preserves insertion
+ * order and uses order-independent equality with a positional fast path.
+ */
+template <typename V> class FlatStringMap {
+public:
+    using value_type = std::pair<std::string, V>;
+    using iterator = typename std::vector<value_type>::iterator;
+    using const_iterator = typename std::vector<value_type>::const_iterator;
+
+    FlatStringMap() noexcept = default;
+    FlatStringMap(const FlatStringMap&) = default;
+    FlatStringMap(FlatStringMap&&) noexcept = default;
+    FlatStringMap& operator=(const FlatStringMap&) = default;
+    FlatStringMap& operator=(FlatStringMap&&) noexcept = default;
+
+    [[nodiscard]] iterator begin() noexcept { return entries_.begin(); }
+    [[nodiscard]] iterator end() noexcept { return entries_.end(); }
+    [[nodiscard]] const_iterator begin() const noexcept { return entries_.begin(); }
+    [[nodiscard]] const_iterator end() const noexcept { return entries_.end(); }
+    [[nodiscard]] const_iterator cbegin() const noexcept { return entries_.cbegin(); }
+    [[nodiscard]] const_iterator cend() const noexcept { return entries_.cend(); }
+
+    [[nodiscard]] bool empty() const noexcept { return entries_.empty(); }
+    [[nodiscard]] std::size_t size() const noexcept { return entries_.size(); }
+    void clear() noexcept { entries_.clear(); }
+
+    [[nodiscard]] iterator find(std::string_view key) noexcept {
+        for (auto it = entries_.begin(); it != entries_.end(); ++it) {
+            if (it->first == key)
+                return it;
+        }
+        return entries_.end();
+    }
+    [[nodiscard]] const_iterator find(std::string_view key) const noexcept {
+        for (auto it = entries_.begin(); it != entries_.end(); ++it) {
+            if (it->first == key)
+                return it;
+        }
+        return entries_.end();
+    }
+    [[nodiscard]] bool contains(std::string_view key) const noexcept {
+        return find(key) != entries_.end();
+    }
+    [[nodiscard]] V& at(std::string_view key) {
+        const auto it = find(key);
+        if (it == entries_.end())
+            throw std::out_of_range("FlatStringMap::at: key not found");
+        return it->second;
+    }
+    [[nodiscard]] const V& at(std::string_view key) const {
+        const auto it = find(key);
+        if (it == entries_.end())
+            throw std::out_of_range("FlatStringMap::at: key not found");
+        return it->second;
+    }
+    template <typename K>
+        requires std::is_convertible_v<const K&, std::string_view>
+    [[nodiscard]] V& operator[](K&& key) {
+        const std::string_view view(key);
+        if (const auto it = find(view); it != entries_.end())
+            return it->second;
+        entries_.emplace_back(std::string(std::forward<K>(key)), V{});
+        return entries_.back().second;
+    }
+    template <typename K, typename U>
+        requires std::is_convertible_v<const K&, std::string_view>
+    std::pair<iterator, bool> insert_or_assign(K&& key, U&& val) {
+        const std::string_view view(key);
+        if (const auto it = find(view); it != entries_.end()) {
+            it->second = std::forward<U>(val);
+            return {it, false};
+        }
+        entries_.emplace_back(std::string(std::forward<K>(key)), std::forward<U>(val));
+        return {entries_.end() - 1, true};
+    }
+    std::size_t erase(std::string_view key) noexcept {
+        const auto it = find(key);
+        if (it == entries_.end())
+            return 0;
+        entries_.erase(it);
+        return 1;
+    }
+    iterator erase(const_iterator pos) noexcept { return entries_.erase(pos); }
+
+    [[nodiscard]] bool operator==(const FlatStringMap& other) const {
+        if (entries_.size() != other.entries_.size())
+            return false;
+        bool positional = true;
+        for (std::size_t i = 0; i < entries_.size(); ++i) {
+            if (!(entries_[i].first == other.entries_[i].first &&
+                  entries_[i].second == other.entries_[i].second)) {
+                positional = false;
+                break;
+            }
+        }
+        if (positional)
+            return true;
+        for (const auto& [k, v] : entries_) {
+            const auto found = other.find(k);
+            if (found == other.end() || !(found->second == v))
+                return false;
+        }
+        return true;
+    }
+
+private:
+    std::vector<value_type> entries_;
+};
+
+/**
  * The retained UI representation produced by DOM lowering.
  *
  * This deliberately contains browser-neutral data only. RmlUi element
@@ -5668,14 +5779,14 @@ struct UiElementRecord {
     std::uint64_t text_revision = 0;
     /** Static markup assigned through the reached element.innerHTML surface. */
     std::string inner_rml;
-    std::unordered_map<std::string, std::string> attributes;
+    FlatStringMap<std::string> attributes;
     /** The element's attribute list order: first added first, a removal drops its name. */
     std::vector<std::string> attribute_order;
     /** Current input state after a property write or user activation. */
     std::optional<bool> checked;
     /** Current option selection, independent of its default selected attribute. */
     std::optional<bool> selected;
-    std::unordered_map<std::string, std::string> style_properties;
+    FlatStringMap<std::string> style_properties;
     /** Latest write order, one entry per property; empty values remove declarations. */
     std::vector<std::string> style_property_order;
     /** Rules owned by this retained <style> element, in source order. */
@@ -5699,7 +5810,7 @@ struct UiElementRecord {
     std::vector<UiElementHandle> markup_children;
     std::vector<std::function<void()>> click_callbacks;
     /** Form-control and toggle listeners by event; a list exists only while it listens. */
-    std::unordered_map<std::string, std::shared_ptr<UiEventListeners>> event_callbacks;
+    FlatStringMap<std::shared_ptr<UiEventListeners>> event_callbacks;
     /** Browser-file state exists only for retained <a>/<input> elements. */
     ObjectUrlHandle download_url{};
     BrowserFileHandle selected_file{};
@@ -5756,6 +5867,8 @@ struct UiElementRecord {
     /** `ui_pointer_hover`/`ui_pointer_active` as the UI projection's last update applied them. */
     std::uint8_t pointer_states = 0;
 };
+static_assert(std::is_nothrow_move_constructible_v<UiElementRecord>,
+              "UiElementRecord must remain nothrow-movable so vector growth moves without copying.");
 inline constexpr std::uint8_t ui_pointer_hover = 1, ui_pointer_active = 2;
 
 /**
@@ -6331,6 +6444,12 @@ struct Engine {
     std::vector<UiElementRecord> ui_elements;
     /** Retired UI element slots `store_ui_element_record` reuses. */
     std::vector<std::uint32_t> free_ui_element_slots;
+    /** Deduplicated UI slot indices created, mutated, or retired since the last non-text publish. */
+    std::vector<std::uint32_t> ui_dirty_elements;
+    std::vector<std::uint8_t> ui_dirty_marks;
+    /** Slots that have held display-editable form tags (input/textarea/option/select/details). */
+    std::vector<std::uint32_t> ui_form_elements;
+    std::vector<std::uint8_t> ui_form_marks;
     /** The primary 2D canvas, when this engine is only a platform host. */
     UiElementHandle primary_canvas{};
     /** Retained canvas of the engine's primary GPU surface, when hosted in a page. */
@@ -6770,15 +6889,49 @@ inline bool ui_display_edits_record(const UiElementRecord& record) {
            record.tag == "select" || record.tag == "details";
 }
 
+namespace detail {
+inline void note_slot_once(std::vector<std::uint8_t>& marks, std::vector<std::uint32_t>& list,
+                           std::uint32_t index) {
+    if (index == invalid_handle)
+        return;
+    if (index >= marks.size()) {
+        const std::size_t grown =
+            std::max<std::size_t>(static_cast<std::size_t>(index) + 1u, marks.size() * 2u);
+        marks.resize(grown, 0u);
+    }
+    if (!marks[index]) {
+        marks[index] = 1u;
+        list.push_back(index);
+    }
+}
+} // namespace detail
+
+/** Records `index` once in `engine.ui_dirty_elements` for O(dirty) Window snapshots. */
+inline void note_ui_dirty_element(Engine& engine, std::uint32_t index) {
+    detail::note_slot_once(engine.ui_dirty_marks, engine.ui_dirty_elements, index);
+}
+
+/** Clears `engine.ui_dirty_elements` after a non-text Window snapshot commits. */
+inline void drain_ui_dirty_elements(Engine& engine) noexcept {
+    for (const std::uint32_t index : engine.ui_dirty_elements) {
+        if (index < engine.ui_dirty_marks.size())
+            engine.ui_dirty_marks[index] = 0u;
+    }
+    engine.ui_dirty_elements.clear();
+}
+
 /** Use only when the mutation affects exactly these records. The Window can then
  * publish them without copying unrelated nodes, including retained detached trees. */
 inline void mark_ui_records_changed(Engine& engine, std::initializer_list<UiElementHandle> handles,
                                     bool style_changed = false) {
     mark_ui_changed(engine, style_changed);
     ++engine.ui_record_revision;
-    for (const auto handle : handles)
-        if (handle.value != invalid_handle)
+    for (const auto handle : handles) {
+        if (handle.value != invalid_handle) {
             handle_at(engine.ui_elements, handle).record_revision = engine.ui_record_revision;
+            note_ui_dirty_element(engine, handle.value);
+        }
+    }
 }
 
 /** Reconstructs the live generational handle for a UI element slot, or an invalid handle if absent/retired. */
@@ -6920,9 +7073,13 @@ inline void retire_render_target_record(Engine& engine, RenderTargetHandle handl
 /** Stores a UI element record in a retired slot (at the next generation) or appends one. */
 inline UiElementHandle store_ui_element_record(Engine& engine, UiElementRecord record) {
     record.retired = false;
+    const bool is_form = ui_display_edits_record(record);
     const auto slot = detail::allocate_generational_slot(
         engine.ui_elements, engine.free_ui_element_slots, std::move(record),
         "Native UI element handle space exhausted.");
+    note_ui_dirty_element(engine, slot.index);
+    if (is_form)
+        detail::note_slot_once(engine.ui_form_marks, engine.ui_form_elements, slot.index);
     return UiElementHandle{slot.index, slot.generation};
 }
 
@@ -6938,6 +7095,7 @@ inline void retire_ui_element_record(Engine& engine, UiElementHandle handle) {
     *found = UiElementRecord{};
     found->generation = generation;
     found->retired = true;
+    note_ui_dirty_element(engine, handle.value);
     if (has_next_generation(generation))
         engine.free_ui_element_slots.push_back(handle.value);
 }

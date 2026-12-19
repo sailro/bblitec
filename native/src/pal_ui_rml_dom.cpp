@@ -1647,9 +1647,10 @@ void ui_set_attribute(Engine& engine, UiElementHandle element, std::string name,
     // Setting a media element's src runs its load algorithm.
     const bool loads_media = record.tag == "video" && !record.svg_namespace && name == "src";
     const auto updated = record.attributes.insert_or_assign(std::move(name), std::move(value));
-    note_attribute_order(record, updated.first->first);
+    const std::string attr_name = updated.first->first;
+    note_attribute_order(record, attr_name);
     if (engine.ui_attribute_changed)
-        engine.ui_attribute_changed(element, updated.first->first);
+        engine.ui_attribute_changed(element, attr_name);
     if (opens_details)
         queue_details_toggle(engine, element);
 #if BBLITE_WORKERS

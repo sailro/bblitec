@@ -177,11 +177,24 @@ inline bool try_write_shader_uniform_fast(ShaderUniformState& state, ShaderUnifo
     bool changed = false;
     if (input.kind == ShaderUniformInput::Kind::f32) {
         const auto* src = static_cast<const float*>(input.data);
-        for (std::size_t i = 0; i < count; ++i) {
-            if (dst[i] != src[i]) {
-                dst[i] = src[i];
-                changed = true;
-            }
+        if (dst != src) {
+            const auto write_disjoint = [](float* __restrict d, const float* __restrict s,
+                                           std::size_t n) noexcept {
+                bool any = false;
+                for (std::size_t i = 0; i < n; ++i) {
+                    const float dv = d[i];
+                    const float sv = s[i];
+                    const bool ne = dv != sv;
+                    any |= ne;
+                    d[i] = ne ? sv : dv;
+                }
+                return any;
+            };
+            changed = write_disjoint(dst, src, count);
+        } else {
+            // Identical buffer: a NaN lane still evaluates `d != d` as true and bumps versions.
+            for (std::size_t i = 0; i < count; ++i)
+                changed |= (dst[i] != src[i]);
         }
     } else if (input.kind == ShaderUniformInput::Kind::scalar) {
         const float v = static_cast<float>(js::math_fround(input.scalar_value));
@@ -300,20 +313,39 @@ inline bool try_set_shader_uniform_inline(Engine& engine, MaterialHandle handle,
     return slot != nullptr && try_write_shader_uniform_fast(state, *slot, input);
 }
 
+/** Pre-hashed uniform name (consteval for literals, constexpr fallback for dynamic views). */
+struct ShaderUniformName {
+    std::string_view text;
+    std::uint64_t hash;
+
+    template <std::size_t N>
+    explicit consteval ShaderUniformName(const char (&literal)[N]) noexcept
+        : text(literal, N - 1),
+          hash(ShaderUniformState::hash_name(std::string_view(literal, N - 1))) {}
+
+    explicit constexpr ShaderUniformName(std::string_view name) noexcept
+        : text(name), hash(ShaderUniformState::hash_name(name)) {}
+};
+
 template <class Value>
-inline void set_shader_uniform(Engine& engine, MaterialHandle material, std::string_view name,
+inline void set_shader_uniform(Engine& engine, MaterialHandle material, ShaderUniformName name,
                                const Value& value) {
     const ShaderUniformInput input = make_shader_uniform_input(value);
-    if (try_set_shader_uniform_inline(engine, material, name, ShaderUniformState::hash_name(name),
-                                      input))
+    if (try_set_shader_uniform_inline(engine, material, name.text, name.hash, input))
         return;
-    set_shader_uniform_input(engine, material, name, input);
+    set_shader_uniform_input(engine, material, name.text, input);
 }
 
 template <class... Values>
-void set_shader_uniform(Engine& engine, MaterialHandle material, std::string_view name,
+void set_shader_uniform(Engine& engine, MaterialHandle material, ShaderUniformName name,
                         const std::variant<Values...>& value) {
     std::visit([&](const auto& item) { set_shader_uniform(engine, material, name, item); }, value);
+}
+
+template <class Value>
+inline void set_shader_uniform(Engine& engine, MaterialHandle material, std::string_view name,
+                               const Value& value) {
+    set_shader_uniform(engine, material, ShaderUniformName(name), value);
 }
 
 } // namespace bbl

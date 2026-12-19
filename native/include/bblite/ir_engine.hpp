@@ -385,16 +385,40 @@ inline void remember_engine_canvas(const Engine& engine, const Value& canvas) {
 /** A uniform's value held natively (a number, a typed array): as it is (`set_shader_uniform`). */
 template <class T> [[nodiscard]] T uniform_lanes(const T& value) { return value; }
 
-/** Stack-backed lane list for dynamic `set_shader_uniform` calls (inline up to mat4x4). */
+/** Stack-backed or borrowed lane view for dynamic `set_shader_uniform` calls (inline up to mat4x4). */
 struct UniformLanes {
     static constexpr std::size_t inline_capacity = 16;
-    enum class Storage : std::uint8_t { scalar, inline_f32, heap_f32 };
+    enum class Storage : std::uint8_t { scalar, borrowed_f32, inline_f32, heap_f32 };
     Storage storage = Storage::inline_f32;
     std::size_t count = 0;
-    double scalar_value = 0.0;
-    std::array<float, inline_capacity> inline_f32{};
+    union {
+        double scalar_value;
+        const float* borrowed_ptr;
+    };
+    std::array<float, inline_capacity> inline_f32;
     std::vector<float> heap_f32;
 
+    UniformLanes() noexcept : borrowed_ptr(nullptr) {}
+    UniformLanes(const UniformLanes&) = delete;
+    UniformLanes& operator=(const UniformLanes&) = delete;
+    UniformLanes(UniformLanes&&) noexcept = default;
+    UniformLanes& operator=(UniformLanes&&) noexcept = default;
+
+    [[nodiscard]] static UniformLanes make_scalar(double value) noexcept {
+        return UniformLanes(Storage::scalar, value);
+    }
+    [[nodiscard]] static UniformLanes make_borrowed_f32(const float* data,
+                                                        std::size_t len) noexcept {
+        return UniformLanes(Storage::borrowed_f32, data, len);
+    }
+
+private:
+    UniformLanes(Storage kind, double value) noexcept
+        : storage(kind), count(1u), scalar_value(value) {}
+    UniformLanes(Storage kind, const float* data, std::size_t len) noexcept
+        : storage(kind), count(len), borrowed_ptr(data) {}
+
+public:
     [[nodiscard]] float* allocate_f32(std::size_t len) {
         count = len;
         if (len <= inline_capacity) {
@@ -408,6 +432,8 @@ struct UniformLanes {
     [[nodiscard]] bool is_scalar() const noexcept { return storage == Storage::scalar; }
     [[nodiscard]] double scalar() const noexcept { return scalar_value; }
     [[nodiscard]] const float* f32_data() const noexcept {
+        if (storage == Storage::borrowed_f32)
+            return borrowed_ptr;
         return storage == Storage::heap_f32 ? heap_f32.data() : inline_f32.data();
     }
     [[nodiscard]] std::size_t size() const noexcept { return count; }
@@ -416,15 +442,18 @@ struct UniformLanes {
 /**
  * A uniform's value held dynamically: a number, or a list of numbers, as
  * `set_shader_uniform` reads lanes (its size and indices), each ToNumber.
+ * Returned view may borrow `value`'s contiguous f32 storage for the duration
+ * of the enclosing `set_shader_uniform` call.
  */
-[[nodiscard]] inline UniformLanes uniform_lanes(const Value& value) {
-    if (const auto* number = value.get_if<double>()) {
-        UniformLanes lanes;
-        lanes.storage = UniformLanes::Storage::scalar;
-        lanes.count = 1u;
-        lanes.scalar_value = *number;
-        return lanes;
-    }
+[[nodiscard]] inline UniformLanes uniform_lanes(
+#if defined(__clang__)
+    const Value& value [[clang::lifetimebound]]
+#else
+    const Value& value
+#endif
+) {
+    if (const auto* number = value.get_if<double>())
+        return UniformLanes::make_scalar(*number);
     if (const auto* values = value.get_if<Array<Value>>()) {
         UniformLanes lanes;
         const std::size_t len = values->size();
@@ -435,14 +464,8 @@ struct UniformLanes {
     }
     if (const auto* ref = value.get_if<ObjectRef>()) {
         if (const auto* typed = detail::typed_numbers_of((*ref)->internal)) {
-            if (const auto* f32 = std::get_if<js::F32Array>(typed); f32 && f32->owns_elements()) {
-                UniformLanes lanes;
-                const std::size_t len = f32->size();
-                float* dst = lanes.allocate_f32(len);
-                if (len > 0)
-                    std::memcpy(dst, f32->data(), len * sizeof(float));
-                return lanes;
-            }
+            if (const auto* f32 = std::get_if<js::F32Array>(typed); f32 && f32->owns_elements())
+                return UniformLanes::make_borrowed_f32(f32->data(), f32->size());
             const std::size_t len = detail::typed_length(*typed);
             UniformLanes lanes;
             float* dst = lanes.allocate_f32(len);
