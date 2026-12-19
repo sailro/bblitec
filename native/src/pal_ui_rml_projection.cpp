@@ -1826,7 +1826,7 @@ bool UiRmlRuntime::sync_inline_updates() {
 void UiRmlRuntime::mark_child_order_dirty_from(UiElementHandle parent, std::size_t common_prefix,
                                                bool old_empty,
                                                const std::vector<UiElementHandle>& new_order) {
-    if (any_rule_uses_nth_last || old_empty != new_order.empty()) {
+    if (old_empty != new_order.empty()) {
         mark_structural_dirty(parent);
         return;
     }
@@ -1835,8 +1835,9 @@ void UiRmlRuntime::mark_child_order_dirty_from(UiElementHandle parent, std::size
         dirty_has_trigger_handles.push_back(parent);
     }
     dirty_decoration_self_handles.push_back(parent);
-    // CSS :last-child / :only-child ignore #text and <style> children; mark the last element
-    // child before common_prefix only when a tracked rule has a matching tail-positional selector.
+    // CSS tail-positional pseudo-classes (:last-child, :only-child, :nth-last-*, :last-of-type,
+    // :only-of-type) ignore #text and <style> children; mark affected preceding element children
+    // only when a tracked rule matches them.
     if (!tail_sibling_inv.empty()) {
         for (std::size_t i = common_prefix; i > 0; --i) {
             const UiElementHandle candidate = new_order[i - 1];
@@ -1846,7 +1847,8 @@ void UiRmlRuntime::mark_child_order_dirty_from(UiElementHandle parent, std::size
             if (candidate_rec.tag != "#text" && candidate_rec.tag != "style") {
                 if (tail_sibling_inv.matches_record(candidate_rec))
                     mark_structural_dirty(candidate);
-                break;
+                if (!any_tail_sibling_needs_all_preceding)
+                    break;
             }
         }
     }
@@ -1878,21 +1880,8 @@ void UiRmlRuntime::run_pass2_private_style_recheck() {
         }
     };
     const auto add_following_siblings = [&](const std::vector<UiElementHandle>& sources) {
-        for (const UiElementHandle dirty : sources) {
-            if (dirty.value >= engine.ui_elements.size())
-                continue;
-            const UiElementHandle parent = engine.ui_elements[dirty.value].parent;
-            if (parent.value == invalid_handle || parent.value >= engine.ui_elements.size())
-                continue;
-            const auto& siblings = engine.ui_elements[parent.value].children;
-            bool seen = false;
-            for (const UiElementHandle sib : siblings) {
-                if (seen)
-                    add_marked_root(sib);
-                else if (sib.value == dirty.value)
-                    seen = true;
-            }
-        }
+        for (const UiElementHandle dirty : sources)
+            for_each_following_sibling(dirty, add_marked_root);
     };
     const auto has_marked_ancestor = [&](UiElementHandle h) {
         for (UiElementHandle cur = engine.ui_elements[h.value].parent;
@@ -2993,33 +2982,29 @@ bool UiRmlRuntime::sync_hover_private_styles(const std::vector<std::uint32_t>& c
             }
         }
     };
+    const auto enqueue_following_siblings = [&](UiElementHandle handle) {
+        if (!any_private_rule_uses_sibling)
+            return;
+        for_each_following_sibling(handle,
+                                   [&](UiElementHandle sib) { enqueue_subtree(sib.value); });
+    };
     for (const std::uint32_t idx : changed_indices) {
         if (idx >= engine.ui_elements.size())
             continue;
         const auto& rec = engine.ui_elements[idx];
+        const UiElementHandle handle{idx, rec.generation};
         if (interaction_descendant_inv.matches_record(rec))
             enqueue_subtree(idx);
         else
             mark_one(idx);
-        // Include ancestors (for :has/:focus-within) and following siblings (for +/~ combinators).
-        UiElementHandle parent = rec.parent;
-        if (any_private_rule_uses_sibling && parent.value < engine.ui_elements.size()) {
-            const auto& siblings = engine.ui_elements[parent.value].children;
-            bool after = false;
-            for (const UiElementHandle sib : siblings) {
-                if (after)
-                    enqueue_subtree(sib.value);
-                else if (sib.value == idx)
-                    after = true;
-            }
-        }
-        while (parent.value < visited.size()) {
-            if (any_private_has_ancestor)
-                enqueue_subtree(parent.value);
-            else
-                mark_one(parent.value);
-            parent = engine.ui_elements[parent.value].parent;
-        }
+        enqueue_following_siblings(handle);
+        for_each_has_ancestor(
+            handle, true, true,
+            [&](UiElementHandle anc) {
+                enqueue_subtree(anc.value);
+                enqueue_following_siblings(anc);
+            },
+            [&](UiElementHandle anc) { mark_one(anc.value); });
     }
     bool any_changed = false;
     for (const std::uint32_t index : visited_list) {

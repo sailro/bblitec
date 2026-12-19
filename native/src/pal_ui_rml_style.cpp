@@ -1597,17 +1597,70 @@ void UiRmlRuntime::sync_style_sheet(bool viewport_changed) {
     std::vector<const UiStyleRule*> element_rule_sources;
     bool any_private_state_rule = false;
     bool any_generated_state_rule = false;
-    const auto rule_uses_interaction_state = [](const UiStyleRule& rule) {
+    struct InteractionKinds {
+        bool hover = false;
+        bool focus = false;
+        bool focus_within = false;
+        bool nested_complex_hover = false;
+        bool nested_complex_focus = false;
+    };
+    const auto scan_interaction_kinds = [](const auto& self,
+                                           const std::vector<UiSelectorTest>& tests,
+                                           InteractionKinds& out, bool descend_has,
+                                           bool mark_complex_nested = false) -> void {
+        for (const UiSelectorTest& t : tests) {
+            switch (t.kind) {
+            case UiSelectorTestKind::Hover:
+            case UiSelectorTestKind::Active:
+            case UiSelectorTestKind::Disabled:
+            case UiSelectorTestKind::Checked:
+                out.hover = true;
+                break;
+            case UiSelectorTestKind::Focus:
+            case UiSelectorTestKind::FocusVisible:
+                out.focus = true;
+                break;
+            case UiSelectorTestKind::FocusWithin:
+                out.focus = true;
+                out.focus_within = true;
+                break;
+            case UiSelectorTestKind::Has:
+                if (!descend_has)
+                    break;
+                [[fallthrough]];
+            case UiSelectorTestKind::Not:
+            case UiSelectorTestKind::Is:
+            case UiSelectorTestKind::Where:
+                for (const auto& alt : t.alternatives) {
+                    const bool complex_alt =
+                        mark_complex_nested && t.kind != UiSelectorTestKind::Has && alt.size() > 1;
+                    InteractionKinds nested{};
+                    for (const UiSelectorStep& st : alt)
+                        self(self, st.tests, complex_alt ? nested : out, descend_has,
+                             mark_complex_nested);
+                    if (complex_alt) {
+                        out.hover = out.hover || nested.hover;
+                        out.focus = out.focus || nested.focus;
+                        out.focus_within = out.focus_within || nested.focus_within;
+                        if (nested.hover)
+                            out.nested_complex_hover = true;
+                        if (nested.focus)
+                            out.nested_complex_focus = true;
+                    }
+                }
+                break;
+            default:
+                break;
+            }
+        }
+    };
+    const auto rule_uses_interaction_state = [&](const UiStyleRule& rule) {
         if (rule.hover || rule.active || rule.focus_visible)
             return true;
-        for (const auto kind :
-             {UiSelectorTestKind::Hover, UiSelectorTestKind::Active, UiSelectorTestKind::Focus,
-              UiSelectorTestKind::FocusVisible, UiSelectorTestKind::FocusWithin,
-              UiSelectorTestKind::Disabled, UiSelectorTestKind::Checked}) {
-            if (ui_selector_uses_test(rule.sequence, kind))
-                return true;
-        }
-        return false;
+        InteractionKinds kinds{};
+        for (const UiSelectorStep& step : rule.sequence)
+            scan_interaction_kinds(scan_interaction_kinds, step.tests, kinds, true);
+        return kinds.hover || kinds.focus;
     };
     std::unordered_set<std::string> selector_attrs;
     const auto collect_selector_attrs =
@@ -1783,29 +1836,6 @@ void UiRmlRuntime::sync_style_sheet(bool viewport_changed) {
             break;
         }
     }
-    const auto selector_uses_nth_last = [&](std::size_t order_idx) {
-        if (order_idx >= selectors.size())
-            return false;
-        const std::string& sel = selectors[order_idx];
-        return sel.find(":nth-last-") != std::string::npos ||
-               sel.find(":last-of-type") != std::string::npos ||
-               sel.find(":only-of-type") != std::string::npos;
-    };
-    any_rule_uses_nth_last = false;
-    for (const auto& r : cached_private_style_rules) {
-        if (selector_uses_nth_last(r.rule_order)) {
-            any_rule_uses_nth_last = true;
-            break;
-        }
-    }
-    if (!any_rule_uses_nth_last) {
-        for (const auto& r : generated_rules_cache) {
-            if (selector_uses_nth_last(r.rule_order)) {
-                any_rule_uses_nth_last = true;
-                break;
-            }
-        }
-    }
     private_style_rules_dirty = true;
     cached_generated_rules = std::move(generated_rules_cache);
     generated_rule_index.clear();
@@ -1823,62 +1853,63 @@ void UiRmlRuntime::sync_style_sheet(bool viewport_changed) {
     decoration_descendant_inv.clear();
     decoration_sibling_inv.clear();
     interaction_descendant_inv.clear();
+    hover_has_ancestor_inv.clear();
+    hover_has_self_inv.clear();
+    focus_has_ancestor_inv.clear();
+    focus_has_self_inv.clear();
     tail_sibling_inv.clear();
-    any_private_has_ancestor = false;
-    any_interaction_has_ancestor = false;
+    any_tail_sibling_needs_all_preceding = false;
+    any_hover_has_non_ancestor = false;
+    any_focus_has_non_ancestor = false;
     {
-        const auto tests_have_has = [](const auto& self,
-                                       const std::vector<UiSelectorTest>& tests,
-                                       bool only_sibling_has) -> bool {
+        struct HasInteractionInfo {
+            bool hover = false;
+            bool focus = false;
+            bool hover_non_ancestor = false;
+            bool focus_non_ancestor = false;
+        };
+        const auto scan_has_interactions = [&](const auto& self,
+                                               const std::vector<UiSelectorTest>& tests,
+                                               HasInteractionInfo& out,
+                                               bool non_terminal_context) -> void {
             for (const UiSelectorTest& t : tests) {
                 if (t.kind == UiSelectorTestKind::Has) {
-                    if (!only_sibling_has)
-                        return true;
-                    for (const auto& alt : t.alternatives)
-                        for (const UiSelectorStep& st : alt)
+                    for (const auto& alt : t.alternatives) {
+                        bool sibling_rel = false;
+                        InteractionKinds kinds{};
+                        for (const UiSelectorStep& st : alt) {
                             if (st.relation == UiSelectorRelation::Next ||
                                 st.relation == UiSelectorRelation::Following)
-                                return true;
+                                sibling_rel = true;
+                            scan_interaction_kinds(scan_interaction_kinds, st.tests, kinds, true,
+                                                   true);
+                        }
+                        if (kinds.hover) {
+                            out.hover = true;
+                            if (sibling_rel || non_terminal_context || kinds.nested_complex_hover)
+                                out.hover_non_ancestor = true;
+                        }
+                        if (kinds.focus) {
+                            out.focus = true;
+                            if (sibling_rel || non_terminal_context || kinds.nested_complex_focus)
+                                out.focus_non_ancestor = true;
+                        }
+                    }
                 } else if (t.kind == UiSelectorTestKind::Not || t.kind == UiSelectorTestKind::Is ||
                            t.kind == UiSelectorTestKind::Where) {
-                    for (const auto& alt : t.alternatives)
-                        for (const UiSelectorStep& st : alt)
-                            if (self(self, st.tests, only_sibling_has))
-                                return true;
+                    for (const auto& alt : t.alternatives) {
+                        for (std::size_t si = 0; si < alt.size(); ++si) {
+                            self(self, alt[si].tests, out,
+                                 non_terminal_context || (si + 1 < alt.size()));
+                        }
+                    }
                 }
             }
-            return false;
-        };
-        const auto tests_have_interaction_state = [](const auto& self,
-                                                     const std::vector<UiSelectorTest>& tests)
-            -> bool {
-            for (const UiSelectorTest& t : tests) {
-                switch (t.kind) {
-                case UiSelectorTestKind::Hover:
-                case UiSelectorTestKind::Active:
-                case UiSelectorTestKind::Focus:
-                case UiSelectorTestKind::FocusVisible:
-                case UiSelectorTestKind::FocusWithin:
-                case UiSelectorTestKind::Disabled:
-                case UiSelectorTestKind::Checked:
-                    return true;
-                case UiSelectorTestKind::Has:
-                case UiSelectorTestKind::Not:
-                case UiSelectorTestKind::Is:
-                case UiSelectorTestKind::Where:
-                    for (const auto& alt : t.alternatives)
-                        for (const UiSelectorStep& st : alt)
-                            if (self(self, st.tests))
-                                return true;
-                    break;
-                default:
-                    break;
-                }
-            }
-            return false;
         };
         const auto index_step_into = [](const std::vector<UiSelectorTest>& tests,
                                         UiSelectorInvalidationSet& target) {
+            if (target.match_all)
+                return;
             for (const UiSelectorTest& t : tests) {
                 if (t.kind == UiSelectorTestKind::Id && !t.name.empty()) {
                     target.ids.insert(t.name);
@@ -1907,77 +1938,94 @@ void UiRmlRuntime::sync_style_sheet(bool viewport_changed) {
             }
             target.match_all = true;
         };
-        const auto collect_interaction_invalidation =
-            [&](const UiStyleRule& rule, bool include_subject, bool check_private_has_ancestor) {
-                if (rule.selector != UiStyleSelectorKind::Sequence)
-                    return;
-                const auto& steps = rule.sequence;
-                for (std::size_t i = 0; i < steps.size(); ++i) {
-                    const bool is_subject = i + 1 == steps.size();
-                    const bool has_non_local =
-                        tests_have_has(tests_have_has, steps[i].tests, is_subject);
-                    if (has_non_local) {
-                        any_interaction_has_ancestor = true;
-                        if (check_private_has_ancestor)
-                            any_private_has_ancestor = true;
-                    }
-                    if (!is_subject) {
-                        const auto next_rel = steps[i + 1].relation;
-                        if (next_rel != UiSelectorRelation::Next &&
-                            next_rel != UiSelectorRelation::Following &&
-                            !interaction_descendant_inv.match_all &&
-                            tests_have_interaction_state(tests_have_interaction_state,
-                                                         steps[i].tests)) {
-                            index_step_into(steps[i].tests, interaction_descendant_inv);
-                        }
-                    } else if (include_subject && !interaction_descendant_inv.match_all &&
-                               tests_have_interaction_state(tests_have_interaction_state,
-                                                            steps[i].tests)) {
-                        index_step_into(steps[i].tests, interaction_descendant_inv);
-                    }
+        const auto collect_interaction_invalidation = [&](const UiStyleRule& rule,
+                                                        bool include_subject) {
+            if (rule.selector != UiStyleSelectorKind::Sequence)
+                return;
+            const auto& steps = rule.sequence;
+            for (std::size_t i = 0; i < steps.size(); ++i) {
+                const bool is_subject = i + 1 == steps.size();
+                InteractionKinds direct_kinds{};
+                scan_interaction_kinds(scan_interaction_kinds, steps[i].tests, direct_kinds, false);
+                HasInteractionInfo has_info{};
+                scan_has_interactions(scan_has_interactions, steps[i].tests, has_info, false);
+                if (has_info.hover_non_ancestor)
+                    any_hover_has_non_ancestor = true;
+                if (has_info.focus_non_ancestor)
+                    any_focus_has_non_ancestor = true;
+                const bool needs_descendant_inv =
+                    !is_subject ? (steps[i + 1].relation != UiSelectorRelation::Next &&
+                                   steps[i + 1].relation != UiSelectorRelation::Following)
+                                : include_subject;
+                if (has_info.hover) {
+                    index_step_into(steps[i].tests, (!is_subject || include_subject)
+                                                        ? hover_has_ancestor_inv
+                                                        : hover_has_self_inv);
                 }
-            };
-        const auto collect_tail_sibling = [&](const UiStyleRule& rule, std::size_t) {
-            if (tail_sibling_inv.match_all || rule.selector != UiStyleSelectorKind::Sequence)
+                if (has_info.focus || direct_kinds.focus_within) {
+                    index_step_into(steps[i].tests, (!is_subject || include_subject)
+                                                        ? focus_has_ancestor_inv
+                                                        : focus_has_self_inv);
+                }
+                if (needs_descendant_inv && (direct_kinds.hover || direct_kinds.focus))
+                    index_step_into(steps[i].tests, interaction_descendant_inv);
+            }
+        };
+        const auto collect_tail_sibling = [&](const UiStyleRule& rule) {
+            if (rule.selector != UiStyleSelectorKind::Sequence)
                 return;
             const auto tests_have_tail = [](const auto& self,
                                             const std::vector<UiSelectorTest>& tests,
-                                            bool& non_terminal_hit) -> bool {
+                                            bool& non_terminal_hit,
+                                            bool& all_preceding_hit) -> bool {
+                bool found = false;
                 for (const UiSelectorTest& t : tests) {
-                    if (t.kind == UiSelectorTestKind::OnlyChild ||
-                        t.kind == UiSelectorTestKind::NthLastChild)
-                        return true;
-                    if (t.kind == UiSelectorTestKind::Has) {
+                    if (t.kind == UiSelectorTestKind::OnlyChild) {
+                        found = true;
+                    } else if (t.kind == UiSelectorTestKind::NthLastChild) {
+                        found = true;
+                        if (t.a != 0 || t.b != 1)
+                            all_preceding_hit = true;
+                    } else if (t.kind == UiSelectorTestKind::NthLastOfType ||
+                               t.kind == UiSelectorTestKind::OnlyOfType) {
+                        found = true;
+                        all_preceding_hit = true;
+                    } else if (t.kind == UiSelectorTestKind::Has) {
                         for (const auto& alt : t.alternatives)
                             for (const UiSelectorStep& st : alt)
-                                if (self(self, st.tests, non_terminal_hit)) {
+                                if (self(self, st.tests, non_terminal_hit, all_preceding_hit)) {
                                     non_terminal_hit = true;
-                                    return true;
+                                    found = true;
                                 }
                     } else if (t.kind == UiSelectorTestKind::Not ||
                                t.kind == UiSelectorTestKind::Is ||
                                t.kind == UiSelectorTestKind::Where) {
                         for (const auto& alt : t.alternatives) {
                             for (std::size_t si = 0; si < alt.size(); ++si) {
-                                if (self(self, alt[si].tests, non_terminal_hit)) {
+                                if (self(self, alt[si].tests, non_terminal_hit,
+                                         all_preceding_hit)) {
                                     if (si + 1 < alt.size())
                                         non_terminal_hit = true;
-                                    return true;
+                                    found = true;
                                 }
                             }
                         }
                     }
                 }
-                return false;
+                return found;
             };
             for (const UiSelectorStep& step : rule.sequence) {
                 bool non_terminal_hit = false;
-                if (tests_have_tail(tests_have_tail, step.tests, non_terminal_hit)) {
+                bool all_preceding_hit = false;
+                if (tests_have_tail(tests_have_tail, step.tests, non_terminal_hit,
+                                    all_preceding_hit)) {
+                    if (all_preceding_hit)
+                        any_tail_sibling_needs_all_preceding = true;
                     if (non_terminal_hit) {
                         tail_sibling_inv.match_all = true;
-                        return;
+                    } else {
+                        index_step_into(step.tests, tail_sibling_inv);
                     }
-                    index_step_into(step.tests, tail_sibling_inv);
                 }
             }
         };
@@ -2113,15 +2161,15 @@ void UiRmlRuntime::sync_style_sheet(bool viewport_changed) {
         for (std::size_t sorted_idx = 0; sorted_idx < private_order.size(); ++sorted_idx) {
             const UiStyleRule* rule = private_rule_sources[private_order[sorted_idx]];
             collect_rule_invalidation(*rule, private_descendant_inv, private_sibling_inv, false);
-            collect_interaction_invalidation(*rule, false, true);
-            collect_tail_sibling(*rule, cached_private_style_rules[sorted_idx].rule_order);
+            collect_interaction_invalidation(*rule, false);
+            collect_tail_sibling(*rule);
         }
         for (std::size_t idx = 0; idx < generated_rule_sources.size(); ++idx) {
             const UiStyleRule* rule = generated_rule_sources[idx];
             collect_rule_invalidation(*rule, decoration_descendant_inv, decoration_sibling_inv,
                                       false);
-            collect_interaction_invalidation(*rule, false, false);
-            collect_tail_sibling(*rule, cached_generated_rules[idx].rule_order);
+            collect_interaction_invalidation(*rule, false);
+            collect_tail_sibling(*rule);
         }
         for (std::size_t idx = 0; idx < element_rule_sources.size(); ++idx) {
             const UiStyleRule* rule = element_rule_sources[idx];
@@ -2152,19 +2200,13 @@ void UiRmlRuntime::sync_style_sheet(bool viewport_changed) {
                 }
             });
             if (declares_decoration) {
-                if (!any_rule_uses_nth_last &&
-                    selector_uses_nth_last(cached_element_rules[idx].rule_order))
-                    any_rule_uses_nth_last = true;
                 collect_rule_invalidation(*rule, decoration_descendant_inv, decoration_sibling_inv,
                                           declares_inherited_or_clip);
-                collect_interaction_invalidation(*rule, declares_inherited_or_clip, false);
-                collect_tail_sibling(*rule, cached_element_rules[idx].rule_order);
+                collect_interaction_invalidation(*rule, declares_inherited_or_clip);
+                collect_tail_sibling(*rule);
             } else if (cached_element_rules[idx].svg_external_inputs) {
-                if (!any_rule_uses_nth_last &&
-                    selector_uses_nth_last(cached_element_rules[idx].rule_order))
-                    any_rule_uses_nth_last = true;
-                collect_interaction_invalidation(*rule, true, false);
-                collect_tail_sibling(*rule, cached_element_rules[idx].rule_order);
+                collect_interaction_invalidation(*rule, true);
+                collect_tail_sibling(*rule);
             }
         }
     }

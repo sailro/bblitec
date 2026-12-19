@@ -44,23 +44,22 @@ namespace bbl::pal {
 struct SpriteUiSdlLayer {
     SDL_GPUTexture* texture = nullptr;
     SDL_GPUTexture* multisample = nullptr;
-    std::uint32_t width = 0;
-    std::uint32_t height = 0;
+    std::uint32_t backing_width = 0;
+    std::uint32_t backing_height = 0;
     SDL_GPUTextureFormat format = SDL_GPU_TEXTUREFORMAT_INVALID;
     SDL_GPUSampleCount samples = SDL_GPU_SAMPLECOUNT_1;
-    bool used = false;
 
     void release(SDL_GPUDevice* device, SdlUiTexturePool* pool = nullptr) noexcept {
         if (multisample) {
             if (pool)
-                pool->recycle(multisample, width, height, format, samples,
+                pool->recycle(multisample, backing_width, backing_height, format, samples,
                               SDL_GPU_TEXTUREUSAGE_COLOR_TARGET);
             else
                 SDL_ReleaseGPUTexture(device, multisample);
         }
         if (texture) {
             if (pool)
-                pool->recycle(texture, width, height, format, SDL_GPU_SAMPLECOUNT_1,
+                pool->recycle(texture, backing_width, backing_height, format, SDL_GPU_SAMPLECOUNT_1,
                               SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER);
             else
                 SDL_ReleaseGPUTexture(device, texture);
@@ -238,7 +237,6 @@ struct SpriteUiSdlResources {
     SDL_GPUBuffer* vertices = nullptr;
     SDL_GPUBuffer* indices = nullptr;
     SpriteUiSdlLayer layer;
-    std::vector<SpriteUiSdlLayer> group_layers;
     UiFilterSdlResources::Texture overlay;
     bool overlay_valid = false;
     UiTargetProfile profile{"sdl_gpu"};
@@ -246,6 +244,7 @@ struct SpriteUiSdlResources {
     std::unique_ptr<GpuBufferUploadBatch> uploads;
     std::vector<UiRenderVertex> remapped_vertices;
     std::vector<std::uint8_t> vertex_remapped;
+    std::vector<std::uint32_t> layer_remaining_uses;
     std::uint32_t vertex_capacity = 0;
     std::uint32_t index_capacity = 0;
     bool geometry_uploaded = false;
@@ -461,25 +460,27 @@ inline void ensure_sprite_ui_sdl_gpu_backdrop_pipeline(SDL_GPUDevice* device,
 inline void ensure_sprite_ui_sdl_gpu_layer(SDL_GPUDevice* device, SpriteUiSdlResources& ui,
                                            SpriteUiSdlLayer& layer, SDL_GPUTextureFormat format,
                                            SDL_GPUSampleCount samples, UiRunComposition composition,
-                                           std::uint32_t width, std::uint32_t height) {
-    if (layer.width != width || layer.height != height || layer.format != format ||
+                                           std::uint32_t width, std::uint32_t height,
+                                           bool bucket = false) {
+    const std::uint32_t bw = ui_backing_extent(width, bucket);
+    const std::uint32_t bh = ui_backing_extent(height, bucket);
+    if (layer.backing_width != bw || layer.backing_height != bh || layer.format != format ||
         layer.samples != samples) {
         layer.release(device, &ui.filters.pool);
-        layer.width = width;
-        layer.height = height;
+        layer.backing_width = bw;
+        layer.backing_height = bh;
         layer.format = format;
         layer.samples = samples;
     }
-    layer.used = true;
     const auto make_texture = [&](SDL_GPUSampleCount texture_samples, const char* target) {
         const SDL_GPUTextureUsageFlags usage =
             SDL_GPU_TEXTUREUSAGE_COLOR_TARGET |
             (texture_samples == SDL_GPU_SAMPLECOUNT_1 ? SDL_GPU_TEXTUREUSAGE_SAMPLER : 0);
         bool reused = false;
         SDL_GPUTexture* result =
-            ui.filters.pool.acquire(device, width, height, format, texture_samples, usage, &reused);
+            ui.filters.pool.acquire(device, bw, bh, format, texture_samples, usage, &reused);
         if (!reused)
-            ui.profile.allocated(target, width, height, gpu_sample_count_value(texture_samples),
+            ui.profile.allocated(target, bw, bh, gpu_sample_count_value(texture_samples),
                                  SDL_GPUTextureFormatTexelBlockSize(format));
         return result;
     };
@@ -545,9 +546,6 @@ inline void render_sprite_ui_sdl_gpu_frame(
         ui.overlay_valid = false;
         ui.overlay.release(device, &ui.filters.pool);
         ui.filters.begin_frame();
-        for (auto& group : ui.group_layers)
-            group.release(device, &ui.filters.pool);
-        ui.group_layers.clear();
         ui.filters.finish_frame(device, 0);
         if (cpu_sample)
             cpu_sample->resources_ms = monotonic_milliseconds() - started;
@@ -621,10 +619,35 @@ inline void render_sprite_ui_sdl_gpu_frame(
             cpu_sample->texture_bytes += source_texture.rgba->size();
     }
     const double textures_uploaded = cpu_sample ? monotonic_milliseconds() : 0;
+    const auto is_bucketed_group_layer = [&](std::uint32_t w, std::uint32_t h) noexcept {
+        return w != frame.width || h != frame.height;
+    };
     const bool upload_geometry = geometry_dirty || !ui.geometry_uploaded || recreate_vertices ||
                                  recreate_indices || textures_created_this_frame;
     if (upload_geometry) {
         const UiRenderVertex* vertex_data = frame.vertices.data();
+        bool remapped_initialized = false;
+        const auto ensure_remapped = [&]() {
+            if (remapped_initialized)
+                return;
+            ui.remapped_vertices.assign(frame.vertices.begin(), frame.vertices.end());
+            ui.vertex_remapped.assign(frame.vertices.size(), 0);
+            remapped_initialized = true;
+            vertex_data = ui.remapped_vertices.data();
+        };
+        const auto remap_uv_range = [&](std::size_t idx_begin, std::size_t idx_end, float u_scale,
+                                        float v_scale, float u_bias, float v_bias) {
+            ensure_remapped();
+            for (std::size_t ii = idx_begin; ii < idx_end; ++ii) {
+                const std::uint32_t vi = frame.indices[ii];
+                if (vi >= ui.remapped_vertices.size() || ui.vertex_remapped[vi])
+                    continue;
+                ui.vertex_remapped[vi] = 1;
+                UiRenderVertex& v = ui.remapped_vertices[vi];
+                v.u = v.u * u_scale + u_bias;
+                v.v = v.v * v_scale + v_bias;
+            }
+        };
         if (!ui.source_atlas.pages.empty() && !frame.draws.empty()) {
             struct AtlasedDrawRef {
                 std::size_t idx_begin;
@@ -665,25 +688,37 @@ inline void render_sprite_ui_sdl_gpu_frame(
                 }
             }
             // Pass 2: remap vertices for all draws whose texture remained atlased.
-            if (!atlased_draws.empty()) {
-                ui.remapped_vertices.assign(frame.vertices.begin(), frame.vertices.end());
-                ui.vertex_remapped.assign(frame.vertices.size(), 0);
-                for (const AtlasedDrawRef& ref : atlased_draws) {
-                    if (!ref.resource->is_atlased())
-                        continue;
-                    const auto& pl = ref.resource->atlas;
-                    for (std::size_t ii = ref.idx_begin; ii < ref.idx_end; ++ii) {
-                        const std::uint32_t vi = frame.indices[ii];
-                        if (vi >= ui.remapped_vertices.size() || ui.vertex_remapped[vi])
-                            continue;
-                        ui.vertex_remapped[vi] = 1;
-                        UiRenderVertex& v = ui.remapped_vertices[vi];
-                        v.u = v.u * pl.u_scale + pl.u_bias;
-                        v.v = v.v * pl.v_scale + pl.v_bias;
-                    }
-                }
-                vertex_data = ui.remapped_vertices.data();
+            for (const AtlasedDrawRef& ref : atlased_draws) {
+                if (!ref.resource->is_atlased())
+                    continue;
+                const auto& pl = ref.resource->atlas;
+                remap_uv_range(ref.idx_begin, ref.idx_end, pl.u_scale, pl.v_scale, pl.u_bias,
+                               pl.v_bias);
             }
+        }
+        // Remap unit UVs on composites and bucketed group-layer quads to their bucketed backing.
+        const auto remap_bucketed_quad = [&](std::size_t idx_begin, std::size_t idx_count,
+                                             std::uint32_t w, std::uint32_t h) {
+            const std::uint32_t bw = ui_backing_bucket(w);
+            const std::uint32_t bh = ui_backing_bucket(h);
+            if (bw == w && bh == h)
+                return;
+            const std::size_t idx_end =
+                std::min<std::size_t>(idx_begin + idx_count, frame.indices.size());
+            remap_uv_range(idx_begin, idx_end, ui_backing_uv_scale(w, bw),
+                           ui_backing_uv_scale(h, bh), 0.0f, 0.0f);
+        };
+        for (const UiLayerComposite& composite : frame.composites) {
+            if (composite.index_count) {
+                remap_bucketed_quad(composite.first_index, composite.index_count, composite.width,
+                                    composite.height);
+            }
+        }
+        for (const UiBoundedLayer& bounded : frame.bounded_layers) {
+            const auto w = static_cast<std::uint32_t>(bounded.rect.width);
+            const auto h = static_cast<std::uint32_t>(bounded.rect.height);
+            if (is_bucketed_group_layer(w, h))
+                remap_bucketed_quad(bounded.composite_first_index, 6u, w, h);
         }
         uploads.update(ui.vertices, vertex_data, vertex_bytes);
         uploads.update(ui.indices, frame.indices.data(), index_bytes);
@@ -710,10 +745,32 @@ inline void render_sprite_ui_sdl_gpu_frame(
                                            std::optional<SDL_FColor> segment_clear,
                                            std::size_t segment_start, bool has_external) {
         ui.filters.begin_frame();
-        for (auto& group : ui.group_layers)
-            group.used = false;
-        if (ui.group_layers.size() < frame.layer_count)
-            ui.group_layers.resize(frame.layer_count);
+        auto& layer_remaining_uses = ui.layer_remaining_uses;
+        layer_remaining_uses.assign(frame.layer_count + 1, 0);
+        for (std::size_t i = segment_start; i < frame.draws.size(); ++i) {
+            const std::uint32_t lid = frame.draws[i].layer;
+            if (lid > 0 && lid < layer_remaining_uses.size())
+                ++layer_remaining_uses[lid];
+        }
+        for (const UiRenderOperation& op : frame.operations) {
+            if (op.kind != UiRenderOperation::Kind::Composite)
+                continue;
+            const auto& comp = frame.composites[op.index];
+            if (comp.source > 0 && comp.source < layer_remaining_uses.size())
+                ++layer_remaining_uses[comp.source];
+            if (comp.destination > 0 && comp.destination < layer_remaining_uses.size())
+                ++layer_remaining_uses[comp.destination];
+        }
+        const auto consume_layer_uses = [&](std::uint32_t lid, std::uint32_t count) {
+            if (lid == 0 || lid >= layer_remaining_uses.size())
+                return;
+            if (layer_remaining_uses[lid] <= count) {
+                layer_remaining_uses[lid] = 0;
+                ui.filters.release_layer(device, lid);
+            } else {
+                layer_remaining_uses[lid] -= count;
+            }
+        };
         UiRunPolicy policy;
         for_each_ui_segment(
             frame,
@@ -731,9 +788,20 @@ inline void render_sprite_ui_sdl_gpu_frame(
                 const auto width = static_cast<std::uint32_t>(rect.width);
                 const auto height = static_cast<std::uint32_t>(rect.height);
                 const auto projection = ui_ortho_projection(width, height);
-                auto& run_layer = width != frame.width || height != frame.height
-                                      ? ui.group_layers[layer - 1]
-                                      : ui.layer;
+                const bool bucketed_group = is_bucketed_group_layer(width, height);
+                struct ScopedGroupLayer {
+                    SDL_GPUDevice* device = nullptr;
+                    SdlUiTexturePool* pool = nullptr;
+                    SpriteUiSdlLayer layer;
+                    ~ScopedGroupLayer() {
+                        if (device)
+                            layer.release(device, pool);
+                    }
+                };
+                ScopedGroupLayer scoped_group{bucketed_group ? device : nullptr, &ui.filters.pool,
+                                              {}};
+                auto& run_layer = bucketed_group ? scoped_group.layer : ui.layer;
+                const SDL_GPUViewport layer_viewport = sdl_ui_viewport(width, height);
                 policy.segment(
                     frame, draw_begin, draw_end, layer_samples.has_value(),
                     draw_target == segment_root, segment_clear.has_value(), has_external,
@@ -747,7 +815,7 @@ inline void render_sprite_ui_sdl_gpu_frame(
                         if (composition != UiRunComposition::blend)
                             ensure_sprite_ui_sdl_gpu_layer(device, ui, run_layer, target_format,
                                                            *layer_samples, composition, width,
-                                                           height);
+                                                           height, bucketed_group);
                         const auto targets =
                             ui_run_targets(composition, draw_target, run_layer.texture,
                                            run_layer.multisample, segment_clear);
@@ -762,6 +830,7 @@ inline void render_sprite_ui_sdl_gpu_frame(
                             SDL_BeginGPURenderPass(command, &color_target, 1, nullptr)};
                         if (!pass)
                             gpu_error("SDL_BeginGPURenderPass UI");
+                        SDL_SetGPUViewport(pass, &layer_viewport);
                         SDL_BindGPUVertexBuffers(pass, 0, &vertex_binding, 1);
                         SDL_BindGPUIndexBuffer(pass, &index_binding,
                                                SDL_GPU_INDEXELEMENTSIZE_32BIT);
@@ -848,6 +917,7 @@ inline void render_sprite_ui_sdl_gpu_frame(
                             SDL_BeginGPURenderPass(command, &composite_target, 1, nullptr)};
                         if (!composite_pass)
                             gpu_error("SDL_BeginGPURenderPass UI composite");
+                        SDL_SetGPUViewport(composite_pass, &layer_viewport);
                         SDL_BindGPUGraphicsPipeline(composite_pass, target_pipeline);
                         SDL_BindGPUVertexBuffers(composite_pass, 0, &vertex_binding, 1);
                         SDL_BindGPUIndexBuffer(composite_pass, &index_binding,
@@ -867,6 +937,7 @@ inline void render_sprite_ui_sdl_gpu_frame(
                                        layer_target.composite_first_index, 0, 0);
                         composite_pass.end();
                     });
+                consume_layer_uses(layer, static_cast<std::uint32_t>(draw_end - draw_begin));
             },
             [&](const UiRenderOperation& operation) {
                 policy.operation(frame, operation);
@@ -897,12 +968,10 @@ inline void render_sprite_ui_sdl_gpu_frame(
                         ui.sampler,
                         ui_composite_passes(composite, target_pipeline, ui.multiply_pipelines),
                         ui.filters, frame, operation.index);
+                    consume_layer_uses(composite.source, 1);
+                    consume_layer_uses(composite.destination, 1);
                 }
             });
-        for (auto& group : ui.group_layers)
-            if (!group.used)
-                group.release(device, &ui.filters.pool);
-        ui.group_layers.resize(frame.layer_count);
         ui.filters.finish_frame(device, frame.composites.size());
         ui.profile.composed(policy.counts);
     };
@@ -914,7 +983,7 @@ inline void render_sprite_ui_sdl_gpu_frame(
                                  ui.overlay.format != target_format;
             SDL_GPUTexture* overlay_target =
                 ui.overlay.ensure(device, frame.width, frame.height, target_format,
-                                  &ui.filters.pool);
+                                  &ui.filters.pool, false);
             if (resized || upload_geometry || !ui.overlay_valid) {
                 ui.overlay_valid = false;
                 SDL_GPUColorTargetInfo clear_target{};
@@ -1010,8 +1079,6 @@ inline void release_sprite_ui_sdl_gpu_resources(SDL_GPUDevice* device, SpriteUiS
     }
     ui.source_atlas.release_all(device);
     ui.layer.release(device);
-    for (auto& group : ui.group_layers)
-        group.release(device);
     ui.overlay.release(device);
     if (ui.vertices)
         SDL_ReleaseGPUBuffer(device, ui.vertices);

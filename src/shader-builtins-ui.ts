@@ -64,15 +64,22 @@ struct Filter {
     parameters: vec4<f32>,
     color: vec4<f32>,
     weights: array<vec4<f32>, 5>,
+    uvScale: vec4<f32>,
 };
 @group(3) @binding(0) var<uniform> effect: Filter;
 struct FragmentInput {
     @builtin(position) position: vec4<f32>,
     @location(0) uv: vec2<f32>,
 };
+fn clampBackingUv(uv: vec2<f32>, backingSize: vec2<f32>, scale: vec2<f32>) -> vec2<f32> {
+    let halfTexel = vec2<f32>(0.5) / backingSize;
+    return clamp(uv * scale, halfTexel, max(halfTexel, scale - halfTexel));
+}
 fn sampleSource(uv: vec2<f32>) -> vec4<f32> {
     if (any(uv < vec2<f32>(0.0)) || any(uv > vec2<f32>(1.0))) { return vec4<f32>(0.0); }
-    return textureSampleLevel(sourceTexture, sourceSampler, uv, 0.0);
+    let backingSize = vec2<f32>(textureDimensions(sourceTexture));
+    let clamped = clampBackingUv(uv, backingSize, effect.uvScale.xy);
+    return textureSampleLevel(sourceTexture, sourceSampler, clamped, 0.0);
 }
 @fragment
 fn mainFragment(input: FragmentInput) -> @location(0) vec4<f32> {
@@ -85,7 +92,7 @@ fn mainFragment(input: FragmentInput) -> @location(0) vec4<f32> {
         return vec4<f32>(transformed.rgb * transformed.a, transformed.a);
     }
     if (mode == 2u || mode == 3u) {
-        let size = vec2<f32>(textureDimensions(sourceTexture));
+        let size = vec2<f32>(textureDimensions(sourceTexture)) * effect.uvScale.xy;
         var sum = vec4<f32>(0.0);
         let radius = i32(effect.parameters.y);
         for (var tap = -radius; tap <= radius; tap++) {
@@ -98,16 +105,20 @@ fn mainFragment(input: FragmentInput) -> @location(0) vec4<f32> {
         return sum;
     }
     if (mode == 4u) {
-        // Linear sampling clamps at the layer edge. Weight the footprint inside
+        // Linear sampling clamps at the logical layer edge. Weight the footprint inside
         // the layer so the missing texels of a fractional shadow are transparent.
-        let size = vec2<f32>(textureDimensions(sourceTexture));
+        let backingSize = vec2<f32>(textureDimensions(sourceTexture));
+        let size = backingSize * effect.uvScale.xy;
         let point = input.uv * size - effect.parameters.zw;
         let coverage = clamp(min(point, size - point) + vec2<f32>(0.5), vec2<f32>(0.0), vec2<f32>(1.0));
-        let alpha = textureSampleLevel(sourceTexture, sourceSampler, point / size, 0.0).a;
+        let clamped = clampBackingUv(point / size, backingSize, effect.uvScale.xy);
+        let alpha = textureSampleLevel(sourceTexture, sourceSampler, clamped, 0.0).a;
         return effect.color * (alpha * coverage.x * coverage.y);
     }
     if (mode == 5u || mode == 6u) {
-        let dst = textureSampleLevel(secondaryTexture, secondarySampler, input.uv, 0.0);
+        let secondarySize = vec2<f32>(textureDimensions(secondaryTexture));
+        let clamped2 = clampBackingUv(input.uv, secondarySize, effect.uvScale.zw);
+        let dst = textureSampleLevel(secondaryTexture, secondarySampler, clamped2, 0.0);
         if (mode == 5u) { return source + dst * (1.0 - source.a); }
         // Premultiplied difference before the final source-over draw.
         let overlap = abs(source.rgb * dst.a - dst.rgb * source.a);

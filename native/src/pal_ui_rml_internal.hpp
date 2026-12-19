@@ -2360,11 +2360,63 @@ struct UiRmlRuntime {
         return ok;
     }
 
+    template <typename Fn>
+    void for_each_following_sibling(UiElementHandle handle, Fn&& fn) const {
+        if (handle.value >= engine.ui_elements.size())
+            return;
+        const UiElementHandle parent = engine.ui_elements[handle.value].parent;
+        if (parent.value == invalid_handle || parent.value >= engine.ui_elements.size())
+            return;
+        const auto& siblings = engine.ui_elements[parent.value].children;
+        bool seen = false;
+        for (const UiElementHandle sib : siblings) {
+            if (seen)
+                fn(sib);
+            else if (sib.value == handle.value)
+                seen = true;
+        }
+    }
+
+    template <typename SubtreeFn, typename SelfFn>
+    void for_each_has_ancestor(UiElementHandle handle, bool include_hover, bool include_focus,
+                               SubtreeFn&& on_subtree, SelfFn&& on_self) const {
+        const bool check_hover =
+            include_hover && (any_hover_has_non_ancestor || !hover_has_ancestor_inv.empty() ||
+                              !hover_has_self_inv.empty());
+        const bool check_focus =
+            include_focus && (any_focus_has_non_ancestor || !focus_has_ancestor_inv.empty() ||
+                              !focus_has_self_inv.empty());
+        if (!check_hover && !check_focus)
+            return;
+        if (handle.value >= engine.ui_elements.size())
+            return;
+        for (UiElementHandle cur = engine.ui_elements[handle.value].parent;
+             cur.value != invalid_handle && cur.value < engine.ui_elements.size();
+             cur = engine.ui_elements[cur.value].parent) {
+            const auto& anc = engine.ui_elements[cur.value];
+            const bool subtree_hit =
+                (check_hover &&
+                 (any_hover_has_non_ancestor || hover_has_ancestor_inv.matches_record(anc))) ||
+                (check_focus &&
+                 (any_focus_has_non_ancestor || focus_has_ancestor_inv.matches_record(anc)));
+            if (subtree_hit) {
+                on_subtree(cur);
+            } else if ((check_hover && hover_has_self_inv.matches_record(anc)) ||
+                       (check_focus && focus_has_self_inv.matches_record(anc))) {
+                on_self(cur);
+            }
+        }
+    }
+
     UiSelectorInvalidationSet private_descendant_inv;
     UiSelectorInvalidationSet private_sibling_inv;
     UiSelectorInvalidationSet decoration_descendant_inv;
     UiSelectorInvalidationSet decoration_sibling_inv;
     UiSelectorInvalidationSet interaction_descendant_inv;
+    UiSelectorInvalidationSet hover_has_ancestor_inv;
+    UiSelectorInvalidationSet hover_has_self_inv;
+    UiSelectorInvalidationSet focus_has_ancestor_inv;
+    UiSelectorInvalidationSet focus_has_self_inv;
     UiSelectorInvalidationSet tail_sibling_inv;
 
     bool any_intrinsic_dirty = false;
@@ -2376,11 +2428,11 @@ struct UiRmlRuntime {
     bool last_sync_had_form_state_dirty = false;
     bool private_style_rules_dirty = true;
     bool any_private_rule_uses_has = false;
-    bool any_private_has_ancestor = false;
-    bool any_interaction_has_ancestor = false;
+    bool any_hover_has_non_ancestor = false;
+    bool any_focus_has_non_ancestor = false;
     bool any_private_rule_uses_sibling = false;
     bool any_rule_uses_sibling = false;
-    bool any_rule_uses_nth_last = false;
+    bool any_tail_sibling_needs_all_preceding = false;
     bool last_sync_was_full = true;
     bool last_sync_pruned = false;
     bool last_hover_changed = false;

@@ -115,34 +115,52 @@ struct SdlUiTexturePool {
     }
 };
 
+inline SDL_GPUViewport sdl_ui_viewport(std::uint32_t width, std::uint32_t height) noexcept {
+    return {0.0f, 0.0f, static_cast<float>(width), static_cast<float>(height), 0.0f, 1.0f};
+}
+
 struct UiFilterSdlResources {
     struct Texture {
         static constexpr SDL_GPUTextureUsageFlags default_usage =
             SDL_GPU_TEXTUREUSAGE_SAMPLER | SDL_GPU_TEXTUREUSAGE_COLOR_TARGET;
         SDL_GPUTexture* value = nullptr;
         std::uint32_t width = 0, height = 0;
+        std::uint32_t backing_width = 0, backing_height = 0;
         SDL_GPUTextureFormat format = SDL_GPU_TEXTUREFORMAT_INVALID;
+        float u_scale() const noexcept { return ui_backing_uv_scale(width, backing_width); }
+        float v_scale() const noexcept { return ui_backing_uv_scale(height, backing_height); }
         void release(SDL_GPUDevice* device, SdlUiTexturePool* pool = nullptr) {
             if (value) {
                 if (pool)
-                    pool->recycle(value, width, height, format, SDL_GPU_SAMPLECOUNT_1,
-                                  default_usage);
+                    pool->recycle(value, backing_width, backing_height, format,
+                                  SDL_GPU_SAMPLECOUNT_1, default_usage);
                 else
                     SDL_ReleaseGPUTexture(device, value);
             }
             *this = {};
         }
         SDL_GPUTexture* ensure(SDL_GPUDevice* device, std::uint32_t w, std::uint32_t h,
-                               SDL_GPUTextureFormat f, SdlUiTexturePool* pool = nullptr) {
-            if (!value || width != w || height != h || format != f) {
+                               SDL_GPUTextureFormat f, SdlUiTexturePool* pool = nullptr,
+                               bool bucket = true, bool* allocated = nullptr) {
+            const std::uint32_t bw = ui_backing_extent(w, bucket);
+            const std::uint32_t bh = ui_backing_extent(h, bucket);
+            bool fresh = false;
+            if (!value || backing_width != bw || backing_height != bh || format != f) {
                 release(device, pool);
-                value = pool ? pool->acquire(device, w, h, f, SDL_GPU_SAMPLECOUNT_1, default_usage)
-                             : create_frame_texture(device, f, SDL_GPU_SAMPLECOUNT_1, w, h,
+                bool reused = false;
+                value = pool ? pool->acquire(device, bw, bh, f, SDL_GPU_SAMPLECOUNT_1,
+                                             default_usage, &reused)
+                             : create_frame_texture(device, f, SDL_GPU_SAMPLECOUNT_1, bw, bh,
                                                     default_usage);
-                width = w;
-                height = h;
+                fresh = !reused;
+                backing_width = bw;
+                backing_height = bh;
                 format = f;
             }
+            if (allocated)
+                *allocated = fresh;
+            width = w;
+            height = h;
             return value;
         }
     };
@@ -159,6 +177,12 @@ struct UiFilterSdlResources {
 
     void begin_frame() { begin_ui_filter_frame(layers); }
     void reset_layer(std::uint32_t id) { reset_ui_filter_layer(layers, id); }
+    void release_layer(SDL_GPUDevice* device, std::uint32_t id) {
+        if (id > 0 && id <= layers.size()) {
+            layers[id - 1].texture.release(device, &pool);
+            layers[id - 1].used = false;
+        }
+    }
     void finish_frame(SDL_GPUDevice* device, std::size_t count) {
         finish_ui_filter_frame(
             layers, workspaces, count, [&](Layer& layer) { layer.texture.release(device, &pool); },
@@ -184,10 +208,16 @@ struct UiFilterSdlResources {
         if (id == 0)
             return root;
         auto& layer = resolve_ui_filter_layer(
-            layers, profile, frame, id, SDL_GPUTextureFormatTexelBlockSize(format),
-            [](const Layer& candidate) { return candidate.texture.value != nullptr; },
+            layers, frame, id,
             [&](Layer& candidate, std::uint32_t width, std::uint32_t height) {
-                static_cast<void>(candidate.texture.ensure(device, width, height, format, &pool));
+                bool allocated = false;
+                static_cast<void>(candidate.texture.ensure(device, width, height, format, &pool,
+                                                           true, &allocated));
+                if (allocated) {
+                    profile.allocated("filter-layer", candidate.texture.backing_width,
+                                      candidate.texture.backing_height, 1,
+                                      SDL_GPUTextureFormatTexelBlockSize(format));
+                }
             },
             [&](Layer& candidate) {
                 SDL_GPUColorTargetInfo attachment{};
@@ -243,6 +273,10 @@ inline void render_ui_composite_sdl_gpu(
         const SDL_GPUBufferBinding vertex_binding{vertices, 0}, index_binding{indices, 0};
         const SDL_GPUTextureSamplerBinding texture{sampled_texture, sampler};
         const auto destination_rect = ui_layer_target(frame, composite.destination).rect;
+        const SDL_GPUViewport viewport =
+            sdl_ui_viewport(static_cast<std::uint32_t>(destination_rect.width),
+                            static_cast<std::uint32_t>(destination_rect.height));
+        SDL_SetGPUViewport(pass, &viewport);
         const auto projection =
             ui_ortho_projection(static_cast<std::uint32_t>(destination_rect.width),
                                 static_cast<std::uint32_t>(destination_rect.height));
@@ -308,14 +342,19 @@ inline void render_ui_composite_sdl_gpu(
                 SdlRenderPass pass{SDL_BeginGPURenderPass(command, &attachment, 1, nullptr)};
                 if (!pass)
                     gpu_error("SDL_BeginGPURenderPass UI filter");
+                const SDL_GPUViewport viewport = sdl_ui_viewport(draw.width, draw.height);
+                SDL_SetGPUViewport(pass, &viewport);
                 SDL_BindGPUGraphicsPipeline(pass, resources.pipeline);
+                const auto& input_tex = textures.get(draw.input);
+                const auto& secondary_tex = textures.get(draw.secondary);
                 const std::array<SDL_GPUTextureSamplerBinding, 2> bindings{
-                    {{textures.get(draw.input).value, sampler},
-                     {textures.get(draw.secondary).value, sampler}}};
+                    {{input_tex.value, sampler}, {secondary_tex.value, sampler}}};
                 SDL_BindGPUFragmentSamplers(pass, 0, bindings.data(),
                                             static_cast<Uint32>(bindings.size()));
-                SdlGpuWriteDevice{}.write_fragment_uniform(command, 0, &draw.uniforms,
-                                                           sizeof(draw.uniforms));
+                UiFilterUniforms uniforms = draw.uniforms;
+                uniforms.uv_scale = {input_tex.u_scale(), input_tex.v_scale(),
+                                     secondary_tex.u_scale(), secondary_tex.v_scale()};
+                SdlGpuWriteDevice{}.write_fragment_uniform(command, 0, &uniforms, sizeof(uniforms));
                 SDL_DrawGPUPrimitives(pass, 3, 1, 0, 0);
                 pass.end();
             }

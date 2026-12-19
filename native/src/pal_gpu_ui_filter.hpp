@@ -58,13 +58,13 @@ inline void release_ui_filter_pools(Layers& layers, Workspaces& workspaces,
 }
 
 /**
- * Validate, profile, allocate, and lazily clear one retained non-root UI layer
+ * Validate, allocate, and lazily clear one retained non-root UI layer
  * (`id > 0`). Returns a reference to the resolved layer record.
+ * `ensure_texture` owns `UiTargetProfile::allocated` logging when a fresh GPU
+ * resource is actually created.
  */
-template <class Layers, class HasTexture, class EnsureTexture, class ClearLayer>
-inline auto& resolve_ui_filter_layer(Layers& layers, UiTargetProfile& profile,
-                                     const UiRenderFrame& frame, std::uint32_t id,
-                                     std::uint32_t texel_bytes, HasTexture&& has_texture,
+template <class Layers, class EnsureTexture, class ClearLayer>
+inline auto& resolve_ui_filter_layer(Layers& layers, const UiRenderFrame& frame, std::uint32_t id,
                                      EnsureTexture&& ensure_texture, ClearLayer&& clear_layer) {
     if (id > frame.layer_count) {
         throw std::runtime_error("Invalid retained UI layer.");
@@ -76,9 +76,6 @@ inline auto& resolve_ui_filter_layer(Layers& layers, UiTargetProfile& profile,
     const auto rect = ui_layer_target(frame, id).rect;
     const auto width = static_cast<std::uint32_t>(rect.width);
     const auto height = static_cast<std::uint32_t>(rect.height);
-    if (!has_texture(layer) || layer.texture.width != width || layer.texture.height != height) {
-        profile.allocated("filter-layer", width, height, 1, texel_bytes);
-    }
     ensure_texture(layer, width, height);
     if (!layer.used) {
         clear_layer(layer);
