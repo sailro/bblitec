@@ -68,6 +68,12 @@ struct SpriteUiSdlLayer {
     }
 };
 
+struct SpriteUiSdlTexture {
+    SDL_GPUTexture* texture = nullptr;
+    std::uint32_t width = 0;
+    std::uint32_t height = 0;
+};
+
 struct SpriteUiSdlResources {
     UiBackdropSdlResources backdrop;
     UiFilterSdlResources filters;
@@ -87,7 +93,7 @@ struct SpriteUiSdlResources {
     UiFilterSdlResources::Texture overlay;
     bool overlay_valid = false;
     UiTargetProfile profile{"sdl_gpu"};
-    std::unordered_map<std::uint64_t, UiCachedTexture<SDL_GPUTexture*>> textures;
+    std::unordered_map<std::uint64_t, UiCachedTexture<SpriteUiSdlTexture>> textures;
     std::unique_ptr<GpuBufferUploadBatch> uploads;
     std::uint32_t vertex_capacity = 0;
     std::uint32_t index_capacity = 0;
@@ -367,7 +373,15 @@ inline void render_sprite_ui_sdl_gpu_frame(
     std::optional<SDL_FColor> destination_clear = std::nullopt, bool geometry_dirty = true) {
     const double started = cpu_sample ? monotonic_milliseconds() : 0;
     const auto released = prune_ui_texture_cache(
-        ui.textures, [device](SDL_GPUTexture* texture) { SDL_ReleaseGPUTexture(device, texture); });
+        ui.textures, [device, &pool = ui.filters.pool](SpriteUiSdlTexture& entry) {
+            if (entry.width > 0 && entry.height > 0) {
+                pool.recycle(device, entry.texture, entry.width, entry.height,
+                             SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, SDL_GPU_SAMPLECOUNT_1,
+                             SDL_GPU_TEXTUREUSAGE_SAMPLER);
+            } else {
+                SDL_ReleaseGPUTexture(device, entry.texture);
+            }
+        });
     if (cpu_sample)
         cpu_sample->textures_released += released;
     if ((frame.draws.empty() && frame.operations.empty()) || frame.width == 0 ||
@@ -429,26 +443,25 @@ inline void render_sprite_ui_sdl_gpu_frame(
             continue;
         }
         textures_created_this_frame = true;
-        SDL_GPUTextureCreateInfo texture_info{};
-        texture_info.type = SDL_GPU_TEXTURETYPE_2D;
-        texture_info.format = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
-        texture_info.usage = SDL_GPU_TEXTUREUSAGE_SAMPLER;
-        texture_info.width = source_texture.width;
-        texture_info.height = source_texture.height;
-        texture_info.layer_count_or_depth = 1;
-        texture_info.num_levels = 1;
-        texture_info.sample_count = SDL_GPU_SAMPLECOUNT_1;
-        OwnedSdlTexture texture_owner{SDL_CreateGPUTexture(device, &texture_info), {device}};
-        auto* texture = texture_owner.get();
+        bool reused = false;
+        SDL_GPUTexture* texture = ui.filters.pool.acquire(
+            device, source_texture.width, source_texture.height,
+            SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, SDL_GPU_SAMPLECOUNT_1,
+            SDL_GPU_TEXTUREUSAGE_SAMPLER, &reused);
         if (!texture)
             gpu_error("SDL_CreateGPUTexture UI source");
+        OwnedSdlTexture texture_owner{texture, {device}};
         uploads.upload_texture_region(texture, 0, 0, source_texture.width, source_texture.height,
                                       *source_texture.rgba);
-        ui.textures.emplace(source_texture.id,
-                            UiCachedTexture<SDL_GPUTexture*>{texture, source_texture.rgba});
+        ui.textures.emplace(
+            source_texture.id,
+            UiCachedTexture<SpriteUiSdlTexture>{
+                SpriteUiSdlTexture{texture, source_texture.width, source_texture.height},
+                source_texture.rgba});
         static_cast<void>(texture_owner.release());
         if (cpu_sample) {
-            ++cpu_sample->textures_created;
+            if (!reused)
+                ++cpu_sample->textures_created;
             cpu_sample->texture_bytes += source_texture.rgba->size();
         }
     }
@@ -556,8 +569,9 @@ inline void render_sprite_ui_sdl_gpu_frame(
                                     texture = cached_texture;
                                 } else {
                                     const auto owned = ui.textures.find(draw.texture_id);
-                                    texture = owned == ui.textures.end() ? nullptr
-                                                                         : owned->second.resource;
+                                    texture = owned == ui.textures.end()
+                                                  ? nullptr
+                                                  : owned->second.resource.texture;
                                     if constexpr (!std::is_same_v<ExternalTexture, std::nullptr_t>) {
                                         if (!texture)
                                             texture = external_texture(draw.texture_id);
@@ -763,7 +777,7 @@ inline void release_sprite_ui_sdl_gpu_resources(SDL_GPUDevice* device, SpriteUiS
     ui.filters.release(device);
     for (const auto& [id, texture] : ui.textures) {
         static_cast<void>(id);
-        SDL_ReleaseGPUTexture(device, texture.resource);
+        SDL_ReleaseGPUTexture(device, texture.resource.texture);
     }
     ui.layer.release(device);
     for (auto& group : ui.group_layers)

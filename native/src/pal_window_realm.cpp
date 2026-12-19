@@ -2333,6 +2333,11 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                 taken.hit_point = services->hit_point;
                 return taken;
             };
+            bool display_metrics_cached = false;
+            float cached_density = 1.0f;
+            float cached_pixel_density = 1.0f;
+            decltype(window_safe_area(window.get(), display)) cached_safe_area{};
+            InputCapabilities cached_input_caps{};
             const auto update_layout = [&](std::optional<TakenDocument> pre_taken = std::nullopt) {
                 TakenDocument taken;
                 if (pre_taken) {
@@ -2376,15 +2381,22 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                     set_ui_rml_dirty_indices(*ui, has_dirty_indices ? &dirty_indices : nullptr,
                                              prev_display_rev);
                 }
-                const auto density = SDL_GetWindowDisplayScale(window.get());
-                next_layout.pixel_ratio = density > 0 ? density : 1;
-                const auto pixel_density = SDL_GetWindowPixelDensity(window.get());
+                const bool targeted_flush = next_layout.metric_target.value != invalid_handle;
+                if (!targeted_flush || !display_metrics_cached) {
+                    const auto density = SDL_GetWindowDisplayScale(window.get());
+                    cached_density = density > 0 ? density : 1.0f;
+                    const auto pixel_density = SDL_GetWindowPixelDensity(window.get());
+                    cached_pixel_density = pixel_density > 0 ? pixel_density : 1.0f;
+                    cached_safe_area = window_safe_area(window.get(), display);
+                    cached_input_caps = platform_input_capabilities();
+                    display_metrics_cached = true;
+                }
+                next_layout.pixel_ratio = cached_density;
                 update_engine_canvas_metrics(display, width, height, next_layout.pixel_ratio,
-                                             pixel_density > 0 ? pixel_density : 1,
-                                             window_safe_area(window.get(), display));
+                                             cached_pixel_density, cached_safe_area);
                 // One read of the pointing devices per frame, for the page and the realm; the
                 // page reads the motion preference itself, only while a sheet observes it.
-                next_layout.input = platform_input_capabilities();
+                next_layout.input = cached_input_caps;
                 supply_ui_rml_media_device(*ui, std::nullopt, next_layout.input);
                 if (input_time)
                     set_ui_rml_time(*ui, input_time);
@@ -2552,6 +2564,7 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
             bool running = true;
             while (running && !finished) {
                 co_yield true;
+                display_metrics_cached = false;
                 const double started = cpu_profile ? monotonic_milliseconds() : 0;
                 serve_window_requests(*services, window.get(), page_fullscreen, display);
                 serve_message_box(*services, window.get());

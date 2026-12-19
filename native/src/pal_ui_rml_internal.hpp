@@ -1467,7 +1467,8 @@ struct UiRmlRuntime {
      * scrollbar styles on scroll owners, scheme and accent on every element.
      */
     bool sync_control_states(const std::vector<Rml::Element*>* roots = nullptr,
-                             const std::vector<Rml::Element*>* self_elements = nullptr);
+                             const std::vector<Rml::Element*>* self_elements = nullptr,
+                             bool include_scheme = true);
 
     bool update_density_ratio();
 
@@ -1839,7 +1840,10 @@ struct UiRmlRuntime {
 
     bool sync_container_queries();
 
-    bool sync_hover_states(std::vector<std::uint32_t>* changed_indices = nullptr);
+    bool sync_hover_state_element(std::uint32_t index, std::vector<std::uint32_t>* changed_indices);
+    bool sync_hover_states(std::vector<std::uint32_t>* changed_indices = nullptr,
+                           const std::vector<UiElementHandle>* dirty_roots = nullptr,
+                           const std::vector<UiElementHandle>* dirty_self = nullptr);
     bool sync_hover_private_styles(const std::vector<std::uint32_t>& changed_indices);
 
     bool sync_text_form_metrics();
@@ -1897,7 +1901,9 @@ struct UiRmlRuntime {
     bool sync_outlines(bool styles_changed = true,
                        const std::vector<UiElementHandle>* dirty_roots = nullptr,
                        const std::vector<UiElementHandle>* dirty_self = nullptr);
+    bool sync_transform_origin_element(std::uint32_t index, bool& any_remaining);
     bool sync_transform_origins();
+    bool sync_transform_origins_for_ancestors(UiElementHandle target);
     bool flush_deferred_paint();
 
     void update_intrinsic_widths();
@@ -1962,7 +1968,7 @@ struct UiRmlRuntime {
      * A percentage viewport is the root's size only where no author style sets one, which
      * RmlUi has no presentation-hint level for: an author size is required.
      */
-    void check_percentage_svg_viewports() const;
+    void check_percentage_svg_viewports();
 
     bool sync_svg_computed_styles();
 
@@ -2187,6 +2193,7 @@ struct UiRmlRuntime {
         dirty_decoration_subtree_handles.clear();
         dirty_decoration_sibling_handles.clear();
         dirty_decoration_self_handles.clear();
+        last_sync_had_form_state_dirty = false;
     }
 
     bool defer_non_target_svg() const noexcept {
@@ -2220,8 +2227,12 @@ struct UiRmlRuntime {
     UiSelectorInvalidationSet decoration_sibling_inv;
 
     bool any_intrinsic_dirty = false;
+    bool has_intrinsic_min_width = false;
     bool tree_structure_or_selector_changed = false;
     bool svg_structure_changed = false;
+    bool svg_elements_list_dirty = false;
+    bool percentage_viewport_svg_dirty = false;
+    bool last_sync_had_form_state_dirty = false;
     bool private_style_rules_dirty = true;
     bool any_private_rule_uses_has = false;
     bool any_private_rule_uses_sibling = false;
@@ -2233,9 +2244,12 @@ struct UiRmlRuntime {
     bool deferred_paint_gradient_refresh = false;
     bool deferred_paint_gradient_update = false;
     bool deferred_paint_backgrounds = false;
+    bool deferred_paint_control_scheme = false;
     bool deferred_paint_outlines = false;
     bool deferred_paint_outlines_styles_changed = false;
+    bool deferred_paint_transform_origins = false;
     bool connected_indices_dirty = false;
+    std::vector<std::uint8_t> newly_added_scratch;
     void ensure_connected_indices_clean();
     std::vector<std::uint8_t> in_connected_list;
     std::uint32_t sync_updated_count = 0;

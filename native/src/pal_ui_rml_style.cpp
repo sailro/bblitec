@@ -2379,6 +2379,8 @@ const ResolvedUiStyle& UiRmlRuntime::resolved_style_attribute(UiElementHandle ha
     const bool cacheable = style.size() <= 1024 && declarations.size() <= 4096;
     // Keep layout hints and outside outlines separate from RmlUi's style attribute.
     projected.intrinsic_min_width = take_css_declaration(declarations, "--bbl-intrinsic-min-width");
+    if (!projected.intrinsic_min_width.empty())
+        has_intrinsic_min_width = true;
     projected.outline = take_css_declaration(declarations, "--bbl-outline");
     projected.outline_offset = take_css_declaration(declarations, "--bbl-outline-offset");
     // Keep changing user-authored CSS from accumulating for the page lifetime.
@@ -2594,63 +2596,89 @@ bool UiRmlRuntime::sync_outlines(bool styles_changed,
     return changed;
 }
 
+bool UiRmlRuntime::sync_transform_origin_element(std::uint32_t index, bool& any_remaining) {
+    if (index >= projected_elements.size())
+        return false;
+    auto& projected = projected_elements[index];
+    auto* element = projected.element;
+    if (!element)
+        return false;
+    const Rml::Property* prop = element->GetLocalProperty("--bbl-transform-origin");
+    if (!prop) {
+        if (!projected.resolved_transform_origin.empty()) {
+            projected.resolved_transform_origin.clear();
+            element->RemoveProperty("transform-origin");
+            return true;
+        }
+        return false;
+    }
+    any_remaining = true;
+    const std::string raw = prop->ToString();
+    if (raw.empty())
+        return false;
+    const Rml::Vector2f border = element->GetBox().GetSize(Rml::BoxArea::Border);
+    const float ratio = Rml::ElementUtilities::GetDensityIndependentPixelRatio(element);
+    const double box_w = ratio > 0.0f ? static_cast<double>(border.x / ratio) : 0.0;
+    const double box_h = ratio > 0.0f ? static_cast<double>(border.y / ratio) : 0.0;
+    Rml::StringList tokens;
+    Rml::StringUtilities::ExpandString(tokens, raw, ' ', '(', ')', true);
+    std::string resolved;
+    for (std::size_t i = 0; i < tokens.size(); ++i) {
+        if (i > 0)
+            resolved += ' ';
+        const std::string& token = tokens[i];
+        const std::string lower = js::string_lower(token);
+        if (lower.starts_with("calc(") || lower.starts_with("min(") ||
+            lower.starts_with("max(") || lower.starts_with("clamp(")) {
+            const double ref = i == 0 ? box_w : i == 1 ? box_h : 0.0;
+            UiLengthMath math(lower, viewport_width / density_ratio,
+                              viewport_height / density_ratio, root_font_size, true);
+            resolved += detail::css_serialized_number(math.resolve_against(ref)) + "dp";
+        } else {
+            resolved += rml_css_density_units(token);
+        }
+    }
+    if (resolved != projected.resolved_transform_origin) {
+        projected.resolved_transform_origin = resolved;
+        element->SetProperty("transform-origin", resolved);
+        return true;
+    }
+    return false;
+}
+
 bool UiRmlRuntime::sync_transform_origins() {
     if (!has_custom_transform_origin)
         return false;
     ensure_connected_indices_clean();
     bool changed = false;
     bool any_remaining = false;
-    for (const auto index : connected_indices) {
-        auto& projected = projected_elements[index];
-        auto* element = projected.element;
-        if (!element)
-            continue;
-        const Rml::Property* prop = element->GetLocalProperty("--bbl-transform-origin");
-        if (!prop) {
-            if (!projected.resolved_transform_origin.empty()) {
-                projected.resolved_transform_origin.clear();
-                element->RemoveProperty("transform-origin");
-                changed = true;
-            }
-            continue;
-        }
-        any_remaining = true;
-        const std::string raw = prop->ToString();
-        if (raw.empty())
-            continue;
-        const Rml::Vector2f border = element->GetBox().GetSize(Rml::BoxArea::Border);
-        const float ratio = Rml::ElementUtilities::GetDensityIndependentPixelRatio(element);
-        const double box_w = ratio > 0.0f ? static_cast<double>(border.x / ratio) : 0.0;
-        const double box_h = ratio > 0.0f ? static_cast<double>(border.y / ratio) : 0.0;
-        Rml::StringList tokens;
-        Rml::StringUtilities::ExpandString(tokens, raw, ' ', '(', ')', true);
-        std::string resolved;
-        for (std::size_t i = 0; i < tokens.size(); ++i) {
-            if (i > 0)
-                resolved += ' ';
-            const std::string& token = tokens[i];
-            const std::string lower = js::string_lower(token);
-            if (lower.starts_with("calc(") || lower.starts_with("min(") ||
-                lower.starts_with("max(") || lower.starts_with("clamp(")) {
-                const double ref = i == 0 ? box_w : i == 1 ? box_h : 0.0;
-                UiLengthMath math(lower, viewport_width / density_ratio,
-                                  viewport_height / density_ratio, root_font_size, true);
-                resolved += detail::css_serialized_number(math.resolve_against(ref)) + "dp";
-            } else {
-                resolved += rml_css_density_units(token);
-            }
-        }
-        if (resolved != projected.resolved_transform_origin) {
-            projected.resolved_transform_origin = resolved;
-            element->SetProperty("transform-origin", resolved);
-            changed = true;
-        }
-    }
+    for (const auto index : connected_indices)
+        changed = sync_transform_origin_element(index, any_remaining) || changed;
     has_custom_transform_origin = any_remaining;
     return changed;
 }
 
+bool UiRmlRuntime::sync_transform_origins_for_ancestors(UiElementHandle target) {
+    if (!has_custom_transform_origin || target.value >= engine.ui_elements.size())
+        return false;
+    bool changed = false;
+    bool unused_remaining = false;
+    UiElementHandle cur = target;
+    for (std::size_t depth = 0;
+         depth < engine.ui_elements.size() && cur.value != invalid_handle &&
+         cur.value < engine.ui_elements.size();
+         ++depth) {
+        changed = sync_transform_origin_element(cur.value, unused_remaining) || changed;
+        cur = engine.ui_elements[cur.value].parent;
+    }
+    return changed;
+}
+
 void UiRmlRuntime::update_intrinsic_widths() {
+    if (!has_intrinsic_min_width) {
+        any_intrinsic_dirty = false;
+        return;
+    }
     ensure_connected_indices_clean();
     struct IntrinsicChild {
         Rml::Element* element = nullptr;
@@ -2677,14 +2705,16 @@ void UiRmlRuntime::update_intrinsic_widths() {
     }
     any_intrinsic_dirty = false;
     if (cleared_width)
-        context->Update();
+        context->Update(false);
 
+    bool any_intrinsic_present = false;
     std::vector<IntrinsicParent> parents;
     for (const auto index : connected_indices) {
         ProjectedUiElement& projected = projected_elements[index];
         if (!projected.element || projected.intrinsic_min_width.empty()) {
             continue;
         }
+        any_intrinsic_present = true;
         if (!projected.element->IsDisplayed()) {
             continue;
         }
@@ -2721,6 +2751,8 @@ void UiRmlRuntime::update_intrinsic_widths() {
             parents.push_back(std::move(parent));
         }
     }
+    if (!any_intrinsic_present && !cleared_width)
+        has_intrinsic_min_width = false;
     if (parents.empty())
         return;
 

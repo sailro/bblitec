@@ -466,6 +466,9 @@ void UiRmlRuntime::append_element(Rml::Element& parent, UiElementHandle handle) 
         const auto projected_name = projected_attribute_name(record, name);
         if (name == "style" || !projected_name)
             continue;
+        if (*projected_name == "data-bbl-viewport-width" ||
+            *projected_name == "data-bbl-viewport-height")
+            percentage_viewport_svg_dirty = true;
         raw->SetAttribute(*projected_name, projected_element_attribute(record, name, source_value));
     }
     if (record.tag == "input" && record.checked) {
@@ -482,6 +485,8 @@ void UiRmlRuntime::append_element(Rml::Element& parent, UiElementHandle handle) 
     }
     if (record.inner_rml.find("bbl-text-gradient") != std::string::npos)
         inline_has_text_gradient = true;
+    if (record.inner_rml.find("data-bbl-viewport-") != std::string::npos)
+        percentage_viewport_svg_dirty = true;
     if (record.inner_rml.find("--bbl-absolute-inline") != std::string::npos ||
         record.style_properties.contains("--bbl-absolute-inline"))
         inline_has_absolute_inline = true;
@@ -700,6 +705,9 @@ void UiRmlRuntime::apply_attribute_diff(const ProjectedUiElement& projected,
             continue;
         const auto existing = projected.attributes.find(name);
         if (existing == projected.attributes.end() || existing->second != value) {
+            if (*projected_name == "data-bbl-viewport-width" ||
+                *projected_name == "data-bbl-viewport-height")
+                percentage_viewport_svg_dirty = true;
             raw.SetAttribute(*projected_name, projected_element_attribute(record, name, value));
         }
     }
@@ -820,6 +828,8 @@ bool UiRmlRuntime::sync_private_style(UiElementHandle handle, bool properties_ch
     if (minimum_changed) {
         if (minimum.empty())
             projected.intrinsic_width.set(raw, Rml::PropertyId::Width, std::nullopt);
+        else
+            has_intrinsic_min_width = true;
         projected.intrinsic_min_width = minimum;
         any_intrinsic_dirty = true;
     }
@@ -1291,6 +1301,10 @@ void UiRmlRuntime::sync_svg_element(UiElementHandle handle, Rml::Element& raw,
     if (std::exchange(drawing.svg_markup_deferred, false)) {
         attributes_changed = true;
         unchanged_root = false;
+#if BBLITE_UI_INLINE_SVG
+        if (auto* svg_element = dynamic_cast<Rml::ElementSVG*>(&raw))
+            svg_element->ClearDeferredIntrinsicSize();
+#endif
     }
     auto previous = std::move(drawing.svg_drawing);
     drawing.svg_shapes_rects_valid = false;
@@ -1861,11 +1875,35 @@ void UiRmlRuntime::run_pass2_private_style_recheck() {
             }
         }
         const bool defer_svg_markup = defer_non_target_svg();
-        // Defer SVG markup synthesis only when explicit width & height attributes are projected on
-        // the RmlUi element so ElementSVG::GetIntrinsicDimensions does not depend on SVGCache.
-        const auto can_defer_svg_element = [](const UiElementRecord& rec, const Rml::Element& raw) {
-            return !rec.attributes.contains("crop-to-content") && raw.HasAttribute("width") &&
-                   raw.HasAttribute("height");
+        // Defer SVG markup synthesis during non-SVG targeted metric flushes when intrinsic
+        // dimensions are known from explicit width+height attributes or a valid viewBox,
+        // supplying viewBox dimensions directly to ElementSVG to bypass SVGCache.
+        const auto try_defer_svg_element = [](const UiElementRecord& rec, Rml::Element& raw) {
+#if BBLITE_UI_INLINE_SVG
+            if (rec.attributes.contains("crop-to-content"))
+                return false;
+            auto* svg_element = dynamic_cast<Rml::ElementSVG*>(&raw);
+            if (!svg_element)
+                return false;
+            const bool has_w = raw.HasAttribute("width");
+            const bool has_h = raw.HasAttribute("height");
+            if (has_w && has_h) {
+                svg_element->SetDeferredIntrinsicSize(Rml::Vector2f(0.f, 0.f));
+                return true;
+            }
+            if (!has_w && !has_h) {
+                if (const auto vb = pal::ui_svg_view_box(rec)) {
+                    svg_element->SetDeferredIntrinsicSize(
+                        Rml::Vector2f(static_cast<float>((*vb)[2]), static_cast<float>((*vb)[3])));
+                    return true;
+                }
+            }
+            return false;
+#else
+            static_cast<void>(rec);
+            static_cast<void>(raw);
+            return false;
+#endif
         };
         // The first pass already synchronized attributes, listeners and child order.
         // Match private declarations on the completed tree without projecting the DOM again.
@@ -1878,7 +1916,7 @@ void UiRmlRuntime::run_pass2_private_style_recheck() {
             sync_private_style(handle);
             if (record.svg_namespace) {
                 if (projected.svg_markup_deferred && defer_svg_markup &&
-                    can_defer_svg_element(record, *projected.element)) {
+                    try_defer_svg_element(record, *projected.element)) {
                     deferred_paint_svg = true;
                     return;
                 }
@@ -2166,6 +2204,7 @@ void UiRmlRuntime::sync_tree() {
             svg_structure_changed = false;
             bool pruned_any = false;
             clear_dirty_handles();
+            std::vector<std::uint32_t> newly_added_list;
             if (has_structural) {
                 const auto prune_subtree = [&](const auto& self, std::uint32_t idx) -> void {
                     if (idx >= projected_elements.size() || idx >= engine.ui_elements.size())
@@ -2194,6 +2233,11 @@ void UiRmlRuntime::sync_tree() {
                     if (h.value >= engine.ui_elements.size())
                         return;
                     reachable_scratch[h.value] = 1;
+                    grow_geometric(newly_added_scratch, engine.ui_elements.size(), std::uint8_t{0});
+                    if (!newly_added_scratch[h.value]) {
+                        newly_added_scratch[h.value] = 1;
+                        newly_added_list.push_back(h.value);
+                    }
                     if (!in_connected_list[h.value]) {
                         in_connected_list[h.value] = 1;
                         connected_indices.push_back(h.value);
@@ -2201,6 +2245,9 @@ void UiRmlRuntime::sync_tree() {
                             connected_canvas_indices.push_back(h.value);
                     }
                     const auto& rec = engine.ui_elements[h.value];
+                    if (rec.tag == "input" || rec.tag == "fieldset" || rec.tag == "select" ||
+                        rec.tag == "option")
+                        last_sync_had_form_state_dirty = true;
                     for (const UiElementHandle c : rec.children)
                         self(self, c);
                     for (const UiElementHandle c : rec.markup_children)
@@ -2243,6 +2290,21 @@ void UiRmlRuntime::sync_tree() {
                 if (!reachable_scratch[index])
                     continue;
                 const auto& record = engine.ui_elements[index];
+                if (record.tag == "input" || record.tag == "fieldset" || record.tag == "select" ||
+                    record.tag == "option")
+                    last_sync_had_form_state_dirty = true;
+                const bool was_newly_added =
+                    index < newly_added_scratch.size() && newly_added_scratch[index] != 0;
+                if (was_newly_added) {
+                    if (record.tag == "option" && record.parent.value < engine.ui_elements.size() &&
+                        engine.ui_elements[record.parent.value].tag == "select" &&
+                        projected_elements[record.parent.value].element &&
+                        std::find(dirty_selects.begin(), dirty_selects.end(), record.parent) ==
+                            dirty_selects.end()) {
+                        dirty_selects.push_back(record.parent);
+                    }
+                    continue;
+                }
                 const UiElementHandle handle{index, record.generation};
                 if (ui_svg_shape(record)) {
                     if (const auto root = svg_root_of(handle);
@@ -2263,10 +2325,13 @@ void UiRmlRuntime::sync_tree() {
                     dirty_selects.push_back(record.parent);
                 }
             }
+            for (const std::uint32_t added_idx : newly_added_list)
+                newly_added_scratch[added_idx] = 0;
             for (const UiElementHandle select : dirty_selects) {
                 project_select_selection(*projected_elements[select.value].element, select);
             }
-            if (!svg_elements.empty()) {
+            const bool defer_svg_sync = defer_non_target_svg();
+            if (!svg_elements.empty() && !defer_svg_sync) {
                 grow_geometric(dirty_mark_scratch, engine.ui_elements.size(), std::uint8_t{0});
                 for (const std::uint32_t idx : dirty_indices)
                     dirty_mark_scratch[idx] = 1;
@@ -2295,19 +2360,28 @@ void UiRmlRuntime::sync_tree() {
                 for (const std::uint32_t idx : dirty_indices)
                     dirty_mark_scratch[idx] = 0;
             }
-            for (const std::uint32_t root_index : dirty_svg_roots) {
-                if (std::find(dirty_indices.begin(), dirty_indices.end(), root_index) !=
-                    dirty_indices.end())
-                    continue;
-                const auto& root_rec = engine.ui_elements[root_index];
-                sync_svg_element(UiElementHandle{root_index, root_rec.generation},
-                                 *projected_elements[root_index].element, false, true);
+            if (defer_svg_sync) {
+                if (!dirty_svg_roots.empty() || !svg_elements.empty())
+                    deferred_paint_svg = true;
+            } else {
+                for (const std::uint32_t root_index : dirty_svg_roots) {
+                    if (std::find(dirty_indices.begin(), dirty_indices.end(), root_index) !=
+                        dirty_indices.end())
+                        continue;
+                    const auto& root_rec = engine.ui_elements[root_index];
+                    sync_svg_element(UiElementHandle{root_index, root_rec.generation},
+                                     *projected_elements[root_index].element, false, true);
+                }
             }
             run_pass2_private_style_recheck();
             last_sync_was_full = false;
             last_sync_pruned = pruned_any;
-            if (svg_structure_changed)
-                refresh_svg_elements();
+            if (svg_structure_changed) {
+                if (defer_svg_sync)
+                    svg_elements_list_dirty = true;
+                else
+                    refresh_svg_elements();
+            }
             record_projected_revisions();
             return;
         }
@@ -2819,6 +2893,8 @@ std::optional<UiElementHandle> UiRmlRuntime::svg_hit(UiElementHandle root,
 }
 
 void UiRmlRuntime::refresh_svg_elements() {
+    svg_elements_list_dirty = false;
+    percentage_viewport_svg_dirty = false;
     Rml::ElementList raw_svgs;
     document->GetElementsByTagName(raw_svgs, "svg");
     svg_elements.clear();
@@ -2835,7 +2911,11 @@ void UiRmlRuntime::refresh_svg_elements() {
     }
 }
 
-void UiRmlRuntime::check_percentage_svg_viewports() const {
+void UiRmlRuntime::check_percentage_svg_viewports() {
+    if (!percentage_viewport_svg_dirty && percentage_viewport_svg_elements.empty())
+        return;
+    if (percentage_viewport_svg_dirty || svg_elements_list_dirty)
+        refresh_svg_elements();
     for (const PercentageSvgViewport& viewport : percentage_viewport_svg_elements) {
         const auto& computed = viewport.element->GetComputedValues();
         if ((viewport.width && computed.width().type == Rml::Style::Width::Auto) ||
@@ -2846,6 +2926,8 @@ void UiRmlRuntime::check_percentage_svg_viewports() const {
 }
 
 bool UiRmlRuntime::sync_svg_computed_styles() {
+    if (svg_elements_list_dirty)
+        refresh_svg_elements();
     check_percentage_svg_viewports();
     bool changed = false;
     // A shape edit or focus rule can change the paint without changing the root list.

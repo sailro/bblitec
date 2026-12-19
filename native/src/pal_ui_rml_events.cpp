@@ -220,11 +220,13 @@ std::vector<DomEventTarget> UiRmlRuntime::event_path(Rml::Element* element) cons
 }
 
 bool UiRmlRuntime::sync_control_states(const std::vector<Rml::Element*>* roots,
-                                       const std::vector<Rml::Element*>* self_elements) {
+                                       const std::vector<Rml::Element*>* self_elements,
+                                       bool include_scheme) {
     bool changed = false;
     const auto visit = [&](const auto& self, Rml::Element& element) -> void {
         changed = sync_ui_scrollbar_element(element, scrollbar_properties) || changed;
-        changed = sync_ui_control_scheme_element(element, control_scheme_properties) || changed;
+        if (include_scheme)
+            changed = sync_ui_control_scheme_element(element, control_scheme_properties) || changed;
         // Internal controls inherit the variables but are not scroll owners.
         for (int index = 0; index < element.GetNumChildren(); ++index) {
             auto* child = element.GetChild(index);
@@ -243,8 +245,9 @@ bool UiRmlRuntime::sync_control_states(const std::vector<Rml::Element*>* roots,
                 if (!element)
                     continue;
                 changed = sync_ui_scrollbar_element(*element, scrollbar_properties) || changed;
-                changed =
-                    sync_ui_control_scheme_element(*element, control_scheme_properties) || changed;
+                if (include_scheme)
+                    changed = sync_ui_control_scheme_element(*element, control_scheme_properties) ||
+                              changed;
             }
         }
     } else {
@@ -315,36 +318,66 @@ void UiRmlRuntime::open_color_picker(UiElementHandle handle) {
         [this](std::string source) { return project_css(std::move(source)); });
 }
 
-bool UiRmlRuntime::sync_hover_states(std::vector<std::uint32_t>* changed_indices) {
+bool UiRmlRuntime::sync_hover_state_element(std::uint32_t index,
+                                            std::vector<std::uint32_t>* changed_indices) {
     static_assert(ui_pointer_hover == 1 && ui_pointer_active == 2);
     static const std::array<Rml::String, 7> pseudo_names = {
         "hover", "active", "focus", "focus-visible", "disabled", "checked", "focus-within"};
+    if (index >= projected_elements.size() || index >= engine.ui_elements.size())
+        return false;
+    auto* element = projected_elements[index].element;
+    std::uint8_t states = 0;
+    if (element && element->HasAnyPseudoClass()) {
+        std::uint8_t bit = 1;
+        for (const auto& state : pseudo_names) {
+            if (element->IsPseudoClassSet(state))
+                states |= bit;
+            bit <<= 1;
+        }
+    }
+    // Selectors read the pointer states, the first two bits, this update styles with.
+    engine.ui_elements[index].pointer_states =
+        static_cast<std::uint8_t>(states & (ui_pointer_hover | ui_pointer_active));
+    if (!element || projected_elements[index].interaction_states == states)
+        return false;
+    projected_elements[index].interaction_states = states;
+    if (changed_indices)
+        changed_indices->push_back(index);
+    return true;
+}
+
+bool UiRmlRuntime::sync_hover_states(std::vector<std::uint32_t>* changed_indices,
+                                     const std::vector<UiElementHandle>* dirty_roots,
+                                     const std::vector<UiElementHandle>* dirty_self) {
     if (changed_indices)
         changed_indices->clear();
     bool changed = false;
+    if (dirty_roots || dirty_self) {
+        const auto visit_subtree = [&](const auto& self, std::uint32_t index) -> void {
+            if (index >= engine.ui_elements.size())
+                return;
+            changed = sync_hover_state_element(index, changed_indices) || changed;
+            const auto& record = engine.ui_elements[index];
+            for (const UiElementHandle child : record.markup_children)
+                self(self, child.value);
+            for (const UiElementHandle child : record.children)
+                self(self, child.value);
+        };
+        if (dirty_roots) {
+            for (const UiElementHandle handle : *dirty_roots)
+                visit_subtree(visit_subtree, handle.value);
+        }
+        if (dirty_self) {
+            for (const UiElementHandle handle : *dirty_self)
+                changed = sync_hover_state_element(handle.value, changed_indices) || changed;
+        }
+        return changed;
+    }
     for (const auto index : connected_indices) {
         if (connected_indices_dirty &&
             (index >= reachable_scratch.size() || !reachable_scratch[index]))
             continue;
-        auto* element = projected_elements[index].element;
-        std::uint8_t states = 0;
-        if (element && element->HasAnyPseudoClass()) {
-            std::uint8_t bit = 1;
-            for (const auto& state : pseudo_names) {
-                if (element->IsPseudoClassSet(state))
-                    states |= bit;
-                bit <<= 1;
-            }
-        }
-        // Selectors read the pointer states, the first two bits, this update styles with.
-        engine.ui_elements[index].pointer_states =
-            static_cast<std::uint8_t>(states & (ui_pointer_hover | ui_pointer_active));
-        if (!element || projected_elements[index].interaction_states == states)
-            continue;
-        projected_elements[index].interaction_states = states;
-        if (changed_indices)
-            changed_indices->push_back(index);
-        changed = true;
+        changed = sync_hover_state_element(index, changed_indices) || changed;
     }
     return changed;
 }

@@ -1,6 +1,5 @@
-Pass an inline SVG element’s scale-relative paint origin, fractional viewport, CSS pixel density and optional rasterizer to its deferred texture callback.
-
 diff --git a/Include/RmlUi/SVG/ElementSVG.h b/Include/RmlUi/SVG/ElementSVG.h
+index 923a6b0..071a4f4 100644
 --- a/Include/RmlUi/SVG/ElementSVG.h
 +++ b/Include/RmlUi/SVG/ElementSVG.h
 @@ -3,6 +3,8 @@
@@ -24,18 +23,51 @@ diff --git a/Include/RmlUi/SVG/ElementSVG.h b/Include/RmlUi/SVG/ElementSVG.h
  	explicit ElementSVG(const String& tag);
  	~ElementSVG() override;
  
-@@ -50,6 +57,7 @@ private:
+@@ -29,6 +36,10 @@ public:
+ 	/// @param[in] rml The SVG XML data (as text) or blank string
+ 	void SetInnerRML(const String& rml) override;
+ 
++	/// Supply intrinsic CSS-pixel dimensions (e.g. from viewBox) while inner SVG markup synthesis is deferred.
++	void SetDeferredIntrinsicSize(Vector2f size);
++	void ClearDeferredIntrinsicSize();
++
+ protected:
+ 	/// Renders the image.
+ 	void OnRender() override;
+@@ -50,6 +61,9 @@ private:
  
  	String svg_data;
  	bool svg_dirty = false;
++	bool has_deferred_intrinsic_size = false;
++	Vector2f deferred_intrinsic_size = Vector2f(0.f);
 +	float raster_density = 0.f;
  
  	SharedPtr<SVG::SVGData> handle;
  };
 diff --git a/Source/SVG/ElementSVG.cpp b/Source/SVG/ElementSVG.cpp
+index e0a06f1..d966eb0 100644
 --- a/Source/SVG/ElementSVG.cpp
 +++ b/Source/SVG/ElementSVG.cpp
-@@ -43,7 +43,7 @@ void ElementSVG::OnRender()
+@@ -18,9 +18,15 @@ ElementSVG::~ElementSVG()
+ 
+ bool ElementSVG::GetIntrinsicDimensions(Vector2f& dimensions, float& ratio)
+ {
+-	EnsureSourceLoaded();
+-
+-	dimensions = handle ? handle->intrinsic_dimensions : Vector2f(0);
++	if (has_deferred_intrinsic_size)
++	{
++		dimensions = deferred_intrinsic_size;
++	}
++	else
++	{
++		EnsureSourceLoaded();
++		dimensions = handle ? handle->intrinsic_dimensions : Vector2f(0);
++	}
+ 
+ 	if (HasAttribute("width"))
+ 	{
+@@ -43,7 +49,7 @@ void ElementSVG::OnRender()
  {
  	EnsureSourceLoaded();
  	if (handle)
@@ -44,7 +76,46 @@ diff --git a/Source/SVG/ElementSVG.cpp b/Source/SVG/ElementSVG.cpp
  }
  
  void ElementSVG::OnResize()
-@@ -106,9 +106,12 @@ void ElementSVG::SetInnerRML(const String& content)
+@@ -87,6 +93,17 @@ void ElementSVG::GetInnerRML(String& content) const
+ 	content += svg_data;
+ }
+ 
++void ElementSVG::SetDeferredIntrinsicSize(Vector2f size)
++{
++	deferred_intrinsic_size = size;
++	has_deferred_intrinsic_size = true;
++}
++
++void ElementSVG::ClearDeferredIntrinsicSize()
++{
++	has_deferred_intrinsic_size = false;
++}
++
+ void ElementSVG::SetInnerRML(const String& content)
+ {
+ 	// If the SVG is from a file source don't set the svg xml data on the element.
+@@ -94,6 +111,10 @@ void ElementSVG::SetInnerRML(const String& content)
+ 	if (!source.empty())
+ 		return;
+ 
++	const bool had_deferred = has_deferred_intrinsic_size;
++	const Vector2f prev_deferred = deferred_intrinsic_size;
++	has_deferred_intrinsic_size = false;
++
+ 	// We use CreateString instead of std::to_string to avoid having to create an extra std::string and convert it to Rml::String in case clients use
+ 	// a non-std string.
+ 	if (!HasAttribute("rmlui-svgdata-id"))
+@@ -102,13 +123,22 @@ void ElementSVG::SetInnerRML(const String& content)
+ 	svg_data = "" + content;
+ 	svg_dirty = true;
+ 	EnsureSourceLoaded();
++	if (had_deferred)
++	{
++		const Vector2f actual = handle ? handle->intrinsic_dimensions : Vector2f(0.f);
++		if (actual != prev_deferred)
++			DirtyLayout();
++	}
+ }
  
  void ElementSVG::EnsureSourceLoaded()
  {
@@ -59,6 +130,7 @@ diff --git a/Source/SVG/ElementSVG.cpp b/Source/SVG/ElementSVG.cpp
  
  	const bool crop_to_content = HasAttribute("crop-to-content");
 diff --git a/Source/SVG/SVGCache.cpp b/Source/SVG/SVGCache.cpp
+index 920e21c..3582842 100644
 --- a/Source/SVG/SVGCache.cpp
 +++ b/Source/SVG/SVGCache.cpp
 @@ -1,9 +1,11 @@
