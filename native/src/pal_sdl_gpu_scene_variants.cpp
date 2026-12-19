@@ -1154,6 +1154,7 @@ void draw_pinned_variant(
         variant_pipeline != bound_pipeline) {
         SDL_BindGPUGraphicsPipeline(pass, variant_pipeline);
         bound_pipeline = variant_pipeline;
+        ++state.pass_uniforms.counters.pipelines;
     }
     const upstream::PbrVariantEntry& variant_entry = upstream::pbr_variants[pinned_variant];
     [[maybe_unused]] const MeshRecord& pinned_record = handle_at(engine.meshes, item.mesh);
@@ -1168,21 +1169,20 @@ void draw_pinned_variant(
         }
         return state.pinned_material_cache[item.material.value];
     }();
-    GpuState::CachedMaterialVariant* mat_entry = nullptr;
-    for (auto& candidate : mat_slot.entries) {
-        if (candidate.serial == state.encode_frame_serial && candidate.variant == pinned_variant) {
-            mat_entry = &candidate;
-            break;
-        }
-    }
-    if (!mat_entry) {
-        mat_entry = &mat_slot.entries[mat_slot.next_victim];
-        mat_slot.next_victim ^= 1u;
+    const auto [mat_entry, material_cached] =
+        mat_slot.find_or_victim([&](const GpuState::CachedMaterialVariant& candidate) {
+            return candidate.serial == state.encode_frame_serial &&
+                   candidate.generation == item.material.generation &&
+                   candidate.variant == pinned_variant;
+        });
+    if (!material_cached) {
+        mat_entry->variant = npos;
         mat_entry->bytes.assign(variant_entry.material_ubo_bytes, 0);
         if (material) {
             upstream::write_pbr_variant_material(pinned_variant, *material,
                                                  mat_entry->bytes.data(), mat_entry->bytes.size());
         }
+        mat_entry->generation = item.material.generation;
         mat_entry->variant = pinned_variant;
         mat_entry->serial = state.encode_frame_serial;
     }
@@ -1196,13 +1196,13 @@ void draw_pinned_variant(
         using K = GpuState::PinnedUniformKind;
         switch (kind) {
         case K::scene:
-            return {&pinned_scene, sizeof(pinned_scene)};
+            return {&pinned_scene, sizeof(pinned_scene), true};
         case K::lights:
-            return {pinned_lights.data(), pinned_lights.size()};
+            return {pinned_lights.data(), pinned_lights.size(), true};
         case K::mesh:
-            return {&pinned_mesh, sizeof(pinned_mesh)};
+            return {&pinned_mesh, sizeof(pinned_mesh), true};
         case K::material:
-            return {pinned_material.data(), pinned_material.size()};
+            return {pinned_material.data(), pinned_material.size(), material_cached};
 #if BBLITE_VAT
         case K::vat:
             return {pinned_record.vat.settings.data(),
@@ -1420,6 +1420,7 @@ void draw_pinned_variant(
                                       instanced_draw ? mesh.instances : nullptr, pinned_colors,
                                       &state.pass_uniforms);
     state.pass_uniforms.bind_index_buffer(pass, mesh.indices);
+    ++state.pass_uniforms.counters.draws;
     encode_sdl_gpu_indexed_draw(pass, mesh.index_count,
                                 instanced_draw ? (mesh.indirect_args ? 0u : mesh.instance_count())
                                                : 1,
@@ -1662,6 +1663,7 @@ void draw_node_variant(GpuState& state, SDL_GPUCommandBuffer* command, SDL_GPURe
     if (variant_pipeline != bound_pipeline) {
         SDL_BindGPUGraphicsPipeline(pass, variant_pipeline);
         bound_pipeline = variant_pipeline;
+        ++state.pass_uniforms.counters.pipelines;
     }
     const upstream::NodeVariantEntry& view = pal::node_slot_view(slot);
     const upstream::NodeMeshUniforms node_mesh = node_mesh_block(scene, engine, draw.item.mesh);
@@ -1877,6 +1879,7 @@ void draw_node_variant(GpuState& state, SDL_GPUCommandBuffer* command, SDL_GPURe
                                       instanced_draw ? mesh.instances : nullptr, nullptr,
                                       &state.pass_uniforms);
     state.pass_uniforms.bind_index_buffer(pass, mesh.indices);
+    ++state.pass_uniforms.counters.draws;
     encode_sdl_gpu_indexed_draw(pass, mesh.index_count,
                                 instanced_draw ? (mesh.indirect_args ? 0u : mesh.instance_count())
                                                : 1u,
@@ -2159,6 +2162,7 @@ void draw_standard_variant(
         variant_pipeline != bound_pipeline) {
         SDL_BindGPUGraphicsPipeline(pass, variant_pipeline);
         bound_pipeline = variant_pipeline;
+        ++state.pass_uniforms.counters.pipelines;
     }
     const MeshRecord& record = handle_at(engine.meshes, item.mesh);
     upstream::MeshUniforms velocity_mesh_block{};
@@ -2364,6 +2368,7 @@ void draw_standard_variant(
                                       instanced_draw ? mesh.instances : nullptr, instance_colors,
                                       &state.pass_uniforms);
     state.pass_uniforms.bind_index_buffer(pass, mesh.indices);
+    ++state.pass_uniforms.counters.draws;
     encode_sdl_gpu_indexed_draw(pass, mesh.index_count,
                                 instanced_draw ? (mesh.indirect_args ? 0u : mesh.instance_count())
                                                : 1,

@@ -6,6 +6,7 @@
 #include <bblite/features/thin_instances.hpp>
 
 #include <bblite/runtime.hpp>
+#include <bblite/shader_uniforms.hpp>
 #include <bblite/upstream/render_capabilities.hpp>
 #include <array>
 #include <optional>
@@ -188,8 +189,10 @@ inline GpuHandle synchronize_thin_binding(Engine& engine, ThinMaterialBinding& b
 
 template <class Row, class BindBuffers>
 void publish_thin_binding(const ThinMaterialBinding& binding, Row& row, BindBuffers bind_buffers) {
-    row.thin_pool = binding.pool;
-    row.thin_draw_args = binding.draw_args;
+    if (row.thin_pool.get() != binding.pool.get())
+        row.thin_pool = binding.pool;
+    if (row.thin_draw_args != binding.draw_args)
+        row.thin_draw_args = binding.draw_args;
     if (binding.pool && binding.pool->gpu_buffer) {
         bind_buffers(row, binding.draw_args);
     } else {
@@ -216,6 +219,17 @@ void synchronize_node_thin_draw(Engine& engine, const upstream::RenderItem& item
 }
 #endif
 
+/** Refreshes `material.shader_uniform_values` only when the material's uniform version advanced. */
+inline const std::vector<float>& synced_shader_uniform_values(const MaterialRecord& material) {
+    if (material.shader_uniform_snapshot &&
+        (!material.shader_uniform_upload || !material.shader_uniforms ||
+         material.shader_uniform_upload->version !=
+             shader_uniform_version(*material.shader_uniforms))) {
+        return material.shader_uniform_snapshot(material);
+    }
+    return material.shader_uniform_values;
+}
+
 template <class Rows, class BindBuffers>
 void update_material_bindings(const Scene& scene, Engine& engine,
                               const upstream::RenderDrawList& bindings,
@@ -225,8 +239,7 @@ void update_material_bindings(const Scene& scene, Engine& engine,
         const auto& item = binding.item;
         const auto& material = handle_at(engine.materials, item.material);
         const auto update_custom = [&] {
-            if (material.shader_uniform_snapshot)
-                material.shader_uniform_snapshot(material);
+            static_cast<void>(synced_shader_uniform_values(material));
         };
         const auto update_system = [&] {
             if constexpr (upstream::public_camera_matrix_caches) {
@@ -278,6 +291,14 @@ void update_material_bindings(const Scene& scene, Engine& engine,
 CameraPassMatrices camera_pass_matrices(const Scene& scene, const Engine& engine,
                                         const CameraRecord* camera, double width, double height,
                                         bool defer_projection_reads = false);
+
+/** Zero-fills `floats` to `block.float_size` and gathers custom uniform floats from `material`. */
+void shader_stage_block_gather_custom(const upstream::ShaderVariantStageBlock& block,
+                                      const MaterialRecord& material, std::vector<float>& floats);
+
+/** Writes `block.system_uniforms` (and right-handed conversion if active) into `floats`. */
+void shader_stage_block_write_system(const upstream::ShaderVariantStageBlock& block,
+                                     const ShaderPassMatrices& pass, std::vector<float>& floats);
 
 /**
  * One custom-shader stage block: declared system matrices followed by the

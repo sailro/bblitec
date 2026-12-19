@@ -515,7 +515,7 @@ inline bool frame_profile_due(long frame, double elapsed_ms) {
 void print_cpu_frame_profile(long frame, double total_ms, double acquire_ms, double update_ms,
                              double upload_ms, const std::optional<double>& write_ms,
                              double encode_submit_ms, std::size_t render_items,
-                             std::size_t draw_commands);
+                             std::size_t draw_commands, std::string_view extra = {});
 
 /**
  * The per-frame BBLITE_MEM_PROFILE line, printed by every frame loop on

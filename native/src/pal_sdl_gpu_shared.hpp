@@ -343,6 +343,23 @@ struct StageTextureBindingScratch {
     std::vector<SDL_GPUTexture*> storage;
 };
 
+/** Per-frame SDL_GPU encode bind counters for BBLITE_GPU_CPU_PROFILE diagnostics. */
+struct SdlPassEncodeCounters {
+    std::uint32_t draws = 0;
+    std::uint32_t pipelines = 0;
+    std::uint32_t uniform_pushes = 0;
+    std::uint32_t uniform_skips = 0;
+    std::uint32_t sampler_binds = 0;
+    std::uint32_t sampler_skips = 0;
+    std::uint32_t storage_binds = 0;
+    std::uint32_t storage_skips = 0;
+    std::uint32_t vb_binds = 0;
+    std::uint32_t vb_skips = 0;
+    std::uint32_t ib_binds = 0;
+    std::uint32_t ib_skips = 0;
+    void reset() noexcept { *this = {}; }
+};
+
 /** Per-render-pass SDL_GPU bind cache: skips byte-identical uniforms and duplicate resource binds. */
 struct SdlPassUniformCache {
     static constexpr std::size_t inline_sampler_cap = 16;
@@ -350,6 +367,8 @@ struct SdlPassUniformCache {
     struct Stage {
         std::array<std::vector<std::uint8_t>, 4> slots;
         std::array<bool, 4> valid{};
+        std::array<const void*, 4> immutable_ptr{};
+        std::array<Uint32, 4> immutable_bytes{};
         std::array<SDL_GPUTextureSamplerBinding, inline_sampler_cap> inline_samplers{};
         std::vector<SDL_GPUTextureSamplerBinding> overflow_samplers;
         std::uint32_t sampler_count = 0;
@@ -367,6 +386,8 @@ struct SdlPassUniformCache {
     std::uint32_t shader_variant = invalid_handle;
     const void* shader_textures_key = nullptr;
     bool shader_resources_valid = false;
+    std::uint64_t pass_serial = 0;
+    SdlPassEncodeCounters counters{};
 
     void reset_bindings() noexcept {
         for (Stage& stage : stages) {
@@ -379,8 +400,11 @@ struct SdlPassUniformCache {
     }
 
     void reset() noexcept {
-        for (Stage& stage : stages)
+        for (Stage& stage : stages) {
             stage.valid.fill(false);
+            stage.immutable_ptr.fill(nullptr);
+        }
+        ++pass_serial;
         reset_bindings();
     }
 
@@ -399,17 +423,35 @@ struct SdlPassUniformCache {
         shader_resources_valid = true;
     }
 
+    /** Same-pointer fast path: caller guarantees bytes at `data` do not change until `reset()`. */
+    void push_immutable(SDL_GPUCommandBuffer* command, bool fragment, Uint32 slot, const void* data,
+                        Uint32 bytes) {
+        Stage& stage = stages[fragment ? 1u : 0u];
+        if (stage.valid[slot] && stage.immutable_ptr[slot] == data &&
+            stage.immutable_bytes[slot] == bytes) {
+            ++counters.uniform_skips;
+            return;
+        }
+        push(command, fragment, slot, data, bytes);
+        stage.immutable_ptr[slot] = data;
+        stage.immutable_bytes[slot] = bytes;
+    }
+
     void push(SDL_GPUCommandBuffer* command, bool fragment, Uint32 slot, const void* data,
               Uint32 bytes) {
         Stage& stage = stages[fragment ? 1u : 0u];
+        stage.immutable_ptr[slot] = nullptr;
         auto& cached = stage.slots[slot];
         if (stage.valid[slot] && cached.size() == bytes &&
-            (bytes == 0 || std::memcmp(cached.data(), data, bytes) == 0))
+            (bytes == 0 || std::memcmp(cached.data(), data, bytes) == 0)) {
+            ++counters.uniform_skips;
             return;
+        }
         cached.resize(bytes);
         if (bytes > 0)
             std::memcpy(cached.data(), data, bytes);
         stage.valid[slot] = true;
+        ++counters.uniform_pushes;
         if (fragment)
             SdlGpuWriteDevice{}.write_fragment_uniform(command, slot, data, bytes);
         else
@@ -427,8 +469,10 @@ struct SdlPassUniformCache {
             const SDL_GPUTextureSamplerBinding* cached_ptr =
                 bindings.size() <= inline_sampler_cap ? stage.inline_samplers.data()
                                                       : stage.overflow_samplers.data();
-            if (std::equal(bindings.begin(), bindings.end(), cached_ptr, equal_binding))
+            if (std::equal(bindings.begin(), bindings.end(), cached_ptr, equal_binding)) {
+                ++counters.sampler_skips;
                 return;
+            }
         }
         shader_resources_valid = false;
         stage.sampler_count = static_cast<std::uint32_t>(bindings.size());
@@ -438,6 +482,7 @@ struct SdlPassUniformCache {
             stage.overflow_samplers.assign(bindings.begin(), bindings.end());
         }
         stage.samplers_valid = true;
+        ++counters.sampler_binds;
         if (fragment)
             SDL_BindGPUFragmentSamplers(pass, 0, bindings.data(),
                                         static_cast<Uint32>(bindings.size()));
@@ -453,8 +498,10 @@ struct SdlPassUniformCache {
             SDL_GPUBuffer* const* cached_ptr =
                 buffers.size() <= inline_storage_cap ? stage.inline_storage.data()
                                                      : stage.overflow_storage.data();
-            if (std::equal(buffers.begin(), buffers.end(), cached_ptr))
+            if (std::equal(buffers.begin(), buffers.end(), cached_ptr)) {
+                ++counters.storage_skips;
                 return;
+            }
         }
         shader_resources_valid = false;
         stage.storage_count = static_cast<std::uint32_t>(buffers.size());
@@ -464,6 +511,7 @@ struct SdlPassUniformCache {
             stage.overflow_storage.assign(buffers.begin(), buffers.end());
         }
         stage.storage_valid = true;
+        ++counters.storage_binds;
         if (fragment)
             SDL_BindGPUFragmentStorageBuffers(pass, 0, buffers.data(),
                                               static_cast<Uint32>(buffers.size()));
@@ -478,8 +526,11 @@ struct SdlPassUniformCache {
             std::equal(bindings.begin(), bindings.end(), vertex_buffers.begin(),
                        [](const SDL_GPUBufferBinding& a, const SDL_GPUBufferBinding& b) {
                            return a.buffer == b.buffer && a.offset == b.offset;
-                       }))
+                       })) {
+            ++counters.vb_skips;
             return;
+        }
+        ++counters.vb_binds;
         SDL_BindGPUVertexBuffers(pass, 0, bindings.data(), static_cast<Uint32>(bindings.size()));
         if (bindings.size() <= vertex_buffers.size()) {
             std::copy(bindings.begin(), bindings.end(), vertex_buffers.begin());
@@ -490,8 +541,11 @@ struct SdlPassUniformCache {
     }
 
     void bind_index_buffer(SDL_GPURenderPass* pass, SDL_GPUBuffer* buffer) {
-        if (index_buffer == buffer)
+        if (index_buffer == buffer) {
+            ++counters.ib_skips;
             return;
+        }
+        ++counters.ib_binds;
         const SDL_GPUBufferBinding binding{buffer, 0};
         SDL_BindGPUIndexBuffer(pass, &binding, SDL_GPU_INDEXELEMENTSIZE_32BIT);
         index_buffer = buffer;
@@ -609,10 +663,12 @@ inline SDL_GPUColorTargetBlendState blend_state_from(const BlendFactors& factors
     return blend;
 }
 
-/** One block a stage's resolver named: its bytes, or none. */
+/** One block a stage's resolver named: its bytes, or none.
+ * When `immutable_in_pass` is true, the caller guarantees bytes at `data` stay unchanged until `reset()`. */
 struct PinnedStageBlock {
     const void* data = nullptr;
     std::size_t bytes = 0;
+    bool immutable_in_pass = false;
 };
 
 /**
@@ -637,8 +693,13 @@ inline void push_stage_uniforms(SDL_GPUCommandBuffer* command, const PinnedStage
                           .c_str());
         }
         if (pass_uniforms) {
-            pass_uniforms->push(command, fragment, static_cast<Uint32>(slot), block.data,
-                                static_cast<Uint32>(block.bytes));
+            if (block.immutable_in_pass) {
+                pass_uniforms->push_immutable(command, fragment, static_cast<Uint32>(slot),
+                                              block.data, static_cast<Uint32>(block.bytes));
+            } else {
+                pass_uniforms->push(command, fragment, static_cast<Uint32>(slot), block.data,
+                                    static_cast<Uint32>(block.bytes));
+            }
             continue;
         }
         if (fragment) {

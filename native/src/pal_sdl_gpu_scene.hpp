@@ -1217,6 +1217,58 @@ struct GpuState : SdlGpuDevice {
     std::vector<SDL_GPUBuffer*> storage_binding_scratch;
     SdlPassUniformCache pass_uniforms;
     std::uint64_t encode_frame_serial = 0;
+    template <typename Entry, std::size_t Ways> struct AssociativeCacheSlot {
+        std::array<Entry, Ways> entries{};
+        std::uint8_t next_victim = 0;
+
+        template <typename Pred>
+        std::pair<Entry*, bool> find_or_victim(Pred&& pred) noexcept {
+            for (Entry& candidate : entries) {
+                if (pred(candidate))
+                    return {&candidate, true};
+            }
+            Entry* victim = &entries[next_victim];
+            next_victim = static_cast<std::uint8_t>((next_victim + 1u) % Ways);
+            return {victim, false};
+        }
+    };
+    // Per-frame gathered ShaderMaterial stage custom-float cache (keyed by material handle +
+    // variant + stage + uniform version) so multi-pass/multi-mesh shader draws avoid re-zeroing
+    // and re-gathering custom uniforms, patching only system matrices when present.
+    struct CachedShaderStageBlock {
+        std::uint64_t serial = 0;
+        std::uint32_t generation = 0;
+        std::uint32_t variant = invalid_handle;
+        bool fragment = false;
+        double uniform_version = -1.0;
+        std::vector<float> floats;
+    };
+    using CachedShaderStageSlot = AssociativeCacheSlot<CachedShaderStageBlock, 4>;
+    std::vector<CachedShaderStageSlot> shader_stage_block_cache;
+    // Scratch for unversioned shader-material stage blocks (fixtures without ShaderUniformState).
+    std::vector<float> unversioned_shader_block_scratch;
+    // Per-pass resolved ShaderMaterial storage buffer list cache (invalidated automatically
+    // whenever `pass_uniforms.reset()` increments `pass_serial`).
+    struct CachedShaderStorageEntry {
+        std::uint64_t pass_serial = 0;
+        std::uint32_t generation = 0;
+        std::uint32_t variant = invalid_handle;
+        bool fragment = false;
+        std::vector<SDL_GPUBuffer*> buffers;
+    };
+    using CachedShaderStorageSlot = AssociativeCacheSlot<CachedShaderStorageEntry, 4>;
+    std::vector<CachedShaderStorageSlot> shader_storage_cache;
+    // Reusable scratch for state-sorting shadow-caster opaque passes.
+    struct SortedDrawEntry {
+        std::uint32_t cmd_index = 0;
+        std::uint8_t material_kind = 0;
+        upstream::RenderPipelineKind pipeline{};
+        std::uint32_t shader_variant = 0;
+        std::uint32_t material_value = 0;
+        const SDL_GPUBuffer* vertices = nullptr;
+        const SDL_GPUBuffer* indices = nullptr;
+    };
+    std::vector<SortedDrawEntry> sorted_draw_order;
 #if BBLITE_PINNED_MATERIAL_VARIANTS
     struct CachedMeshBlock {
         std::uint64_t serial = 0;
@@ -1239,13 +1291,11 @@ struct GpuState : SdlGpuDevice {
     // storage persists across frames with O(1) lookup and bounded size.
     struct CachedMaterialVariant {
         std::uint64_t serial = 0;
+        std::uint32_t generation = 0;
         std::size_t variant = npos;
         std::vector<std::uint8_t> bytes;
     };
-    struct CachedMaterialSlot {
-        std::array<CachedMaterialVariant, 2> entries{};
-        std::uint8_t next_victim = 0;
-    };
+    using CachedMaterialSlot = AssociativeCacheSlot<CachedMaterialVariant, 2>;
     std::vector<CachedMaterialSlot> pinned_material_cache;
     CachedMaterialSlot pinned_null_material_cache;
     PinnedVariantCache pinned_variant_cache;

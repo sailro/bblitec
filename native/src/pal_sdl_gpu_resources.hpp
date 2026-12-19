@@ -112,6 +112,10 @@ public:
     SdlSampledTextures(const SdlSampledTextures&) = delete;
     SdlSampledTextures& operator=(const SdlSampledTextures&) = delete;
     ~SdlSampledTextures() { clear(); }
+    void reserve(std::size_t count) {
+        bindings.reserve(count);
+        shared_images_.reserve(count);
+    }
     SDL_GPUTextureSamplerBinding& append_shared_texture(std::shared_ptr<OwnedSdlTexture> image) {
         shared_images_.resize(bindings.size());
         shared_images_.push_back(std::move(image));

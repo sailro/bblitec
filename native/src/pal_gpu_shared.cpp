@@ -2812,15 +2812,22 @@ ShaderPassMatrices shader_packet_published_matrices(const ShaderPacketSystemOwne
     return result;
 }
 
-void shader_stage_block_floats(const upstream::ShaderVariantStageBlock& block,
-                               const ShaderPassMatrices& pass, const MaterialRecord& material,
-                               std::vector<float>& floats) {
+void shader_stage_block_gather_custom(const upstream::ShaderVariantStageBlock& block,
+                                      const MaterialRecord& material, std::vector<float>& floats) {
+    floats.assign(block.float_size, 0.0f);
+    const auto& uniform_values = synced_shader_uniform_values(material);
+    for (const std::array<std::uint32_t, 3>& gather : block.gather) {
+        std::copy_n(uniform_values.data() + gather[1], gather[2], floats.data() + gather[0]);
+    }
+}
+
+void shader_stage_block_write_system(const upstream::ShaderVariantStageBlock& block,
+                                     const ShaderPassMatrices& pass, std::vector<float>& floats) {
     // The world a pass without a mesh (a full-screen shader) reads.
     static constexpr std::array<float, 16> identity{
         1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f,
         0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f,
     };
-    floats.assign(block.float_size, 0.0f);
     const auto copy_from = [&](std::uint32_t offset, const float* source, std::size_t count,
                                const char* name) {
         if (!source) {
@@ -2868,14 +2875,14 @@ void shader_stage_block_floats(const upstream::ShaderVariantStageBlock& block,
     }
     // What the pin does to the block once its writer filled it.
     upstream::finish_shader_system_block(floats, block.system_uniforms);
-    const auto& uniform_values = material.shader_uniform_snapshot
-                                     ? material.shader_uniform_snapshot(material)
-                                     : material.shader_uniform_values;
-    for (const std::array<std::uint32_t, 3>& gather : block.gather) {
-        for (std::uint32_t index = 0; index < gather[2]; ++index) {
-            floats[gather[0] + index] = uniform_values[gather[1] + index];
-        }
-    }
+}
+
+void shader_stage_block_floats(const upstream::ShaderVariantStageBlock& block,
+                               const ShaderPassMatrices& pass, const MaterialRecord& material,
+                               std::vector<float>& floats) {
+    shader_stage_block_gather_custom(block, material, floats);
+    if (!block.system_uniforms.empty())
+        shader_stage_block_write_system(block, pass, floats);
 }
 #endif
 

@@ -478,6 +478,7 @@ void upload_shader_material_textures(GpuState& state, const Engine& engine,
                                      const MaterialRecord& material,
                                      SharedShaderMaterialTextures& textures) {
     if (material.node_material) {
+        textures.reserve(material.shader_textures.size());
         for (const FileTexture& texture : material.shader_textures) {
             upload_material_slot_texture(state, textures, texture.data);
         }
@@ -485,6 +486,7 @@ void upload_shader_material_textures(GpuState& state, const Engine& engine,
         ensure_shader_variant(state, material.shader_variant);
         const upstream::ShaderVariantInfo& shader_info =
             upstream::shader_variant_info(material.shader_variant);
+        textures.reserve(shader_info.samplers.size());
         std::unordered_set<std::string> reached;
         for (const PinnedStageSlots* stage :
              {&state.shader_vertex_slots[material.shader_variant],
@@ -693,6 +695,7 @@ GpuMesh upload_sdl_gpu_scene_mesh(GpuState& state, Engine& engine, const upstrea
             gpu_mesh.shared_composed_textures = found->get();
         } else {
             auto created = std::make_unique<SharedComposedMaterialTextures>(state.device);
+            created->reserve(upstream::material_texture_slots.size());
             created->material = item.material;
             created->material_build = item.material_build;
             created->standard_material = standard_material;
