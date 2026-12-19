@@ -53,14 +53,14 @@ struct SpriteUiSdlLayer {
     void release(SDL_GPUDevice* device, SdlUiTexturePool* pool = nullptr) noexcept {
         if (multisample) {
             if (pool)
-                pool->recycle(device, multisample, width, height, format, samples,
+                pool->recycle(multisample, width, height, format, samples,
                               SDL_GPU_TEXTUREUSAGE_COLOR_TARGET);
             else
                 SDL_ReleaseGPUTexture(device, multisample);
         }
         if (texture) {
             if (pool)
-                pool->recycle(device, texture, width, height, format, SDL_GPU_SAMPLECOUNT_1,
+                pool->recycle(texture, width, height, format, SDL_GPU_SAMPLECOUNT_1,
                               SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER);
             else
                 SDL_ReleaseGPUTexture(device, texture);
@@ -262,6 +262,7 @@ struct SpriteUiSdlCpuSample {
     std::size_t geometry_buffers_created = 0, pipelines_created = 0;
     std::size_t textures_created = 0, textures_released = 0, texture_bytes = 0;
     std::size_t vertex_bytes = 0, index_bytes = 0, draws = 0, segments = 0;
+    std::size_t pool_hits = 0, pool_misses = 0, pool_evictions = 0, pool_bytes = 0;
 };
 
 enum class SpriteUiSdlShader {
@@ -523,13 +524,14 @@ inline void render_sprite_ui_sdl_gpu_frame(
     std::optional<SDL_GPUSampleCount> layer_samples = std::nullopt,
     std::optional<SDL_FColor> destination_clear = std::nullopt, bool geometry_dirty = true) {
     const double started = cpu_sample ? monotonic_milliseconds() : 0;
+    ui.filters.pool.reset_frame_stats();
     const auto released = prune_ui_texture_cache(
         ui.textures,
         [device, &pool = ui.filters.pool, &atlas = ui.source_atlas](SpriteUiSdlTexture& entry) {
             if (entry.is_atlased()) {
                 atlas.release_tile(entry.atlas.page_index);
             } else if (entry.width > 0 && entry.height > 0) {
-                pool.recycle(device, entry.texture, entry.width, entry.height,
+                pool.recycle(entry.texture, entry.width, entry.height,
                              SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, SDL_GPU_SAMPLECOUNT_1,
                              SDL_GPU_TEXTUREUSAGE_SAMPLER);
             } else {
@@ -991,6 +993,10 @@ inline void render_sprite_ui_sdl_gpu_frame(
         cpu_sample->geometry_upload_ms = geometry_uploaded - textures_uploaded;
         cpu_sample->upload_batch_ms = upload_finished - geometry_uploaded;
         cpu_sample->record_ms = monotonic_milliseconds() - upload_finished;
+        cpu_sample->pool_hits = ui.filters.pool.frame_hits;
+        cpu_sample->pool_misses = ui.filters.pool.frame_misses;
+        cpu_sample->pool_evictions = ui.filters.pool.frame_evictions;
+        cpu_sample->pool_bytes = ui.filters.pool.pooled_bytes;
     }
 }
 

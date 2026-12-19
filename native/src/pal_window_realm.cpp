@@ -907,7 +907,8 @@ inline UiElementRecord clone_ui_record_for_display(const UiElementRecord& source
     native.client_rect = source.client_rect;
     native.content_box = source.content_box;
     native.client_rect_requested = true;
-    native.computed_style = source.computed_style;
+    if (source.computed_style_requested)
+        native.computed_style = source.computed_style;
     native.computed_style_requested = source.computed_style_requested;
     native.computed_transform_requested = source.computed_transform_requested;
     native.computed_custom_properties = source.computed_custom_properties;
@@ -2540,31 +2541,34 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                     post_focus(focused_before_update);
                 if (input_time)
                     set_ui_rml_time(*ui, std::nullopt);
-                const double rml_delay = ui_rml_next_update_delay(*ui);
-                const bool was_visible = ui_has_visible_anim;
-                ui_has_visible_anim = ui_rml_has_visible_animation(*ui) ||
-                                      (rml_delay > 0 && std::isfinite(rml_delay));
-                if (!updated_time && was_visible &&
-                    (!ui_has_visible_anim ||
-                     (rml_delay > 0 && monotonic_milliseconds() >= ui_next_update_due_ms)))
-                    ui_mutated_since_present = true;
-                if (std::isfinite(rml_delay))
-                    ui_next_update_due_ms =
-                        monotonic_milliseconds() + std::max(0.0, rml_delay * 1000.0);
-                else
-                    ui_next_update_due_ms = std::numeric_limits<double>::infinity();
+                decltype(ui_rml_next_update(*ui)) next_update{};
+                if (!metric_read_only) {
+                    const double rml_delay = ui_rml_next_update_delay(*ui);
+                    const bool was_visible = ui_has_visible_anim;
+                    ui_has_visible_anim = ui_rml_has_visible_animation(*ui) ||
+                                          (rml_delay > 0 && std::isfinite(rml_delay));
+                    if (!updated_time && was_visible &&
+                        (!ui_has_visible_anim ||
+                         (rml_delay > 0 && monotonic_milliseconds() >= ui_next_update_due_ms)))
+                        ui_mutated_since_present = true;
+                    if (std::isfinite(rml_delay))
+                        ui_next_update_due_ms =
+                            monotonic_milliseconds() + std::max(0.0, rml_delay * 1000.0);
+                    else
+                        ui_next_update_due_ms = std::numeric_limits<double>::infinity();
+                    next_update = ui_rml_next_update(*ui);
+                }
                 if (ui_rml_last_mutated(*ui))
                     ui_mutated_since_present = true;
                 const auto hit_target =
                     hit_point && display.dom_input && display.dom_input->element_at
                         ? display.dom_input->element_at(hit_point->first, hit_point->second)
                         : std::nullopt;
-                const auto next_update = ui_rml_next_update(*ui);
                 // The document lays out in the page viewport, which the realm reads as its window.
                 next_layout.width = display.ui_page_viewport.pixels.width;
                 next_layout.height = display.ui_page_viewport.pixels.height;
                 const bool screen_requested = services->screen_requested.load();
-                if (screen_requested) {
+                if (screen_requested && (!targeted_flush || !layout)) {
                     const auto display_id = SDL_GetDisplayForWindow(window.get());
                     SDL_Rect bounds{}, available{};
                     const auto* mode = SDL_GetCurrentDisplayMode(display_id);
@@ -2582,6 +2586,8 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                         std::round(available.w / scale), std::round(available.h / scale),
                         static_cast<double>(std::popcount(red) + std::popcount(green) +
                                             std::popcount(blue))};
+                } else if (screen_requested && layout) {
+                    next_layout.screen = layout->screen;
                 }
                 const bool layout_inputs_changed =
                     !layout || ui_rml_last_metrics_changed(*ui) || had_snapshot ||
@@ -2591,10 +2597,11 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                     layout->input != next_layout.input ||
                     layout->elements.size() != display.ui_elements.size();
                 std::shared_ptr<const LayoutSnapshot> published_layout = layout;
+                // `targeted_flush` preserves `layout->screen` above when `screen_requested`, so
+                // sparse layout stays valid once a prior `layout` snapshot exists.
                 const bool can_sparse_layout =
                     next_layout.metric_target.value != invalid_handle && layout &&
-                    !screen_requested && layout->width == next_layout.width &&
-                    layout->height == next_layout.height &&
+                    layout->width == next_layout.width && layout->height == next_layout.height &&
                     layout->pixel_ratio == next_layout.pixel_ratio &&
                     layout->input == next_layout.input;
                 if (can_sparse_layout) {
@@ -2681,7 +2688,8 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                     if (hit_point)
                         services->hit_target = hit_target;
                     services->completed = revision;
-                    services->next_update = next_update;
+                    if (!metric_read_only)
+                        services->next_update = next_update;
                 }
                 services->wake.notify_all();
                 dispatch_ui_rml_scrolls(*ui);

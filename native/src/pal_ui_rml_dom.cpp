@@ -2078,7 +2078,7 @@ UiElementHandle ui_first_child_node(Engine& engine, UiElementHandle parent,
     }
     // Leaf text renders before any children: it becomes the first text node.
     auto text = std::exchange(ui_element(engine, parent).text, {});
-    mark_ui_changed(engine, ui_element(engine, parent));
+    mark_ui_record_changed(engine, parent);
     const auto first = ui_element(engine, parent).children.empty()
                            ? UiElementHandle{}
                            : ui_element(engine, parent).children.front();

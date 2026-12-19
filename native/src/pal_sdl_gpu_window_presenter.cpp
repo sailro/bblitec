@@ -139,7 +139,8 @@ public:
                              "geometry_buffers_created=%zu pipelines_created=%zu "
                              "textures_created=%zu textures_released=%zu texture_bytes=%zu "
                              "vertex_bytes=%zu index_bytes=%zu draws=%zu segments=%zu "
-                             "backdrops=%zu composites=%zu in_flight=%zu\n",
+                             "backdrops=%zu composites=%zu in_flight=%zu "
+                             "pool=%zu/%zu/%zu pool_mb=%.1f\n",
                              presented_, static_cast<unsigned long long>(canvas_sequence),
                              finished - started, command_acquired - started,
                              swapchain_acquired - command_acquired,
@@ -152,7 +153,9 @@ public:
                              ui_sample.textures_created, ui_sample.textures_released,
                              ui_sample.texture_bytes, ui_sample.vertex_bytes, ui_sample.index_bytes,
                              ui_sample.draws, ui_sample.segments, ui.backdrops.size(),
-                             ui.composites.size(), in_flight_.size());
+                             ui.composites.size(), in_flight_.size(), ui_sample.pool_hits,
+                             ui_sample.pool_misses, ui_sample.pool_evictions,
+                             static_cast<double>(ui_sample.pool_bytes) / (1024.0 * 1024.0));
             }
         }
         ++presented_;

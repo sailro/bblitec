@@ -14,6 +14,14 @@ void UiEventListener::ProcessEvent(Rml::Event& event) {
     }
     // A handler can trigger a nested projection that detaches this very listener.
     UiFlagScope dispatch_scope(dispatching);
+    UiElementHandle target = element;
+    if (target.value == invalid_handle) {
+        const auto found = event_targets.find(event.GetCurrentElement());
+        if (found == event_targets.end() || found->second.element >= engine.ui_elements.size() ||
+            engine.ui_elements[found->second.element].retired)
+            return;
+        target = ui_element_handle_at(engine, found->second.element);
+    }
     if (event_type == "form-change" || event_type == "color-input" ||
         event_type == "color-change") {
         if (projecting)
@@ -21,23 +29,23 @@ void UiEventListener::ProcessEvent(Rml::Event& event) {
         auto* control = rmlui_dynamic_cast<Rml::ElementFormControl*>(event.GetCurrentElement());
         if (!control)
             throw std::runtime_error("Native input event requires a form control.");
-        if (ui_get_attribute(engine, element, "type") == "checkbox")
-            ui_set_checked(engine, element, control->HasAttribute("checked"));
+        if (ui_get_attribute(engine, target, "type") == "checkbox")
+            ui_set_checked(engine, target, control->HasAttribute("checked"));
         else if (const auto* select = rmlui_dynamic_cast<Rml::ElementFormControlSelect*>(control)) {
             const int index = select->GetSelection();
-            const auto& children = ui_element(engine, element).children;
-            ui_set_selection(engine, element,
+            const auto& children = ui_element(engine, target).children;
+            ui_set_selection(engine, target,
                              index >= 0 ? children.at(static_cast<std::size_t>(index))
                                         : UiElementHandle{});
         } else
-            ui_set_form_value(engine, element, control->GetValue());
+            ui_set_form_value(engine, target, control->GetValue());
         // RmlUi's form change notification represents the native edit. The
         // current state is visible before either browser-facing callback.
         for (const char* name : {"input", "change"}) {
             if ((event_type == "color-input" && std::string_view(name) != "input") ||
                 (event_type == "color-change" && std::string_view(name) != "change"))
                 continue;
-            dispatch_form_event(engine, element, name);
+            dispatch_form_event(engine, target, name);
         }
         event.StopPropagation();
         return;
@@ -53,9 +61,9 @@ void UiEventListener::ProcessEvent(Rml::Event& event) {
             // Enter: Chromium's implicit submission posts a task firing search. A program
             // without a realm loop fires it at once; a Window display posts its events to
             // the realm.
-            const auto fire = [&engine = engine, element = element] {
-                if (element.value < engine.ui_elements.size())
-                    dispatch_form_event(engine, element, "search");
+            const auto fire = [&engine = engine, target] {
+                if (target.value < engine.ui_elements.size())
+                    dispatch_form_event(engine, target, "search");
             };
             if (auto* loop = pal::EventLoop::current_if_any())
                 loop->post(fire);
@@ -65,19 +73,11 @@ void UiEventListener::ProcessEvent(Rml::Event& event) {
         }
         // The cancel action emptied the field (Chromium's SetValueForUser, then OnSearch):
         // an input event while the field is focused, else a change event, then search.
-        ui_set_form_value(engine, element, control->GetValue());
-        dispatch_form_event(engine, element,
+        ui_set_form_value(engine, target, control->GetValue());
+        dispatch_form_event(engine, target,
                             control->IsPseudoClassSet("focus") ? "input" : "change");
-        dispatch_form_event(engine, element, "search");
+        dispatch_form_event(engine, target, "search");
         return;
-    }
-    UiElementHandle target = element;
-    if (target.value == invalid_handle) {
-        const auto found = event_targets.find(event.GetCurrentElement());
-        if (found == event_targets.end() || found->second.element >= engine.ui_elements.size() ||
-            engine.ui_elements[found->second.element].retired)
-            return;
-        target = ui_element_handle_at(engine, found->second.element);
     }
     if (::bbl::pal::runtime_trace_enabled()) {
         std::cerr << "[bblite trace] ui-event type=" << event_type << " element=" << target.value
@@ -109,6 +109,9 @@ void UiEventListener::ProcessEvent(Rml::Event& event) {
         // controls open; the DOM bridge above runs once for the path.
         return;
     } else {
+        const auto& record = ui_element(engine, target);
+        if (!record.event_callbacks.contains(event_type))
+            return;
         float fallback_x = 0.0f;
         float fallback_y = 0.0f;
         const SDL_MouseButtonFlags pressed = SDL_GetMouseState(&fallback_x, &fallback_y);
@@ -127,7 +130,7 @@ void UiEventListener::ProcessEvent(Rml::Event& event) {
             .client_y = static_cast<double>(
                 event.GetParameter<int>("mouse_y", static_cast<int>(fallback_y))),
         };
-        dispatch_ui_listeners(ui_element(engine, element), event_type, pointer);
+        dispatch_ui_listeners(record, event_type, pointer);
         if (pointer.default_prevented) {
             default_prevented = true;
         }
@@ -310,13 +313,22 @@ void UiRmlRuntime::attach_listeners(ProjectedUiElement& projected, UiElementHand
         projected.element->AddEventListener(Rml::EventId::Click, &click_listener);
         projected.click_listener_attached = true;
     }
+    const auto add_shared_listener = [&](const std::string& type, const std::string& event) {
+        auto& slot = shared_event_listeners[type];
+        if (!slot) {
+            slot = std::make_unique<UiEventListener>(engine, UiElementHandle{}, type,
+                                                     default_prevented, projecting,
+                                                     native_focus_pending, event_targets);
+        }
+        projected.element->AddEventListener(event, slot.get());
+    };
     for (const auto& [event, callbacks] : record.event_callbacks) {
         if (event == "toggle" || event == "scroll" || projected.event_listeners_attached[event] ||
             (editable && (event == "input" || event == "change")) ||
             (search && event == "search")) {
             continue;
         }
-        add_listener(event, event == "input" ? "change" : event);
+        add_shared_listener(event, event == "input" ? "change" : event);
         projected.event_listeners_attached[event] = true;
     }
 }

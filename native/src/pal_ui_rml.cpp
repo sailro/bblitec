@@ -410,6 +410,8 @@ UiRmlRuntime::UiRmlRuntime(Engine& engine, SDL_Window* window, std::uint32_t wid
             context->Update();
         }
         update_intrinsic_widths();
+        if (sync_outlines(false))
+            context->Update();
         if (sync_transform_origins())
             context->Update();
         // sync_tree already advanced projected_revision. Publish the initial boxes and
@@ -579,7 +581,8 @@ UiRmlRuntime::~UiRmlRuntime() {
 }
 
 void UiRmlRuntime::ensure_projection_size() {
-    grow_geometric(projected_elements, engine.ui_elements.size());
+    if (projected_elements.size() < engine.ui_elements.size())
+        projected_elements.resize(engine.ui_elements.size());
 }
 
 bool UiRmlRuntime::update_density_ratio() {
@@ -805,7 +808,9 @@ void update_ui_rml_runtime(UiRmlRuntime& runtime, std::uint32_t width, std::uint
     };
     if (runtime.sync_text_form_metrics())
         update_pre_layout();
+    const UiElementHandle prev_focused = runtime.projected_focused;
     const bool focus_changed = runtime.sync_focus();
+    const UiElementHandle next_focused = runtime.projected_focused;
     if (runtime.sync_text_selection() || focus_changed)
         update_pre_layout();
     const bool focus_within_changed = runtime.sync_focus_within();
@@ -854,28 +859,35 @@ void update_ui_rml_runtime(UiRmlRuntime& runtime, std::uint32_t width, std::uint
         !runtime.last_sync_was_full;
     const bool localized_empty = localized_tree_sync && runtime.last_sync_dirty_roots.empty() &&
                                  runtime.last_sync_dirty_self.empty();
-    const bool localized_hover_sync =
-        hover_changed && !media_changed && !viewport_changed && !style_sheet_changed &&
-        !root_font_changed && !focus_changed && !containers_changed &&
-        (!tree_changed || !runtime.last_sync_was_full);
+    const bool localized_interaction_sync =
+        (hover_changed || focus_changed) && !media_changed && !viewport_changed &&
+        !style_sheet_changed && !root_font_changed && !containers_changed &&
+        !runtime.any_interaction_has_ancestor && (!tree_changed || !runtime.last_sync_was_full);
     std::vector<UiElementHandle> localized_roots;
+    std::vector<UiElementHandle> localized_self;
     const std::vector<UiElementHandle>* dirty_handles = nullptr;
     const std::vector<UiElementHandle>* dirty_self_handles = nullptr;
     if (localized_tree_sync) {
         dirty_handles = &runtime.last_sync_dirty_roots;
         dirty_self_handles = &runtime.last_sync_dirty_self;
-    } else if (localized_hover_sync) {
+    } else if (localized_interaction_sync) {
         if (tree_changed) {
             localized_roots = runtime.last_sync_dirty_roots;
-            dirty_self_handles = &runtime.last_sync_dirty_self;
+            localized_self = runtime.last_sync_dirty_self;
         }
-        for (const std::uint32_t idx : hover_changed_indices) {
-            if (idx >= runtime.engine.ui_elements.size())
-                continue;
-            const auto& rec = runtime.engine.ui_elements[idx];
-            localized_roots.push_back(UiElementHandle{idx, rec.generation});
-            // Include following siblings only when a rule uses sibling combinators (+/~).
-            if (runtime.any_private_rule_uses_sibling) {
+        const auto add_interaction_handle = [&](UiElementHandle handle) {
+            if (handle.value >= runtime.engine.ui_elements.size())
+                return;
+            const auto& rec = runtime.engine.ui_elements[handle.value];
+            if (rec.retired)
+                return;
+            if (runtime.interaction_descendant_inv.matches_record(rec))
+                localized_roots.push_back(handle);
+            else
+                localized_self.push_back(handle);
+            // Include following siblings whenever any rule (private, generated, or decoration)
+            // uses sibling combinators (+/~).
+            if (runtime.any_rule_uses_sibling) {
                 const UiElementHandle parent = rec.parent;
                 if (parent.value < runtime.engine.ui_elements.size()) {
                     const auto& siblings = runtime.engine.ui_elements[parent.value].children;
@@ -883,13 +895,31 @@ void update_ui_rml_runtime(UiRmlRuntime& runtime, std::uint32_t width, std::uint
                     for (const UiElementHandle sib : siblings) {
                         if (after)
                             localized_roots.push_back(sib);
-                        else if (sib.value == idx)
+                        else if (sib.value == handle.value)
                             after = true;
                     }
                 }
             }
+            if (runtime.any_private_rule_uses_has) {
+                for (UiElementHandle cur = rec.parent;
+                     cur.value != invalid_handle && cur.value < runtime.engine.ui_elements.size();
+                     cur = runtime.engine.ui_elements[cur.value].parent) {
+                    localized_self.push_back(cur);
+                }
+            }
+        };
+        for (const std::uint32_t idx : hover_changed_indices) {
+            if (idx < runtime.engine.ui_elements.size())
+                add_interaction_handle(UiElementHandle{idx, runtime.engine.ui_elements[idx].generation});
+        }
+        if (focus_changed) {
+            add_interaction_handle(prev_focused);
+            if (next_focused != prev_focused)
+                add_interaction_handle(next_focused);
         }
         dirty_handles = &localized_roots;
+        if (!localized_self.empty())
+            dirty_self_handles = &localized_self;
     }
     const bool defer_svg = runtime.defer_non_target_svg();
     const bool pure_text_localized = text_only && localized_tree_sync;
@@ -1026,13 +1056,26 @@ void update_ui_rml_runtime(UiRmlRuntime& runtime, std::uint32_t width, std::uint
     const bool scrolled = runtime.sync_scroll_requests();
     if (scrolled)
         runtime.context->Update(false);
+    // For targeted metric queries, resolve custom transform-origin expressions on
+    // transformed ancestors before capturing client rects (covering both layout changes and
+    // follow-up probes under different ancestors while deferred origins remain pending).
+    // TransformOrigin only dirties transform state, never layout.
+    if (targeted_metric && !runtime.custom_transform_origin_indices.empty() &&
+        (layout_changed || runtime.deferred_paint_transform_origins)) {
+        runtime.deferred_paint_transform_origins = true;
+        if (runtime.sync_transform_origins_for_ancestors(runtime.metric_target))
+            runtime.context->UpdateStyles(false);
+    }
     const bool has_scroll_events = !runtime.scrolled_elements.empty();
     if (!targeted_metric)
         runtime.ensure_connected_indices_clean();
+    const bool interaction_metric_only =
+        !layout_changed && !scrolled && !has_scroll_events && (hover_changed || focus_changed);
     runtime.sync_client_rects(
-        layout_changed || scrolled || has_scroll_events || (hover_changed && !dirty_handles),
-        (!layout_changed && !scrolled && !has_scroll_events && hover_changed) ? dirty_handles
-                                                                              : nullptr);
+        layout_changed || scrolled || has_scroll_events ||
+            ((hover_changed || focus_changed) && !dirty_handles && !dirty_self_handles),
+        interaction_metric_only ? dirty_handles : nullptr,
+        interaction_metric_only ? dirty_self_handles : nullptr);
     if (has_scroll_events && !defer_scroll_dispatch)
         runtime.dispatch_scrolled_elements();
     cpu.split(cpu.sample.rectangles, checkpoint);
@@ -1044,7 +1087,7 @@ void update_ui_rml_runtime(UiRmlRuntime& runtime, std::uint32_t width, std::uint
          (runtime.deferred_paint_outlines.active || runtime.deferred_paint_transform_origins));
     if (need_outlines_or_origins) {
         const auto mark_deferred_outlines = [&]() {
-            if (localized_hover_sync && runtime.any_private_rule_uses_has)
+            if (localized_interaction_sync && runtime.any_private_has_ancestor)
                 runtime.deferred_paint_outlines.mark(nullptr, nullptr);
             else
                 runtime.deferred_paint_outlines.mark(dirty_handles, dirty_self_handles);
@@ -1054,11 +1097,8 @@ void update_ui_rml_runtime(UiRmlRuntime& runtime, std::uint32_t width, std::uint
             runtime.deferred_paint_outlines_styles_changed =
                 runtime.deferred_paint_outlines_styles_changed || focus_changed ||
                 generated_changed;
-            if (!runtime.custom_transform_origin_indices.empty()) {
+            if (!runtime.custom_transform_origin_indices.empty())
                 runtime.deferred_paint_transform_origins = true;
-                origins_changed =
-                    runtime.sync_transform_origins_for_ancestors(runtime.metric_target);
-            }
         } else {
             const bool deferred_styles =
                 std::exchange(runtime.deferred_paint_outlines_styles_changed, false);
@@ -1071,8 +1111,9 @@ void update_ui_rml_runtime(UiRmlRuntime& runtime, std::uint32_t width, std::uint
                 outlines_changed = runtime.flush_deferred_outlines(styles_changed);
             } else {
                 const auto* outline_dirty =
-                    (localized_hover_sync && runtime.any_private_rule_uses_has) ? nullptr
-                                                                                : dirty_handles;
+                    (localized_interaction_sync && runtime.any_private_has_ancestor)
+                        ? nullptr
+                        : dirty_handles;
                 const auto* outline_self = outline_dirty ? dirty_self_handles : nullptr;
                 outlines_changed =
                     runtime.sync_outlines(styles_changed, outline_dirty, outline_self);
@@ -1082,8 +1123,10 @@ void update_ui_rml_runtime(UiRmlRuntime& runtime, std::uint32_t width, std::uint
             if (layout_changed || focus_changed || hover_private_changed || flush_origins)
                 origins_changed = runtime.sync_transform_origins();
         }
-        if (outlines_changed || origins_changed)
+        if (outlines_changed)
             runtime.context->Update(false);
+        else if (origins_changed)
+            runtime.context->UpdateStyles(false);
     }
     bool gradient_changed = false;
     if (targeted_metric) {

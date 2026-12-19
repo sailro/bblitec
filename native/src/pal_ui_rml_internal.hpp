@@ -1015,6 +1015,12 @@ struct ProjectedUiElement {
     std::string outline_offset;
     std::unique_ptr<UiOutlineRing> outline_ring;
     std::string resolved_transform_origin;
+    std::string cached_transform_origin_raw;
+    double cached_transform_origin_w = -1.0;
+    double cached_transform_origin_h = -1.0;
+    double cached_transform_origin_vp_w = -1.0;
+    double cached_transform_origin_vp_h = -1.0;
+    double cached_transform_origin_font = -1.0;
     UiElementHandle parent{};
     std::vector<UiElementHandle> child_order;
     std::string intrinsic_min_width;
@@ -1957,7 +1963,8 @@ struct UiRmlRuntime {
     bool update_gradient_text();
 
     void sync_client_rects(bool all_elements,
-                           const std::vector<UiElementHandle>* dirty_roots = nullptr);
+                           const std::vector<UiElementHandle>* dirty_roots = nullptr,
+                           const std::vector<UiElementHandle>* dirty_self = nullptr);
 
     /** The root a created SVG child draws in, when it is projected. */
     std::optional<UiElementHandle> svg_root_of(UiElementHandle handle) const;
@@ -2007,8 +2014,68 @@ struct UiRmlRuntime {
     Rml::Element* document_body = nullptr;
     std::unordered_map<std::uint32_t, Rml::ElementPtr> pending_reparents;
     std::vector<std::unique_ptr<UiEventListener>> listeners;
+    std::unordered_map<std::string, std::unique_ptr<UiEventListener>> shared_event_listeners;
     std::unique_ptr<UiColorPopup> color_popup;
-    std::vector<ProjectedUiElement> projected_elements;
+    // Fixed-chunk stable array for projected UI elements: avoids vector reallocations as
+    // detached probe handles grow while keeping 256 contiguous slots per allocation
+    // (avoiding MSVC std::deque's 1-element-per-block overhead for large types).
+    template <typename T, std::size_t ChunkSize = 256> class ChunkedArray {
+        static_assert((ChunkSize & (ChunkSize - 1)) == 0);
+
+    public:
+        [[nodiscard]] std::size_t size() const noexcept { return count_; }
+        [[nodiscard]] bool empty() const noexcept { return count_ == 0; }
+        void resize(std::size_t next) {
+            const std::size_t needed = (next + ChunkSize - 1) / ChunkSize;
+            while (chunks_.size() < needed)
+                chunks_.push_back(std::make_unique<std::array<T, ChunkSize>>());
+            count_ = next;
+        }
+        T& operator[](std::size_t index) noexcept {
+            return (*chunks_[index / ChunkSize])[index % ChunkSize];
+        }
+        const T& operator[](std::size_t index) const noexcept {
+            return (*chunks_[index / ChunkSize])[index % ChunkSize];
+        }
+        T& at(std::size_t index) {
+            if (index >= count_)
+                throw std::out_of_range("Projected UI element index out of range.");
+            return (*this)[index];
+        }
+        const T& at(std::size_t index) const {
+            if (index >= count_)
+                throw std::out_of_range("Projected UI element index out of range.");
+            return (*this)[index];
+        }
+        template <typename Owner, typename Value> struct Iter {
+            using iterator_category = std::forward_iterator_tag;
+            using value_type = T;
+            using difference_type = std::ptrdiff_t;
+            using pointer = Value*;
+            using reference = Value&;
+            Owner* owner = nullptr;
+            std::size_t index = 0;
+            reference operator*() const noexcept { return (*owner)[index]; }
+            Iter& operator++() noexcept {
+                ++index;
+                return *this;
+            }
+            bool operator==(const Iter& other) const noexcept { return index == other.index; }
+            difference_type operator-(const Iter& other) const noexcept {
+                return static_cast<difference_type>(index) -
+                       static_cast<difference_type>(other.index);
+            }
+        };
+        auto begin() noexcept { return Iter<ChunkedArray, T>{this, 0}; }
+        auto end() noexcept { return Iter<ChunkedArray, T>{this, count_}; }
+        auto begin() const noexcept { return Iter<const ChunkedArray, const T>{this, 0}; }
+        auto end() const noexcept { return Iter<const ChunkedArray, const T>{this, count_}; }
+
+    private:
+        std::vector<std::unique_ptr<std::array<T, ChunkSize>>> chunks_;
+        std::size_t count_ = 0;
+    };
+    ChunkedArray<ProjectedUiElement> projected_elements;
     // Document reach in slot order, including markup and SVG children without their own Rml box.
     std::vector<std::uint32_t> connected_indices;
     std::unordered_map<Rml::Element*, DomEventTarget> event_targets;
@@ -2135,6 +2202,21 @@ struct UiRmlRuntime {
     mutable std::vector<std::size_t> element_candidates_scratch;
     mutable std::vector<std::uint32_t> custom_transform_origin_indices;
     mutable std::vector<std::uint8_t> in_custom_transform_origin;
+    std::vector<std::uint32_t> intrinsic_min_width_indices;
+    std::vector<std::uint8_t> in_intrinsic_min_width;
+
+    static void track_indexed_flag(std::vector<std::uint32_t>& indices,
+                                   std::vector<std::uint8_t>& present,
+                                   std::uint32_t index) {
+        if (index == invalid_handle)
+            return;
+        if (index >= present.size())
+            present.resize(index + 1, 0);
+        if (!present[index]) {
+            present[index] = 1;
+            indices.push_back(index);
+        }
+    }
     std::unordered_set<std::string> selector_attribute_names;
     std::vector<ParameterizedKeyframeSpec> parameterized_keyframes;
     bool parameterized_keyframes_dirty = false;
@@ -2282,6 +2364,7 @@ struct UiRmlRuntime {
     UiSelectorInvalidationSet private_sibling_inv;
     UiSelectorInvalidationSet decoration_descendant_inv;
     UiSelectorInvalidationSet decoration_sibling_inv;
+    UiSelectorInvalidationSet interaction_descendant_inv;
     UiSelectorInvalidationSet tail_sibling_inv;
 
     bool any_intrinsic_dirty = false;
@@ -2293,7 +2376,10 @@ struct UiRmlRuntime {
     bool last_sync_had_form_state_dirty = false;
     bool private_style_rules_dirty = true;
     bool any_private_rule_uses_has = false;
+    bool any_private_has_ancestor = false;
+    bool any_interaction_has_ancestor = false;
     bool any_private_rule_uses_sibling = false;
+    bool any_rule_uses_sibling = false;
     bool any_rule_uses_nth_last = false;
     bool last_sync_was_full = true;
     bool last_sync_pruned = false;

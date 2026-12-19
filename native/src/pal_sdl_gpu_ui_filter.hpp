@@ -26,11 +26,23 @@ struct SdlUiTexturePool {
         std::uint64_t last_used_frame = 0;
     };
     static constexpr std::uint64_t max_idle_frames = 1200;
-    static constexpr std::size_t max_pooled_bytes = 64u * 1024u * 1024u;
+    static constexpr std::uint64_t recent_protect_frames = 8;
+    static constexpr std::size_t max_evictions_per_frame = 8;
+    static constexpr std::size_t max_pooled_bytes = 128u * 1024u * 1024u;
+    static constexpr std::size_t hard_cap_bytes = 256u * 1024u * 1024u;
 
     std::uint64_t frame_index = 0;
     std::size_t pooled_bytes = 0;
+    std::size_t frame_hits = 0;
+    std::size_t frame_misses = 0;
+    std::size_t frame_evictions = 0;
     std::deque<Entry> entries;
+
+    void reset_frame_stats() noexcept {
+        frame_hits = 0;
+        frame_misses = 0;
+        frame_evictions = 0;
+    }
 
     static std::size_t estimate_bytes(std::uint32_t w, std::uint32_t h, SDL_GPUTextureFormat f,
                                       SDL_GPUSampleCount samples) noexcept {
@@ -41,48 +53,55 @@ struct SdlUiTexturePool {
     SDL_GPUTexture* acquire(SDL_GPUDevice* device, std::uint32_t w, std::uint32_t h,
                             SDL_GPUTextureFormat f, SDL_GPUSampleCount samples,
                             SDL_GPUTextureUsageFlags usage, bool* reused = nullptr) {
-        for (auto it = entries.begin(); it != entries.end(); ++it) {
-            if (it->width == w && it->height == h && it->format == f && it->samples == samples &&
-                it->usage == usage) {
-                SDL_GPUTexture* tex = it->texture;
-                pooled_bytes -= it->bytes;
-                entries.erase(it);
+        // Search MRU-first so recently recycled textures stay warm in D3D12 residency.
+        for (auto rit = entries.rbegin(); rit != entries.rend(); ++rit) {
+            if (rit->width == w && rit->height == h && rit->format == f &&
+                rit->samples == samples && rit->usage == usage) {
+                SDL_GPUTexture* tex = rit->texture;
+                pooled_bytes -= rit->bytes;
+                entries.erase(std::next(rit).base());
+                ++frame_hits;
                 if (reused)
                     *reused = true;
                 return tex;
             }
         }
+        ++frame_misses;
         if (reused)
             *reused = false;
         return create_frame_texture(device, f, samples, w, h, usage);
     }
 
-    void recycle(SDL_GPUDevice* device, SDL_GPUTexture* texture, std::uint32_t w, std::uint32_t h,
+    void recycle(SDL_GPUTexture* texture, std::uint32_t w, std::uint32_t h,
                  SDL_GPUTextureFormat f, SDL_GPUSampleCount samples,
                  SDL_GPUTextureUsageFlags usage) noexcept {
         if (!texture)
             return;
         const std::size_t bytes = estimate_bytes(w, h, f, samples);
-        // Never reject or evict textures recycled in the current frame; enforce the byte cap
-        // against prior-frame entries and at frame boundaries in advance_frame().
-        while (pooled_bytes + bytes > max_pooled_bytes && !entries.empty() &&
-               entries.front().last_used_frame < frame_index) {
-            SDL_ReleaseGPUTexture(device, entries.front().texture);
-            pooled_bytes -= entries.front().bytes;
-            entries.pop_front();
-        }
+        // Eviction happens in advance_frame() so transient frames avoid mid-frame D3D12
+        // release storms while staying bounded under hard_cap_bytes.
         entries.push_back({texture, w, h, f, samples, usage, bytes, frame_index});
         pooled_bytes += bytes;
     }
 
     void advance_frame(SDL_GPUDevice* device) noexcept {
         ++frame_index;
-        while (!entries.empty() &&
-               (frame_index - entries.front().last_used_frame > max_idle_frames ||
-                pooled_bytes > max_pooled_bytes)) {
+        std::size_t released = 0;
+        while (!entries.empty()) {
+            const std::uint64_t age = frame_index - entries.front().last_used_frame;
+            const bool over_hard_cap = pooled_bytes > hard_cap_bytes && age > 0;
+            if (!over_hard_cap) {
+                if (released >= max_evictions_per_frame)
+                    break;
+                if (age <= max_idle_frames &&
+                    (pooled_bytes <= max_pooled_bytes || age <= recent_protect_frames))
+                    break;
+            }
             SDL_ReleaseGPUTexture(device, entries.front().texture);
             pooled_bytes -= entries.front().bytes;
             entries.pop_front();
+            ++released;
+            ++frame_evictions;
         }
     }
 
@@ -92,6 +111,7 @@ struct SdlUiTexturePool {
         entries.clear();
         pooled_bytes = 0;
         frame_index = 0;
+        reset_frame_stats();
     }
 };
 
@@ -105,7 +125,7 @@ struct UiFilterSdlResources {
         void release(SDL_GPUDevice* device, SdlUiTexturePool* pool = nullptr) {
             if (value) {
                 if (pool)
-                    pool->recycle(device, value, width, height, format, SDL_GPU_SAMPLECOUNT_1,
+                    pool->recycle(value, width, height, format, SDL_GPU_SAMPLECOUNT_1,
                                   default_usage);
                 else
                     SDL_ReleaseGPUTexture(device, value);
