@@ -78,10 +78,9 @@ struct ShaderUniformState {
         }
     }
 
-    ShaderUniformSlot* find_by_name(std::string_view name) noexcept {
+    ShaderUniformSlot* find_by_name_hashed(std::string_view name, std::uint64_t h) noexcept {
         if (name_table.empty())
             return nullptr;
-        const std::uint64_t h = hash_name(name);
         const std::size_t mask = name_table.size() - 1;
         std::size_t pos = static_cast<std::size_t>(h) & mask;
         while (true) {
@@ -92,6 +91,10 @@ struct ShaderUniformState {
                 return &slots[entry.slot];
             pos = (pos + 1) & mask;
         }
+    }
+
+    ShaderUniformSlot* find_by_name(std::string_view name) noexcept {
+        return find_by_name_hashed(name, hash_name(name));
     }
 
     ShaderUniformSlot* find_by_offset(std::uint32_t offset) noexcept {
@@ -270,10 +273,32 @@ template <class Value>
     }
 }
 
+/**
+ * Inline fast path for `set_shader_uniform`: validates the material handle,
+ * resolves the declared uniform slot using the (constant-foldable) name hash,
+ * and writes contiguous scalar/f32/f64 inputs without crossing a TU boundary.
+ * Returns false on invalid handles, unknown names, or non-contiguous inputs so
+ * `set_shader_uniform_input` handles errors and pinned fallbacks identically.
+ */
+inline bool try_set_shader_uniform_inline(Engine& engine, MaterialHandle handle,
+                                          std::string_view name, std::uint64_t name_hash,
+                                          const ShaderUniformInput& input) noexcept {
+    MaterialRecord* material = handle_find(engine.materials, handle);
+    if (!material || !material->shader_material || !material->shader_uniforms)
+        return false;
+    auto& state = *material->shader_uniforms;
+    ShaderUniformSlot* slot = state.find_by_name_hashed(name, name_hash);
+    return slot != nullptr && try_write_shader_uniform_fast(state, *slot, input);
+}
+
 template <class Value>
 void set_shader_uniform(Engine& engine, MaterialHandle material, std::string_view name,
                         const Value& value) {
-    set_shader_uniform_input(engine, material, name, make_shader_uniform_input(value));
+    const ShaderUniformInput input = make_shader_uniform_input(value);
+    if (try_set_shader_uniform_inline(engine, material, name, ShaderUniformState::hash_name(name),
+                                      input))
+        return;
+    set_shader_uniform_input(engine, material, name, input);
 }
 
 template <class... Values>

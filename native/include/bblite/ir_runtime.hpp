@@ -903,8 +903,11 @@ public:
                     return std::nullopt;
                 return found->second;
             }
-        } else if (shared_lookup_ && !shared_lookup_->index.empty()) {
-            return shared_lookup_->find(key);
+        } else if (properties_.size() >= indexed_from) {
+            const SharedKeyIndex* idx = shared_index_fast_.load(std::memory_order_acquire);
+            if (!idx)
+                idx = ensure_shared_index();
+            return idx->find(key);
         }
         for (std::size_t slot = 0; slot < properties_.size(); ++slot)
             if (properties_[slot].key == key)
@@ -1003,7 +1006,7 @@ private:
     [[nodiscard]] const std::vector<std::uint32_t>* integer_slots_ptr() const noexcept {
         if (dictionary_)
             return dict_state_ ? &dict_state_->integer_slots : nullptr;
-        return shared_lookup_ ? &shared_lookup_->integer_slots : nullptr;
+        return shared_integer_slots_.get();
     }
 
     struct DictKeyHash {
@@ -1033,11 +1036,9 @@ private:
         std::string_view key;
         std::uint32_t slot = empty_slot;
     };
-    struct SharedLookup {
+    struct SharedKeyIndex {
         /** Flat open-addressed key index over `properties_`'s immutable strings. */
         std::vector<SlotEntry> index;
-        /** Each small array index's slot plus one (`integer_slot`); 0 where the shape lacks it. */
-        std::vector<std::uint32_t> integer_slots;
 
         void build_index(const std::vector<Property>& props) {
             index.assign(table_capacity(props.size()), SlotEntry{});
@@ -1066,6 +1067,18 @@ private:
             }
         }
     };
+
+    [[nodiscard]] BBLITE_NOINLINE const SharedKeyIndex* ensure_shared_index() const {
+        std::lock_guard<std::mutex> lock(shape_mutex());
+        if (const SharedKeyIndex* existing = shared_index_fast_.load(std::memory_order_relaxed))
+            return existing;
+        auto built = std::make_unique<SharedKeyIndex>();
+        built->build_index(properties_);
+        const SharedKeyIndex* raw = built.get();
+        shared_index_ = std::move(built);
+        shared_index_fast_.store(raw, std::memory_order_release);
+        return raw;
+    }
 
     struct TransitionEntry {
         std::uint64_t hash = 0;
@@ -1186,21 +1199,20 @@ private:
             return;
         }
         shared_count().fetch_add(1, std::memory_order_relaxed);
-        if (properties_.size() >= indexed_from) {
-            shared_lookup_ = std::make_unique<SharedLookup>();
-            shared_lookup_->build_index(properties_);
-        }
         populate_integer_slots([&]() -> std::vector<std::uint32_t>& {
-            if (!shared_lookup_)
-                shared_lookup_ = std::make_unique<SharedLookup>();
-            return shared_lookup_->integer_slots;
+            if (!shared_integer_slots_)
+                shared_integer_slots_ = std::make_unique<std::vector<std::uint32_t>>();
+            return *shared_integer_slots_;
         });
     }
 
     const Class* class_;
     std::vector<Property> properties_;
-    /** Immutable flat key/integer lookup for shared shapes; null for small non-indexed shapes and dicts. */
-    std::unique_ptr<SharedLookup> shared_lookup_;
+    /** Lazy flat key index for shared shapes built on first `find()` once `properties_.size() >= indexed_from`. */
+    mutable std::atomic<const SharedKeyIndex*> shared_index_fast_{nullptr};
+    mutable std::unique_ptr<SharedKeyIndex> shared_index_;
+    /** Each small array index's slot plus one (`integer_slot`); null when the shared shape has none. */
+    std::unique_ptr<std::vector<std::uint32_t>> shared_integer_slots_;
     /** Mutable key/integer lookup in dictionary mode; null for shared shapes and empty dicts. */
     std::unique_ptr<DictionaryState> dict_state_;
     mutable std::unique_ptr<TransitionTable> transitions_;
@@ -3607,6 +3619,27 @@ namespace detail {
     return get(object, key, cache);
 }
 
+namespace detail {
+/**
+ * Slot of an own property when `target` is an ordinary or class object with
+ * no internal-slot interception and no shadowing class accessor; checks
+ * `hint_slot` before falling back to `Shape::find`.
+ */
+[[nodiscard]] inline std::optional<std::uint32_t>
+own_property_slot(const Object& target, std::string_view key,
+                  std::uint32_t hint_slot = std::numeric_limits<std::uint32_t>::max()) {
+    if (target.internal.index() != 0)
+        return std::nullopt;
+    if (const Class* owner = target.shape->owner())
+        if (find_accessor(owner, key))
+            return std::nullopt;
+    const auto& props = target.shape->properties();
+    if (hint_slot < props.size() && props[hint_slot].key == key)
+        return hint_slot;
+    return target.shape->find(key);
+}
+} // namespace detail
+
 /**
  * `object.key` for a consumer that reads it at once, in the same full
  * expression (the receiver of another read): a data property the site's
@@ -3623,6 +3656,13 @@ namespace detail {
             if (hit->kind == PropertyCache::Kind::absent && target.internal.index() == 0) {
                 static const Value undefined_value;
                 return undefined_value;
+            }
+        }
+        if (const auto found = detail::own_property_slot(target, key)) {
+            if (!target.shape->properties()[*found].accessor) {
+                cache.record({target.shape, nullptr, target.shape->version(), *found,
+                              PropertyCache::Kind::data});
+                return target.slots[*found];
             }
         }
     }
@@ -3646,11 +3686,17 @@ namespace detail {
 [[nodiscard]] inline const Value& field_in(const Value& object, const Shape& shape,
                                            std::uint32_t slot, std::string_view key,
                                            Value&& holder = Value()) {
-    if (const auto* reference = object.get_if<ObjectRef>())
-        if ((*reference)->shape == &shape)
-            return (*reference)->slots[slot];
-    PropertyCache miss_cache{};
-    return get_in(object, key, miss_cache, std::move(holder));
+    if (const auto* reference = object.get_if<ObjectRef>()) {
+        const Object& target = **reference;
+        if (target.shape == &shape)
+            return target.slots[slot];
+        if (const auto found = detail::own_property_slot(target, key, slot)) {
+            if (!target.shape->properties()[*found].accessor)
+                return target.slots[*found];
+        }
+    }
+    holder = get(object, key);
+    return holder;
 }
 
 [[nodiscard]] inline Value field(const Value& object, const Shape& shape, std::uint32_t slot,
@@ -3808,12 +3854,23 @@ inline void set(const Value& object, std::string_view key, const Value& value, P
 inline void set_field(const Value& object, const Shape& shape, std::uint32_t slot,
                       std::string_view key, const Value& value,
                       Strictness strictness = Strictness::strict) {
-    if (const auto* reference = object.get_if<ObjectRef>())
-        if ((*reference)->shape == &shape) {
-            (*reference)->slots[slot] = value;
+    if (const auto* reference = object.get_if<ObjectRef>()) {
+        Object& target = **reference;
+        if (target.shape == &shape) {
+            target.slots[slot] = value;
             return;
         }
-    PropertyCache miss_cache{};
+        if (!target.frozen) {
+            if (const auto found = detail::own_property_slot(target, key, slot)) {
+                const auto& prop = target.shape->properties()[*found];
+                if (!prop.accessor && prop.writable) {
+                    target.slots[*found] = value;
+                    return;
+                }
+            }
+        }
+    }
+    PropertyCache miss_cache;
     set(object, key, value, miss_cache, strictness);
 }
 
