@@ -996,6 +996,8 @@ struct ProjectedUiElement {
     Rml::Vector2f svg_rect_size{};
     float svg_rect_dpi = 0.0f;
     bool svg_shapes_rects_valid = false;
+    bool svg_markup_deferred = false;
+    bool needs_initial_style_replay = false;
     // A created SVG root's drawn geometry and viewBox, and its pointer-events while only children
     // take it.
     std::vector<UiSvgHitShape> svg_hits;
@@ -2055,6 +2057,16 @@ struct UiRmlRuntime {
     std::string cached_param_kf_css;
     Rml::SharedPtr<Rml::StyleSheetContainer> cached_base_style_sheet;
     Rml::SharedPtr<Rml::StyleSheetContainer> cached_param_kf_sheet;
+    struct CachedStyleChunk {
+        std::string projected;
+        Rml::SharedPtr<Rml::StyleSheetContainer> sheet;
+    };
+    std::unordered_map<std::string, CachedStyleChunk> cached_style_chunks;
+    std::string cached_ua_raw;
+    std::string cached_ua_projected;
+    Rml::SharedPtr<Rml::StyleSheetContainer> cached_ua_sheet;
+    bool sheet_has_absolute_inline = false;
+    bool inline_has_absolute_inline = false;
     std::uint64_t projected_style_revision = 0;
     struct ParameterizedKeyframeSpec {
         std::string name;
@@ -2171,14 +2183,20 @@ struct UiRmlRuntime {
         dirty_selector_handles.clear();
         dirty_pass2_sibling_handles.clear();
         dirty_has_trigger_handles.clear();
+        dirty_has_self_handles.clear();
         dirty_decoration_subtree_handles.clear();
         dirty_decoration_sibling_handles.clear();
         dirty_decoration_self_handles.clear();
     }
 
+    bool defer_non_target_svg() const noexcept {
+        return metric_target.value != invalid_handle &&
+               (metric_target.value >= engine.ui_elements.size() ||
+                !engine.ui_elements[metric_target.value].svg_namespace);
+    }
+
     template <typename Fn> bool for_each_pending_dirty_index(Fn&& fn) {
-        if (dirty_mark_scratch.size() < engine.ui_elements.size())
-            dirty_mark_scratch.resize(engine.ui_elements.size(), 0);
+        grow_geometric(dirty_mark_scratch, engine.ui_elements.size(), std::uint8_t{0});
         bool ok = true;
         for (const std::uint32_t index : pending_dirty_indices) {
             if (index >= dirty_mark_scratch.size() || dirty_mark_scratch[index])
@@ -2212,9 +2230,14 @@ struct UiRmlRuntime {
     bool last_sync_pruned = false;
     bool last_hover_changed = false;
     bool deferred_paint_svg = false;
+    bool deferred_paint_gradient_refresh = false;
     bool deferred_paint_gradient_update = false;
+    bool deferred_paint_backgrounds = false;
     bool deferred_paint_outlines = false;
     bool deferred_paint_outlines_styles_changed = false;
+    bool connected_indices_dirty = false;
+    void ensure_connected_indices_clean();
+    std::vector<std::uint8_t> in_connected_list;
     std::uint32_t sync_updated_count = 0;
     std::uint32_t sync_resolved_count = 0;
     std::vector<std::uint8_t> reachable_scratch;
@@ -2233,6 +2256,7 @@ struct UiRmlRuntime {
     std::vector<UiElementHandle> dirty_selector_handles;
     std::vector<UiElementHandle> dirty_pass2_sibling_handles;
     std::vector<UiElementHandle> dirty_has_trigger_handles;
+    std::vector<UiElementHandle> dirty_has_self_handles;
     std::vector<UiElementHandle> dirty_decoration_subtree_handles;
     std::vector<UiElementHandle> dirty_decoration_sibling_handles;
     std::vector<UiElementHandle> dirty_decoration_self_handles;
@@ -2253,6 +2277,7 @@ struct UiRmlRuntime {
     bool has_generated_content = false;
     std::uint64_t focus_within_revision = std::numeric_limits<std::uint64_t>::max();
     Rml::Element* focus_within_target = nullptr;
+    std::vector<Rml::ObserverPtr<Rml::Element>> focus_within_chain;
     std::vector<MediaTheme> media_themes;
     bool media_themes_changed = false;
     UiMediaDevice media_device{};

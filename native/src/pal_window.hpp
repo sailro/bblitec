@@ -260,4 +260,14 @@ inline void quit_run_sdl() {
     }
 }
 
+/** Grows a vector geometrically to at least `needed` elements without O(N^2) incremental resizes. */
+template <typename Vec, typename... Args>
+inline void grow_geometric(Vec& vec, std::size_t needed, Args&&... args) {
+    if (vec.size() >= needed)
+        return;
+    if (vec.capacity() < needed)
+        vec.reserve(std::max(needed, vec.capacity() * 2));
+    vec.resize(needed, std::forward<Args>(args)...);
+}
+
 } // namespace bbl::pal

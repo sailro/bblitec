@@ -323,6 +323,9 @@ bool UiRmlRuntime::sync_hover_states(std::vector<std::uint32_t>* changed_indices
         changed_indices->clear();
     bool changed = false;
     for (const auto index : connected_indices) {
+        if (connected_indices_dirty &&
+            (index >= reachable_scratch.size() || !reachable_scratch[index]))
+            continue;
         auto* element = projected_elements[index].element;
         std::uint8_t states = 0;
         if (element && element->HasAnyPseudoClass()) {
@@ -595,20 +598,38 @@ bool UiRmlRuntime::sync_focus_within() {
         return false;
     focus_within_revision = engine.ui_revision;
     focus_within_target = focused_element;
-    std::unordered_set<Rml::Element*> ancestors;
-    for (auto* node = focused_element; node; node = node->GetParentNode())
-        ancestors.insert(node);
+    std::vector<Rml::Element*> next_chain;
+    bool reached_document = false;
+    for (auto* node = focused_element; node; node = node->GetParentNode()) {
+        next_chain.push_back(node);
+        if (node == document) {
+            reached_document = true;
+            break;
+        }
+    }
+    if (!reached_document)
+        next_chain.clear();
     bool changed = false;
-    const auto visit = [&](const auto& self, Rml::Element& element) -> void {
-        const bool focused = ancestors.contains(&element);
-        if (element.IsPseudoClassSet("focus-within") != focused) {
-            element.SetPseudoClass("focus-within", focused);
+    for (const auto& prev_obs : focus_within_chain) {
+        Rml::Element* prev = prev_obs.get();
+        if (!prev)
+            continue;
+        if (std::find(next_chain.begin(), next_chain.end(), prev) == next_chain.end()) {
+            if (prev->IsPseudoClassSet("focus-within")) {
+                prev->SetPseudoClass("focus-within", false);
+                changed = true;
+            }
+        }
+    }
+    focus_within_chain.clear();
+    focus_within_chain.reserve(next_chain.size());
+    for (Rml::Element* node : next_chain) {
+        focus_within_chain.push_back(node->GetObserverPtr());
+        if (!node->IsPseudoClassSet("focus-within")) {
+            node->SetPseudoClass("focus-within", true);
             changed = true;
         }
-        for (int index = 0; index < element.GetNumChildren(); ++index)
-            self(self, *element.GetChild(index));
-    };
-    visit(visit, *document);
+    }
     return changed;
 }
 

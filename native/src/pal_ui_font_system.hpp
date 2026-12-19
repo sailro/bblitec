@@ -5,6 +5,7 @@
 #include <RmlUi/Core/Log.h>
 #include <RmlUi/Core/StringUtilities.h>
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cmath>
 #include <cstdint>
@@ -97,6 +98,37 @@ private:
         }
     };
     std::unordered_map<HandleKey, Rml::FontFaceHandle, HandleKeyHash, HandleKeyEq> handle_cache_;
+    struct HandleMruEntry {
+        std::uint32_t size_bits = 0;
+        Rml::Style::FontWeight weight = Rml::Style::FontWeight::Normal;
+        Rml::Style::FontStyle style = Rml::Style::FontStyle::Normal;
+        Rml::FontFaceHandle handle = 0;
+        std::string family;
+    };
+    static constexpr std::size_t HandleMruSize = 4;
+    std::array<HandleMruEntry, HandleMruSize> handle_mru_{};
+    std::size_t handle_mru_next_ = 0;
+    void clear_handle_caches() {
+        handle_cache_.clear();
+        for (auto& entry : handle_mru_) {
+            entry.handle = 0;
+            entry.family.clear();
+        }
+        handle_mru_next_ = 0;
+    }
+    void record_mru(const Rml::String& family, Rml::Style::FontStyle style,
+                    Rml::Style::FontWeight weight, std::uint32_t size_bits,
+                    Rml::FontFaceHandle handle) {
+        if (!handle)
+            return;
+        auto& slot = handle_mru_[handle_mru_next_];
+        handle_mru_next_ = (handle_mru_next_ + 1) % HandleMruSize;
+        slot.size_bits = size_bits;
+        slot.weight = weight;
+        slot.style = style;
+        slot.handle = handle;
+        slot.family.assign(family.data(), family.size());
+    }
 
     const std::vector<std::string>& families(const std::string& value) {
         if (const auto found = families_.find(value); found != families_.end())
@@ -168,14 +200,14 @@ public:
         processed_.clear();
         families_.clear();
         reported_.clear();
-        handle_cache_.clear();
+        clear_handle_caches();
         renderer_.Shutdown();
     }
     bool LoadFontFace(const Rml::String& path, int index, bool fallback,
                       Rml::Style::FontWeight weight) override {
         const bool loaded = renderer_.LoadFontFace(path, index, fallback, weight);
         if (loaded)
-            handle_cache_.clear();
+            clear_handle_caches();
         return loaded;
     }
     bool LoadFontFace(const Rml::String& path, int index, const Rml::String& family,
@@ -186,7 +218,7 @@ public:
             const FaceKey key{Rml::StringUtilities::ToLower(family), style, weight};
             processed_.insert_or_assign(key, weight);
             sources_.insert_or_assign(key, FaceSource{path, index});
-            handle_cache_.clear();
+            clear_handle_caches();
         }
         return loaded;
     }
@@ -231,7 +263,7 @@ public:
         if (loaded) {
             processed_.insert_or_assign(
                 FaceKey{Rml::StringUtilities::ToLower(family), style, weight}, weight);
-            handle_cache_.clear();
+            clear_handle_caches();
         }
         return loaded;
     }
@@ -243,12 +275,21 @@ public:
             throw std::runtime_error(
                 "The retained UI font size must be finite and between 0 and 16384 pixels.");
         const std::uint32_t size_bits = std::bit_cast<std::uint32_t>(size);
+        for (const auto& entry : handle_mru_) {
+            if (entry.handle && entry.size_bits == size_bits && entry.weight == weight &&
+                entry.style == style && entry.family == family)
+                return entry.handle;
+        }
         const HandleKeyView lookup{family, style, weight, size_bits};
-        if (const auto cached = handle_cache_.find(lookup); cached != handle_cache_.end())
+        if (const auto cached = handle_cache_.find(lookup); cached != handle_cache_.end()) {
+            record_mru(family, style, weight, size_bits, cached->second);
             return cached->second;
+        }
         const auto cache_result = [&](Rml::FontFaceHandle result) {
-            if (result)
+            if (result) {
                 handle_cache_.emplace(HandleKey{family, style, weight, size_bits}, result);
+                record_mru(family, style, weight, size_bits, result);
+            }
             return result;
         };
         const auto& names = families(family);
@@ -301,7 +342,7 @@ public:
     }
     int GetVersion(Rml::FontFaceHandle handle) override { return renderer_.GetVersion(handle); }
     void ReleaseFontResources() override {
-        handle_cache_.clear();
+        clear_handle_caches();
         renderer_.ReleaseFontResources();
     }
 };

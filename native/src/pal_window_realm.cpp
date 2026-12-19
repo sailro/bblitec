@@ -50,7 +50,7 @@
 #endif
 
 namespace bbl::pal {
-const std::vector<std::uint32_t>& ui_rml_connected_indices(const UiRmlRuntime& runtime);
+const std::vector<std::uint32_t>& ui_rml_connected_indices(UiRmlRuntime& runtime);
 const std::vector<std::uint32_t>& ui_rml_metric_indices(const UiRmlRuntime& runtime);
 void set_ui_rml_metric_target(UiRmlRuntime& runtime, UiElementHandle target);
 void set_ui_rml_dirty_indices(UiRmlRuntime& runtime, const std::vector<std::uint32_t>* indices,
@@ -870,7 +870,7 @@ snapshot_document(const Engine& engine, std::optional<std::uint64_t> text_since 
         return snapshot;
     }
     if (published_retired)
-        published_retired->resize(engine.ui_elements.size(), 0);
+        grow_geometric(*published_retired, engine.ui_elements.size(), std::uint8_t{0});
     if (records_since) {
         snapshot->slot_count = engine.ui_elements.size();
         for (std::uint32_t index = 0; index < engine.ui_elements.size(); ++index) {
@@ -969,7 +969,7 @@ void apply_document(Engine& engine, DocumentSnapshot snapshot,
         // A sparse delivery is one display revision. Source and display clocks differ:
         // several realm edits may be delivered together, after local input or a full snapshot.
         ++engine.ui_record_revision;
-        engine.ui_elements.resize(*snapshot.slot_count);
+        grow_geometric(engine.ui_elements, *snapshot.slot_count);
         for (std::size_t i = 0; i < snapshot.indices.size(); ++i)
             engine.ui_elements[snapshot.indices[i]] = std::move(snapshot.elements[i]);
     } else {
@@ -2442,7 +2442,6 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                     layout->pixel_ratio != next_layout.pixel_ratio ||
                     layout->input != next_layout.input ||
                     layout->elements.size() != display.ui_elements.size();
-                const auto& connected = ui_rml_connected_indices(*ui);
                 std::shared_ptr<const LayoutSnapshot> published_layout = layout;
                 const bool can_sparse_layout =
                     next_layout.metric_target.value != invalid_handle && layout &&
@@ -2487,6 +2486,7 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                 }
                 if (!pointer_states || pointer_states->size() != display.ui_elements.size() ||
                     ui_rml_last_hover_changed(*ui) || ui_rml_last_sync_pruned(*ui)) {
+                    const auto& connected = ui_rml_connected_indices(*ui);
                     next_pointer_states.assign(display.ui_elements.size(), 0);
                     for (const auto index : connected)
                         next_pointer_states[index] = display.ui_elements[index].pointer_states;

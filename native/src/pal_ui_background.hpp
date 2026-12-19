@@ -386,6 +386,7 @@ public:
         dynamic_elements.clear();
         deferred_decorator_elements.clear();
         ids_ready = false;
+        any_display_applied = false;
     }
     const auto& transform_changes() const { return changed_transforms; }
     bool has_deferred_decorators() const { return !deferred_decorator_elements.empty(); }
@@ -484,7 +485,77 @@ public:
         return changed;
     }
 
+    bool has_applied_display() const noexcept { return any_display_applied; }
+
+    void clear_changed_transforms() noexcept { changed_transforms.clear(); }
+
+    // Layout-only pass for targeted metric flushes: only `--bbl-absolute-inline`
+    // (`display: inline-block` shrink-to-fit) affects element geometry; paint-only
+    // decorators, masks, opacity, and transform tracking wait for the next paint pass.
+    bool sync_layout_only(Rml::Element& document,
+                          const std::vector<Rml::Element*>* roots = nullptr,
+                          const std::vector<Rml::Element*>* self_elements = nullptr) {
+        changed_transforms.clear();
+        bool changed = false;
+        const auto check_one = [&](Rml::Element& element) {
+            const bool shrink_to_fit = is_shrink_to_fit(element);
+            if (!shrink_to_fit) {
+                if (const auto it = states.find(&element);
+                    it != states.end() && it->second.display.applied) {
+                    changed = apply_shrink_to_fit_display(element, it->second, false) || changed;
+                }
+                return;
+            }
+            auto& state = states[&element];
+            if (state.element != &element) {
+                state = {};
+                state.element = element.GetObserverPtr();
+            }
+            changed = apply_shrink_to_fit_display(element, state, true) || changed;
+        };
+        const auto walk = [&](const auto& self, Rml::Element& element) -> void {
+            check_one(element);
+            for (int i = 0; i < element.GetNumChildren(true); ++i)
+                self(self, *element.GetChild(i));
+        };
+        if (roots || self_elements) {
+            if (roots) {
+                for (Rml::Element* root : *roots)
+                    if (root)
+                        walk(walk, *root);
+            }
+            if (self_elements) {
+                for (Rml::Element* element : *self_elements)
+                    if (element)
+                        check_one(*element);
+            }
+        } else {
+            walk(walk, document);
+        }
+        return changed;
+    }
+
 private:
+    static bool is_shrink_to_fit(Rml::Element& element) {
+        static const Rml::String abs_inline_name = "--bbl-absolute-inline";
+        static const Rml::String authored_display_name = "--bbl-authored-display";
+        return element.GetLocalProperty(abs_inline_name) != nullptr &&
+               element.GetLocalProperty(authored_display_name) == nullptr;
+    }
+
+    bool apply_shrink_to_fit_display(Rml::Element& element, UiBackgroundElementState& state,
+                                     bool shrink_to_fit) {
+        const bool changed = state.display.set_string(
+            element, "display",
+            shrink_to_fit
+                ? std::optional<Rml::String>{element.HasAttribute("hidden") ? "none"
+                                                                            : "inline-block"}
+                : std::nullopt);
+        if (state.display.applied)
+            any_display_applied = true;
+        return changed;
+    }
+
     bool ancestor_clipped(Rml::Element* start) const {
         if (id_zero_clip == Rml::PropertyId::Invalid)
             return false;
@@ -568,10 +639,7 @@ private:
         const bool has_mask = !mask.empty() && mask != "none";
         const auto& computed = element.GetComputedValues();
         const bool transformed = computed.has_local_transform();
-        static const Rml::String abs_inline_name = "--bbl-absolute-inline";
-        static const Rml::String authored_display_name = "--bbl-authored-display";
-        const bool shrink_to_fit = element.GetLocalProperty(abs_inline_name) != nullptr &&
-                                   element.GetLocalProperty(authored_display_name) == nullptr;
+        const bool shrink_to_fit = is_shrink_to_fit(element);
         if (!(clipped || has_bg_image || has_mask || transformed || shrink_to_fit ||
               states.contains(&element)))
             return false;
@@ -680,13 +748,7 @@ private:
                                                   clipped ? std::optional<Rml::String>{"none"}
                                                           : std::nullopt) ||
                   changed;
-        changed = state.display.set_string(
-                      element, "display",
-                      shrink_to_fit ? std::optional<Rml::String>{element.HasAttribute("hidden")
-                                                                     ? "none"
-                                                                     : "inline-block"}
-                                    : std::nullopt) ||
-                  changed;
+        changed = apply_shrink_to_fit_display(element, state, shrink_to_fit) || changed;
         // A running or just-finished transform moves descendant client boxes even
         // without a DOM edit. Observe its computed value; never write it back.
         const auto transform = transformed ? computed.transform() : nullptr;
@@ -711,6 +773,7 @@ private:
         ids_ready = true;
     }
     bool ids_ready = false;
+    bool any_display_applied = false;
     Rml::PropertyId id_bg_image = Rml::PropertyId::Invalid;
     Rml::PropertyId id_bg_size = Rml::PropertyId::Invalid;
     Rml::PropertyId id_bg_repeat = Rml::PropertyId::Invalid;

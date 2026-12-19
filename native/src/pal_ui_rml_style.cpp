@@ -1552,22 +1552,38 @@ void UiRmlRuntime::sync_style_sheet(bool viewport_changed) {
     // Viewport, density and root-font changes all rebuild the sheet. Inline CSS
     // length math must be evaluated against the same metrics as that sheet.
     projected_style_attributes.clear();
+    if (viewport_changed) {
+        cached_style_chunks.clear();
+        cached_ua_raw.clear();
+        cached_ua_projected.clear();
+        cached_ua_sheet.reset();
+    }
     parameterized_keyframes_dirty = false;
     // Browser user-agent defaults belong below author rules, in the
     // user-agent origin revert rolls back to. Keeping them in this cascade
     // rather than on each element also lets :hover and media rules
     // participate in the ordinary RmlUi cascade.
-    std::string user_agent(ui_user_agent_css);
-    user_agent +=
+    std::string user_agent_raw(ui_user_agent_css);
+    user_agent_raw +=
         "html{width:100%;height:100%;font-family:initial;font-size:initial;line-height:initial;}"
         "head{display:none;}body{display:block;height:100%;}\n";
     // Only the synthetic overlay passes through to a background scene. A Window
     // has real canvas elements, so ordinary boxes participate in CSS hit testing.
     const bool overlay = ui_scene_overlay(engine);
     if (overlay)
-        user_agent += ui_overlay_pointer_css;
-    user_agent = project_css(std::move(user_agent));
-    std::string source;
+        user_agent_raw += ui_overlay_pointer_css;
+    if (!cached_ua_sheet || cached_ua_raw != user_agent_raw) {
+        cached_ua_raw = user_agent_raw;
+        cached_ua_projected = project_css(user_agent_raw);
+        cached_ua_sheet = Rml::Factory::InstanceStyleSheetString(cached_ua_projected);
+        if (!cached_ua_sheet)
+            throw std::runtime_error("RmlUi could not create the retained UI stylesheet.");
+        cached_ua_sheet->SetUserAgentOrigin();
+    }
+    const std::string& user_agent = cached_ua_projected;
+    std::vector<std::string> style_raw_chunks;
+    std::string* current_chunk_source = nullptr;
+    bool next_sheet_has_absolute_inline = false;
     std::vector<Rml::String> selectors;
     std::vector<MediaTheme> themes;
     std::vector<CachedPrivateStyleRule> private_rules_cache;
@@ -1612,14 +1628,14 @@ void UiRmlRuntime::sync_style_sheet(bool viewport_changed) {
     observes_generated_content = false;
     focus_within_revision = std::numeric_limits<std::uint64_t>::max();
     std::size_t rule_order = 0;
-    const auto append_rule = [&source, &selectors, &themes, &private_rules_cache,
-                              &private_rule_sources, &generated_rules_cache,
-                              &generated_rule_sources, &element_rules_cache, &element_rule_sources,
-                              &any_private_state_rule, &any_generated_state_rule,
-                              &rule_uses_interaction_state, &animation_declarations,
-                              &collect_selector_attrs, &rule_order, overlay,
-                              this](std::uint32_t style_elem_index, std::size_t rule_index,
-                                    const UiStyleRule& rule) {
+    const auto append_rule = [&current_chunk_source, &next_sheet_has_absolute_inline, &selectors,
+                              &themes, &private_rules_cache, &private_rule_sources,
+                              &generated_rules_cache, &generated_rule_sources, &element_rules_cache,
+                              &element_rule_sources, &any_private_state_rule,
+                              &any_generated_state_rule, &rule_uses_interaction_state,
+                              &animation_declarations, &collect_selector_attrs, &rule_order,
+                              overlay, this](std::uint32_t style_elem_index, std::size_t rule_index,
+                                             const UiStyleRule& rule) {
         const std::size_t order = rule_order++;
         selectors.push_back(ui_style_rule_selector(rule, true));
         collect_selector_attrs(collect_selector_attrs, rule.sequence);
@@ -1643,6 +1659,8 @@ void UiRmlRuntime::sync_style_sheet(bool viewport_changed) {
         if (rule.generated != UiGeneratedPart::None) {
             const bool abs_inline =
                 !last_css_declaration(rule.style, "--bbl-absolute-inline").empty();
+            if (abs_inline)
+                next_sheet_has_absolute_inline = true;
             if (rule.content || abs_inline) {
                 const bool uses_state = rule_uses_interaction_state(rule);
                 any_generated_state_rule = any_generated_state_rule || uses_state;
@@ -1667,6 +1685,10 @@ void UiRmlRuntime::sync_style_sheet(bool viewport_changed) {
             }
         } else {
             public_style = filter_private_ui_declarations(rule.style, false);
+        }
+        if (!next_sheet_has_absolute_inline &&
+            public_style.find("--bbl-absolute-inline") != std::string::npos) {
+            next_sheet_has_absolute_inline = true;
         }
         require_parsed_motion(public_style);
         if (public_style.find("animation:") != std::string::npos ||
@@ -1697,19 +1719,29 @@ void UiRmlRuntime::sync_style_sheet(bool viewport_changed) {
                 std::string("(orientation:") +
                 (rule.orientation == UiOrientation::Portrait ? "portrait" : "landscape") + ")");
         const bool media = !conditions.empty();
+        std::string& chunk = *current_chunk_source;
         for (std::size_t index = 0; index < conditions.size(); ++index)
-            source += (index ? " and " : "@media ") + conditions[index];
+            chunk += (index ? " and " : "@media ") + conditions[index];
         if (media)
-            source += "{";
-        source += ui_style_rule_selector(rule);
-        source += "{";
-        source += public_style;
-        source += "}";
+            chunk += "{";
+        chunk += ui_style_rule_selector(rule);
+        chunk += "{";
+        chunk += public_style;
+        chunk += "}";
         if (media)
-            source += "}";
-        source += "\n";
+            chunk += "}";
+        chunk += "\n";
     };
-    for_each_active_style_rule(append_rule);
+    for_each_active_style_element([&](std::uint32_t style_index, const UiElementRecord& record) {
+        style_raw_chunks.emplace_back();
+        current_chunk_source = &style_raw_chunks.back();
+        for (std::size_t rule_index = 0; rule_index < record.style_rules.size(); ++rule_index) {
+            append_rule(style_index, rule_index, record.style_rules[rule_index]);
+        }
+        if (style_raw_chunks.back().empty())
+            style_raw_chunks.pop_back();
+    });
+    sheet_has_absolute_inline = next_sheet_has_absolute_inline;
     std::vector<std::size_t> private_order(private_rules_cache.size());
     std::iota(private_order.begin(), private_order.end(), std::size_t{0});
     std::stable_sort(private_order.begin(), private_order.end(), [&](std::size_t a, std::size_t b) {
@@ -1741,13 +1773,27 @@ void UiRmlRuntime::sync_style_sheet(bool viewport_changed) {
     any_private_rule_uses_interaction_state = any_private_state_rule;
     any_private_rule_uses_has = any_private_has;
     any_private_rule_uses_sibling = any_private_sibling;
+    const auto selector_uses_nth_last = [&](std::size_t order_idx) {
+        if (order_idx >= selectors.size())
+            return false;
+        const std::string& sel = selectors[order_idx];
+        return sel.find(":nth-last-") != std::string::npos ||
+               sel.find(":last-of-type") != std::string::npos ||
+               sel.find(":only-of-type") != std::string::npos;
+    };
     any_rule_uses_nth_last = false;
-    for (const std::string& sel : selectors) {
-        if (sel.find(":nth-last-") != std::string::npos ||
-            sel.find(":last-of-type") != std::string::npos ||
-            sel.find(":only-of-type") != std::string::npos) {
+    for (const auto& r : cached_private_style_rules) {
+        if (selector_uses_nth_last(r.rule_order)) {
             any_rule_uses_nth_last = true;
             break;
+        }
+    }
+    if (!any_rule_uses_nth_last) {
+        for (const auto& r : generated_rules_cache) {
+            if (selector_uses_nth_last(r.rule_order)) {
+                any_rule_uses_nth_last = true;
+                break;
+            }
         }
     }
     private_style_rules_dirty = true;
@@ -1901,7 +1947,8 @@ void UiRmlRuntime::sync_style_sheet(bool viewport_changed) {
         for (const UiStyleRule* rule : generated_rule_sources)
             collect_rule_invalidation(*rule, decoration_descendant_inv, decoration_sibling_inv,
                                       false);
-        for (const UiStyleRule* rule : element_rule_sources) {
+        for (std::size_t idx = 0; idx < element_rule_sources.size(); ++idx) {
+            const UiStyleRule* rule = element_rule_sources[idx];
             bool declares_inherited_or_clip = false;
             bool declares_decoration = false;
             for_each_css_declaration(rule->style, [&](std::string_view decl) {
@@ -1929,8 +1976,14 @@ void UiRmlRuntime::sync_style_sheet(bool viewport_changed) {
                 }
             });
             if (declares_decoration) {
+                if (!any_rule_uses_nth_last &&
+                    selector_uses_nth_last(cached_element_rules[idx].rule_order))
+                    any_rule_uses_nth_last = true;
                 collect_rule_invalidation(*rule, decoration_descendant_inv, decoration_sibling_inv,
                                           declares_inherited_or_clip);
+            } else if (!any_rule_uses_nth_last && cached_element_rules[idx].svg_external_inputs &&
+                       selector_uses_nth_last(cached_element_rules[idx].rule_order)) {
+                any_rule_uses_nth_last = true;
             }
         }
     }
@@ -1943,7 +1996,8 @@ void UiRmlRuntime::sync_style_sheet(bool viewport_changed) {
     for_each_active_style_element([&keyframes_raw](std::uint32_t, const UiElementRecord& record) {
         keyframes_raw += record.style_keyframes;
     });
-    source += keyframes_raw;
+    if (!keyframes_raw.empty())
+        style_raw_chunks.push_back(keyframes_raw);
 
     // RmlUi parses `@keyframes` at stylesheet load time and cannot resolve element-local
     // `var(--...)` inside keyframe rules. Specialize any `@keyframes` block referencing
@@ -2036,7 +2090,32 @@ void UiRmlRuntime::sync_style_sheet(bool viewport_changed) {
         }
     }
     parameterized_keyframes = std::move(next_param_kf);
-    source = project_css(std::move(source));
+    std::string source;
+    std::unordered_map<std::string, CachedStyleChunk> next_cached_style_chunks;
+    next_cached_style_chunks.reserve(style_raw_chunks.size());
+    std::vector<const CachedStyleChunk*> resolved_chunks;
+    resolved_chunks.reserve(style_raw_chunks.size());
+    for (const std::string& raw_chunk : style_raw_chunks) {
+        auto next_it = next_cached_style_chunks.find(raw_chunk);
+        if (next_it == next_cached_style_chunks.end()) {
+            if (auto old_it = cached_style_chunks.find(raw_chunk);
+                old_it != cached_style_chunks.end()) {
+                next_it = next_cached_style_chunks
+                              .emplace(raw_chunk, std::move(old_it->second))
+                              .first;
+            } else {
+                CachedStyleChunk entry;
+                entry.projected = project_css(raw_chunk);
+                entry.sheet = Rml::Factory::InstanceStyleSheetString(entry.projected);
+                if (!entry.sheet)
+                    throw std::runtime_error("RmlUi could not create the retained UI stylesheet.");
+                next_it = next_cached_style_chunks.emplace(raw_chunk, std::move(entry)).first;
+            }
+        }
+        resolved_chunks.push_back(&next_it->second);
+        source += next_it->second.projected;
+    }
+    cached_style_chunks = std::move(next_cached_style_chunks);
     std::string next_param_kf_css =
         param_kf_raw.empty() ? std::string{} : project_css(std::move(param_kf_raw));
     const std::string next_base_source = user_agent + source;
@@ -2077,14 +2156,9 @@ void UiRmlRuntime::sync_style_sheet(bool viewport_changed) {
     if (base_unchanged) {
         style_sheet = cached_base_style_sheet;
     } else {
-        style_sheet = Rml::Factory::InstanceStyleSheetString(user_agent);
-        auto author = source.empty() ? nullptr : Rml::Factory::InstanceStyleSheetString(source);
-        if (!style_sheet || (!source.empty() && !author)) {
-            throw std::runtime_error("RmlUi could not create the retained UI stylesheet.");
-        }
-        style_sheet->SetUserAgentOrigin();
-        if (author)
-            style_sheet = style_sheet->CombineStyleSheetContainer(*author);
+        style_sheet = cached_ua_sheet->CombineStyleSheetContainer(Rml::StyleSheetContainer());
+        for (const CachedStyleChunk* chunk : resolved_chunks)
+            style_sheet->MergeStyleSheetContainer(*chunk->sheet);
         cached_base_style_sheet = style_sheet;
     }
     if (!cached_param_kf_css.empty()) {
@@ -2472,8 +2546,7 @@ bool UiRmlRuntime::sync_outlines(bool styles_changed,
         }
     };
     if ((dirty_roots || dirty_self) && !styles_changed) {
-        if (outline_visit_scratch.size() < projected_elements.size())
-            outline_visit_scratch.resize(projected_elements.size(), 0);
+        grow_geometric(outline_visit_scratch, projected_elements.size(), std::uint8_t{0});
         outline_visited_indices.clear();
         const auto visit_one = [&](std::uint32_t idx) {
             if (idx < outline_visit_scratch.size() && !outline_visit_scratch[idx]) {
@@ -2524,6 +2597,7 @@ bool UiRmlRuntime::sync_outlines(bool styles_changed,
 bool UiRmlRuntime::sync_transform_origins() {
     if (!has_custom_transform_origin)
         return false;
+    ensure_connected_indices_clean();
     bool changed = false;
     bool any_remaining = false;
     for (const auto index : connected_indices) {
@@ -2577,6 +2651,7 @@ bool UiRmlRuntime::sync_transform_origins() {
 }
 
 void UiRmlRuntime::update_intrinsic_widths() {
+    ensure_connected_indices_clean();
     struct IntrinsicChild {
         Rml::Element* element = nullptr;
         std::string width;
