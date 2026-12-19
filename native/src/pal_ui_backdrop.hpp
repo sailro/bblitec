@@ -75,13 +75,19 @@ inline void triangulate_ui_polygon(std::vector<UiClipTriangle>& result,
                                    const std::vector<UiClipPoint>& polygon) {
     for (std::size_t i = 2; i < polygon.size(); ++i) {
         const auto a = polygon[0], b = polygon[i - 1], c = polygon[i];
-        const float longest =
-            std::max({std::hypot(a[0] - b[0], a[1] - b[1]), std::hypot(a[0] - c[0], a[1] - c[1]),
-                      std::hypot(b[0] - c[0], b[1] - c[1])});
+        const double dx0 = static_cast<double>(a[0]) - b[0];
+        const double dy0 = static_cast<double>(a[1]) - b[1];
+        const double dx1 = static_cast<double>(a[0]) - c[0];
+        const double dy1 = static_cast<double>(a[1]) - c[1];
+        const double dx2 = static_cast<double>(b[0]) - c[0];
+        const double dy2 = static_cast<double>(b[1]) - c[1];
+        const double longest_sq =
+            std::max({dx0 * dx0 + dy0 * dy0, dx1 * dx1 + dy1 * dy1, dx2 * dx2 + dy2 * dy2});
         // Subtracting adjacent mask triangles can leave a roundoff sliver on
         // their shared edge. It has no pixel coverage but may hit an exact
         // sample location unless rejected by a distance-based tolerance.
-        if (std::abs(ui_clip_side(a, b, c)) > longest * .0001f)
+        const double area = static_cast<double>(ui_clip_side(a, b, c));
+        if (area * area > longest_sq * 1e-8)
             result.push_back({a, b, c});
     }
 }
@@ -139,18 +145,307 @@ inline UiClipBox ui_clip_triangle_box(const UiClipTriangle& t) noexcept {
 }
 
 /**
- * Exact interior rectangles proven to be 100% covered by a triangulated clip mask.
- * Two rectangles let a rounded-rect mask cover both its horizontal and vertical bars,
- * allowing any draw that does not touch the four rounded corners to bypass triangle clipping.
+ * Exact interior rectangles proven to be 100% covered by a triangulated clip mask, plus an
+ * optional positively-oriented simple convex perimeter when the mask is a single convex fan
+ * (e.g., RmlUi rounded-rect background/clip fans and rectangles).
  */
 struct UiClipMaskInfo {
     std::array<UiClipBox, 2> inner_rects{};
+    std::vector<UiClipPoint> convex_hull;
     bool is_exact_rect = false;
 
     [[nodiscard]] bool contains(const UiClipBox& box) const noexcept {
         return inner_rects[0].contains(box) || inner_rects[1].contains(box);
     }
 };
+
+inline bool ui_point_in_convex_hull(std::span<const UiClipPoint> hull, UiClipPoint p) noexcept {
+    const std::size_t n = hull.size();
+    if (n < 3 || !std::isfinite(p[0]) || !std::isfinite(p[1]))
+        return false;
+    for (std::size_t i = 0; i < n; ++i) {
+        if (!(ui_clip_side(hull[i], hull[(i + 1) % n], p) >= 0.0f))
+            return false;
+    }
+    return true;
+}
+
+inline UiClipBox ui_convex_hull_box(std::span<const UiClipPoint> hull) noexcept {
+    UiClipBox box;
+    for (const auto& p : hull)
+        box.include({p[0], p[1], p[0], p[1]});
+    return box;
+}
+
+inline UiClipMaskInfo ui_clip_mask_info_from_bars(UiClipBox best_v, UiClipBox best_h,
+                                                  const UiClipBox& bounds) noexcept {
+    UiClipMaskInfo info;
+    if (best_v.area() >= best_h.area()) {
+        info.inner_rects[0] = best_v;
+        if (best_h.non_degenerate() && !best_v.contains(best_h))
+            info.inner_rects[1] = best_h;
+    } else {
+        info.inner_rects[0] = best_h;
+        if (best_v.non_degenerate() && !best_h.contains(best_v))
+            info.inner_rects[1] = best_v;
+    }
+    info.is_exact_rect = info.inner_rects[0].min_x == bounds.min_x &&
+                         info.inner_rects[0].min_y == bounds.min_y &&
+                         info.inner_rects[0].max_x == bounds.max_x &&
+                         info.inner_rects[0].max_y == bounds.max_y;
+    return info;
+}
+
+inline std::vector<UiClipPoint> ui_extract_convex_fan_hull(std::span<const UiClipTriangle> mask) {
+    if (mask.empty())
+        return {};
+    std::vector<UiClipPoint> ring;
+    ring.reserve(mask.size() + 2);
+    const auto near_point = [](UiClipPoint a, UiClipPoint b) noexcept {
+        return std::abs(a[0] - b[0]) <= 1e-5f && std::abs(a[1] - b[1]) <= 1e-5f;
+    };
+    bool all_finite = true;
+    const auto push_unique = [&](UiClipPoint p) {
+        if (!std::isfinite(p[0]) || !std::isfinite(p[1])) {
+            all_finite = false;
+            return;
+        }
+        if (ring.empty() || !near_point(ring.back(), p))
+            ring.push_back(p);
+    };
+    if (mask.size() == 1) {
+        push_unique(mask[0][0]);
+        push_unique(mask[0][1]);
+        push_unique(mask[0][2]);
+    } else {
+        const UiClipPoint v0 = mask[0][0];
+        bool forward = true;
+        bool reverse = true;
+        for (std::size_t i = 1; i < mask.size(); ++i) {
+            if (mask[i][0] != v0) {
+                forward = false;
+                reverse = false;
+                break;
+            }
+            if (mask[i][1] != mask[i - 1][2])
+                forward = false;
+            if (mask[i][2] != mask[i - 1][1])
+                reverse = false;
+            if (!forward && !reverse)
+                break;
+        }
+        if (!forward && !reverse)
+            return {};
+        push_unique(v0);
+        if (forward) {
+            push_unique(mask[0][1]);
+            for (const auto& t : mask)
+                push_unique(t[2]);
+        } else {
+            // RmlUi GeometryBackgroundBorder::FillBackground emits (v0, v_{i+2}, v_{i+1}).
+            push_unique(mask[0][2]);
+            for (const auto& t : mask)
+                push_unique(t[1]);
+        }
+    }
+    if (!all_finite)
+        return {};
+    while (ring.size() > 1 && near_point(ring.back(), ring.front()))
+        ring.pop_back();
+    if (ring.size() < 3)
+        return {};
+
+    float max_abs_area = 0.0f;
+    float sign = 0.0f;
+    for (std::size_t i = 1; i + 1 < ring.size(); ++i) {
+        const float area = ui_clip_side(ring[0], ring[i], ring[i + 1]);
+        if (std::abs(area) > max_abs_area) {
+            max_abs_area = std::abs(area);
+            sign = area > 0.0f ? 1.0f : -1.0f;
+        }
+    }
+    if (!(max_abs_area >= 1e-6f))
+        return {};
+    if (sign < 0.0f)
+        std::reverse(ring.begin(), ring.end());
+
+    // Verify simple positively-oriented convexity (no reflex turns, no 180-deg reversals,
+    // and exact winding number 1 via half-plane transitions).
+    const std::size_t n = ring.size();
+    bool has_strict_turn = false;
+    int half_transitions = 0;
+    auto edge_half = [](float dx, float dy) noexcept -> int {
+        return (dy > 0.0f || (dy == 0.0f && dx < 0.0f)) ? 1 : 0;
+    };
+    const float prev0_dx = ring[0][0] - ring[n - 1][0];
+    const float prev0_dy = ring[0][1] - ring[n - 1][1];
+    if (prev0_dx == 0.0f && prev0_dy == 0.0f)
+        return {};
+    int prev_half = edge_half(prev0_dx, prev0_dy);
+    for (std::size_t i = 0; i < n; ++i) {
+        const UiClipPoint p_prev = ring[(i + n - 1) % n];
+        const UiClipPoint p_curr = ring[i];
+        const UiClipPoint p_next = ring[(i + 1) % n];
+        const float dx0 = p_curr[0] - p_prev[0];
+        const float dy0 = p_curr[1] - p_prev[1];
+        const float dx1 = p_next[0] - p_curr[0];
+        const float dy1 = p_next[1] - p_curr[1];
+        if (dx1 == 0.0f && dy1 == 0.0f)
+            return {};
+        const float cross = dx0 * dy1 - dy0 * dx1;
+        if (!(cross >= 0.0f))
+            return {};
+        if (cross > 0.0f) {
+            has_strict_turn = true;
+        } else if (!(dx0 * dx1 + dy0 * dy1 > 0.0f)) {
+            return {};
+        }
+        const int curr_half = edge_half(dx1, dy1);
+        if (curr_half != prev_half)
+            ++half_transitions;
+        prev_half = curr_half;
+    }
+    if (!has_strict_turn || half_transitions != 2)
+        return {};
+    return ring;
+}
+
+inline UiClipMaskInfo ui_clip_mask_info_from_hull(std::vector<UiClipPoint> hull,
+                                                  const UiClipBox& bounds) {
+    UiClipMaskInfo info;
+    if (hull.size() < 3 || !bounds.non_degenerate())
+        return info;
+    const auto rect_inside = [&](const UiClipBox& r) noexcept {
+        return r.non_degenerate() && ui_point_in_convex_hull(hull, {r.min_x, r.min_y}) &&
+               ui_point_in_convex_hull(hull, {r.max_x, r.min_y}) &&
+               ui_point_in_convex_hull(hull, {r.max_x, r.max_y}) &&
+               ui_point_in_convex_hull(hull, {r.min_x, r.max_y});
+    };
+    constexpr float edge_eps = 1e-3f;
+    float top_x0 = INFINITY, top_x1 = -INFINITY, top_y = bounds.min_y;
+    float bot_x0 = INFINITY, bot_x1 = -INFINITY, bot_y = bounds.max_y;
+    float left_y0 = INFINITY, left_y1 = -INFINITY, left_x = bounds.min_x;
+    float right_y0 = INFINITY, right_y1 = -INFINITY, right_x = bounds.max_x;
+    for (const auto& p : hull) {
+        if (p[1] <= bounds.min_y + edge_eps) {
+            top_x0 = std::min(top_x0, p[0]);
+            top_x1 = std::max(top_x1, p[0]);
+            top_y = std::max(top_y, p[1]);
+        }
+        if (p[1] >= bounds.max_y - edge_eps) {
+            bot_x0 = std::min(bot_x0, p[0]);
+            bot_x1 = std::max(bot_x1, p[0]);
+            bot_y = std::min(bot_y, p[1]);
+        }
+        if (p[0] <= bounds.min_x + edge_eps) {
+            left_y0 = std::min(left_y0, p[1]);
+            left_y1 = std::max(left_y1, p[1]);
+            left_x = std::max(left_x, p[0]);
+        }
+        if (p[0] >= bounds.max_x - edge_eps) {
+            right_y0 = std::min(right_y0, p[1]);
+            right_y1 = std::max(right_y1, p[1]);
+            right_x = std::min(right_x, p[0]);
+        }
+    }
+    UiClipBox best_v{std::max(top_x0, bot_x0), top_y, std::min(top_x1, bot_x1), bot_y};
+    if (!rect_inside(best_v))
+        best_v = {};
+    UiClipBox best_h{left_x, std::max(left_y0, right_y0), right_x, std::min(left_y1, right_y1)};
+    if (!rect_inside(best_h))
+        best_h = {};
+    info = ui_clip_mask_info_from_bars(best_v, best_h, bounds);
+    info.convex_hull = std::move(hull);
+    return info;
+}
+
+inline std::vector<UiClipPoint> intersect_convex_polygons(std::span<const UiClipPoint> a,
+                                                          std::span<const UiClipPoint> b,
+                                                          UiClipScratch& scratch) {
+    if (a.size() < 3 || b.size() < 3)
+        return {};
+    scratch.polygon.assign(a.begin(), a.end());
+    const std::size_t nb = b.size();
+    for (std::size_t i = 0; i < nb && !scratch.polygon.empty(); ++i) {
+        clip_ui_polygon(scratch.polygon, b[i], b[(i + 1) % nb], 1.0f, scratch.clipped);
+        scratch.polygon.swap(scratch.clipped);
+    }
+    std::vector<UiClipPoint> result;
+    result.reserve(scratch.polygon.size());
+    for (const auto& p : scratch.polygon) {
+        if (result.empty() || std::abs(result.back()[0] - p[0]) > 1e-5f ||
+            std::abs(result.back()[1] - p[1]) > 1e-5f)
+            result.push_back(p);
+    }
+    while (result.size() > 1 && std::abs(result.back()[0] - result.front()[0]) <= 1e-5f &&
+           std::abs(result.back()[1] - result.front()[1]) <= 1e-5f)
+        result.pop_back();
+    if (result.size() < 3)
+        return {};
+    double doubled_area = 0.0;
+    for (std::size_t i = 1; i + 1 < result.size(); ++i)
+        doubled_area += static_cast<double>(ui_clip_side(result[0], result[i], result[i + 1]));
+    if (doubled_area < 1e-6)
+        return {};
+    return result;
+}
+
+inline std::vector<UiClipTriangle> ui_clip_rect_triangles(const UiClipBox& box);
+
+/**
+ * Exact O(K) subtraction of a positively-oriented simple convex polygon from an axis-aligned
+ * rectangle: splits outer \ bbox(hull) into up to 4 clean rectangles (8 triangles), then clips
+ * only the overlapping bbox(hull) against the K perimeter edges of hull.
+ */
+inline std::vector<UiClipTriangle>
+subtract_convex_polygon_from_rect(const UiClipBox& outer, std::span<const UiClipPoint> hull,
+                                  const UiClipBox& hull_bounds, UiClipScratch& scratch) {
+    if (!outer.non_degenerate())
+        return {};
+    if (hull.size() < 3 || !outer.overlaps(hull_bounds))
+        return ui_clip_rect_triangles(outer);
+    const UiClipBox inner = outer.intersect(hull_bounds);
+    if (!inner.non_degenerate())
+        return ui_clip_rect_triangles(outer);
+    std::vector<UiClipTriangle> result;
+    result.reserve(8 + hull.size());
+    const auto push_rect = [&](float x0, float y0, float x1, float y1) {
+        if (x1 <= x0 || y1 <= y0)
+            return;
+        const UiClipPoint tl{x0, y0}, tr{x1, y0}, br{x1, y1}, bl{x0, y1};
+        result.push_back({tl, tr, br});
+        result.push_back({tl, br, bl});
+    };
+    push_rect(outer.min_x, outer.min_y, outer.max_x, inner.min_y);
+    push_rect(outer.min_x, inner.max_y, outer.max_x, outer.max_y);
+    push_rect(outer.min_x, inner.min_y, inner.min_x, inner.max_y);
+    push_rect(inner.max_x, inner.min_y, outer.max_x, inner.max_y);
+
+    scratch.polygon.clear();
+    scratch.polygon.push_back({inner.min_x, inner.min_y});
+    scratch.polygon.push_back({inner.max_x, inner.min_y});
+    scratch.polygon.push_back({inner.max_x, inner.max_y});
+    scratch.polygon.push_back({inner.min_x, inner.max_y});
+    const std::size_t n = hull.size();
+    for (std::size_t i = 0; i < n && !scratch.polygon.empty(); ++i) {
+        const UiClipPoint p = hull[i];
+        const UiClipPoint q = hull[(i + 1) % n];
+        bool any_outside = false;
+        for (const auto& pt : scratch.polygon) {
+            if (ui_clip_side(p, q, pt) < 0.0f) {
+                any_outside = true;
+                break;
+            }
+        }
+        if (!any_outside)
+            continue;
+        clip_ui_polygon(scratch.polygon, p, q, -1.0f, scratch.clipped);
+        triangulate_ui_polygon(result, scratch.clipped);
+        clip_ui_polygon(scratch.polygon, p, q, 1.0f, scratch.clipped);
+        scratch.polygon.swap(scratch.clipped);
+    }
+    return result;
+}
 
 inline bool ui_clip_pair_is_axis_aligned_rect(const UiClipTriangle& a, const UiClipTriangle& b,
                                               UiClipBox& out_box) noexcept {
@@ -192,7 +487,11 @@ inline bool ui_clip_pair_is_axis_aligned_rect(const UiClipTriangle& a, const UiC
 inline UiClipMaskInfo ui_clip_mask_info(std::span<const UiClipTriangle> mask,
                                         const UiClipBox& bounds) {
     UiClipMaskInfo info;
-    if (mask.size() < 2 || !bounds.non_degenerate())
+    if (mask.empty() || !bounds.non_degenerate())
+        return info;
+    if (auto hull = ui_extract_convex_fan_hull(mask); !hull.empty())
+        return ui_clip_mask_info_from_hull(std::move(hull), bounds);
+    if (mask.size() < 2)
         return info;
     std::vector<UiClipBox> rects;
     rects.reserve(mask.size() / 2);
@@ -254,20 +553,7 @@ inline UiClipMaskInfo ui_clip_mask_info(std::span<const UiClipTriangle> mask,
     };
     const UiClipBox best_v = merge_pass(rects, true);
     const UiClipBox best_h = merge_pass(rects, false);
-    if (best_v.area() >= best_h.area()) {
-        info.inner_rects[0] = best_v;
-        if (best_h.non_degenerate() && !best_v.contains(best_h))
-            info.inner_rects[1] = best_h;
-    } else {
-        info.inner_rects[0] = best_h;
-        if (best_v.non_degenerate() && !best_h.contains(best_v))
-            info.inner_rects[1] = best_v;
-    }
-    info.is_exact_rect = info.inner_rects[0].min_x == bounds.min_x &&
-                         info.inner_rects[0].min_y == bounds.min_y &&
-                         info.inner_rects[0].max_x == bounds.max_x &&
-                         info.inner_rects[0].max_y == bounds.max_y;
-    return info;
+    return ui_clip_mask_info_from_bars(best_v, best_h, bounds);
 }
 
 inline std::vector<UiClipTriangle> ui_clip_rect_triangles(const UiClipBox& box) {
@@ -475,37 +761,84 @@ inline void clip_ui_geometry_indexed(UiRenderFrame& frame, std::uint32_t first_v
     }
     if (mask_info && mask_info->contains(draw_box))
         return;
-    for (std::size_t idx = 0; idx < mask_boxes.size(); ++idx) {
-        if (draw_box.overlaps(mask_boxes[idx]))
-            candidates.push_back(idx);
-    }
-    if (candidates.empty()) {
-        frame.vertices.resize(first_vertex);
-        frame.indices.resize(first_index);
-        return;
-    }
-    vertices.clear();
-    for (std::size_t i = first_index; i + 2 < frame.indices.size(); i += 3) {
-        const auto source = recorded_ui_triangle(frame, i);
-        const UiClipTriangle triangle{
-            {{source[0].x, source[0].y}, {source[1].x, source[1].y}, {source[2].x, source[2].y}}};
-        const float area = ui_clip_side(triangle[0], triangle[1], triangle[2]);
-        if (std::abs(area) < 1e-6f)
-            continue;
-        const UiClipBox tri_box = ui_clip_triangle_box(triangle);
-        if (mask_info && mask_info->contains(tri_box)) {
-            vertices.push_back(source[0]);
-            vertices.push_back(source[1]);
-            vertices.push_back(source[2]);
-            continue;
-        }
-        pieces.clear();
-        for (const std::size_t idx : candidates) {
-            if (!tri_box.overlaps(mask_boxes[idx]))
+    if (mask_info && !mask_info->convex_hull.empty()) {
+        const auto& hull = mask_info->convex_hull;
+        const std::size_t edge_count = hull.size();
+        vertices.clear();
+        for (std::size_t i = first_index; i + 2 < frame.indices.size(); i += 3) {
+            const auto source = recorded_ui_triangle(frame, i);
+            const UiClipTriangle triangle{
+                {{source[0].x, source[0].y}, {source[1].x, source[1].y}, {source[2].x, source[2].y}}};
+            const float area = ui_clip_side(triangle[0], triangle[1], triangle[2]);
+            if (std::abs(area) < 1e-6f)
                 continue;
-            append_ui_triangle_intersection(pieces, triangle, mask[idx], scratch);
+            const UiClipBox tri_box = ui_clip_triangle_box(triangle);
+            if (!tri_box.overlaps(mask_bounds))
+                continue;
+            if (mask_info->contains(tri_box)) {
+                vertices.push_back(source[0]);
+                vertices.push_back(source[1]);
+                vertices.push_back(source[2]);
+                continue;
+            }
+            scratch.polygon.assign(triangle.begin(), triangle.end());
+            for (std::size_t e = 0; e < edge_count && !scratch.polygon.empty(); ++e) {
+                const UiClipPoint p = hull[e];
+                const UiClipPoint q = hull[(e + 1) % edge_count];
+                const float nx = -(q[1] - p[1]);
+                const float ny = q[0] - p[0];
+                const UiClipPoint min_pt{nx >= 0.0f ? tri_box.min_x : tri_box.max_x,
+                                         ny >= 0.0f ? tri_box.min_y : tri_box.max_y};
+                if (ui_clip_side(p, q, min_pt) >= 0.0f)
+                    continue;
+                const UiClipPoint max_pt{nx >= 0.0f ? tri_box.max_x : tri_box.min_x,
+                                         ny >= 0.0f ? tri_box.max_y : tri_box.min_y};
+                if (ui_clip_side(p, q, max_pt) < 0.0f) {
+                    scratch.polygon.clear();
+                    break;
+                }
+                clip_ui_polygon(scratch.polygon, p, q, 1.0f, scratch.clipped);
+                scratch.polygon.swap(scratch.clipped);
+            }
+            if (scratch.polygon.empty())
+                continue;
+            pieces.clear();
+            triangulate_ui_polygon(pieces, scratch.polygon);
+            append_interpolated_ui_pieces(vertices, source, triangle, area, pieces);
         }
-        append_interpolated_ui_pieces(vertices, source, triangle, area, pieces);
+    } else {
+        for (std::size_t idx = 0; idx < mask_boxes.size(); ++idx) {
+            if (draw_box.overlaps(mask_boxes[idx]))
+                candidates.push_back(idx);
+        }
+        if (candidates.empty()) {
+            frame.vertices.resize(first_vertex);
+            frame.indices.resize(first_index);
+            return;
+        }
+        vertices.clear();
+        for (std::size_t i = first_index; i + 2 < frame.indices.size(); i += 3) {
+            const auto source = recorded_ui_triangle(frame, i);
+            const UiClipTriangle triangle{
+                {{source[0].x, source[0].y}, {source[1].x, source[1].y}, {source[2].x, source[2].y}}};
+            const float area = ui_clip_side(triangle[0], triangle[1], triangle[2]);
+            if (std::abs(area) < 1e-6f)
+                continue;
+            const UiClipBox tri_box = ui_clip_triangle_box(triangle);
+            if (mask_info && mask_info->contains(tri_box)) {
+                vertices.push_back(source[0]);
+                vertices.push_back(source[1]);
+                vertices.push_back(source[2]);
+                continue;
+            }
+            pieces.clear();
+            for (const std::size_t idx : candidates) {
+                if (!tri_box.overlaps(mask_boxes[idx]))
+                    continue;
+                append_ui_triangle_intersection(pieces, triangle, mask[idx], scratch);
+            }
+            append_interpolated_ui_pieces(vertices, source, triangle, area, pieces);
+        }
     }
     frame.vertices.resize(first_vertex);
     frame.indices.resize(first_index);

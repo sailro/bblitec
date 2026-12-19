@@ -1,9 +1,53 @@
 #pragma once
 
 #include "pal_ui_filter.hpp"
+#include <cstring>
 #include <unordered_map>
 
 namespace bbl::pal {
+
+struct UiSnapshotScratch {
+    using Pixel = std::array<float, 4>;
+    std::vector<std::vector<Pixel>> buffers;
+
+    std::vector<Pixel> acquire(std::size_t count, bool zero = true) {
+        std::size_t best = buffers.size();
+        for (std::size_t i = 0; i < buffers.size(); ++i) {
+            if (buffers[i].capacity() >= count) {
+                if (best == buffers.size() || buffers[i].capacity() < buffers[best].capacity())
+                    best = i;
+            }
+        }
+        if (best == buffers.size() && !buffers.empty()) {
+            best = 0;
+            for (std::size_t i = 1; i < buffers.size(); ++i) {
+                if (buffers[i].capacity() > buffers[best].capacity())
+                    best = i;
+            }
+        }
+        std::vector<Pixel> buf;
+        if (best != buffers.size()) {
+            buf = std::move(buffers[best]);
+            buffers[best] = std::move(buffers.back());
+            buffers.pop_back();
+        }
+        buf.resize(count);
+        if (zero && count > 0)
+            std::memset(buf.data(), 0, count * sizeof(Pixel));
+        return buf;
+    }
+
+    void release(std::vector<Pixel>&& buf) {
+        if (buf.capacity() == 0 || buffers.size() >= 8)
+            return;
+        std::size_t retained_bytes = buf.capacity() * sizeof(Pixel);
+        for (const auto& existing : buffers)
+            retained_bytes += existing.capacity() * sizeof(Pixel);
+        if (retained_bytes > 32u * 1024u * 1024u)
+            return;
+        buffers.push_back(std::move(buf));
+    }
+};
 
 /** RmlUi caches generated decorations as CPU-owned textures. Replay only the
  * captured layer, using the same ordered filter plan as the GPU consumers. */
@@ -16,9 +60,11 @@ struct UiSnapshotSurface {
 
     UiSnapshotSurface() = default;
     UiSnapshotSurface(int x, int y, std::uint32_t w, std::uint32_t h,
-                      std::uint32_t sample_count = 1)
+                      std::uint32_t sample_count = 1, UiSnapshotScratch* scratch = nullptr,
+                      bool zero = true)
         : left(x), top(y), width(w), height(h), samples(sample_count),
-          pixels(static_cast<std::size_t>(w) * h * sample_count) {}
+          pixels(scratch ? scratch->acquire(static_cast<std::size_t>(w) * h * sample_count, zero)
+                         : std::vector<Pixel>(static_cast<std::size_t>(w) * h * sample_count)) {}
 
     static void composite_pixel(Pixel& dst, const Pixel& src, bool multiply) {
         const float inv_a = 1.f - src[3];
@@ -73,6 +119,156 @@ struct UiSnapshotSurface {
                       [&](int x, int y) { return read(left + x, top + y); });
     }
 
+    struct TriangleRasterSetup {
+        UiRenderVertex a{}, b{}, c{};
+        int x0 = 0, y0 = 0, x1 = 0, y1 = 0;
+        float inv_area = 0.f;
+        float da_dx = 0.f, da_dy = 0.f, db_dx = 0.f, db_dy = 0.f, dc_dx = 0.f, dc_dy = 0.f;
+        float min_da = 0.f, min_db = 0.f, min_dc = 0.f;
+        float max_da = 0.f, max_db = 0.f, max_dc = 0.f;
+        bool top_left_a = false, top_left_b = false, top_left_c = false;
+        std::array<float, 4> off_a{}, off_b{}, off_c{};
+        float row_wa = 0.f, row_wb = 0.f, row_wc = 0.f;
+
+        static bool test_edge(float edge, bool top_left) noexcept {
+            return edge > 0.f || (edge == 0.f && top_left);
+        }
+
+        bool init(UiRenderVertex v0, UiRenderVertex v1, UiRenderVertex v2, int cx0, int cy0,
+                  int cx1, int cy1, std::uint32_t sample_count) noexcept {
+            const auto point = [](const UiRenderVertex& vertex) noexcept -> UiClipPoint {
+                return {vertex.x, vertex.y};
+            };
+            float area = ui_clip_side(point(v0), point(v1), point(v2));
+            if (std::abs(area) < 1e-6f)
+                return false;
+            if (area < 0.f) {
+                std::swap(v1, v2);
+                area = -area;
+            }
+            a = v0;
+            b = v1;
+            c = v2;
+            x0 = std::max(cx0, static_cast<int>(std::floor(std::min({a.x, b.x, c.x}))));
+            y0 = std::max(cy0, static_cast<int>(std::floor(std::min({a.y, b.y, c.y}))));
+            x1 = std::min(cx1, static_cast<int>(std::ceil(std::max({a.x, b.x, c.x}))));
+            y1 = std::min(cy1, static_cast<int>(std::ceil(std::max({a.y, b.y, c.y}))));
+            if (x0 >= x1 || y0 >= y1)
+                return false;
+            inv_area = 1.f / area;
+            // Edge function E(from, to, p) = (to.x - from.x)*(p.y - from.y) - (to.y - from.y)*(p.x - from.x)
+            da_dx = -(c.y - b.y);
+            da_dy = (c.x - b.x);
+            db_dx = -(a.y - c.y);
+            db_dy = (a.x - c.x);
+            dc_dx = -(b.y - a.y);
+            dc_dy = (b.x - a.x);
+            top_left_a = (c.y < b.y || (c.y == b.y && c.x > b.x));
+            top_left_b = (a.y < c.y || (a.y == c.y && a.x > c.x));
+            top_left_c = (b.y < a.y || (b.y == a.y && b.x > a.x));
+            min_da = std::min(0.f, da_dx) + std::min(0.f, da_dy);
+            min_db = std::min(0.f, db_dx) + std::min(0.f, db_dy);
+            min_dc = std::min(0.f, dc_dx) + std::min(0.f, dc_dy);
+            max_da = std::max(0.f, da_dx) + std::max(0.f, da_dy);
+            max_db = std::max(0.f, db_dx) + std::max(0.f, db_dy);
+            max_dc = std::max(0.f, dc_dx) + std::max(0.f, dc_dy);
+            constexpr std::array<UiClipPoint, 4> positions{
+                {{.375f, .125f}, {.875f, .375f}, {.125f, .625f}, {.625f, .875f}}};
+            for (std::uint32_t s = 0; s < sample_count; ++s) {
+                const auto o = sample_count == 1 ? UiClipPoint{.5f, .5f} : positions[s];
+                off_a[s] = da_dx * o[0] + da_dy * o[1];
+                off_b[s] = db_dx * o[0] + db_dy * o[1];
+                off_c[s] = dc_dx * o[0] + dc_dy * o[1];
+            }
+            const UiClipPoint start_p{static_cast<float>(x0), static_cast<float>(y0)};
+            row_wa = ui_clip_side(point(b), point(c), start_p);
+            row_wb = ui_clip_side(point(c), point(a), start_p);
+            row_wc = ui_clip_side(point(a), point(b), start_p);
+            return true;
+        }
+    };
+
+    /**
+     * Rasterize a 1:1 pixel-aligned white composite (such as a blurred outer or inset box-shadow)
+     * directly from a resolved single-sample source surface, matching GPU center-evaluated MSAA
+     * and skipping transparent texels without per-subpixel bilinear sampling.
+     */
+    void draw_aligned_composite(const UiRenderFrame& frame, std::uint32_t first,
+                                std::uint32_t count, const UiSnapshotSurface& source,
+                                int src_left, int src_top, bool multiply) {
+        const auto* verts = frame.vertices.data();
+        const auto* idxs = frame.indices.data();
+        const int cx0 = std::max(left, src_left);
+        const int cy0 = std::max(top, src_top);
+        const int cx1 = std::min(left + static_cast<int>(width),
+                                 src_left + static_cast<int>(source.width));
+        const int cy1 = std::min(top + static_cast<int>(height),
+                                 src_top + static_cast<int>(source.height));
+        if (cx0 >= cx1 || cy0 >= cy1)
+            return;
+        for (std::size_t index = first; index + 2 < static_cast<std::size_t>(first) + count;
+             index += 3) {
+            TriangleRasterSetup tri;
+            if (!tri.init(verts[idxs[index]], verts[idxs[index + 1]], verts[idxs[index + 2]], cx0,
+                          cy0, cx1, cy1, samples))
+                continue;
+            float row_wa = tri.row_wa, row_wb = tri.row_wb, row_wc = tri.row_wc;
+            for (int y = tri.y0; y < tri.y1; ++y) {
+                float px_wa = row_wa, px_wb = row_wb, px_wc = row_wc;
+                const Pixel* src_row =
+                    source.pixels.data() + static_cast<std::size_t>(y - src_top) * source.width;
+                Pixel* row_dst =
+                    pixels.data() + static_cast<std::size_t>(y - top) * width * samples;
+                for (int x = tri.x0; x < tri.x1; ++x) {
+                    if (px_wa + tri.max_da < 0.f || px_wb + tri.max_db < 0.f ||
+                        px_wc + tri.max_dc < 0.f) {
+                        px_wa += tri.da_dx;
+                        px_wb += tri.db_dx;
+                        px_wc += tri.dc_dx;
+                        continue;
+                    }
+                    const auto& src = src_row[x - src_left];
+                    if (src[3] > 0.f || src[0] != 0.f || src[1] != 0.f || src[2] != 0.f) {
+                        Pixel* cell = row_dst + static_cast<std::size_t>(x - left) * samples;
+                        if (px_wa + tri.min_da > 0.f && px_wb + tri.min_db > 0.f &&
+                            px_wc + tri.min_dc > 0.f) {
+                            if (!multiply) {
+                                const float inv_a = 1.f - src[3];
+                                for (std::uint32_t s = 0; s < samples; ++s) {
+                                    auto& dst = cell[s];
+                                    dst[0] = src[0] + dst[0] * inv_a;
+                                    dst[1] = src[1] + dst[1] * inv_a;
+                                    dst[2] = src[2] + dst[2] * inv_a;
+                                    dst[3] = src[3] + dst[3] * inv_a;
+                                }
+                            } else {
+                                for (std::uint32_t s = 0; s < samples; ++s)
+                                    composite_pixel(cell[s], src, true);
+                            }
+                        } else {
+                            for (std::uint32_t s = 0; s < samples; ++s) {
+                                if (!TriangleRasterSetup::test_edge(px_wa + tri.off_a[s],
+                                                                    tri.top_left_a) ||
+                                    !TriangleRasterSetup::test_edge(px_wb + tri.off_b[s],
+                                                                    tri.top_left_b) ||
+                                    !TriangleRasterSetup::test_edge(px_wc + tri.off_c[s],
+                                                                    tri.top_left_c))
+                                    continue;
+                                composite_pixel(cell[s], src, multiply);
+                            }
+                        }
+                    }
+                    px_wa += tri.da_dx;
+                    px_wb += tri.db_dx;
+                    px_wc += tri.dc_dx;
+                }
+                row_wa += tri.da_dy;
+                row_wb += tri.db_dy;
+                row_wc += tri.dc_dy;
+            }
+        }
+    }
+
     template <class Shade>
     void draw(const UiRenderFrame& frame, std::uint32_t first, std::uint32_t count, int clip_left,
               int clip_top, std::uint32_t clip_width, std::uint32_t clip_height, Shade&& shade,
@@ -89,77 +285,34 @@ struct UiSnapshotSurface {
             return;
         for (std::size_t index = first; index + 2 < static_cast<std::size_t>(first) + count;
              index += 3) {
-            std::array vertices{verts[idxs[index]], verts[idxs[index + 1]], verts[idxs[index + 2]]};
-            const auto point = [](const UiRenderVertex& vertex) -> UiClipPoint {
-                return {vertex.x, vertex.y};
-            };
-            float area = ui_clip_side(point(vertices[0]), point(vertices[1]), point(vertices[2]));
-            if (std::abs(area) < 1e-6f)
+            TriangleRasterSetup tri;
+            if (!tri.init(verts[idxs[index]], verts[idxs[index + 1]], verts[idxs[index + 2]], cx0,
+                          cy0, cx1, cy1, samples))
                 continue;
-            if (area < 0) {
-                std::swap(vertices[1], vertices[2]);
-                area = -area;
-            }
-            const auto& a = vertices[0];
-            const auto& b = vertices[1];
-            const auto& c = vertices[2];
-            const int x0 = std::max(cx0, static_cast<int>(std::floor(std::min({a.x, b.x, c.x}))));
-            const int y0 = std::max(cy0, static_cast<int>(std::floor(std::min({a.y, b.y, c.y}))));
-            const int x1 = std::min(cx1, static_cast<int>(std::ceil(std::max({a.x, b.x, c.x}))));
-            const int y1 = std::min(cy1, static_cast<int>(std::ceil(std::max({a.y, b.y, c.y}))));
-            if (x0 >= x1 || y0 >= y1)
-                continue;
+            const auto& a = tri.a;
+            const auto& b = tri.b;
+            const auto& c = tri.c;
             const bool flat_color = constant_white_shade && a.red == b.red && b.red == c.red &&
                                     a.green == b.green && b.green == c.green && a.blue == b.blue &&
                                     b.blue == c.blue && a.alpha == b.alpha && b.alpha == c.alpha;
             const Pixel flat_src{a.red / 255.f, a.green / 255.f, a.blue / 255.f, a.alpha / 255.f};
             const float flat_inv_a = 1.f - flat_src[3];
-            const float inv_area = 1.f / area;
-            // Edge function E(from, to, p) = (to.x - from.x)*(p.y - from.y) - (to.y - from.y)*(p.x - from.x)
-            const float da_dx = -(c.y - b.y), da_dy = (c.x - b.x);
-            const float db_dx = -(a.y - c.y), db_dy = (a.x - c.x);
-            const float dc_dx = -(b.y - a.y), dc_dy = (b.x - a.x);
-            const bool top_left_a = (c.y < b.y || (c.y == b.y && c.x > b.x));
-            const bool top_left_b = (a.y < c.y || (a.y == c.y && a.x > c.x));
-            const bool top_left_c = (b.y < a.y || (b.y == a.y && b.x > a.x));
-            const auto test_edge = [](float edge, bool top_left) noexcept {
-                return edge > 0.f || (edge == 0.f && top_left);
-            };
-            // Precompute edge-function corner min offset over the pixel [0, 1] x [0, 1] so interior
-            // pixels (the vast majority of box-shadow rects) skip all 4 subpixel edge tests.
-            const float min_da = std::min(0.f, da_dx) + std::min(0.f, da_dy);
-            const float min_db = std::min(0.f, db_dx) + std::min(0.f, db_dy);
-            const float min_dc = std::min(0.f, dc_dx) + std::min(0.f, dc_dy);
-            const float max_da = std::max(0.f, da_dx) + std::max(0.f, da_dy);
-            const float max_db = std::max(0.f, db_dx) + std::max(0.f, db_dy);
-            const float max_dc = std::max(0.f, dc_dx) + std::max(0.f, dc_dy);
-            constexpr std::array<UiClipPoint, 4> positions{
-                {{.375f, .125f}, {.875f, .375f}, {.125f, .625f}, {.625f, .875f}}};
-            std::array<float, 4> off_a{}, off_b{}, off_c{};
-            for (std::uint32_t s = 0; s < samples; ++s) {
-                const auto o = samples == 1 ? UiClipPoint{.5f, .5f} : positions[s];
-                off_a[s] = da_dx * o[0] + da_dy * o[1];
-                off_b[s] = db_dx * o[0] + db_dy * o[1];
-                off_c[s] = dc_dx * o[0] + dc_dy * o[1];
-            }
-            const UiClipPoint start_p{static_cast<float>(x0), static_cast<float>(y0)};
-            float row_wa = ui_clip_side(point(b), point(c), start_p);
-            float row_wb = ui_clip_side(point(c), point(a), start_p);
-            float row_wc = ui_clip_side(point(a), point(b), start_p);
-            for (int y = y0; y < y1; ++y) {
+            float row_wa = tri.row_wa, row_wb = tri.row_wb, row_wc = tri.row_wc;
+            for (int y = tri.y0; y < tri.y1; ++y) {
                 float px_wa = row_wa, px_wb = row_wb, px_wc = row_wc;
                 Pixel* row_dst =
                     pixels.data() + static_cast<std::size_t>(y - top) * width * samples;
-                for (int x = x0; x < x1; ++x) {
-                    if (px_wa + max_da < 0.f || px_wb + max_db < 0.f || px_wc + max_dc < 0.f) {
-                        px_wa += da_dx;
-                        px_wb += db_dx;
-                        px_wc += dc_dx;
+                for (int x = tri.x0; x < tri.x1; ++x) {
+                    if (px_wa + tri.max_da < 0.f || px_wb + tri.max_db < 0.f ||
+                        px_wc + tri.max_dc < 0.f) {
+                        px_wa += tri.da_dx;
+                        px_wb += tri.db_dx;
+                        px_wc += tri.dc_dx;
                         continue;
                     }
                     Pixel* cell = row_dst + static_cast<std::size_t>(x - left) * samples;
-                    if (flat_color && px_wa + min_da > 0.f && px_wb + min_db > 0.f &&
-                        px_wc + min_dc > 0.f) {
+                    if (flat_color && px_wa + tri.min_da > 0.f && px_wb + tri.min_db > 0.f &&
+                        px_wc + tri.min_dc > 0.f) {
                         for (std::uint32_t s = 0; s < samples; ++s) {
                             auto& dst = cell[s];
                             dst[0] = flat_src[0] + dst[0] * flat_inv_a;
@@ -169,9 +322,12 @@ struct UiSnapshotSurface {
                         }
                     } else if (flat_color) {
                         for (std::uint32_t s = 0; s < samples; ++s) {
-                            if (!test_edge(px_wa + off_a[s], top_left_a) ||
-                                !test_edge(px_wb + off_b[s], top_left_b) ||
-                                !test_edge(px_wc + off_c[s], top_left_c))
+                            if (!TriangleRasterSetup::test_edge(px_wa + tri.off_a[s],
+                                                                tri.top_left_a) ||
+                                !TriangleRasterSetup::test_edge(px_wb + tri.off_b[s],
+                                                                tri.top_left_b) ||
+                                !TriangleRasterSetup::test_edge(px_wc + tri.off_c[s],
+                                                                tri.top_left_c))
                                 continue;
                             auto& dst = cell[s];
                             dst[0] = flat_src[0] + dst[0] * flat_inv_a;
@@ -181,23 +337,24 @@ struct UiSnapshotSurface {
                         }
                     } else {
                         for (std::uint32_t s = 0; s < samples; ++s) {
-                            const float wa = px_wa + off_a[s];
-                            const float wb = px_wb + off_b[s];
-                            const float wc = px_wc + off_c[s];
-                            if (!test_edge(wa, top_left_a) || !test_edge(wb, top_left_b) ||
-                                !test_edge(wc, top_left_c))
+                            const float wa = px_wa + tri.off_a[s];
+                            const float wb = px_wb + tri.off_b[s];
+                            const float wc = px_wc + tri.off_c[s];
+                            if (!TriangleRasterSetup::test_edge(wa, tri.top_left_a) ||
+                                !TriangleRasterSetup::test_edge(wb, tri.top_left_b) ||
+                                !TriangleRasterSetup::test_edge(wc, tri.top_left_c))
                                 continue;
-                            const float u = (wa * a.u + wb * b.u + wc * c.u) * inv_area;
-                            const float v = (wa * a.v + wb * b.v + wc * c.v) * inv_area;
+                            const float u = (wa * a.u + wb * b.u + wc * c.u) * tri.inv_area;
+                            const float v = (wa * a.v + wb * b.v + wc * c.v) * tri.inv_area;
                             auto source = shade(u, v);
                             const float cr =
-                                (wa * a.red + wb * b.red + wc * c.red) * inv_area / 255.f;
+                                (wa * a.red + wb * b.red + wc * c.red) * tri.inv_area / 255.f;
                             const float cg =
-                                (wa * a.green + wb * b.green + wc * c.green) * inv_area / 255.f;
+                                (wa * a.green + wb * b.green + wc * c.green) * tri.inv_area / 255.f;
                             const float cb =
-                                (wa * a.blue + wb * b.blue + wc * c.blue) * inv_area / 255.f;
+                                (wa * a.blue + wb * b.blue + wc * c.blue) * tri.inv_area / 255.f;
                             const float ca =
-                                (wa * a.alpha + wb * b.alpha + wc * c.alpha) * inv_area / 255.f;
+                                (wa * a.alpha + wb * b.alpha + wc * c.alpha) * tri.inv_area / 255.f;
                             source[0] *= cr;
                             source[1] *= cg;
                             source[2] *= cb;
@@ -205,23 +362,27 @@ struct UiSnapshotSurface {
                             composite_pixel(cell[s], source, multiply);
                         }
                     }
-                    px_wa += da_dx;
-                    px_wb += db_dx;
-                    px_wc += dc_dx;
+                    px_wa += tri.da_dx;
+                    px_wb += tri.db_dx;
+                    px_wc += tri.dc_dx;
                 }
-                row_wa += da_dy;
-                row_wb += db_dy;
-                row_wc += dc_dy;
+                row_wa += tri.da_dy;
+                row_wb += tri.db_dy;
+                row_wc += tri.dc_dy;
             }
         }
     }
 };
 
 inline UiSnapshotSurface resolve_ui_snapshot(const UiSnapshotSurface& source,
-                                             const UiLayerComposite& composite) {
-    UiSnapshotSurface snapshot(0, 0, composite.width, composite.height);
+                                             const UiLayerComposite& composite,
+                                             UiSnapshotScratch* scratch = nullptr) {
     const int src_left = source.left, src_top = source.top;
     const int src_w = static_cast<int>(source.width), src_h = static_cast<int>(source.height);
+    const bool fully_inside = composite.left >= src_left && composite.top >= src_top &&
+                              composite.left + static_cast<int>(composite.width) <= src_left + src_w &&
+                              composite.top + static_cast<int>(composite.height) <= src_top + src_h;
+    UiSnapshotSurface snapshot(0, 0, composite.width, composite.height, 1, scratch, !fully_inside);
     const std::uint32_t src_samples = source.samples;
     const float inv_samples = 1.f / static_cast<float>(src_samples);
     for (std::uint32_t y = 0; y < snapshot.height; ++y) {
@@ -252,22 +413,25 @@ inline UiSnapshotSurface resolve_ui_snapshot(const UiSnapshotSurface& source,
 
 inline UiSnapshotSurface filter_ui_snapshot(const UiSnapshotSurface& source,
                                             const UiSnapshotSurface& destination,
-                                            const UiLayerComposite& composite) {
+                                            const UiLayerComposite& composite,
+                                            UiSnapshotScratch* scratch = nullptr) {
     using Surface = UiFilterSurface;
     std::array<UiSnapshotSurface, static_cast<std::size_t>(Surface::Count)> surfaces;
-    surfaces[static_cast<std::size_t>(Surface::Snapshot)] = resolve_ui_snapshot(source, composite);
+    surfaces[static_cast<std::size_t>(Surface::Snapshot)] =
+        resolve_ui_snapshot(source, composite, scratch);
     if (composite.blend == UiBlendMode::Difference)
         surfaces[static_cast<std::size_t>(Surface::Backdrop)] =
-            resolve_ui_snapshot(destination, composite);
+            resolve_ui_snapshot(destination, composite, scratch);
     const auto plan = ui_filter_plan(composite);
     for (const auto& pass : plan.draws) {
         const auto& input = surfaces[static_cast<std::size_t>(pass.input)];
         const auto& secondary = surfaces[static_cast<std::size_t>(pass.secondary)];
-        UiSnapshotSurface output(0, 0, pass.width, pass.height);
         const auto& uniforms = pass.uniforms;
         const int mode = static_cast<int>(uniforms.parameters[0]);
         const bool same_size =
-            input.width == output.width && input.height == output.height && input.samples == 1;
+            input.width == pass.width && input.height == pass.height && input.samples == 1;
+        const bool needs_zero = mode == 3 && same_size && pass.height > 0;
+        UiSnapshotSurface output(0, 0, pass.width, pass.height, 1, scratch, needs_zero);
         if (mode == 2 && same_size && output.width > 0) {
             // 1D horizontal separable blur: integer-aligned pixel centers, zero bilinear overhead.
             const int radius = static_cast<int>(uniforms.parameters[1]);
@@ -382,9 +546,19 @@ inline UiSnapshotSurface filter_ui_snapshot(const UiSnapshotSurface& source,
                 }
             }
         }
+        if (scratch)
+            scratch->release(std::move(surfaces[static_cast<std::size_t>(pass.output)].pixels));
         surfaces[static_cast<std::size_t>(pass.output)] = std::move(output);
     }
-    return std::move(surfaces[static_cast<std::size_t>(plan.result)]);
+    const std::size_t result_index = static_cast<std::size_t>(plan.result);
+    UiSnapshotSurface result = std::move(surfaces[result_index]);
+    if (scratch) {
+        for (std::size_t i = 0; i < surfaces.size(); ++i) {
+            if (i != result_index)
+                scratch->release(std::move(surfaces[i].pixels));
+        }
+    }
+    return result;
 }
 
 struct UiFrameCheckpoint {
@@ -414,8 +588,17 @@ struct UiFrameCheckpoint {
 inline std::vector<std::uint8_t> snapshot_ui_layer(const UiRenderFrame& frame,
                                                    const UiFrameCheckpoint& start,
                                                    std::uint32_t layer, int left, int top,
-                                                   std::uint32_t width, std::uint32_t height) {
+                                                   std::uint32_t width, std::uint32_t height,
+                                                   UiSnapshotScratch* scratch = nullptr) {
     std::unordered_map<std::uint32_t, UiSnapshotSurface> layers;
+    const auto release_layers = [&]() {
+        if (!scratch)
+            return;
+        for (auto& [id, surface] : layers) {
+            static_cast<void>(id);
+            scratch->release(std::move(surface.pixels));
+        }
+    };
     const auto texture = [&](std::uint64_t id) -> const UiRenderTexture* {
         if (!id)
             return nullptr;
@@ -458,31 +641,41 @@ inline std::vector<std::uint8_t> snapshot_ui_layer(const UiRenderFrame& frame,
         [&](const UiRenderOperation& operation) {
             if (&operation < frame.operations.data() + start.operations)
                 return;
-            if (operation.kind == UiRenderOperation::Kind::ResetLayer)
-                layers.insert_or_assign(operation.index,
-                                        UiSnapshotSurface(left, top, width, height, 4));
-            else if (operation.kind == UiRenderOperation::Kind::Composite) {
+            if (operation.kind == UiRenderOperation::Kind::ResetLayer) {
+                if (scratch) {
+                    if (const auto existing = layers.find(operation.index);
+                        existing != layers.end())
+                        scratch->release(std::move(existing->second.pixels));
+                }
+                layers.insert_or_assign(
+                    operation.index, UiSnapshotSurface(left, top, width, height, 4, scratch, true));
+            } else if (operation.kind == UiRenderOperation::Kind::Composite) {
                 const auto& composite = frame.composites.at(operation.index);
                 auto& dst_surface = layers.at(composite.destination);
-                const auto filtered =
-                    filter_ui_snapshot(layers.at(composite.source), dst_surface, composite);
-                // Fast path: full-rect white axis-aligned composite of a 1:1 filtered layer
-                // (used by RmlUi box-shadow generation) avoids 4x MSAA barycentric + bilinear work.
-                bool fast_blit = composite.index_count == 6 && filtered.samples == 1 &&
-                                 filtered.width == composite.width &&
-                                 filtered.height == composite.height;
-                if (fast_blit) {
+                auto filtered = filter_ui_snapshot(layers.at(composite.source), dst_surface,
+                                                   composite, scratch);
+                bool aligned_1to1 = filtered.samples == 1 && filtered.width == composite.width &&
+                                    filtered.height == composite.height && composite.width > 0 &&
+                                    composite.height > 0;
+                bool fast_blit = aligned_1to1 && composite.index_count == 6;
+                if (aligned_1to1) {
                     const float x0 = static_cast<float>(composite.left);
                     const float y0 = static_cast<float>(composite.top);
-                    const float x1 = x0 + static_cast<float>(composite.width);
-                    const float y1 = y0 + static_cast<float>(composite.height);
-                    for (std::uint32_t i = 0; i < 6; ++i) {
+                    const float w = static_cast<float>(composite.width);
+                    const float h = static_cast<float>(composite.height);
+                    const float x1 = x0 + w;
+                    const float y1 = y0 + h;
+                    for (std::uint32_t i = 0; i < composite.index_count; ++i) {
                         const auto& v = frame.vertices[frame.indices[composite.first_index + i]];
                         if (v.red != 255 || v.green != 255 || v.blue != 255 || v.alpha != 255 ||
-                            (v.x != x0 && v.x != x1) || (v.y != y0 && v.y != y1)) {
+                            std::abs(v.u * w - (v.x - x0)) > 1e-3f ||
+                            std::abs(v.v * h - (v.y - y0)) > 1e-3f) {
+                            aligned_1to1 = false;
                             fast_blit = false;
                             break;
                         }
+                        if (fast_blit && ((v.x != x0 && v.x != x1) || (v.y != y0 && v.y != y1)))
+                            fast_blit = false;
                     }
                 }
                 if (fast_blit) {
@@ -511,6 +704,10 @@ inline std::vector<std::uint8_t> snapshot_ui_layer(const UiRenderFrame& frame,
                                     cell[k], s, composite.blend == UiBlendMode::Multiply);
                         }
                     }
+                } else if (aligned_1to1) {
+                    dst_surface.draw_aligned_composite(
+                        frame, composite.first_index, composite.index_count, filtered,
+                        composite.left, composite.top, composite.blend == UiBlendMode::Multiply);
                 } else {
                     dst_surface.draw(
                         frame, composite.first_index, composite.index_count, composite.left,
@@ -518,6 +715,8 @@ inline std::vector<std::uint8_t> snapshot_ui_layer(const UiRenderFrame& frame,
                         [&](float u, float v) { return filtered.sample(u, v); }, false,
                         composite.blend == UiBlendMode::Multiply);
                 }
+                if (scratch)
+                    scratch->release(std::move(filtered.pixels));
             } else
                 throw std::runtime_error(
                     "Saved retained UI layers cannot sample an external backdrop.");
@@ -548,6 +747,7 @@ inline std::vector<std::uint8_t> snapshot_ui_layer(const UiRenderFrame& frame,
                 static_cast<std::uint8_t>(std::clamp(std::lround(a * inv_ss), 0l, 255l));
         }
     }
+    release_layers();
     return result;
 }
 

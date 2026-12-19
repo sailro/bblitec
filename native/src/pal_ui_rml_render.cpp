@@ -213,8 +213,12 @@ void UiRenderRecorder::RenderToClipMask(Rml::ClipMaskOperation operation,
         UiClipTriangle triangle{};
         for (std::size_t j = 0; j < 3; ++j) {
             const auto position = geometry.vertices[geometry.indices[i + j]].position + translation;
-            const auto transformed = transform * Rml::Vector4f{position.x, position.y, 0, 1};
-            triangle[j] = {transformed.x / transformed.w, transformed.y / transformed.w};
+            auto transformed = transform * Rml::Vector4f{position.x, position.y, 0, 1};
+            if (std::abs(transformed.w) > 1e-7f) {
+                transformed.x /= transformed.w;
+                transformed.y /= transformed.w;
+            }
+            triangle[j] = {transformed.x, transformed.y};
         }
         triangles.push_back(triangle);
     }
@@ -225,11 +229,8 @@ void UiRenderRecorder::RenderToClipMask(Rml::ClipMaskOperation operation,
         state->triangles = std::move(tris);
         state->bounds = ui_clip_mask_boxes(state->triangles, state->boxes);
         state->info = ui_clip_mask_info(state->triangles, state->bounds);
-        if (inherited_info && inherited_info->inner_rects[0].area() > state->info.inner_rects[0].area()) {
-            const bool exact = state->info.is_exact_rect;
-            state->info = *inherited_info;
-            state->info.is_exact_rect = exact;
-        }
+        if (inherited_info && inherited_info->inner_rects[0].area() > state->info.inner_rects[0].area())
+            state->info.inner_rects = inherited_info->inner_rects;
         return state;
     };
     std::shared_ptr<const ClipMaskData> next_state;
@@ -241,7 +242,7 @@ void UiRenderRecorder::RenderToClipMask(Rml::ClipMaskOperation operation,
         } else {
             std::vector<UiClipBox> rhs_boxes;
             const UiClipBox rhs_bounds = ui_clip_mask_boxes(triangles, rhs_boxes);
-            const UiClipMaskInfo rhs_info = ui_clip_mask_info(triangles, rhs_bounds);
+            UiClipMaskInfo rhs_info = ui_clip_mask_info(triangles, rhs_bounds);
             const auto& lhs = *clip_mask_state;
             if (!lhs.bounds.overlaps(rhs_bounds)) {
                 next_state = make_state({});
@@ -253,17 +254,41 @@ void UiRenderRecorder::RenderToClipMask(Rml::ClipMaskOperation operation,
                 state->triangles = std::move(triangles);
                 state->boxes = std::move(rhs_boxes);
                 state->bounds = rhs_bounds;
-                state->info = rhs_info;
+                state->info = std::move(rhs_info);
                 next_state = std::move(state);
             } else if (lhs.info.is_exact_rect && rhs_info.is_exact_rect) {
                 next_state = make_state(ui_clip_rect_triangles(lhs.bounds.intersect(rhs_bounds)));
+            } else if (!lhs.info.convex_hull.empty() && !rhs_info.convex_hull.empty()) {
+                auto inter_hull = intersect_convex_polygons(
+                    lhs.info.convex_hull, rhs_info.convex_hull, clip_scratch);
+                if (inter_hull.empty()) {
+                    next_state = make_state({});
+                } else {
+                    auto state = std::make_shared<ClipMaskData>();
+                    state->mask_id = ++next_mask_id;
+                    triangulate_ui_polygon(state->triangles, inter_hull);
+                    state->bounds = ui_clip_mask_boxes(state->triangles, state->boxes);
+                    state->info = ui_clip_mask_info_from_hull(std::move(inter_hull), state->bounds);
+                    next_state = std::move(state);
+                }
             } else {
                 const UiClipMaskInfo inter_info = ui_clip_intersect_info(lhs.info, rhs_info);
                 next_state = make_state(intersect_ui_masks(lhs.triangles, triangles), inter_info);
             }
         }
     } else if (operation == Rml::ClipMaskOperation::SetInverse) {
-        next_state = make_state(subtract_ui_masks(ui_frame_mask(), triangles));
+        if (auto inv_hull = ui_extract_convex_fan_hull(triangles); !inv_hull.empty()) {
+            const UiClipBox inv_bounds = ui_convex_hull_box(inv_hull);
+            const UiClipBox frame_box{float(page_bounds.Left()), float(page_bounds.Top()),
+                                      float(page_bounds.Right()), float(page_bounds.Bottom())};
+            auto state = make_state(
+                subtract_convex_polygon_from_rect(frame_box, inv_hull, inv_bounds, clip_scratch));
+            state->inverted_hull = std::move(inv_hull);
+            state->inverted_hull_bounds = inv_bounds;
+            next_state = std::move(state);
+        } else {
+            next_state = make_state(subtract_ui_masks(ui_frame_mask(), triangles));
+        }
     } else {
         throw std::runtime_error("Unknown retained UI mask operation.");
     }
@@ -367,8 +392,25 @@ void UiRenderRecorder::CompositeLayers(Rml::LayerHandle source, Rml::LayerHandle
         } else if (!mask.empty()) {
             const UiClipBox mask_bounds{float(output.Left()), float(output.Top()),
                                         float(output.Right()), float(output.Bottom())};
-            if (!clip_mask_state->info.contains(mask_bounds))
-                mask = intersect_ui_masks(mask, clip_mask_state->triangles);
+            if (!clip_mask_state->info.contains(mask_bounds)) {
+                if (!clip_mask_state->info.convex_hull.empty()) {
+                    const std::array<UiClipPoint, 4> rect_poly{
+                        {{mask_bounds.min_x, mask_bounds.min_y},
+                         {mask_bounds.max_x, mask_bounds.min_y},
+                         {mask_bounds.max_x, mask_bounds.max_y},
+                         {mask_bounds.min_x, mask_bounds.max_y}}};
+                    const auto clipped = intersect_convex_polygons(
+                        rect_poly, clip_mask_state->info.convex_hull, clip_scratch);
+                    mask.clear();
+                    triangulate_ui_polygon(mask, clipped);
+                } else if (!clip_mask_state->inverted_hull.empty()) {
+                    mask = subtract_convex_polygon_from_rect(
+                        mask_bounds, clip_mask_state->inverted_hull,
+                        clip_mask_state->inverted_hull_bounds, clip_scratch);
+                } else {
+                    mask = intersect_ui_masks(mask, clip_mask_state->triangles);
+                }
+            }
         }
     }
     // A layer keeps its filter spread; its composite clips what lies beneath a canvas.
@@ -1331,7 +1373,7 @@ Rml::TextureHandle UiRenderRecorder::SaveLayerAsTexture() {
     }
     if (!rgba) {
         auto pixels = snapshot_ui_layer(frame, cp, layer.id, region.Left(), region.Top(), width,
-                                        height);
+                                        height, &snapshot_scratch);
         rgba = std::make_shared<const std::vector<std::uint8_t>>(std::move(pixels));
         if (cacheable) {
             constexpr std::size_t max_saved_layer_cache_bytes = 16u * 1024u * 1024u;

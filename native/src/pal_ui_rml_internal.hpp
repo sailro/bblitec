@@ -1347,6 +1347,10 @@ private:
         std::vector<UiClipBox> boxes;
         UiClipBox bounds;
         UiClipMaskInfo info;
+        // When SetInverse subtracted a convex fan from page_bounds, store that hull so
+        // CompositeLayers can subtract it directly from the composite rect without re-clipping.
+        std::vector<UiClipPoint> inverted_hull;
+        UiClipBox inverted_hull_bounds;
     };
     std::vector<Layer> layers;
     std::shared_ptr<const ClipMaskData> clip_mask_state;
@@ -1359,6 +1363,7 @@ private:
         saved_layer_cache;
     std::deque<const std::string*> saved_layer_cache_order;
     std::size_t saved_layer_cache_bytes = 0;
+    UiSnapshotScratch snapshot_scratch;
     std::vector<UiRenderVertex> clip_vertices_scratch;
     std::vector<UiClipTriangle> clip_pieces_scratch;
     std::vector<std::size_t> clip_candidates_scratch;
