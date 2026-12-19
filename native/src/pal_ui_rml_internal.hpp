@@ -267,20 +267,79 @@ inline bool is_inherited_decoration_property(std::string_view name) {
            name == "bbl-zero-clip" || name == "clip-path";
 }
 
-template <typename Map>
-inline bool style_properties_touch_inherited_decoration(const Map& old_props, const Map& new_props) {
+inline bool is_inline_transform_property(std::string_view name) {
+    return name == "transform" || name == "transform-origin" || name == "scale" ||
+           name == "translate" || name == "rotate";
+}
+
+inline bool is_inherited_paint_only_property(std::string_view name) {
+    return name == "color" || name == "cursor" || name == "text-shadow" || name == "fill" ||
+           name == "stroke" || name == "fill-opacity" || name == "stroke-opacity" ||
+           name == "caret-color" || name == "accent-color";
+}
+
+inline bool is_inline_paint_only_property(std::string_view name) {
+    return is_inherited_paint_only_property(name) || name == "opacity" ||
+           name == "background-color" || name == "background-clip" || name == "background-origin" ||
+           name == "border-color" || name == "border-top-color" || name == "border-right-color" ||
+           name == "border-bottom-color" || name == "border-left-color" || name == "box-shadow" ||
+           name == "filter" || name == "backdrop-filter" || name == "mix-blend-mode" ||
+           name == "clip-path" || name == "z-index" || name == "bbl-background-color" ||
+           name == "bbl-background-image" || name == "bbl-background-position" ||
+           name == "bbl-background-size" || name == "bbl-background-repeat" ||
+           name == "bbl-mask-image" || name == "bbl-mask-position" || name == "bbl-mask-size" ||
+           name == "bbl-mask-repeat";
+}
+
+template <typename Map, typename Pred>
+inline bool any_changed_style_property(const Map& old_props, const Map& new_props, Pred&& pred) {
     for (const auto& [name, old_val] : old_props) {
         const auto it = new_props.find(name);
-        if ((it == new_props.end() || it->second != old_val) &&
-            is_inherited_decoration_property(name))
+        if ((it == new_props.end() || it->second != old_val) && pred(std::string_view{name}))
             return true;
     }
     for (const auto& [name, new_val] : new_props) {
         static_cast<void>(new_val);
-        if (!old_props.contains(name) && is_inherited_decoration_property(name))
+        if (!old_props.contains(name) && pred(std::string_view{name}))
             return true;
     }
     return false;
+}
+
+struct InlineStyleChangeFlags {
+    bool inherited_decoration = false;
+    bool inherited_paint = false;
+    bool layout = false;
+    bool transform = false;
+    bool outline = false;
+};
+
+template <typename Map>
+inline InlineStyleChangeFlags classify_inline_style_changes(const Map& old_props,
+                                                            const Map& new_props) {
+    InlineStyleChangeFlags flags{};
+    any_changed_style_property(old_props, new_props, [&](std::string_view name) {
+        if (is_inherited_decoration_property(name))
+            flags.inherited_decoration = true;
+        if (is_inherited_paint_only_property(name))
+            flags.inherited_paint = true;
+        if (name == "color")
+            flags.outline = true;
+        if (is_inline_transform_property(name))
+            flags.transform = true;
+        else if (!is_inline_paint_only_property(name))
+            flags.layout = true;
+        return false;
+    });
+    return flags;
+}
+
+template <typename Map>
+inline bool style_properties_touch_inherited_decoration(const Map& old_props,
+                                                        const Map& new_props) {
+    return any_changed_style_property(old_props, new_props, [](std::string_view name) {
+        return is_inherited_decoration_property(name);
+    });
 }
 
 /**
@@ -2103,6 +2162,9 @@ struct UiRmlRuntime {
     std::vector<std::uint32_t> projected_root_order;
     std::vector<UiElementHandle> projected_root_children;
     bool inline_touched_intrinsic = false;
+    bool inline_touched_layout = false;
+    bool inline_touched_transform = false;
+    bool inline_touched_outline = false;
     std::uint64_t dom_input_revision() const {
         return engine.dom_input ? engine.dom_input->revision : 0u;
     }
@@ -2553,6 +2615,7 @@ struct UiRmlRuntime {
     std::vector<UiElementHandle> dirty_decoration_self_handles;
     std::vector<UiElementHandle> last_sync_dirty_roots;
     std::vector<UiElementHandle> last_sync_dirty_self;
+    std::vector<UiElementHandle> last_sync_dirty_metric_roots;
     std::size_t projected_container_query_revision = 0;
     float density_ratio = 0.0f;
     /** The safe area env() read, absent until a value of the page uses env(). */
@@ -2596,6 +2659,9 @@ struct UiRmlRuntime {
     bool canvas_layout_changed = false;
     UiElementHandle metric_target{};
     bool metrics_partial = false;
+    bool lazy_client_rects = false;
+    bool force_all_client_rects = false;
+    bool last_metrics_full = false;
     std::vector<std::uint32_t> tracked_metric_indices;
     std::vector<std::uint8_t> metric_visit_scratch;
     Rml::UnorderedSet<Rml::Element*> resolved_transform_scratch;

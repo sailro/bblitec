@@ -1747,8 +1747,12 @@ bool UiRmlRuntime::sync_inline_updates() {
         }
     }
 
+    inline_touched_layout = false;
+    inline_touched_transform = false;
+    inline_touched_outline = false;
     last_sync_dirty_roots.clear();
     last_sync_dirty_self.clear();
+    last_sync_dirty_metric_roots.clear();
     last_sync_dirty_self.reserve(dirty_indices.size());
     for (const std::uint32_t index : dirty_indices) {
         const auto& record = engine.ui_elements[index];
@@ -1756,11 +1760,15 @@ bool UiRmlRuntime::sync_inline_updates() {
         const UiElementHandle handle{index, record.generation};
         Rml::Element& raw = *projected.element;
         bool subtree_dec = false;
+        bool subtree_metric = false;
+        bool elem_layout = false;
 
         if (record.tag == "#text") {
+            elem_layout = true;
             replace_projected_text_node(projected, record, raw);
         } else {
             if (projected.attributes != record.attributes) {
+                elem_layout = true;
                 apply_attribute_diff(projected, record, raw);
                 projected.attributes = record.attributes;
             }
@@ -1770,13 +1778,22 @@ bool UiRmlRuntime::sync_inline_updates() {
             const bool selected_changed =
                 record.tag == "option" &&
                 raw.HasAttribute("selected") != ui_get_selected(engine, handle);
+            if (checked_changed || selected_changed)
+                elem_layout = true;
             apply_checked_selected(handle, raw, checked_changed, selected_changed);
-            const bool style_changed =
-                projected.style_properties != record.style_properties ||
+            const bool order_changed =
                 projected.style_property_order != record.style_property_order;
+            const bool style_changed =
+                order_changed || projected.style_properties != record.style_properties;
             if (style_changed) {
-                subtree_dec = style_properties_touch_inherited_decoration(
+                const InlineStyleChangeFlags style_flags = classify_inline_style_changes(
                     projected.style_properties, record.style_properties);
+                subtree_dec = style_flags.inherited_decoration;
+                subtree_metric = style_flags.transform || style_flags.inherited_paint;
+                if (style_flags.layout || order_changed)
+                    elem_layout = true;
+                inline_touched_transform = inline_touched_transform || style_flags.transform;
+                inline_touched_outline = inline_touched_outline || style_flags.outline;
                 if (subtree_dec)
                     invalidate_gradient_text_subtree(handle);
                 else if (gradient_style_property_changed(projected, record))
@@ -1794,6 +1811,7 @@ bool UiRmlRuntime::sync_inline_updates() {
                 projected.style_property_order = record.style_property_order;
             }
             if (projected.text != record.text) {
+                elem_layout = true;
                 const Rml::Property* grad_prop = raw.GetProperty(gradient_property_id);
                 const Rml::String active_gradient =
                     grad_prop ? grad_prop->Get<Rml::String>() : Rml::String{};
@@ -1805,16 +1823,23 @@ bool UiRmlRuntime::sync_inline_updates() {
                 rewrap_projected_content(handle, projected, record, raw, text_wrapped);
             }
         }
-        if (subtree_dec)
+        if (elem_layout)
+            inline_touched_layout = true;
+        if (subtree_dec) {
             last_sync_dirty_roots.push_back(handle);
-        else
+        } else {
             last_sync_dirty_self.push_back(handle);
+            if (subtree_metric)
+                last_sync_dirty_metric_roots.push_back(handle);
+        }
 
         // Only dirty intrinsic-width measurement when a changed element belongs
         // to an element that actually uses intrinsic width sizing.
-        mark_intrinsic_ancestors_dirty(handle);
-        if (any_intrinsic_dirty)
-            inline_touched_intrinsic = true;
+        if (elem_layout) {
+            mark_intrinsic_ancestors_dirty(handle);
+            if (any_intrinsic_dirty)
+                inline_touched_intrinsic = true;
+        }
     }
 
     last_sync_was_full = false;
@@ -3083,8 +3108,10 @@ void UiRmlRuntime::sync_client_rects(bool all_elements,
         bool skip_unchanged = false;
     };
     Rml::SmallUnorderedMap<std::uint32_t, SvgRootRectCache> svg_root_cache;
-    const bool full_pass =
-        (all_elements || metrics_partial) && metric_target.value == invalid_handle;
+    const bool force_full = std::exchange(force_all_client_rects, false);
+    const bool full_pass = (all_elements || metrics_partial || force_full) &&
+                           metric_target.value == invalid_handle &&
+                           (!lazy_client_rects || force_full);
     const auto resolve_svg_root = [&](UiElementHandle handle) -> const SvgRootRectCache* {
         const auto root = svg_root_of(handle);
         if (!root)
@@ -3228,10 +3255,13 @@ void UiRmlRuntime::sync_client_rects(bool all_elements,
     };
     // Flush a pending measurement before the next ordinary update even if no
     // more edits arrive. Canvas presentation always needs current content boxes.
-    if (all_elements || metrics_partial || metric_target.value != invalid_handle) {
+    if (all_elements || metrics_partial || metric_target.value != invalid_handle || force_full) {
         metrics_partial = metric_target.value != invalid_handle;
         tracked_metric_indices.clear();
         if (metrics_partial) {
+            last_metrics_full = false;
+            if (metric_target.value < engine.ui_elements.size())
+                engine.ui_elements[metric_target.value].client_rect_requested = true;
             const auto add_target = [&](std::uint32_t index) {
                 if (index >= limit || engine.ui_elements[index].retired ||
                     index >= reachable_scratch.size() || !reachable_scratch[index])
@@ -3245,7 +3275,21 @@ void UiRmlRuntime::sync_client_rects(bool all_elements,
             add_target(metric_target.value);
             for (const auto index : connected_canvas_indices)
                 add_target(index);
+        } else if (lazy_client_rects && !force_full) {
+            last_metrics_full = false;
+            ensure_connected_indices_clean();
+            for (const auto index : connected_indices) {
+                const UiElementRecord& record = engine.ui_elements[index];
+                if (record.retired)
+                    continue;
+                if (record.client_rect_requested || record.computed_style_requested ||
+                    record.tag == "canvas") {
+                    tracked_metric_indices.push_back(index);
+                    update_one(index, true);
+                }
+            }
         } else {
+            last_metrics_full = true;
             ensure_connected_indices_clean();
             for (const auto index : connected_indices) {
                 const UiElementRecord& record = engine.ui_elements[index];
