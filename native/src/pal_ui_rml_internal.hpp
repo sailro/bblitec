@@ -261,6 +261,28 @@ void for_each_css_declaration(std::string_view source, Callback&& callback,
     }
 }
 
+inline bool is_inherited_decoration_property(std::string_view name) {
+    return name.starts_with("--") || name == "color" || name == "color-scheme" ||
+           name == "accent-color" || name == "scrollbar-color" || name == "image-rendering" ||
+           name == "bbl-zero-clip" || name == "clip-path";
+}
+
+template <typename Map>
+inline bool style_properties_touch_inherited_decoration(const Map& old_props, const Map& new_props) {
+    for (const auto& [name, old_val] : old_props) {
+        const auto it = new_props.find(name);
+        if ((it == new_props.end() || it->second != old_val) &&
+            is_inherited_decoration_property(name))
+            return true;
+    }
+    for (const auto& [name, new_val] : new_props) {
+        static_cast<void>(new_val);
+        if (!old_props.contains(name) && is_inherited_decoration_property(name))
+            return true;
+    }
+    return false;
+}
+
 /**
  * The projection rewrites custom property values for RmlUi (units, math, fonts, colours). A
  * CSSOM read wants the specified text, so each authored custom property also declares this
@@ -997,7 +1019,7 @@ struct ProjectedUiElement {
 };
 
 struct ProjectedGradientText {
-    Rml::Element* element = nullptr;
+    Rml::ObserverPtr<Rml::Element> element;
     std::vector<Rml::Element*> gradient_text_elements;
     std::vector<GradientTextColor> gradient_text_colors;
     std::vector<std::uint32_t> rendered_colors;
@@ -1432,7 +1454,8 @@ struct UiRmlRuntime {
      * One walk per update syncs the cascaded state the user-agent sheet reads:
      * scrollbar styles on scroll owners, scheme and accent on every element.
      */
-    bool sync_control_states(const std::vector<Rml::Element*>* roots = nullptr);
+    bool sync_control_states(const std::vector<Rml::Element*>* roots = nullptr,
+                             const std::vector<Rml::Element*>* self_elements = nullptr);
 
     bool update_density_ratio();
 
@@ -1717,13 +1740,15 @@ struct UiRmlRuntime {
     void sync_host_text(Rml::Element& parent);
 
     /** Also check specialized elements and content added without a display change. */
-    bool sync_text_wrappers(const std::vector<UiElementHandle>* dirty_roots = nullptr);
+    bool sync_text_wrappers(const std::vector<UiElementHandle>* dirty_roots = nullptr,
+                            const std::vector<UiElementHandle>* dirty_self = nullptr);
 
     Rml::ElementPtr create_text_content(const std::string& text, bool wrapped);
 
     void append_text_content(Rml::Element& parent, const std::string& text, bool wrapped);
 
-    bool sync_generated_content(const std::vector<UiElementHandle>* dirty_roots = nullptr);
+    bool sync_generated_content(const std::vector<UiElementHandle>* dirty_roots = nullptr,
+                                const std::vector<UiElementHandle>* dirty_self = nullptr);
 
     bool text_node_wrapped(const UiElementRecord& record) const;
 
@@ -1858,8 +1883,10 @@ struct UiRmlRuntime {
     bool sync_focus_within();
 
     bool sync_outlines(bool styles_changed = true,
-                       const std::vector<UiElementHandle>* dirty_roots = nullptr);
+                       const std::vector<UiElementHandle>* dirty_roots = nullptr,
+                       const std::vector<UiElementHandle>* dirty_self = nullptr);
     bool sync_transform_origins();
+    bool flush_deferred_paint();
 
     void update_intrinsic_widths();
 
@@ -1884,7 +1911,21 @@ struct UiRmlRuntime {
     bool render_canvas_text(const UiElementRecord::CanvasDrawCommand& draw,
                             Rml::Vector2f canvas_offset, double scale_x, double scale_y);
 
-    void invalidate_gradient_text() { gradient_text_dirty = true; }
+    void invalidate_gradient_text() {
+        gradient_text_full_dirty = true;
+        gradient_text_dirty_subtrees.clear();
+        gradient_text_dirty_self.clear();
+    }
+
+    void invalidate_gradient_text_subtree(UiElementHandle handle) {
+        if (!gradient_text_full_dirty)
+            gradient_text_dirty_subtrees.push_back(handle);
+    }
+
+    void invalidate_gradient_text_self(UiElementHandle handle) {
+        if (!gradient_text_full_dirty)
+            gradient_text_dirty_self.push_back(handle);
+    }
 
     bool refresh_gradient_text();
 
@@ -1955,8 +1996,10 @@ struct UiRmlRuntime {
     std::vector<std::uint32_t> connected_indices;
     std::unordered_map<Rml::Element*, DomEventTarget> event_targets;
     std::vector<ProjectedGradientText> gradient_text;
-    std::unordered_set<Rml::Element*> gradient_text_hosts;
-    bool gradient_text_dirty = true;
+    std::unordered_map<Rml::Element*, Rml::ObserverPtr<Rml::Element>> gradient_text_hosts;
+    bool gradient_text_full_dirty = true;
+    std::vector<UiElementHandle> gradient_text_dirty_subtrees;
+    std::vector<UiElementHandle> gradient_text_dirty_self;
     bool sheet_has_text_gradient = false;
     bool sheet_has_interaction_text_gradient = false;
     mutable bool inline_has_text_gradient = false;
@@ -1985,7 +2028,6 @@ struct UiRmlRuntime {
     std::uint64_t projected_dom_input_revision = ~std::uint64_t{0};
     Rml::PropertyId gradient_property_id = Rml::PropertyId::Invalid;
     Rml::PropertyId gradient_scale_property_id = Rml::PropertyId::Invalid;
-    bool has_svg_external_inputs = false;
     std::uint64_t projected_focus_revision = ~std::uint64_t{0};
     UiElementHandle projected_focused{};
     std::uint64_t projected_text_selection_revision = 0;
@@ -2065,6 +2107,87 @@ struct UiRmlRuntime {
         }
     }
 
+    struct UiSelectorInvalidationSet {
+        std::unordered_set<std::string, TransparentStringHash, std::equal_to<>> classes;
+        std::unordered_set<std::string, TransparentStringHash, std::equal_to<>> ids;
+        std::unordered_set<std::string, TransparentStringHash, std::equal_to<>> attributes;
+        bool match_all = false;
+        bool match_checked = false;
+        bool match_disabled = false;
+        bool match_lang = false;
+
+        void clear() {
+            classes.clear();
+            ids.clear();
+            attributes.clear();
+            match_all = false;
+            match_checked = false;
+            match_disabled = false;
+            match_lang = false;
+        }
+        bool empty() const {
+            return !match_all && !match_checked && !match_disabled && !match_lang &&
+                   classes.empty() && ids.empty() && attributes.empty();
+        }
+        bool matches_class(std::string_view name) const {
+            return match_all || (!classes.empty() && classes.contains(name));
+        }
+        bool matches_id(std::string_view name) const {
+            return match_all || (!ids.empty() && ids.contains(name));
+        }
+        bool matches_attribute(std::string_view lower_name) const {
+            if (match_all)
+                return true;
+            if (lower_name == "disabled" && match_disabled)
+                return true;
+            if (lower_name == "lang" && match_lang)
+                return true;
+            return !attributes.empty() && attributes.contains(lower_name);
+        }
+    };
+
+    void mark_structural_dirty(UiElementHandle handle) {
+        dirty_selector_handles.push_back(handle);
+        dirty_pass2_sibling_handles.push_back(handle);
+        dirty_has_trigger_handles.push_back(handle);
+        dirty_decoration_subtree_handles.push_back(handle);
+        dirty_decoration_sibling_handles.push_back(handle);
+    }
+
+    void clear_dirty_handles() {
+        dirty_selector_handles.clear();
+        dirty_pass2_sibling_handles.clear();
+        dirty_has_trigger_handles.clear();
+        dirty_decoration_subtree_handles.clear();
+        dirty_decoration_sibling_handles.clear();
+        dirty_decoration_self_handles.clear();
+    }
+
+    template <typename Fn> bool for_each_pending_dirty_index(Fn&& fn) {
+        if (dirty_mark_scratch.size() < engine.ui_elements.size())
+            dirty_mark_scratch.resize(engine.ui_elements.size(), 0);
+        bool ok = true;
+        for (const std::uint32_t index : pending_dirty_indices) {
+            if (index >= dirty_mark_scratch.size() || dirty_mark_scratch[index])
+                continue;
+            dirty_mark_scratch[index] = 1;
+            if (!fn(index)) {
+                ok = false;
+                break;
+            }
+        }
+        for (const std::uint32_t index : pending_dirty_indices) {
+            if (index < dirty_mark_scratch.size())
+                dirty_mark_scratch[index] = 0;
+        }
+        return ok;
+    }
+
+    UiSelectorInvalidationSet private_descendant_inv;
+    UiSelectorInvalidationSet private_sibling_inv;
+    UiSelectorInvalidationSet decoration_descendant_inv;
+    UiSelectorInvalidationSet decoration_sibling_inv;
+
     bool any_intrinsic_dirty = false;
     bool tree_structure_or_selector_changed = false;
     bool svg_structure_changed = false;
@@ -2072,15 +2195,34 @@ struct UiRmlRuntime {
     bool any_private_rule_uses_has = false;
     bool any_private_rule_uses_sibling = false;
     bool last_sync_was_full = true;
+    bool last_sync_pruned = false;
+    bool last_hover_changed = false;
+    bool deferred_paint_svg = false;
+    bool deferred_paint_gradient_update = false;
     std::uint32_t sync_updated_count = 0;
     std::uint32_t sync_resolved_count = 0;
     std::vector<std::uint8_t> reachable_scratch;
+    std::vector<std::uint32_t> pending_dirty_indices;
+    std::uint64_t pending_dirty_revision = ~std::uint64_t{0};
+    bool pending_dirty_indices_valid = false;
+    std::vector<std::uint8_t> dirty_mark_scratch;
+    std::vector<std::uint8_t> pass2_recheck_marks;
+    std::vector<std::uint8_t> pass2_has_marks;
+    std::vector<UiElementHandle> pass2_roots_scratch;
+    std::vector<UiElementHandle> pass2_has_ancestors_scratch;
     std::vector<std::uint32_t> connected_canvas_indices;
     std::vector<std::uint32_t> connected_computed_style_indices;
     std::vector<std::uint32_t> outline_ring_indices;
     std::vector<std::uint8_t> outline_visit_scratch;
+    std::vector<std::uint32_t> outline_visited_indices;
     std::vector<UiElementHandle> dirty_selector_handles;
+    std::vector<UiElementHandle> dirty_pass2_sibling_handles;
+    std::vector<UiElementHandle> dirty_has_trigger_handles;
+    std::vector<UiElementHandle> dirty_decoration_subtree_handles;
+    std::vector<UiElementHandle> dirty_decoration_sibling_handles;
+    std::vector<UiElementHandle> dirty_decoration_self_handles;
     std::vector<UiElementHandle> last_sync_dirty_roots;
+    std::vector<UiElementHandle> last_sync_dirty_self;
     std::size_t projected_container_query_revision = 0;
     float density_ratio = 0.0f;
     /** The safe area env() read, absent until a value of the page uses env(). */

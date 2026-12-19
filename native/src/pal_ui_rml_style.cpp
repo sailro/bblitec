@@ -1630,6 +1630,178 @@ void UiRmlRuntime::sync_style_sheet(bool viewport_changed) {
         element_rule_index.add(*element_rule_sources[idx], idx);
     active_style_rule_count = rule_order;
     selector_attribute_names = std::move(selector_attrs);
+    private_descendant_inv.clear();
+    private_sibling_inv.clear();
+    decoration_descendant_inv.clear();
+    decoration_sibling_inv.clear();
+    {
+        const auto collect_sequence_invalidation =
+            [](const auto& self, const std::vector<UiSelectorStep>& steps,
+               UiSelectorInvalidationSet& desc_inv, UiSelectorInvalidationSet& sib_inv,
+               UiSelectorInvalidationSet* subject_target) -> void {
+            if (steps.empty())
+                return;
+            const auto collect_step = [&](const std::vector<UiSelectorTest>& tests,
+                                          UiSelectorInvalidationSet& target) {
+                for (const UiSelectorTest& test : tests) {
+                    switch (test.kind) {
+                    case UiSelectorTestKind::Class:
+                        if (!test.name.empty())
+                            target.classes.insert(test.name);
+                        break;
+                    case UiSelectorTestKind::Id:
+                        if (!test.name.empty())
+                            target.ids.insert(test.name);
+                        break;
+                    case UiSelectorTestKind::Attribute:
+                    case UiSelectorTestKind::Equals:
+                        if (!test.name.empty())
+                            target.attributes.insert(js::string_lower(test.name));
+                        break;
+                    case UiSelectorTestKind::Checked:
+                        target.match_checked = true;
+                        break;
+                    case UiSelectorTestKind::Disabled:
+                        target.match_disabled = true;
+                        target.attributes.insert("disabled");
+                        break;
+                    case UiSelectorTestKind::Lang:
+                        desc_inv.match_lang = true;
+                        desc_inv.attributes.insert("lang");
+                        break;
+                    case UiSelectorTestKind::Not:
+                    case UiSelectorTestKind::Is:
+                    case UiSelectorTestKind::Where:
+                        for (const auto& alt : test.alternatives)
+                            self(self, alt, desc_inv, sib_inv, &target);
+                        break;
+                    case UiSelectorTestKind::Has:
+                        target.match_all = true;
+                        break;
+                    case UiSelectorTestKind::Tag:
+                    case UiSelectorTestKind::Root:
+                    case UiSelectorTestKind::Scope:
+                    case UiSelectorTestKind::Empty:
+                    case UiSelectorTestKind::NthChild:
+                    case UiSelectorTestKind::NthLastChild:
+                    case UiSelectorTestKind::NthOfType:
+                    case UiSelectorTestKind::NthLastOfType:
+                    case UiSelectorTestKind::OnlyChild:
+                    case UiSelectorTestKind::OnlyOfType:
+                    case UiSelectorTestKind::Hover:
+                    case UiSelectorTestKind::Active:
+                    case UiSelectorTestKind::Focus:
+                    case UiSelectorTestKind::FocusVisible:
+                    case UiSelectorTestKind::FocusWithin:
+                        break;
+                    default:
+                        target.match_all = true;
+                        break;
+                    }
+                }
+            };
+            for (std::size_t i = 0; i < steps.size(); ++i) {
+                const bool is_subject = i + 1 == steps.size();
+                if (!is_subject) {
+                    const auto next_rel = steps[i + 1].relation;
+                    const bool is_sib = next_rel == UiSelectorRelation::Next ||
+                                        next_rel == UiSelectorRelation::Following;
+                    collect_step(steps[i].tests, is_sib ? sib_inv : desc_inv);
+                } else if (subject_target) {
+                    collect_step(steps[i].tests, *subject_target);
+                } else {
+                    for (const UiSelectorTest& test : steps[i].tests) {
+                        if (test.kind == UiSelectorTestKind::Lang) {
+                            desc_inv.match_lang = true;
+                            desc_inv.attributes.insert("lang");
+                        } else if (test.kind == UiSelectorTestKind::Not ||
+                                   test.kind == UiSelectorTestKind::Is ||
+                                   test.kind == UiSelectorTestKind::Where) {
+                            for (const auto& alt : test.alternatives)
+                                self(self, alt, desc_inv, sib_inv, nullptr);
+                        }
+                    }
+                }
+            }
+        };
+        const auto collect_rule_invalidation = [&](const UiStyleRule& rule,
+                                                   UiSelectorInvalidationSet& desc_inv,
+                                                   UiSelectorInvalidationSet& sib_inv,
+                                                   bool include_subject_in_desc) {
+            switch (rule.selector) {
+            case UiStyleSelectorKind::Id:
+                if (include_subject_in_desc && !rule.primary.empty())
+                    desc_inv.ids.insert(rule.primary);
+                return;
+            case UiStyleSelectorKind::Class:
+            case UiStyleSelectorKind::TagClass:
+                if (include_subject_in_desc && !rule.primary.empty())
+                    desc_inv.classes.insert(rule.primary);
+                return;
+            case UiStyleSelectorKind::CompoundClass:
+            case UiStyleSelectorKind::TagChildClass:
+                if (include_subject_in_desc) {
+                    if (!rule.primary.empty())
+                        desc_inv.classes.insert(rule.primary);
+                    if (!rule.secondary.empty())
+                        desc_inv.classes.insert(rule.secondary);
+                }
+                return;
+            case UiStyleSelectorKind::IdDescendantClass:
+                if (!rule.primary.empty())
+                    desc_inv.ids.insert(rule.primary);
+                if (include_subject_in_desc && !rule.secondary.empty())
+                    desc_inv.classes.insert(rule.secondary);
+                return;
+            case UiStyleSelectorKind::ClassDescendantTag:
+                if (!rule.primary.empty())
+                    desc_inv.classes.insert(rule.primary);
+                return;
+            case UiStyleSelectorKind::Sequence:
+                collect_sequence_invalidation(collect_sequence_invalidation, rule.sequence,
+                                              desc_inv, sib_inv,
+                                              include_subject_in_desc ? &desc_inv : nullptr);
+                return;
+            }
+        };
+        for (const UiStyleRule* rule : private_rule_sources)
+            collect_rule_invalidation(*rule, private_descendant_inv, private_sibling_inv, false);
+        for (const UiStyleRule* rule : generated_rule_sources)
+            collect_rule_invalidation(*rule, decoration_descendant_inv, decoration_sibling_inv,
+                                      false);
+        for (const UiStyleRule* rule : element_rule_sources) {
+            bool declares_inherited_or_clip = false;
+            bool declares_decoration = false;
+            for_each_css_declaration(rule->style, [&](std::string_view decl) {
+                const std::size_t colon = decl.find(':');
+                if (colon == std::string_view::npos)
+                    return;
+                const std::string name =
+                    js::string_lower(std::string(trim_css_token(decl.substr(0, colon))));
+                if (name.empty())
+                    return;
+                if (is_inherited_decoration_property(name)) {
+                    declares_inherited_or_clip = true;
+                    declares_decoration = true;
+                    return;
+                }
+                if (name == "display" || name == "transform" || name == "scale" ||
+                    name == "outline" || name == "outline-offset" || name == "scrollbar-width" ||
+                    name == "overflow" || name == "overflow-x" || name == "overflow-y" ||
+                    name == "will-change" || name == "background" ||
+                    name.starts_with("background-") || name.starts_with("bbl-background") ||
+                    name == "mask" || name.starts_with("mask-") ||
+                    name.starts_with("-webkit-mask") || name.starts_with("bbl-mask") ||
+                    name.starts_with("bbl-text-gradient")) {
+                    declares_decoration = true;
+                }
+            });
+            if (declares_decoration) {
+                collect_rule_invalidation(*rule, decoration_descendant_inv, decoration_sibling_inv,
+                                          declares_inherited_or_clip);
+            }
+        }
+    }
     style_selectors.set(selectors);
     if (themes != media_themes) {
         media_themes = std::move(themes);
@@ -2068,7 +2240,8 @@ bool UiRmlRuntime::restore_stopped_animation_declarations() {
 }
 
 bool UiRmlRuntime::sync_outlines(bool styles_changed,
-                                 const std::vector<UiElementHandle>* dirty_roots) {
+                                 const std::vector<UiElementHandle>* dirty_roots,
+                                 const std::vector<UiElementHandle>* dirty_self) {
     bool changed = false;
     const auto sync_index = [&](std::uint32_t index) {
         if (index >= projected_elements.size() || index >= engine.ui_elements.size())
@@ -2193,11 +2366,14 @@ bool UiRmlRuntime::sync_outlines(bool styles_changed,
             changed = true;
         }
     };
-    if (dirty_roots && !styles_changed) {
-        outline_visit_scratch.assign(projected_elements.size(), 0);
+    if ((dirty_roots || dirty_self) && !styles_changed) {
+        if (outline_visit_scratch.size() < projected_elements.size())
+            outline_visit_scratch.resize(projected_elements.size(), 0);
+        outline_visited_indices.clear();
         const auto visit_one = [&](std::uint32_t idx) {
             if (idx < outline_visit_scratch.size() && !outline_visit_scratch[idx]) {
                 outline_visit_scratch[idx] = 1;
+                outline_visited_indices.push_back(idx);
                 sync_index(idx);
             }
         };
@@ -2205,6 +2381,7 @@ bool UiRmlRuntime::sync_outlines(bool styles_changed,
             if (idx >= outline_visit_scratch.size() || outline_visit_scratch[idx])
                 return;
             outline_visit_scratch[idx] = 1;
+            outline_visited_indices.push_back(idx);
             sync_index(idx);
             if (idx >= engine.ui_elements.size())
                 return;
@@ -2214,13 +2391,21 @@ bool UiRmlRuntime::sync_outlines(bool styles_changed,
             for (const UiElementHandle child : rec.markup_children)
                 self(self, child.value);
         };
-        for (const UiElementHandle root : *dirty_roots)
-            visit_subtree(visit_subtree, root.value);
+        if (dirty_roots) {
+            for (const UiElementHandle root : *dirty_roots)
+                visit_subtree(visit_subtree, root.value);
+        }
+        if (dirty_self) {
+            for (const UiElementHandle handle : *dirty_self)
+                visit_one(handle.value);
+        }
         if (engine.ui_focused_element.value != invalid_handle)
             visit_one(engine.ui_focused_element.value);
         const std::size_t existing_count = outline_ring_indices.size();
         for (std::size_t i = 0; i < existing_count; ++i)
             visit_one(outline_ring_indices[i]);
+        for (const std::uint32_t idx : outline_visited_indices)
+            outline_visit_scratch[idx] = 0;
     } else {
         for (const auto index : connected_indices)
             sync_index(index);
@@ -2417,103 +2602,162 @@ void UiRmlRuntime::update_intrinsic_widths() {
 }
 
 bool UiRmlRuntime::refresh_gradient_text() {
-    if (!gradient_text_dirty)
+    const bool full = gradient_text_full_dirty;
+    if (!full && gradient_text_dirty_subtrees.empty() && gradient_text_dirty_self.empty())
         return false;
-    gradient_text_dirty = false;
+    gradient_text_full_dirty = false;
+    auto dirty_subtrees = std::exchange(gradient_text_dirty_subtrees, {});
+    auto dirty_self = std::exchange(gradient_text_dirty_self, {});
     if (!sheet_has_text_gradient && !inline_has_text_gradient && gradient_text.empty() &&
         gradient_text_hosts.empty())
         return false;
     bool mutated = false;
-    gradient_text.clear();
-    std::unordered_set<Rml::Element*> next_hosts;
-    const auto visit = [&](const auto& self, Rml::Element* element) -> void {
-        if (!element || element->GetTagName().starts_with("bbl-gradient-"))
-            return;
+    const auto process_one = [&](Rml::Element* element,
+                                 std::unordered_map<Rml::Element*, Rml::ObserverPtr<Rml::Element>>&
+                                     hosts_out,
+                                 std::vector<ProjectedGradientText>& out) {
         const Rml::Property* prop = element->GetLocalProperty(gradient_property_id)
                                         ? element->GetProperty(gradient_property_id)
                                         : nullptr;
         const bool had_host = gradient_text_hosts.contains(element);
-        if (prop || had_host) {
-            const Rml::String palette = prop ? prop->Get<Rml::String>() : Rml::String{};
-            ProjectedGradientText projected;
-            projected.element = element;
-            projected.gradient_text_colors = gradient_text_colors(palette);
-            const bool enabled = projected.gradient_text_colors.size() > 1;
-            bool has_run = false;
-            for (int index = 0; index < element->GetNumChildren(); ++index) {
-                Rml::Element* child = element->GetChild(index);
-                if (enabled) {
-                    if (const auto* text = rmlui_dynamic_cast<Rml::ElementText*>(child)) {
-                        const std::string value = text->GetText();
-                        auto run = document->CreateElement("bbl-gradient-run");
-                        for (const std::string& character : js::string_characters(value)) {
-                            auto glyph = document->CreateElement("bbl-gradient-glyph");
-                            // An isolated whitespace-only inline box otherwise
-                            // collapses to nothing between adjacent glyph boxes.
-                            glyph->AppendChild(
-                                document->CreateTextNode(character == " " ? "\xC2\xA0" : character));
-                            run->AppendChild(std::move(glyph));
-                        }
-                        child = run.get();
-                        element->ReplaceChild(std::move(run), element->GetChild(index));
-                        mutated = true;
+        if (!prop && !had_host)
+            return;
+        const Rml::String palette = prop ? prop->Get<Rml::String>() : Rml::String{};
+        ProjectedGradientText projected;
+        projected.element = element->GetObserverPtr();
+        projected.gradient_text_colors = gradient_text_colors(palette);
+        const bool enabled = projected.gradient_text_colors.size() > 1;
+        bool has_run = false;
+        for (int index = 0; index < element->GetNumChildren(); ++index) {
+            Rml::Element* child = element->GetChild(index);
+            if (enabled) {
+                if (const auto* text = rmlui_dynamic_cast<Rml::ElementText*>(child)) {
+                    const std::string value = text->GetText();
+                    auto run = document->CreateElement("bbl-gradient-run");
+                    for (const std::string& character : js::string_characters(value)) {
+                        auto glyph = document->CreateElement("bbl-gradient-glyph");
+                        // An isolated whitespace-only inline box otherwise
+                        // collapses to nothing between adjacent glyph boxes.
+                        glyph->AppendChild(
+                            document->CreateTextNode(character == " " ? "\xC2\xA0" : character));
+                        run->AppendChild(std::move(glyph));
                     }
-                }
-                if (child->GetTagName() != "bbl-gradient-run")
-                    continue;
-                has_run = true;
-                for (int glyph_index = 0; glyph_index < child->GetNumChildren(); ++glyph_index) {
-                    Rml::Element* glyph = child->GetChild(glyph_index);
-                    if (enabled)
-                        projected.gradient_text_elements.push_back(glyph);
-                    else {
-                        glyph->RemoveProperty("color");
-                        mutated = true;
-                    }
+                    child = run.get();
+                    element->ReplaceChild(std::move(run), element->GetChild(index));
+                    mutated = true;
                 }
             }
-            if (has_run)
-                next_hosts.insert(element);
-            if (!projected.gradient_text_elements.empty()) {
-                const Rml::Property* scale_prop = element->GetProperty(gradient_scale_property_id);
-                const Rml::String scale_value =
-                    scale_prop ? scale_prop->Get<Rml::String>() : Rml::String{};
-                char* end = nullptr;
-                const double scale = std::strtod(scale_value.c_str(), &end);
-                projected.scale = end != scale_value.c_str() && scale > 0.0 ? scale / 100.0 : 1.0;
-                projected.rendered_colors.resize(projected.gradient_text_elements.size(),
-                                                 invalid_handle);
-                projected.rendered_positions.resize(projected.gradient_text_elements.size());
-                projected.rendered_half_extents.resize(projected.gradient_text_elements.size());
-                gradient_text.push_back(std::move(projected));
+            if (child->GetTagName() != "bbl-gradient-run")
+                continue;
+            has_run = true;
+            for (int glyph_index = 0; glyph_index < child->GetNumChildren(); ++glyph_index) {
+                Rml::Element* glyph = child->GetChild(glyph_index);
+                if (enabled)
+                    projected.gradient_text_elements.push_back(glyph);
+                else {
+                    glyph->RemoveProperty("color");
+                    mutated = true;
+                }
             }
         }
+        if (has_run)
+            hosts_out.emplace(element, element->GetObserverPtr());
+        if (!projected.gradient_text_elements.empty()) {
+            const Rml::Property* scale_prop = element->GetProperty(gradient_scale_property_id);
+            const Rml::String scale_value =
+                scale_prop ? scale_prop->Get<Rml::String>() : Rml::String{};
+            char* end = nullptr;
+            const double scale = std::strtod(scale_value.c_str(), &end);
+            projected.scale = end != scale_value.c_str() && scale > 0.0 ? scale / 100.0 : 1.0;
+            projected.rendered_colors.resize(projected.gradient_text_elements.size(),
+                                             invalid_handle);
+            projected.rendered_positions.resize(projected.gradient_text_elements.size());
+            projected.rendered_half_extents.resize(projected.gradient_text_elements.size());
+            out.push_back(std::move(projected));
+        }
+    };
+
+    if (full) {
+        gradient_text.clear();
+        std::unordered_map<Rml::Element*, Rml::ObserverPtr<Rml::Element>> next_hosts;
+        const auto visit = [&](const auto& self, Rml::Element* element) -> void {
+            if (!element || element->GetTagName().starts_with("bbl-gradient-"))
+                return;
+            process_one(element, next_hosts, gradient_text);
+            for (int index = 0; index < element->GetNumChildren(); ++index)
+                self(self, element->GetChild(index));
+        };
+        visit(visit, document);
+        gradient_text_hosts = std::move(next_hosts);
+        return mutated;
+    }
+
+    std::unordered_set<Rml::Element*> visited;
+    std::vector<ProjectedGradientText> updated_entries;
+    std::unordered_map<Rml::Element*, Rml::ObserverPtr<Rml::Element>> updated_hosts;
+    const auto visit_one = [&](Rml::Element* element) {
+        if (!element || element->GetTagName().starts_with("bbl-gradient-") ||
+            !visited.insert(element).second)
+            return;
+        process_one(element, updated_hosts, updated_entries);
+    };
+    const auto visit_subtree = [&](const auto& self, Rml::Element* element) -> void {
+        if (!element || element->GetTagName().starts_with("bbl-gradient-") ||
+            !visited.insert(element).second)
+            return;
+        process_one(element, updated_hosts, updated_entries);
         for (int index = 0; index < element->GetNumChildren(); ++index)
             self(self, element->GetChild(index));
     };
-    visit(visit, document);
-    gradient_text_hosts = std::move(next_hosts);
+    for (const UiElementHandle root : dirty_subtrees) {
+        if (root.value < projected_elements.size() && projected_elements[root.value].element)
+            visit_subtree(visit_subtree, projected_elements[root.value].element);
+    }
+    for (const UiElementHandle handle : dirty_self) {
+        if (handle.value < projected_elements.size() && projected_elements[handle.value].element)
+            visit_one(projected_elements[handle.value].element);
+    }
+    std::vector<Rml::Element*> live_hosts;
+    live_hosts.reserve(gradient_text_hosts.size());
+    for (const auto& [ptr, obs] : gradient_text_hosts) {
+        if (Rml::Element* el = obs.get())
+            live_hosts.push_back(el);
+    }
+    for (Rml::Element* host : live_hosts)
+        visit_one(host);
+    std::erase_if(gradient_text, [&](const ProjectedGradientText& entry) {
+        Rml::Element* el = entry.element.get();
+        return !el || visited.contains(el);
+    });
+    for (auto& entry : updated_entries)
+        gradient_text.push_back(std::move(entry));
+    std::erase_if(gradient_text_hosts, [&](const auto& kv) {
+        return !kv.second || visited.contains(kv.first);
+    });
+    for (auto& [ptr, obs] : updated_hosts)
+        gradient_text_hosts.emplace(ptr, obs);
     return mutated;
 }
 
 bool UiRmlRuntime::update_gradient_text() {
     bool changed = false;
     for (ProjectedGradientText& projected : gradient_text) {
+        Rml::Element* host = projected.element.get();
         const std::size_t glyph_count = projected.gradient_text_elements.size();
         const std::size_t color_count = projected.gradient_text_colors.size();
-        if (glyph_count == 0 || color_count < 2)
+        if (!host || glyph_count == 0 || color_count < 2)
             continue;
-        const auto origin = projected.element->GetAbsoluteOffset(Rml::BoxArea::Border);
+        const auto origin = host->GetAbsoluteOffset(Rml::BoxArea::Border);
         const double width =
-            std::max(1.0f, projected.element->GetBox().GetSize(Rml::BoxArea::Border).x);
+            std::max(1.0f, host->GetBox().GetSize(Rml::BoxArea::Border).x);
         // The image spans `scale` box widths; its horizontal position, animated as authored,
         // places its left edge at a percentage of the box width less its own (CSS Backgrounds 3).
-        const Rml::Property* offset = projected.element->GetProperty("bbl-background-position-x");
+        const Rml::Property* offset = host->GetProperty("bbl-background-position-x");
         if (!Rml::Any(offset->unit & Rml::Unit::NUMBER_LENGTH_PERCENT))
             throw std::runtime_error("Gradient text represents a length or percentage "
                                      "background position, not: " +
                                      offset->ToString());
-        const double image_left = projected.element->ResolveNumericValue(
+        const double image_left = host->ResolveNumericValue(
             offset->GetNumericValue(), static_cast<float>(width * (1.0 - projected.scale)));
         const double phase = -image_left / (width * projected.scale);
         const bool shifted = phase != 0.0;

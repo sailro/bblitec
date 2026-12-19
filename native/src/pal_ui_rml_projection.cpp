@@ -125,7 +125,8 @@ void UiRmlRuntime::sync_host_text(Rml::Element& parent) {
     }
 }
 
-bool UiRmlRuntime::sync_text_wrappers(const std::vector<UiElementHandle>* dirty_roots) {
+bool UiRmlRuntime::sync_text_wrappers(const std::vector<UiElementHandle>* dirty_roots,
+                                      const std::vector<UiElementHandle>* dirty_self) {
     bool changed = false;
     const auto check_one = [&](std::uint32_t index) {
         if (index >= projected_elements.size() || index >= engine.ui_elements.size())
@@ -142,7 +143,7 @@ bool UiRmlRuntime::sync_text_wrappers(const std::vector<UiElementHandle>* dirty_
         update_element(UiElementHandle{index, record.generation});
         changed = true;
     };
-    if (dirty_roots) {
+    if (dirty_roots || dirty_self) {
         const auto visit = [&](const auto& self, std::uint32_t index) -> void {
             if (index >= engine.ui_elements.size())
                 return;
@@ -152,8 +153,23 @@ bool UiRmlRuntime::sync_text_wrappers(const std::vector<UiElementHandle>* dirty_
             for (const UiElementHandle child : engine.ui_elements[index].markup_children)
                 self(self, child.value);
         };
-        for (const UiElementHandle root : *dirty_roots)
-            visit(visit, root.value);
+        if (dirty_roots) {
+            for (const UiElementHandle root : *dirty_roots)
+                visit(visit, root.value);
+        }
+        if (dirty_self) {
+            for (const UiElementHandle handle : *dirty_self) {
+                if (handle.value >= engine.ui_elements.size())
+                    continue;
+                check_one(handle.value);
+                // If an element's own display changed, direct #text children may need rewrapping.
+                for (const UiElementHandle child : engine.ui_elements[handle.value].children) {
+                    if (child.value < engine.ui_elements.size() &&
+                        engine.ui_elements[child.value].tag == "#text")
+                        check_one(child.value);
+                }
+            }
+        }
     } else {
         for (std::uint32_t index = 0;
              index < projected_elements.size() && index < engine.ui_elements.size(); ++index) {
@@ -187,11 +203,12 @@ void UiRmlRuntime::append_text_content(Rml::Element& parent, const std::string& 
     parent.AppendChild(create_text_content(text, wrapped));
 }
 
-bool UiRmlRuntime::sync_generated_content(const std::vector<UiElementHandle>* dirty_roots) {
+bool UiRmlRuntime::sync_generated_content(const std::vector<UiElementHandle>* dirty_roots,
+                                          const std::vector<UiElementHandle>* dirty_self) {
     if (!observes_generated_content && !has_generated_content)
         return false;
     bool changed = false;
-    if (!dirty_roots)
+    if (!dirty_roots && !dirty_self)
         has_generated_content = false;
     std::vector<std::size_t> candidates;
     const auto process_origin = [&](Rml::Element* origin) {
@@ -289,7 +306,7 @@ bool UiRmlRuntime::sync_generated_content(const std::vector<UiElementHandle>* di
             }
         }
     };
-    if (dirty_roots) {
+    if (dirty_roots || dirty_self) {
         const auto visit = [&](const auto& self, std::uint32_t index) -> void {
             if (index >= projected_elements.size() || index >= engine.ui_elements.size())
                 return;
@@ -299,8 +316,16 @@ bool UiRmlRuntime::sync_generated_content(const std::vector<UiElementHandle>* di
             for (const UiElementHandle child : engine.ui_elements[index].markup_children)
                 self(self, child.value);
         };
-        for (const UiElementHandle root : *dirty_roots)
-            visit(visit, root.value);
+        if (dirty_roots) {
+            for (const UiElementHandle root : *dirty_roots)
+                visit(visit, root.value);
+        }
+        if (dirty_self) {
+            for (const UiElementHandle handle : *dirty_self) {
+                if (handle.value < projected_elements.size())
+                    process_origin(projected_elements[handle.value].element);
+            }
+        }
     } else {
         for (const auto& projected : projected_elements) {
             process_origin(projected.element);
@@ -398,7 +423,7 @@ bool UiRmlRuntime::has_pointer_listeners(UiElementHandle handle,
 
 void UiRmlRuntime::append_element(Rml::Element& parent, UiElementHandle handle) {
     UiFlagScope projection_scope(projecting);
-    invalidate_gradient_text();
+    invalidate_gradient_text_subtree(handle);
     ensure_projection_size();
     const UiElementRecord& record = ui_element(engine, handle);
     if (ui_svg_shape(record))
@@ -566,7 +591,9 @@ bool UiRmlRuntime::sync_element(Rml::Element& parent, UiElementHandle handle,
         tree_structure_or_selector_changed = true;
         if (ui_element(engine, handle).svg_namespace)
             svg_structure_changed = true;
-        dirty_selector_handles.push_back(handle);
+        mark_structural_dirty(handle);
+        if (sheet_has_text_gradient)
+            invalidate_gradient_text();
         append_element(parent, handle);
         return true;
     }
@@ -575,7 +602,11 @@ bool UiRmlRuntime::sync_element(Rml::Element& parent, UiElementHandle handle,
         tree_structure_or_selector_changed = true;
         if (ui_element(engine, handle).svg_namespace)
             svg_structure_changed = true;
-        dirty_selector_handles.push_back(handle);
+        mark_structural_dirty(handle);
+        if (sheet_has_text_gradient)
+            invalidate_gradient_text();
+        else
+            invalidate_gradient_text_subtree(handle);
         parent.AppendChild(std::move(moved->second));
         pending_reparents.erase(moved);
         force_style_recheck = true;
@@ -803,7 +834,7 @@ bool UiRmlRuntime::sync_private_style(UiElementHandle handle, bool properties_ch
     if (resolved_changed) {
         if (style.find("bbl-text-gradient:") != std::string::npos)
             inline_has_text_gradient = true;
-        invalidate_gradient_text();
+        invalidate_gradient_text_self(handle);
         if (style.empty())
             raw.RemoveAttribute("style");
         else
@@ -889,7 +920,7 @@ bool UiRmlRuntime::update_element(UiElementHandle handle, bool force_style_reche
         }
         if (order_changed) {
             tree_structure_or_selector_changed = true;
-            dirty_selector_handles.push_back(handle);
+            mark_structural_dirty(handle);
             mark_intrinsic_ancestors_dirty(handle);
             if (record.tag == "select") {
                 auto* select = rmlui_dynamic_cast<Rml::ElementFormControlSelect*>(&raw);
@@ -904,6 +935,21 @@ bool UiRmlRuntime::update_element(UiElementHandle handle, bool force_style_reche
         return false;
     }
 
+    const auto style_text_touches_inherited_decoration = [](std::string_view text) {
+        bool hit = false;
+        for_each_css_declaration(text, [&](std::string_view decl) {
+            if (hit)
+                return;
+            const std::size_t colon = decl.find(':');
+            if (colon == std::string_view::npos)
+                return;
+            const std::string prop =
+                js::string_lower(std::string(trim_css_token(decl.substr(0, colon))));
+            if (is_inherited_decoration_property(prop))
+                hit = true;
+        });
+        return hit;
+    };
     const auto attribute_changed = [&](std::string_view name) {
         if (!attrs_changed)
             return false;
@@ -914,29 +960,114 @@ bool UiRmlRuntime::update_element(UiElementHandle handle, bool force_style_reche
                    : new_value == record.attributes.end() || old_value->second != new_value->second;
     };
     bool selector_attr_changed = checked_changed || selected_changed;
-    if (!selector_attr_changed && attrs_changed) {
+    bool priv_desc_hit =
+        (checked_changed || selected_changed) &&
+        (private_descendant_inv.match_all || private_descendant_inv.match_checked);
+    bool priv_sib_hit =
+        (checked_changed || selected_changed) &&
+        (private_sibling_inv.match_all || private_sibling_inv.match_checked);
+    bool dec_desc_hit =
+        (checked_changed || selected_changed) &&
+        (decoration_descendant_inv.match_all || decoration_descendant_inv.match_checked);
+    bool dec_sib_hit =
+        (checked_changed || selected_changed) &&
+        (decoration_sibling_inv.match_all || decoration_sibling_inv.match_checked);
+    if (attrs_changed) {
+        const auto check_class_diff = [&](std::string_view old_cls, std::string_view new_cls) {
+            auto split_tokens = [](std::string_view text, std::vector<std::string_view>& out) {
+                std::size_t pos = 0;
+                while (pos < text.size()) {
+                    while (pos < text.size() &&
+                           std::isspace(static_cast<unsigned char>(text[pos])))
+                        ++pos;
+                    const std::size_t begin = pos;
+                    while (pos < text.size() &&
+                           !std::isspace(static_cast<unsigned char>(text[pos])))
+                        ++pos;
+                    if (begin < pos)
+                        out.push_back(text.substr(begin, pos - begin));
+                }
+            };
+            std::vector<std::string_view> old_tokens;
+            std::vector<std::string_view> new_tokens;
+            split_tokens(old_cls, old_tokens);
+            split_tokens(new_cls, new_tokens);
+            const auto check_token = [&](std::string_view tok) {
+                if (!priv_desc_hit && private_descendant_inv.matches_class(tok))
+                    priv_desc_hit = true;
+                if (!priv_sib_hit && private_sibling_inv.matches_class(tok))
+                    priv_sib_hit = true;
+                if (!dec_desc_hit && decoration_descendant_inv.matches_class(tok))
+                    dec_desc_hit = true;
+                if (!dec_sib_hit && decoration_sibling_inv.matches_class(tok))
+                    dec_sib_hit = true;
+            };
+            for (const std::string_view tok : old_tokens) {
+                if (std::find(new_tokens.begin(), new_tokens.end(), tok) == new_tokens.end())
+                    check_token(tok);
+            }
+            for (const std::string_view tok : new_tokens) {
+                if (std::find(old_tokens.begin(), old_tokens.end(), tok) == old_tokens.end())
+                    check_token(tok);
+            }
+        };
+        const auto note_changed_attr = [&](const std::string& name, std::string_view old_val,
+                                           bool has_old, std::string_view new_val, bool has_new) {
+            if (!is_selector_attribute(name, false))
+                return;
+            selector_attr_changed = true;
+            if (name == "class") {
+                check_class_diff(has_old ? old_val : std::string_view{},
+                                 has_new ? new_val : std::string_view{});
+                return;
+            }
+            if (name == "id") {
+                if (has_old && !old_val.empty()) {
+                    priv_desc_hit = priv_desc_hit || private_descendant_inv.matches_id(old_val);
+                    priv_sib_hit = priv_sib_hit || private_sibling_inv.matches_id(old_val);
+                    dec_desc_hit = dec_desc_hit || decoration_descendant_inv.matches_id(old_val);
+                    dec_sib_hit = dec_sib_hit || decoration_sibling_inv.matches_id(old_val);
+                }
+                if (has_new && !new_val.empty()) {
+                    priv_desc_hit = priv_desc_hit || private_descendant_inv.matches_id(new_val);
+                    priv_sib_hit = priv_sib_hit || private_sibling_inv.matches_id(new_val);
+                    dec_desc_hit = dec_desc_hit || decoration_descendant_inv.matches_id(new_val);
+                    dec_sib_hit = dec_sib_hit || decoration_sibling_inv.matches_id(new_val);
+                }
+                return;
+            }
+            const std::string lower = js::string_lower(name);
+            priv_desc_hit = priv_desc_hit || private_descendant_inv.matches_attribute(lower);
+            priv_sib_hit = priv_sib_hit || private_sibling_inv.matches_attribute(lower);
+            dec_desc_hit = dec_desc_hit || decoration_descendant_inv.matches_attribute(lower);
+            dec_sib_hit = dec_sib_hit || decoration_sibling_inv.matches_attribute(lower);
+        };
         for (const auto& [name, old_val] : projected.attributes) {
             const auto it = record.attributes.find(name);
-            if ((it == record.attributes.end() || it->second != old_val) &&
-                is_selector_attribute(name, false)) {
-                selector_attr_changed = true;
-                break;
-            }
+            if (it == record.attributes.end())
+                note_changed_attr(name, old_val, true, {}, false);
+            else if (it->second != old_val)
+                note_changed_attr(name, old_val, true, it->second, true);
         }
-        if (!selector_attr_changed) {
-            for (const auto& [name, new_val] : record.attributes) {
-                static_cast<void>(new_val);
-                if (!projected.attributes.contains(name) && is_selector_attribute(name, false)) {
-                    selector_attr_changed = true;
-                    break;
-                }
-            }
+        for (const auto& [name, new_val] : record.attributes) {
+            if (!projected.attributes.contains(name))
+                note_changed_attr(name, {}, false, new_val, true);
         }
     }
     const bool selector_changed = selector_attr_changed;
     if (selector_changed) {
         tree_structure_or_selector_changed = true;
-        dirty_selector_handles.push_back(handle);
+        dirty_has_trigger_handles.push_back(handle);
+        if (priv_desc_hit)
+            dirty_selector_handles.push_back(handle);
+        if (priv_sib_hit)
+            dirty_pass2_sibling_handles.push_back(handle);
+        if (dec_desc_hit)
+            dirty_decoration_subtree_handles.push_back(handle);
+        if (dec_sib_hit)
+            dirty_decoration_sibling_handles.push_back(handle);
+        if (!dec_desc_hit)
+            dirty_decoration_self_handles.push_back(handle);
     }
     if ((record.tag == "textarea" || record.tag == "input") &&
         ui_get_attribute(engine, handle, "type") != "file" && attribute_changed("value")) {
@@ -953,25 +1084,60 @@ bool UiRmlRuntime::update_element(UiElementHandle handle, bool force_style_reche
     const bool had_gradient =
         grad_prop && grad_prop->Get<Rml::String>().find('|') != Rml::String::npos;
 
+    const bool inline_style_attr_changed = attribute_changed("style");
+    bool inline_style_inherited_decoration =
+        style_props_changed &&
+        style_properties_touch_inherited_decoration(projected.style_properties,
+                                                    record.style_properties);
+    if (!inline_style_inherited_decoration && inline_style_attr_changed) {
+        if (const auto it = projected.attributes.find("style"); it != projected.attributes.end())
+            inline_style_inherited_decoration =
+                style_text_touches_inherited_decoration(it->second);
+        if (!inline_style_inherited_decoration) {
+            if (const auto it = record.attributes.find("style"); it != record.attributes.end())
+                inline_style_inherited_decoration =
+                    style_text_touches_inherited_decoration(it->second);
+        }
+    }
+
     if (attrs_changed)
         apply_attribute_diff(projected, record, raw);
     apply_checked_selected(handle, raw, checked_changed, selected_changed);
     ++sync_updated_count;
     projected.parent = record.parent;
-    if (selector_changed || gradient_style_property_changed(projected, record) ||
-        inner_rml_changed || markup_content_changed || had_gradient ||
-        (text_changed && projected.resolved_style.find("bbl-text-gradient:") != std::string::npos))
+    if (dec_sib_hit && sheet_has_text_gradient) {
         invalidate_gradient_text();
+    } else if (dec_desc_hit || inline_style_inherited_decoration || inner_rml_changed ||
+               markup_content_changed) {
+        invalidate_gradient_text_subtree(handle);
+    } else if (selector_changed || gradient_style_property_changed(projected, record) ||
+               had_gradient ||
+               (text_changed &&
+                projected.resolved_style.find("bbl-text-gradient:") != std::string::npos)) {
+        invalidate_gradient_text_self(handle);
+    }
     if (inner_rml_changed && record.inner_rml.find("bbl-text-gradient") != std::string::npos)
         inline_has_text_gradient = true;
+    const std::string prev_resolved_style =
+        !dec_desc_hit && !inline_style_inherited_decoration ? projected.resolved_style
+                                                            : std::string{};
     const bool style_changed = sync_private_style(handle, style_props_changed);
     mark_intrinsic_ancestors_dirty(handle);
     projected.attributes = record.attributes;
     sync_parameterized_keyframe_attrs(raw, record);
 
     // A concurrent tree edit can localize the post-layout passes to other roots.
-    if (style_changed && !selector_changed && !force_style_recheck)
-        dirty_selector_handles.push_back(handle);
+    if (style_changed && !force_style_recheck) {
+        bool needs_subtree_dec = inline_style_inherited_decoration;
+        if (!needs_subtree_dec && !dec_desc_hit && prev_resolved_style != projected.resolved_style) {
+            needs_subtree_dec = style_text_touches_inherited_decoration(prev_resolved_style) ||
+                                style_text_touches_inherited_decoration(projected.resolved_style);
+        }
+        if (needs_subtree_dec)
+            dirty_decoration_subtree_handles.push_back(handle);
+        else if (!selector_changed)
+            dirty_decoration_self_handles.push_back(handle);
+    }
     record_animation_property_change(handle, projected, record);
     projected.style_properties = record.style_properties;
     projected.style_property_order = record.style_property_order;
@@ -1005,7 +1171,7 @@ bool UiRmlRuntime::update_element(UiElementHandle handle, bool force_style_reche
         }
         if (order_changed) {
             tree_structure_or_selector_changed = true;
-            dirty_selector_handles.push_back(handle);
+            mark_structural_dirty(handle);
             if (record.tag == "select") {
                 auto* select = rmlui_dynamic_cast<Rml::ElementFormControlSelect*>(&raw);
                 if (select && select->GetNumOptions() > 0)
@@ -1016,8 +1182,10 @@ bool UiRmlRuntime::update_element(UiElementHandle handle, bool force_style_reche
         }
     }
     project_select_selection(raw, handle);
-    if (text_changed || inner_rml_changed)
-        dirty_selector_handles.push_back(handle);
+    if (inner_rml_changed || markup_content_changed)
+        dirty_decoration_subtree_handles.push_back(handle);
+    else if (text_changed)
+        dirty_decoration_self_handles.push_back(handle);
     return selector_changed;
 }
 
@@ -1195,8 +1363,6 @@ void UiRmlRuntime::sync_svg_element(UiElementHandle handle, Rml::Element& raw,
                    previous->rules.end()) &&
         std::ranges::all_of(previous->faces, same_face)) {
         previous->external_inputs = next.external_inputs;
-        if (next.external_inputs)
-            has_svg_external_inputs = true;
         drawing.svg_drawing = std::move(previous);
         return;
     }
@@ -1298,8 +1464,6 @@ void UiRmlRuntime::sync_svg_element(UiElementHandle handle, Rml::Element& raw,
     // reuse their markup: the resource can change independently of the DOM.
     if (!has_image)
         next.rules.assign(matched_inputs.begin(), matched_inputs.end());
-    if (next.external_inputs)
-        has_svg_external_inputs = true;
     drawing.svg_drawing = std::make_unique<UiSvgDrawing>(std::move(next));
 }
 
@@ -1308,6 +1472,7 @@ void UiRmlRuntime::record_projected_revisions() {
     projected_text_revision = engine.ui_text_revision;
     projected_record_revision = engine.ui_record_revision;
     projected_dom_input_revision = dom_input_revision();
+    pending_dirty_indices_valid = false;
 }
 
 bool UiRmlRuntime::sync_text_updates() {
@@ -1329,45 +1494,58 @@ bool UiRmlRuntime::sync_text_updates() {
         const std::string* value;
     };
     std::vector<Update> updates;
-    for (std::size_t index = 0; index < engine.ui_elements.size(); ++index) {
+    const auto inspect_index = [&](std::uint32_t index) -> bool {
+        if (index >= engine.ui_elements.size() || index >= projected_elements.size())
+            return true;
         const auto& record = engine.ui_elements[index];
         if (record.text_revision <= projected_text_revision)
-            continue;
+            return true;
         if (ui_svg_shape(record))
-            return fallback("svg-text", static_cast<std::uint32_t>(index));
-        auto& projected = projected_elements.at(index);
+            return fallback("svg-text", index);
+        auto& projected = projected_elements[index];
         auto* element = projected.element;
         if (!element)
-            continue;
+            return true;
         // Generated content, gradients and control internals may own text
         // children. Only an unchanged, single authored text child is safe.
         if (element->GetNumChildren() != 1)
-            return fallback("children", static_cast<std::uint32_t>(index));
+            return fallback("children", index);
         if (const Rml::Property* prop = element->GetProperty(gradient_property_id);
             prop && prop->Get<Rml::String>().find('|') != Rml::String::npos)
-            return fallback("gradient", static_cast<std::uint32_t>(index));
+            return fallback("gradient", index);
         auto* child = element->GetChild(0);
         if (projected.text_wrapped) {
             if (child->GetTagName() != "span" || child->GetNumChildren() != 1)
-                return fallback("wrapper", static_cast<std::uint32_t>(index));
+                return fallback("wrapper", index);
             child = child->GetChild(0);
         }
         auto* text = dynamic_cast<Rml::ElementText*>(child);
         if (!text || text->GetText() != projected.text)
-            return fallback("text", static_cast<std::uint32_t>(index));
-        updates.push_back(
-            {static_cast<std::uint32_t>(index), record.generation, &projected, text, &record.text});
+            return fallback("text", index);
+        updates.push_back({index, record.generation, &projected, text, &record.text});
+        return true;
+    };
+    if (pending_dirty_indices_valid && pending_dirty_revision == engine.ui_revision) {
+        if (!for_each_pending_dirty_index(inspect_index))
+            return false;
+    } else {
+        for (std::uint32_t index = 0; index < engine.ui_elements.size(); ++index) {
+            if (!inspect_index(index))
+                return false;
+        }
     }
     last_sync_dirty_roots.clear();
-    last_sync_dirty_roots.reserve(updates.size());
+    last_sync_dirty_self.clear();
+    last_sync_dirty_self.reserve(updates.size());
     for (const auto& update : updates) {
         update.text->SetText(*update.value);
         update.projected->text = *update.value;
         const UiElementHandle updated_handle{update.index, update.generation};
-        last_sync_dirty_roots.push_back(updated_handle);
+        last_sync_dirty_self.push_back(updated_handle);
         mark_intrinsic_ancestors_dirty(updated_handle);
     }
     last_sync_was_full = false;
+    last_sync_pruned = false;
     record_projected_revisions();
     if (cpu.enabled) {
         ++cpu.sample.text_batches;
@@ -1399,7 +1577,7 @@ bool UiRmlRuntime::sync_inline_updates() {
         engine.ui_only_records_changed_since(projected_revision, projected_record_revision);
     const bool dom_input_unchanged = dom_input_revision() == projected_dom_input_revision;
     std::vector<std::uint32_t> dirty_indices;
-    for (std::uint32_t index = 0; index < engine.ui_elements.size(); ++index) {
+    const auto check_index = [&](std::uint32_t index) -> bool {
         const auto& record = engine.ui_elements[index];
         const auto& projected = projected_elements[index];
         if (sparse && record.record_revision <= projected_record_revision) {
@@ -1407,12 +1585,12 @@ bool UiRmlRuntime::sync_inline_updates() {
                 projected.had_pointer_listeners !=
                     has_pointer_listeners(UiElementHandle{index, record.generation}, record))
                 return fail("pointer-listeners", &record);
-            continue;
+            return true;
         }
         if (record.retired) {
             if (projected.element != nullptr)
                 return fail("retired-element", &record);
-            continue;
+            return true;
         }
         if (!projected.element) {
             if (record.attached_to_root && record.tag != "style")
@@ -1420,7 +1598,7 @@ bool UiRmlRuntime::sync_inline_updates() {
             if (ui_svg_shape(record) && svg_shape_changed(projected, record) &&
                 svg_root_of({index, record.generation}))
                 return fail("svg-shape", &record);
-            continue;
+            return true;
         }
         if (record.tag == "style" || projected.parent != record.parent ||
             projected.child_order != record.children || projected.inner_rml != record.inner_rml ||
@@ -1478,16 +1656,29 @@ bool UiRmlRuntime::sync_inline_updates() {
             return fail("checked-or-selected", &record);
         if (attr_changed || style_changed || text_changed)
             dirty_indices.push_back(index);
+        return true;
+    };
+    const bool use_dirty_list = sparse && dom_input_unchanged && pending_dirty_indices_valid &&
+                                pending_dirty_revision == engine.ui_revision;
+    if (use_dirty_list) {
+        if (!for_each_pending_dirty_index(check_index))
+            return false;
+    } else {
+        for (std::uint32_t index = 0; index < engine.ui_elements.size(); ++index) {
+            if (!check_index(index))
+                return false;
+        }
     }
 
     last_sync_dirty_roots.clear();
-    last_sync_dirty_roots.reserve(dirty_indices.size());
+    last_sync_dirty_self.clear();
+    last_sync_dirty_self.reserve(dirty_indices.size());
     for (const std::uint32_t index : dirty_indices) {
         const auto& record = engine.ui_elements[index];
         auto& projected = projected_elements[index];
         const UiElementHandle handle{index, record.generation};
-        last_sync_dirty_roots.push_back(handle);
         Rml::Element& raw = *projected.element;
+        bool subtree_dec = false;
 
         if (record.tag == "#text") {
             replace_projected_text_node(projected, record, raw);
@@ -1507,8 +1698,12 @@ bool UiRmlRuntime::sync_inline_updates() {
                 projected.style_properties != record.style_properties ||
                 projected.style_property_order != record.style_property_order;
             if (style_changed) {
-                if (gradient_style_property_changed(projected, record))
-                    invalidate_gradient_text();
+                subtree_dec = style_properties_touch_inherited_decoration(
+                    projected.style_properties, record.style_properties);
+                if (subtree_dec)
+                    invalidate_gradient_text_subtree(handle);
+                else if (gradient_style_property_changed(projected, record))
+                    invalidate_gradient_text_self(handle);
                 for (const auto& [name, old_value] : projected.style_properties) {
                     static_cast<void>(old_value);
                     if (!record.style_properties.contains(name))
@@ -1525,12 +1720,16 @@ bool UiRmlRuntime::sync_inline_updates() {
                     grad_prop ? grad_prop->Get<Rml::String>() : Rml::String{};
                 if (active_gradient.find('|') != Rml::String::npos ||
                     projected.resolved_style.find("bbl-text-gradient:") != std::string::npos) {
-                    invalidate_gradient_text();
+                    invalidate_gradient_text_self(handle);
                 }
                 const bool text_wrapped = !record.text.empty() && text_needs_flex_wrapper(raw);
                 rewrap_projected_content(handle, projected, record, raw, text_wrapped);
             }
         }
+        if (subtree_dec)
+            last_sync_dirty_roots.push_back(handle);
+        else
+            last_sync_dirty_self.push_back(handle);
 
         // Only dirty intrinsic-width measurement when a changed element belongs
         // to an element that actually uses intrinsic width sizing.
@@ -1540,47 +1739,71 @@ bool UiRmlRuntime::sync_inline_updates() {
     }
 
     last_sync_was_full = false;
+    last_sync_pruned = false;
     record_projected_revisions();
     return true;
 }
 
 void UiRmlRuntime::run_pass2_private_style_recheck() {
-    if (tree_structure_or_selector_changed && !dirty_selector_handles.empty()) {
-        std::vector<std::uint8_t> recheck_roots(projected_elements.size(), 0);
-        std::vector<UiElementHandle> pass2_roots;
-        std::vector<std::uint8_t> has_ancestors(projected_elements.size(), 0);
-        std::vector<UiElementHandle> pass2_has_ancestors;
-        const auto add_root = [&](UiElementHandle h) {
-            if (h.value < projected_elements.size() && projected_elements[h.value].element &&
-                !recheck_roots[h.value]) {
-                recheck_roots[h.value] = 1;
-                pass2_roots.push_back(h);
-            }
-        };
-        for (const UiElementHandle dirty : dirty_selector_handles) {
-            add_root(dirty);
+    if (pass2_recheck_marks.size() < projected_elements.size())
+        pass2_recheck_marks.resize(projected_elements.size(), 0);
+    if (pass2_has_marks.size() < projected_elements.size())
+        pass2_has_marks.resize(projected_elements.size(), 0);
+    pass2_roots_scratch.clear();
+    pass2_has_ancestors_scratch.clear();
+
+    const auto add_marked_root = [&](UiElementHandle h) {
+        if (h.value < projected_elements.size() && projected_elements[h.value].element &&
+            !pass2_recheck_marks[h.value]) {
+            pass2_recheck_marks[h.value] = 1;
+            pass2_roots_scratch.push_back(h);
+        }
+    };
+    const auto add_following_siblings = [&](const std::vector<UiElementHandle>& sources) {
+        for (const UiElementHandle dirty : sources) {
             if (dirty.value >= engine.ui_elements.size())
                 continue;
             const UiElementHandle parent = engine.ui_elements[dirty.value].parent;
-            if (any_private_rule_uses_sibling && parent.value != invalid_handle &&
-                parent.value < engine.ui_elements.size()) {
-                const auto& siblings = engine.ui_elements[parent.value].children;
-                bool seen = false;
-                for (const UiElementHandle sib : siblings) {
-                    if (seen)
-                        add_root(sib);
-                    else if (sib.value == dirty.value)
-                        seen = true;
-                }
+            if (parent.value == invalid_handle || parent.value >= engine.ui_elements.size())
+                continue;
+            const auto& siblings = engine.ui_elements[parent.value].children;
+            bool seen = false;
+            for (const UiElementHandle sib : siblings) {
+                if (seen)
+                    add_marked_root(sib);
+                else if (sib.value == dirty.value)
+                    seen = true;
             }
-            if (any_private_rule_uses_has) {
-                for (UiElementHandle cur = parent;
+        }
+    };
+    const auto has_marked_ancestor = [&](UiElementHandle h) {
+        for (UiElementHandle cur = engine.ui_elements[h.value].parent;
+             cur.value != invalid_handle && cur.value < pass2_recheck_marks.size();
+             cur = engine.ui_elements[cur.value].parent) {
+            if (pass2_recheck_marks[cur.value])
+                return true;
+        }
+        return false;
+    };
+
+    if (tree_structure_or_selector_changed &&
+        (!dirty_selector_handles.empty() || !dirty_pass2_sibling_handles.empty() ||
+         !dirty_has_trigger_handles.empty())) {
+        for (const UiElementHandle dirty : dirty_selector_handles)
+            add_marked_root(dirty);
+        if (any_private_rule_uses_sibling)
+            add_following_siblings(dirty_pass2_sibling_handles);
+        if (any_private_rule_uses_has) {
+            for (const UiElementHandle dirty : dirty_has_trigger_handles) {
+                if (dirty.value >= engine.ui_elements.size())
+                    continue;
+                for (UiElementHandle cur = engine.ui_elements[dirty.value].parent;
                      cur.value != invalid_handle && cur.value < engine.ui_elements.size();
                      cur = engine.ui_elements[cur.value].parent) {
-                    if (cur.value < has_ancestors.size() && !has_ancestors[cur.value] &&
+                    if (cur.value < pass2_has_marks.size() && !pass2_has_marks[cur.value] &&
                         projected_elements[cur.value].element) {
-                        has_ancestors[cur.value] = 1;
-                        pass2_has_ancestors.push_back(cur);
+                        pass2_has_marks[cur.value] = 1;
+                        pass2_has_ancestors_scratch.push_back(cur);
                     }
                 }
             }
@@ -1604,34 +1827,52 @@ void UiRmlRuntime::run_pass2_private_style_recheck() {
                 self(self, child);
         };
         // Only recheck top-most marked roots (an ancestor already walks its descendants).
-        last_sync_dirty_roots.clear();
-        dirty_selector_handles.clear();
-        for (const UiElementHandle h : pass2_roots) {
-            bool covered_by_ancestor = false;
-            for (UiElementHandle cur = engine.ui_elements[h.value].parent;
-                 cur.value != invalid_handle && cur.value < recheck_roots.size();
-                 cur = engine.ui_elements[cur.value].parent) {
-                if (recheck_roots[cur.value]) {
-                    covered_by_ancestor = true;
-                    break;
-                }
-            }
-            if (!covered_by_ancestor && projected_elements[h.value].element) {
-                last_sync_dirty_roots.push_back(h);
+        for (const UiElementHandle h : pass2_roots_scratch) {
+            if (!has_marked_ancestor(h) && projected_elements[h.value].element) {
                 recheck(recheck, h);
+                dirty_decoration_subtree_handles.push_back(h);
             }
         }
         // For :has(...) ancestors, re-evaluate only the ancestor's own private style
         // without forcing a full-document walk over unrelated sibling subtrees.
-        for (const UiElementHandle anc : pass2_has_ancestors) {
-            if (recheck_roots[anc.value] || !projected_elements[anc.value].element)
+        for (const UiElementHandle anc : pass2_has_ancestors_scratch) {
+            if (pass2_recheck_marks[anc.value] || !projected_elements[anc.value].element)
                 continue;
             if (sync_private_style(anc))
-                last_sync_dirty_roots.push_back(anc);
+                dirty_decoration_subtree_handles.push_back(anc);
         }
-    } else {
-        last_sync_dirty_roots = dirty_selector_handles;
+        for (const UiElementHandle h : pass2_roots_scratch)
+            pass2_recheck_marks[h.value] = 0;
+        for (const UiElementHandle anc : pass2_has_ancestors_scratch)
+            pass2_has_marks[anc.value] = 0;
     }
+
+    // Build deduplicated top-most decoration subtree roots and non-overlapping self handles.
+    last_sync_dirty_roots.clear();
+    last_sync_dirty_self.clear();
+    pass2_roots_scratch.clear();
+    for (const UiElementHandle h : dirty_decoration_subtree_handles)
+        add_marked_root(h);
+    add_following_siblings(dirty_decoration_sibling_handles);
+    for (const UiElementHandle h : pass2_roots_scratch) {
+        if (!has_marked_ancestor(h))
+            last_sync_dirty_roots.push_back(h);
+    }
+    pass2_has_ancestors_scratch.clear();
+    for (const UiElementHandle h : dirty_decoration_self_handles) {
+        if (h.value >= projected_elements.size() || !projected_elements[h.value].element ||
+            pass2_recheck_marks[h.value] || pass2_has_marks[h.value] || has_marked_ancestor(h))
+            continue;
+        pass2_has_marks[h.value] = 1;
+        pass2_has_ancestors_scratch.push_back(h);
+        last_sync_dirty_self.push_back(h);
+    }
+    for (const UiElementHandle h : pass2_roots_scratch)
+        pass2_recheck_marks[h.value] = 0;
+    for (const UiElementHandle h : pass2_has_ancestors_scratch)
+        pass2_has_marks[h.value] = 0;
+
+    clear_dirty_handles();
 }
 
 void UiRmlRuntime::sync_tree() {
@@ -1652,13 +1893,13 @@ void UiRmlRuntime::sync_tree() {
     // Sparse non-structural fast path: when only attributes, classes, styles, SVG shapes,
     // or listeners changed on existing reachable nodes, skip full-tree reachability,
     // reparent, prune, and connected-list scans.
-    if (sparse && projected_revision != ~std::uint64_t{0} && !has_svg_external_inputs &&
+    if (sparse && projected_revision != ~std::uint64_t{0} &&
         projected_elements.size() == engine.ui_elements.size() &&
         reachable_scratch.size() == engine.ui_elements.size() &&
         projected_root_children == engine.ui_root_children) {
         std::vector<std::uint32_t> dirty_indices;
         bool structural = false;
-        for (std::uint32_t index = 0; index < engine.ui_elements.size(); ++index) {
+        const auto inspect_sparse = [&](std::uint32_t index) -> bool {
             const auto& record = engine.ui_elements[index];
             const auto& projected = projected_elements[index];
             const bool rev_dirty = record.record_revision > projected_record_revision;
@@ -1668,48 +1909,59 @@ void UiRmlRuntime::sync_tree() {
                         has_pointer_listeners(UiElementHandle{index, record.generation}, record)) {
                     dirty_indices.push_back(index);
                 }
-                continue;
+                return true;
             }
             if (record.retired) {
                 if (projected.element || reachable_scratch[index]) {
                     structural = true;
-                    break;
+                    return false;
                 }
-                continue;
+                return true;
             }
             if (!projected.element) {
                 if (record.attached_to_root && record.tag != "style") {
                     structural = true;
-                    break;
+                    return false;
                 }
                 if (ui_svg_shape(record) && reachable_scratch[index]) {
                     if (projected.parent != record.parent ||
                         projected.child_order != record.children) {
                         structural = true;
-                        break;
+                        return false;
                     }
                     dirty_indices.push_back(index);
                 } else if (reachable_scratch[index]) {
                     structural = true;
-                    break;
+                    return false;
                 }
-                continue;
+                return true;
             }
             if (record.tag == "style" || projected.parent != record.parent ||
                 projected.child_order != record.children || projected.inner_rml != record.inner_rml ||
                 projected.markup_content_overridden != record.markup_content_overridden) {
                 structural = true;
-                break;
+                return false;
             }
             if (reachable_scratch[index])
                 dirty_indices.push_back(index);
+            return true;
+        };
+        const bool use_dirty_list = dom_input_unchanged && pending_dirty_indices_valid &&
+                                    pending_dirty_revision == engine.ui_revision;
+        if (use_dirty_list) {
+            for_each_pending_dirty_index(inspect_sparse);
+        } else {
+            for (std::uint32_t index = 0; index < engine.ui_elements.size(); ++index) {
+                if (!inspect_sparse(index))
+                    break;
+            }
         }
         if (!structural) {
             sync_updated_count = 0;
             sync_resolved_count = 0;
             tree_structure_or_selector_changed = false;
             svg_structure_changed = false;
-            dirty_selector_handles.clear();
+            clear_dirty_handles();
             std::vector<std::uint32_t> dirty_svg_roots;
             std::vector<UiElementHandle> dirty_selects;
             bool computed_style_list_dirty = false;
@@ -1744,6 +1996,36 @@ void UiRmlRuntime::sync_tree() {
             for (const UiElementHandle select : dirty_selects) {
                 project_select_selection(*projected_elements[select.value].element, select);
             }
+            if (!svg_elements.empty()) {
+                if (dirty_mark_scratch.size() < engine.ui_elements.size())
+                    dirty_mark_scratch.resize(engine.ui_elements.size(), 0);
+                for (const std::uint32_t idx : dirty_indices)
+                    dirty_mark_scratch[idx] = 1;
+                for (const ProjectedSvgEntry& entry : svg_elements) {
+                    if (entry.index == invalid_handle || entry.index >= projected_elements.size() ||
+                        !projected_elements[entry.index].element || dirty_mark_scratch[entry.index])
+                        continue;
+                    const auto* drawing = projected_elements[entry.index].svg_drawing.get();
+                    bool needs_svg_sync = drawing && drawing->external_inputs;
+                    if (!needs_svg_sync && drawing) {
+                        for (UiElementHandle cur = engine.ui_elements[entry.index].parent;
+                             cur.value != invalid_handle && cur.value < dirty_mark_scratch.size();
+                             cur = engine.ui_elements[cur.value].parent) {
+                            if (dirty_mark_scratch[cur.value]) {
+                                needs_svg_sync = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (needs_svg_sync &&
+                        std::find(dirty_svg_roots.begin(), dirty_svg_roots.end(), entry.index) ==
+                            dirty_svg_roots.end()) {
+                        dirty_svg_roots.push_back(entry.index);
+                    }
+                }
+                for (const std::uint32_t idx : dirty_indices)
+                    dirty_mark_scratch[idx] = 0;
+            }
             for (const std::uint32_t root_index : dirty_svg_roots) {
                 if (std::find(dirty_indices.begin(), dirty_indices.end(), root_index) !=
                     dirty_indices.end())
@@ -1761,6 +2043,7 @@ void UiRmlRuntime::sync_tree() {
                 }
             }
             last_sync_was_full = false;
+            last_sync_pruned = false;
             record_projected_revisions();
             return;
         }
@@ -1808,7 +2091,7 @@ void UiRmlRuntime::sync_tree() {
     tree_structure_or_selector_changed = false;
     svg_structure_changed = false;
     bool pruned_any = false;
-    dirty_selector_handles.clear();
+    clear_dirty_handles();
     for (const auto index : connected_indices) {
         if (reachable[index])
             continue;
@@ -1836,7 +2119,7 @@ void UiRmlRuntime::sync_tree() {
         }
         tree_structure_or_selector_changed = true;
         if (parent.value != invalid_handle && parent.value < engine.ui_elements.size())
-            dirty_selector_handles.push_back(parent);
+            mark_structural_dirty(parent);
         clear_projected_subtree(UiElementHandle{index, record.generation});
     }
     if (pruned_any) {
@@ -1866,6 +2149,7 @@ void UiRmlRuntime::sync_tree() {
     // private declarations inspect the same completed tree as RmlUi.
     run_pass2_private_style_recheck();
     last_sync_was_full = full_style_recheck;
+    last_sync_pruned = pruned_any;
     private_style_rules_dirty = false;
     if (full_style_recheck || svg_structure_changed)
         refresh_svg_elements();
@@ -2220,16 +2504,10 @@ void UiRmlRuntime::refresh_svg_elements() {
     svg_elements.clear();
     svg_elements.reserve(raw_svgs.size());
     percentage_viewport_svg_elements.clear();
-    has_svg_external_inputs = false;
     for (Rml::Element* element : raw_svgs) {
         const auto found = event_targets.find(element);
         const std::uint32_t index = found == event_targets.end() ? invalid_handle : found->second.element;
         svg_elements.push_back({element, index});
-        if (index != invalid_handle && index < projected_elements.size() &&
-            projected_elements[index].svg_drawing &&
-            projected_elements[index].svg_drawing->external_inputs) {
-            has_svg_external_inputs = true;
-        }
         const bool width = element->HasAttribute("data-bbl-viewport-width");
         const bool height = element->HasAttribute("data-bbl-viewport-height");
         if (width || height)

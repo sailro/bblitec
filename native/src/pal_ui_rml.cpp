@@ -773,6 +773,7 @@ void update_ui_rml_runtime(UiRmlRuntime& runtime, std::uint32_t width, std::uint
         runtime.context->Update();
     std::vector<std::uint32_t> hover_changed_indices;
     const bool hover_changed = runtime.sync_hover_states(&hover_changed_indices);
+    runtime.last_hover_changed = hover_changed;
     const bool containers_changed = runtime.sync_container_queries();
     bool hover_private_changed = false;
     if (containers_changed) {
@@ -798,18 +799,23 @@ void update_ui_rml_runtime(UiRmlRuntime& runtime, std::uint32_t width, std::uint
         tree_changed && !media_changed && !viewport_changed && !style_sheet_changed &&
         !root_font_changed && !focus_changed && !containers_changed && !hover_changed &&
         !runtime.last_sync_was_full;
-    const bool localized_empty = localized_tree_sync && runtime.last_sync_dirty_roots.empty();
+    const bool localized_empty = localized_tree_sync && runtime.last_sync_dirty_roots.empty() &&
+                                 runtime.last_sync_dirty_self.empty();
     const bool localized_hover_sync =
         hover_changed && !media_changed && !viewport_changed && !style_sheet_changed &&
         !root_font_changed && !focus_changed && !containers_changed &&
         (!tree_changed || !runtime.last_sync_was_full);
     std::vector<UiElementHandle> localized_roots;
     const std::vector<UiElementHandle>* dirty_handles = nullptr;
+    const std::vector<UiElementHandle>* dirty_self_handles = nullptr;
     if (localized_tree_sync) {
         dirty_handles = &runtime.last_sync_dirty_roots;
+        dirty_self_handles = &runtime.last_sync_dirty_self;
     } else if (localized_hover_sync) {
-        if (tree_changed)
+        if (tree_changed) {
             localized_roots = runtime.last_sync_dirty_roots;
+            dirty_self_handles = &runtime.last_sync_dirty_self;
+        }
         for (const std::uint32_t idx : hover_changed_indices) {
             if (idx >= runtime.engine.ui_elements.size())
                 continue;
@@ -832,6 +838,10 @@ void update_ui_rml_runtime(UiRmlRuntime& runtime, std::uint32_t width, std::uint
         }
         dirty_handles = &localized_roots;
     }
+    const bool targeted_metric = runtime.metric_target.value != invalid_handle;
+    const bool target_is_svg =
+        targeted_metric && runtime.metric_target.value < runtime.engine.ui_elements.size() &&
+        runtime.engine.ui_elements[runtime.metric_target.value].svg_namespace;
     const bool pure_text_localized = text_only && localized_tree_sync;
     const bool skip_subtree_decorations = pure_text_localized || localized_empty;
     bool generated_changed = false;
@@ -839,21 +849,22 @@ void update_ui_rml_runtime(UiRmlRuntime& runtime, std::uint32_t width, std::uint
         (tree_changed || media_changed || viewport_changed || root_font_changed || focus_changed ||
          containers_changed ||
          (hover_changed && runtime.any_generated_rule_uses_interaction_state))) {
-        generated_changed = runtime.sync_generated_content(dirty_handles);
+        generated_changed = runtime.sync_generated_content(dirty_handles, dirty_self_handles);
         if (generated_changed) {
             runtime.context->Update();
             // New boxes receive their computed display in the first update.
             // A second pass creates anonymous flex text items when required.
-            if (runtime.sync_generated_content(dirty_handles))
+            if (runtime.sync_generated_content(dirty_handles, dirty_self_handles))
                 runtime.context->Update();
         }
     }
     const bool ui_dirty = tree_changed || media_changed || viewport_changed || root_font_changed ||
                           focus_changed || hover_changed || containers_changed || generated_changed;
     std::vector<Rml::Element*> dirty_rml_roots;
+    std::vector<Rml::Element*> dirty_rml_self;
     bool post_decorations_changed = false;
     if (ui_dirty && !skip_subtree_decorations) {
-        if (runtime.sync_text_wrappers(dirty_handles))
+        if (runtime.sync_text_wrappers(dirty_handles, dirty_self_handles))
             post_decorations_changed = true;
         // Wrapping can replace the projected element of a text node.
         if (dirty_handles) {
@@ -864,7 +875,16 @@ void update_ui_rml_runtime(UiRmlRuntime& runtime, std::uint32_t width, std::uint
                     dirty_rml_roots.push_back(runtime.projected_elements[h.value].element);
             }
         }
-        if (runtime.sync_control_states(dirty_handles ? &dirty_rml_roots : nullptr))
+        if (dirty_self_handles) {
+            dirty_rml_self.reserve(dirty_self_handles->size());
+            for (const UiElementHandle h : *dirty_self_handles) {
+                if (h.value < runtime.projected_elements.size() &&
+                    runtime.projected_elements[h.value].element)
+                    dirty_rml_self.push_back(runtime.projected_elements[h.value].element);
+            }
+        }
+        if (runtime.sync_control_states(dirty_handles ? &dirty_rml_roots : nullptr,
+                                        dirty_self_handles ? &dirty_rml_self : nullptr))
             post_decorations_changed = true;
     }
     if (runtime.select_top_layer.sync(*runtime.context))
@@ -874,16 +894,28 @@ void update_ui_rml_runtime(UiRmlRuntime& runtime, std::uint32_t width, std::uint
         runtime.invalidate_gradient_text();
     }
     if (ui_dirty && !pure_text_localized) {
-        if (runtime.sync_svg_computed_styles())
-            post_decorations_changed = true;
+        if (targeted_metric && !target_is_svg) {
+            runtime.check_percentage_svg_viewports();
+            runtime.deferred_paint_svg = true;
+        } else {
+            runtime.deferred_paint_svg = false;
+            if (runtime.sync_svg_computed_styles())
+                post_decorations_changed = true;
+        }
         if (runtime.refresh_gradient_text())
+            post_decorations_changed = true;
+    } else if (!targeted_metric && runtime.deferred_paint_svg) {
+        runtime.deferred_paint_svg = false;
+        if (runtime.sync_svg_computed_styles())
             post_decorations_changed = true;
     }
     const bool background_changed =
         dirty_handles && !skip_subtree_decorations
-            ? runtime.background_styles.sync_subtrees(dirty_rml_roots)
+            ? runtime.background_styles.sync_subtrees(
+                  dirty_rml_roots, dirty_self_handles ? &dirty_rml_self : nullptr, targeted_metric)
             : runtime.background_styles.sync(*runtime.document,
-                                             ui_dirty && !skip_subtree_decorations);
+                                             ui_dirty && !skip_subtree_decorations,
+                                             targeted_metric);
     if (post_decorations_changed || background_changed)
         runtime.context->Update();
     const bool canvas_layout_changed = std::exchange(runtime.canvas_layout_changed, false);
@@ -915,15 +947,23 @@ void update_ui_rml_runtime(UiRmlRuntime& runtime, std::uint32_t width, std::uint
         // only re-evaluate outline rules when post-tree focus/generated states changed.
         const auto* outline_dirty =
             (localized_hover_sync && runtime.any_private_rule_uses_has) ? nullptr : dirty_handles;
-        const bool outlines_changed =
-            runtime.sync_outlines(focus_changed || generated_changed, outline_dirty);
+        const auto* outline_self = outline_dirty ? dirty_self_handles : nullptr;
+        const bool outlines_changed = runtime.sync_outlines(focus_changed || generated_changed,
+                                                            outline_dirty, outline_self);
         const bool origins_changed = runtime.sync_transform_origins();
         if (outlines_changed || origins_changed)
             runtime.context->Update();
     }
-    const bool gradient_changed = runtime.update_gradient_text();
-    if (gradient_changed)
-        runtime.context->Update();
+    bool gradient_changed = false;
+    if (targeted_metric) {
+        if (!runtime.gradient_text.empty())
+            runtime.deferred_paint_gradient_update = true;
+    } else if (runtime.deferred_paint_gradient_update || !runtime.gradient_text.empty()) {
+        runtime.deferred_paint_gradient_update = false;
+        gradient_changed = runtime.update_gradient_text();
+        if (gradient_changed)
+            runtime.context->Update();
+    }
     runtime.last_update_mutated = ui_dirty || background_changed ||
                                   !runtime.background_styles.transform_changes().empty() ||
                                   scrolled || has_scroll_events || canvas_layout_changed ||
@@ -936,6 +976,29 @@ void update_ui_rml_runtime(UiRmlRuntime& runtime, std::uint32_t width, std::uint
 #endif
 }
 
+bool UiRmlRuntime::flush_deferred_paint() {
+    bool changed = false;
+    if (deferred_paint_svg) {
+        deferred_paint_svg = false;
+        if (sync_svg_computed_styles())
+            changed = true;
+    }
+    if (background_styles.has_deferred_decorators()) {
+        if (background_styles.flush_deferred_decorators())
+            changed = true;
+    }
+    if (changed)
+        context->Update();
+    if (deferred_paint_gradient_update) {
+        deferred_paint_gradient_update = false;
+        if (update_gradient_text()) {
+            changed = true;
+            context->Update();
+        }
+    }
+    return changed;
+}
+
 const std::vector<std::uint32_t>& ui_rml_connected_indices(const UiRmlRuntime& runtime) {
     return runtime.connected_indices;
 }
@@ -943,6 +1006,22 @@ const std::vector<std::uint32_t>& ui_rml_connected_indices(const UiRmlRuntime& r
 void set_ui_rml_metric_target(UiRmlRuntime& runtime, UiElementHandle target) {
     runtime.metric_target = target;
 }
+
+void set_ui_rml_dirty_indices(UiRmlRuntime& runtime, const std::vector<std::uint32_t>* indices,
+                              std::uint64_t previous_revision) {
+    if (indices && runtime.projected_revision != ~std::uint64_t{0} &&
+        runtime.projected_revision == previous_revision) {
+        runtime.pending_dirty_indices = *indices;
+        runtime.pending_dirty_revision = runtime.engine.ui_revision;
+        runtime.pending_dirty_indices_valid = true;
+    } else {
+        runtime.pending_dirty_indices_valid = false;
+    }
+}
+
+bool ui_rml_last_hover_changed(const UiRmlRuntime& runtime) { return runtime.last_hover_changed; }
+
+bool ui_rml_last_sync_pruned(const UiRmlRuntime& runtime) { return runtime.last_sync_pruned; }
 
 const std::vector<std::uint32_t>& ui_rml_metric_indices(const UiRmlRuntime& runtime) {
     return runtime.metrics_partial ? runtime.tracked_metric_indices : runtime.connected_indices;

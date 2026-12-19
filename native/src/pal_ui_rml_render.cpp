@@ -1541,6 +1541,7 @@ bool UiRenderRecorder::occluded(float min_x, float min_y, float max_x, float max
 
 const UiRenderFrame& record_ui_rml_frame(UiRmlRuntime& runtime, std::uint32_t width,
                                          std::uint32_t height) {
+    runtime.flush_deferred_paint();
     auto& cpu = runtime.render_interface.cpu;
     const double started = cpu.now();
     runtime.render_interface.begin_frame(

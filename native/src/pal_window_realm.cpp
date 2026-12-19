@@ -53,8 +53,12 @@ namespace bbl::pal {
 const std::vector<std::uint32_t>& ui_rml_connected_indices(const UiRmlRuntime& runtime);
 const std::vector<std::uint32_t>& ui_rml_metric_indices(const UiRmlRuntime& runtime);
 void set_ui_rml_metric_target(UiRmlRuntime& runtime, UiElementHandle target);
+void set_ui_rml_dirty_indices(UiRmlRuntime& runtime, const std::vector<std::uint32_t>* indices,
+                              std::uint64_t previous_revision);
 bool ui_rml_last_metrics_changed(const UiRmlRuntime& runtime);
 bool ui_rml_last_mutated(const UiRmlRuntime& runtime);
+bool ui_rml_last_hover_changed(const UiRmlRuntime& runtime);
+bool ui_rml_last_sync_pruned(const UiRmlRuntime& runtime);
 double ui_rml_next_update_delay(const UiRmlRuntime& runtime);
 bool ui_rml_has_visible_animation(const UiRmlRuntime& runtime);
 const UiRenderFrame& cached_ui_rml_frame(const UiRmlRuntime& runtime);
@@ -232,12 +236,37 @@ struct LayoutElements {
     // Most measured boxes have no computed-style subscription. Share the empty
     // style at index zero; published snapshots still own all requested values.
     std::vector<UiComputedStyle> styles;
-    [[nodiscard]] std::size_t size() const { return slots.size(); }
+    bool is_sparse = false;
+    std::size_t element_count = 0;
+    std::vector<std::pair<std::uint32_t, LayoutElement>> sparse_entries;
+    [[nodiscard]] std::size_t size() const { return is_sparse ? element_count : slots.size(); }
+    [[nodiscard]] bool has_entry(std::size_t index) const {
+        if (is_sparse) {
+            for (const auto& [entry_index, value] : sparse_entries) {
+                if (entry_index == index) {
+                    const auto& empty = values.front();
+                    return value.style != 0 || value.rectangle != empty.rectangle ||
+                           value.content_box != empty.content_box;
+                }
+            }
+            return false;
+        }
+        return index < slots.size() && slots[index] != 0;
+    }
     [[nodiscard]] const LayoutElement& operator[](std::size_t index) const {
+        if (is_sparse) {
+            for (const auto& [entry_index, value] : sparse_entries)
+                if (entry_index == index)
+                    return value;
+            return values.front();
+        }
         return values[slots[index]];
     }
     void capture(const std::vector<UiElementRecord>& records,
                  const std::vector<std::uint32_t>* connected = nullptr) {
+        is_sparse = false;
+        element_count = 0;
+        sparse_entries.clear();
         slots.assign(records.size(), 0);
         values.clear();
         values.emplace_back();
@@ -258,6 +287,29 @@ struct LayoutElements {
                 continue;
             slots[index] = static_cast<std::uint32_t>(values.size());
             values.push_back({record.client_rect, record.content_box, style});
+        }
+    }
+    void capture_sparse(const std::vector<UiElementRecord>& records,
+                        const std::vector<std::uint32_t>& indices) {
+        is_sparse = true;
+        element_count = records.size();
+        slots.clear();
+        values.resize(1);
+        values[0] = {};
+        styles.clear();
+        styles.emplace_back();
+        sparse_entries.clear();
+        sparse_entries.reserve(indices.size());
+        for (const std::uint32_t index : indices) {
+            if (index >= records.size())
+                continue;
+            const auto& record = records[index];
+            std::uint32_t style = 0;
+            if (record.computed_style != styles.front()) {
+                style = static_cast<std::uint32_t>(styles.size());
+                styles.push_back(record.computed_style);
+            }
+            sparse_entries.push_back({index, {record.client_rect, record.content_box, style}});
         }
     }
     [[nodiscard]] bool operator==(const LayoutElements&) const = default;
@@ -1544,22 +1596,50 @@ void apply_host_layout(WindowDocument& doc, const std::shared_ptr<const LayoutSn
     if (doc.layout == layout || !layout)
         return;
     const auto previous = std::exchange(doc.layout, layout);
-    for (std::size_t index = 0;
-         index < layout->elements.size() && index < doc.engine.ui_elements.size(); ++index) {
-        if (!layout->elements.slots[index] && previous && index < previous->elements.size() &&
-            !previous->elements.slots[index])
-            continue;
-        const auto& laid = layout->elements[index];
-        auto& record = doc.engine.ui_elements[index];
-        record.client_rect = laid.rectangle;
-        record.content_box = laid.content_box;
-        if (!laid.style && previous && index < previous->elements.size() &&
-            !previous->elements[index].style)
-            continue;
-        record.computed_style = layout->elements.styles[laid.style];
-        for (auto* lengths : {&record.computed_style.padding, &record.computed_style.border_width})
-            for (double& length : *lengths)
-                length /= layout->pixel_ratio;
+    if (layout->elements.is_sparse) {
+        bool target_updated = false;
+        for (const auto& [index, laid] : layout->elements.sparse_entries) {
+            if (index >= doc.engine.ui_elements.size())
+                continue;
+            if (index == layout->metric_target.value)
+                target_updated = true;
+            auto& record = doc.engine.ui_elements[index];
+            record.client_rect = laid.rectangle;
+            record.content_box = laid.content_box;
+            record.computed_style = layout->elements.styles[laid.style];
+            if (laid.style) {
+                for (auto* lengths :
+                     {&record.computed_style.padding, &record.computed_style.border_width})
+                    for (double& length : *lengths)
+                        length /= layout->pixel_ratio;
+            }
+        }
+        if (!target_updated && layout->metric_target.value < doc.engine.ui_elements.size()) {
+            auto& record = doc.engine.ui_elements[layout->metric_target.value];
+            record.client_rect = {};
+            record.content_box = {};
+            record.computed_style = {};
+        }
+    } else {
+        const bool prev_dense = previous && !previous->elements.is_sparse;
+        for (std::size_t index = 0;
+             index < layout->elements.size() && index < doc.engine.ui_elements.size(); ++index) {
+            if (!layout->elements.slots[index] && prev_dense && index < previous->elements.size() &&
+                !previous->elements.slots[index])
+                continue;
+            const auto& laid = layout->elements[index];
+            auto& record = doc.engine.ui_elements[index];
+            record.client_rect = laid.rectangle;
+            record.content_box = laid.content_box;
+            if (!laid.style && prev_dense && index < previous->elements.size() &&
+                !previous->elements[index].style)
+                continue;
+            record.computed_style = layout->elements.styles[laid.style];
+            for (auto* lengths :
+                 {&record.computed_style.padding, &record.computed_style.border_width})
+                for (double& length : *lengths)
+                    length /= layout->pixel_ratio;
+        }
     }
     for (const auto& [index, canvas] : doc.canvases) {
         if (index >= layout->elements.size())
@@ -2276,11 +2356,26 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                 // application realm's latest published or rendered time.
                 if (updated_time)
                     set_ui_rml_time(*ui, updated_time);
-                if (snapshot)
+                if (snapshot) {
+                    const std::uint64_t prev_display_rev = display.ui_revision;
+                    std::vector<std::uint32_t> dirty_indices;
+                    bool has_dirty_indices = false;
+                    if (snapshot->slot_count) {
+                        dirty_indices = snapshot->indices;
+                        has_dirty_indices = true;
+                    } else if (snapshot->text_updates) {
+                        dirty_indices.reserve(snapshot->text_updates->size());
+                        for (const auto& update : *snapshot->text_updates)
+                            dirty_indices.push_back(update.element.value);
+                        has_dirty_indices = true;
+                    }
                     apply_document(display, std::move(*snapshot),
                                    [services](std::unique_ptr<ExternalEvent> event) {
                                        services->post_input(std::move(event));
                                    });
+                    set_ui_rml_dirty_indices(*ui, has_dirty_indices ? &dirty_indices : nullptr,
+                                             prev_display_rev);
+                }
                 const auto density = SDL_GetWindowDisplayScale(window.get());
                 next_layout.pixel_ratio = density > 0 ? density : 1;
                 const auto pixel_density = SDL_GetWindowPixelDensity(window.get());
@@ -2348,20 +2443,60 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                     layout->input != next_layout.input ||
                     layout->elements.size() != display.ui_elements.size();
                 const auto& connected = ui_rml_connected_indices(*ui);
-                if (layout_inputs_changed) {
+                std::shared_ptr<const LayoutSnapshot> published_layout = layout;
+                const bool can_sparse_layout =
+                    next_layout.metric_target.value != invalid_handle && layout &&
+                    !screen_requested && layout->width == next_layout.width &&
+                    layout->height == next_layout.height &&
+                    layout->pixel_ratio == next_layout.pixel_ratio &&
+                    layout->input == next_layout.input;
+                if (can_sparse_layout) {
+                    auto sparse_layout = std::make_shared<LayoutSnapshot>();
+                    sparse_layout->metric_target = next_layout.metric_target;
+                    sparse_layout->width = next_layout.width;
+                    sparse_layout->height = next_layout.height;
+                    sparse_layout->pixel_ratio = next_layout.pixel_ratio;
+                    sparse_layout->screen = layout->screen;
+                    sparse_layout->input = next_layout.input;
+                    sparse_layout->elements.capture_sparse(display.ui_elements,
+                                                           ui_rml_metric_indices(*ui));
+                    bool canvas_rect_changed = false;
+                    for (const auto& [index, laid] : sparse_layout->elements.sparse_entries) {
+                        if (index < display.ui_elements.size() &&
+                            display.ui_elements[index].tag == "canvas" &&
+                            (index >= layout->elements.size() ||
+                             layout->elements[index].rectangle != laid.rectangle)) {
+                            canvas_rect_changed = true;
+                            break;
+                        }
+                    }
+                    if (!canvas_rect_changed) {
+                        published_layout = std::move(sparse_layout);
+                    } else {
+                        next_layout.elements.capture(display.ui_elements,
+                                                     &ui_rml_metric_indices(*ui));
+                        if (!layout || !layout->equals(next_layout))
+                            layout = std::make_shared<LayoutSnapshot>(next_layout);
+                        published_layout = layout;
+                    }
+                } else if (layout_inputs_changed) {
                     next_layout.elements.capture(display.ui_elements, &ui_rml_metric_indices(*ui));
                     if (!layout || !layout->equals(next_layout))
                         layout = std::make_shared<LayoutSnapshot>(next_layout);
+                    published_layout = layout;
                 }
-                next_pointer_states.assign(display.ui_elements.size(), 0);
-                for (const auto index : connected)
-                    next_pointer_states[index] = display.ui_elements[index].pointer_states;
-                if (!pointer_states || *pointer_states != next_pointer_states)
-                    pointer_states =
-                        std::make_shared<const std::vector<std::uint8_t>>(next_pointer_states);
+                if (!pointer_states || pointer_states->size() != display.ui_elements.size() ||
+                    ui_rml_last_hover_changed(*ui) || ui_rml_last_sync_pruned(*ui)) {
+                    next_pointer_states.assign(display.ui_elements.size(), 0);
+                    for (const auto index : connected)
+                        next_pointer_states[index] = display.ui_elements[index].pointer_states;
+                    if (!pointer_states || *pointer_states != next_pointer_states)
+                        pointer_states =
+                            std::make_shared<const std::vector<std::uint8_t>>(next_pointer_states);
+                }
                 {
                     const std::lock_guard lock(services->mutex);
-                    services->layout = layout;
+                    services->layout = published_layout;
                     services->pointer_states = pointer_states;
                     if (hit_point)
                         services->hit_target = hit_target;

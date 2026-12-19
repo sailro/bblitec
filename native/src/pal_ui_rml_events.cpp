@@ -219,7 +219,8 @@ std::vector<DomEventTarget> UiRmlRuntime::event_path(Rml::Element* element) cons
     return path;
 }
 
-bool UiRmlRuntime::sync_control_states(const std::vector<Rml::Element*>* roots) {
+bool UiRmlRuntime::sync_control_states(const std::vector<Rml::Element*>* roots,
+                                       const std::vector<Rml::Element*>* self_elements) {
     bool changed = false;
     const auto visit = [&](const auto& self, Rml::Element& element) -> void {
         changed = sync_ui_scrollbar_element(element, scrollbar_properties) || changed;
@@ -231,10 +232,21 @@ bool UiRmlRuntime::sync_control_states(const std::vector<Rml::Element*>* roots) 
                 self(self, *child);
         }
     };
-    if (roots) {
-        for (Rml::Element* root : *roots)
-            if (root)
-                visit(visit, *root);
+    if (roots || self_elements) {
+        if (roots) {
+            for (Rml::Element* root : *roots)
+                if (root)
+                    visit(visit, *root);
+        }
+        if (self_elements) {
+            for (Rml::Element* element : *self_elements) {
+                if (!element)
+                    continue;
+                changed = sync_ui_scrollbar_element(*element, scrollbar_properties) || changed;
+                changed =
+                    sync_ui_control_scheme_element(*element, control_scheme_properties) || changed;
+            }
+        }
     } else {
         visit(visit, *document);
     }

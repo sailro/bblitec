@@ -370,6 +370,8 @@ struct UiBackgroundElementState {
     UiScopedStyleProperty image, opacity, pointer_events, display;
     Rml::TransformPtr transform;
     float scale = 1;
+    bool decorator_deferred = false;
+    bool was_zero_clipped = false;
 };
 
 /** Bound image backgrounds and zero-area clipping retain CSS layout. */
@@ -379,37 +381,99 @@ public:
         changed_transforms.clear();
         states.clear();
         dynamic_elements.clear();
+        deferred_decorator_elements.clear();
         ids_ready = false;
     }
     const auto& transform_changes() const { return changed_transforms; }
+    bool has_deferred_decorators() const { return !deferred_decorator_elements.empty(); }
 
-    bool sync(Rml::Element& document, bool full_walk = true) {
+    bool flush_deferred_decorators() {
+        if (deferred_decorator_elements.empty())
+            return false;
+        ensure_ids();
+        bool changed = false;
+        auto pending = std::exchange(deferred_decorator_elements, {});
+        for (const auto& obs : pending) {
+            Rml::Element* element = obs.get();
+            if (!element)
+                continue;
+            const auto found = states.find(element);
+            if (found == states.end() || !found->second.decorator_deferred)
+                continue;
+            sync_one(*element, ancestor_clipped(element), changed, false);
+        }
+        return changed;
+    }
+
+    bool sync(Rml::Element& document, bool full_walk = true, bool defer_decorators = false) {
         changed_transforms.clear();
-        if (!full_walk && dynamic_elements.empty())
+        if (!full_walk && dynamic_elements.empty() &&
+            (defer_decorators || deferred_decorator_elements.empty()))
             return false;
         ensure_ids();
         bool changed = false;
         if (full_walk) {
             dynamic_elements.clear();
-            visit_subtree(document, false, true, changed);
+            visit_subtree(document, false, true, changed, defer_decorators);
+            if (!defer_decorators)
+                changed = flush_deferred_decorators() || changed;
             prune();
-        } else
-            sync_dynamic(changed);
+        } else {
+            sync_dynamic(changed, defer_decorators);
+            if (!defer_decorators)
+                changed = flush_deferred_decorators() || changed;
+        }
         return changed;
     }
 
-    bool sync_subtrees(const std::vector<Rml::Element*>& roots) {
+    bool sync_subtrees(const std::vector<Rml::Element*>& roots,
+                       const std::vector<Rml::Element*>* self_elements = nullptr,
+                       bool defer_decorators = false) {
         changed_transforms.clear();
-        if (roots.empty() && dynamic_elements.empty())
+        const bool has_self = self_elements && !self_elements->empty();
+        if (roots.empty() && !has_self && dynamic_elements.empty() &&
+            (defer_decorators || deferred_decorator_elements.empty()))
             return false;
         ensure_ids();
         bool changed = false;
         for (Rml::Element* root : roots) {
             if (!root)
                 continue;
-            visit_subtree(*root, ancestor_clipped(root->GetParentNode()), false, changed);
+            visit_subtree(*root, ancestor_clipped(root->GetParentNode()), false, changed,
+                          defer_decorators);
         }
-        sync_dynamic(changed);
+        if (has_self) {
+            for (Rml::Element* element : *self_elements) {
+                if (!element)
+                    continue;
+                const bool parent_clipped = ancestor_clipped(element->GetParentNode());
+                bool own_clipped = false;
+                if (id_zero_clip != Rml::PropertyId::Invalid) {
+                    if (const Rml::Property* zc = element->GetLocalProperty(id_zero_clip);
+                        zc && zc->Get<float>() != 0)
+                        own_clipped = true;
+                }
+                const auto existing = states.find(element);
+                const bool prev_own_clipped =
+                    existing != states.end() && existing->second.was_zero_clipped;
+                if (own_clipped != prev_own_clipped) {
+                    visit_subtree(*element, parent_clipped, false, changed, defer_decorators);
+                    continue;
+                }
+                const bool dynamic =
+                    sync_one(*element, parent_clipped || own_clipped, changed, defer_decorators);
+                if (dynamic || element->HasActiveAnimations()) {
+                    if (std::none_of(
+                            dynamic_elements.begin(), dynamic_elements.end(),
+                            [&](const auto& entry) { return entry.element.get() == element; }))
+                        dynamic_elements.push_back(
+                            {element->GetObserverPtr(), element->HasActiveAnimations()});
+                }
+            }
+        }
+        sync_dynamic(changed, defer_decorators);
+        if (!defer_decorators)
+            changed = flush_deferred_decorators() || changed;
         prune();
         return changed;
     }
@@ -426,13 +490,17 @@ private:
         return false;
     }
 
-    void visit_subtree(Rml::Element& element, bool clipped, bool rebuild_dynamic, bool& changed) {
-        if (!clipped && id_zero_clip != Rml::PropertyId::Invalid) {
+    void visit_subtree(Rml::Element& element, bool clipped, bool rebuild_dynamic, bool& changed,
+                       bool defer_decorators) {
+        bool own_clipped = false;
+        if (id_zero_clip != Rml::PropertyId::Invalid) {
             if (const Rml::Property* zc = element.GetLocalProperty(id_zero_clip);
                 zc && zc->Get<float>() != 0)
-                clipped = true;
+                own_clipped = true;
         }
-        const bool dynamic = sync_one(element, clipped, changed);
+        if (own_clipped)
+            clipped = true;
+        const bool dynamic = sync_one(element, clipped, changed, defer_decorators, own_clipped);
         // A delayed keyframe can introduce a transform without a base declaration.
         if (dynamic || element.HasActiveAnimations()) {
             if (rebuild_dynamic ||
@@ -442,10 +510,11 @@ private:
                     {element.GetObserverPtr(), element.HasActiveAnimations()});
         }
         for (int index = 0; index < element.GetNumChildren(true); ++index)
-            visit_subtree(*element.GetChild(index), clipped, rebuild_dynamic, changed);
+            visit_subtree(*element.GetChild(index), clipped, rebuild_dynamic, changed,
+                          defer_decorators);
     }
 
-    void sync_dynamic(bool& changed) {
+    void sync_dynamic(bool& changed, bool defer_decorators) {
         for (auto& entry : dynamic_elements) {
             if (!entry.element)
                 continue;
@@ -455,16 +524,18 @@ private:
             const bool was_animating =
                 std::exchange(entry.animating, element.HasActiveAnimations());
             if (was_animating || entry.animating)
-                sync_one(element, ancestor_clipped(&element), changed);
+                sync_one(element, ancestor_clipped(&element), changed, defer_decorators);
         }
     }
 
     void prune() {
         std::erase_if(states, [](const auto& entry) { return !entry.second.element; });
         std::erase_if(dynamic_elements, [](const auto& entry) { return !entry.element; });
+        std::erase_if(deferred_decorator_elements, [](const auto& entry) { return !entry; });
     }
 
-    bool sync_one(Rml::Element& element, bool clipped, bool& changed) {
+    bool sync_one(Rml::Element& element, bool clipped, bool& changed, bool defer_decorators,
+                  std::optional<bool> own_clipped_hint = std::nullopt) {
         const Rml::Property* bg_image_prop =
             id_bg_image != Rml::PropertyId::Invalid ? element.GetProperty(id_bg_image) : nullptr;
         Rml::String image = bg_image_prop ? bg_image_prop->Get<Rml::String>() : Rml::String{};
@@ -495,62 +566,80 @@ private:
             state = {};
             state.element = element.GetObserverPtr();
         }
-        std::optional<Rml::String> decorator;
-        if (has_mask) {
-            const auto tint = element.GetProperty<Rml::Colourb>("background-color");
-            decorator = ui_mask_decorator(mask, tint);
+        if (own_clipped_hint) {
+            state.was_zero_clipped = *own_clipped_hint;
+        } else if (id_zero_clip != Rml::PropertyId::Invalid) {
+            const Rml::Property* zc = element.GetLocalProperty(id_zero_clip);
+            state.was_zero_clipped = zc && zc->Get<float>() != 0;
         }
-        if (!decorator && has_bg_image) {
-            const auto size = id_bg_size != Rml::PropertyId::Invalid
-                                  ? element.GetProperty(id_bg_size)->Get<Rml::String>()
-                                  : Rml::String{"auto"};
-            const auto repeat = id_bg_repeat != Rml::PropertyId::Invalid
-                                    ? element.GetProperty(id_bg_repeat)->Get<Rml::String>()
-                                    : Rml::String{"repeat"};
-            if (size == "0px 0px" || size == "0dp 0dp" || size == "0 0")
-                decorator = "none";
-            else if (ui_background_gradient(image)) {
-                // A plain gradient is sized to the padding box. Its default repeat covers
-                // the border as well; explicitly sized layers already carry their own boxes.
-                const int clip = element.GetProperty(Rml::PropertyId::BackgroundClip)->Get<int>();
-                const auto& style = element.GetComputedValues();
-                const bool under_border =
-                    clip == 0 && repeat == "repeat" &&
-                    (style.border_top_width() > 0 || style.border_right_width() > 0 ||
-                     style.border_bottom_width() > 0 || style.border_left_width() > 0);
-                Rml::String tiled;
-                const bool plain =
-                    ui_background_gradient_layers(image, under_border ? &tiled : nullptr);
-                if (plain && clip == 2)
-                    throw std::runtime_error("A content-box clip of padding-box gradient "
-                                             "layers is not represented.");
-                decorator = plain && under_border ? std::move(tiled) : std::move(image);
-            } else {
-                if (repeat == "repeat" && size != "auto")
-                    throw std::runtime_error("Repeating sized UI backgrounds are not represented.");
-                const auto position = ui_background_position(element);
-                // The style engine keeps the image path unquoted.
-                Rml::String source = "\"";
-                if (ui_transform_layer(element))
-                    source += ui_layer_prefix;
-                if (ui_nearest_image_sampling(element))
-                    source += ui_nearest_prefix;
-                source += image + '"';
-                // An explicit size is a layer with its own box the image fills,
-                // placed at the position's offsets (RmlUi patch 0025).
-                if (size != "auto" && size != "contain" && size != "cover")
-                    decorator =
-                        "image(" + source + " fill) padding-box / " + size + " / " + position;
-                else
-                    decorator = "image(" + source + " " +
-                                (repeat == "repeat" ? "repeat"
-                                 : size == "auto"   ? "scale-none"
-                                                    : size) +
-                                " " + position + ") padding-box";
+        if (defer_decorators) {
+            if (has_mask || has_bg_image || state.image.applied) {
+                if (!state.decorator_deferred) {
+                    state.decorator_deferred = true;
+                    deferred_decorator_elements.push_back(state.element);
+                }
             }
+        } else {
+            state.decorator_deferred = false;
+            std::optional<Rml::String> decorator;
+            if (has_mask) {
+                const auto tint = element.GetProperty<Rml::Colourb>("background-color");
+                decorator = ui_mask_decorator(mask, tint);
+            }
+            if (!decorator && has_bg_image) {
+                const auto size = id_bg_size != Rml::PropertyId::Invalid
+                                      ? element.GetProperty(id_bg_size)->Get<Rml::String>()
+                                      : Rml::String{"auto"};
+                const auto repeat = id_bg_repeat != Rml::PropertyId::Invalid
+                                        ? element.GetProperty(id_bg_repeat)->Get<Rml::String>()
+                                        : Rml::String{"repeat"};
+                if (size == "0px 0px" || size == "0dp 0dp" || size == "0 0")
+                    decorator = "none";
+                else if (ui_background_gradient(image)) {
+                    // A plain gradient is sized to the padding box. Its default repeat covers
+                    // the border as well; explicitly sized layers already carry their own boxes.
+                    const int clip =
+                        element.GetProperty(Rml::PropertyId::BackgroundClip)->Get<int>();
+                    const auto& style = element.GetComputedValues();
+                    const bool under_border =
+                        clip == 0 && repeat == "repeat" &&
+                        (style.border_top_width() > 0 || style.border_right_width() > 0 ||
+                         style.border_bottom_width() > 0 || style.border_left_width() > 0);
+                    Rml::String tiled;
+                    const bool plain =
+                        ui_background_gradient_layers(image, under_border ? &tiled : nullptr);
+                    if (plain && clip == 2)
+                        throw std::runtime_error("A content-box clip of padding-box gradient "
+                                                 "layers is not represented.");
+                    decorator = plain && under_border ? std::move(tiled) : std::move(image);
+                } else {
+                    if (repeat == "repeat" && size != "auto")
+                        throw std::runtime_error(
+                            "Repeating sized UI backgrounds are not represented.");
+                    const auto position = ui_background_position(element);
+                    // The style engine keeps the image path unquoted.
+                    Rml::String source = "\"";
+                    if (ui_transform_layer(element))
+                        source += ui_layer_prefix;
+                    if (ui_nearest_image_sampling(element))
+                        source += ui_nearest_prefix;
+                    source += image + '"';
+                    // An explicit size is a layer with its own box the image fills,
+                    // placed at the position's offsets (RmlUi patch 0025).
+                    if (size != "auto" && size != "contain" && size != "cover")
+                        decorator =
+                            "image(" + source + " fill) padding-box / " + size + " / " + position;
+                    else
+                        decorator = "image(" + source + " " +
+                                    (repeat == "repeat" ? "repeat"
+                                     : size == "auto"   ? "scale-none"
+                                                        : size) +
+                                    " " + position + ") padding-box";
+                }
+            }
+            changed = state.image.set_string(element, "decorator", decorator) || changed;
+            element.SetDecoratorReplacesBackgroundColor(has_mask);
         }
-        changed = state.image.set_string(element, "decorator", decorator) || changed;
-        element.SetDecoratorReplacesBackgroundColor(has_mask);
         changed =
             state.opacity.set_string(element, "opacity",
                                      clipped ? std::optional<Rml::String>{"0"} : std::nullopt) ||
@@ -603,6 +692,7 @@ private:
         bool animating;
     };
     std::vector<DynamicElement> dynamic_elements;
+    std::vector<Rml::ObserverPtr<Rml::Element>> deferred_decorator_elements;
     std::vector<Rml::ObserverPtr<Rml::Element>> changed_transforms;
 };
 
