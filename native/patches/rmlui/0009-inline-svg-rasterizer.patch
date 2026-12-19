@@ -1,3 +1,5 @@
+Pass an inline SVG element’s scale-relative paint origin, fractional viewport, CSS pixel density and optional rasterizer to its deferred texture callback.
+
 diff --git a/Include/RmlUi/SVG/ElementSVG.h b/Include/RmlUi/SVG/ElementSVG.h
 index 923a6b0..071a4f4 100644
 --- a/Include/RmlUi/SVG/ElementSVG.h

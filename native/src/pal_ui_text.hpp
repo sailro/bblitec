@@ -14,6 +14,7 @@ namespace bbl::pal {
 class UiEmojiRun final : public Rml::Element {
 public:
     explicit UiEmojiRun(const Rml::String& tag) : Rml::Element(tag) {
+        UseDemandUpdates();
         SetPseudoElement(PseudoElement::Internal);
     }
 };

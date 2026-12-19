@@ -42,7 +42,7 @@ index 4a23085..18e366d 100644
  	// The decoration geometry we've generated for this string.
  	UniquePtr<Geometry> decoration;
 diff --git a/Include/RmlUi/Core/FontEffectInstancer.h b/Include/RmlUi/Core/FontEffectInstancer.h
-index 83068c8c4..ea643bf0f 100644
+index 83068c8..ea643bf 100644
 --- a/Include/RmlUi/Core/FontEffectInstancer.h
 +++ b/Include/RmlUi/Core/FontEffectInstancer.h
 @@ -1,5 +1,6 @@
@@ -99,7 +99,7 @@ index ac15f59..158a448 100644
  	/// Called by RmlUi to determine if the text geometry is required to be re-generated. Whenever the returned version
 diff --git a/Include/RmlUi/Core/FontFaceCache.h b/Include/RmlUi/Core/FontFaceCache.h
 new file mode 100644
-index 0000000..a51a3e3
+index 0000000..4de0818
 --- /dev/null
 +++ b/Include/RmlUi/Core/FontFaceCache.h
 @@ -0,0 +1,74 @@
@@ -115,7 +115,7 @@ index 0000000..a51a3e3
 +// Retain a bounded hot set. Live handles own their faces independently of the
 +// cache, including inherited styles and detached elements. Weak entries preserve
 +// identity for those faces without retaining obsolete animation/resize sizes.
-+template <typename Key, typename Value, size_t Capacity = 32>
++template <typename Key, typename Value, size_t Capacity = 128>
 +class FontFaceCache {
 +public:
 +	FontFaceCache() = default;
@@ -739,7 +739,7 @@ index fe1dd2e..2f44ddf 100644
  			{
  				if (character >= 'a' && character <= 'z')
 diff --git a/Source/Core/FontEffectGlow.cpp b/Source/Core/FontEffectGlow.cpp
-index 18deb806f..9eb808c1b 100644
+index 18deb80..9eb808c 100644
 --- a/Source/Core/FontEffectGlow.cpp
 +++ b/Source/Core/FontEffectGlow.cpp
 @@ -1,9 +1,13 @@
@@ -837,7 +837,7 @@ index 18deb806f..9eb808c1b 100644
  	auto font_effect = MakeShared<FontEffectGlow>();
  	if (font_effect->Initialise(width_outline, width_blur, offset))
 diff --git a/Source/Core/FontEffectGlow.h b/Source/Core/FontEffectGlow.h
-index f16f2d969..b436c8bdb 100644
+index f16f2d9..b436c8b 100644
 --- a/Source/Core/FontEffectGlow.h
 +++ b/Source/Core/FontEffectGlow.h
 @@ -18,7 +18,7 @@ public:
@@ -1300,7 +1300,7 @@ index cf05181..9eaaa7c 100644
  
  } // namespace Rml
 diff --git a/Source/Core/FontEngineDefault/FontFamily.cpp b/Source/Core/FontEngineDefault/FontFamily.cpp
-index 53134ef..ea9a4f8 100644
+index 53134ef..450e7d8 100644
 --- a/Source/Core/FontEngineDefault/FontFamily.cpp
 +++ b/Source/Core/FontEngineDefault/FontFamily.cpp
 @@ -16,7 +16,7 @@ FontFamily::~FontFamily()
@@ -1312,6 +1312,15 @@ index 53134ef..ea9a4f8 100644
  {
  	int best_dist = INT_MAX;
  	FontFace* matching_face = nullptr;
+@@ -45,7 +45,7 @@ FontFaceHandleDefault* FontFamily::GetFaceHandle(Style::FontStyle style, Style::
+ 	if (!matching_face)
+ 		return nullptr;
+ 
+-	return matching_face->GetHandle(size, true);
++	return matching_face->GetHandle(size, false);
+ }
+ 
+ auto FontFamily::AddFace(FontFaceHandleFreetype ft_face, Style::FontStyle style, Style::FontWeight weight, UniquePtr<byte[]> face_memory)
 diff --git a/Source/Core/FontEngineDefault/FontFamily.h b/Source/Core/FontEngineDefault/FontFamily.h
 index b251029..7b14283 100644
 --- a/Source/Core/FontEngineDefault/FontFamily.h
@@ -1641,7 +1650,7 @@ index f66c488..d85e439 100644
  	const TextShapingContext& /*text_shaping_context*/, TexturedMeshList& /*mesh_list*/)
  {
 diff --git a/Source/Core/PropertyParserFontEffect.cpp b/Source/Core/PropertyParserFontEffect.cpp
-index f2f12c281..22853eaf6 100644
+index f2f12c2..22853ea 100644
 --- a/Source/Core/PropertyParserFontEffect.cpp
 +++ b/Source/Core/PropertyParserFontEffect.cpp
 @@ -2,7 +2,9 @@
@@ -1736,7 +1745,7 @@ index f2f12c281..22853eaf6 100644
  			{
  				Log::Message(Log::LT_WARNING, "Font-effect '%s' could not be instanced.", font_effect_string.c_str());
 diff --git a/Source/Core/PropertyParserFontEffect.h b/Source/Core/PropertyParserFontEffect.h
-index 6afda388b..586febe5a 100644
+index 6afda38..586febe 100644
 --- a/Source/Core/PropertyParserFontEffect.h
 +++ b/Source/Core/PropertyParserFontEffect.h
 @@ -15,6 +15,7 @@ public:

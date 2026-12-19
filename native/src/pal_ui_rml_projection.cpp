@@ -274,10 +274,11 @@ bool UiRmlRuntime::sync_generated_content(const std::vector<UiElementHandle>* di
                 created = changed = true;
             }
             const auto display = box->GetComputedValues().display();
-            const bool wrapped = display == Rml::Style::Display::Flex ||
-                                 display == Rml::Style::Display::InlineFlex ||
-                                 display == Rml::Style::Display::Grid ||
-                                 display == Rml::Style::Display::InlineGrid;
+            const bool wrapped = !text.empty() &&
+                                 (display == Rml::Style::Display::Flex ||
+                                  display == Rml::Style::Display::InlineFlex ||
+                                  display == Rml::Style::Display::Grid ||
+                                  display == Rml::Style::Display::InlineGrid);
             if (created || box->GetAttribute<Rml::String>("bbl-text", "") != text ||
                 box->GetAttribute<bool>("bbl-wrapped", false) != wrapped) {
                 while (box->GetNumChildren())
@@ -742,7 +743,8 @@ bool UiRmlRuntime::gradient_style_property_changed(const ProjectedUiElement& pro
     return changed("bbl-text-gradient") || changed("bbl-text-gradient-scale");
 }
 
-void UiRmlRuntime::replay_style_properties(const ProjectedUiElement& projected,
+void UiRmlRuntime::replay_style_properties(std::uint32_t element_index,
+                                           const ProjectedUiElement& projected,
                                            const UiElementRecord& record, Rml::Element& raw,
                                            bool resolved_style_changed) const {
     auto first = record.style_property_order.begin();
@@ -760,7 +762,7 @@ void UiRmlRuntime::replay_style_properties(const ProjectedUiElement& projected,
     }
     for (; first != last; ++first) {
         const auto& name = *first;
-        set_projected_property(raw, name, record.style_properties.at(name));
+        set_projected_property(element_index, raw, name, record.style_properties.at(name));
     }
 }
 
@@ -858,7 +860,8 @@ bool UiRmlRuntime::sync_private_style(UiElementHandle handle, bool properties_ch
     if (need_replay_props) {
         if (record.style_properties.contains("--bbl-absolute-inline"))
             inline_has_absolute_inline = true;
-        replay_style_properties(projected, record, raw, resolved_changed || initial_replay);
+        replay_style_properties(handle.value, projected, record, raw,
+                                resolved_changed || initial_replay);
     }
     return true;
 }
@@ -1740,7 +1743,7 @@ bool UiRmlRuntime::sync_inline_updates() {
                 }
                 if (record.style_properties.contains("--bbl-absolute-inline"))
                     inline_has_absolute_inline = true;
-                replay_style_properties(projected, record, raw, false);
+                replay_style_properties(handle.value, projected, record, raw, false);
                 record_animation_property_change(handle, projected, record);
                 projected.style_properties = record.style_properties;
                 projected.style_property_order = record.style_property_order;

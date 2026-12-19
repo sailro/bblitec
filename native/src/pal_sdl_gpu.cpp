@@ -879,7 +879,8 @@ class SdlSceneRun {
         SdlGpuCommand command{nullptr};
         SDL_GPUTexture* swapchain = nullptr;
         Uint32 width = 0, height = 0;
-        double start = 0, delta_ms = 0, updated = 0, uploaded = 0, acquired = 0;
+        double start = 0, delta_ms = 0, updated = 0, uploaded = 0, acquired = 0, encoded = 0,
+               submitted = 0;
         // `capture_frame` renders the frame readable, which every frame does
         // while a screenshot waits; `capture_save` saves it.
         bool capture_ready = false, capture_frame = false, capture_save = false,
@@ -5161,6 +5162,7 @@ public:
             if (const auto frame_timer = gpu_frame_timer_end(engine))
                 encode_sdl_gpu_timestamp(command, *frame_timer);
             present_readable_surface();
+            current_frame().encoded = data_.cpu_profile ? monotonic_milliseconds() : 0.0;
             if (current_frame().capture_save && !capture_texture) {
                 throw std::runtime_error("Frame graph did not present a capture source.");
             }
@@ -5204,6 +5206,7 @@ public:
             if (const auto frame_timer = gpu_frame_timer_end(engine))
                 encode_sdl_gpu_timestamp(command, *frame_timer);
             present_readable_surface();
+            current_frame().encoded = data_.cpu_profile ? monotonic_milliseconds() : 0.0;
             if (current_frame().capture_save) {
                 save_texture_png(state.device, command, visible_color, swapchain_format, width,
                                  height, screenshot_path);
@@ -5217,6 +5220,7 @@ public:
         finish_sdl_screenshot(state.device, screenshot);
 #endif
         finish_scene_frame_submit(engine, current_frame());
+        current_frame().submitted = data_.cpu_profile ? monotonic_milliseconds() : 0.0;
         if (capture_ids) {
             save_geometry_id_buffer_png(state, width, height, matrix, render_plan.scene_items(),
                                         scene, engine, id_buffer_path, false);
@@ -5266,6 +5270,8 @@ public:
         [[maybe_unused]] const auto& updated = current_frame().updated;
         [[maybe_unused]] const auto& uploaded = current_frame().uploaded;
         [[maybe_unused]] const auto& acquired = current_frame().acquired;
+        [[maybe_unused]] const auto& encoded = current_frame().encoded;
+        [[maybe_unused]] const auto& submitted = current_frame().submitted;
         finish_frame(engine);
         ++frame;
         const double end = monotonic_milliseconds();
@@ -5277,7 +5283,9 @@ public:
                 [](const upstream::RenderDrawLists& lists) -> const auto& { return lists; });
             const auto& c = state.pass_uniforms.counters;
             std::ostringstream enc_stats;
-            enc_stats << "exec_draws=" << c.draws << " pipes=" << c.pipelines
+            enc_stats << std::fixed << std::setprecision(3) << "enc_ms=" << (encoded - uploaded)
+                      << " sub_ms=" << (submitted - encoded) << " fin_ms=" << (end - submitted)
+                      << " exec_draws=" << c.draws << " pipes=" << c.pipelines
                       << " upush=" << c.uniform_pushes << "/" << c.uniform_skips
                       << " samp=" << c.sampler_binds << "/" << c.sampler_skips
                       << " stor=" << c.storage_binds << "/" << c.storage_skips

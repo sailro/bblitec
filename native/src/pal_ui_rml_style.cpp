@@ -1208,7 +1208,8 @@ void UiRmlRuntime::require_parsed_motion(std::string_view style) const {
     });
 }
 
-void UiRmlRuntime::set_projected_property(Rml::Element& element, const std::string& name,
+void UiRmlRuntime::set_projected_property(std::uint32_t element_index, Rml::Element& element,
+                                          const std::string& name,
                                           const std::string& stored) const {
     // A declaration set with the important priority keeps its mark in the record.
     const auto [declared, important] = split_css_important(stored);
@@ -1243,7 +1244,14 @@ void UiRmlRuntime::set_projected_property(Rml::Element& element, const std::stri
              value.find("max(") != std::string::npos || value.find("clamp(") != std::string::npos);
         if (percentage_math) {
             const std::string projected_origin = project_css(value, "--bbl-transform-origin");
-            has_custom_transform_origin = true;
+            if (element_index != invalid_handle) {
+                if (element_index >= in_custom_transform_origin.size())
+                    in_custom_transform_origin.resize(element_index + 1, 0);
+                if (!in_custom_transform_origin[element_index]) {
+                    in_custom_transform_origin[element_index] = 1;
+                    custom_transform_origin_indices.push_back(element_index);
+                }
+            }
             if (important)
                 set_important_inline_property(element, "--bbl-transform-origin", projected_origin);
             else
@@ -1292,9 +1300,10 @@ bool UiRmlRuntime::sync_root_font_math() {
                 continue;
             const auto& record = engine.ui_elements[index];
             for (const auto& name : record.style_property_order)
-                set_projected_property(*element, name, record.style_properties.at(name));
+                set_projected_property(static_cast<std::uint32_t>(index), *element, name,
+                                       record.style_properties.at(name));
         }
-        context->Update();
+        context->Update(metric_target.value == invalid_handle);
         changed = true;
     }
     throw std::runtime_error("Root font size and CSS length math did not converge.");
@@ -2413,7 +2422,7 @@ bool UiRmlRuntime::restore_stopped_animation_declarations() {
             const Rml::PropertyId id = Rml::StyleSheetSpecification::GetPropertyId(name);
             if (id == Rml::PropertyId::Invalid || local.find(id) != local.end())
                 continue;
-            set_projected_property(*raw, name, record.style_properties.at(name));
+            set_projected_property(handle.value, *raw, name, record.style_properties.at(name));
             restored = true;
         }
     }
@@ -2572,12 +2581,16 @@ bool UiRmlRuntime::sync_outlines(bool styles_changed,
                 self(self, child.value);
         };
         if (dirty_roots) {
-            for (const UiElementHandle root : *dirty_roots)
-                visit_subtree(visit_subtree, root.value);
+            for (const UiElementHandle root : *dirty_roots) {
+                if (is_live(root))
+                    visit_subtree(visit_subtree, root.value);
+            }
         }
         if (dirty_self) {
-            for (const UiElementHandle handle : *dirty_self)
-                visit_one(handle.value);
+            for (const UiElementHandle handle : *dirty_self) {
+                if (is_live(handle))
+                    visit_one(handle.value);
+            }
         }
         if (engine.ui_focused_element.value != invalid_handle)
             visit_one(engine.ui_focused_element.value);
@@ -2605,11 +2618,9 @@ bool UiRmlRuntime::sync_transform_origin_element(std::uint32_t index, bool& any_
         return false;
     const Rml::Property* prop = element->GetLocalProperty("--bbl-transform-origin");
     if (!prop) {
-        if (!projected.resolved_transform_origin.empty()) {
-            projected.resolved_transform_origin.clear();
-            element->RemoveProperty("transform-origin");
-            return true;
-        }
+        // set_projected_property already clears or overwrites the transform-origin
+        // shorthand whenever --bbl-transform-origin is removed.
+        projected.resolved_transform_origin.clear();
         return false;
     }
     any_remaining = true;
@@ -2647,19 +2658,38 @@ bool UiRmlRuntime::sync_transform_origin_element(std::uint32_t index, bool& any_
 }
 
 bool UiRmlRuntime::sync_transform_origins() {
-    if (!has_custom_transform_origin)
+    if (custom_transform_origin_indices.empty())
         return false;
-    ensure_connected_indices_clean();
     bool changed = false;
-    bool any_remaining = false;
-    for (const auto index : connected_indices)
-        changed = sync_transform_origin_element(index, any_remaining) || changed;
-    has_custom_transform_origin = any_remaining;
+    std::size_t write = 0;
+    for (std::size_t read = 0; read < custom_transform_origin_indices.size(); ++read) {
+        const std::uint32_t index = custom_transform_origin_indices[read];
+        bool keep = false;
+        if (index < engine.ui_elements.size() &&
+            is_live(UiElementHandle{index, engine.ui_elements[index].generation}) &&
+            index < projected_elements.size()) {
+            auto& projected = projected_elements[index];
+            if (auto* element = projected.element) {
+                if (!element->GetOwnerDocument()) {
+                    keep = element->GetLocalProperty("--bbl-transform-origin") != nullptr ||
+                           !projected.resolved_transform_origin.empty();
+                } else {
+                    changed = sync_transform_origin_element(index, keep) || changed;
+                }
+            }
+        }
+        if (keep) {
+            custom_transform_origin_indices[write++] = index;
+        } else if (index < in_custom_transform_origin.size()) {
+            in_custom_transform_origin[index] = 0;
+        }
+    }
+    custom_transform_origin_indices.resize(write);
     return changed;
 }
 
 bool UiRmlRuntime::sync_transform_origins_for_ancestors(UiElementHandle target) {
-    if (!has_custom_transform_origin || target.value >= engine.ui_elements.size())
+    if (custom_transform_origin_indices.empty() || target.value >= engine.ui_elements.size())
         return false;
     bool changed = false;
     bool unused_remaining = false;
@@ -2668,7 +2698,10 @@ bool UiRmlRuntime::sync_transform_origins_for_ancestors(UiElementHandle target) 
          depth < engine.ui_elements.size() && cur.value != invalid_handle &&
          cur.value < engine.ui_elements.size();
          ++depth) {
-        changed = sync_transform_origin_element(cur.value, unused_remaining) || changed;
+        if (cur.value < in_custom_transform_origin.size() &&
+            in_custom_transform_origin[cur.value]) {
+            changed = sync_transform_origin_element(cur.value, unused_remaining) || changed;
+        }
         cur = engine.ui_elements[cur.value].parent;
     }
     return changed;

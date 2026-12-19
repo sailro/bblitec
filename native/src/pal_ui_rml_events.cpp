@@ -514,6 +514,14 @@ void UiRmlRuntime::dispatch_scrolled_elements() {
 
 bool UiRmlRuntime::sync_focus() {
     auto focused = ui_active_element(engine);
+    const std::uint64_t incoming_focus_revision = engine.ui_focus_revision;
+    if (focused.value != invalid_handle && focused == suppressed_hidden_focus &&
+        incoming_focus_revision == suppressed_hidden_focus_revision) {
+        engine.ui_focused_element = {};
+        if (projected_focused.value == invalid_handle)
+            return false;
+        focused = {};
+    }
     // HTML focus fixup rule: a focused element whose computed visibility becomes hidden or
     // whose subtree becomes display:none stops holding focus without firing blur/focusout.
     if (focused.value < projected_elements.size()) {
@@ -521,6 +529,8 @@ bool UiRmlRuntime::sync_focus() {
         const auto holder = svg_root.value_or(focused);
         auto* element = handle_at(projected_elements, holder).element;
         if (!element || !element->IsVisible(true)) {
+            suppressed_hidden_focus = focused;
+            suppressed_hidden_focus_revision = incoming_focus_revision;
             engine.ui_focused_element = {};
             ++engine.ui_focus_revision;
             focused = {};

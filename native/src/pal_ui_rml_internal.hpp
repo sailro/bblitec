@@ -1403,7 +1403,9 @@ private:
  */
 class UiSvgRootElement final : public Rml::ElementSVG {
 public:
-    using Rml::ElementSVG::ElementSVG;
+    explicit UiSvgRootElement(const Rml::String& tag) : Rml::ElementSVG(tag) {
+        UseDemandUpdates();
+    }
     Rasterizer GetRasterizer(Rml::Vector2f viewport) const override;
     void OnRender() override;
     UiSvgRasterPhase raster_phase;
@@ -1504,8 +1506,8 @@ struct UiRmlRuntime {
      */
     void require_parsed_motion(std::string_view style) const;
 
-    void set_projected_property(Rml::Element& element, const std::string& name,
-                                const std::string& stored) const;
+    void set_projected_property(std::uint32_t element_index, Rml::Element& element,
+                                const std::string& name, const std::string& stored) const;
 
     bool sync_root_font_math();
 
@@ -2041,6 +2043,8 @@ struct UiRmlRuntime {
     Rml::PropertyId gradient_scale_property_id = Rml::PropertyId::Invalid;
     std::uint64_t projected_focus_revision = ~std::uint64_t{0};
     UiElementHandle projected_focused{};
+    UiElementHandle suppressed_hidden_focus{};
+    std::uint64_t suppressed_hidden_focus_revision = ~std::uint64_t{0};
     std::uint64_t projected_text_selection_revision = 0;
     std::vector<std::pair<DomEventTarget, std::string>> ended_transitions;
     std::unique_ptr<UiTransitionListener> transition_listener;
@@ -2104,8 +2108,9 @@ struct UiRmlRuntime {
                                 bool selected_changed) const;
     static bool gradient_style_property_changed(const ProjectedUiElement& projected,
                                                 const UiElementRecord& record);
-    void replay_style_properties(const ProjectedUiElement& projected, const UiElementRecord& record,
-                                 Rml::Element& raw, bool resolved_style_changed) const;
+    void replay_style_properties(std::uint32_t element_index, const ProjectedUiElement& projected,
+                                 const UiElementRecord& record, Rml::Element& raw,
+                                 bool resolved_style_changed) const;
     void record_animation_property_change(UiElementHandle handle,
                                           const ProjectedUiElement& projected,
                                           const UiElementRecord& record);
@@ -2115,7 +2120,8 @@ struct UiRmlRuntime {
 
     mutable std::vector<std::size_t> rule_candidates_scratch;
     mutable std::vector<std::size_t> element_candidates_scratch;
-    mutable bool has_custom_transform_origin = false;
+    mutable std::vector<std::uint32_t> custom_transform_origin_indices;
+    mutable std::vector<std::uint8_t> in_custom_transform_origin;
     std::unordered_set<std::string> selector_attribute_names;
     std::vector<ParameterizedKeyframeSpec> parameterized_keyframes;
     bool parameterized_keyframes_dirty = false;
@@ -2240,12 +2246,80 @@ struct UiRmlRuntime {
     bool last_sync_was_full = true;
     bool last_sync_pruned = false;
     bool last_hover_changed = false;
+    struct DeferredPaintDirtySet {
+        bool active = false;
+        bool full = false;
+        std::vector<UiElementHandle> roots;
+        std::vector<UiElementHandle> self;
+
+        void promote_full() noexcept {
+            full = true;
+            roots.clear();
+            self.clear();
+        }
+
+        static void append_unique(std::vector<UiElementHandle>& dst,
+                                  const std::vector<UiElementHandle>& src) {
+            for (const UiElementHandle h : src) {
+                if (std::find(dst.begin(), dst.end(), h) == dst.end())
+                    dst.push_back(h);
+            }
+        }
+
+        void mark(const std::vector<UiElementHandle>* dirty_roots,
+                  const std::vector<UiElementHandle>* dirty_self) {
+            active = true;
+            if (full)
+                return;
+            if (!dirty_roots && !dirty_self) {
+                promote_full();
+                return;
+            }
+            if (dirty_roots)
+                append_unique(roots, *dirty_roots);
+            if (dirty_self)
+                append_unique(self, *dirty_self);
+            if (roots.size() + self.size() > 256)
+                promote_full();
+        }
+
+        void clear() noexcept {
+            active = false;
+            full = false;
+            roots.clear();
+            self.clear();
+        }
+    };
+
+    bool is_live(UiElementHandle h) const noexcept {
+        return h.value < engine.ui_elements.size() && !engine.ui_elements[h.value].retired &&
+               engine.ui_elements[h.value].generation == h.generation;
+    }
+
+    void resolve_rml_elements(const std::vector<UiElementHandle>* handles,
+                              std::vector<Rml::Element*>& out) const {
+        out.clear();
+        if (!handles)
+            return;
+        out.reserve(handles->size());
+        for (const UiElementHandle h : *handles) {
+            if (is_live(h) && h.value < projected_elements.size()) {
+                if (Rml::Element* el = projected_elements[h.value].element)
+                    out.push_back(el);
+            }
+        }
+    }
+
+    bool flush_deferred_control_scheme();
+    bool flush_deferred_backgrounds();
+    bool flush_deferred_outlines(bool styles_changed);
+
     bool deferred_paint_svg = false;
     bool deferred_paint_gradient_refresh = false;
     bool deferred_paint_gradient_update = false;
-    bool deferred_paint_backgrounds = false;
-    bool deferred_paint_control_scheme = false;
-    bool deferred_paint_outlines = false;
+    DeferredPaintDirtySet deferred_paint_backgrounds;
+    DeferredPaintDirtySet deferred_paint_control_scheme;
+    DeferredPaintDirtySet deferred_paint_outlines;
     bool deferred_paint_outlines_styles_changed = false;
     bool deferred_paint_transform_origins = false;
     bool connected_indices_dirty = false;

@@ -758,26 +758,58 @@ void update_ui_rml_runtime(UiRmlRuntime& runtime, std::uint32_t width, std::uint
                 continue;
             const auto& record = runtime.engine.ui_elements[index];
             for (const auto& name : record.style_property_order)
-                runtime.set_projected_property(*element, name, record.style_properties.at(name));
+                runtime.set_projected_property(static_cast<std::uint32_t>(index), *element, name,
+                                               record.style_properties.at(name));
         }
     }
     cpu.split(cpu.sample.projection, checkpoint);
     runtime.listen_transitions();
     runtime.listen_scrolls();
     const bool targeted_metric = runtime.metric_target.value != invalid_handle;
-    runtime.context->Update(!targeted_metric);
-    if (runtime.restore_stopped_animation_declarations())
-        runtime.context->Update(false);
+    const bool text_selection_pending =
+        runtime.projected_text_selection_revision != runtime.engine.ui_text_selection_revision;
+    const auto active_focus = ui_active_element(runtime.engine);
+    const bool suppressed_focus =
+        active_focus.value != invalid_handle && active_focus == runtime.suppressed_hidden_focus &&
+        runtime.engine.ui_focus_revision == runtime.suppressed_hidden_focus_revision &&
+        runtime.projected_focused.value == invalid_handle;
+    const bool focus_pending =
+        !suppressed_focus && (runtime.projected_focus_revision != runtime.engine.ui_focus_revision ||
+                              runtime.projected_focused != active_focus);
+    const bool defer_targeted_layout = targeted_metric && !text_selection_pending && !focus_pending;
+    if (defer_targeted_layout) {
+        runtime.context->UpdateStyles(false);
+        if (runtime.restore_stopped_animation_declarations())
+            runtime.context->UpdateStyles(false);
+    } else {
+        runtime.context->Update(!targeted_metric);
+        if (runtime.restore_stopped_animation_declarations())
+            runtime.context->Update(false);
+    }
     bool root_font_changed = runtime.sync_root_font_math();
     cpu.split(cpu.sample.context, checkpoint);
-    if (runtime.sync_text_form_metrics())
+    // When measuring a single target without active container queries, pending
+    // focus changes, or text selection, keep all pre-layout style/box fixes on
+    // UpdateStyles and defer layout to one single layout pass below.
+    const auto* active_sheet = runtime.document ? runtime.document->GetStyleSheet() : nullptr;
+    bool single_pass_layout =
+        defer_targeted_layout && (!active_sheet || active_sheet->GetContainerQueryWidths().empty());
+    if (defer_targeted_layout && !single_pass_layout)
         runtime.context->Update(false);
+    const auto update_pre_layout = [&]() {
+        if (single_pass_layout)
+            runtime.context->UpdateStyles(false);
+        else
+            runtime.context->Update(false);
+    };
+    if (runtime.sync_text_form_metrics())
+        update_pre_layout();
     const bool focus_changed = runtime.sync_focus();
     if (runtime.sync_text_selection() || focus_changed)
-        runtime.context->Update(false);
+        update_pre_layout();
     const bool focus_within_changed = runtime.sync_focus_within();
     if (focus_within_changed)
-        runtime.context->Update(false);
+        update_pre_layout();
     std::vector<std::uint32_t> hover_changed_indices;
     // Synchronous forced layout probes skip pointer hit-testing, so unchanged
     // elements outside the dirty set cannot change hover/active/disabled/checked
@@ -803,6 +835,7 @@ void update_ui_rml_runtime(UiRmlRuntime& runtime, std::uint32_t width, std::uint
         // same active selector set.
         runtime.private_style_rules_dirty = true;
         runtime.sync_tree();
+        single_pass_layout = false;
         runtime.context->Update(false);
         root_font_changed = runtime.sync_root_font_math() || root_font_changed;
     } else if (hover_changed) {
@@ -810,7 +843,7 @@ void update_ui_rml_runtime(UiRmlRuntime& runtime, std::uint32_t width, std::uint
         if (hover_private_changed) {
             if (cpu.enabled)
                 ++cpu.sample.reproject;
-            runtime.context->Update(false);
+            update_pre_layout();
             root_font_changed = runtime.sync_root_font_math() || root_font_changed;
         }
     }
@@ -867,11 +900,11 @@ void update_ui_rml_runtime(UiRmlRuntime& runtime, std::uint32_t width, std::uint
          (hover_changed && runtime.any_generated_rule_uses_interaction_state))) {
         generated_changed = runtime.sync_generated_content(dirty_handles, dirty_self_handles);
         if (generated_changed) {
-            runtime.context->Update(false);
+            update_pre_layout();
             // New boxes receive their computed display in the first update.
             // A second pass creates anonymous flex text items when required.
             if (runtime.sync_generated_content(dirty_handles, dirty_self_handles))
-                runtime.context->Update(false);
+                update_pre_layout();
         }
     }
     const bool ui_dirty = tree_changed || media_changed || viewport_changed || root_font_changed ||
@@ -883,37 +916,25 @@ void update_ui_rml_runtime(UiRmlRuntime& runtime, std::uint32_t width, std::uint
         if (runtime.sync_text_wrappers(dirty_handles, dirty_self_handles))
             post_decorations_changed = true;
         // Wrapping can replace the projected element of a text node.
-        if (dirty_handles) {
-            dirty_rml_roots.reserve(dirty_handles->size());
-            for (const UiElementHandle h : *dirty_handles) {
-                if (h.value < runtime.projected_elements.size() &&
-                    runtime.projected_elements[h.value].element)
-                    dirty_rml_roots.push_back(runtime.projected_elements[h.value].element);
-            }
-        }
-        if (dirty_self_handles) {
-            dirty_rml_self.reserve(dirty_self_handles->size());
-            for (const UiElementHandle h : *dirty_self_handles) {
-                if (h.value < runtime.projected_elements.size() &&
-                    runtime.projected_elements[h.value].element)
-                    dirty_rml_self.push_back(runtime.projected_elements[h.value].element);
-            }
-        }
+        runtime.resolve_rml_elements(dirty_handles, dirty_rml_roots);
+        runtime.resolve_rml_elements(dirty_self_handles, dirty_rml_self);
         if (targeted_metric) {
-            runtime.deferred_paint_control_scheme = true;
-            if (runtime.sync_control_states(dirty_handles ? &dirty_rml_roots : nullptr,
+            runtime.deferred_paint_control_scheme.mark(dirty_handles, dirty_self_handles);
+            if (!single_pass_layout &&
+                runtime.sync_control_states(dirty_handles ? &dirty_rml_roots : nullptr,
                                             dirty_self_handles ? &dirty_rml_self : nullptr, false))
                 post_decorations_changed = true;
+        } else if (runtime.deferred_paint_control_scheme.active) {
+            runtime.deferred_paint_control_scheme.mark(dirty_handles, dirty_self_handles);
+            if (runtime.flush_deferred_control_scheme())
+                post_decorations_changed = true;
         } else {
-            const bool flush_scheme = std::exchange(runtime.deferred_paint_control_scheme, false);
-            if (runtime.sync_control_states(
-                    flush_scheme ? nullptr : (dirty_handles ? &dirty_rml_roots : nullptr),
-                    flush_scheme ? nullptr : (dirty_self_handles ? &dirty_rml_self : nullptr), true))
+            if (runtime.sync_control_states(dirty_handles ? &dirty_rml_roots : nullptr,
+                                            dirty_self_handles ? &dirty_rml_self : nullptr, true))
                 post_decorations_changed = true;
         }
-    } else if (!targeted_metric && runtime.deferred_paint_control_scheme) {
-        runtime.deferred_paint_control_scheme = false;
-        if (runtime.sync_control_states(nullptr, nullptr, true))
+    } else if (!targeted_metric && runtime.deferred_paint_control_scheme.active) {
+        if (runtime.flush_deferred_control_scheme())
             post_decorations_changed = true;
     }
     if (runtime.select_top_layer.sync(*runtime.context))
@@ -956,7 +977,7 @@ void update_ui_rml_runtime(UiRmlRuntime& runtime, std::uint32_t width, std::uint
     if (targeted_metric) {
         runtime.background_styles.clear_changed_transforms();
         if (ui_dirty && !skip_subtree_decorations) {
-            runtime.deferred_paint_backgrounds = true;
+            runtime.deferred_paint_backgrounds.mark(dirty_handles, dirty_self_handles);
             if (runtime.sheet_has_absolute_inline || runtime.inline_has_absolute_inline ||
                 runtime.background_styles.has_applied_display()) {
                 background_changed = runtime.background_styles.sync_layout_only(
@@ -964,18 +985,30 @@ void update_ui_rml_runtime(UiRmlRuntime& runtime, std::uint32_t width, std::uint
                     dirty_self_handles ? &dirty_rml_self : nullptr);
             }
         }
+    } else if (runtime.deferred_paint_backgrounds.active) {
+        if (ui_dirty && !skip_subtree_decorations)
+            runtime.deferred_paint_backgrounds.mark(dirty_handles, dirty_self_handles);
+        background_changed = runtime.flush_deferred_backgrounds();
     } else {
-        const bool flush_deferred_bg = std::exchange(runtime.deferred_paint_backgrounds, false);
         background_changed =
-            !flush_deferred_bg && dirty_handles && !skip_subtree_decorations
+            dirty_handles && !skip_subtree_decorations
                 ? runtime.background_styles.sync_subtrees(
                       dirty_rml_roots, dirty_self_handles ? &dirty_rml_self : nullptr, false, true)
-                : runtime.background_styles.sync(
-                      *runtime.document,
-                      flush_deferred_bg || (ui_dirty && !skip_subtree_decorations), false, true);
+                : runtime.background_styles.sync(*runtime.document,
+                                                 ui_dirty && !skip_subtree_decorations, false,
+                                                 true);
     }
     if (post_decorations_changed || background_changed)
         runtime.context->Update(false);
+    else if (single_pass_layout)
+        runtime.context->UpdateLayoutOnly();
+    if (single_pass_layout && ui_dirty && !skip_subtree_decorations) {
+        // Scrollbar pseudo-classes depend on layout-generated scrollbars.
+        if (runtime.sync_control_states(dirty_handles ? &dirty_rml_roots : nullptr,
+                                        dirty_self_handles ? &dirty_rml_self : nullptr, false)) {
+            runtime.context->Update(false);
+        }
+    }
     const bool canvas_layout_changed = std::exchange(runtime.canvas_layout_changed, false);
     const bool layout_changed = canvas_layout_changed || tree_changed || viewport_changed ||
                                 root_font_changed || media_changed || generated_changed ||
@@ -1007,31 +1040,42 @@ void update_ui_rml_runtime(UiRmlRuntime& runtime, std::uint32_t width, std::uint
     const bool need_outlines_or_origins =
         layout_changed || focus_changed || hover_private_changed ||
         (!targeted_metric &&
-         (runtime.deferred_paint_outlines || runtime.deferred_paint_transform_origins));
+         (runtime.deferred_paint_outlines.active || runtime.deferred_paint_transform_origins));
     if (need_outlines_or_origins) {
+        const auto mark_deferred_outlines = [&]() {
+            if (localized_hover_sync && runtime.any_private_rule_uses_has)
+                runtime.deferred_paint_outlines.mark(nullptr, nullptr);
+            else
+                runtime.deferred_paint_outlines.mark(dirty_handles, dirty_self_handles);
+        };
         if (targeted_metric) {
-            runtime.deferred_paint_outlines = true;
+            mark_deferred_outlines();
             runtime.deferred_paint_outlines_styles_changed =
                 runtime.deferred_paint_outlines_styles_changed || focus_changed ||
                 generated_changed;
-            if (runtime.has_custom_transform_origin) {
+            if (!runtime.custom_transform_origin_indices.empty()) {
                 runtime.deferred_paint_transform_origins = true;
                 origins_changed =
                     runtime.sync_transform_origins_for_ancestors(runtime.metric_target);
             }
         } else {
-            const bool flush_deferred = std::exchange(runtime.deferred_paint_outlines, false);
             const bool deferred_styles =
                 std::exchange(runtime.deferred_paint_outlines_styles_changed, false);
+            const bool styles_changed = focus_changed || generated_changed || deferred_styles;
             // Full sync_tree() already populates projected.outline / outline_offset;
             // only re-evaluate outline rules when post-tree focus/generated states changed.
-            const auto* outline_dirty =
-                (flush_deferred || (localized_hover_sync && runtime.any_private_rule_uses_has))
-                    ? nullptr
-                    : dirty_handles;
-            const auto* outline_self = outline_dirty ? dirty_self_handles : nullptr;
-            outlines_changed = runtime.sync_outlines(
-                focus_changed || generated_changed || deferred_styles, outline_dirty, outline_self);
+            if (runtime.deferred_paint_outlines.active) {
+                if (layout_changed || focus_changed || hover_private_changed)
+                    mark_deferred_outlines();
+                outlines_changed = runtime.flush_deferred_outlines(styles_changed);
+            } else {
+                const auto* outline_dirty =
+                    (localized_hover_sync && runtime.any_private_rule_uses_has) ? nullptr
+                                                                                : dirty_handles;
+                const auto* outline_self = outline_dirty ? dirty_self_handles : nullptr;
+                outlines_changed =
+                    runtime.sync_outlines(styles_changed, outline_dirty, outline_self);
+            }
             const bool flush_origins =
                 std::exchange(runtime.deferred_paint_transform_origins, false);
             if (layout_changed || focus_changed || hover_private_changed || flush_origins)
@@ -1062,14 +1106,50 @@ void update_ui_rml_runtime(UiRmlRuntime& runtime, std::uint32_t width, std::uint
 #endif
 }
 
+bool UiRmlRuntime::flush_deferred_control_scheme() {
+    bool changed = false;
+    if (deferred_paint_control_scheme.full) {
+        changed = sync_control_states(nullptr, nullptr, true);
+    } else {
+        std::vector<Rml::Element*> flush_roots;
+        std::vector<Rml::Element*> flush_self;
+        resolve_rml_elements(&deferred_paint_control_scheme.roots, flush_roots);
+        resolve_rml_elements(&deferred_paint_control_scheme.self, flush_self);
+        changed = sync_control_states(&flush_roots, &flush_self, true);
+    }
+    deferred_paint_control_scheme.clear();
+    return changed;
+}
+
+bool UiRmlRuntime::flush_deferred_backgrounds() {
+    bool changed = false;
+    if (deferred_paint_backgrounds.full) {
+        changed = background_styles.sync(*document, true, false, true);
+    } else {
+        std::vector<Rml::Element*> flush_roots;
+        std::vector<Rml::Element*> flush_self;
+        resolve_rml_elements(&deferred_paint_backgrounds.roots, flush_roots);
+        resolve_rml_elements(&deferred_paint_backgrounds.self, flush_self);
+        changed = background_styles.sync_subtrees(flush_roots, &flush_self, false, true);
+    }
+    deferred_paint_backgrounds.clear();
+    return changed;
+}
+
+bool UiRmlRuntime::flush_deferred_outlines(bool styles_changed) {
+    const auto* outline_dirty =
+        deferred_paint_outlines.full ? nullptr : &deferred_paint_outlines.roots;
+    const auto* outline_self = outline_dirty ? &deferred_paint_outlines.self : nullptr;
+    const bool changed = sync_outlines(styles_changed, outline_dirty, outline_self);
+    deferred_paint_outlines.clear();
+    return changed;
+}
+
 bool UiRmlRuntime::flush_deferred_paint() {
     ensure_connected_indices_clean();
     bool changed = false;
-    if (deferred_paint_control_scheme) {
-        deferred_paint_control_scheme = false;
-        if (sync_control_states(nullptr, nullptr, true))
-            changed = true;
-    }
+    if (deferred_paint_control_scheme.active && flush_deferred_control_scheme())
+        changed = true;
     if (deferred_paint_svg) {
         deferred_paint_svg = false;
         if (sync_svg_computed_styles())
@@ -1080,18 +1160,16 @@ bool UiRmlRuntime::flush_deferred_paint() {
         if (refresh_gradient_text())
             changed = true;
     }
-    if (deferred_paint_backgrounds) {
-        deferred_paint_backgrounds = false;
-        if (background_styles.sync(*document, true, false, true))
+    if (deferred_paint_backgrounds.active) {
+        if (flush_deferred_backgrounds())
             changed = true;
     } else if (background_styles.has_deferred_decorators()) {
         if (background_styles.flush_deferred_decorators())
             changed = true;
     }
-    if (deferred_paint_outlines) {
-        deferred_paint_outlines = false;
+    if (deferred_paint_outlines.active) {
         const bool styles_changed = std::exchange(deferred_paint_outlines_styles_changed, false);
-        if (sync_outlines(styles_changed))
+        if (flush_deferred_outlines(styles_changed))
             changed = true;
     }
     if (deferred_paint_transform_origins) {

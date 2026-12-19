@@ -137,6 +137,7 @@ struct WindowDomEvent final : ExternalEvent {
  */
 struct WindowFocusEvent final : ExternalEvent {
     UiElementHandle element;
+    std::optional<UiElementHandle> expected_element;
     bool visible = false;
     bool keyboard = false;
 };
@@ -209,6 +210,7 @@ struct DocumentSnapshot {
     bool focus_visible = true;
     bool keyboard_focus = true;
     bool viewport_fit_cover = false;
+    bool metric_read_only = false;
     UiElementHandle text_selection{};
     std::uint64_t text_selection_revision = 0;
     /** The realm's scroll requests since the last published snapshot. */
@@ -312,6 +314,25 @@ struct LayoutElements {
             sparse_entries.push_back({index, {record.client_rect, record.content_box, style}});
         }
     }
+    void merge_sparse_from(const LayoutElements& previous) {
+        if (!is_sparse || !previous.is_sparse)
+            return;
+        for (const auto& [prev_index, prev_elem] : previous.sparse_entries) {
+            const bool already_present = std::any_of(
+                sparse_entries.begin(), sparse_entries.end(),
+                [prev_index](const auto& entry) { return entry.first == prev_index; });
+            if (already_present)
+                continue;
+            LayoutElement copy = prev_elem;
+            if (copy.style != 0 && copy.style < previous.styles.size()) {
+                copy.style = static_cast<std::uint32_t>(styles.size());
+                styles.push_back(previous.styles[prev_elem.style]);
+            } else {
+                copy.style = 0;
+            }
+            sparse_entries.push_back({prev_index, copy});
+        }
+    }
     [[nodiscard]] bool operator==(const LayoutElements&) const = default;
 };
 
@@ -319,6 +340,7 @@ struct LayoutSnapshot {
     LayoutElements elements;
     // A targeted snapshot also carries canvases.
     UiElementHandle metric_target{};
+    std::vector<UiElementHandle> metric_targets;
     std::uint32_t width = 0, height = 0;
     double pixel_ratio = 1;
     ScreenMetrics screen;
@@ -326,7 +348,8 @@ struct LayoutSnapshot {
     bool equals(const LayoutSnapshot& other) const {
         return width == other.width && height == other.height && pixel_ratio == other.pixel_ratio &&
                screen == other.screen && input == other.input &&
-               metric_target == other.metric_target && elements == other.elements;
+               metric_target == other.metric_target && metric_targets == other.metric_targets &&
+               elements == other.elements;
     }
 };
 
@@ -1791,16 +1814,26 @@ void publish_window_document(DocumentPublication mode, UiElementHandle metric_ta
     // empty delta waits for its update.
     const bool current = host.next_update && host.time == host.next_update->milliseconds &&
                          !host.next_update->due(*time);
-    // Only a publication carrying edits can narrow readback. A different read
-    // of the same revision completes the layout once, as does a normal frame.
-    const bool incomplete = host.layout && host.layout->metric_target.value != invalid_handle &&
-                            host.layout->metric_target != metric_target;
+    // Keep targeted metric reads narrow across up to 16 distinct elements on
+    // the same revision before promoting to a full layout readback.
+    const bool target_covered =
+        !host.layout || host.layout->metric_target.value == invalid_handle ||
+        host.layout->metric_target == metric_target ||
+        std::find(host.layout->metric_targets.begin(), host.layout->metric_targets.end(),
+                  metric_target) != host.layout->metric_targets.end();
+    const bool incomplete = host.layout && !target_covered;
     if (snapshot) {
         snapshot->metric_target = metric_target;
     } else if (publish && (incomplete || mode == DocumentPublication::query ||
                            (mode == DocumentPublication::render && !current))) {
         snapshot = std::make_unique<DocumentSnapshot>();
         snapshot->text_updates.emplace();
+        if (incomplete && metric_target.value != invalid_handle &&
+            mode != DocumentPublication::render && mode != DocumentPublication::query &&
+            host.layout->metric_targets.size() < 16) {
+            snapshot->metric_target = metric_target;
+            snapshot->metric_read_only = true;
+        }
     }
     if (snapshot || mode == DocumentPublication::render)
         host.time = time;
@@ -2228,6 +2261,9 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                         });
                         if (const auto* focus = dynamic_cast<WindowFocusEvent*>(packet.get())) {
                             auto& document = window_document_engine();
+                            if (focus->expected_element &&
+                                document.ui_focused_element != *focus->expected_element)
+                                return;
                             document.ui_focus_modality_keyboard = focus->keyboard;
                             ui_record_focus(document, focus->element, focus->visible);
                             return;
@@ -2401,6 +2437,16 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                 taken.hit_point = services->hit_point;
                 return taken;
             };
+            const auto post_focus =
+                [&](std::optional<UiElementHandle> expected_element = std::nullopt) {
+                    auto focus = std::make_unique<WindowFocusEvent>();
+                    focus->element = display.ui_focused_element;
+                    focus->expected_element = expected_element;
+                    focus->visible = display.ui_focus_visible;
+                    focus->keyboard = display.ui_focus_modality_keyboard;
+                    services->post_input(std::move(focus));
+                };
+            std::shared_ptr<const LayoutSnapshot> prev_published_layout;
             bool display_metrics_cached = false;
             float cached_density = 1.0f;
             float cached_pixel_density = 1.0f;
@@ -2424,6 +2470,7 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                 const std::uint64_t revision = taken.revision;
                 const auto& hit_point = taken.hit_point;
                 const bool had_snapshot = snapshot != nullptr;
+                const bool metric_read_only = snapshot && snapshot->metric_read_only;
                 next_layout.metric_target = snapshot ? snapshot->metric_target : UiElementHandle{};
                 // Under the fixed capture clock CSS animations run at the
                 // application realm's latest published or rendered time.
@@ -2468,8 +2515,13 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                 supply_ui_rml_media_device(*ui, std::nullopt, next_layout.input);
                 if (input_time)
                     set_ui_rml_time(*ui, input_time);
+                const auto focused_before_update = display.ui_focused_element;
+                const auto focus_rev_before_update = display.ui_focus_revision;
                 set_ui_rml_metric_target(*ui, next_layout.metric_target);
                 update_ui_rml_runtime(*ui, width, height, true);
+                if (display.ui_focused_element != focused_before_update &&
+                    display.ui_focus_revision != focus_rev_before_update)
+                    post_focus(focused_before_update);
                 if (input_time)
                     set_ui_rml_time(*ui, std::nullopt);
                 const double rml_delay = ui_rml_next_update_delay(*ui);
@@ -2539,6 +2591,20 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                     sparse_layout->input = next_layout.input;
                     sparse_layout->elements.capture_sparse(display.ui_elements,
                                                            ui_rml_metric_indices(*ui));
+                    if (metric_read_only && prev_published_layout &&
+                        prev_published_layout->elements.is_sparse &&
+                        prev_published_layout->elements.element_count ==
+                            sparse_layout->elements.element_count) {
+                        sparse_layout->metric_targets = prev_published_layout->metric_targets;
+                        if (std::find(sparse_layout->metric_targets.begin(),
+                                      sparse_layout->metric_targets.end(),
+                                      next_layout.metric_target) ==
+                            sparse_layout->metric_targets.end())
+                            sparse_layout->metric_targets.push_back(next_layout.metric_target);
+                        sparse_layout->elements.merge_sparse_from(prev_published_layout->elements);
+                    } else {
+                        sparse_layout->metric_targets = {next_layout.metric_target};
+                    }
                     bool canvas_rect_changed = false;
                     for (const auto& [index, laid] : sparse_layout->elements.sparse_entries) {
                         if (index < display.ui_elements.size() &&
@@ -2574,6 +2640,7 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                         pointer_states =
                             std::make_shared<const std::vector<std::uint8_t>>(next_pointer_states);
                 }
+                prev_published_layout = published_layout;
                 {
                     const std::lock_guard lock(services->mutex);
                     services->layout = published_layout;
@@ -2586,13 +2653,6 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                 services->wake.notify_all();
                 dispatch_ui_rml_scrolls(*ui);
                 return true;
-            };
-            const auto post_focus = [&] {
-                auto focus = std::make_unique<WindowFocusEvent>();
-                focus->element = display.ui_focused_element;
-                focus->visible = display.ui_focus_visible;
-                focus->keyboard = display.ui_focus_modality_keyboard;
-                services->post_input(std::move(focus));
             };
             // Checked with the services mutex held, before sleeping on its wake signal.
             const auto display_request_pending = [&] {
