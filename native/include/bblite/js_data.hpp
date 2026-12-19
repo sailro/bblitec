@@ -725,18 +725,23 @@ struct RefBase : Node {
         LifetimeOwnerBase* previous_ = nullptr;
         bool holds_lifetime_ = false;
     };
-    std::size_t count = 1;
+    std::uint32_t count = 1;
     bool owned_by_self = true;
     LifetimeOwnerBase* active_owner = nullptr;
-    mutable std::shared_ptr<const void> identity;
+    // Allocated only when a WeakMap/WeakSet or weak handle asks for identity,
+    // keeping the common RefBase header within 48 bytes so payload headers share
+    // the same cache line as `count` and `payload_alive`.
+    mutable std::unique_ptr<std::shared_ptr<const void>> identity;
 
     ~RefBase() override = default;
     virtual void destroy_self() noexcept = 0;
 
     std::size_t owners() const noexcept override { return count; }
-    std::weak_ptr<const void> weak_owner() const noexcept override { return identity; }
+    std::weak_ptr<const void> weak_owner() const noexcept override {
+        return identity ? std::weak_ptr<const void>(*identity) : std::weak_ptr<const void>{};
+    }
     void retain() noexcept {
-        if (count == 0 || count == std::numeric_limits<std::size_t>::max()) [[unlikely]]
+        if (count == 0 || count == std::numeric_limits<std::uint32_t>::max()) [[unlikely]]
             std::terminate();
         ++count;
     }
@@ -758,8 +763,8 @@ struct RefBase : Node {
     void unpin() noexcept override { release(); }
     [[nodiscard]] std::weak_ptr<const void> weak_identity() const {
         if (!identity)
-            identity = std::make_shared<int>(0);
-        return identity;
+            identity = std::make_unique<std::shared_ptr<const void>>(std::make_shared<int>(0));
+        return *identity;
     }
 };
 } // namespace gc

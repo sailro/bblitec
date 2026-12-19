@@ -8,6 +8,7 @@ import {
 } from "../compiler/type-facts.js";
 import {
     classMethod,
+    engineCallName,
     type IrArgument,
     type IrBlock,
     type IrCallee,
@@ -27,6 +28,10 @@ import {
 import { walker, walkFunction } from "./walk.js";
 // Read at call time only: intrinsics.ts reaches storage.ts through its imports.
 import { typedArrayMethod } from "./intrinsics.js";
+import {
+    engineOperation,
+    typedArrayElementCpp,
+} from "../engine-operations.js";
 import { typedArrayClassElementCpp } from "../compiler/data-types/typed-arrays.js";
 import {
     DATA_VIEW,
@@ -1057,15 +1062,38 @@ export function buildStorageFlow(
                 });
                 break;
             }
-            case "call":
-                callee(
-                    value.callee,
-                    argumentNodes(value.arguments),
-                    result,
-                    value,
-                    fn,
-                );
+            case "call": {
+                const argNodes = argumentNodes(value.arguments);
+                callee(value.callee, argNodes, result, value, fn);
+                const opName = engineCallName(value);
+                const op =
+                    opName === undefined ? undefined : engineOperation(opName);
+                if (op) {
+                    value.arguments.forEach((arg, index) => {
+                        if (arg.spread) return;
+                        const param = op.parameters[index];
+                        if (
+                            param?.kind === "event-callback" &&
+                            param.typedElement &&
+                            argNodes[index]
+                        ) {
+                            const eventNode = new FlowNode();
+                            add(
+                                eventNode,
+                                typedSite(
+                                    arg.value.node,
+                                    typedArrayElementCpp(param.typedElement),
+                                ),
+                            );
+                            rule(argNodes[index]!, (allocation) => {
+                                if (isFunction(allocation))
+                                    call(allocation, [eventNode], new FlowNode());
+                            });
+                        }
+                    });
+                }
                 break;
+            }
             case "new": {
                 add(result, value.class.layout);
                 const construct = value.class.construct;

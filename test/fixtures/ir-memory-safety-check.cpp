@@ -621,6 +621,68 @@ void check_cpp8_value_variant_lifecycle() {
     assert(js::gc::registry.nodes.empty());
 }
 
+void check_cpp9_object_slots_and_tagged_closure_retention() {
+    // 1. ObjectSlots inline (<=6), self-aliasing push across heap spill, move, erase, and GC trace.
+    {
+        const js::RealmScope realm;
+        ObjectSlots inline_slots;
+        for (int i = 0; i < 6; ++i)
+            inline_slots.emplace_back(static_cast<double>(i));
+        assert(inline_slots.size() == 6);
+        ObjectSlots moved_inline(std::move(inline_slots));
+        assert(inline_slots.empty());
+        assert(moved_inline.size() == 6);
+        // Self-aliasing push that forces inline -> heap grow.
+        moved_inline.push_back(moved_inline[0]);
+        assert(moved_inline.size() == 7);
+        assert(*moved_inline[6].get_if<double>() == 0.0);
+        for (int i = 7; i < 16; ++i)
+            moved_inline.push_back(Value(std::string("slot-") + std::to_string(i)));
+        ObjectSlots moved_heap(std::move(moved_inline));
+        assert(moved_inline.empty());
+        assert(moved_heap.size() == 16);
+        moved_heap.erase(moved_heap.begin() + 2);
+        assert(moved_heap.size() == 15);
+        assert(*moved_heap[2].get_if<double>() == 3.0);
+
+        // Self-cycle stored inside inline slots must be collected cleanly by GC.
+        Value a = make_literal();
+        Value b = make_literal();
+        PropertyCache cache;
+        set(a, "peer", b, cache);
+        set(b, "peer", a, cache);
+    }
+    assert(js::gc::registry.nodes.empty());
+
+    // 2. TaggedClosureEnv retains the Callable across property overwrite mid-call.
+    {
+        const js::RealmScope realm;
+        static constexpr char tag_a = 0;
+        struct Env {
+            js::Ref<Binding<double>> counter;
+            void gc_trace(const js::TraceVisitor& visitor) const { visitor(counter); }
+        };
+        auto counter = js::make_ref<Binding<double>>();
+        counter->init(10.0);
+        Value obj = make_literal();
+        PropertyCache prop_cache;
+        set(obj, "step",
+            Value(Function(js::make_tagged_closure(
+                &tag_a, Env{counter},
+                [](auto&, Value, Args) -> Value { return Value(-1.0); }))),
+            prop_cache);
+        MethodCache method_cache;
+        const auto resolved = resolve_tagged_method(obj, "step", method_cache);
+        auto env = calls_tagged_closure<Env>(resolved, &tag_a);
+        assert(env);
+        // Overwrite the property while `env` is active; `env->counter` must remain valid.
+        set(obj, "step", Value(42.0), prop_cache);
+        env->counter->ref("counter") += 5.0;
+        assert(env->counter->ref("counter") == 15.0);
+    }
+    assert(js::gc::registry.nodes.empty());
+}
+
 } // namespace
 
 int main() {
@@ -632,6 +694,7 @@ int main() {
     check_cpp6_engine_slot_recycling_and_eviction();
     check_cpp7_generators_and_coroutine_teardown();
     check_cpp8_value_variant_lifecycle();
+    check_cpp9_object_slots_and_tagged_closure_retention();
     std::cout << "ok\n";
     return 0;
 }

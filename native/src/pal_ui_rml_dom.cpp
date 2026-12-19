@@ -615,7 +615,7 @@ static const UiComputedStyle& measure_ui_style(Engine& engine, UiElementHandle e
     // Window reads flush layout, adopting the display's computed styles.
     if (engine.ui_measure_element)
         static_cast<void>(engine.ui_measure_element(engine, element));
-    return ui_element(engine, element).computed_style;
+    return ui_element(engine, element).computed_style_or_empty();
 }
 
 std::string ui_computed_style(Engine& engine, UiElementHandle element, std::string_view property) {

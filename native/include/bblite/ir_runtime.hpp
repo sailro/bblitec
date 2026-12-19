@@ -1549,14 +1549,128 @@ namespace detail {
 }
 } // namespace detail
 
+/**
+ * Compact property-slot storage with inline capacity for small dynamic objects
+ * (<= 6 properties avoid a secondary heap allocation and keep early slots
+ * adjacent to the object header). Moving a heap-backed buffer transfers
+ * ownership without copying elements.
+ */
+class ObjectSlots {
+public:
+    static constexpr std::uint32_t inline_capacity = 6;
+
+    ObjectSlots() noexcept : data_(inline_raw()) {}
+    ObjectSlots(const ObjectSlots&) = delete;
+    ObjectSlots& operator=(const ObjectSlots&) = delete;
+    ObjectSlots& operator=(ObjectSlots&&) = delete;
+
+    ObjectSlots(ObjectSlots&& other) noexcept : data_(inline_raw()) {
+        if (other.is_inline()) {
+            for (std::uint32_t i = 0; i < other.size_; ++i)
+                std::construct_at(data_ + i, std::move(*std::launder(other.data_ + i)));
+            size_ = other.size_;
+            std::destroy_n(std::launder(other.data_), other.size_);
+            other.size_ = 0;
+        } else {
+            data_ = other.data_;
+            size_ = other.size_;
+            capacity_ = other.capacity_;
+            other.data_ = other.inline_raw();
+            other.size_ = 0;
+            other.capacity_ = inline_capacity;
+        }
+    }
+
+    ~ObjectSlots() noexcept {
+        if (size_ > 0)
+            std::destroy_n(std::launder(data_), size_);
+        if (!is_inline())
+            std::allocator<Value>{}.deallocate(data_, capacity_);
+    }
+
+    [[nodiscard]] Value& operator[](std::size_t i) noexcept { return *std::launder(data_ + i); }
+    [[nodiscard]] const Value& operator[](std::size_t i) const noexcept {
+        return *std::launder(data_ + i);
+    }
+    [[nodiscard]] std::size_t size() const noexcept { return size_; }
+    [[nodiscard]] bool empty() const noexcept { return size_ == 0; }
+    [[nodiscard]] Value* begin() noexcept { return size_ > 0 ? std::launder(data_) : data_; }
+    [[nodiscard]] Value* end() noexcept { return begin() + size_; }
+    [[nodiscard]] const Value* begin() const noexcept {
+        return size_ > 0 ? std::launder(data_) : data_;
+    }
+    [[nodiscard]] const Value* end() const noexcept { return begin() + size_; }
+
+    void reserve(std::size_t min_cap) {
+        if (min_cap > capacity_)
+            grow(min_cap);
+    }
+
+    template <typename... CtorArgs> void emplace_back(CtorArgs&&... args) {
+        if (size_ == capacity_) {
+            Value built(std::forward<CtorArgs>(args)...);
+            grow(static_cast<std::size_t>(size_) + 1u);
+            std::construct_at(data_ + size_, std::move(built));
+            ++size_;
+            return;
+        }
+        std::construct_at(data_ + size_, std::forward<CtorArgs>(args)...);
+        ++size_;
+    }
+
+    void push_back(const Value& value) { emplace_back(value); }
+    void push_back(Value&& value) { emplace_back(std::move(value)); }
+
+    void erase(Value* pos) noexcept {
+        const std::size_t index = static_cast<std::size_t>(pos - begin());
+        for (std::size_t i = index + 1u; i < size_; ++i)
+            (*this)[i - 1u] = std::move((*this)[i]);
+        --size_;
+        std::destroy_at(std::launder(data_ + size_));
+    }
+
+    void gc_trace(const js::TraceVisitor& visitor) const {
+        for (std::uint32_t i = 0; i < size_; ++i)
+            visitor((*this)[i]);
+    }
+
+private:
+    Value* inline_raw() noexcept { return reinterpret_cast<Value*>(inline_); }
+    const Value* inline_raw() const noexcept { return reinterpret_cast<const Value*>(inline_); }
+    [[nodiscard]] bool is_inline() const noexcept { return data_ == inline_raw(); }
+
+    BBLITE_NOINLINE void grow(std::size_t min_cap) {
+        const std::size_t doubled = static_cast<std::size_t>(capacity_) * 2u;
+        const std::size_t next_cap = std::max(min_cap, std::max<std::size_t>(doubled, 8u));
+        if (next_cap > std::numeric_limits<std::uint32_t>::max())
+            throw std::bad_alloc();
+        Value* next = std::allocator<Value>{}.allocate(next_cap);
+        for (std::uint32_t i = 0; i < size_; ++i)
+            std::construct_at(next + i, std::move(*std::launder(data_ + i)));
+        if (size_ > 0)
+            std::destroy_n(std::launder(data_), size_);
+        if (!is_inline())
+            std::allocator<Value>{}.deallocate(data_, capacity_);
+        data_ = next;
+        capacity_ = static_cast<std::uint32_t>(next_cap);
+    }
+
+    Value* data_;
+    std::uint32_t size_ = 0;
+    std::uint32_t capacity_ = inline_capacity;
+    alignas(Value) std::byte inline_[inline_capacity * sizeof(Value)];
+};
+
 /** An object: its shape and a slot per property the shape names. */
 struct Object {
-    Object(const Shape& object_shape, std::vector<Value> values)
+    explicit Object(const Shape& object_shape) noexcept : shape(&object_shape) {}
+    Object(const Shape& object_shape, ObjectSlots&& values) noexcept
         : shape(&object_shape), slots(std::move(values)) {}
-    Object(const Shape& object_shape, std::vector<Value> values, Internal held)
+    Object(const Shape& object_shape, ObjectSlots&& values, Internal held) noexcept(
+        std::is_nothrow_move_constructible_v<Internal>)
         : shape(&object_shape), slots(std::move(values)), internal(std::move(held)) {}
     const Shape* shape;
-    std::vector<Value> slots;
+    ObjectSlots slots;
     /** The object's own shape once it is in dictionary mode; `shape` points to it. */
     std::unique_ptr<Shape> dictionary;
     Internal internal;
@@ -1565,7 +1679,7 @@ struct Object {
     /** Whether `Object.freeze` froze it (in dictionary mode then: no cache writes it). */
     bool frozen = false;
     void gc_trace(const js::TraceVisitor& visitor) const {
-        visitor(slots);
+        slots.gc_trace(visitor);
         visitor(internal);
         for (const auto& [name, value] : privates) {
             static_cast<void>(name);
@@ -1613,23 +1727,23 @@ public:
     template <typename... Each>
         requires(sizeof...(Each) > 0 && (std::constructible_from<Value, Each &&> && ...))
     LiteralValues(Each&&... each) {
-        values_.reserve(sizeof...(each));
+        if constexpr (sizeof...(each) > ObjectSlots::inline_capacity)
+            values_.reserve(sizeof...(each));
         (values_.emplace_back(std::forward<Each>(each)), ...);
     }
-    [[nodiscard]] static LiteralValues from_vector(std::vector<Value> values) noexcept {
-        LiteralValues out;
-        out.values_ = std::move(values);
-        return out;
+    [[nodiscard]] static LiteralValues from_slots(ObjectSlots&& slots) noexcept {
+        return LiteralValues(std::move(slots));
     }
-    [[nodiscard]] std::vector<Value> take() && { return std::move(values_); }
+    [[nodiscard]] ObjectSlots&& take() && noexcept { return std::move(values_); }
 
 private:
-    std::vector<Value> values_;
+    explicit LiteralValues(ObjectSlots&& slots) noexcept : values_(std::move(slots)) {}
+    ObjectSlots values_;
 };
 
 /** A literal: its properties' values, in the order of its shape, moved into its slots. */
 [[nodiscard]] inline Value make_object(const Shape& shape, LiteralValues values = {}) {
-    auto slots = std::move(values).take();
+    ObjectSlots&& slots = std::move(values).take();
     if (slots.size() != shape.properties().size())
         throw std::logic_error("An object literal gives one value per property of its shape.");
     return Value(js::make_ref<Object>(shape, std::move(slots)));
@@ -1637,7 +1751,7 @@ private:
 
 /** A new instance of `cls`, before its constructor adds its properties. */
 [[nodiscard]] inline Value make_instance(const Class& cls) {
-    return Value(js::make_ref<Object>(Shape::root(&cls), std::vector<Value>{}));
+    return Value(js::make_ref<Object>(Shape::root(&cls)));
 }
 
 /** The class an object was created as, or null for a literal or another value. */
@@ -1651,9 +1765,9 @@ private:
     return derives(class_of(value), cls);
 }
 
-/** A read or write site's 8-entry polymorphic inline cache. */
+/** A read or write site's 4-entry polymorphic inline cache. */
 struct PropertyCache {
-    static constexpr std::uint8_t capacity = 8;
+    static constexpr std::uint8_t capacity = 4;
     enum class Kind : std::uint8_t {
         data,
         transition,
@@ -1672,9 +1786,9 @@ struct PropertyCache {
         Kind kind;
     };
 
-    std::array<Entry, capacity> entries;
     std::uint8_t count = 0;
     std::uint8_t cursor = 0;
+    std::array<Entry, capacity> entries;
 
     [[nodiscard]] const Entry* find_read(const Shape* current, std::string_view key) const noexcept {
         for (std::uint8_t i = 0; i < count; ++i) {
@@ -1721,9 +1835,9 @@ struct PropertyCache {
     }
 };
 
-/** A method call's 8-entry polymorphic inline cache. */
+/** A method call's 4-entry polymorphic inline cache. */
 struct MethodCache {
-    static constexpr std::uint8_t capacity = 8;
+    static constexpr std::uint8_t capacity = 4;
     struct Entry {
         const Shape* shape;
         /** The class method, or null where the call reads an own property holding a function. */
@@ -1733,9 +1847,9 @@ struct MethodCache {
         std::uint32_t slot;
     };
 
-    std::array<Entry, capacity> entries;
     std::uint8_t count = 0;
     std::uint8_t cursor = 0;
+    std::array<Entry, capacity> entries;
 
     [[nodiscard]] const Entry* find(const Shape* shape, std::string_view key) const noexcept {
         for (std::uint8_t i = 0; i < count; ++i) {
@@ -1785,8 +1899,10 @@ inline const Class aggregate_error_class{"AggregateError", &error_class, {}, {},
 [[nodiscard]] inline Value make_named_error(std::string message, std::string name) {
     static const Shape& shape =
         Shape::root(&error_class).with("message", false).with("name", false);
-    return Value(js::make_ref<Object>(
-        shape, std::vector<Value>{Value(std::move(message)), Value(std::move(name))}));
+    ObjectSlots slots;
+    slots.emplace_back(std::move(message));
+    slots.emplace_back(std::move(name));
+    return Value(js::make_ref<Object>(shape, std::move(slots)));
 }
 
 /**
@@ -1795,22 +1911,27 @@ inline const Class aggregate_error_class{"AggregateError", &error_class, {}, {},
  * its own property (`make_named_error`).
  */
 [[nodiscard]] inline Value make_error(std::string_view name, std::string message) {
+    const auto make_with_message = [&](const Shape& shape) {
+        ObjectSlots slots;
+        slots.emplace_back(std::move(message));
+        return Value(js::make_ref<Object>(shape, std::move(slots)));
+    };
     if (name == "TypeError") {
         static const Shape& shape = Shape::root(&type_error_class).with("message", false);
-        return Value(js::make_ref<Object>(shape, std::vector<Value>{Value(std::move(message))}));
+        return make_with_message(shape);
     }
     if (name == "RangeError") {
         static const Shape& shape = Shape::root(&range_error_class).with("message", false);
-        return Value(js::make_ref<Object>(shape, std::vector<Value>{Value(std::move(message))}));
+        return make_with_message(shape);
     }
     if (name == "AggregateError") {
         static const Shape& shape = Shape::root(&aggregate_error_class).with("message", false);
-        return Value(js::make_ref<Object>(shape, std::vector<Value>{Value(std::move(message))}));
+        return make_with_message(shape);
     }
     if (name != "Error")
         return make_named_error(std::move(message), std::string(name));
     static const Shape& shape = Shape::root(&error_class).with("message", false);
-    return Value(js::make_ref<Object>(shape, std::vector<Value>{Value(std::move(message))}));
+    return make_with_message(shape);
 }
 
 namespace detail {
@@ -5044,31 +5165,71 @@ resolve_method_entry(const Object& target, std::string_view key, MethodCache& ca
 }
 
 /**
- * Whether `object.key` is, through the site's cache, an own property holding a
- * tagged closure matching `tag`: returns its live captured `Environment*` so
- * closed-set interface dispatch can call the typed body without boxing native
- * struct arguments.
+ * Retains the matched `Function` for the duration of a direct tagged-closure
+ * call so a method that overwrites or deletes its own property mid-call cannot
+ * destroy its captured environment while still reading from it.
  */
-template <typename Environment>
-[[nodiscard]] inline Environment* calls_tagged_closure(const Value& object, std::string_view key,
-                                                       MethodCache& cache, const void* tag) {
+template <typename Environment> struct TaggedClosureEnv {
+    Function keep;
+    Environment* env = nullptr;
+    [[nodiscard]] explicit operator bool() const noexcept { return env != nullptr; }
+    [[nodiscard]] Environment* operator->() const noexcept { return env; }
+};
+
+/**
+ * Single-lookup method resolution for closed-set and speculative polymorphic
+ * dispatch: hits `MethodCache` once across all candidate checks and fallback.
+ */
+struct ResolvedTaggedMethod {
+    MethodThunk thunk = nullptr;
+    const Function* fn = nullptr;
+};
+
+[[nodiscard]] inline ResolvedTaggedMethod resolve_tagged_method(const Value& object,
+                                                                std::string_view key,
+                                                                MethodCache& cache) {
     const auto* reference = object.get_if<ObjectRef>();
     if (!reference)
-        return nullptr;
+        return {};
     const Object& target = **reference;
-    MethodCache::Entry entry;
     if (const auto* hit = cache.find(target.shape, key)) {
-        entry = *hit;
-    } else {
-        const auto resolved = detail::resolve_method_entry(target, key, cache);
-        if (!resolved)
-            return nullptr;
-        entry = *resolved;
+        if (hit->thunk)
+            return {hit->thunk, nullptr};
+        return {nullptr, target.slots[hit->slot].get_if<Function>()};
     }
-    if (entry.thunk)
-        return nullptr;
-    const auto* fn = target.slots[entry.slot].get_if<Function>();
-    return fn ? fn->tagged_environment<Environment>(tag) : nullptr;
+    const auto resolved = detail::resolve_method_entry(target, key, cache);
+    if (!resolved)
+        return {};
+    if (resolved->thunk)
+        return {resolved->thunk, nullptr};
+    return {nullptr, target.slots[resolved->slot].get_if<Function>()};
+}
+
+[[nodiscard]] inline bool calls_method(const ResolvedTaggedMethod& resolved,
+                                       MethodThunk thunk) noexcept {
+    return resolved.thunk == thunk;
+}
+
+template <typename Environment>
+[[nodiscard]] inline TaggedClosureEnv<Environment>
+calls_tagged_closure(const ResolvedTaggedMethod& resolved, const void* tag) noexcept {
+    if (!resolved.fn)
+        return {};
+    if (auto* env = resolved.fn->tagged_environment<Environment>(tag))
+        return {*resolved.fn, env};
+    return {};
+}
+
+/**
+ * Whether `object.key` is, through the site's cache, an own property holding a
+ * tagged closure matching `tag`: returns a retaining handle to its live
+ * captured `Environment*` so typed dispatch can call the body safely.
+ */
+template <typename Environment>
+[[nodiscard]] inline TaggedClosureEnv<Environment>
+calls_tagged_closure(const Value& object, std::string_view key, MethodCache& cache,
+                     const void* tag) {
+    return calls_tagged_closure<Environment>(resolve_tagged_method(object, key, cache), tag);
 }
 
 /** `object.key(...arguments)`: a class method or an own property holding a function, through the site's cache. */
@@ -5091,6 +5252,17 @@ template <typename Environment>
     // Another receiver's property (an array's element) is read, then called with it as `this`.
     PropertyCache property;
     return call(get(object, key, property), object, arguments);
+}
+
+/** Fallback invocation reusing a `resolve_tagged_method` lookup without re-probing `cache`. */
+[[nodiscard]] inline Value call_resolved_tagged(const ResolvedTaggedMethod& resolved,
+                                                const Value& object, std::string_view key,
+                                                MethodCache& cache, Args arguments) {
+    if (resolved.thunk)
+        return resolved.thunk(object, arguments);
+    if (resolved.fn)
+        return (*resolved.fn)(object, arguments);
+    return call_method(object, key, cache, arguments);
 }
 
 /** A read-first method resolution: either a direct class thunk (no Function allocation) or a callable Value. */
@@ -5339,8 +5511,7 @@ BBL_IR_TYPED_CLASS(double, "Float64Array")
 
 /** An object of a builtin class holding `internal`. */
 [[nodiscard]] inline Value make_builtin(const Class& cls, Internal internal) {
-    return Value(
-        js::make_ref<Object>(Shape::root(&cls), std::vector<Value>{}, std::move(internal)));
+    return Value(js::make_ref<Object>(Shape::root(&cls), ObjectSlots{}, std::move(internal)));
 }
 
 template <typename T> [[nodiscard]] T* internal_of(const Value& value) {
@@ -7481,7 +7652,7 @@ inline void define_accessor(const Value& object, std::string_view key, Value get
 
 /** An empty object literal, its members defined after. */
 [[nodiscard]] inline Value make_literal() {
-    return Value(js::make_ref<Object>(Shape::root(nullptr), std::vector<Value>{}));
+    return Value(js::make_ref<Object>(Shape::root(nullptr)));
 }
 
 [[nodiscard]] inline std::vector<std::pair<std::string, std::uint32_t>>
@@ -7935,7 +8106,7 @@ inline void construct_error(const Value& self, const Value& message) {
 
 /** An array literal's value, its elements moved into it. */
 [[nodiscard]] inline Value make_array(LiteralValues values = {}) {
-    auto elements = std::move(values).take();
+    ObjectSlots&& elements = std::move(values).take();
     Array<Value> array;
     array.reserve(elements.size());
     for (auto& element : elements)

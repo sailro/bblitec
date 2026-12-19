@@ -2398,9 +2398,6 @@ public:
             return state.pass_lights_cache.bytes;
         };
 #endif
-        // Record staged frame uploads into the first command buffer of this
-        // frame so every shadow, compute and color pass reads them in one submit.
-        frame_buffer_uploads.record(command);
         ++state.encode_frame_serial;
         state.pass_uniforms.counters.reset();
 #if BBLITE_PBR_VARIANTS > 0
@@ -2470,8 +2467,10 @@ public:
                     // buffer; publish that rewrite before any caster or colour
                     // draw in this command buffer reads it.
                     sync_shader_storage_buffers(state, engine, frame_buffer_uploads);
-                    frame_buffer_uploads.record(command);
 #endif
+                    // Record staged frame uploads together with any shadow/storage
+                    // writes from this graph layer in one transfer map and copy pass.
+                    frame_buffer_uploads.record(command);
                     SdlGpuWriteDevice{}.write_vertex_uniform(command, 0, graph_matrix.data(),
                                                              sizeof(graph_matrix));
 
@@ -4554,7 +4553,9 @@ public:
         };
         if (current_frame().graph) {
             encode_frame_graphs(true);
+            frame_buffer_uploads.record(command);
         } else {
+            frame_buffer_uploads.record(command);
             if (capture_frame || linear_scene_enabled) {
                 create_color(state,
                              linear_scene_enabled ? SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT

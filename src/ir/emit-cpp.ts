@@ -291,7 +291,7 @@ import {
  */
 function literalValuesCpp(items: readonly string[]): string {
     if (items.length <= 256) return `{${items.join(", ")}}`;
-    return `[&]() { std::vector<bbl::ir::Value> values; values.reserve(${items.length}); ${items.map((item) => `values.emplace_back(${item});`).join(" ")} return bbl::ir::LiteralValues::from_vector(std::move(values)); }()`;
+    return `[&]() { bbl::ir::ObjectSlots values; values.reserve(${items.length}); ${items.map((item) => `values.emplace_back(${item});`).join(" ")} return bbl::ir::LiteralValues::from_slots(std::move(values)); }()`;
 }
 
 /**
@@ -1393,7 +1393,7 @@ class ProgramEmitter {
         }[] = [];
         for (const fn of functions) {
             const settled = this.storage.settled(fn);
-            const tagged = this.storage.closedMethodClosure(fn);
+            const tagged = this.isTaggedClosure(fn);
             const fnName = this.functionNames.get(fn)!;
             const lines = this.lines(fn, () => [
                 `${settled ? this.coroutineHead(fn) : this.functionHead(fn)};`,
@@ -3041,6 +3041,11 @@ class ProgramEmitter {
                     if (elementsOf(present.held) === "number") {
                         const arr = this.temporary();
                         return `[&](const bbl::js::Array<double>& ${arr}) { bbl::js::Array<double> out; out.reserve(${count}); for (std::size_t i = 0; i < ${count}; ++i) out.push_back(i < ${arr}.size() ? ${arr}[i] : 0.0); return out; }(${present.cpp})`;
+                    }
+                    const typedElem = typedOf(present.held);
+                    if (typedElem !== undefined) {
+                        const arr = this.temporary();
+                        return `[&](const bbl::js::TypedArray<${typedElem}>& ${arr}) { bbl::js::Array<double> out; out.reserve(${count}); for (std::size_t i = 0; i < ${count}; ++i) out.push_back(i < ${arr}.size() ? static_cast<double>(${arr}.load(i)) : 0.0); return out; }(${present.cpp})`;
                     }
                     const tupleId = structOf(present.held);
                     if (
@@ -11981,6 +11986,17 @@ class ProgramEmitter {
         });
     }
 
+    /** Converts one native callback argument to `kind`, using `given.boxed` when boxing an escaped parameter. */
+    private nativeCallbackArg(
+        given: NativeCallbackSpec["args"][number] | undefined,
+        kind: Held,
+        node: ts.Node,
+    ): string {
+        if (!given) return this.undefinedAs(kind, node);
+        if (kind === "value" && given.boxed !== undefined) return given.boxed;
+        return this.convert(given.cpp, given.held, kind, node);
+    }
+
     /**
      * Wraps a native closure (`heldClosure`) as a GC-traced
      * `bbl::js::make_closure(env, [](auto& environment, ...params) { ... })`
@@ -12009,10 +12025,9 @@ class ProgramEmitter {
                 if (!given) return "std::nullopt";
                 return given.held === "value"
                     ? this.presentArgument(given.cpp, kind, node)
-                    : `std::optional<${this.heldType(kind)}>(${this.convert(given.cpp, given.held, kind, node)})`;
+                    : `std::optional<${this.heldType(kind)}>(${this.nativeCallbackArg(given, kind, node)})`;
             }
-            if (!given) return this.undefinedAs(kind, node);
-            return this.convert(given.cpp, given.held, kind, node);
+            return this.nativeCallbackArg(given, kind, node);
         });
         return this.nativeCallbackClosure(
             envCpp,
@@ -12030,11 +12045,9 @@ class ProgramEmitter {
         spec: NativeCallbackSpec,
         node: ts.Node,
     ): string {
-        const callArgs = fnRef.parameters.map((paramKind, index) => {
-            const given = spec.args[index];
-            if (!given) return this.undefinedAs(paramKind, node);
-            return this.convert(given.cpp, given.held, paramKind, node);
-        });
+        const callArgs = fnRef.parameters.map((paramKind, index) =>
+            this.nativeCallbackArg(spec.args[index], paramKind, node),
+        );
         return this.nativeCallbackClosure(
             fnCpp,
             `environment(${callArgs.join(", ")})`,
@@ -12097,6 +12110,14 @@ class ProgramEmitter {
               );
     }
 
+    /** Whether `fn` emits a tag symbol and `make_tagged_closure` (closed or speculative). */
+    private isTaggedClosure(fn: IrFunction): boolean {
+        return (
+            this.storage.closedMethodClosure(fn) ||
+            this.storage.speculativeMethodClosure(fn)
+        );
+    }
+
     /**
      * A function value: a `bbl::ir::Function` whose environment holds the
      * function's cells (and an arrow's receiver), calling its definition.
@@ -12108,7 +12129,7 @@ class ProgramEmitter {
                 "A method read as a value is not spelled here.",
             );
         const environment = this.environment(fn, scope, node);
-        const tagged = this.storage.closedMethodClosure(fn);
+        const tagged = this.isTaggedClosure(fn);
         const useNominalEnv = tagged || environment.length > 0;
         const envType = useNominalEnv
             ? this.closureEnvType(fn)
@@ -13183,6 +13204,19 @@ class ProgramEmitter {
             node,
         );
         if (direct) return direct;
+        const speculativeTargets = this.storage.speculativeMethodTargets(site);
+        if (speculativeTargets && speculativeTargets.length > 0) {
+            const speculative = this.closedMethodCall(
+                receiver,
+                name,
+                args,
+                speculativeTargets,
+                scope,
+                site,
+                true,
+            );
+            if (speculative) return speculative;
+        }
         const cache = this.cache("MethodCache");
         return this.sequenced(
             [
@@ -13211,6 +13245,7 @@ class ProgramEmitter {
         targets: readonly IrClosedMethodTarget[],
         scope: Scope,
         site: IrExpression,
+        speculative = false,
     ): Spelled | undefined {
         if (targets.length === 0 || args.some((argument) => argument.spread))
             return undefined;
@@ -13225,6 +13260,37 @@ class ProgramEmitter {
             argOperands.every((operand) =>
                 this.isDynamicBoxable(operand.held),
             ) && this.isDynamicBoxable(result);
+        if (speculative) {
+            if (!canFallbackDynamic) return undefined;
+            targets = targets.filter((target) => {
+                if (target.kind !== "closure") return false;
+                const fn = target.fn;
+                const branchResult = held(this.resultRepresentation(fn));
+                const resultOk =
+                    heldEquals(branchResult, result) ||
+                    result === "void" ||
+                    result === "value" ||
+                    branchResult === "value";
+                if (!resultOk) return false;
+                return fn.parameters.every((parameter, index) => {
+                    const paramKind = this.localHeld(parameter.local);
+                    if (index >= argOperands.length) {
+                        if (parameter.initializer || paramKind === "value")
+                            return true;
+                        const opt = optionalOf(paramKind);
+                        return opt !== undefined && opt.absent === "undefined";
+                    }
+                    const argHeld = argOperands[index]!.held;
+                    if (heldEquals(argHeld, paramKind)) return true;
+                    if (paramKind === "value") return true;
+                    if (argHeld === "value")
+                        return this.isDynamicBoxable(paramKind);
+                    const opt = optionalOf(paramKind);
+                    return opt !== undefined && heldEquals(argHeld, opt.value);
+                });
+            });
+            if (targets.length === 0) return undefined;
+        }
         const receiverChecked: Operand = {
             ...receiver,
             cpp: `bbl::ir::checked_receiver(${this.boxed(receiver, node)}, ${key})`,
@@ -13232,7 +13298,7 @@ class ProgramEmitter {
             effects: true,
         };
         const sealedSingle =
-            targets.length === 1 && this.storage.sealedMethod(site)
+            !speculative && targets.length === 1 && this.storage.sealedMethod(site)
                 ? targets[0]
                 : undefined;
         const sealedZeroEnvClosure =
@@ -13346,7 +13412,7 @@ class ProgramEmitter {
                             node,
                         );
                         branches.push(
-                            `if (bbl::ir::calls_method(object, ${key}, ${cache}, &${fnName}_thunk)) return ${returned};`,
+                            `if (bbl::ir::calls_method(resolved_, &${fnName}_thunk)) return ${returned};`,
                         );
                     } else {
                         const envType = this.closureEnvType(fn);
@@ -13371,15 +13437,15 @@ class ProgramEmitter {
                             node,
                         );
                         branches.push(
-                            `if ([[maybe_unused]] auto* env = bbl::ir::calls_tagged_closure<${envType}>(object, ${key}, ${cache}, &${fnName}_tag)) return ${returned};`,
+                            `if ([[maybe_unused]] auto env = bbl::ir::calls_tagged_closure<${envType}>(resolved_, &${fnName}_tag)) return ${returned};`,
                         );
                     }
                 }
                 const fallback = canFallbackDynamic
-                    ? `return ${this.convert(`bbl::ir::call_method(object, ${key}, ${cache}, ${this.argumentPack(values.map((val, index) => ({ cpp: this.convert(val, normalizedArgs[index]!.held, "value", node, normalizedArgs[index]!.absent), spread: false })))})`, "value", result, node)};`
+                    ? `return ${this.convert(`bbl::ir::call_resolved_tagged(resolved_, object, ${key}, ${cache}, ${this.argumentPack(values.map((val, index) => ({ cpp: this.convert(val, normalizedArgs[index]!.held, "value", node, normalizedArgs[index]!.absent), spread: false })))})`, "value", result, node)};`
                     : `throw bbl::ir::Unsupported("Unexpected receiver in closed-set interface method call.");`;
                 return {
-                    cpp: `[&](const bbl::ir::Value& object) -> ${returnType} { ${branches.join(" ")} ${fallback} }(${receiverValue!})`,
+                    cpp: `[&](const bbl::ir::Value& object) -> ${returnType} { const auto resolved_ = bbl::ir::resolve_tagged_method(object, ${key}, ${cache}); ${branches.join(" ")} ${fallback} }(${receiverValue!})`,
                     held: result,
                 };
             },

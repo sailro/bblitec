@@ -13,11 +13,13 @@
 #include <algorithm>
 #include <array>
 #include <cstddef>
+#include <cstdint>
 #include <deque>
 #include <exception>
 #include <list>
 #include <map>
 #include <memory>
+#include <new>
 #include <optional>
 #include <set>
 #include <span>
@@ -62,10 +64,10 @@ struct Registry {
 inline thread_local Registry registry;
 
 struct Node {
-    static constexpr std::size_t no_graph_index = ~std::size_t{0};
-    std::size_t registry_index = 0;
-    std::size_t graph_index = no_graph_index;
-    std::size_t incoming = 0;
+    static constexpr std::uint32_t no_graph_index = ~std::uint32_t{0};
+    std::uint32_t registry_index = 0;
+    std::uint32_t graph_index = no_graph_index;
+    std::uint32_t incoming = 0;
     bool reachable = false;
     bool payload_alive = false;
     bool linked = false;
@@ -73,8 +75,10 @@ struct Node {
     /** Registers the node; only registered nodes count toward the collection cadence. */
     void attach() {
         const auto index = registry.nodes.size();
+        if (index >= no_graph_index)
+            throw std::bad_alloc();
         registry.nodes.push_back(this);
-        registry_index = index;
+        registry_index = static_cast<std::uint32_t>(index);
         linked = true;
         ++registry.total_allocations;
     }

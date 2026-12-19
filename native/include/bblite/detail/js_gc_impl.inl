@@ -106,12 +106,12 @@ BBLITE_GC_INLINE std::size_t collect_strong_cycles() {
         // another, so a node reporting fewer owners than edges has a tracer
         // that enumerated one edge twice. Clearing it would free a live
         // value, so the collector refuses instead.
-        if (node->owners() < node->incoming + 1) {
+        if (node->owners() < static_cast<std::size_t>(node->incoming) + 1) {
             throw std::logic_error("A gc_trace over-reports the edges into a managed node: " +
                                    std::to_string(node->incoming) + " incoming edge(s) against " +
                                    std::to_string(node->owners()) + " owner(s).");
         }
-        if (node->owners() > node->incoming + 1)
+        if (node->owners() > static_cast<std::size_t>(node->incoming) + 1)
             mark.edge(node);
     }
     while (!pending.empty()) {
@@ -186,6 +186,8 @@ class EphemeronGraph {
         if (node->graph_index != Node::no_graph_index)
             return node->graph_index;
         const std::size_t idx = nodes_.size();
+        if (idx >= Node::no_graph_index)
+            throw std::bad_alloc();
         // Reserve all parallel arrays before mutating node state so std::bad_alloc
         // never leaves a stale graph_index or unpaired pin on an untracked node.
         const auto grow = [](auto& vec, std::size_t need) {
@@ -200,7 +202,7 @@ class EphemeronGraph {
         strong_head_.push_back(no_link);
         weak_head_.push_back(no_link);
         scans_.push_back(node);
-        node->graph_index = idx;
+        node->graph_index = static_cast<std::uint32_t>(idx);
         node->pin();
         node->incoming = 0;
         node->reachable = false;
@@ -327,9 +329,9 @@ public:
             }
         };
         for (auto* node : nodes_) {
-            if (node->owners() < node->incoming + 1)
+            if (node->owners() < static_cast<std::size_t>(node->incoming) + 1)
                 throw std::logic_error("A gc_trace over-reports ownership in a weak collection.");
-            if (node->owners() > node->incoming + 1)
+            if (node->owners() > static_cast<std::size_t>(node->incoming) + 1)
                 mark(node);
         }
         const bool has_weak = !weak_pool_.empty();

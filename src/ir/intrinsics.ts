@@ -239,7 +239,12 @@ export interface NativeCallbackSpec {
         readonly type: string;
         readonly name: string;
     }[];
-    readonly args: readonly { readonly cpp: string; readonly held: Held }[];
+    readonly args: readonly {
+        readonly cpp: string;
+        readonly held: Held;
+        /** Explicit `Value` conversion when a natively-typed C++ callback parameter flows to a boxed JS parameter. */
+        readonly boxed?: string;
+    }[];
     readonly result?: "void" | "boolean" | "value";
 }
 

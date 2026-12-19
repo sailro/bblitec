@@ -3674,6 +3674,68 @@ export function analyzeNativeAllocations(
         )
             sealedMethodCalls.add(call);
     }
+    // Speculative guarded closure dispatch for open method calls: purely
+    // downstream of representation and escape analysis, never feeding back
+    // into `closedMethodClosures`, `closedMethodOnly`, `openMethods` or
+    // `leakedAllocations`. Every site keeps `call_method` as fallback.
+    const speculativeMethodCalls = new Map<
+        IrExpression,
+        readonly IrClosedMethodTarget[]
+    >();
+    const speculativeMethodClosures = new Set<IrFunction>();
+    const eligibleSpeculativeClosure = (
+        alloc: Allocation,
+    ): alloc is IrFunction =>
+        isFunction(alloc) &&
+        !alloc.owner &&
+        !alloc.async &&
+        !alloc.generator &&
+        !alloc.parameters.some((p) => p.rest) &&
+        !functionRefs.has(alloc) &&
+        (!isCandidate(alloc) || escaped.has(find(alloc)));
+    const closuresByPropertyName = new Map<string, Set<IrFunction>>();
+    for (const [fn, owners] of fieldClosureOwners) {
+        if (!eligibleSpeculativeClosure(fn)) continue;
+        for (const { name } of owners) {
+            let set = closuresByPropertyName.get(name);
+            if (!set) {
+                set = new Set<IrFunction>();
+                closuresByPropertyName.set(name, set);
+            }
+            set.add(fn);
+        }
+    }
+    for (const call of methodCalls) {
+        if (
+            call.callee.kind !== "method" ||
+            closedMethodCalls.has(call) ||
+            call.optional ||
+            call.arguments.some((a) => a.spread)
+        )
+            continue;
+        const name = call.callee.name;
+        const candidates = new Map<IrFunction, IrClosedMethodTarget>();
+        for (const receiver of holds(call.callee.receiver)) {
+            if (!isLayout(receiver)) continue;
+            for (const held of fields.get(`${receiver.id}.${name}`)?.values ??
+                []) {
+                if (eligibleSpeculativeClosure(held))
+                    candidates.set(held, { kind: "closure", fn: held });
+            }
+        }
+        if (candidates.size === 0) {
+            for (const fn of closuresByPropertyName.get(name) ?? [])
+                candidates.set(fn, { kind: "closure", fn });
+        }
+        if (candidates.size > 0 && candidates.size <= 2) {
+            const ordered = [...candidates.values()].sort(
+                (a, b) => a.fn.id - b.fn.id,
+            );
+            speculativeMethodCalls.set(call, ordered);
+            for (const target of ordered)
+                speculativeMethodClosures.add(target.fn);
+        }
+    }
     return {
         groups,
         elements,
@@ -3687,6 +3749,8 @@ export function analyzeNativeAllocations(
         sealedMethodCalls,
         closedMethodOnly,
         closedMethodClosures,
+        speculativeMethodCalls,
+        speculativeMethodClosures,
         settledAsync,
         promises,
         variantPlaces,

@@ -5823,44 +5823,59 @@ struct UiElementRecord {
     /** Synced with `client_rect`: where a canvas presents its GPU content. */
     UiContentBox content_box{};
     bool client_rect_requested = false;
-    /** Read by getComputedStyle; the layout serializes it once requested. */
-    UiComputedStyle computed_style{};
-    bool computed_style_requested = false;
-    /** Whether a computed read named `transform`; the layout serializes it only then. */
-    bool computed_transform_requested = false;
-    /** The custom properties a computed read names; the layout serializes their values. */
-    std::vector<std::string> computed_custom_properties;
-    /** Only canvases need drawing state. A copied record owns a separate snapshot,
-     * including when the Window publishes it to another thread. */
-    class CanvasSlot {
+    /** Heap-allocated optional state with value-copy semantics for rare per-element fields
+     * (canvases, computed styles) so common UiElementRecords stay small and cheap to move/copy. */
+    template <typename State> class CopyableSlot {
     public:
-        CanvasSlot() = default;
-        CanvasSlot(const CanvasSlot& other) { *this = other; }
-        CanvasSlot(CanvasSlot&&) noexcept = default;
-        CanvasSlot& operator=(CanvasSlot&&) noexcept = default;
-        CanvasSlot& operator=(const CanvasSlot& other) {
+        CopyableSlot() = default;
+        CopyableSlot(const CopyableSlot& other) { *this = other; }
+        CopyableSlot(CopyableSlot&&) noexcept = default;
+        CopyableSlot& operator=(CopyableSlot&&) noexcept = default;
+        CopyableSlot& operator=(const CopyableSlot& other) {
+            if (this == &other)
+                return *this;
             if (!other)
                 state.reset();
             else if (state)
                 *state = *other;
             else
-                state = std::make_unique<CanvasState>(*other);
+                state = std::make_unique<State>(*other);
             return *this;
         }
 
-        CanvasState& emplace() {
-            state = std::make_unique<CanvasState>();
+        State& emplace() {
+            state = std::make_unique<State>();
             return *state;
         }
+        State& ensure() {
+            if (!state)
+                state = std::make_unique<State>();
+            return *state;
+        }
+        void reset() noexcept { state.reset(); }
         explicit operator bool() const noexcept { return bool(state); }
-        CanvasState* operator->() noexcept { return state.get(); }
-        const CanvasState* operator->() const noexcept { return state.get(); }
-        CanvasState& operator*() noexcept { return *state; }
-        const CanvasState& operator*() const noexcept { return *state; }
+        State* get() noexcept { return state.get(); }
+        const State* get() const noexcept { return state.get(); }
+        State* operator->() noexcept { return state.get(); }
+        const State* operator->() const noexcept { return state.get(); }
+        State& operator*() noexcept { return *state; }
+        const State& operator*() const noexcept { return *state; }
 
     private:
-        std::unique_ptr<CanvasState> state;
+        std::unique_ptr<State> state;
     };
+    using CanvasSlot = CopyableSlot<CanvasState>;
+    /** Read by getComputedStyle; allocated only once serialized for a requested element. */
+    CopyableSlot<UiComputedStyle> computed_style;
+    [[nodiscard]] const UiComputedStyle& computed_style_or_empty() const noexcept {
+        static const UiComputedStyle empty{};
+        return computed_style ? *computed_style : empty;
+    }
+    bool computed_style_requested = false;
+    /** Whether a computed read named `transform`; the layout serializes it only then. */
+    bool computed_transform_requested = false;
+    /** The custom properties a computed read names; the layout serializes their values. */
+    std::vector<std::string> computed_custom_properties;
     CanvasSlot canvas;
     bool external_gpu_canvas = false;
     bool attached_to_root = false;

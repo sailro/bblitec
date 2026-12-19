@@ -144,6 +144,8 @@ inline std::size_t next_callback_identity() { return realm_state.callback_identi
 template <typename R, typename... Args> class Callback<R(Args...)> {
     struct Body : gc::CountedNode {
         std::size_t identity = 0;
+        const void* closure_tag_ = nullptr;
+        void* closure_env_ = nullptr;
         mutable std::shared_ptr<const void> weak_id;
         std::weak_ptr<const void> identity_override;
         bool has_identity_override = false;
@@ -156,8 +158,6 @@ template <typename R, typename... Args> class Callback<R(Args...)> {
 
         virtual R call(Args... args) = 0;
         virtual bool present() const = 0;
-        [[nodiscard]] virtual const void* closure_tag() const noexcept { return nullptr; }
-        [[nodiscard]] virtual void* closure_env() noexcept { return nullptr; }
 
         std::weak_ptr<const void> weak_owner() const noexcept override { return weak_id; }
 
@@ -172,10 +172,18 @@ template <typename R, typename... Args> class Callback<R(Args...)> {
     template <typename F> struct Callable final : Body {
         Callable(std::size_t id, F body) : Body(id), function(std::move(body)) {
             this->payload_alive = true;
+            if constexpr (requires { function.tag; function.environment; }) {
+                this->closure_tag_ = function.tag;
+                this->closure_env_ = &function.environment;
+            }
         }
         Callable(std::size_t id, F body, std::weak_ptr<const void> override_owner)
             : Body(id, std::move(override_owner)), function(std::move(body)) {
             this->payload_alive = true;
+            if constexpr (requires { function.tag; function.environment; }) {
+                this->closure_tag_ = function.tag;
+                this->closure_env_ = &function.environment;
+            }
         }
         ~Callable() override {
             this->detach();
@@ -209,21 +217,11 @@ template <typename R, typename... Args> class Callback<R(Args...)> {
         }
         void clear() noexcept override {
             if (std::exchange(this->payload_alive, false)) {
+                this->closure_tag_ = nullptr;
+                this->closure_env_ = nullptr;
                 this->weak_id.reset();
                 std::destroy_at(std::addressof(function));
             }
-        }
-        [[nodiscard]] const void* closure_tag() const noexcept override {
-            if constexpr (requires { function.tag; })
-                return this->payload_alive ? function.tag : nullptr;
-            else
-                return nullptr;
-        }
-        [[nodiscard]] void* closure_env() noexcept override {
-            if constexpr (requires { function.environment; })
-                return this->payload_alive ? &function.environment : nullptr;
-            else
-                return nullptr;
         }
         void destroy_self() noexcept override {
             detail::destroy_recycled_node<Callable>(this);
@@ -376,8 +374,8 @@ public:
     }
     template <typename Environment>
     [[nodiscard]] Environment* tagged_environment(const void* tag) const noexcept {
-        return body_ && body_->closure_tag() == tag
-                   ? static_cast<Environment*>(body_->closure_env())
+        return body_ && body_->closure_tag_ == tag
+                   ? static_cast<Environment*>(body_->closure_env_)
                    : nullptr;
     }
     void gc_trace(const TraceVisitor& visitor) const {

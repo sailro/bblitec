@@ -31,11 +31,13 @@ import {
     engineCreationCpp,
     engineOperation,
     engineOptionsCpp,
+    eventCallbackCpp,
     postProcessUniformsUpdateCpp,
     realmEngineCreationCpp,
     realmEngineStartCpp,
     requiredLimitsCpp,
     SPLAT_DATA_UPDATE,
+    typedArrayElementCpp,
     type EngineCreationOptions,
 } from "../engine-operations.js";
 import { editGizmoDisposePointerCpp } from "../gizmo-shapes.js";
@@ -71,6 +73,7 @@ import {
     eventRecordCpp,
     recordEventCpp,
 } from "./event-records.js";
+import { heldTyped } from "./intrinsics.js";
 import type { IrExpression, IrFunction } from "./model.js";
 import { refuse } from "./refusal.js";
 
@@ -390,8 +393,30 @@ export function emitEngineCall(
             if (operand.nativeCallback) {
                 if (parameter.kind === "callback")
                     return operand.nativeCallback({ params: [], args: [] });
-                if (parameter.kind === "event-callback")
-                    return `bbl::ir::native_event_callback<${parameter.event}>(${operand.nativeCallback({ params: [{ type: "bbl::ir::Value", name: "event" }], args: [{ cpp: "event", held: "value" }] })}, [](const ${parameter.event}& record) { return ${parameter.value("record")}; })`;
+                if (parameter.kind === "event-callback") {
+                    const eventType = eventCallbackCpp(parameter);
+                    if (parameter.typedElement)
+                        return operand.nativeCallback({
+                            params: [
+                                {
+                                    type: `const ${eventType}&`,
+                                    name: "event",
+                                },
+                            ],
+                            args: [
+                                {
+                                    cpp: "event",
+                                    held: heldTyped(
+                                        typedArrayElementCpp(
+                                            parameter.typedElement,
+                                        ),
+                                    ),
+                                    boxed: parameter.value("event"),
+                                },
+                            ],
+                        });
+                    return `bbl::ir::native_event_callback<${eventType}>(${operand.nativeCallback({ params: [{ type: "bbl::ir::Value", name: "event" }], args: [{ cpp: "event", held: "value" }] })}, [](const ${eventType}& record) { return ${parameter.value("record")}; })`;
+                }
                 return operand.nativeCallback({
                     params: [{ type: "double", name: "arg0" }],
                     args: [{ cpp: "arg0", held: "number" }],
@@ -403,8 +428,10 @@ export function emitEngineCall(
                 return `bbl::ir::void_callback(${callbackCpp})`;
             // The function value the runtime calls with each event
             // record, as the program's value.
-            if (parameter.kind === "event-callback")
-                return `bbl::ir::event_callback<${parameter.event}>(${callbackCpp}, [](const ${parameter.event}& record) { return ${parameter.value("record")}; })`;
+            if (parameter.kind === "event-callback") {
+                const eventType = eventCallbackCpp(parameter);
+                return `bbl::ir::event_callback<${eventType}>(${callbackCpp}, [](const ${eventType}& record) { return ${parameter.value("record")}; })`;
+            }
             // The function value the runtime calls each frame with its delta.
             return `bbl::ir::frame_callback(${callbackCpp})`;
         }

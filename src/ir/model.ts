@@ -890,6 +890,12 @@ export interface IrStorage {
     closedMethodOnly(fn: IrFunction): boolean;
     /** Whether `fn` is a literal-field closure target of a closed-set method call (emits tagged closure). */
     closedMethodClosure(fn: IrFunction): boolean;
+    /** Speculative guarded closure targets for an open method call site (always keeps dynamic fallback). */
+    speculativeMethodTargets(
+        call: IrExpression,
+    ): readonly IrClosedMethodTarget[] | undefined;
+    /** Whether `fn` is a closure target of a speculative guarded method call (emits tagged closure, keeps dynamic wrapper). */
+    speculativeMethodClosure(fn: IrFunction): boolean;
     /**
      * The creation-site layouts whose objects can be the value, in id
      * order. Objects are shaped at run time and read through their shape;

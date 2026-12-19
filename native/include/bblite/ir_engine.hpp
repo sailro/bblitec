@@ -383,7 +383,16 @@ inline void remember_engine_canvas(const Engine& engine, const Value& canvas) {
 #endif
 
 /** A uniform's value held natively (a number, a typed array): as it is (`set_shader_uniform`). */
-template <class T> [[nodiscard]] T uniform_lanes(const T& value) { return value; }
+template <class T>
+[[nodiscard]] const T& uniform_lanes(
+#if defined(__clang__)
+    const T& value [[clang::lifetimebound]]
+#else
+    const T& value
+#endif
+) noexcept {
+    return value;
+}
 
 /** Stack-backed or borrowed lane view for dynamic `set_shader_uniform` calls (inline up to mat4x4). */
 struct UniformLanes {

@@ -4130,3 +4130,43 @@ test("keeps unchecked DOM element array ?? null and ?. reads dynamic instead of 
         /bbl::ir::unbox_engine<bbl::UiElementHandle>\(bbl::ir::Value\((?:bbl::js::Null\{\})?\)/,
     );
 });
+
+test("speculative tagged-closure dispatch retains self-replacing closures and falls back cleanly", (t) => {
+    const source = `interface Stepper {
+    step(delta: number): number;
+}
+function makeSelfReplacing(seed: number, extraKey: string): Stepper {
+    let n = seed;
+    const obj: Record<string, unknown> = {
+        step(delta: number): number {
+            obj.step = (d: number) => -(d + 100);
+            n += delta;
+            return n;
+        },
+    };
+    obj[extraKey] = 1;
+    return obj as unknown as Stepper;
+}
+function invoke(s: Stepper, delta: number): number {
+    return s.step(delta);
+}
+const key = ["ex", "tra"].join("");
+const stepKey = ["st", "ep"].join("");
+const a = makeSelfReplacing(1, key);
+const fallback: Record<string, unknown> = {};
+fallback[stepKey] = (delta: number): number => delta * 3;
+const items: unknown[] = [a, fallback];
+console.log(
+    invoke(items[0] as Stepper, 4),
+    invoke(items[0] as Stepper, 5),
+    invoke(items[1] as Stepper, 7),
+);
+`;
+    const { cpp } = compileIrSource(source, {
+        fileName: "speculative-self-replace.ts",
+    });
+    assert.match(cpp, /bbl::ir::resolve_tagged_method\(/);
+    assert.match(cpp, /bbl::ir::calls_tagged_closure</);
+    assert.match(cpp, /bbl::ir::call_resolved_tagged\(/);
+    return expectNodeOutput(t, "speculative-self-replace", cpp, source);
+});

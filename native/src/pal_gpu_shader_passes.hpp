@@ -179,12 +179,16 @@ ShaderPassMatrices shader_packet_published_matrices(const ShaderPacketSystemOwne
 #if BBLITE_THIN_INSTANCES
 inline GpuHandle synchronize_thin_binding(Engine& engine, ThinMaterialBinding& binding,
                                           double index_count, bool has_color) {
+    auto& ti = thin_instance_data(binding.pool);
+    auto& device = source_gpu_device(engine);
 #if BBLITE_DEVICE_RECOVERY
-    track_thin_instance_gpu_pool(engine, binding.pool);
+    // Once this binding already published the pool's current draw_args_buffer,
+    // `binding.pool` is already registered in `thin_instance_gpu_owners`.
+    if (!binding.draw_args || binding.draw_args != ti.draw_args_buffer)
+        track_thin_instance_gpu_pool(engine, binding.pool);
 #endif
-    return sync_thin_instance_for_draw(engine, thin_instance_data(binding.pool), has_color,
-                                       ThinInstanceGeometry{index_count, {}},
-                                       source_gpu_device(engine));
+    return sync_thin_instance_for_draw(engine, ti, has_color,
+                                       ThinInstanceGeometry{index_count, {}}, device);
 }
 
 template <class Row, class BindBuffers>

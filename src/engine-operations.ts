@@ -192,6 +192,16 @@ export function typedArrayElementNamed(
     return undefined;
 }
 
+/** C++ record type passed to an `event-callback` parameter. */
+export function eventCallbackCpp(parameter: {
+    readonly event?: string;
+    readonly typedElement?: TypedArrayElement;
+}): string {
+    return parameter.typedElement
+        ? `bbl::js::TypedArray<${typedArrayElementCpp(parameter.typedElement)}>`
+        : parameter.event!;
+}
+
 /** An element's native type (the compiler's typed-array table). */
 export function typedArrayElementCpp(element: TypedArrayElement): string {
     return typedArrayClassElementCpp(TYPED_ARRAY_ELEMENTS[element].pinned)!;
@@ -1666,7 +1676,9 @@ export type EngineArgument =
      */
     | {
           readonly kind: "event-callback";
-          readonly event: string;
+          readonly event?: string;
+          /** When set, derives the C++ event type and passes native callbacks a `TypedArray` directly without boxing. */
+          readonly typedElement?: TypedArrayElement;
           readonly value: (record: string) => string;
       }
     /**
@@ -13147,7 +13159,7 @@ export const ENGINE_OPERATIONS = operations({
             handle("shadow-generator"),
             {
                 kind: "event-callback",
-                event: "bbl::js::F32Array",
+                typedElement: "f32",
                 value: (data) => `bbl::ir::typed_value(${data})`,
             },
         ],
@@ -14651,6 +14663,7 @@ function shaderUniformWrite(): EngineOperation {
             { kind: "bag", spell: (name) => name.cpp },
             {
                 kind: "bag",
+                typedArrayElements: ["f32", "f64"],
                 spell: (value) => {
                     const lanes = value.elements?.();
                     // Another value as it is held, a dynamic one read as

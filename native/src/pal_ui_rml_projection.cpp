@@ -689,7 +689,7 @@ static bool try_set_text_in_place(Rml::Element* target, const std::string& text)
 static void clear_detached_measurements(UiElementRecord& rec, ProjectedUiElement& proj) {
     rec.client_rect = {};
     rec.content_box = {};
-    rec.computed_style = {};
+    rec.computed_style.reset();
     rec.pointer_states = 0;
     proj.svg_shapes_rects_valid = false;
 }
@@ -3141,14 +3141,19 @@ void UiRmlRuntime::sync_client_rects(bool all_elements,
         // Computed values change with layout, dirty interaction state, or active animations on
         // this element; avoid re-serializing static computed styles on idle frames.
         if (record.computed_style_requested &&
-            (all_elements || force_rect || animating || record.computed_style.display.empty())) {
+            (all_elements || force_rect || animating || !record.computed_style ||
+             record.computed_style->display.empty())) {
             UiComputedStyle next_style =
                 element ? ui_serialized_computed_style(*element, select_top_layer,
                                                        record.computed_custom_properties,
                                                        record.computed_transform_requested)
                         : UiComputedStyle{};
-            if (next_style != record.computed_style) {
-                record.computed_style = std::move(next_style);
+            static const UiComputedStyle empty_style{};
+            if (next_style != record.computed_style_or_empty()) {
+                if (next_style == empty_style)
+                    record.computed_style.reset();
+                else
+                    record.computed_style.ensure() = std::move(next_style);
                 updated = true;
             }
         }

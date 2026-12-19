@@ -279,9 +279,9 @@ struct LayoutElements {
             const auto index = connected ? (*connected)[i] : i;
             const auto& record = records[index];
             std::uint32_t style = 0;
-            if (record.computed_style != styles.front()) {
+            if (record.computed_style && *record.computed_style != styles.front()) {
                 style = static_cast<std::uint32_t>(styles.size());
-                styles.push_back(record.computed_style);
+                styles.push_back(*record.computed_style);
             }
             const auto& empty = values.front();
             if (!style && record.client_rect == empty.rectangle &&
@@ -307,9 +307,9 @@ struct LayoutElements {
                 continue;
             const auto& record = records[index];
             std::uint32_t style = 0;
-            if (record.computed_style != styles.front()) {
+            if (record.computed_style && *record.computed_style != styles.front()) {
                 style = static_cast<std::uint32_t>(styles.size());
-                styles.push_back(record.computed_style);
+                styles.push_back(*record.computed_style);
             }
             sparse_entries.push_back({index, {record.client_rect, record.content_box, style}});
         }
@@ -1701,6 +1701,17 @@ void apply_host_layout(WindowDocument& doc, const std::shared_ptr<const LayoutSn
     if (doc.layout == layout || !layout)
         return;
     const auto previous = std::exchange(doc.layout, layout);
+    const auto apply_style = [&](UiElementRecord& record, std::uint32_t style_index) {
+        if (style_index) {
+            auto& style = record.computed_style.ensure();
+            style = layout->elements.styles[style_index];
+            for (auto* lengths : {&style.padding, &style.border_width})
+                for (double& length : *lengths)
+                    length /= layout->pixel_ratio;
+        } else {
+            record.computed_style.reset();
+        }
+    };
     if (layout->elements.is_sparse) {
         bool target_updated = false;
         for (const auto& [index, laid] : layout->elements.sparse_entries) {
@@ -1711,19 +1722,13 @@ void apply_host_layout(WindowDocument& doc, const std::shared_ptr<const LayoutSn
             auto& record = doc.engine.ui_elements[index];
             record.client_rect = laid.rectangle;
             record.content_box = laid.content_box;
-            record.computed_style = layout->elements.styles[laid.style];
-            if (laid.style) {
-                for (auto* lengths :
-                     {&record.computed_style.padding, &record.computed_style.border_width})
-                    for (double& length : *lengths)
-                        length /= layout->pixel_ratio;
-            }
+            apply_style(record, laid.style);
         }
         if (!target_updated && layout->metric_target.value < doc.engine.ui_elements.size()) {
             auto& record = doc.engine.ui_elements[layout->metric_target.value];
             record.client_rect = {};
             record.content_box = {};
-            record.computed_style = {};
+            record.computed_style.reset();
         }
     } else {
         const bool prev_dense = previous && !previous->elements.is_sparse;
@@ -1739,11 +1744,7 @@ void apply_host_layout(WindowDocument& doc, const std::shared_ptr<const LayoutSn
             if (!laid.style && prev_dense && index < previous->elements.size() &&
                 !previous->elements[index].style)
                 continue;
-            record.computed_style = layout->elements.styles[laid.style];
-            for (auto* lengths :
-                 {&record.computed_style.padding, &record.computed_style.border_width})
-                for (double& length : *lengths)
-                    length /= layout->pixel_ratio;
+            apply_style(record, laid.style);
         }
     }
     for (const auto& [index, canvas] : doc.canvases) {

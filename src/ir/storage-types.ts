@@ -132,6 +132,13 @@ export interface NativeGroups {
     readonly closedMethodOnly: ReadonlySet<IrFunction>;
     /** Literal-field closure targets of closed-set method calls (need tagged closures). */
     readonly closedMethodClosures: ReadonlySet<IrFunction>;
+    /** Speculative guarded closure targets for open method calls (never feed back into representation). */
+    readonly speculativeMethodCalls: ReadonlyMap<
+        IrExpression,
+        readonly import("./model.js").IrClosedMethodTarget[]
+    >;
+    /** Literal-field closure targets of speculative guarded method calls (need tagged closures, dynamic wrapper kept). */
+    readonly speculativeMethodClosures: ReadonlySet<IrFunction>;
     /** Async functions whose calls settle a native `bbl::js::Promise<T>`. */
     readonly settledAsync: ReadonlySet<IrFunction>;
     /** Each native promise group's settled element kind. */
