@@ -14,6 +14,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <optional>
 #include <type_traits>
 #include <unordered_map>
@@ -68,15 +69,163 @@ struct SpriteUiSdlLayer {
     }
 };
 
+/**
+ * Shelf-packed RGBA8 GPU atlas for small immutable UI source textures (glyph strips, icons,
+ * small coverage quads). Uploads each tile with a 2px edge-replicated border (covering
+ * clamp-to-edge filtering and MSAA pixel-center extrapolation up to 1.5 texels), eliminating
+ * per-strip SDL_CreateGPUTexture stalls.
+ */
+struct SdlUiSourceAtlas {
+    static constexpr std::uint32_t page_size = 2048;
+    static constexpr std::uint32_t border_px = 2;
+    static constexpr std::uint32_t max_tile_width = 512;
+    static constexpr std::uint32_t max_tile_height = 256;
+    static constexpr std::size_t max_pages = 4;
+    static constexpr std::uint32_t invalid_page = ~std::uint32_t{0};
+    static_assert(max_tile_width + 2 * border_px <= page_size);
+    static_assert(max_tile_height + 2 * border_px <= page_size);
+
+    struct Page {
+        SDL_GPUTexture* texture = nullptr;
+        std::uint32_t cursor_x = 0;
+        std::uint32_t cursor_y = 0;
+        std::uint32_t shelf_h = 0;
+        std::uint32_t live_count = 0;
+    };
+
+    struct Placement {
+        std::uint32_t page_index = invalid_page;
+        float u_scale = 1.0f;
+        float v_scale = 1.0f;
+        float u_bias = 0.0f;
+        float v_bias = 0.0f;
+
+        bool active() const noexcept { return page_index != invalid_page; }
+    };
+
+    struct Allocation {
+        SDL_GPUTexture* texture = nullptr;
+        Placement placement{};
+        bool page_created = false;
+    };
+
+    std::vector<Page> pages;
+    std::vector<std::uint8_t> pad_scratch;
+
+    std::optional<Allocation> allocate(SDL_GPUDevice* device, GpuBufferUploadBatch& uploads,
+                                       std::uint32_t w, std::uint32_t h,
+                                       const std::vector<std::uint8_t>& rgba) {
+        if (w == 0 || h == 0 || w > max_tile_width || h > max_tile_height)
+            return std::nullopt;
+        if (rgba.size() != static_cast<std::size_t>(w) * h * 4u)
+            return std::nullopt;
+        const std::uint32_t pw = w + 2u * border_px;
+        const std::uint32_t ph = h + 2u * border_px;
+        std::uint32_t chosen_page = invalid_page;
+        std::uint32_t place_x = 0;
+        std::uint32_t place_y = 0;
+        bool page_created = false;
+        const auto try_place = [&](Page& page, std::uint32_t& ox, std::uint32_t& oy) -> bool {
+            if (page.cursor_x + pw <= page_size &&
+                page.cursor_y + std::max(page.shelf_h, ph) <= page_size) {
+                ox = page.cursor_x;
+                oy = page.cursor_y;
+                page.cursor_x += pw;
+                page.shelf_h = std::max(page.shelf_h, ph);
+                return true;
+            }
+            if (page.cursor_y + page.shelf_h + ph <= page_size) {
+                page.cursor_y += page.shelf_h;
+                page.cursor_x = pw;
+                page.shelf_h = ph;
+                ox = 0;
+                oy = page.cursor_y;
+                return true;
+            }
+            return false;
+        };
+        for (std::size_t i = 0; i < pages.size(); ++i) {
+            if (try_place(pages[i], place_x, place_y)) {
+                chosen_page = static_cast<std::uint32_t>(i);
+                break;
+            }
+        }
+        if (chosen_page == invalid_page) {
+            if (pages.size() >= max_pages)
+                return std::nullopt;
+            SDL_GPUTexture* tex = create_frame_texture(
+                device, SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, SDL_GPU_SAMPLECOUNT_1, page_size,
+                page_size, SDL_GPU_TEXTUREUSAGE_SAMPLER);
+            pages.push_back(Page{tex, 0, 0, 0, 0});
+            chosen_page = static_cast<std::uint32_t>(pages.size() - 1);
+            page_created = true;
+            try_place(pages[chosen_page], place_x, place_y);
+        }
+        const std::size_t src_stride = static_cast<std::size_t>(w) * 4u;
+        const std::size_t dst_stride = static_cast<std::size_t>(pw) * 4u;
+        pad_scratch.resize(dst_stride * ph);
+        const auto copy_padded_row = [&](std::uint32_t dst_y, std::uint32_t src_y) {
+            std::uint8_t* dst = pad_scratch.data() + dst_y * dst_stride;
+            const std::uint8_t* src = rgba.data() + src_y * src_stride;
+            for (std::uint32_t b = 0; b < border_px; ++b)
+                std::memcpy(dst + b * 4u, src, 4u);
+            std::memcpy(dst + border_px * 4u, src, src_stride);
+            for (std::uint32_t b = 0; b < border_px; ++b)
+                std::memcpy(dst + (border_px + w + b) * 4u, src + src_stride - 4u, 4u);
+        };
+        for (std::uint32_t b = 0; b < border_px; ++b)
+            copy_padded_row(b, 0);
+        for (std::uint32_t y = 0; y < h; ++y)
+            copy_padded_row(y + border_px, y);
+        for (std::uint32_t b = 0; b < border_px; ++b)
+            copy_padded_row(border_px + h + b, h - 1u);
+        Page& page = pages[chosen_page];
+        uploads.upload_texture_region(page.texture, place_x, place_y, pw, ph, pad_scratch);
+        ++page.live_count;
+        const float inv = 1.0f / static_cast<float>(page_size);
+        return Allocation{page.texture,
+                          Placement{chosen_page, static_cast<float>(w) * inv,
+                                    static_cast<float>(h) * inv,
+                                    static_cast<float>(place_x + border_px) * inv,
+                                    static_cast<float>(place_y + border_px) * inv},
+                          page_created};
+    }
+
+    void release_tile(std::uint32_t page_index) noexcept {
+        if (page_index >= pages.size())
+            return;
+        Page& page = pages[page_index];
+        if (page.live_count > 0)
+            --page.live_count;
+        if (page.live_count == 0) {
+            page.cursor_x = 0;
+            page.cursor_y = 0;
+            page.shelf_h = 0;
+        }
+    }
+
+    void release_all(SDL_GPUDevice* device) noexcept {
+        for (const Page& page : pages)
+            if (page.texture)
+                SDL_ReleaseGPUTexture(device, page.texture);
+        pages.clear();
+        pad_scratch.clear();
+    }
+};
+
 struct SpriteUiSdlTexture {
     SDL_GPUTexture* texture = nullptr;
     std::uint32_t width = 0;
     std::uint32_t height = 0;
+    SdlUiSourceAtlas::Placement atlas{};
+
+    bool is_atlased() const noexcept { return atlas.active(); }
 };
 
 struct SpriteUiSdlResources {
     UiBackdropSdlResources backdrop;
     UiFilterSdlResources filters;
+    SdlUiSourceAtlas source_atlas;
     // The draws' pipelines in the target's format, at the layer's sample count.
     SDL_GPUGraphicsPipeline* color_pipeline = nullptr;
     SDL_GPUGraphicsPipeline* texture_pipeline = nullptr;
@@ -95,6 +244,8 @@ struct SpriteUiSdlResources {
     UiTargetProfile profile{"sdl_gpu"};
     std::unordered_map<std::uint64_t, UiCachedTexture<SpriteUiSdlTexture>> textures;
     std::unique_ptr<GpuBufferUploadBatch> uploads;
+    std::vector<UiRenderVertex> remapped_vertices;
+    std::vector<std::uint8_t> vertex_remapped;
     std::uint32_t vertex_capacity = 0;
     std::uint32_t index_capacity = 0;
     bool geometry_uploaded = false;
@@ -373,8 +524,11 @@ inline void render_sprite_ui_sdl_gpu_frame(
     std::optional<SDL_FColor> destination_clear = std::nullopt, bool geometry_dirty = true) {
     const double started = cpu_sample ? monotonic_milliseconds() : 0;
     const auto released = prune_ui_texture_cache(
-        ui.textures, [device, &pool = ui.filters.pool](SpriteUiSdlTexture& entry) {
-            if (entry.width > 0 && entry.height > 0) {
+        ui.textures,
+        [device, &pool = ui.filters.pool, &atlas = ui.source_atlas](SpriteUiSdlTexture& entry) {
+            if (entry.is_atlased()) {
+                atlas.release_tile(entry.atlas.page_index);
+            } else if (entry.width > 0 && entry.height > 0) {
                 pool.recycle(device, entry.texture, entry.width, entry.height,
                              SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, SDL_GPU_SAMPLECOUNT_1,
                              SDL_GPU_TEXTUREUSAGE_SAMPLER);
@@ -429,43 +583,111 @@ inline void render_sprite_ui_sdl_gpu_frame(
     if (!ui.uploads)
         ui.uploads = std::make_unique<GpuBufferUploadBatch>(device);
     GpuBufferUploadBatch& uploads = *ui.uploads;
-    const bool upload_geometry =
-        geometry_dirty || !ui.geometry_uploaded || recreate_vertices || recreate_indices;
-    if (upload_geometry) {
-        uploads.update(ui.vertices, frame.vertices.data(), vertex_bytes);
-        uploads.update(ui.indices, frame.indices.data(), index_bytes);
-        ui.geometry_uploaded = true;
-    }
-    const double geometry_uploaded = cpu_sample ? monotonic_milliseconds() : 0;
+    const auto allocate_standalone_texture =
+        [&](std::uint32_t w, std::uint32_t h, const std::vector<std::uint8_t>& rgba) {
+            bool reused = false;
+            SDL_GPUTexture* texture = ui.filters.pool.acquire(
+                device, w, h, SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, SDL_GPU_SAMPLECOUNT_1,
+                SDL_GPU_TEXTUREUSAGE_SAMPLER, &reused);
+            OwnedSdlTexture texture_owner{texture, {device}};
+            uploads.upload_texture_region(texture, 0, 0, w, h, rgba);
+            static_cast<void>(texture_owner.release());
+            if (cpu_sample && !reused)
+                ++cpu_sample->textures_created;
+            return texture;
+        };
     bool textures_created_this_frame = false;
     for (const UiRenderTexture& source_texture : frame.textures) {
         if (ui.textures.contains(source_texture.id) || !source_texture.rgba) {
             continue;
         }
         textures_created_this_frame = true;
-        bool reused = false;
-        SDL_GPUTexture* texture = ui.filters.pool.acquire(
-            device, source_texture.width, source_texture.height,
-            SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, SDL_GPU_SAMPLECOUNT_1,
-            SDL_GPU_TEXTUREUSAGE_SAMPLER, &reused);
-        if (!texture)
-            gpu_error("SDL_CreateGPUTexture UI source");
-        OwnedSdlTexture texture_owner{texture, {device}};
-        uploads.upload_texture_region(texture, 0, 0, source_texture.width, source_texture.height,
-                                      *source_texture.rgba);
-        ui.textures.emplace(
-            source_texture.id,
-            UiCachedTexture<SpriteUiSdlTexture>{
-                SpriteUiSdlTexture{texture, source_texture.width, source_texture.height},
-                source_texture.rgba});
-        static_cast<void>(texture_owner.release());
-        if (cpu_sample) {
-            if (!reused)
+        SpriteUiSdlTexture entry{};
+        if (const auto alloc = ui.source_atlas.allocate(
+                device, uploads, source_texture.width, source_texture.height, *source_texture.rgba)) {
+            entry = {alloc->texture, source_texture.width, source_texture.height, alloc->placement};
+            if (cpu_sample && alloc->page_created)
                 ++cpu_sample->textures_created;
-            cpu_sample->texture_bytes += source_texture.rgba->size();
+        } else {
+            entry = {allocate_standalone_texture(source_texture.width, source_texture.height,
+                                                 *source_texture.rgba),
+                     source_texture.width, source_texture.height};
         }
+        ui.textures.emplace(source_texture.id,
+                            UiCachedTexture<SpriteUiSdlTexture>{entry, source_texture.rgba});
+        if (cpu_sample)
+            cpu_sample->texture_bytes += source_texture.rgba->size();
     }
     const double textures_uploaded = cpu_sample ? monotonic_milliseconds() : 0;
+    const bool upload_geometry = geometry_dirty || !ui.geometry_uploaded || recreate_vertices ||
+                                 recreate_indices || textures_created_this_frame;
+    if (upload_geometry) {
+        const UiRenderVertex* vertex_data = frame.vertices.data();
+        if (!ui.source_atlas.pages.empty() && !frame.draws.empty()) {
+            struct AtlasedDrawRef {
+                std::size_t idx_begin;
+                std::size_t idx_end;
+                SpriteUiSdlTexture* resource;
+            };
+            std::vector<AtlasedDrawRef> atlased_draws;
+            // Pass 1: find atlased draws and promote any texture sampled outside [0, 1].
+            for (const UiRenderDraw& draw : frame.draws) {
+                if (!draw.texture_id || draw.index_count == 0)
+                    continue;
+                const auto found = ui.textures.find(draw.texture_id);
+                if (found == ui.textures.end() || !found->second.resource.is_atlased())
+                    continue;
+                const std::size_t idx_end = std::min<std::size_t>(
+                    draw.first_index + draw.index_count, frame.indices.size());
+                bool out_of_unit_uv = false;
+                for (std::size_t ii = draw.first_index; ii < idx_end; ++ii) {
+                    const std::uint32_t vi = frame.indices[ii];
+                    if (vi >= frame.vertices.size())
+                        continue;
+                    const UiRenderVertex& v = frame.vertices[vi];
+                    if (v.u < -1e-4f || v.u > 1.0001f || v.v < -1e-4f || v.v > 1.0001f) {
+                        out_of_unit_uv = true;
+                        break;
+                    }
+                }
+                if (out_of_unit_uv) {
+                    if (const auto pixels = found->second.source.lock()) {
+                        auto& res = found->second.resource;
+                        SDL_GPUTexture* standalone =
+                            allocate_standalone_texture(res.width, res.height, *pixels);
+                        ui.source_atlas.release_tile(res.atlas.page_index);
+                        res = SpriteUiSdlTexture{standalone, res.width, res.height};
+                    }
+                } else {
+                    atlased_draws.push_back({draw.first_index, idx_end, &found->second.resource});
+                }
+            }
+            // Pass 2: remap vertices for all draws whose texture remained atlased.
+            if (!atlased_draws.empty()) {
+                ui.remapped_vertices.assign(frame.vertices.begin(), frame.vertices.end());
+                ui.vertex_remapped.assign(frame.vertices.size(), 0);
+                for (const AtlasedDrawRef& ref : atlased_draws) {
+                    if (!ref.resource->is_atlased())
+                        continue;
+                    const auto& pl = ref.resource->atlas;
+                    for (std::size_t ii = ref.idx_begin; ii < ref.idx_end; ++ii) {
+                        const std::uint32_t vi = frame.indices[ii];
+                        if (vi >= ui.remapped_vertices.size() || ui.vertex_remapped[vi])
+                            continue;
+                        ui.vertex_remapped[vi] = 1;
+                        UiRenderVertex& v = ui.remapped_vertices[vi];
+                        v.u = v.u * pl.u_scale + pl.u_bias;
+                        v.v = v.v * pl.v_scale + pl.v_bias;
+                    }
+                }
+                vertex_data = ui.remapped_vertices.data();
+            }
+        }
+        uploads.update(ui.vertices, vertex_data, vertex_bytes);
+        uploads.update(ui.indices, frame.indices.data(), index_bytes);
+        ui.geometry_uploaded = true;
+    }
+    const double geometry_uploaded = cpu_sample ? monotonic_milliseconds() : 0;
     uploads.record(command);
     const double upload_finished = cpu_sample ? monotonic_milliseconds() : 0;
 
@@ -691,7 +913,7 @@ inline void render_sprite_ui_sdl_gpu_frame(
             SDL_GPUTexture* overlay_target =
                 ui.overlay.ensure(device, frame.width, frame.height, target_format,
                                   &ui.filters.pool);
-            if (resized || upload_geometry || textures_created_this_frame || !ui.overlay_valid) {
+            if (resized || upload_geometry || !ui.overlay_valid) {
                 ui.overlay_valid = false;
                 SDL_GPUColorTargetInfo clear_target{};
                 clear_target.texture = overlay_target;
@@ -765,9 +987,9 @@ inline void render_sprite_ui_sdl_gpu_frame(
     }
     if (cpu_sample) {
         cpu_sample->resources_ms = resources_finished - started;
-        cpu_sample->geometry_upload_ms = geometry_uploaded - resources_finished;
-        cpu_sample->texture_upload_ms = textures_uploaded - geometry_uploaded;
-        cpu_sample->upload_batch_ms = upload_finished - textures_uploaded;
+        cpu_sample->texture_upload_ms = textures_uploaded - resources_finished;
+        cpu_sample->geometry_upload_ms = geometry_uploaded - textures_uploaded;
+        cpu_sample->upload_batch_ms = upload_finished - geometry_uploaded;
         cpu_sample->record_ms = monotonic_milliseconds() - upload_finished;
     }
 }
@@ -777,8 +999,10 @@ inline void release_sprite_ui_sdl_gpu_resources(SDL_GPUDevice* device, SpriteUiS
     ui.filters.release(device);
     for (const auto& [id, texture] : ui.textures) {
         static_cast<void>(id);
-        SDL_ReleaseGPUTexture(device, texture.resource.texture);
+        if (!texture.resource.is_atlased())
+            SDL_ReleaseGPUTexture(device, texture.resource.texture);
     }
+    ui.source_atlas.release_all(device);
     ui.layer.release(device);
     for (auto& group : ui.group_layers)
         group.release(device);

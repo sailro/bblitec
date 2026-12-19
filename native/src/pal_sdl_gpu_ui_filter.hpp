@@ -25,7 +25,7 @@ struct SdlUiTexturePool {
         std::size_t bytes = 0;
         std::uint64_t last_used_frame = 0;
     };
-    static constexpr std::uint64_t max_idle_frames = 120;
+    static constexpr std::uint64_t max_idle_frames = 1200;
     static constexpr std::size_t max_pooled_bytes = 64u * 1024u * 1024u;
 
     std::uint64_t frame_index = 0;
@@ -63,11 +63,10 @@ struct SdlUiTexturePool {
         if (!texture)
             return;
         const std::size_t bytes = estimate_bytes(w, h, f, samples);
-        if (bytes > max_pooled_bytes) {
-            SDL_ReleaseGPUTexture(device, texture);
-            return;
-        }
-        while (pooled_bytes + bytes > max_pooled_bytes && !entries.empty()) {
+        // Never reject or evict textures recycled in the current frame; enforce the byte cap
+        // against prior-frame entries and at frame boundaries in advance_frame().
+        while (pooled_bytes + bytes > max_pooled_bytes && !entries.empty() &&
+               entries.front().last_used_frame < frame_index) {
             SDL_ReleaseGPUTexture(device, entries.front().texture);
             pooled_bytes -= entries.front().bytes;
             entries.pop_front();
@@ -78,7 +77,9 @@ struct SdlUiTexturePool {
 
     void advance_frame(SDL_GPUDevice* device) noexcept {
         ++frame_index;
-        while (!entries.empty() && frame_index - entries.front().last_used_frame > max_idle_frames) {
+        while (!entries.empty() &&
+               (frame_index - entries.front().last_used_frame > max_idle_frames ||
+                pooled_bytes > max_pooled_bytes)) {
             SDL_ReleaseGPUTexture(device, entries.front().texture);
             pooled_bytes -= entries.front().bytes;
             entries.pop_front();
@@ -209,21 +210,68 @@ inline void render_ui_composite_sdl_gpu(
     SDL_GPUTextureFormat format, SDL_GPUBuffer* vertices, SDL_GPUBuffer* indices,
     SDL_GPUSampler* sampler, std::span<SDL_GPUGraphicsPipeline* const> composite_pipelines,
     UiFilterSdlResources& resources, const UiRenderFrame& frame, std::size_t index) {
+    const auto draw_composite_quad = [&](SDL_GPUTexture* destination,
+                                         SDL_GPUTexture* sampled_texture,
+                                         const UiLayerComposite& composite) {
+        SDL_GPUColorTargetInfo attachment{};
+        attachment.texture = destination;
+        attachment.load_op = SDL_GPU_LOADOP_LOAD;
+        attachment.store_op = SDL_GPU_STOREOP_STORE;
+        SdlRenderPass pass{SDL_BeginGPURenderPass(command, &attachment, 1, nullptr)};
+        if (!pass)
+            gpu_error("SDL_BeginGPURenderPass UI filter composite");
+        const SDL_GPUBufferBinding vertex_binding{vertices, 0}, index_binding{indices, 0};
+        const SDL_GPUTextureSamplerBinding texture{sampled_texture, sampler};
+        const auto destination_rect = ui_layer_target(frame, composite.destination).rect;
+        const auto projection =
+            ui_ortho_projection(static_cast<std::uint32_t>(destination_rect.width),
+                                static_cast<std::uint32_t>(destination_rect.height));
+        const std::array<float, 2> translation{0, 0};
+        SdlGpuWriteDevice{}.write_vertex_uniform(command, 0, projection.data(), sizeof(projection));
+        SdlGpuWriteDevice{}.write_vertex_uniform(command, 1, translation.data(),
+                                                 sizeof(translation));
+        for (auto pipeline : composite_pipelines) {
+            SDL_BindGPUGraphicsPipeline(pass, pipeline);
+            SDL_BindGPUVertexBuffers(pass, 0, &vertex_binding, 1);
+            SDL_BindGPUIndexBuffer(pass, &index_binding, SDL_GPU_INDEXELEMENTSIZE_32BIT);
+            SDL_BindGPUFragmentSamplers(pass, 0, &texture, 1);
+            SDL_DrawGPUIndexedPrimitives(pass, composite.index_count, 1, composite.first_index, 0,
+                                         0);
+        }
+        pass.end();
+    };
+    const auto& composite = frame.composites[index];
+    if (!composite.index_count)
+        return;
+    // Pass-through composite of a matching bounded layer skips allocating/copying a snapshot.
+    if (composite.filters.empty() && composite.blend != UiBlendMode::Difference &&
+        composite.source != 0 && composite.source != composite.destination) {
+        const auto source_rect = ui_layer_target(frame, composite.source).rect;
+        if (source_rect.x == composite.left && source_rect.y == composite.top &&
+            source_rect.width == static_cast<std::int32_t>(composite.width) &&
+            source_rect.height == static_cast<std::int32_t>(composite.height)) {
+            SDL_GPUTexture* source =
+                resources.target(device, command, root, format, frame, composite.source);
+            SDL_GPUTexture* destination =
+                resources.target(device, command, root, format, frame, composite.destination);
+            draw_composite_quad(destination, source, composite);
+            return;
+        }
+    }
     execute_ui_filter_composite(
         resources.workspaces, frame, index,
         [&](std::uint32_t layer_id) {
             return resources.target(device, command, root, format, frame, layer_id);
         },
         [](UiFilterSdlResources::Workspace& workspace) -> auto& { return workspace; },
-        [&](SDL_GPUTexture* source, UiFilterSdlResources::Texture& texture, const auto& composite,
+        [&](SDL_GPUTexture* source, UiFilterSdlResources::Texture& texture, const auto& comp,
             UiFilterCopyOrigin origin) {
             auto* snapshot =
-                texture.ensure(device, composite.width, composite.height, format, &resources.pool);
+                texture.ensure(device, comp.width, comp.height, format, &resources.pool);
             SdlCopyPass copy{SDL_BeginGPUCopyPass(command)};
             const SDL_GPUTextureLocation from{source, 0, 0, origin.x, origin.y, 0};
             const SDL_GPUTextureLocation to{snapshot, 0, 0, 0, 0, 0};
-            SDL_CopyGPUTextureToTexture(copy, &from, &to, composite.width, composite.height, 1,
-                                        false);
+            SDL_CopyGPUTextureToTexture(copy, &from, &to, comp.width, comp.height, 1, false);
             copy.end();
         },
         [&] { resources.ensure_pipeline(device); },
@@ -253,36 +301,17 @@ inline void render_ui_composite_sdl_gpu(
             }
         },
         [&](SDL_GPUTexture* destination, UiFilterTargets<UiFilterSdlResources::Texture>& textures,
-            const auto& composite, const auto& plan) {
-            SDL_GPUColorTargetInfo attachment{};
-            attachment.texture = destination;
-            attachment.load_op = SDL_GPU_LOADOP_LOAD;
-            attachment.store_op = SDL_GPU_STOREOP_STORE;
-            SdlRenderPass pass{SDL_BeginGPURenderPass(command, &attachment, 1, nullptr)};
-            if (!pass)
-                gpu_error("SDL_BeginGPURenderPass UI filter composite");
-            const SDL_GPUBufferBinding vertex_binding{vertices, 0}, index_binding{indices, 0};
-            const SDL_GPUTextureSamplerBinding texture{textures.get(plan.result).value, sampler};
-            const auto destination_rect = ui_layer_target(frame, composite.destination).rect;
-            const auto projection = ui_ortho_projection(
-                static_cast<std::uint32_t>(destination_rect.width),
-                static_cast<std::uint32_t>(destination_rect.height));
-            const std::array<float, 2> translation{0, 0};
-            SdlGpuWriteDevice{}.write_vertex_uniform(command, 0, projection.data(),
-                                                     sizeof(projection));
-            SdlGpuWriteDevice{}.write_vertex_uniform(command, 1, translation.data(),
-                                                     sizeof(translation));
-            for (auto pipeline : composite_pipelines) {
-                SDL_BindGPUGraphicsPipeline(pass, pipeline);
-                SDL_BindGPUVertexBuffers(pass, 0, &vertex_binding, 1);
-                SDL_BindGPUIndexBuffer(pass, &index_binding, SDL_GPU_INDEXELEMENTSIZE_32BIT);
-                SDL_BindGPUFragmentSamplers(pass, 0, &texture, 1);
-                SDL_DrawGPUIndexedPrimitives(pass, composite.index_count, 1, composite.first_index,
-                                             0, 0);
-            }
-            pass.end();
+            const auto& comp, const auto& plan) {
+            draw_composite_quad(destination, textures.get(plan.result).value, comp);
         },
         [&](auto& target) { target.release(device, &resources.pool); });
+    // Return transient workspace targets to the pool immediately so later composites
+    // in the same frame reuse them instead of creating fresh committed resources.
+    if (index < resources.workspaces.size()) {
+        resources.workspaces[index].release([&](UiFilterSdlResources::Texture& target) {
+            target.release(device, &resources.pool);
+        });
+    }
 }
 
 } // namespace bbl::pal
