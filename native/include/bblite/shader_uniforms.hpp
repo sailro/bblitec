@@ -23,16 +23,23 @@ struct ShaderUniformRangeUpdates {
     std::vector<std::pair<std::weak_ptr<const SceneState>, js::Callback<void(double)>>> scenes;
 };
 
-struct ShaderUniformNameHash {
-    using is_transparent = void;
-    std::size_t operator()(std::string_view key) const noexcept {
-        return std::hash<std::string_view>{}(key);
-    }
-};
-
 struct ShaderUniformState {
+    struct NameSlotEntry {
+        std::uint64_t hash = 0;
+        std::uint32_t slot = invalid_handle;
+    };
+
+    static constexpr std::uint64_t hash_name(std::string_view key) noexcept {
+        std::uint64_t h = 14695981039346656037ULL;
+        for (const unsigned char ch : key) {
+            h ^= ch;
+            h *= 1099511628211ULL;
+        }
+        return h;
+    }
+
     std::vector<ShaderUniformSlot> slots;
-    std::unordered_map<std::string, std::size_t, ShaderUniformNameHash, std::equal_to<>> name_to_slot;
+    std::vector<NameSlotEntry> name_table;
     std::vector<std::uint32_t> offset_to_slot;
     double version = 0;
     double ubo_version = 0;
@@ -43,12 +50,21 @@ struct ShaderUniformState {
     std::shared_ptr<const ShaderUniformState> source;
 
     void rebuild_indexes() {
-        name_to_slot.clear();
-        name_to_slot.reserve(slots.size());
+        std::size_t cap = 16;
+        while (cap < slots.size() * 2)
+            cap <<= 1;
+        name_table.assign(slots.empty() ? 0u : cap, NameSlotEntry{});
+        const std::size_t mask = name_table.empty() ? 0u : name_table.size() - 1;
         std::uint32_t max_offset = 0;
         bool has_offset = false;
         for (std::size_t index = 0; index < slots.size(); ++index) {
-            name_to_slot[slots[index].name] = index;
+            const std::string_view key = slots[index].name;
+            const std::uint64_t h = hash_name(key);
+            std::size_t pos = static_cast<std::size_t>(h) & mask;
+            while (name_table[pos].slot != invalid_handle &&
+                   !(name_table[pos].hash == h && slots[name_table[pos].slot].name == key))
+                pos = (pos + 1) & mask;
+            name_table[pos] = {h, static_cast<std::uint32_t>(index)};
             if (slots[index].offset != invalid_handle) {
                 max_offset = std::max(max_offset, slots[index].offset);
                 has_offset = true;
@@ -62,13 +78,23 @@ struct ShaderUniformState {
         }
     }
 
-    ShaderUniformSlot* find_by_name(std::string_view name) {
-        if (const auto found = name_to_slot.find(name); found != name_to_slot.end())
-            return &slots[found->second];
-        return nullptr;
+    ShaderUniformSlot* find_by_name(std::string_view name) noexcept {
+        if (name_table.empty())
+            return nullptr;
+        const std::uint64_t h = hash_name(name);
+        const std::size_t mask = name_table.size() - 1;
+        std::size_t pos = static_cast<std::size_t>(h) & mask;
+        while (true) {
+            const NameSlotEntry& entry = name_table[pos];
+            if (entry.slot == invalid_handle)
+                return nullptr;
+            if (entry.hash == h && slots[entry.slot].name == name)
+                return &slots[entry.slot];
+            pos = (pos + 1) & mask;
+        }
     }
 
-    ShaderUniformSlot* find_by_offset(std::uint32_t offset) {
+    ShaderUniformSlot* find_by_offset(std::uint32_t offset) noexcept {
         if (offset < offset_to_slot.size()) {
             const std::uint32_t index = offset_to_slot[offset];
             if (index != invalid_handle)
@@ -129,6 +155,56 @@ struct ShaderUniformInput {
         return 0.0;
     }
 };
+
+/**
+ * Contiguous f32/scalar fast path for `set_shader_uniform_slot`: avoids per-lane
+ * `ShaderUniformInput::load` dispatch, `math_fround` on already-f32 lanes, and
+ * bounds-checked `TypedArray::load`/`store` while preserving exact IEEE-754 `!=`
+ * change detection (`-0.0 == +0.0`, `NaN != NaN`) and version increments.
+ * Returns true if handled (written or unchanged), false to fall back.
+ */
+inline bool try_write_shader_uniform_fast(ShaderUniformState& state, ShaderUniformSlot& slot,
+                                          const ShaderUniformInput& input) noexcept {
+    if (!slot.value.owns_elements())
+        return false;
+    const std::size_t count = slot.value.size();
+    if (input.size() != count)
+        return false;
+    float* dst = slot.value.data();
+    bool changed = false;
+    if (input.kind == ShaderUniformInput::Kind::f32) {
+        const auto* src = static_cast<const float*>(input.data);
+        for (std::size_t i = 0; i < count; ++i) {
+            if (dst[i] != src[i]) {
+                dst[i] = src[i];
+                changed = true;
+            }
+        }
+    } else if (input.kind == ShaderUniformInput::Kind::scalar) {
+        const float v = static_cast<float>(js::math_fround(input.scalar_value));
+        if (dst[0] != v) {
+            dst[0] = v;
+            changed = true;
+        }
+    } else if (input.kind == ShaderUniformInput::Kind::f64) {
+        const auto* src = static_cast<const double*>(input.data);
+        for (std::size_t i = 0; i < count; ++i) {
+            const float v = static_cast<float>(js::math_fround(src[i]));
+            if (dst[i] != v) {
+                dst[i] = v;
+                changed = true;
+            }
+        }
+    } else {
+        return false;
+    }
+    if (changed) {
+        (*slot.version) = (js::bitwise_or((*slot.version), 0.0) + 1.0);
+        state.version++;
+        state.ubo_version = state.version;
+    }
+    return true;
+}
 
 /**
  * One entry of a slot map a ShaderMaterial view installs: its key, the

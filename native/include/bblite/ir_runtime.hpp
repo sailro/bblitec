@@ -259,167 +259,376 @@ namespace detail {
 
 class Value {
 public:
-    using Storage = std::variant<Undefined, Null, bool, double, std::string, BigInt, ObjectRef,
-                                 Array<Value>, Function, Hole, EngineObject>;
+    enum class Tag : std::uint8_t {
+        Undefined = 0,
+        Null = 1,
+        Bool = 2,
+        Number = 3,
+        Hole = 4,
+        // All tags <= Hole are trivially copyable and trivially destructible.
+        Object = 5,
+        Array = 6,
+        String = 7,
+        Function = 8,
+        BigInt = 9,
+        EngineObject = 10,
+    };
 
-    Value() noexcept { new (&storage_) Storage(); }
-    explicit Value(Undefined) noexcept : Value() {}
-    explicit Value(Null) noexcept { new (&storage_) Storage(std::in_place_type<Null>); }
-    explicit Value(bool value) { new (&storage_) Storage(std::in_place_type<bool>, value); }
-    explicit Value(double value) { new (&storage_) Storage(std::in_place_type<double>, value); }
-    explicit Value(std::string value) {
-        new (&storage_) Storage(std::in_place_type<std::string>, std::move(value));
-    }
+    Value() noexcept : empty_{}, tag_(Tag::Undefined) {}
+    explicit Value(Undefined) noexcept : empty_{}, tag_(Tag::Undefined) {}
+    explicit Value(Null) noexcept : empty_{}, tag_(Tag::Null) {}
+    explicit Value(bool value) noexcept : bool_(value), tag_(Tag::Bool) {}
+    explicit Value(double value) noexcept : number_(value), tag_(Tag::Number) {}
+    explicit Value(Hole) noexcept : empty_{}, tag_(Tag::Hole) {}
+    explicit Value(std::string value) : string_(std::move(value)), tag_(Tag::String) {}
     explicit Value(const char*) = delete;
-    explicit Value(BigInt value) {
-        new (&storage_) Storage(std::in_place_type<BigInt>, std::move(value));
+    explicit Value(BigInt value) : bigint_(std::move(value)), tag_(Tag::BigInt) {}
+    explicit Value(ObjectRef value)
+        : object_(present(std::move(value), "An object value without its object.")),
+          tag_(Tag::Object) {}
+    explicit Value(Array<Value> value) : array_(std::move(value)), tag_(Tag::Array) {}
+    explicit Value(EngineObject value) : engine_(std::move(value)), tag_(Tag::EngineObject) {}
+    explicit Value(Function value)
+        : function_(present(std::move(value), "A function value without its function.")),
+          tag_(Tag::Function) {}
+
+    // Trivial primitives copy, move, and destroy inline in 1-2 instructions without
+    // jumping through std::variant's visitation tables.
+    Value(const Value& other) : empty_{}, tag_(other.tag_) {
+        if (tag_ == Tag::Number) {
+            number_ = other.number_;
+        } else if (tag_ == Tag::Bool) {
+            bool_ = other.bool_;
+        } else if (tag_ > Tag::Hole) {
+            copy_non_trivial(other);
+        }
     }
-    explicit Value(ObjectRef value) {
-        new (&storage_) Storage(std::in_place_type<ObjectRef>,
-                                present(std::move(value), "An object value without its object."));
+    Value(Value&& other) noexcept : empty_{}, tag_(other.tag_) {
+        if (tag_ == Tag::Number) {
+            number_ = other.number_;
+        } else if (tag_ == Tag::Bool) {
+            bool_ = other.bool_;
+        } else if (tag_ > Tag::Hole) {
+            move_non_trivial(std::move(other));
+        }
     }
-    explicit Value(Array<Value> value) {
-        new (&storage_) Storage(std::in_place_type<Array<Value>>, std::move(value));
-    }
-    explicit Value(Hole) noexcept { new (&storage_) Storage(std::in_place_type<Hole>); }
-    explicit Value(EngineObject value) {
-        new (&storage_) Storage(std::in_place_type<EngineObject>, std::move(value));
-    }
-    explicit Value(Function value) {
-        new (&storage_)
-            Storage(std::in_place_type<Function>,
-                    present(std::move(value), "A function value without its function."));
-    }
-    // Copies, moves and destruction name the held alternative directly: the
-    // variant's own visit is a dispatch most values (numbers, objects) need
-    // not pay, and a primitive holds nothing to destroy.
-    Value(const Value& other) { copy_from(other.storage_); }
-    Value(Value&& other) noexcept { move_from(std::move(other.storage_)); }
     Value& operator=(const Value& other) {
         if (this != &other) {
-            if (is_trivial_alternative(storage_.index()) &&
-                is_nothrow_copy_alternative(other.storage_.index())) {
-                copy_from(other.storage_);
+            if (tag_ <= Tag::Hole && other.tag_ <= Tag::Hole) {
+                tag_ = other.tag_;
+                if (tag_ == Tag::Number)
+                    number_ = other.number_;
+                else if (tag_ == Tag::Bool)
+                    bool_ = other.bool_;
             } else {
-                // A copy first: `other` may be held by what this value holds,
-                // or copying `other` (string / BigInt) may throw on OOM.
-                Value copy(other);
-                destroy();
-                move_from(std::move(copy.storage_));
+                assign_copy_slow(other);
             }
         }
         return *this;
     }
     Value& operator=(Value&& other) noexcept {
         if (this != &other) {
-            if (is_trivial_alternative(storage_.index())) {
-                move_from(std::move(other.storage_));
+            if (tag_ <= Tag::Hole && other.tag_ <= Tag::Hole) {
+                tag_ = other.tag_;
+                if (tag_ == Tag::Number)
+                    number_ = other.number_;
+                else if (tag_ == Tag::Bool)
+                    bool_ = other.bool_;
             } else {
-                Value moved(std::move(other));
-                destroy();
-                move_from(std::move(moved.storage_));
+                assign_move_slow(std::move(other));
             }
         }
         return *this;
     }
-    ~Value() { destroy(); }
+    ~Value() noexcept {
+        if (tag_ > Tag::Hole)
+            destroy_non_trivial();
+    }
 
-    [[nodiscard]] const Storage& storage() const { return storage_; }
-    template <typename T> [[nodiscard]] const T* get_if() const {
-        return std::get_if<T>(&storage_);
+    [[nodiscard]] Tag tag() const noexcept { return tag_; }
+
+    template <typename T> [[nodiscard]] const T* get_if() const noexcept {
+        if constexpr (std::is_same_v<T, Undefined>) {
+            static constexpr Undefined u{};
+            return tag_ == Tag::Undefined ? &u : nullptr;
+        } else if constexpr (std::is_same_v<T, Null>) {
+            static constexpr Null n{};
+            return tag_ == Tag::Null ? &n : nullptr;
+        } else if constexpr (std::is_same_v<T, Hole>) {
+            static constexpr Hole h{};
+            return tag_ == Tag::Hole ? &h : nullptr;
+        } else if constexpr (std::is_same_v<T, bool>) {
+            return tag_ == Tag::Bool ? &bool_ : nullptr;
+        } else if constexpr (std::is_same_v<T, double>) {
+            return tag_ == Tag::Number ? &number_ : nullptr;
+        } else if constexpr (std::is_same_v<T, ObjectRef>) {
+            return tag_ == Tag::Object ? &object_ : nullptr;
+        } else if constexpr (std::is_same_v<T, Array<Value>>) {
+            return tag_ == Tag::Array ? &array_ : nullptr;
+        } else if constexpr (std::is_same_v<T, std::string>) {
+            return tag_ == Tag::String ? &string_ : nullptr;
+        } else if constexpr (std::is_same_v<T, Function>) {
+            return tag_ == Tag::Function ? &function_ : nullptr;
+        } else if constexpr (std::is_same_v<T, BigInt>) {
+            return tag_ == Tag::BigInt ? &bigint_ : nullptr;
+        } else if constexpr (std::is_same_v<T, EngineObject>) {
+            return tag_ == Tag::EngineObject ? &engine_ : nullptr;
+        } else {
+            static_assert(!sizeof(T*), "Unsupported bbl::ir::Value::get_if<T> alternative.");
+        }
     }
-    template <typename T> [[nodiscard]] bool is() const {
-        return std::holds_alternative<T>(storage_);
+
+    template <typename T> [[nodiscard]] bool is() const noexcept {
+        if constexpr (std::is_same_v<T, Undefined>)
+            return tag_ == Tag::Undefined;
+        else if constexpr (std::is_same_v<T, Null>)
+            return tag_ == Tag::Null;
+        else if constexpr (std::is_same_v<T, Hole>)
+            return tag_ == Tag::Hole;
+        else if constexpr (std::is_same_v<T, bool>)
+            return tag_ == Tag::Bool;
+        else if constexpr (std::is_same_v<T, double>)
+            return tag_ == Tag::Number;
+        else if constexpr (std::is_same_v<T, ObjectRef>)
+            return tag_ == Tag::Object;
+        else if constexpr (std::is_same_v<T, Array<Value>>)
+            return tag_ == Tag::Array;
+        else if constexpr (std::is_same_v<T, std::string>)
+            return tag_ == Tag::String;
+        else if constexpr (std::is_same_v<T, Function>)
+            return tag_ == Tag::Function;
+        else if constexpr (std::is_same_v<T, BigInt>)
+            return tag_ == Tag::BigInt;
+        else if constexpr (std::is_same_v<T, EngineObject>)
+            return tag_ == Tag::EngineObject;
+        else
+            static_assert(!sizeof(T*), "Unsupported bbl::ir::Value::is<T> alternative.");
     }
-    void gc_trace(const js::TraceVisitor& visitor) const { visitor(storage_); }
+
+    template <typename Visitor> decltype(auto) visit(Visitor&& visitor) const {
+        switch (tag_) {
+        case Tag::Undefined:
+            return std::forward<Visitor>(visitor)(Undefined{});
+        case Tag::Null:
+            return std::forward<Visitor>(visitor)(Null{});
+        case Tag::Bool:
+            return std::forward<Visitor>(visitor)(bool_);
+        case Tag::Number:
+            return std::forward<Visitor>(visitor)(number_);
+        case Tag::Hole:
+            return std::forward<Visitor>(visitor)(Hole{});
+        case Tag::Object:
+            return std::forward<Visitor>(visitor)(object_);
+        case Tag::Array:
+            return std::forward<Visitor>(visitor)(array_);
+        case Tag::String:
+            return std::forward<Visitor>(visitor)(string_);
+        case Tag::Function:
+            return std::forward<Visitor>(visitor)(function_);
+        case Tag::BigInt:
+            return std::forward<Visitor>(visitor)(bigint_);
+        case Tag::EngineObject:
+            return std::forward<Visitor>(visitor)(engine_);
+        }
+        std::abort();
+    }
+
+    void gc_trace(const js::TraceVisitor& visitor) const {
+        switch (tag_) {
+        case Tag::Object:
+            visitor(object_);
+            return;
+        case Tag::Array:
+            visitor(array_);
+            return;
+        case Tag::Function:
+            visitor(function_);
+            return;
+        case Tag::EngineObject:
+            visitor(engine_);
+            return;
+        default:
+            return;
+        }
+    }
 
     /** Strict equality (`===`): NaN equals nothing, objects compare by identity. */
     [[nodiscard]] friend bool operator==(const Value& left, const Value& right) {
-        return std::visit(
-            [&](const auto& held) {
-                using Held = std::decay_t<decltype(held)>;
-                const auto* other = right.get_if<Held>();
-                if (!other)
-                    return false;
-                if constexpr (std::is_same_v<Held, Undefined> || std::is_same_v<Held, Null> ||
-                              std::is_same_v<Held, Hole>)
-                    return true;
-                else
-                    return held == *other;
-            },
-            left.storage_);
+        if (left.tag_ != right.tag_)
+            return false;
+        switch (left.tag_) {
+        case Tag::Undefined:
+        case Tag::Null:
+        case Tag::Hole:
+            return true;
+        case Tag::Bool:
+            return left.bool_ == right.bool_;
+        case Tag::Number:
+            return left.number_ == right.number_;
+        case Tag::Object:
+            return left.object_ == right.object_;
+        case Tag::Array:
+            return left.array_ == right.array_;
+        case Tag::String:
+            return left.string_ == right.string_;
+        case Tag::Function:
+            return left.function_ == right.function_;
+        case Tag::BigInt:
+            return left.bigint_ == right.bigint_;
+        case Tag::EngineObject:
+            return left.engine_ == right.engine_;
+        }
+        return false;
     }
 
 private:
+    struct Empty {};
+
     template <typename T> static T present(T value, const char* message) {
         if (!value)
             throw std::logic_error(message);
         return value;
     }
-    template <typename T, std::size_t index = 0> static constexpr std::size_t index_of() {
-        if constexpr (std::is_same_v<std::variant_alternative_t<index, Storage>, T>)
-            return index;
-        else
-            return index_of<T, index + 1>();
-    }
-    static constexpr bool is_trivial_alternative(std::size_t index) noexcept {
-        return index == index_of<Undefined>() || index == index_of<Null>() ||
-               index == index_of<bool>() || index == index_of<double>() ||
-               index == index_of<Hole>();
-    }
-    static constexpr bool is_nothrow_copy_alternative(std::size_t index) noexcept {
-        return index != index_of<std::string>() && index != index_of<BigInt>();
-    }
-    /** Builds `storage_` as a copy of `held`'s alternative, named directly. */
-    void copy_from(const Storage& held) {
-        switch (held.index()) {
-        case index_of<double>():
-            new (&storage_) Storage(std::in_place_type<double>, *std::get_if<double>(&held));
+
+    BBLITE_NOINLINE void copy_non_trivial(const Value& other) {
+        switch (other.tag_) {
+        case Tag::Object:
+            new (&object_) ObjectRef(other.object_);
             return;
-        case index_of<ObjectRef>():
-            new (&storage_) Storage(std::in_place_type<ObjectRef>, *std::get_if<ObjectRef>(&held));
+        case Tag::Array:
+            new (&array_) Array<Value>(other.array_);
             return;
-        case index_of<Undefined>():
-            new (&storage_) Storage();
+        case Tag::String:
+            new (&string_) std::string(other.string_);
             return;
-        case index_of<bool>():
-            new (&storage_) Storage(std::in_place_type<bool>, *std::get_if<bool>(&held));
+        case Tag::Function:
+            new (&function_) Function(other.function_);
             return;
-        case index_of<Array<Value>>():
-            new (&storage_)
-                Storage(std::in_place_type<Array<Value>>, *std::get_if<Array<Value>>(&held));
+        case Tag::BigInt:
+            new (&bigint_) BigInt(other.bigint_);
+            return;
+        case Tag::EngineObject:
+            new (&engine_) EngineObject(other.engine_);
             return;
         default:
-            new (&storage_) Storage(held);
+            return;
         }
     }
-    /** Builds `storage_` from `held`'s alternative, moved. */
-    void move_from(Storage&& held) noexcept {
-        switch (held.index()) {
-        case index_of<double>():
-            new (&storage_) Storage(std::in_place_type<double>, *std::get_if<double>(&held));
+
+    BBLITE_NOINLINE void move_non_trivial(Value&& other) noexcept {
+        switch (other.tag_) {
+        case Tag::Object:
+            new (&object_) ObjectRef(std::move(other.object_));
+            other.object_.~ObjectRef();
+            other.tag_ = Tag::Undefined;
             return;
-        case index_of<ObjectRef>():
-            new (&storage_)
-                Storage(std::in_place_type<ObjectRef>, std::move(*std::get_if<ObjectRef>(&held)));
+        case Tag::Array:
+            new (&array_) Array<Value>(std::move(other.array_));
+            other.array_.~Array<Value>();
+            other.tag_ = Tag::Undefined;
             return;
-        case index_of<Undefined>():
-            new (&storage_) Storage();
+        case Tag::String:
+            new (&string_) std::string(std::move(other.string_));
+            other.string_.~basic_string();
+            other.tag_ = Tag::Undefined;
             return;
-        case index_of<Array<Value>>():
-            new (&storage_) Storage(std::in_place_type<Array<Value>>,
-                                    std::move(*std::get_if<Array<Value>>(&held)));
+        case Tag::Function:
+            new (&function_) Function(std::move(other.function_));
+            other.function_.~Function();
+            other.tag_ = Tag::Undefined;
+            return;
+        case Tag::BigInt:
+            new (&bigint_) BigInt(std::move(other.bigint_));
+            other.bigint_.~BigInt();
+            other.tag_ = Tag::Undefined;
+            return;
+        case Tag::EngineObject:
+            new (&engine_) EngineObject(std::move(other.engine_));
+            other.engine_.~EngineObject();
+            other.tag_ = Tag::Undefined;
             return;
         default:
-            new (&storage_) Storage(std::move(held));
+            return;
         }
     }
-    /** Ends `storage_` cleanly via the variant's own destructor. */
-    void destroy() noexcept { storage_.~Storage(); }
+
+    BBLITE_NOINLINE void destroy_non_trivial() noexcept {
+        switch (tag_) {
+        case Tag::Object:
+            object_.~ObjectRef();
+            return;
+        case Tag::Array:
+            array_.~Array<Value>();
+            return;
+        case Tag::String:
+            string_.~basic_string();
+            return;
+        case Tag::Function:
+            function_.~Function();
+            return;
+        case Tag::BigInt:
+            bigint_.~BigInt();
+            return;
+        case Tag::EngineObject:
+            engine_.~EngineObject();
+            return;
+        default:
+            return;
+        }
+    }
+
+    BBLITE_NOINLINE void assign_copy_slow(const Value& other) {
+        if (tag_ <= Tag::Hole && other.tag_ != Tag::String && other.tag_ != Tag::BigInt) {
+            tag_ = other.tag_;
+            copy_non_trivial(other);
+            return;
+        }
+        // Copy first: `other` may be owned by what this value holds, or copying
+        // a string/BigInt may throw on OOM.
+        Value copy(other);
+        if (tag_ > Tag::Hole)
+            destroy_non_trivial();
+        tag_ = copy.tag_;
+        if (tag_ == Tag::Number) {
+            number_ = copy.number_;
+        } else if (tag_ == Tag::Bool) {
+            bool_ = copy.bool_;
+        } else if (tag_ > Tag::Hole) {
+            move_non_trivial(std::move(copy));
+        }
+    }
+
+    BBLITE_NOINLINE void assign_move_slow(Value&& other) noexcept {
+        if (tag_ <= Tag::Hole) {
+            // `operator=(Value&&)` already handled both-trivial, so `other.tag_ > Tag::Hole`.
+            tag_ = other.tag_;
+            move_non_trivial(std::move(other));
+            return;
+        }
+        Value moved(std::move(other));
+        destroy_non_trivial();
+        tag_ = moved.tag_;
+        if (tag_ == Tag::Number) {
+            number_ = moved.number_;
+        } else if (tag_ == Tag::Bool) {
+            bool_ = moved.bool_;
+        } else if (tag_ > Tag::Hole) {
+            move_non_trivial(std::move(moved));
+        }
+    }
 
     union {
-        Storage storage_;
+        Empty empty_;
+        bool bool_;
+        double number_;
+        ObjectRef object_;
+        Array<Value> array_;
+        std::string string_;
+        Function function_;
+        BigInt bigint_;
+        EngineObject engine_;
     };
+    Tag tag_;
 };
 
 /**
@@ -1005,29 +1214,27 @@ namespace detail {
 /** SameValueZero's hash: a number by its value (-0 as 0, every NaN one), an object by its identity. */
 struct KeyHash {
     std::size_t operator()(const Value& key) const {
-        return std::visit(
-            [&](const auto& held) -> std::size_t {
-                using Held = std::decay_t<decltype(held)>;
-                if constexpr (std::is_same_v<Held, double>)
-                    return held == 0.0 ? 0u : std::isnan(held) ? 1u : std::hash<double>{}(held);
-                else if constexpr (std::is_same_v<Held, std::string>)
-                    return std::hash<std::string>{}(held);
-                else if constexpr (std::is_same_v<Held, bool>)
-                    return held ? 3u : 2u;
-                else if constexpr (std::is_same_v<Held, BigInt>)
-                    return held.hash();
-                else if constexpr (std::is_same_v<Held, ObjectRef>)
-                    return std::hash<const void*>{}(held.get());
-                else if constexpr (std::is_same_v<Held, Array<Value>>)
-                    return std::hash<const void*>{}(held.identity());
-                else if constexpr (std::is_same_v<Held, Function>)
-                    return std::hash<std::size_t>{}(held.identity());
-                else if constexpr (std::is_same_v<Held, EngineObject>)
-                    return held.hash();
-                else
-                    return 4u + key.storage().index();
-            },
-            key.storage());
+        return key.visit([&](const auto& held) -> std::size_t {
+            using Held = std::decay_t<decltype(held)>;
+            if constexpr (std::is_same_v<Held, double>)
+                return held == 0.0 ? 0u : std::isnan(held) ? 1u : std::hash<double>{}(held);
+            else if constexpr (std::is_same_v<Held, std::string>)
+                return std::hash<std::string>{}(held);
+            else if constexpr (std::is_same_v<Held, bool>)
+                return held ? 3u : 2u;
+            else if constexpr (std::is_same_v<Held, BigInt>)
+                return held.hash();
+            else if constexpr (std::is_same_v<Held, ObjectRef>)
+                return std::hash<const void*>{}(held.get());
+            else if constexpr (std::is_same_v<Held, Array<Value>>)
+                return std::hash<const void*>{}(held.identity());
+            else if constexpr (std::is_same_v<Held, Function>)
+                return std::hash<std::size_t>{}(held.identity());
+            else if constexpr (std::is_same_v<Held, EngineObject>)
+                return held.hash();
+            else
+                return 4u + static_cast<std::size_t>(key.tag());
+        });
     }
 };
 
@@ -1397,9 +1604,9 @@ private:
     return derives(class_of(value), cls);
 }
 
-/** A read or write site's 4-entry polymorphic inline cache. */
+/** A read or write site's 8-entry polymorphic inline cache. */
 struct PropertyCache {
-    static constexpr std::uint8_t capacity = 4;
+    static constexpr std::uint8_t capacity = 8;
     enum class Kind : std::uint8_t { data, transition, absent, class_accessor, class_method };
     struct Entry {
         const Shape* shape;
@@ -1418,13 +1625,10 @@ struct PropertyCache {
     [[nodiscard]] const Entry* find_read(const Shape* current, std::string_view key) const noexcept {
         for (std::uint8_t i = 0; i < count; ++i) {
             const Entry& e = entries[i];
-            if (e.kind == Kind::transition)
-                continue;
-            if (e.version == 0) {
-                if (e.shape == current)
-                    return &e;
-            } else if (current->version() == e.version && e.slot < current->properties().size() &&
-                       current->properties()[e.slot].key == key) {
+            if (e.shape == current && e.version == 0 && e.kind != Kind::transition)
+                return &e;
+            if (e.version != 0 && e.kind != Kind::transition && current->version() == e.version &&
+                e.slot < current->properties().size() && current->properties()[e.slot].key == key) {
                 return &e;
             }
         }
@@ -1463,9 +1667,9 @@ struct PropertyCache {
     }
 };
 
-/** A method call's 4-entry polymorphic inline cache. */
+/** A method call's 8-entry polymorphic inline cache. */
 struct MethodCache {
-    static constexpr std::uint8_t capacity = 4;
+    static constexpr std::uint8_t capacity = 8;
     struct Entry {
         const Shape* shape;
         /** The class method, or null where the call reads an own property holding a function. */
@@ -1573,30 +1777,28 @@ namespace detail {
 [[nodiscard]] inline Value box(BigInt value) { return Value(std::move(value)); }
 
 [[nodiscard]] inline std::string type_name(const Value& value) {
-    return std::visit(
-        [](const auto& held) -> std::string {
-            using Held = std::decay_t<decltype(held)>;
-            if constexpr (std::is_same_v<Held, Undefined> || std::is_same_v<Held, Hole>)
-                return "undefined";
-            else if constexpr (std::is_same_v<Held, Null>)
-                return "null";
-            else if constexpr (std::is_same_v<Held, bool>)
-                return "boolean";
-            else if constexpr (std::is_same_v<Held, double>)
-                return "number";
-            else if constexpr (std::is_same_v<Held, std::string>)
-                return "string";
-            else if constexpr (std::is_same_v<Held, BigInt>)
-                return "bigint";
-            else if constexpr (std::is_same_v<Held, ObjectRef> ||
-                               std::is_same_v<Held, EngineObject>)
-                return "object";
-            else if constexpr (std::is_same_v<Held, Array<Value>>)
-                return "array";
-            else
-                return "function";
-        },
-        value.storage());
+    return value.visit([](const auto& held) -> std::string {
+        using Held = std::decay_t<decltype(held)>;
+        if constexpr (std::is_same_v<Held, Undefined> || std::is_same_v<Held, Hole>)
+            return "undefined";
+        else if constexpr (std::is_same_v<Held, Null>)
+            return "null";
+        else if constexpr (std::is_same_v<Held, bool>)
+            return "boolean";
+        else if constexpr (std::is_same_v<Held, double>)
+            return "number";
+        else if constexpr (std::is_same_v<Held, std::string>)
+            return "string";
+        else if constexpr (std::is_same_v<Held, BigInt>)
+            return "bigint";
+        else if constexpr (std::is_same_v<Held, ObjectRef> ||
+                           std::is_same_v<Held, EngineObject>)
+            return "object";
+        else if constexpr (std::is_same_v<Held, Array<Value>>)
+            return "array";
+        else
+            return "function";
+    });
 }
 
 /**
@@ -1673,19 +1875,22 @@ template <typename T, typename Convert>
 [[nodiscard]] inline bool truthy(const std::string& value) { return !value.empty(); }
 [[nodiscard]] inline bool truthy(const BigInt& value) { return !value.is_zero(); }
 [[nodiscard]] inline bool truthy(const Value& value) {
-    return std::visit(
-        [](const auto& held) {
-            using Held = std::decay_t<decltype(held)>;
-            if constexpr (std::is_same_v<Held, Undefined> || std::is_same_v<Held, Null> ||
-                          std::is_same_v<Held, Hole>)
-                return false;
-            else if constexpr (std::is_same_v<Held, bool> || std::is_same_v<Held, double> ||
-                               std::is_same_v<Held, std::string> || std::is_same_v<Held, BigInt>)
-                return truthy(held);
-            else
-                return true;
-        },
-        value.storage());
+    switch (value.tag()) {
+    case Value::Tag::Undefined:
+    case Value::Tag::Null:
+    case Value::Tag::Hole:
+        return false;
+    case Value::Tag::Bool:
+        return *value.get_if<bool>();
+    case Value::Tag::Number:
+        return js::number_truthy(*value.get_if<double>());
+    case Value::Tag::String:
+        return !value.get_if<std::string>()->empty();
+    case Value::Tag::BigInt:
+        return !value.get_if<BigInt>()->is_zero();
+    default:
+        return true;
+    }
 }
 
 [[nodiscard]] inline bool is_nullish(const Value& value) {
@@ -2038,31 +2243,29 @@ template <typename T, typename U>
 
 /** ToNumber. */
 [[nodiscard]] inline double to_number(const Value& value) {
-    return std::visit(
-        [&](const auto& held) -> double {
-            using Held = std::decay_t<decltype(held)>;
-            if constexpr (std::is_same_v<Held, Undefined> || std::is_same_v<Held, Function> ||
-                          std::is_same_v<Held, Hole>)
-                return std::numeric_limits<double>::quiet_NaN();
-            else if constexpr (std::is_same_v<Held, Null>)
-                return 0.0;
-            else if constexpr (std::is_same_v<Held, bool>)
-                return held ? 1.0 : 0.0;
-            else if constexpr (std::is_same_v<Held, double>)
-                return held;
-            else if constexpr (std::is_same_v<Held, std::string>)
-                return js::number_from_string(held);
-            else if constexpr (std::is_same_v<Held, BigInt>)
-                throw js::NamedError("TypeError", "Cannot convert a BigInt value to a number");
-            else {
-                // A Date's number is its time value (`valueOf`).
-                if constexpr (std::is_same_v<Held, ObjectRef>)
-                    if (const auto* date = std::get_if<DateState>(&held->internal))
-                        return *date->date;
-                return js::number_from_string(to_string(value));
-            }
-        },
-        value.storage());
+    return value.visit([&](const auto& held) -> double {
+        using Held = std::decay_t<decltype(held)>;
+        if constexpr (std::is_same_v<Held, Undefined> || std::is_same_v<Held, Function> ||
+                      std::is_same_v<Held, Hole>)
+            return std::numeric_limits<double>::quiet_NaN();
+        else if constexpr (std::is_same_v<Held, Null>)
+            return 0.0;
+        else if constexpr (std::is_same_v<Held, bool>)
+            return held ? 1.0 : 0.0;
+        else if constexpr (std::is_same_v<Held, double>)
+            return held;
+        else if constexpr (std::is_same_v<Held, std::string>)
+            return js::number_from_string(held);
+        else if constexpr (std::is_same_v<Held, BigInt>)
+            throw js::NamedError("TypeError", "Cannot convert a BigInt value to a number");
+        else {
+            // A Date's number is its time value (`valueOf`).
+            if constexpr (std::is_same_v<Held, ObjectRef>)
+                if (const auto* date = std::get_if<DateState>(&held->internal))
+                    return *date->date;
+            return js::number_from_string(to_string(value));
+        }
+    });
 }
 
 [[nodiscard]] inline double to_number(double value) noexcept { return value; }
@@ -2090,48 +2293,46 @@ namespace detail {
 
 /** ToString. */
 [[nodiscard]] inline std::string to_string(const Value& value) {
-    return std::visit(
-        [&](const auto& held) -> std::string {
-            using Held = std::decay_t<decltype(held)>;
-            if constexpr (std::is_same_v<Held, Undefined> || std::is_same_v<Held, Hole>)
-                return "undefined";
-            else if constexpr (std::is_same_v<Held, Null>)
-                return "null";
-            else if constexpr (std::is_same_v<Held, bool>)
-                return held ? "true" : "false";
-            else if constexpr (std::is_same_v<Held, double>)
-                return js::number_to_string(held);
-            else if constexpr (std::is_same_v<Held, std::string>)
-                return held;
-            else if constexpr (std::is_same_v<Held, BigInt>)
-                return held.to_string();
-            else if constexpr (std::is_same_v<Held, ObjectRef>) {
-                if (is_error(value)) {
-                    const auto message = detail::own_slot(*held, "message");
-                    const auto name = detail::own_slot(*held, "name");
-                    return js::error_to_string(
-                        name ? to_string(held->slots[*name])
-                             : std::string(detail::library_error_class(held->shape->owner())->name),
-                        message ? to_string(held->slots[*message]) : "");
-                }
-                if (const auto* regexp = std::get_if<RegExpState>(&held->internal))
-                    return "/" + regexp->source + "/" + regexp->flags;
-                if (std::holds_alternative<DateState>(held->internal))
-                    throw Unsupported("A Date's string form is in local time, which this runtime "
-                                      "does not represent.");
-                // ToPrimitive's string hint: its class's `toString` (a URL's href).
-                if (const auto* method = find_method(held->shape->owner(), "toString"))
-                    return to_string(method->thunk(value, Args{}));
-                return "[object Object]";
-            } else if constexpr (std::is_same_v<Held, EngineObject>)
-                return "[object Object]";
-            else if constexpr (std::is_same_v<Held, Array<Value>>)
-                return array_join(held);
-            else
-                throw Unsupported("A function's string form is its source text, which this runtime "
-                                  "does not keep.");
-        },
-        value.storage());
+    return value.visit([&](const auto& held) -> std::string {
+        using Held = std::decay_t<decltype(held)>;
+        if constexpr (std::is_same_v<Held, Undefined> || std::is_same_v<Held, Hole>)
+            return "undefined";
+        else if constexpr (std::is_same_v<Held, Null>)
+            return "null";
+        else if constexpr (std::is_same_v<Held, bool>)
+            return held ? "true" : "false";
+        else if constexpr (std::is_same_v<Held, double>)
+            return js::number_to_string(held);
+        else if constexpr (std::is_same_v<Held, std::string>)
+            return held;
+        else if constexpr (std::is_same_v<Held, BigInt>)
+            return held.to_string();
+        else if constexpr (std::is_same_v<Held, ObjectRef>) {
+            if (is_error(value)) {
+                const auto message = detail::own_slot(*held, "message");
+                const auto name = detail::own_slot(*held, "name");
+                return js::error_to_string(
+                    name ? to_string(held->slots[*name])
+                         : std::string(detail::library_error_class(held->shape->owner())->name),
+                    message ? to_string(held->slots[*message]) : "");
+            }
+            if (const auto* regexp = std::get_if<RegExpState>(&held->internal))
+                return "/" + regexp->source + "/" + regexp->flags;
+            if (std::holds_alternative<DateState>(held->internal))
+                throw Unsupported("A Date's string form is in local time, which this runtime "
+                                  "does not represent.");
+            // ToPrimitive's string hint: its class's `toString` (a URL's href).
+            if (const auto* method = find_method(held->shape->owner(), "toString"))
+                return to_string(method->thunk(value, Args{}));
+            return "[object Object]";
+        } else if constexpr (std::is_same_v<Held, EngineObject>)
+            return "[object Object]";
+        else if constexpr (std::is_same_v<Held, Array<Value>>)
+            return array_join(held);
+        else
+            throw Unsupported("A function's string form is its source text, which this runtime "
+                              "does not keep.");
+    });
 }
 
 [[nodiscard]] inline std::string to_string(double value) { return js::number_to_string(value); }
@@ -2532,7 +2733,7 @@ template <typename Numbers, typename BigInts>
 
 /** `==`. */
 [[nodiscard]] inline bool loose_equals(const Value& left, const Value& right) {
-    if (left.storage().index() == right.storage().index())
+    if (left.tag() == right.tag())
         return left == right;
     if (is_nullish(left) || is_nullish(right))
         return is_nullish(left) && is_nullish(right);
@@ -3634,15 +3835,44 @@ struct TypedPropertyKey {
     return {name == "-0" || js::number_property_key(std::string(name)).has_value(), std::nullopt};
 }
 
+/**
+ * Single-owner fast switch over `TypedNumbers` (float/int32 first), avoiding
+ * `std::visit`'s 9-entry jump-table machinery on hot typed-array accesses.
+ */
+template <typename Numbers, typename Visitor>
+[[nodiscard]] inline decltype(auto) visit_typed_numbers(Numbers&& numbers, Visitor&& visitor) {
+    static_assert(std::variant_size_v<std::remove_cvref_t<Numbers>> == 9);
+    switch (numbers.index()) {
+    case 7:
+        return std::forward<Visitor>(visitor)(std::get<7>(std::forward<Numbers>(numbers)));
+    case 5:
+        return std::forward<Visitor>(visitor)(std::get<5>(std::forward<Numbers>(numbers)));
+    case 6:
+        return std::forward<Visitor>(visitor)(std::get<6>(std::forward<Numbers>(numbers)));
+    case 1:
+        return std::forward<Visitor>(visitor)(std::get<1>(std::forward<Numbers>(numbers)));
+    case 4:
+        return std::forward<Visitor>(visitor)(std::get<4>(std::forward<Numbers>(numbers)));
+    case 8:
+        return std::forward<Visitor>(visitor)(std::get<8>(std::forward<Numbers>(numbers)));
+    case 0:
+        return std::forward<Visitor>(visitor)(std::get<0>(std::forward<Numbers>(numbers)));
+    case 2:
+        return std::forward<Visitor>(visitor)(std::get<2>(std::forward<Numbers>(numbers)));
+    case 3:
+        return std::forward<Visitor>(visitor)(std::get<3>(std::forward<Numbers>(numbers)));
+    default:
+        std::abort();
+    }
+}
+
 /** A typed array's element `index` as a number; out of range, undefined. */
 [[nodiscard]] inline Value typed_element(const TypedNumbers& numbers, double index) {
-    return std::visit(
-        [&](const auto& values) -> Value {
-            if (!js::array_has_index(values, index))
-                return Value();
-            return Value(static_cast<double>(values.load(js::array_index(index))));
-        },
-        numbers);
+    return visit_typed_numbers(numbers, [index](const auto& values) -> Value {
+        if (!js::array_has_index(values, index))
+            return Value();
+        return Value(static_cast<double>(values.load(js::accepted_index(index))));
+    });
 }
 
 /** The numbers of a typed array `object` is; null for another value. */
@@ -4398,18 +4628,19 @@ template <typename T>
 
 /** A native typed array's `values[index]` as a value: undefined out of range. */
 template <typename T>
-[[nodiscard]] std::optional<double> native_element_optional(const js::TypedArray<T>& values,
-                                                            double index) {
+[[nodiscard]] inline std::optional<double> native_element_optional(const js::TypedArray<T>& values,
+                                                                   double index) {
     if (!js::array_has_index(values, index))
         return std::nullopt;
     return static_cast<double>(values.load(js::accepted_index(index)));
 }
 
 /** `object[index]` as `unbox<double>` reads it: a typed array's element without a value between. */
-[[nodiscard]] inline double element_number_checked(const Value& object, double index) {
+[[nodiscard]] BBLITE_NOINLINE inline double element_number_checked(const Value& object,
+                                                                   double index) {
     if (const auto* numbers = detail::typed_values(object)) {
-        const auto read = std::visit(
-            [&](const auto& values) { return native_element_optional(values, index); }, *numbers);
+        const auto read = detail::visit_typed_numbers(
+            *numbers, [index](const auto& values) { return native_element_optional(values, index); });
         if (read)
             return *read;
     }
@@ -4418,17 +4649,19 @@ template <typename T>
 
 template <typename T>
 [[nodiscard]] inline double element_number_checked(const Value& object, double index) {
-    if (const auto* values = detail::typed_lane<T>(object))
-        if (const auto read = native_element_optional(*values, index))
-            return *read;
+    if (const auto* values = detail::typed_lane<T>(object)) {
+        if (js::array_has_index(*values, index))
+            return static_cast<double>(values->load(js::accepted_index(index)));
+    }
     return element_number_checked(object, index);
 }
 
 /** `object[index] = number` for a numeric index and unboxed number: avoids boxing and `to_number`. */
-inline void set_element(const Value& object, double index, double number,
-                        Strictness strictness = Strictness::strict) {
+BBLITE_NOINLINE inline void set_element(const Value& object, double index, double number,
+                                        Strictness strictness = Strictness::strict) {
     if (auto* numbers = detail::typed_values(object)) {
-        std::visit([&](auto& values) { js::typed_array_write(values, index, number); }, *numbers);
+        detail::visit_typed_numbers(
+            *numbers, [index, number](auto& values) { js::typed_array_write(values, index, number); });
         return;
     }
     if (const auto* values = object.get_if<Array<Value>>();
@@ -8485,9 +8718,8 @@ template <typename Key> [[nodiscard]] Value json_input(Value value, const Key& k
 }
 
 inline void json_value(js::JsonWriter& writer, const Value& value, std::vector<const void*>& open) {
-    std::visit(
-        [&](const auto& held) {
-            using Held = std::decay_t<decltype(held)>;
+    value.visit([&](const auto& held) {
+        using Held = std::decay_t<decltype(held)>;
             if constexpr (std::is_same_v<Held, Null>)
                 writer.null_value();
             else if constexpr (std::is_same_v<Held, bool>)
@@ -8543,8 +8775,7 @@ inline void json_value(js::JsonWriter& writer, const Value& value, std::vector<c
                 }
                 open.pop_back();
             }
-        },
-        value.storage());
+        });
 }
 } // namespace detail
 

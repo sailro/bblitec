@@ -9228,13 +9228,14 @@ class ProgramEmitter {
                 }
                 const struct = structOf(container);
                 if (struct !== undefined) {
+                    // A native class's accessor runs program code that may reassign the
+                    // receiver binding, so always retain a value copy for accessors.
+                    const accessor = this.nativeAccessor(struct, target.name);
                     const holder = this.nativeHolder(
                         target.object,
                         scope,
-                        settled,
+                        settled && !accessor,
                     );
-                    // A native class's accessor, called directly.
-                    const accessor = this.nativeAccessor(struct, target.name);
                     if (accessor) {
                         const setter =
                             accessor.set ??
@@ -9579,9 +9580,16 @@ class ProgramEmitter {
         }
         if (spelled.identifier) return { prelude: [], cpp: spelled.cpp };
         const holder = this.temporary();
-        // A struct's field is an lvalue a store writes through; another
-        // read (a checked element) may be a constant reference.
-        const inPlace = byReference && unview(object).kind === "property";
+        // A struct's field or settled direct mutable global/celled binding is an
+        // lvalue a store writes through without copying its TypedArray/Array handle;
+        // narrowed reads (e.g. `present_optional` of a `const` parameter) keep a copy.
+        const directMutableLocal =
+            object.kind === "local" &&
+            (this.globals.has(object.local) || this.celled(object.local)) &&
+            heldEquals(this.localHeld(object.local), spelled.held);
+        const inPlace =
+            byReference &&
+            (unview(object).kind === "property" || directMutableLocal);
         return {
             prelude: [
                 `${inPlace ? "auto&&" : "auto"} ${holder} = ${spelled.cpp};`,

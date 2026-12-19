@@ -246,7 +246,7 @@ void bind_shader_view_slots(Engine& engine, MaterialHandle view) {
         record.shader_resource_version = 0;
         auto state = std::make_shared<ShaderUniformState>();
         state->slots = source.shader_uniforms->slots;
-        state->name_to_slot = source.shader_uniforms->name_to_slot;
+        state->name_table = source.shader_uniforms->name_table;
         record.shader_uniforms = std::move(state);
     } else {
         ++record.shader_texture_version;

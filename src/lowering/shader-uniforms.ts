@@ -373,6 +373,9 @@ ${read}
 }
 
 static void set_shader_uniform_slot(ShaderUniformState& state, ShaderUniformSlot* slot, std::string_view name, const ShaderUniformInput& input) {
+    if (slot != nullptr && try_write_shader_uniform_fast(state, *slot, input)) {
+        return;
+    }
 ${write}
 }
 
