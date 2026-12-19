@@ -121,7 +121,7 @@ struct ShaderUniformUploadState {
 using ShaderUniformRead = std::variant<double, js::F32Array>;
 
 struct ShaderUniformInput {
-    enum class Kind : std::uint8_t { scalar, f32, f64, callback };
+    enum class Kind : std::uint8_t { scalar, f32, f32_bytes, f64, callback };
     Kind kind = Kind::scalar;
     std::size_t size_value = 0;
     double scalar_value = 0.0;
@@ -133,6 +133,10 @@ struct ShaderUniformInput {
     }
     static constexpr ShaderUniformInput from_f32(const float* values, std::size_t count) noexcept {
         return {Kind::f32, count, 0.0, values, nullptr};
+    }
+    static constexpr ShaderUniformInput from_f32_bytes(const std::uint8_t* bytes,
+                                                       std::size_t count) noexcept {
+        return {Kind::f32_bytes, count, 0.0, bytes, nullptr};
     }
     static constexpr ShaderUniformInput from_f64(const double* values, std::size_t count) noexcept {
         return {Kind::f64, count, 0.0, values, nullptr};
@@ -150,6 +154,12 @@ struct ShaderUniformInput {
             return scalar_value;
         case Kind::f32:
             return static_cast<double>(static_cast<const float*>(data)[index]);
+        case Kind::f32_bytes: {
+            float lane = 0.0f;
+            std::memcpy(&lane, static_cast<const std::uint8_t*>(data) + index * sizeof(float),
+                        sizeof(float));
+            return static_cast<double>(lane);
+        }
         case Kind::f64:
             return static_cast<const double*>(data)[index];
         case Kind::callback:
@@ -160,9 +170,9 @@ struct ShaderUniformInput {
 };
 
 /**
- * Contiguous f32/scalar fast path for `set_shader_uniform_slot`: avoids per-lane
- * `ShaderUniformInput::load` dispatch, `math_fround` on already-f32 lanes, and
- * bounds-checked `TypedArray::load`/`store` while preserving exact IEEE-754 `!=`
+ * Direct f32/f32-view/scalar/f64 fast path for `set_shader_uniform_slot`: avoids
+ * per-lane `ShaderUniformInput::load` dispatch, `math_fround` on already-f32 lanes,
+ * and bounds-checked `TypedArray::load`/`store` while preserving exact IEEE-754 `!=`
  * change detection (`-0.0 == +0.0`, `NaN != NaN`) and version increments.
  * Returns true if handled (written or unchanged), false to fall back.
  */
@@ -175,20 +185,23 @@ inline bool try_write_shader_uniform_fast(ShaderUniformState& state, ShaderUnifo
         return false;
     float* dst = slot.value.data();
     bool changed = false;
+    const auto write_lanes = [](float* d, std::size_t n, auto read_lane) noexcept {
+        bool any = false;
+        for (std::size_t i = 0; i < n; ++i) {
+            const float dv = d[i];
+            const float sv = read_lane(i);
+            const bool ne = dv != sv;
+            any |= ne;
+            d[i] = ne ? sv : dv;
+        }
+        return any;
+    };
     if (input.kind == ShaderUniformInput::Kind::f32) {
         const auto* src = static_cast<const float*>(input.data);
         if (dst != src) {
-            const auto write_disjoint = [](float* __restrict d, const float* __restrict s,
-                                           std::size_t n) noexcept {
-                bool any = false;
-                for (std::size_t i = 0; i < n; ++i) {
-                    const float dv = d[i];
-                    const float sv = s[i];
-                    const bool ne = dv != sv;
-                    any |= ne;
-                    d[i] = ne ? sv : dv;
-                }
-                return any;
+            const auto write_disjoint = [&](float* __restrict d, const float* __restrict s,
+                                            std::size_t n) noexcept {
+                return write_lanes(d, n, [s](std::size_t i) noexcept { return s[i]; });
             };
             changed = write_disjoint(dst, src, count);
         } else {
@@ -196,8 +209,15 @@ inline bool try_write_shader_uniform_fast(ShaderUniformState& state, ShaderUnifo
             for (std::size_t i = 0; i < count; ++i)
                 changed |= (dst[i] != src[i]);
         }
+    } else if (input.kind == ShaderUniformInput::Kind::f32_bytes) {
+        const auto* src = static_cast<const std::uint8_t*>(input.data);
+        changed = write_lanes(dst, count, [src](std::size_t i) noexcept {
+            float sv = 0.0f;
+            std::memcpy(&sv, src + i * sizeof(float), sizeof(float));
+            return sv;
+        });
     } else if (input.kind == ShaderUniformInput::Kind::scalar) {
-        const float v = static_cast<float>(js::math_fround(input.scalar_value));
+        const float v = js::fround_f32(input.scalar_value);
         if (dst[0] != v) {
             dst[0] = v;
             changed = true;
@@ -205,7 +225,7 @@ inline bool try_write_shader_uniform_fast(ShaderUniformState& state, ShaderUnifo
     } else if (input.kind == ShaderUniformInput::Kind::f64) {
         const auto* src = static_cast<const double*>(input.data);
         for (std::size_t i = 0; i < count; ++i) {
-            const float v = static_cast<float>(js::math_fround(src[i]));
+            const float v = js::fround_f32(src[i]);
             if (dst[i] != v) {
                 dst[i] = v;
                 changed = true;
@@ -282,6 +302,10 @@ template <class Value>
                     else
                         return ShaderUniformInput::from_f64(value.data(), value.size());
                 }
+                if constexpr (std::is_same_v<Elem, float> && requires { value.view_bytes(); }) {
+                    if (const std::uint8_t* bytes = value.view_bytes())
+                        return ShaderUniformInput::from_f32_bytes(bytes, value.size());
+                }
             }
         }
         return ShaderUniformInput::from_callback(
@@ -298,8 +322,8 @@ template <class Value>
 /**
  * Inline fast path for `set_shader_uniform`: validates the material handle,
  * resolves the declared uniform slot using the (constant-foldable) name hash,
- * and writes contiguous scalar/f32/f64 inputs without crossing a TU boundary.
- * Returns false on invalid handles, unknown names, or non-contiguous inputs so
+ * and writes direct scalar/f32/f32-view/f64 inputs without crossing a TU boundary.
+ * Returns false on invalid handles, unknown names, or callback inputs so
  * `set_shader_uniform_input` handles errors and pinned fallbacks identically.
  */
 inline bool try_set_shader_uniform_inline(Engine& engine, MaterialHandle handle,

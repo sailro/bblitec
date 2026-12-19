@@ -459,19 +459,27 @@ public:
         const std::size_t len = values->size();
         float* dst = lanes.allocate_f32(len);
         for (std::size_t i = 0; i < len; ++i)
-            dst[i] = static_cast<float>(js::math_fround(to_number((*values)[i])));
+            dst[i] = js::fround_f32(to_number((*values)[i]));
         return lanes;
     }
     if (const auto* ref = value.get_if<ObjectRef>()) {
         if (const auto* typed = detail::typed_numbers_of((*ref)->internal)) {
-            if (const auto* f32 = std::get_if<js::F32Array>(typed); f32 && f32->owns_elements())
-                return UniformLanes::make_borrowed_f32(f32->data(), f32->size());
+            if (const auto* f32 = std::get_if<js::F32Array>(typed)) {
+                if (f32->owns_elements())
+                    return UniformLanes::make_borrowed_f32(f32->data(), f32->size());
+                const std::size_t len = f32->size();
+                UniformLanes lanes;
+                float* dst = lanes.allocate_f32(len);
+                if (const std::uint8_t* bytes = f32->view_bytes())
+                    std::memcpy(dst, bytes, len * sizeof(float));
+                return lanes;
+            }
             const std::size_t len = detail::typed_length(*typed);
             UniformLanes lanes;
             float* dst = lanes.allocate_f32(len);
             detail::visit_typed_numbers(*typed, [&](const auto& arr) {
                 for (std::size_t i = 0; i < len; ++i)
-                    dst[i] = static_cast<float>(js::math_fround(static_cast<double>(arr.load(i))));
+                    dst[i] = js::fround_f32(static_cast<double>(arr.load(i)));
             });
             return lanes;
         }

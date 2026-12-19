@@ -519,14 +519,18 @@ public:
     }
     [[nodiscard]] TypedArraySlot<TypedArray> slot(std::size_t index);
 
+    /** Raw byte pointer for a live buffer view (never cast to `T*`), or null if owned/empty. */
+    [[nodiscard]] const std::uint8_t* view_bytes() const noexcept {
+        return view_ && view_size() != 0 ? view_->buffer.data() + view_->offset : nullptr;
+    }
+
     /** Copy a validated element range, preserving raw numeric bits in views. */
     [[nodiscard]] TypedArray copy_range(std::size_t begin, std::size_t end) const {
         if (!view_)
             return TypedArray(values_->begin() + begin, values_->begin() + end);
         TypedArray result(end - begin);
         if (end != begin)
-            std::memcpy(result.data(), view_->buffer.data() + view_->offset + begin * sizeof(T),
-                        (end - begin) * sizeof(T));
+            std::memcpy(result.data(), view_bytes() + begin * sizeof(T), (end - begin) * sizeof(T));
         return result;
     }
 
@@ -577,17 +581,20 @@ private:
                    ? 0
                    : view_->length;
     }
+    [[nodiscard]] std::uint8_t* view_bytes_mut() const noexcept {
+        return view_ && view_size() != 0 ? view_->buffer.data() + view_->offset : nullptr;
+    }
     [[nodiscard]] BBLITE_NOINLINE T view_load(std::size_t index) const {
         if (index >= size())
             throw std::runtime_error("TypedArray view read exceeds its length.");
         T result;
-        std::memcpy(&result, view_->buffer.data() + view_->offset + index * sizeof(T), sizeof(T));
+        std::memcpy(&result, view_bytes() + index * sizeof(T), sizeof(T));
         return result;
     }
     BBLITE_NOINLINE void view_store(std::size_t index, T value) {
         if (index >= size())
             throw std::runtime_error("TypedArray view write exceeds its length.");
-        std::memcpy(view_->buffer.data() + view_->offset + index * sizeof(T), &value, sizeof(T));
+        std::memcpy(view_bytes_mut() + index * sizeof(T), &value, sizeof(T));
     }
     bool* detached_ = nullptr; // owned together with values_
     std::shared_ptr<std::vector<T>> values_;
@@ -729,7 +736,7 @@ struct RefBase : Node {
     std::size_t owners() const noexcept override { return count; }
     std::weak_ptr<const void> weak_owner() const noexcept override { return identity; }
     void retain() noexcept {
-        if (count == 0 || count == std::numeric_limits<std::size_t>::max())
+        if (count == 0 || count == std::numeric_limits<std::size_t>::max()) [[unlikely]]
             std::terminate();
         ++count;
     }
@@ -4562,16 +4569,21 @@ private:
     return value > 0.0 ? 1.0 : -1.0;
 }
 
-[[nodiscard]] inline double math_fround(double value) {
+[[nodiscard]] inline float fround_f32(double value) noexcept {
     // Clamp overflow explicitly: an out-of-range floating conversion is
     // undefined in C++, while JavaScript returns the corresponding infinity.
+    // Negated comparison lets NaN through directly, preserving its exact NaN bits.
+    constexpr double max_f32 = static_cast<double>(std::numeric_limits<float>::max());
+    if (!(std::abs(value) > max_f32)) [[likely]]
+        return static_cast<float>(value);
     constexpr double overflow = 0x1.ffffffp127;
-    if (std::abs(value) >= overflow) {
-        return std::copysign(std::numeric_limits<double>::infinity(), value);
-    }
-    if (std::abs(value) > static_cast<double>(std::numeric_limits<float>::max()))
-        return std::copysign(static_cast<double>(std::numeric_limits<float>::max()), value);
-    return static_cast<double>(static_cast<float>(value));
+    const float mag = std::abs(value) >= overflow ? std::numeric_limits<float>::infinity()
+                                                  : std::numeric_limits<float>::max();
+    return std::signbit(value) ? -mag : mag;
+}
+
+[[nodiscard]] inline double math_fround(double value) noexcept {
+    return static_cast<double>(fround_f32(value));
 }
 
 [[nodiscard]] inline double math_clz32(double value) {
