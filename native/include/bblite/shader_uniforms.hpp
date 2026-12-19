@@ -244,8 +244,17 @@ const std::vector<float>& shader_uniform_render_values(const MaterialRecord& mat
 void enable_shader_uniform_range_updates(Engine& engine, Scene& scene, MaterialHandle material);
 
 template <class Value>
-[[nodiscard]] ShaderUniformInput make_shader_uniform_input(const Value& value) noexcept {
-    if constexpr (std::is_arithmetic_v<Value>) {
+[[nodiscard]] inline ShaderUniformInput make_shader_uniform_input(const Value& value) noexcept {
+    if constexpr (requires {
+                      value.is_scalar();
+                      value.scalar();
+                      value.f32_data();
+                      value.size();
+                  }) {
+        if (value.is_scalar())
+            return ShaderUniformInput::from_scalar(value.scalar());
+        return ShaderUniformInput::from_f32(value.f32_data(), value.size());
+    } else if constexpr (std::is_arithmetic_v<Value>) {
         return ShaderUniformInput::from_scalar(static_cast<double>(value));
     } else {
         if constexpr (requires { value.data(); value.size(); }) {
@@ -292,8 +301,8 @@ inline bool try_set_shader_uniform_inline(Engine& engine, MaterialHandle handle,
 }
 
 template <class Value>
-void set_shader_uniform(Engine& engine, MaterialHandle material, std::string_view name,
-                        const Value& value) {
+inline void set_shader_uniform(Engine& engine, MaterialHandle material, std::string_view name,
+                               const Value& value) {
     const ShaderUniformInput input = make_shader_uniform_input(value);
     if (try_set_shader_uniform_inline(engine, material, name, ShaderUniformState::hash_name(name),
                                       input))

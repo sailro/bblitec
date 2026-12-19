@@ -13,23 +13,8 @@ loaded_light_get(Engine& engine, LightHandle handle, std::string_view key) {
     if (key == "intensity")
         return Value(rec.intensity);
     if (key == "position") {
-        return live_vec3_value(
-            std::pair<WeakEngine, LightHandle>{WeakEngine{engine}, handle},
-            [](const auto& env, std::size_t ax) -> double {
-                const auto& p = handle_at(env.first->lights, env.second).position;
-                return static_cast<double>(ax == 0 ? p.x : ax == 1 ? p.y : p.z);
-            },
-            [](const auto& env, std::size_t ax, double value) {
-                auto& lr = handle_at(env.first->lights, env.second);
-                const float v = static_cast<float>(value);
-                if (ax == 0)
-                    lr.position.x = v;
-                else if (ax == 1)
-                    lr.position.y = v;
-                else
-                    lr.position.z = v;
-                lr.parameter_version += 1.0;
-            });
+        return box_engine(LiveVec3{WeakEngine{engine}, handle, ClusteredLightHandle{},
+                                   LiveVec3::Kind::light_position});
     }
     if (key == "diffuse")
         return make_array({Value(rec.diffuse_color.r), Value(rec.diffuse_color.g), Value(rec.diffuse_color.b)});
@@ -259,22 +244,12 @@ clustered_light_get(Engine& engine, ClusteredLightHandle handle, std::string_vie
     if (key == "angle")
         return Value(rec.angle);
     if (key == "position" || key == "diffuse" || key == "direction") {
-        const int field = key == "position" ? 0 : (key == "diffuse" ? 1 : 2);
-        return live_vec3_value(
-            std::tuple<WeakEngine, ClusteredLightHandle, int>{WeakEngine{engine}, handle, field},
-            [](const auto& env, std::size_t ax) -> double {
-                const auto& [w, h, fld] = env;
-                const auto& cl = clustered_light_at(*w, h);
-                const auto& v =
-                    fld == 0 ? cl.position : (fld == 1 ? cl.diffuse : cl.direction);
-                return v[ax];
-            },
-            [](const auto& env, std::size_t ax, double value) {
-                const auto& [w, h, fld] = env;
-                auto& cl = clustered_light_at(*w, h);
-                auto& v = fld == 0 ? cl.position : (fld == 1 ? cl.diffuse : cl.direction);
-                v[ax] = value;
-            });
+        const LiveVec3::Kind kind =
+            key == "position"
+                ? LiveVec3::Kind::clustered_position
+                : (key == "diffuse" ? LiveVec3::Kind::clustered_diffuse
+                                    : LiveVec3::Kind::clustered_direction);
+        return box_engine(LiveVec3{WeakEngine{engine}, LightHandle{}, handle, kind});
     }
     return std::nullopt;
 }

@@ -37,31 +37,93 @@ scene_node_name(Engine& engine, const SceneNodeHandle& node) {
 }
 
 /**
- * A glTF punctual light or scene light handle's dynamic reads: scene-node keys
- * plus live light parameters (`range`, `intensity`, `position`, `diffuse`).
+ * Lightweight live 3-lane view for LightHandle.position and ClusteredLightHandle
+ * position/diffuse/direction: boxed as a non-traceable EngineObject (recycled
+ * thread-local block, zero closures, zero define_accessor calls).
  */
-template <class Read, class Write, class Env>
-[[nodiscard]] Value live_vec3_value(Env base, Read, Write) {
-    static_assert(std::is_empty_v<Read> && std::is_empty_v<Write>);
-    Value out = make_literal();
-    constexpr std::array<const char*, 3> idx_keys{"0", "1", "2"};
-    constexpr std::array<const char*, 3> xyz_keys{"x", "y", "z"};
-    for (std::size_t axis = 0; axis < 3; ++axis) {
-        auto getter = Value(Function(js::make_closure(
-            std::pair<Env, std::size_t>{base, axis},
-            [](auto& env, Value, Args) -> Value {
-                return Value(Read{}(env.first, env.second));
-            })));
-        auto setter = Value(Function(js::make_closure(
-            std::pair<Env, std::size_t>{base, axis},
-            [](auto& env, Value, Args args) -> Value {
-                Write{}(env.first, env.second, to_number(argument(args, 0)));
-                return Value();
-            })));
-        define_accessor(out, idx_keys[axis], getter, setter);
-        define_accessor(out, xyz_keys[axis], getter, setter);
+struct LiveVec3 {
+    enum class Kind : std::uint8_t {
+        light_position,
+        clustered_position,
+        clustered_diffuse,
+        clustered_direction,
+    };
+    WeakEngine engine;
+    LightHandle light{};
+    ClusteredLightHandle clustered{};
+    Kind kind = Kind::light_position;
+    [[nodiscard]] bool operator==(const LiveVec3& other) const noexcept {
+        return kind == other.kind &&
+               (kind == Kind::light_position ? light == other.light
+                                             : clustered == other.clustered) &&
+               engine == other.engine;
     }
-    return out;
+};
+
+template <class Record>
+[[nodiscard]] inline auto& live_vec3_clustered_field(Record& cl, LiveVec3::Kind kind) noexcept {
+    return kind == LiveVec3::Kind::clustered_position
+               ? cl.position
+               : (kind == LiveVec3::Kind::clustered_diffuse ? cl.diffuse : cl.direction);
+}
+
+[[nodiscard]] BBLITE_IR_ENGINE_INLINE int live_vec3_axis(std::string_view key) noexcept {
+    if (key.size() != 1)
+        return -1;
+    switch (key[0]) {
+    case '0':
+    case 'x':
+        return 0;
+    case '1':
+    case 'y':
+        return 1;
+    case '2':
+    case 'z':
+        return 2;
+    default:
+        return -1;
+    }
+}
+
+[[nodiscard]] BBLITE_IR_ENGINE_INLINE Value live_vec3_get(const LiveVec3& lv,
+                                                          std::string_view key) {
+    const int ax = live_vec3_axis(key);
+    if (ax < 0) {
+        if (js::object_prototype_has_property(key))
+            return object_prototype_member(key);
+        return Value();
+    }
+    Engine& eng = *lv.engine;
+    if (lv.kind == LiveVec3::Kind::light_position) {
+        const auto& p = handle_at(eng.lights, lv.light).position;
+        return Value(static_cast<double>(ax == 0 ? p.x : ax == 1 ? p.y : p.z));
+    }
+    const auto& cl = clustered_light_at(eng, lv.clustered);
+    return Value(live_vec3_clustered_field(cl, lv.kind)[static_cast<std::size_t>(ax)]);
+}
+
+BBLITE_IR_ENGINE_INLINE bool live_vec3_set(const LiveVec3& lv, std::string_view key,
+                                           const Value& value) {
+    const int ax = live_vec3_axis(key);
+    if (ax < 0)
+        return false;
+    const double number = to_number(value);
+    Engine& eng = *lv.engine;
+    if (lv.kind == LiveVec3::Kind::light_position) {
+        auto& lr = handle_at(eng.lights, lv.light);
+        const float v = static_cast<float>(number);
+        if (ax == 0)
+            lr.position.x = v;
+        else if (ax == 1)
+            lr.position.y = v;
+        else
+            lr.position.z = v;
+        lr.parameter_version += 1.0;
+        return true;
+    }
+    auto& cl = clustered_light_at(eng, lv.clustered);
+    live_vec3_clustered_field(cl, lv.kind)[static_cast<std::size_t>(ax)] = number;
+    return true;
 }
 
 #if BBLITE_HAS_UI
@@ -105,6 +167,8 @@ remember_mesh_parent_provider(const Value& parent) {
 
 [[nodiscard]] BBLITE_IR_ENGINE_INLINE std::optional<Value>
 scene_node_get(const EngineObject& object, std::string_view key) {
+    if (const auto* lv = object.get_if<LiveVec3>())
+        return live_vec3_get(*lv, key);
     if (const auto* pool = object.get_if<std::shared_ptr<ThinInstancePoolData>>())
         return thin_instance_pool_get(**pool, key);
     if (const auto* tex = object.get_if<StoredTexture>()) {
@@ -287,6 +351,8 @@ scene_node_has_key(bool mesh, std::string_view key) {
 
 [[nodiscard]] BBLITE_IR_ENGINE_INLINE std::optional<bool>
 scene_node_has(const EngineObject& object, std::string_view key) {
+    if (object.get_if<LiveVec3>())
+        return live_vec3_axis(key) >= 0 || js::object_prototype_has_property(key);
     if (object.get_if<StoredTexture>() || object.get_if<FileTexture>() ||
         object.get_if<PixelsTexture>() || object.get_if<SolidTexture>() ||
         object.get_if<RenderTexture>() || object.get_if<SpriteRenderTexture>() ||
@@ -347,6 +413,8 @@ scene_node_has(const EngineObject& object, std::string_view key) {
 
 [[nodiscard]] BBLITE_IR_ENGINE_INLINE std::optional<std::vector<std::string>>
 scene_node_keys(const EngineObject& object) {
+    if (object.get_if<LiveVec3>())
+        return std::vector<std::string>{"0", "1", "2", "x", "y", "z"};
     Engine* engine = reads_engine().try_get();
     if (!engine)
         return std::nullopt;
@@ -357,6 +425,8 @@ scene_node_keys(const EngineObject& object) {
 
 BBLITE_IR_ENGINE_INLINE bool scene_node_set(const EngineObject& object, std::string_view key,
                                             const Value& value) {
+    if (const auto* lv = object.get_if<LiveVec3>())
+        return live_vec3_set(*lv, key, value);
     if (const auto* se = object.get_if<StoredEngine>())
         return stored_engine_set(*se, key, value);
     Engine* engine = reads_engine().try_get();

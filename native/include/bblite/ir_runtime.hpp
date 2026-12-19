@@ -106,15 +106,20 @@ struct Hole {
  * engine's, which emission spells through the engine: a dynamic access of
  * one is `Unsupported` (`dynamic_engine_object`).
  */
+namespace detail {
+template <typename T> inline constexpr char engine_object_tag = 0;
+} // namespace detail
+
 class EngineObject {
 public:
     template <typename T>
     explicit EngineObject(T handle)
         : held_(js::make_gc_shared_if<js::gc_traceable<T>, Held<T>>(std::move(handle))) {}
     /** Its handle, where it is one of a `T`. */
-    template <typename T> [[nodiscard]] const T* get_if() const {
-        const auto* held = dynamic_cast<const Held<T>*>(held_.get());
-        return held ? &held->handle : nullptr;
+    template <typename T> [[nodiscard]] const T* get_if() const noexcept {
+        if (!held_ || held_->type_tag != &detail::engine_object_tag<T>)
+            return nullptr;
+        return &static_cast<const Held<T>*>(held_.get())->handle;
     }
     [[nodiscard]] std::size_t hash() const { return held_->hash(); }
     friend bool operator==(const EngineObject& left, const EngineObject& right);
@@ -134,7 +139,9 @@ public:
 
 private:
     struct Base {
+        const void* type_tag = nullptr;
         js::gc::Node* allocation = nullptr;
+        explicit Base(const void* tag) noexcept : type_tag(tag) {}
         void gc_bind_node(js::gc::Node* node) noexcept { allocation = node; }
         [[nodiscard]] js::gc::Node* gc_bound_node() const noexcept { return allocation; }
         virtual ~Base() = default;
@@ -148,19 +155,21 @@ private:
     static constexpr bool identified =
         std::equality_comparable<T> || std::has_unique_object_representations_v<T>;
     template <typename T> struct Held final : Base {
-        explicit Held(T value) : handle(std::move(value)) {
+        explicit Held(T value) : Base(&detail::engine_object_tag<T>), handle(std::move(value)) {
             if constexpr (!identified<T>)
                 throw Unsupported("An engine object whose handle has no identity is held in a "
                                   "dynamic place.");
         }
         T handle;
         [[nodiscard]] bool equals(const Base& other) const override {
-            const auto* same = dynamic_cast<const Held*>(&other);
+            if (other.type_tag != &detail::engine_object_tag<T>)
+                return false;
+            const auto* same = static_cast<const Held*>(&other);
             if constexpr (std::equality_comparable<T>)
-                return same && same->handle == handle;
+                return same->handle == handle;
             else if constexpr (std::has_unique_object_representations_v<T>)
-                return same && std::memcmp(std::addressof(same->handle), std::addressof(handle),
-                                           sizeof(T)) == 0;
+                return std::memcmp(std::addressof(same->handle), std::addressof(handle),
+                                   sizeof(T)) == 0;
             else
                 return false;
         }
@@ -197,19 +206,22 @@ public:
     template <typename T>
     explicit HostObject(T value) : held_(std::make_shared<Held<T>>(std::move(value))) {}
     /** Its native value, where it is a `T`. */
-    template <typename T> [[nodiscard]] T* get_if() const {
-        auto* held = dynamic_cast<Held<T>*>(held_.get());
-        return held ? &held->value : nullptr;
+    template <typename T> [[nodiscard]] T* get_if() const noexcept {
+        if (!held_ || held_->type_tag != &detail::engine_object_tag<T>)
+            return nullptr;
+        return &static_cast<Held<T>*>(held_.get())->value;
     }
     void gc_trace(const js::TraceVisitor& visitor) const { held_->trace(visitor); }
 
 private:
     struct Base {
+        const void* type_tag = nullptr;
+        explicit Base(const void* tag) noexcept : type_tag(tag) {}
         virtual ~Base() = default;
         virtual void trace(const js::TraceVisitor& visitor) const = 0;
     };
     template <typename T> struct Held final : Base {
-        explicit Held(T held) : value(std::move(held)) {}
+        explicit Held(T held) : Base(&detail::engine_object_tag<T>), value(std::move(held)) {}
         T value;
         void trace(const js::TraceVisitor& visitor) const override { visitor(value); }
     };
@@ -3962,6 +3974,15 @@ template <typename Use> decltype(auto) with_index_key(double index, Use&& use) {
     const std::string key = js::number_to_string(index);
     return use(std::string_view(key));
 }
+[[nodiscard]] inline std::optional<std::string_view> engine_axis_key(double index) noexcept {
+    if (index == 0.0)
+        return "0";
+    if (index == 1.0)
+        return "1";
+    if (index == 2.0)
+        return "2";
+    return std::nullopt;
+}
 } // namespace detail
 
 /**
@@ -3984,6 +4005,20 @@ template <typename Use> decltype(auto) with_index_key(double index, Use&& use) {
             } else if (target.shape->lacks_integer(index)) {
                 return Value();
             }
+        }
+    }
+    if (const auto* engine_object = object.get_if<EngineObject>()) {
+        if (const auto read = engine_object_reads().get) {
+            if (const auto key = detail::engine_axis_key(index)) {
+                if (auto answered = read(*engine_object, *key))
+                    return *std::move(answered);
+                detail::dynamic_engine_object("property read of '" + std::string(*key) + "'");
+            }
+            return detail::with_index_key(index, [&](std::string_view key) {
+                if (auto answered = read(*engine_object, key))
+                    return *std::move(answered);
+                detail::dynamic_engine_object("property read of '" + std::string(key) + "'");
+            });
         }
     }
     return detail::with_index_key(index, [&](std::string_view key) {
@@ -4713,6 +4748,22 @@ template <typename T>
     return element_number_checked(object, index);
 }
 
+namespace detail {
+[[nodiscard]] inline bool try_set_engine_axis(const EngineObject& engine_object, double index,
+                                              const Value& value) {
+    const auto key = engine_axis_key(index);
+    if (!key)
+        return false;
+    if (const auto write = engine_object_reads().set)
+        if (write(engine_object, *key, value))
+            return true;
+    if (const auto write = engine_object_reads().worker_set)
+        if (write(engine_object, *key, value))
+            return true;
+    return false;
+}
+} // namespace detail
+
 /** `object[index] = number` for a numeric index and unboxed number: avoids boxing and `to_number`. */
 BBLITE_NOINLINE inline void set_element(const Value& object, double index, double number,
                                         Strictness strictness = Strictness::strict) {
@@ -4725,6 +4776,10 @@ BBLITE_NOINLINE inline void set_element(const Value& object, double index, doubl
         values && detail::is_array_index(index)) {
         detail::store_element(*values, index, Value(number), strictness);
         return;
+    }
+    if (const auto* engine_object = object.get_if<EngineObject>()) {
+        if (detail::try_set_engine_axis(*engine_object, index, Value(number)))
+            return;
     }
     detail::with_index_key(index, [&](std::string_view key) {
         PropertyCache cache;
@@ -4753,6 +4808,10 @@ inline void set_element(const Value& object, double index, const Value& value,
         const double number = to_number(value);
         std::visit([&](auto& values) { js::typed_array_write(values, index, number); }, *numbers);
         return;
+    }
+    if (const auto* engine_object = object.get_if<EngineObject>()) {
+        if (detail::try_set_engine_axis(*engine_object, index, value))
+            return;
     }
     detail::with_index_key(index, [&](std::string_view key) {
         PropertyCache cache;
@@ -5680,13 +5739,15 @@ public:
             js::close_iterator([&] { generator_->close(); }, exceptions_);
     }
     explicit Iteration(const Value& iterable) {
-        if (iterable.is<Array<Value>>() || detail::typed_values(iterable)) {
+        if (const auto* values = iterable.get_if<Array<Value>>()) {
+            fast_array_.emplace(*values);
+        } else if (detail::typed_values(iterable)) {
             state_.emplace(iterable, IteratorState::Kind::values);
         } else if (const auto* text = iterable.get_if<std::string>()) {
             Array<Value> points;
             for (const auto& point : js::string_characters(*text))
                 points.push_back(Value(point));
-            state_.emplace(Value(std::move(points)), IteratorState::Kind::values);
+            fast_array_.emplace(std::move(points));
         } else if (const auto* collection = detail::internal_of<Collection>(iterable)) {
             if (collection->weak())
                 throw js::NamedError("TypeError", "object is not iterable");
@@ -5696,6 +5757,7 @@ public:
             iterator_ = iterable;
         } else if (const auto* generator = detail::internal_of<GeneratorState>(iterable)) {
             generator_ = generator->iterator;
+            exceptions_ = std::uncaught_exceptions();
         } else if (iterable.is<ObjectRef>() &&
                    has_property(iterable, Value(std::string("@@iterator")))) {
             PropertyCache cache;
@@ -5703,12 +5765,15 @@ public:
             if (!fn.is<Function>())
                 throw js::NamedError("TypeError", "Symbol.iterator is not a function");
             Value custom = call(fn, iterable, Args{});
-            if (detail::internal_of<IteratorState>(custom))
+            if (detail::internal_of<IteratorState>(custom)) {
                 iterator_ = std::move(custom);
-            else if (const auto* gen = detail::internal_of<GeneratorState>(custom))
+            } else if (const auto* gen = detail::internal_of<GeneratorState>(custom)) {
                 generator_ = gen->iterator;
-            else
+                exceptions_ = std::uncaught_exceptions();
+            } else {
                 custom_iterator_ = std::move(custom);
+                custom_caches_ = std::make_unique<CustomCaches>();
+            }
         } else {
             throw js::NamedError("TypeError", type_of(iterable) + " is not iterable");
         }
@@ -5731,6 +5796,16 @@ public:
         }
     }
     [[nodiscard]] std::optional<Value> next() {
+        if (done_)
+            return std::nullopt;
+        if (fast_array_) {
+            if (fast_index_ >= fast_array_->size()) {
+                fast_array_.reset();
+                done_ = true;
+                return std::nullopt;
+            }
+            return detail::read_slot((*fast_array_)[fast_index_++]);
+        }
         if (state_)
             return advance(*state_);
         if (generator_) {
@@ -5739,24 +5814,30 @@ public:
             return step.done ? std::nullopt : std::optional<Value>(std::move(*step.value));
         }
         if (!custom_iterator_.is<Undefined>()) {
-            const Value step = call_method(custom_iterator_, "next", next_cache_, Args{});
-            if (truthy(get(step, "done", done_cache_)))
+            const Value step =
+                call_method(custom_iterator_, "next", custom_caches_->next_cache, Args{});
+            if (truthy(get(step, "done", custom_caches_->done_cache)))
                 return std::nullopt;
-            return get(step, "value", val_cache_);
+            return get(step, "value", custom_caches_->val_cache);
         }
         return advance(*detail::internal_of<IteratorState>(iterator_));
     }
 
 private:
+    struct CustomCaches {
+        MethodCache next_cache;
+        PropertyCache done_cache;
+        PropertyCache val_cache;
+    };
+    std::optional<Array<Value>> fast_array_;
+    std::size_t fast_index_ = 0;
     std::optional<IteratorState> state_;
     Value iterator_;
     Value custom_iterator_;
     std::optional<js::Iterator<Value>> generator_;
-    MethodCache next_cache_;
-    PropertyCache done_cache_;
-    PropertyCache val_cache_;
+    std::unique_ptr<CustomCaches> custom_caches_;
     bool done_ = false;
-    int exceptions_ = std::uncaught_exceptions();
+    int exceptions_ = 0;
 };
 
 /**
@@ -8639,6 +8720,12 @@ inline Value object_define_properties(Value target, const Value& descriptors) {
     if (const auto* function = value.get_if<Function>()) {
         const Value* own = detail::function_own_properties(*function);
         return own && (*own->get_if<ObjectRef>())->shape->find(key).has_value();
+    }
+    if (const auto* engine_object = value.get_if<EngineObject>()) {
+        if (const auto keys = engine_object_reads().keys) {
+            if (const auto names = keys(*engine_object))
+                return std::find(names->begin(), names->end(), key) != names->end();
+        }
     }
     return false;
 }

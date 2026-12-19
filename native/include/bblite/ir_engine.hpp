@@ -388,42 +388,29 @@ template <class T> [[nodiscard]] T uniform_lanes(const T& value) { return value;
 /** Stack-backed lane list for dynamic `set_shader_uniform` calls (inline up to mat4x4). */
 struct UniformLanes {
     static constexpr std::size_t inline_capacity = 16;
-    std::array<double, inline_capacity> inline_values{};
-    std::vector<double> heap_values;
+    enum class Storage : std::uint8_t { scalar, inline_f32, heap_f32 };
+    Storage storage = Storage::inline_f32;
     std::size_t count = 0;
-    bool use_heap = false;
+    double scalar_value = 0.0;
+    std::array<float, inline_capacity> inline_f32{};
+    std::vector<float> heap_f32;
 
-    void reserve(std::size_t n) {
-        if (n > inline_capacity) {
-            if (!use_heap && count > 0) {
-                heap_values.reserve(n);
-                heap_values.insert(heap_values.end(), inline_values.begin(),
-                                   inline_values.begin() + static_cast<std::ptrdiff_t>(count));
-            } else {
-                heap_values.reserve(n);
-            }
-            use_heap = true;
+    [[nodiscard]] float* allocate_f32(std::size_t len) {
+        count = len;
+        if (len <= inline_capacity) {
+            storage = Storage::inline_f32;
+            return inline_f32.data();
         }
+        storage = Storage::heap_f32;
+        heap_f32.resize(len);
+        return heap_f32.data();
     }
-    void push_back(double v) {
-        if (!use_heap && count < inline_capacity) {
-            inline_values[count++] = v;
-            return;
-        }
-        if (!use_heap) {
-            heap_values.reserve(count + 1);
-            heap_values.insert(heap_values.end(), inline_values.begin(),
-                               inline_values.begin() + static_cast<std::ptrdiff_t>(count));
-            use_heap = true;
-        }
-        heap_values.push_back(v);
-        ++count;
+    [[nodiscard]] bool is_scalar() const noexcept { return storage == Storage::scalar; }
+    [[nodiscard]] double scalar() const noexcept { return scalar_value; }
+    [[nodiscard]] const float* f32_data() const noexcept {
+        return storage == Storage::heap_f32 ? heap_f32.data() : inline_f32.data();
     }
     [[nodiscard]] std::size_t size() const noexcept { return count; }
-    [[nodiscard]] const double* data() const noexcept {
-        return use_heap ? heap_values.data() : inline_values.data();
-    }
-    [[nodiscard]] double operator[](std::size_t index) const noexcept { return data()[index]; }
 };
 
 /**
@@ -433,23 +420,36 @@ struct UniformLanes {
 [[nodiscard]] inline UniformLanes uniform_lanes(const Value& value) {
     if (const auto* number = value.get_if<double>()) {
         UniformLanes lanes;
-        lanes.push_back(*number);
+        lanes.storage = UniformLanes::Storage::scalar;
+        lanes.count = 1u;
+        lanes.scalar_value = *number;
         return lanes;
     }
     if (const auto* values = value.get_if<Array<Value>>()) {
         UniformLanes lanes;
-        lanes.reserve(values->size());
-        for (const Value& lane : *values)
-            lanes.push_back(to_number(lane));
+        const std::size_t len = values->size();
+        float* dst = lanes.allocate_f32(len);
+        for (std::size_t i = 0; i < len; ++i)
+            dst[i] = static_cast<float>(js::math_fround(to_number((*values)[i])));
         return lanes;
     }
     if (const auto* ref = value.get_if<ObjectRef>()) {
         if (const auto* typed = detail::typed_numbers_of((*ref)->internal)) {
+            if (const auto* f32 = std::get_if<js::F32Array>(typed); f32 && f32->owns_elements()) {
+                UniformLanes lanes;
+                const std::size_t len = f32->size();
+                float* dst = lanes.allocate_f32(len);
+                if (len > 0)
+                    std::memcpy(dst, f32->data(), len * sizeof(float));
+                return lanes;
+            }
             const std::size_t len = detail::typed_length(*typed);
             UniformLanes lanes;
-            lanes.reserve(len);
-            for (std::size_t i = 0; i < len; ++i)
-                lanes.push_back(to_number(detail::typed_element(*typed, static_cast<double>(i))));
+            float* dst = lanes.allocate_f32(len);
+            detail::visit_typed_numbers(*typed, [&](const auto& arr) {
+                for (std::size_t i = 0; i < len; ++i)
+                    dst[i] = static_cast<float>(js::math_fround(static_cast<double>(arr.load(i))));
+            });
             return lanes;
         }
     }
