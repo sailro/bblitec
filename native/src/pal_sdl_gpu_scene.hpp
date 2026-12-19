@@ -190,9 +190,11 @@ using SharedPluginMaterialTextures = SharedMaterialTextures;
 struct GpuMeshResources {
     SDL_GPUBuffer* vertices = nullptr;
     // Shader-material meshes keep immutable local-space geometry in the
-    // state cache. Their entries borrow those buffers and bind the ordinary
-    // mesh transform through the material's system-matrix block per draw.
-    bool owns_geometry_buffers = true;
+    // state cache (copy-on-write on attribute or index update). Their entries
+    // borrow those buffers and bind the ordinary mesh transform through the
+    // material's system-matrix block per draw.
+    bool owns_vertex_buffer = true;
+    bool owns_index_buffer = true;
     SharedShaderGeometry* shared_geometry = nullptr;
 
 #if BBLITE_PBR_VARIANTS > 0
@@ -976,8 +978,12 @@ struct GpuState : SdlGpuDevice {
     SDL_GPUSampler* sampler = nullptr;
     SDL_GPUSampler* background_sampler = nullptr;
     SDL_GPUSampler* ground_sampler = nullptr;
-    /** One sampler per state a render target's written `texture.sampler` names. */
+    /** One cached device sampler per distinct texture/render-target `TextureSamplerState`. */
     std::vector<std::pair<TextureSamplerState, SDL_GPUSampler*>> render_texture_samplers;
+#if BBLITE_GPU_INSTANCING
+    // Shared 64-byte identity instance transform bound by non-thin meshes.
+    SDL_GPUBuffer* identity_instance_buffer = nullptr;
+#endif
 #if BBLITE_GPU_MORPH_STORAGE
     // Shared zero-count pair bound for draws whose mesh has no morph
     // targets; the shader's storage loop then runs zero iterations.
@@ -2369,6 +2375,20 @@ void save_geometry_id_buffer_png(GpuState& state, std::uint32_t width, std::uint
                                  std::span<const upstream::RenderItem> render_plan,
                                  const Scene& scene, const Engine& engine, const std::string& path,
                                  bool cluster_ids);
+
+// Upload a vertex/index/storage buffer, substituting a 4-byte placeholder for empty streams.
+inline SDL_GPUBuffer* upload_nonempty_sdl_buffer(GpuState& state,
+                                                 GpuBufferUploadBatch* buffer_uploads,
+                                                 SDL_GPUBufferUsageFlags usage, const void* data,
+                                                 std::size_t size) {
+    static constexpr std::uint32_t empty = 0;
+    if (size == 0) {
+        data = &empty;
+        size = sizeof(empty);
+    }
+    return buffer_uploads ? state.kept_buffers.upload(*buffer_uploads, usage, data, size)
+                          : upload_buffer(state.device, usage, data, size);
+}
 
 // Release every GPU resource a mesh entry owns. Used by shutdown and
 // by runtime scene removal, which drops entries mid-run (SDL defers the

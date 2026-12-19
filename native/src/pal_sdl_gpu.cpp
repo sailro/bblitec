@@ -75,14 +75,12 @@ inline namespace sdl_scene {
 
 #if BBLITE_HAS_PBR_RENDERER
 #if BBLITE_THIN_INSTANCES
-void bind_sdl_thin_buffers(GpuState& state, GpuMesh& row, const GpuHandle& args) {
+void bind_sdl_thin_buffers(GpuMesh& row, const GpuHandle& args) {
     if (row.instance_owner.get() != row.thin_pool->gpu_buffer.get() || !row.instance_owner ||
         row.instances != static_cast<const SdlStorageBuffer*>(row.instance_owner.get())->buffer) {
         const auto matrix = std::dynamic_pointer_cast<SdlStorageBuffer>(row.thin_pool->gpu_buffer);
         if (!matrix || !matrix->buffer)
             throw std::runtime_error("Thin-instance matrix buffer is unavailable on this device.");
-        if (row.instances != matrix->buffer && row.instances && !row.instance_owner)
-            state.kept_buffers.release(state.device, row.instances);
         row.instances = matrix->buffer;
         row.instance_owner = matrix;
     }
@@ -111,7 +109,7 @@ void bind_sdl_thin_buffers(GpuState& state, GpuMesh& row, const GpuHandle& args)
     }
 }
 #else
-void bind_sdl_thin_buffers(GpuState&, GpuMesh&, const GpuHandle&) {}
+void bind_sdl_thin_buffers(GpuMesh&, const GpuHandle&) {}
 #endif
 
 void bind_cached_shader_stage_storage(GpuState& state, SDL_GPURenderPass* pass,
@@ -411,6 +409,12 @@ void release(GpuState& state) {
 #endif
     release_all_shared(state.shared_composed_material_textures,
                        [](SharedComposedMaterialTextures& textures) { textures.clear(); });
+#if BBLITE_GPU_INSTANCING
+    if (state.identity_instance_buffer) {
+        SDL_ReleaseGPUBuffer(state.device, state.identity_instance_buffer);
+        state.identity_instance_buffer = nullptr;
+    }
+#endif
 #if BBLITE_GPU_MORPH_STORAGE
     if (state.empty_morph_deltas) {
         SDL_ReleaseGPUBuffer(state.device, state.empty_morph_deltas);
@@ -884,7 +888,7 @@ class SdlSceneRun {
         // `capture_frame` renders the frame readable, which every frame does
         // while a screenshot waits; `capture_save` saves it.
         bool capture_ready = false, capture_frame = false, capture_save = false,
-             capture_ids = false, capture_clusters = false;
+             capture_ids = false, capture_clusters = false, topology_updated = false;
         PixelViewport surface_extent{};
         CameraPassMatrices frame_camera{};
         ShaderPassMatrices frame_pass_matrices{};
@@ -1556,6 +1560,15 @@ public:
         sampler_info.enable_anisotropy = false;
         sampler_info.max_anisotropy = 0.0f;
 #endif
+#if BBLITE_GPU_INSTANCING
+        {
+            const std::array<float, 16> identity{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+            state.identity_instance_buffer =
+                upload_buffer(state.device,
+                              SDL_GPU_BUFFERUSAGE_VERTEX | SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ,
+                              identity.data(), sizeof(identity));
+        }
+#endif
 #if BBLITE_GPU_MORPH_STORAGE
         {
             const std::array<float, 1> zero_delta{0.0f};
@@ -1932,22 +1945,30 @@ public:
         }
 
 #if BBLITE_MESH_ATTRIBUTE_UPDATE || BBLITE_MESH_GEOMETRY_UPDATE
-        void upload_vertices(GpuMesh& gpu, const std::vector<GpuVertex>& vertices) {
-            uploads.update(gpu.vertices, vertices.data(), vertices.size() * sizeof(GpuVertex));
+        void upload_geometry_stream(SDL_GPUBuffer*& buffer, bool& owns_buffer,
+                                    SDL_GPUBufferUsageFlags usage, const void* data,
+                                    std::size_t bytes) {
+            if (!owns_buffer) {
+                buffer = upload_nonempty_sdl_buffer(state, &uploads, usage, data, bytes);
+                owns_buffer = true;
+            } else {
+                uploads.update(buffer, data, bytes);
+            }
 #if BBLITE_NODE_GEOMETRY_VARIANTS > 0
-            state.node_capture.update(gpu.vertices, vertices.data(),
-                                      vertices.size() * sizeof(GpuVertex));
+            state.node_capture.update(buffer, data, bytes);
 #endif
+        }
+
+        void upload_vertices(GpuMesh& gpu, const std::vector<GpuVertex>& vertices) {
+            upload_geometry_stream(gpu.vertices, gpu.owns_vertex_buffer, SDL_GPU_BUFFERUSAGE_VERTEX,
+                                   vertices.data(), vertices.size() * sizeof(GpuVertex));
         }
 #endif
 
 #if BBLITE_MESH_GEOMETRY_UPDATE
         void upload_indices(GpuMesh& gpu, const std::vector<std::uint32_t>& indices) {
-            uploads.update(gpu.indices, indices.data(), indices.size() * sizeof(std::uint32_t));
-#if BBLITE_NODE_GEOMETRY_VARIANTS > 0
-            state.node_capture.update(gpu.indices, indices.data(),
-                                      indices.size() * sizeof(std::uint32_t));
-#endif
+            upload_geometry_stream(gpu.indices, gpu.owns_index_buffer, SDL_GPU_BUFFERUSAGE_INDEX,
+                                   indices.data(), indices.size() * sizeof(std::uint32_t));
         }
 #endif
 
@@ -2263,7 +2284,7 @@ public:
                                      data.synced_material_family_mask,
                                      data.camera_trace_state,
                                      data.pass_blocks};
-        static_cast<void>(synchronize_scene(sync, hooks));
+        current_frame().topology_updated = synchronize_scene(sync, hooks).topology_updated;
     }
 
 #if BBLITE_RENDERER_TRANSMISSION || BBLITE_RENDERER_VOLUMETRIC_FOG
@@ -2320,8 +2341,8 @@ public:
         [[maybe_unused]] const bool linear_scene_enabled =
             transmission_enabled || volumetric_fog_enabled;
         [[maybe_unused]] auto& state = data_.resources.state;
-        const auto bind_thin_buffers = [&state](GpuMesh& row, const GpuHandle& args) {
-            bind_sdl_thin_buffers(state, row, args);
+        const auto bind_thin_buffers = [](GpuMesh& row, const GpuHandle& args) {
+            bind_sdl_thin_buffers(row, args);
         };
         [[maybe_unused]] auto& pass_blocks = data_.pass_blocks;
 #if BBLITE_EXTERNAL_RENDERABLES
@@ -5290,7 +5311,7 @@ public:
                       << " samp=" << c.sampler_binds << "/" << c.sampler_skips
                       << " stor=" << c.storage_binds << "/" << c.storage_skips
                       << " vb=" << c.vb_binds << "/" << c.vb_skips << " ib=" << c.ib_binds << "/"
-                      << c.ib_skips;
+                      << c.ib_skips << " topo=" << (current_frame().topology_updated ? 1 : 0);
             // No `write_ms`: per-draw uniform writes are Dawn's own
             // phase, so this line never carried the field.
             print_cpu_frame_profile(completed_frame, end - start, acquired - start,

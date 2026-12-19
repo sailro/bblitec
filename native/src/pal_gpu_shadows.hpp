@@ -240,10 +240,15 @@ std::vector<TaskHandle> take_moved_task_lists(ShadowRefreshState& refresh);
  * the backend's task loop reads to skip the pass itself. A gated frame
  * whose block is already uploaded skips the visitor too: the fit did not
  * run, so the block's bytes are provably the ones the backend holds.
+ *
+ * When `casters_refreshed` is true, the caller has already run
+ * `refresh_shadow_task_meshes` during frame synchronization, so the inner
+ * per-generator caster list rebuild is skipped.
  */
 template <typename Visit>
 inline void refresh_shadow_generators(const Scene& scene, Engine& engine,
-                                      ShadowRefreshState& refresh, Visit&& visit) {
+                                      ShadowRefreshState& refresh, Visit&& visit,
+                                      bool casters_refreshed = false) {
     if (refresh.blocks.size() < engine.shadow_generators.size()) {
         refresh.blocks.resize(engine.shadow_generators.size());
         refresh.uploaded.resize(engine.shadow_generators.size(), false);
@@ -281,7 +286,7 @@ inline void refresh_shadow_generators(const Scene& scene, Engine& engine,
     for_each_shadow_generator(
         scene, engine, [&](ShadowGeneratorHandle handle, LightHandle light, std::size_t slot) {
             ShadowGeneratorRecord& generator = handle_at(engine.shadow_generators, handle);
-            if (generator.caster_meshes_reader) {
+            if (!casters_refreshed && generator.caster_meshes_reader) {
                 refresh_shadow_task_meshes(engine, handle, false);
             }
             const LightRecord& light_record = handle_at(engine.lights, light);

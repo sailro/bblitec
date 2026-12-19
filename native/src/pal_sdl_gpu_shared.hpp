@@ -1065,14 +1065,18 @@ public:
                 SDL_ReleaseGPUTransferBuffer(device, transfer_);
                 transfer_ = nullptr;
             }
+            const std::size_t grown =
+                std::min<std::size_t>(transfer_capacity_ * 2u, std::numeric_limits<Uint32>::max());
+            const std::size_t next_capacity =
+                std::max<std::size_t>(bytes_size_, std::max<std::size_t>(65536u, grown));
             SDL_GPUTransferBufferCreateInfo transfer_info{};
             transfer_info.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
-            transfer_info.size = static_cast<Uint32>(bytes_size_);
+            transfer_info.size = gpu_u32(next_capacity);
             transfer_ = SDL_CreateGPUTransferBuffer(device, &transfer_info);
             if (!transfer_) {
                 gpu_error("SDL_CreateGPUTransferBuffer buffer batch");
             }
-            transfer_capacity_ = bytes_size_;
+            transfer_capacity_ = next_capacity;
         }
         // Cycling hands back a fresh backing store when the previous
         // submit still reads the kept transfer buffer, which is what

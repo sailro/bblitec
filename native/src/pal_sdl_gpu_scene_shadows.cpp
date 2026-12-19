@@ -189,7 +189,8 @@ void update_shadow_generators(GpuState& state, const Scene& scene, Engine& engin
             } else if (moved) {
                 uploads.update(gpu.info, block.bytes.data(), block.size);
             }
-        });
+        },
+        true);
 }
 
 SDL_GPUTextureSamplerBinding csm_receiver_binding(const GpuState& state,
