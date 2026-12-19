@@ -317,7 +317,7 @@ struct LayoutElements {
 
 struct LayoutSnapshot {
     LayoutElements elements;
-    // A targeted snapshot also carries canvases and computed-style subscriptions.
+    // A targeted snapshot also carries canvases.
     UiElementHandle metric_target{};
     std::uint32_t width = 0, height = 0;
     double pixel_ratio = 1;

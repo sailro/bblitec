@@ -2055,6 +2055,7 @@ struct UiRmlRuntime {
     std::string cached_base_style_source;
     std::string cached_param_kf_css;
     Rml::SharedPtr<Rml::StyleSheetContainer> cached_base_style_sheet;
+    Rml::SharedPtr<Rml::StyleSheetContainer> cached_param_kf_sheet;
     std::uint64_t projected_style_revision = 0;
     struct ParameterizedKeyframeSpec {
         std::string name;
@@ -2163,6 +2164,10 @@ struct UiRmlRuntime {
         dirty_decoration_sibling_handles.push_back(handle);
     }
 
+    void mark_child_order_dirty(UiElementHandle parent,
+                                const std::vector<UiElementHandle>& old_order,
+                                const std::vector<UiElementHandle>& new_order);
+
     void clear_dirty_handles() {
         dirty_selector_handles.clear();
         dirty_pass2_sibling_handles.clear();
@@ -2203,11 +2208,14 @@ struct UiRmlRuntime {
     bool private_style_rules_dirty = true;
     bool any_private_rule_uses_has = false;
     bool any_private_rule_uses_sibling = false;
+    bool any_rule_uses_nth_last = false;
     bool last_sync_was_full = true;
     bool last_sync_pruned = false;
     bool last_hover_changed = false;
     bool deferred_paint_svg = false;
     bool deferred_paint_gradient_update = false;
+    bool deferred_paint_outlines = false;
+    bool deferred_paint_outlines_styles_changed = false;
     std::uint32_t sync_updated_count = 0;
     std::uint32_t sync_resolved_count = 0;
     std::vector<std::uint8_t> reachable_scratch;
@@ -2220,7 +2228,6 @@ struct UiRmlRuntime {
     std::vector<UiElementHandle> pass2_roots_scratch;
     std::vector<UiElementHandle> pass2_has_ancestors_scratch;
     std::vector<std::uint32_t> connected_canvas_indices;
-    std::vector<std::uint32_t> connected_computed_style_indices;
     std::vector<std::uint32_t> outline_ring_indices;
     std::vector<std::uint8_t> outline_visit_scratch;
     std::vector<std::uint32_t> outline_visited_indices;

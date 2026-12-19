@@ -1534,13 +1534,18 @@ void UiRmlRuntime::sync_style_sheet(bool viewport_changed) {
         }
         if (delta_css.empty())
             return;
-        cached_param_kf_css += project_css(std::move(delta_css));
+        const std::string delta_projected = project_css(std::move(delta_css));
+        cached_param_kf_css += delta_projected;
         projected_style_sheet_source = cached_base_style_source + cached_param_kf_css;
-        auto kf_sheet = Rml::Factory::InstanceStyleSheetString(cached_param_kf_css);
-        if (!kf_sheet)
+        auto delta_sheet = Rml::Factory::InstanceStyleSheetString(delta_projected);
+        if (!delta_sheet)
             throw std::runtime_error("RmlUi could not create the retained UI keyframe stylesheet.");
+        cached_param_kf_sheet =
+            cached_param_kf_sheet
+                ? cached_param_kf_sheet->CombineStyleSheetContainer(*delta_sheet)
+                : std::move(delta_sheet);
         document->SetStyleSheetContainer(
-            cached_base_style_sheet->CombineStyleSheetContainer(*kf_sheet));
+            cached_base_style_sheet->CombineStyleSheetContainer(*cached_param_kf_sheet));
         return;
     }
 
@@ -1736,6 +1741,15 @@ void UiRmlRuntime::sync_style_sheet(bool viewport_changed) {
     any_private_rule_uses_interaction_state = any_private_state_rule;
     any_private_rule_uses_has = any_private_has;
     any_private_rule_uses_sibling = any_private_sibling;
+    any_rule_uses_nth_last = false;
+    for (const std::string& sel : selectors) {
+        if (sel.find(":nth-last-") != std::string::npos ||
+            sel.find(":last-of-type") != std::string::npos ||
+            sel.find(":only-of-type") != std::string::npos) {
+            any_rule_uses_nth_last = true;
+            break;
+        }
+    }
     private_style_rules_dirty = true;
     cached_generated_rules = std::move(generated_rules_cache);
     generated_rule_index.clear();
@@ -2074,10 +2088,12 @@ void UiRmlRuntime::sync_style_sheet(bool viewport_changed) {
         cached_base_style_sheet = style_sheet;
     }
     if (!cached_param_kf_css.empty()) {
-        auto kf_sheet = Rml::Factory::InstanceStyleSheetString(cached_param_kf_css);
-        if (!kf_sheet)
+        cached_param_kf_sheet = Rml::Factory::InstanceStyleSheetString(cached_param_kf_css);
+        if (!cached_param_kf_sheet)
             throw std::runtime_error("RmlUi could not create the retained UI keyframe stylesheet.");
-        style_sheet = style_sheet->CombineStyleSheetContainer(*kf_sheet);
+        style_sheet = style_sheet->CombineStyleSheetContainer(*cached_param_kf_sheet);
+    } else {
+        cached_param_kf_sheet.reset();
     }
     document->SetStyleSheetContainer(std::move(style_sheet));
     projected_style_revision = engine.ui_style_revision;
@@ -2296,7 +2312,7 @@ const ResolvedUiStyle& UiRmlRuntime::resolved_style_attribute(UiElementHandle ha
         uncached_style_attribute = std::move(projected);
         return uncached_style_attribute;
     }
-    if (projected_style_attributes.size() >= 256)
+    if (projected_style_attributes.size() >= 2048)
         projected_style_attributes.clear();
     return projected_style_attributes.emplace(std::move(style), std::move(projected)).first->second;
 }

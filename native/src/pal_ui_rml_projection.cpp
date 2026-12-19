@@ -920,7 +920,7 @@ bool UiRmlRuntime::update_element(UiElementHandle handle, bool force_style_reche
         }
         if (order_changed) {
             tree_structure_or_selector_changed = true;
-            mark_structural_dirty(handle);
+            mark_child_order_dirty(handle, projected.child_order, record.children);
             mark_intrinsic_ancestors_dirty(handle);
             if (record.tag == "select") {
                 auto* select = rmlui_dynamic_cast<Rml::ElementFormControlSelect*>(&raw);
@@ -1171,7 +1171,7 @@ bool UiRmlRuntime::update_element(UiElementHandle handle, bool force_style_reche
         }
         if (order_changed) {
             tree_structure_or_selector_changed = true;
-            mark_structural_dirty(handle);
+            mark_child_order_dirty(handle, projected.child_order, record.children);
             if (record.tag == "select") {
                 auto* select = rmlui_dynamic_cast<Rml::ElementFormControlSelect*>(&raw);
                 if (select && select->GetNumOptions() > 0)
@@ -1744,6 +1744,35 @@ bool UiRmlRuntime::sync_inline_updates() {
     return true;
 }
 
+void UiRmlRuntime::mark_child_order_dirty(UiElementHandle parent,
+                                          const std::vector<UiElementHandle>& old_order,
+                                          const std::vector<UiElementHandle>& new_order) {
+    if (any_rule_uses_nth_last || any_private_rule_uses_has ||
+        old_order.empty() != new_order.empty()) {
+        mark_structural_dirty(parent);
+        return;
+    }
+    dirty_decoration_self_handles.push_back(parent);
+    const std::size_t shared_limit = std::min(old_order.size(), new_order.size());
+    std::size_t common_prefix = 0;
+    while (common_prefix < shared_limit && old_order[common_prefix] == new_order[common_prefix])
+        ++common_prefix;
+    // CSS :last-child / :only-child ignore #text and <style> children; mark the last element
+    // child before common_prefix whenever the tail changes.
+    for (std::size_t i = common_prefix; i > 0; --i) {
+        const UiElementHandle candidate = new_order[i - 1];
+        if (candidate.value >= engine.ui_elements.size())
+            continue;
+        const std::string& tag = engine.ui_elements[candidate.value].tag;
+        if (tag != "#text" && tag != "style") {
+            mark_structural_dirty(candidate);
+            break;
+        }
+    }
+    for (std::size_t i = common_prefix; i < new_order.size(); ++i)
+        mark_structural_dirty(new_order[i]);
+}
+
 void UiRmlRuntime::run_pass2_private_style_recheck() {
     if (pass2_recheck_marks.size() < projected_elements.size())
         pass2_recheck_marks.resize(projected_elements.size(), 0);
@@ -1964,16 +1993,9 @@ void UiRmlRuntime::sync_tree() {
             clear_dirty_handles();
             std::vector<std::uint32_t> dirty_svg_roots;
             std::vector<UiElementHandle> dirty_selects;
-            bool computed_style_list_dirty = false;
             for (const std::uint32_t index : dirty_indices) {
                 const auto& record = engine.ui_elements[index];
                 const UiElementHandle handle{index, record.generation};
-                if (record.computed_style_requested &&
-                    std::find(connected_computed_style_indices.begin(),
-                              connected_computed_style_indices.end(),
-                              index) == connected_computed_style_indices.end()) {
-                    computed_style_list_dirty = true;
-                }
                 if (ui_svg_shape(record)) {
                     if (const auto root = svg_root_of(handle);
                         root && projected_elements[root->value].element) {
@@ -2035,13 +2057,6 @@ void UiRmlRuntime::sync_tree() {
                                  *projected_elements[root_index].element, false, true);
             }
             run_pass2_private_style_recheck();
-            if (computed_style_list_dirty) {
-                connected_computed_style_indices.clear();
-                for (const std::uint32_t index : connected_indices) {
-                    if (engine.ui_elements[index].computed_style_requested)
-                        connected_computed_style_indices.push_back(index);
-                }
-            }
             last_sync_was_full = false;
             last_sync_pruned = false;
             record_projected_revisions();
@@ -2118,7 +2133,8 @@ void UiRmlRuntime::sync_tree() {
             Rml::ElementPtr removed = raw_parent->RemoveChild(raw);
         }
         tree_structure_or_selector_changed = true;
-        if (parent.value != invalid_handle && parent.value < engine.ui_elements.size())
+        if (parent.value != invalid_handle && parent.value < engine.ui_elements.size() &&
+            engine.ui_elements[parent.value].children == projected_elements[parent.value].child_order)
             mark_structural_dirty(parent);
         clear_projected_subtree(UiElementHandle{index, record.generation});
     }
@@ -2158,16 +2174,12 @@ void UiRmlRuntime::sync_tree() {
     std::erase_if(listeners, [](const auto& listener) { return listener->unused(); });
     connected_indices.clear();
     connected_canvas_indices.clear();
-    connected_computed_style_indices.clear();
     for (std::uint32_t index = 0; index < reachable.size(); ++index) {
         if (!reachable[index])
             continue;
         connected_indices.push_back(index);
-        const auto& rec = engine.ui_elements[index];
-        if (rec.tag == "canvas")
+        if (engine.ui_elements[index].tag == "canvas")
             connected_canvas_indices.push_back(index);
-        if (rec.computed_style_requested)
-            connected_computed_style_indices.push_back(index);
     }
     projected_root_children = engine.ui_root_children;
     record_projected_revisions();
@@ -2388,8 +2400,6 @@ void UiRmlRuntime::sync_client_rects(bool all_elements,
             };
             add_target(metric_target.value);
             for (const auto index : connected_canvas_indices)
-                add_target(index);
-            for (const auto index : connected_computed_style_indices)
                 add_target(index);
         } else {
             for (const auto index : connected_indices) {

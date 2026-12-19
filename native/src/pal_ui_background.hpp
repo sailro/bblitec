@@ -408,7 +408,8 @@ public:
         return changed;
     }
 
-    bool sync(Rml::Element& document, bool full_walk = true, bool defer_decorators = false) {
+    bool sync(Rml::Element& document, bool full_walk = true, bool defer_decorators = false,
+              bool should_prune = true) {
         changed_transforms.clear();
         if (!full_walk && dynamic_elements.empty() &&
             (defer_decorators || deferred_decorator_elements.empty()))
@@ -420,7 +421,8 @@ public:
             visit_subtree(document, false, true, changed, defer_decorators);
             if (!defer_decorators)
                 changed = flush_deferred_decorators() || changed;
-            prune();
+            if (should_prune)
+                prune();
         } else {
             sync_dynamic(changed, defer_decorators);
             if (!defer_decorators)
@@ -431,7 +433,7 @@ public:
 
     bool sync_subtrees(const std::vector<Rml::Element*>& roots,
                        const std::vector<Rml::Element*>* self_elements = nullptr,
-                       bool defer_decorators = false) {
+                       bool defer_decorators = false, bool should_prune = true) {
         changed_transforms.clear();
         const bool has_self = self_elements && !self_elements->empty();
         if (roots.empty() && !has_self && dynamic_elements.empty() &&
@@ -477,7 +479,8 @@ public:
         sync_dynamic(changed, defer_decorators);
         if (!defer_decorators)
             changed = flush_deferred_decorators() || changed;
-        prune();
+        if (should_prune)
+            prune();
         return changed;
     }
 
@@ -539,15 +542,23 @@ private:
 
     bool sync_one(Rml::Element& element, bool clipped, bool& changed, bool defer_decorators,
                   std::optional<bool> own_clipped_hint = std::nullopt) {
-        const Rml::Property* bg_image_prop =
-            id_bg_image != Rml::PropertyId::Invalid ? element.GetProperty(id_bg_image) : nullptr;
+        const auto resolve_non_inherited = [&](Rml::PropertyId id) -> const Rml::Property* {
+            if (id == Rml::PropertyId::Invalid)
+                return nullptr;
+            const Rml::Property* local = element.GetLocalProperty(id);
+            if (!local)
+                return nullptr;
+            if (local->unit == Rml::Unit::VAR_EXPRESSION ||
+                local->unit == Rml::Unit::SHORTHAND_PLACEHOLDER)
+                return element.GetProperty(id);
+            return local;
+        };
+        const Rml::Property* bg_image_prop = resolve_non_inherited(id_bg_image);
         Rml::String image = bg_image_prop ? bg_image_prop->Get<Rml::String>() : Rml::String{};
         const bool has_bg_image = bg_image_prop && image != "none";
         Rml::String mask;
         for (const auto id : {id_mask, id_webkit_mask, id_mask_image}) {
-            if (id == Rml::PropertyId::Invalid)
-                continue;
-            const auto* property = element.GetProperty(id);
+            const auto* property = resolve_non_inherited(id);
             if (!property)
                 continue;
             mask = property->Get<Rml::String>();

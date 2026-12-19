@@ -147,6 +147,7 @@ static void shutdown_rml(UiRmlRuntime& runtime) {
     runtime.pending_reparents.clear();
     runtime.style_selectors.clear();
     runtime.background_styles.clear();
+    runtime.cached_param_kf_sheet.reset();
     runtime.cached_base_style_sheet.reset();
     Rml::Shutdown();
     runtime.initialized = false;
@@ -770,10 +771,17 @@ void update_ui_rml_runtime(UiRmlRuntime& runtime, std::uint32_t width, std::uint
     const bool focus_changed = runtime.sync_focus();
     if (runtime.sync_text_selection() || focus_changed)
         runtime.context->Update();
-    if (runtime.sync_focus_within())
+    const bool focus_within_changed = runtime.sync_focus_within();
+    if (focus_within_changed)
         runtime.context->Update();
+    const bool targeted_metric = runtime.metric_target.value != invalid_handle;
     std::vector<std::uint32_t> hover_changed_indices;
-    const bool hover_changed = runtime.sync_hover_states(&hover_changed_indices);
+    const bool hover_changed =
+        (targeted_metric && !focus_changed && !focus_within_changed &&
+         !runtime.any_private_rule_uses_interaction_state &&
+         !runtime.any_generated_rule_uses_interaction_state)
+            ? false
+            : runtime.sync_hover_states(&hover_changed_indices);
     runtime.last_hover_changed = hover_changed;
     const bool containers_changed = runtime.sync_container_queries();
     bool hover_private_changed = false;
@@ -839,7 +847,6 @@ void update_ui_rml_runtime(UiRmlRuntime& runtime, std::uint32_t width, std::uint
         }
         dirty_handles = &localized_roots;
     }
-    const bool targeted_metric = runtime.metric_target.value != invalid_handle;
     const bool target_is_svg =
         targeted_metric && runtime.metric_target.value < runtime.engine.ui_elements.size() &&
         runtime.engine.ui_elements[runtime.metric_target.value].svg_namespace;
@@ -910,13 +917,15 @@ void update_ui_rml_runtime(UiRmlRuntime& runtime, std::uint32_t width, std::uint
         if (runtime.sync_svg_computed_styles())
             post_decorations_changed = true;
     }
+    const bool should_prune_backgrounds = runtime.last_sync_pruned || !targeted_metric;
     const bool background_changed =
         dirty_handles && !skip_subtree_decorations
             ? runtime.background_styles.sync_subtrees(
-                  dirty_rml_roots, dirty_self_handles ? &dirty_rml_self : nullptr, targeted_metric)
+                  dirty_rml_roots, dirty_self_handles ? &dirty_rml_self : nullptr, targeted_metric,
+                  should_prune_backgrounds)
             : runtime.background_styles.sync(*runtime.document,
                                              ui_dirty && !skip_subtree_decorations,
-                                             targeted_metric);
+                                             targeted_metric, should_prune_backgrounds);
     if (post_decorations_changed || background_changed)
         runtime.context->Update();
     const bool canvas_layout_changed = std::exchange(runtime.canvas_layout_changed, false);
@@ -943,15 +952,31 @@ void update_ui_rml_runtime(UiRmlRuntime& runtime, std::uint32_t width, std::uint
     if (has_scroll_events && !defer_scroll_dispatch)
         runtime.dispatch_scrolled_elements();
     cpu.split(cpu.sample.rectangles, checkpoint);
-    if (layout_changed || focus_changed || hover_private_changed) {
-        // Full sync_tree() already populates projected.outline / outline_offset;
-        // only re-evaluate outline rules when post-tree focus/generated states changed.
-        const auto* outline_dirty =
-            (localized_hover_sync && runtime.any_private_rule_uses_has) ? nullptr : dirty_handles;
-        const auto* outline_self = outline_dirty ? dirty_self_handles : nullptr;
-        const bool outlines_changed = runtime.sync_outlines(focus_changed || generated_changed,
-                                                            outline_dirty, outline_self);
-        const bool origins_changed = runtime.sync_transform_origins();
+    bool outlines_changed = false;
+    if (layout_changed || focus_changed || hover_private_changed ||
+        (!targeted_metric && runtime.deferred_paint_outlines)) {
+        if (targeted_metric) {
+            runtime.deferred_paint_outlines = true;
+            runtime.deferred_paint_outlines_styles_changed =
+                runtime.deferred_paint_outlines_styles_changed || focus_changed ||
+                generated_changed;
+        } else {
+            const bool flush_deferred = std::exchange(runtime.deferred_paint_outlines, false);
+            const bool deferred_styles =
+                std::exchange(runtime.deferred_paint_outlines_styles_changed, false);
+            // Full sync_tree() already populates projected.outline / outline_offset;
+            // only re-evaluate outline rules when post-tree focus/generated states changed.
+            const auto* outline_dirty =
+                (flush_deferred || (localized_hover_sync && runtime.any_private_rule_uses_has))
+                    ? nullptr
+                    : dirty_handles;
+            const auto* outline_self = outline_dirty ? dirty_self_handles : nullptr;
+            outlines_changed = runtime.sync_outlines(
+                focus_changed || generated_changed || deferred_styles, outline_dirty, outline_self);
+        }
+        const bool origins_changed = (layout_changed || focus_changed || hover_private_changed)
+                                         ? runtime.sync_transform_origins()
+                                         : false;
         if (outlines_changed || origins_changed)
             runtime.context->Update();
     }
@@ -965,7 +990,7 @@ void update_ui_rml_runtime(UiRmlRuntime& runtime, std::uint32_t width, std::uint
         if (gradient_changed)
             runtime.context->Update();
     }
-    runtime.last_update_mutated = ui_dirty || background_changed ||
+    runtime.last_update_mutated = ui_dirty || background_changed || outlines_changed ||
                                   !runtime.background_styles.transform_changes().empty() ||
                                   scrolled || has_scroll_events || canvas_layout_changed ||
                                   gradient_changed || runtime.last_metrics_changed;
@@ -982,6 +1007,12 @@ bool UiRmlRuntime::flush_deferred_paint() {
     if (deferred_paint_svg) {
         deferred_paint_svg = false;
         if (sync_svg_computed_styles())
+            changed = true;
+    }
+    if (deferred_paint_outlines) {
+        deferred_paint_outlines = false;
+        const bool styles_changed = std::exchange(deferred_paint_outlines_styles_changed, false);
+        if (sync_outlines(styles_changed))
             changed = true;
     }
     if (background_styles.has_deferred_decorators()) {
