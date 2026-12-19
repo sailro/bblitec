@@ -554,7 +554,8 @@ SDL_GPUGraphicsPipeline* secondary_pipeline_for(const SecondaryPipelines& pipeli
 
 GpuMeshSlotMembers mesh_slot_members(upstream::MaterialTextureSource source);
 
-void bind_mesh_vertex_buffers(SDL_GPURenderPass* pass, const GpuMesh& mesh);
+void bind_mesh_vertex_buffers(SDL_GPURenderPass* pass, const GpuMesh& mesh,
+                              SdlPassUniformCache* pass_cache = nullptr);
 
 #if BBLITE_PINNED_BACKGROUNDS
 /**

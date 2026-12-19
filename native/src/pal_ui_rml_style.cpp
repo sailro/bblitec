@@ -1423,9 +1423,127 @@ static bool svg_external_rule(const UiStyleRule& rule) {
 }
 
 void UiRmlRuntime::sync_style_sheet(bool viewport_changed) {
-    if (!viewport_changed && projected_style_revision == engine.ui_style_revision &&
+    const bool style_rev_matches = projected_style_revision == engine.ui_style_revision;
+    if (!viewport_changed && !parameterized_keyframes_dirty && style_rev_matches &&
         document->GetStyleSheetContainer())
         return;
+
+    const auto substitute_kf_vars =
+        [](const std::string& body, const std::unordered_map<std::string, std::string>& values) {
+            std::string out;
+            out.reserve(body.size());
+            std::size_t pos = 0;
+            while (pos < body.size()) {
+                const std::size_t at = body.find("var(--", pos);
+                if (at == std::string::npos) {
+                    out.append(body, pos, std::string::npos);
+                    break;
+                }
+                out.append(body, pos, at - pos);
+                int depth = 1;
+                std::size_t scan = at + 4;
+                std::size_t comma = std::string::npos;
+                while (scan < body.size() && depth > 0) {
+                    if (body[scan] == '(')
+                        ++depth;
+                    else if (body[scan] == ')')
+                        --depth;
+                    else if (body[scan] == ',' && depth == 1 && comma == std::string::npos)
+                        comma = scan;
+                    if (depth > 0)
+                        ++scan;
+                }
+                if (depth != 0) {
+                    out.append(body, at, std::string::npos);
+                    break;
+                }
+                const std::string var_name(trim_css_token(
+                    std::string_view(body.data() + at + 4,
+                                     (comma == std::string::npos ? scan : comma) - (at + 4))));
+                const std::string fallback =
+                    comma == std::string::npos
+                        ? std::string{}
+                        : std::string(trim_css_token(
+                              std::string_view(body.data() + comma + 1, scan - (comma + 1))));
+                if (const auto found = values.find(var_name);
+                    found != values.end() && !found->second.empty()) {
+                    out += found->second;
+                } else if (!fallback.empty()) {
+                    out += fallback;
+                } else {
+                    out += "0";
+                }
+                pos = scan + 1;
+            }
+            return out;
+        };
+
+    const auto append_kf_variant =
+        [&](std::string& out_css, const ParameterizedKeyframeSpec& spec, std::size_t variant_id,
+            const std::unordered_map<std::string, std::string>& elem_values) {
+            const std::string specialized_name = spec.name + "__bbl_" + std::to_string(variant_id);
+            const std::string substituted_body = substitute_kf_vars(spec.body, elem_values);
+            out_css += "@keyframes " + specialized_name + "{" + substituted_body + "}\n";
+            std::string rewritten_anim = spec.matching_anim;
+            replace_all(rewritten_anim, spec.name, specialized_name);
+            out_css += "[data-bbl-kf-" + spec.name + "=\"" + std::to_string(variant_id) +
+                       "\"]{animation:" + rewritten_anim + ";}\n";
+        };
+    const auto sync_live_kf_attrs = [&](std::size_t elem_index, const std::string& attr_name,
+                                        std::size_t variant_id) {
+        if (elem_index < projected_elements.size() && projected_elements[elem_index].element) {
+            auto& raw = *projected_elements[elem_index].element;
+            const std::string val = std::to_string(variant_id);
+            if (raw.GetAttribute<Rml::String>(attr_name, "") != val)
+                raw.SetAttribute(attr_name, val);
+        }
+    };
+
+    // Fast path: only a new parameterized @keyframes custom-property tuple appeared while the
+    // base author/UA stylesheet and viewport metrics are unchanged. Retain existing variants
+    // (capped at 512) and combine only the small @keyframes delta onto the cached base sheet.
+    std::size_t existing_kf_variants = 0;
+    for (const auto& spec : parameterized_keyframes)
+        existing_kf_variants += spec.variants.size();
+    if (!viewport_changed && style_rev_matches && parameterized_keyframes_dirty &&
+        cached_base_style_sheet && document->GetStyleSheetContainer() &&
+        existing_kf_variants < 512) {
+        parameterized_keyframes_dirty = false;
+        std::string delta_css;
+        std::unordered_map<std::string, std::string> elem_values;
+        for (ParameterizedKeyframeSpec& spec : parameterized_keyframes) {
+            const std::string attr_name = "data-bbl-kf-" + spec.name;
+            for (std::size_t elem_index = 0; elem_index < engine.ui_elements.size(); ++elem_index) {
+                const UiElementRecord& elem = engine.ui_elements[elem_index];
+                if (elem.retired)
+                    continue;
+                read_keyframe_element_vars(elem, spec.vars, elem_values);
+                if (elem_values.empty())
+                    continue;
+                std::string key = keyframe_variant_key(spec.vars, elem_values);
+                std::size_t variant_id = 0;
+                if (const auto found = spec.variants.find(key); found != spec.variants.end()) {
+                    variant_id = found->second;
+                } else {
+                    variant_id = spec.variants.size();
+                    spec.variants.emplace(std::move(key), variant_id);
+                    append_kf_variant(delta_css, spec, variant_id, elem_values);
+                }
+                sync_live_kf_attrs(elem_index, attr_name, variant_id);
+            }
+        }
+        if (delta_css.empty())
+            return;
+        cached_param_kf_css += project_css(std::move(delta_css));
+        projected_style_sheet_source = cached_base_style_source + cached_param_kf_css;
+        auto kf_sheet = Rml::Factory::InstanceStyleSheetString(cached_param_kf_css);
+        if (!kf_sheet)
+            throw std::runtime_error("RmlUi could not create the retained UI keyframe stylesheet.");
+        document->SetStyleSheetContainer(
+            cached_base_style_sheet->CombineStyleSheetContainer(*kf_sheet));
+        return;
+    }
+
     // Viewport, density and root-font changes all rebuild the sheet. Inline CSS
     // length math must be evaluated against the same metrics as that sheet.
     projected_style_attributes.clear();
@@ -1817,58 +1935,8 @@ void UiRmlRuntime::sync_style_sheet(bool viewport_changed) {
     // `var(--...)` inside keyframe rules. Specialize any `@keyframes` block referencing
     // custom properties per distinct custom-property tuple present on elements.
     std::vector<ParameterizedKeyframeSpec> next_param_kf;
+    std::string param_kf_raw;
     if (keyframes_raw.find("var(--") != std::string::npos) {
-        const auto substitute_vars =
-            [](const std::string& body,
-               const std::unordered_map<std::string, std::string>& values) {
-                std::string out;
-                out.reserve(body.size());
-                std::size_t pos = 0;
-                while (pos < body.size()) {
-                    const std::size_t at = body.find("var(--", pos);
-                    if (at == std::string::npos) {
-                        out.append(body, pos, std::string::npos);
-                        break;
-                    }
-                    out.append(body, pos, at - pos);
-                    int depth = 1;
-                    std::size_t scan = at + 4;
-                    std::size_t comma = std::string::npos;
-                    while (scan < body.size() && depth > 0) {
-                        if (body[scan] == '(')
-                            ++depth;
-                        else if (body[scan] == ')')
-                            --depth;
-                        else if (body[scan] == ',' && depth == 1 && comma == std::string::npos)
-                            comma = scan;
-                        if (depth > 0)
-                            ++scan;
-                    }
-                    if (depth != 0) {
-                        out.append(body, at, std::string::npos);
-                        break;
-                    }
-                    const std::string var_name(trim_css_token(
-                        std::string_view(body.data() + at + 4,
-                                         (comma == std::string::npos ? scan : comma) - (at + 4))));
-                    const std::string fallback =
-                        comma == std::string::npos
-                            ? std::string{}
-                            : std::string(trim_css_token(
-                                  std::string_view(body.data() + comma + 1, scan - (comma + 1))));
-                    if (const auto found = values.find(var_name);
-                        found != values.end() && !found->second.empty()) {
-                        out += found->second;
-                    } else if (!fallback.empty()) {
-                        out += fallback;
-                    } else {
-                        out += "0";
-                    }
-                    pos = scan + 1;
-                }
-                return out;
-            };
-
         std::size_t cursor = 0;
         while (cursor < keyframes_raw.size()) {
             const std::size_t kf_pos = keyframes_raw.find("@keyframes", cursor);
@@ -1927,39 +1995,48 @@ void UiRmlRuntime::sync_style_sheet(bool viewport_changed) {
                 continue;
             ParameterizedKeyframeSpec spec;
             spec.name = kf_name;
+            spec.body = body;
+            spec.matching_anim = matching_anim;
             spec.vars = std::move(vars);
+            const std::string attr_name = "data-bbl-kf-" + spec.name;
             std::unordered_map<std::string, std::string> elem_values;
-            for (const UiElementRecord& elem : engine.ui_elements) {
+            for (std::size_t elem_index = 0; elem_index < engine.ui_elements.size(); ++elem_index) {
+                const UiElementRecord& elem = engine.ui_elements[elem_index];
                 if (elem.retired)
                     continue;
                 read_keyframe_element_vars(elem, spec.vars, elem_values);
                 if (elem_values.empty())
                     continue;
                 std::string key = keyframe_variant_key(spec.vars, elem_values);
-                if (spec.variants.contains(key))
-                    continue;
-                const std::size_t variant_id = spec.variants.size();
-                spec.variants.emplace(std::move(key), variant_id);
-                const std::string specialized_name =
-                    kf_name + "__bbl_" + std::to_string(variant_id);
-                const std::string substituted_body = substitute_vars(body, elem_values);
-                source += "@keyframes " + specialized_name + "{" + substituted_body + "}\n";
-                std::string rewritten_anim = matching_anim;
-                replace_all(rewritten_anim, kf_name, specialized_name);
-                source += "[data-bbl-kf-" + kf_name + "=\"" + std::to_string(variant_id) +
-                          "\"]{animation:" + rewritten_anim + ";}\n";
+                std::size_t variant_id = 0;
+                if (const auto found = spec.variants.find(key); found != spec.variants.end()) {
+                    variant_id = found->second;
+                } else {
+                    variant_id = spec.variants.size();
+                    spec.variants.emplace(std::move(key), variant_id);
+                    append_kf_variant(param_kf_raw, spec, variant_id, elem_values);
+                }
+                sync_live_kf_attrs(elem_index, attr_name, variant_id);
             }
-            if (!spec.variants.empty())
-                next_param_kf.push_back(std::move(spec));
+            next_param_kf.push_back(std::move(spec));
         }
     }
     parameterized_keyframes = std::move(next_param_kf);
     source = project_css(std::move(source));
-    if (user_agent + source == projected_style_sheet_source && document->GetStyleSheetContainer()) {
+    std::string next_param_kf_css =
+        param_kf_raw.empty() ? std::string{} : project_css(std::move(param_kf_raw));
+    const std::string next_base_source = user_agent + source;
+    const std::string full_source = next_base_source + next_param_kf_css;
+    if (full_source == projected_style_sheet_source && document->GetStyleSheetContainer()) {
+        cached_param_kf_css = std::move(next_param_kf_css);
         projected_style_revision = engine.ui_style_revision;
         return;
     }
-    projected_style_sheet_source = user_agent + source;
+    const bool base_unchanged =
+        cached_base_style_sheet != nullptr && next_base_source == cached_base_style_source;
+    cached_base_style_source = next_base_source;
+    cached_param_kf_css = std::move(next_param_kf_css);
+    projected_style_sheet_source = full_source;
     sheet_has_text_gradient = source.find("bbl-text-gradient") != std::string::npos;
     sheet_has_interaction_text_gradient = false;
     if (sheet_has_text_gradient) {
@@ -1982,14 +2059,26 @@ void UiRmlRuntime::sync_style_sheet(bool viewport_changed) {
         }
     }
     invalidate_gradient_text();
-    auto style_sheet = Rml::Factory::InstanceStyleSheetString(user_agent);
-    auto author = source.empty() ? nullptr : Rml::Factory::InstanceStyleSheetString(source);
-    if (!style_sheet || (!source.empty() && !author)) {
-        throw std::runtime_error("RmlUi could not create the retained UI stylesheet.");
+    Rml::SharedPtr<Rml::StyleSheetContainer> style_sheet;
+    if (base_unchanged) {
+        style_sheet = cached_base_style_sheet;
+    } else {
+        style_sheet = Rml::Factory::InstanceStyleSheetString(user_agent);
+        auto author = source.empty() ? nullptr : Rml::Factory::InstanceStyleSheetString(source);
+        if (!style_sheet || (!source.empty() && !author)) {
+            throw std::runtime_error("RmlUi could not create the retained UI stylesheet.");
+        }
+        style_sheet->SetUserAgentOrigin();
+        if (author)
+            style_sheet = style_sheet->CombineStyleSheetContainer(*author);
+        cached_base_style_sheet = style_sheet;
     }
-    style_sheet->SetUserAgentOrigin();
-    if (author)
-        style_sheet = style_sheet->CombineStyleSheetContainer(*author);
+    if (!cached_param_kf_css.empty()) {
+        auto kf_sheet = Rml::Factory::InstanceStyleSheetString(cached_param_kf_css);
+        if (!kf_sheet)
+            throw std::runtime_error("RmlUi could not create the retained UI keyframe stylesheet.");
+        style_sheet = style_sheet->CombineStyleSheetContainer(*kf_sheet);
+    }
     document->SetStyleSheetContainer(std::move(style_sheet));
     projected_style_revision = engine.ui_style_revision;
 }

@@ -2841,7 +2841,8 @@ public:
                                             return shader_storage_buffer_at(
                                                 state, engine, *material,
                                                 vertex_declared.storage_buffers[packed]);
-                                        });
+                                        },
+                                        &state.pass_uniforms);
                                     bind_stage_storage(
                                         task_pass,
                                         state.shader_fragment_slots[draw_item.shader_variant], true,
@@ -2851,7 +2852,8 @@ public:
                                             return shader_storage_buffer_at(
                                                 state, engine, *material,
                                                 fragment_declared.storage_buffers[packed]);
-                                        });
+                                        },
+                                        &state.pass_uniforms);
                                     bind_shader_material_textures(state, task_pass, draw_context,
                                                                   engine, draw_item.material,
                                                                   draw_item.shader_variant, mesh);
@@ -2864,15 +2866,12 @@ public:
                                             block_is_shared_scene_matrix(shader_info.vertex);
                                     }
                                 }
-                                bind_mesh_vertex_buffers(task_pass, mesh);
-                                const SDL_GPUBufferBinding indices{mesh.indices, 0};
-                                SDL_BindGPUIndexBuffer(task_pass, &indices,
-                                                       SDL_GPU_INDEXELEMENTSIZE_32BIT);
+                                bind_mesh_vertex_buffers(task_pass, mesh, &state.pass_uniforms);
+                                state.pass_uniforms.bind_index_buffer(task_pass, mesh.indices);
                                 encode_sdl_gpu_indexed_draw(
                                     task_pass, mesh.index_count,
                                     mesh.indirect_args ? 0u : mesh.instance_count(),
                                     mesh.indirect_args);
-                                state.pass_uniforms.reset_bindings();
                             }
                         };
 #if BBLITE_HAS_BILLBOARDS || BBLITE_EXTERNAL_RENDERABLES
@@ -4798,7 +4797,8 @@ public:
                                                return shader_storage_buffer_at(
                                                    state, engine, *material,
                                                    vertex_declared.storage_buffers[packed]);
-                                           });
+                                           },
+                                           &state.pass_uniforms);
                         bind_stage_storage(pass, state.shader_fragment_slots[item.shader_variant],
                                            true, "shader material fragment stage",
                                            state.storage_binding_scratch,
@@ -4806,20 +4806,19 @@ public:
                                                return shader_storage_buffer_at(
                                                    state, engine, *material,
                                                    fragment_declared.storage_buffers[packed]);
-                                           });
+                                           },
+                                           &state.pass_uniforms);
                         bind_shader_material_textures(state, pass, *pass_scene, engine,
                                                       item.material, item.shader_variant, mesh);
                         if (shader_info.vertex.present) {
                             scene_matrix_bound = block_is_shared_scene_matrix(shader_info.vertex);
                         }
                     }
-                    bind_mesh_vertex_buffers(pass, mesh);
-                    const SDL_GPUBufferBinding indices{mesh.indices, 0};
-                    SDL_BindGPUIndexBuffer(pass, &indices, SDL_GPU_INDEXELEMENTSIZE_32BIT);
+                    bind_mesh_vertex_buffers(pass, mesh, &state.pass_uniforms);
+                    state.pass_uniforms.bind_index_buffer(pass, mesh.indices);
                     encode_sdl_gpu_indexed_draw(pass, mesh.index_count,
                                                 mesh.indirect_args ? 0u : mesh.instance_count(),
                                                 mesh.indirect_args);
-                    state.pass_uniforms.reset_bindings();
                 }
             };
 #if BBLITE_PINNED_BACKGROUNDS

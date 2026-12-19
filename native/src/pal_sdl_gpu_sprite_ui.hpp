@@ -45,13 +45,25 @@ struct SpriteUiSdlLayer {
     SDL_GPUTexture* multisample = nullptr;
     std::uint32_t width = 0;
     std::uint32_t height = 0;
+    SDL_GPUTextureFormat format = SDL_GPU_TEXTUREFORMAT_INVALID;
+    SDL_GPUSampleCount samples = SDL_GPU_SAMPLECOUNT_1;
     bool used = false;
 
-    void release(SDL_GPUDevice* device) noexcept {
-        if (multisample)
-            SDL_ReleaseGPUTexture(device, multisample);
-        if (texture)
-            SDL_ReleaseGPUTexture(device, texture);
+    void release(SDL_GPUDevice* device, SdlUiTexturePool* pool = nullptr) noexcept {
+        if (multisample) {
+            if (pool)
+                pool->recycle(device, multisample, width, height, format, samples,
+                              SDL_GPU_TEXTUREUSAGE_COLOR_TARGET);
+            else
+                SDL_ReleaseGPUTexture(device, multisample);
+        }
+        if (texture) {
+            if (pool)
+                pool->recycle(device, texture, width, height, format, SDL_GPU_SAMPLECOUNT_1,
+                              SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER);
+            else
+                SDL_ReleaseGPUTexture(device, texture);
+        }
         *this = {};
     }
 };
@@ -292,28 +304,25 @@ inline void ensure_sprite_ui_sdl_gpu_layer(SDL_GPUDevice* device, SpriteUiSdlRes
                                            SpriteUiSdlLayer& layer, SDL_GPUTextureFormat format,
                                            SDL_GPUSampleCount samples, UiRunComposition composition,
                                            std::uint32_t width, std::uint32_t height) {
-    if (layer.width != width || layer.height != height) {
-        layer.release(device);
+    if (layer.width != width || layer.height != height || layer.format != format ||
+        layer.samples != samples) {
+        layer.release(device, &ui.filters.pool);
         layer.width = width;
         layer.height = height;
+        layer.format = format;
+        layer.samples = samples;
     }
     layer.used = true;
     const auto make_texture = [&](SDL_GPUSampleCount texture_samples, const char* target) {
-        SDL_GPUTextureCreateInfo info{};
-        info.type = SDL_GPU_TEXTURETYPE_2D;
-        info.format = format;
-        info.usage = SDL_GPU_TEXTUREUSAGE_COLOR_TARGET |
-                     (texture_samples == SDL_GPU_SAMPLECOUNT_1 ? SDL_GPU_TEXTUREUSAGE_SAMPLER : 0);
-        info.width = width;
-        info.height = height;
-        info.layer_count_or_depth = 1;
-        info.num_levels = 1;
-        info.sample_count = texture_samples;
-        SDL_GPUTexture* result = SDL_CreateGPUTexture(device, &info);
-        if (!result)
-            gpu_error("SDL_CreateGPUTexture UI layer");
-        ui.profile.allocated(target, width, height, gpu_sample_count_value(texture_samples),
-                             SDL_GPUTextureFormatTexelBlockSize(format));
+        const SDL_GPUTextureUsageFlags usage =
+            SDL_GPU_TEXTUREUSAGE_COLOR_TARGET |
+            (texture_samples == SDL_GPU_SAMPLECOUNT_1 ? SDL_GPU_TEXTUREUSAGE_SAMPLER : 0);
+        bool reused = false;
+        SDL_GPUTexture* result =
+            ui.filters.pool.acquire(device, width, height, format, texture_samples, usage, &reused);
+        if (!reused)
+            ui.profile.allocated(target, width, height, gpu_sample_count_value(texture_samples),
+                                 SDL_GPUTextureFormatTexelBlockSize(format));
         return result;
     };
     if (samples != SDL_GPU_SAMPLECOUNT_1 && !layer.multisample)
@@ -364,12 +373,12 @@ inline void render_sprite_ui_sdl_gpu_frame(
     if ((frame.draws.empty() && frame.operations.empty()) || frame.width == 0 ||
         frame.height == 0) {
         ui.overlay_valid = false;
-        ui.overlay.release(device);
+        ui.overlay.release(device, &ui.filters.pool);
         ui.filters.begin_frame();
-        ui.filters.finish_frame(device, 0);
         for (auto& group : ui.group_layers)
-            group.release(device);
+            group.release(device, &ui.filters.pool);
         ui.group_layers.clear();
+        ui.filters.finish_frame(device, 0);
         if (cpu_sample)
             cpu_sample->resources_ms = monotonic_milliseconds() - started;
         return;
@@ -652,12 +661,12 @@ inline void render_sprite_ui_sdl_gpu_frame(
                         ui.filters, frame, operation.index);
                 }
             });
-        ui.filters.finish_frame(device, frame.composites.size());
-        ui.profile.composed(policy.counts);
         for (auto& group : ui.group_layers)
             if (!group.used)
-                group.release(device);
+                group.release(device, &ui.filters.pool);
         ui.group_layers.resize(frame.layer_count);
+        ui.filters.finish_frame(device, frame.composites.size());
+        ui.profile.composed(policy.counts);
     };
 
     if constexpr (!std::is_same_v<ExternalTexture, std::nullptr_t>) {
@@ -666,7 +675,8 @@ inline void render_sprite_ui_sdl_gpu_frame(
                                  ui.overlay.height != frame.height ||
                                  ui.overlay.format != target_format;
             SDL_GPUTexture* overlay_target =
-                ui.overlay.ensure(device, frame.width, frame.height, target_format);
+                ui.overlay.ensure(device, frame.width, frame.height, target_format,
+                                  &ui.filters.pool);
             if (resized || upload_geometry || textures_created_this_frame || !ui.overlay_valid) {
                 ui.overlay_valid = false;
                 SDL_GPUColorTargetInfo clear_target{};
@@ -681,6 +691,8 @@ inline void render_sprite_ui_sdl_gpu_frame(
                 record_frame_segments(overlay_target, SDL_FColor{0, 0, 0, 0}, *overlay_prefix,
                                       false);
                 ui.overlay_valid = true;
+            } else {
+                ui.filters.pool.advance_frame(device);
             }
             const auto projection = ui_ortho_projection(frame.width, frame.height);
             SDL_GPUColorTargetInfo color_target{};
@@ -729,12 +741,12 @@ inline void render_sprite_ui_sdl_gpu_frame(
             pass.end();
         } else {
             ui.overlay_valid = false;
-            ui.overlay.release(device);
+            ui.overlay.release(device, &ui.filters.pool);
             record_frame_segments(target, destination_clear, 0, true);
         }
     } else {
         ui.overlay_valid = false;
-        ui.overlay.release(device);
+        ui.overlay.release(device, &ui.filters.pool);
         record_frame_segments(target, destination_clear, 0, false);
     }
     if (cpu_sample) {

@@ -1341,20 +1341,19 @@ private:
             return h;
         }
     };
-    struct ClipMaskCacheEntry {
+    struct ClipMaskData {
         std::uint64_t mask_id = 0;
         std::vector<UiClipTriangle> triangles;
         std::vector<UiClipBox> boxes;
         UiClipBox bounds;
+        UiClipMaskInfo info;
     };
     std::vector<Layer> layers;
-    std::vector<UiClipTriangle> clip_mask;
-    std::vector<UiClipBox> clip_mask_boxes;
-    UiClipBox clip_mask_bounds;
-    std::uint64_t clip_mask_id = 0;
+    std::shared_ptr<const ClipMaskData> clip_mask_state;
     std::uint64_t next_geometry_serial = 0;
     std::uint64_t next_mask_id = 0;
-    std::unordered_map<ClipMaskCacheKey, ClipMaskCacheEntry, ClipMaskCacheKeyHash> clip_mask_cache;
+    std::unordered_map<ClipMaskCacheKey, std::shared_ptr<const ClipMaskData>, ClipMaskCacheKeyHash>
+        clip_mask_cache;
     // Bit-exact cache for untextured SaveLayerAsTexture snapshots (primarily RmlUi box shadows).
     std::unordered_map<std::string, std::shared_ptr<const std::vector<std::uint8_t>>>
         saved_layer_cache;
@@ -2048,9 +2047,14 @@ struct UiRmlRuntime {
     std::unique_ptr<ColorUiFontEngine> platform_fonts;
 #endif
     std::string projected_style_sheet_source;
+    std::string cached_base_style_source;
+    std::string cached_param_kf_css;
+    Rml::SharedPtr<Rml::StyleSheetContainer> cached_base_style_sheet;
     std::uint64_t projected_style_revision = 0;
     struct ParameterizedKeyframeSpec {
         std::string name;
+        std::string body;
+        std::string matching_anim;
         std::vector<std::string> vars;
         std::unordered_map<std::string, std::size_t> variants;
     };

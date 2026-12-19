@@ -147,6 +147,7 @@ static void shutdown_rml(UiRmlRuntime& runtime) {
     runtime.pending_reparents.clear();
     runtime.style_selectors.clear();
     runtime.background_styles.clear();
+    runtime.cached_base_style_sheet.reset();
     Rml::Shutdown();
     runtime.initialized = false;
 }
@@ -733,7 +734,7 @@ void update_ui_rml_runtime(UiRmlRuntime& runtime, std::uint32_t width, std::uint
         viewport_changed || runtime.parameterized_keyframes_dirty ||
         runtime.projected_style_revision != runtime.engine.ui_style_revision;
     if (tree_changed || viewport_changed || runtime.parameterized_keyframes_dirty)
-        runtime.sync_style_sheet(viewport_changed || runtime.parameterized_keyframes_dirty);
+        runtime.sync_style_sheet(viewport_changed);
     const bool media_changed = runtime.sync_media_themes();
     const bool text_only =
         tree_changed && !media_changed && !viewport_changed && runtime.sync_text_updates();

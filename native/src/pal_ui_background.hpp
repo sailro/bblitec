@@ -372,6 +372,9 @@ struct UiBackgroundElementState {
     float scale = 1;
     bool decorator_deferred = false;
     bool was_zero_clipped = false;
+    bool mask_cache_valid = false;
+    Rml::String last_mask;
+    Rml::Colourb last_mask_tint{};
 };
 
 /** Bound image backgrounds and zero-area clipping retain CSS layout. */
@@ -581,63 +584,81 @@ private:
             }
         } else {
             state.decorator_deferred = false;
+            bool skip_decorator_update = false;
             std::optional<Rml::String> decorator;
             if (has_mask) {
                 const auto tint = element.GetProperty<Rml::Colourb>("background-color");
-                decorator = ui_mask_decorator(mask, tint);
-            }
-            if (!decorator && has_bg_image) {
-                const auto size = id_bg_size != Rml::PropertyId::Invalid
-                                      ? element.GetProperty(id_bg_size)->Get<Rml::String>()
-                                      : Rml::String{"auto"};
-                const auto repeat = id_bg_repeat != Rml::PropertyId::Invalid
-                                        ? element.GetProperty(id_bg_repeat)->Get<Rml::String>()
-                                        : Rml::String{"repeat"};
-                if (size == "0px 0px" || size == "0dp 0dp" || size == "0 0")
-                    decorator = "none";
-                else if (ui_background_gradient(image)) {
-                    // A plain gradient is sized to the padding box. Its default repeat covers
-                    // the border as well; explicitly sized layers already carry their own boxes.
-                    const int clip =
-                        element.GetProperty(Rml::PropertyId::BackgroundClip)->Get<int>();
-                    const auto& style = element.GetComputedValues();
-                    const bool under_border =
-                        clip == 0 && repeat == "repeat" &&
-                        (style.border_top_width() > 0 || style.border_right_width() > 0 ||
-                         style.border_bottom_width() > 0 || style.border_left_width() > 0);
-                    Rml::String tiled;
-                    const bool plain =
-                        ui_background_gradient_layers(image, under_border ? &tiled : nullptr);
-                    if (plain && clip == 2)
-                        throw std::runtime_error("A content-box clip of padding-box gradient "
-                                                 "layers is not represented.");
-                    decorator = plain && under_border ? std::move(tiled) : std::move(image);
+                if (state.mask_cache_valid && state.last_mask == mask &&
+                    state.last_mask_tint == tint) {
+                    skip_decorator_update = true;
                 } else {
-                    if (repeat == "repeat" && size != "auto")
-                        throw std::runtime_error(
-                            "Repeating sized UI backgrounds are not represented.");
-                    const auto position = ui_background_position(element);
-                    // The style engine keeps the image path unquoted.
-                    Rml::String source = "\"";
-                    if (ui_transform_layer(element))
-                        source += ui_layer_prefix;
-                    if (ui_nearest_image_sampling(element))
-                        source += ui_nearest_prefix;
-                    source += image + '"';
-                    // An explicit size is a layer with its own box the image fills,
-                    // placed at the position's offsets (RmlUi patch 0025).
-                    if (size != "auto" && size != "contain" && size != "cover")
-                        decorator =
-                            "image(" + source + " fill) padding-box / " + size + " / " + position;
-                    else
-                        decorator = "image(" + source + " " +
-                                    (repeat == "repeat" ? "repeat"
-                                     : size == "auto"   ? "scale-none"
-                                                        : size) +
-                                    " " + position + ") padding-box";
+                    decorator = ui_mask_decorator(mask, tint);
+                    if (decorator) {
+                        state.mask_cache_valid = true;
+                        state.last_mask = mask;
+                        state.last_mask_tint = tint;
+                    } else {
+                        state.mask_cache_valid = false;
+                    }
                 }
+            } else {
+                state.mask_cache_valid = false;
             }
-            changed = state.image.set_string(element, "decorator", decorator) || changed;
+            if (!skip_decorator_update) {
+                if (!decorator && has_bg_image) {
+                    const auto size = id_bg_size != Rml::PropertyId::Invalid
+                                          ? element.GetProperty(id_bg_size)->Get<Rml::String>()
+                                          : Rml::String{"auto"};
+                    const auto repeat = id_bg_repeat != Rml::PropertyId::Invalid
+                                            ? element.GetProperty(id_bg_repeat)->Get<Rml::String>()
+                                            : Rml::String{"repeat"};
+                    if (size == "0px 0px" || size == "0dp 0dp" || size == "0 0")
+                        decorator = "none";
+                    else if (ui_background_gradient(image)) {
+                        // A plain gradient is sized to the padding box. Its default repeat covers
+                        // the border as well; explicitly sized layers already carry their own
+                        // boxes.
+                        const int clip =
+                            element.GetProperty(Rml::PropertyId::BackgroundClip)->Get<int>();
+                        const auto& style = element.GetComputedValues();
+                        const bool under_border =
+                            clip == 0 && repeat == "repeat" &&
+                            (style.border_top_width() > 0 || style.border_right_width() > 0 ||
+                             style.border_bottom_width() > 0 || style.border_left_width() > 0);
+                        Rml::String tiled;
+                        const bool plain =
+                            ui_background_gradient_layers(image, under_border ? &tiled : nullptr);
+                        if (plain && clip == 2)
+                            throw std::runtime_error("A content-box clip of padding-box gradient "
+                                                     "layers is not represented.");
+                        decorator = plain && under_border ? std::move(tiled) : std::move(image);
+                    } else {
+                        if (repeat == "repeat" && size != "auto")
+                            throw std::runtime_error(
+                                "Repeating sized UI backgrounds are not represented.");
+                        const auto position = ui_background_position(element);
+                        // The style engine keeps the image path unquoted.
+                        Rml::String source = "\"";
+                        if (ui_transform_layer(element))
+                            source += ui_layer_prefix;
+                        if (ui_nearest_image_sampling(element))
+                            source += ui_nearest_prefix;
+                        source += image + '"';
+                        // An explicit size is a layer with its own box the image fills,
+                        // placed at the position's offsets (RmlUi patch 0025).
+                        if (size != "auto" && size != "contain" && size != "cover")
+                            decorator = "image(" + source + " fill) padding-box / " + size + " / " +
+                                        position;
+                        else
+                            decorator = "image(" + source + " " +
+                                        (repeat == "repeat" ? "repeat"
+                                         : size == "auto"   ? "scale-none"
+                                                            : size) +
+                                        " " + position + ") padding-box";
+                    }
+                }
+                changed = state.image.set_string(element, "decorator", decorator) || changed;
+            }
             element.SetDecoratorReplacesBackgroundColor(has_mask);
         }
         changed =

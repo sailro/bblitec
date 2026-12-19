@@ -59,10 +59,7 @@ void UiRenderRecorder::begin_frame(std::uint32_t width, std::uint32_t height,
     frame.operations.clear();
     frame.bounded_layers.clear();
     frame.layer_count = 0;
-    clip_mask.clear();
-    clip_mask_boxes.clear();
-    clip_mask_bounds = {};
-    clip_mask_id = 0;
+    clip_mask_state.reset();
     clip_mask_cache.clear();
     clip_mask_enabled = false;
     frame.composite_first_index = 0;
@@ -199,15 +196,15 @@ void UiRenderRecorder::RenderToClipMask(Rml::ClipMaskOperation operation,
     ClipMaskCacheKey key;
     key.operation = operation;
     key.geometry_serial = geometry.serial;
-    key.input_mask_id = operation == Rml::ClipMaskOperation::Intersect ? clip_mask_id : 0;
+    key.input_mask_id =
+        (operation == Rml::ClipMaskOperation::Intersect && clip_mask_state)
+            ? clip_mask_state->mask_id
+            : 0;
     key.tx_bits = std::bit_cast<std::uint32_t>(translation.x);
     key.ty_bits = std::bit_cast<std::uint32_t>(translation.y);
     std::memcpy(key.transform_bits.data(), transform.data(), sizeof(key.transform_bits));
     if (const auto cached = clip_mask_cache.find(key); cached != clip_mask_cache.end()) {
-        clip_mask = cached->second.triangles;
-        clip_mask_boxes = cached->second.boxes;
-        clip_mask_bounds = cached->second.bounds;
-        clip_mask_id = cached->second.mask_id;
+        clip_mask_state = cached->second;
         return;
     }
     std::vector<UiClipTriangle> triangles;
@@ -221,20 +218,58 @@ void UiRenderRecorder::RenderToClipMask(Rml::ClipMaskOperation operation,
         }
         triangles.push_back(triangle);
     }
-    if (operation == Rml::ClipMaskOperation::Set)
-        clip_mask = std::move(triangles);
-    else if (operation == Rml::ClipMaskOperation::Intersect)
-        clip_mask = intersect_ui_masks(clip_mask, triangles);
-    else if (operation == Rml::ClipMaskOperation::SetInverse)
-        clip_mask = subtract_ui_masks(ui_frame_mask(), triangles);
-    else
+    auto make_state = [&](std::vector<UiClipTriangle> tris,
+                          std::optional<UiClipMaskInfo> inherited_info = std::nullopt) {
+        auto state = std::make_shared<ClipMaskData>();
+        state->mask_id = ++next_mask_id;
+        state->triangles = std::move(tris);
+        state->bounds = ui_clip_mask_boxes(state->triangles, state->boxes);
+        state->info = ui_clip_mask_info(state->triangles, state->bounds);
+        if (inherited_info && inherited_info->inner_rects[0].area() > state->info.inner_rects[0].area()) {
+            const bool exact = state->info.is_exact_rect;
+            state->info = *inherited_info;
+            state->info.is_exact_rect = exact;
+        }
+        return state;
+    };
+    std::shared_ptr<const ClipMaskData> next_state;
+    if (operation == Rml::ClipMaskOperation::Set) {
+        next_state = make_state(std::move(triangles));
+    } else if (operation == Rml::ClipMaskOperation::Intersect) {
+        if (!clip_mask_state || clip_mask_state->triangles.empty()) {
+            next_state = clip_mask_state ? clip_mask_state : make_state({});
+        } else {
+            std::vector<UiClipBox> rhs_boxes;
+            const UiClipBox rhs_bounds = ui_clip_mask_boxes(triangles, rhs_boxes);
+            const UiClipMaskInfo rhs_info = ui_clip_mask_info(triangles, rhs_bounds);
+            const auto& lhs = *clip_mask_state;
+            if (!lhs.bounds.overlaps(rhs_bounds)) {
+                next_state = make_state({});
+            } else if (rhs_info.is_exact_rect && rhs_bounds.contains(lhs.bounds)) {
+                next_state = clip_mask_state;
+            } else if (lhs.info.is_exact_rect && lhs.bounds.contains(rhs_bounds)) {
+                auto state = std::make_shared<ClipMaskData>();
+                state->mask_id = ++next_mask_id;
+                state->triangles = std::move(triangles);
+                state->boxes = std::move(rhs_boxes);
+                state->bounds = rhs_bounds;
+                state->info = rhs_info;
+                next_state = std::move(state);
+            } else if (lhs.info.is_exact_rect && rhs_info.is_exact_rect) {
+                next_state = make_state(ui_clip_rect_triangles(lhs.bounds.intersect(rhs_bounds)));
+            } else {
+                const UiClipMaskInfo inter_info = ui_clip_intersect_info(lhs.info, rhs_info);
+                next_state = make_state(intersect_ui_masks(lhs.triangles, triangles), inter_info);
+            }
+        }
+    } else if (operation == Rml::ClipMaskOperation::SetInverse) {
+        next_state = make_state(subtract_ui_masks(ui_frame_mask(), triangles));
+    } else {
         throw std::runtime_error("Unknown retained UI mask operation.");
-    clip_mask_bounds = ui_clip_mask_boxes(clip_mask, clip_mask_boxes);
-    clip_mask_id = ++next_mask_id;
-    if (clip_mask_cache.size() < 512) {
-        clip_mask_cache.emplace(
-            key, ClipMaskCacheEntry{clip_mask_id, clip_mask, clip_mask_boxes, clip_mask_bounds});
     }
+    clip_mask_state = next_state;
+    if (clip_mask_cache.size() < 512)
+        clip_mask_cache.emplace(key, std::move(next_state));
 }
 
 Rml::CompiledFilterHandle UiRenderRecorder::CompileFilter(const Rml::String& name,
@@ -326,8 +361,16 @@ void UiRenderRecorder::CompositeLayers(Rml::LayerHandle source, Rml::LayerHandle
     auto output = active_scissor().Intersect(viewport);
     auto mask = ui_rect_mask(float(output.Left()), float(output.Top()), float(output.Right()),
                              float(output.Bottom()));
-    if (clip_mask_enabled)
-        mask = intersect_ui_masks(mask, clip_mask);
+    if (clip_mask_enabled) {
+        if (!clip_mask_state || clip_mask_state->triangles.empty()) {
+            mask.clear();
+        } else if (!mask.empty()) {
+            const UiClipBox mask_bounds{float(output.Left()), float(output.Top()),
+                                        float(output.Right()), float(output.Bottom())};
+            if (!clip_mask_state->info.contains(mask_bounds))
+                mask = intersect_ui_masks(mask, clip_mask_state->triangles);
+        }
+    }
     // A layer keeps its filter spread; its composite clips what lies beneath a canvas.
     const bool canvas_clipped =
         destination == 0 && occluded(float(output.Left()), float(output.Top()),
@@ -606,9 +649,19 @@ void UiRenderRecorder::RenderGeometry(Rml::CompiledGeometryHandle handle, Rml::V
     if (clip_mask_enabled) {
         const double started = cpu.now();
         const UiClipBox draw_box{min_x, min_y, max_x, max_y};
-        clip_ui_geometry_indexed(frame, base_vertex, first_index, clip_mask, clip_mask_boxes,
-                                 clip_mask_bounds, draw_box, clip_vertices_scratch,
-                                 clip_pieces_scratch, clip_candidates_scratch, clip_scratch);
+        static const std::vector<UiClipTriangle> empty_triangles;
+        static const std::vector<UiClipBox> empty_boxes;
+        static const UiClipBox empty_bounds;
+        if (clip_mask_state) {
+            clip_ui_geometry_indexed(frame, base_vertex, first_index, clip_mask_state->triangles,
+                                     clip_mask_state->boxes, clip_mask_state->bounds, draw_box,
+                                     clip_vertices_scratch, clip_pieces_scratch,
+                                     clip_candidates_scratch, clip_scratch, &clip_mask_state->info);
+        } else {
+            clip_ui_geometry_indexed(frame, base_vertex, first_index, empty_triangles, empty_boxes,
+                                     empty_bounds, draw_box, clip_vertices_scratch,
+                                     clip_pieces_scratch, clip_candidates_scratch, clip_scratch);
+        }
         if (cpu.enabled) {
             ++cpu.sample.clips;
             cpu.sample.clip_pairs += static_cast<std::uint64_t>(geometry.indices.size() / 3) *
@@ -1157,10 +1210,12 @@ Rml::TextureHandle UiRenderRecorder::SaveLayerAsTexture() {
         const std::size_t d_count = frame.draws.size() - cp.draws;
         const std::size_t c_count = frame.composites.size() - cp.composites;
         const std::size_t o_count = frame.operations.size() - cp.operations;
+        const int origin_x = region.Left();
+        const int origin_y = region.Top();
+        const float origin_xf = static_cast<float>(origin_x);
+        const float origin_yf = static_cast<float>(origin_y);
         cache_key.reserve(64 + v_count * 20 + i_count * 4 + d_count * 32 + c_count * 128 +
                           o_count * 12);
-        append_raw(region.Left());
-        append_raw(region.Top());
         append_raw(width);
         append_raw(height);
         append_raw(v_count);
@@ -1176,10 +1231,12 @@ Rml::TextureHandle UiRenderRecorder::SaveLayerAsTexture() {
             }
             const auto rel_first = static_cast<std::uint32_t>(d.first_index - cp.indices);
             const auto rel_layer = d.layer - base_layer;
+            const int rel_scissor_x = d.scissor_x - origin_x;
+            const int rel_scissor_y = d.scissor_y - origin_y;
             append_raw(rel_first);
             append_raw(d.index_count);
-            append_raw(d.scissor_x);
-            append_raw(d.scissor_y);
+            append_raw(rel_scissor_x);
+            append_raw(rel_scissor_y);
             append_raw(d.scissor_width);
             append_raw(d.scissor_height);
             append_raw(d.nearest_sampling);
@@ -1220,12 +1277,14 @@ Rml::TextureHandle UiRenderRecorder::SaveLayerAsTexture() {
             const auto rel_src = c.source - base_layer;
             const auto rel_dst = c.destination - base_layer;
             const auto rel_first = static_cast<std::uint32_t>(c.first_index - cp.indices);
+            const int rel_left = c.left - origin_x;
+            const int rel_top = c.top - origin_y;
             append_raw(rel_src);
             append_raw(rel_dst);
             append_raw(rel_first);
             append_raw(c.index_count);
-            append_raw(c.left);
-            append_raw(c.top);
+            append_raw(rel_left);
+            append_raw(rel_top);
             append_raw(c.width);
             append_raw(c.height);
             append_raw(c.blend);
@@ -1243,8 +1302,10 @@ Rml::TextureHandle UiRenderRecorder::SaveLayerAsTexture() {
         }
         for (std::size_t i = cp.vertices; i < frame.vertices.size() && cacheable; ++i) {
             const auto& v = frame.vertices[i];
-            append_raw(v.x);
-            append_raw(v.y);
+            const float rel_x = v.x - origin_xf;
+            const float rel_y = v.y - origin_yf;
+            append_raw(rel_x);
+            append_raw(rel_y);
             append_raw(v.red);
             append_raw(v.green);
             append_raw(v.blue);

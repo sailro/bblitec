@@ -221,7 +221,10 @@ std::optional<std::size_t> ui_overlay_prefix_end(const UiRenderFrame& frame,
                     frame.draws.end(), is_external))
         return std::nullopt;
     if (std::any_of(frame.operations.begin(), frame.operations.end(),
-                    [&](const UiRenderOperation& op) { return op.before_draw < prefix_end; }))
+                    [&](const UiRenderOperation& op) {
+                        return op.before_draw < prefix_end &&
+                               op.kind != UiRenderOperation::Kind::ResetLayer;
+                    }))
         return std::nullopt;
     return prefix_end;
 }

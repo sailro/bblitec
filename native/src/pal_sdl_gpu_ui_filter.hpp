@@ -5,25 +5,119 @@
 #include "pal_ui_filter.hpp"
 #include "pal_sdl_gpu_shared.hpp"
 
+#include <deque>
+
 namespace bbl::pal {
+
+/**
+ * Bounded pool of idle SDL_GPUTexture allocations keyed by geometry/format/usage.
+ * Prevents repeated D3D12 CreateCommittedResource stalls when transient UI filter
+ * layers or composite workspaces shift indices or appear/disappear between frames.
+ */
+struct SdlUiTexturePool {
+    struct Entry {
+        SDL_GPUTexture* texture = nullptr;
+        std::uint32_t width = 0;
+        std::uint32_t height = 0;
+        SDL_GPUTextureFormat format = SDL_GPU_TEXTUREFORMAT_INVALID;
+        SDL_GPUSampleCount samples = SDL_GPU_SAMPLECOUNT_1;
+        SDL_GPUTextureUsageFlags usage = 0;
+        std::size_t bytes = 0;
+        std::uint64_t last_used_frame = 0;
+    };
+    static constexpr std::uint64_t max_idle_frames = 120;
+    static constexpr std::size_t max_pooled_bytes = 64u * 1024u * 1024u;
+
+    std::uint64_t frame_index = 0;
+    std::size_t pooled_bytes = 0;
+    std::deque<Entry> entries;
+
+    static std::size_t estimate_bytes(std::uint32_t w, std::uint32_t h, SDL_GPUTextureFormat f,
+                                      SDL_GPUSampleCount samples) noexcept {
+        return static_cast<std::size_t>(w) * h * SDL_GPUTextureFormatTexelBlockSize(f) *
+               gpu_sample_count_value(samples);
+    }
+
+    SDL_GPUTexture* acquire(SDL_GPUDevice* device, std::uint32_t w, std::uint32_t h,
+                            SDL_GPUTextureFormat f, SDL_GPUSampleCount samples,
+                            SDL_GPUTextureUsageFlags usage, bool* reused = nullptr) {
+        for (auto it = entries.begin(); it != entries.end(); ++it) {
+            if (it->width == w && it->height == h && it->format == f && it->samples == samples &&
+                it->usage == usage) {
+                SDL_GPUTexture* tex = it->texture;
+                pooled_bytes -= it->bytes;
+                entries.erase(it);
+                if (reused)
+                    *reused = true;
+                return tex;
+            }
+        }
+        if (reused)
+            *reused = false;
+        return create_frame_texture(device, f, samples, w, h, usage);
+    }
+
+    void recycle(SDL_GPUDevice* device, SDL_GPUTexture* texture, std::uint32_t w, std::uint32_t h,
+                 SDL_GPUTextureFormat f, SDL_GPUSampleCount samples,
+                 SDL_GPUTextureUsageFlags usage) noexcept {
+        if (!texture)
+            return;
+        const std::size_t bytes = estimate_bytes(w, h, f, samples);
+        if (bytes > max_pooled_bytes) {
+            SDL_ReleaseGPUTexture(device, texture);
+            return;
+        }
+        while (pooled_bytes + bytes > max_pooled_bytes && !entries.empty()) {
+            SDL_ReleaseGPUTexture(device, entries.front().texture);
+            pooled_bytes -= entries.front().bytes;
+            entries.pop_front();
+        }
+        entries.push_back({texture, w, h, f, samples, usage, bytes, frame_index});
+        pooled_bytes += bytes;
+    }
+
+    void advance_frame(SDL_GPUDevice* device) noexcept {
+        ++frame_index;
+        while (!entries.empty() && frame_index - entries.front().last_used_frame > max_idle_frames) {
+            SDL_ReleaseGPUTexture(device, entries.front().texture);
+            pooled_bytes -= entries.front().bytes;
+            entries.pop_front();
+        }
+    }
+
+    void release_all(SDL_GPUDevice* device) noexcept {
+        for (const Entry& entry : entries)
+            SDL_ReleaseGPUTexture(device, entry.texture);
+        entries.clear();
+        pooled_bytes = 0;
+        frame_index = 0;
+    }
+};
 
 struct UiFilterSdlResources {
     struct Texture {
+        static constexpr SDL_GPUTextureUsageFlags default_usage =
+            SDL_GPU_TEXTUREUSAGE_SAMPLER | SDL_GPU_TEXTUREUSAGE_COLOR_TARGET;
         SDL_GPUTexture* value = nullptr;
         std::uint32_t width = 0, height = 0;
         SDL_GPUTextureFormat format = SDL_GPU_TEXTUREFORMAT_INVALID;
-        void release(SDL_GPUDevice* device) {
-            if (value)
-                SDL_ReleaseGPUTexture(device, value);
+        void release(SDL_GPUDevice* device, SdlUiTexturePool* pool = nullptr) {
+            if (value) {
+                if (pool)
+                    pool->recycle(device, value, width, height, format, SDL_GPU_SAMPLECOUNT_1,
+                                  default_usage);
+                else
+                    SDL_ReleaseGPUTexture(device, value);
+            }
             *this = {};
         }
         SDL_GPUTexture* ensure(SDL_GPUDevice* device, std::uint32_t w, std::uint32_t h,
-                               SDL_GPUTextureFormat f) {
+                               SDL_GPUTextureFormat f, SdlUiTexturePool* pool = nullptr) {
             if (!value || width != w || height != h || format != f) {
-                release(device);
-                value = create_frame_texture(device, f, SDL_GPU_SAMPLECOUNT_1, w, h,
-                                             SDL_GPU_TEXTUREUSAGE_SAMPLER |
-                                                 SDL_GPU_TEXTUREUSAGE_COLOR_TARGET);
+                release(device, pool);
+                value = pool ? pool->acquire(device, w, h, f, SDL_GPU_SAMPLECOUNT_1, default_usage)
+                             : create_frame_texture(device, f, SDL_GPU_SAMPLECOUNT_1, w, h,
+                                                    default_usage);
                 width = w;
                 height = h;
                 format = f;
@@ -39,16 +133,18 @@ struct UiFilterSdlResources {
     SDL_GPUGraphicsPipeline* pipeline = nullptr;
     std::vector<Layer> layers;
     std::vector<Workspace> workspaces;
+    SdlUiTexturePool pool;
     UiTargetProfile profile{"sdl_gpu"};
 
     void begin_frame() { begin_ui_filter_frame(layers); }
     void reset_layer(std::uint32_t id) { reset_ui_filter_layer(layers, id); }
     void finish_frame(SDL_GPUDevice* device, std::size_t count) {
         finish_ui_filter_frame(
-            layers, workspaces, count, [&](Layer& layer) { layer.texture.release(device); },
+            layers, workspaces, count, [&](Layer& layer) { layer.texture.release(device, &pool); },
             [&](Workspace& workspace) {
-                workspace.release([&](Texture& texture) { texture.release(device); });
+                workspace.release([&](Texture& texture) { texture.release(device, &pool); });
             });
+        pool.advance_frame(device);
     }
     void release(SDL_GPUDevice* device) {
         release_ui_filter_pools(
@@ -56,6 +152,7 @@ struct UiFilterSdlResources {
             [&](Workspace& workspace) {
                 workspace.release([&](Texture& texture) { texture.release(device); });
             });
+        pool.release_all(device);
         if (pipeline)
             SDL_ReleaseGPUGraphicsPipeline(device, pipeline);
         *this = {};
@@ -69,7 +166,7 @@ struct UiFilterSdlResources {
             layers, profile, frame, id, SDL_GPUTextureFormatTexelBlockSize(format),
             [](const Layer& candidate) { return candidate.texture.value != nullptr; },
             [&](Layer& candidate, std::uint32_t width, std::uint32_t height) {
-                static_cast<void>(candidate.texture.ensure(device, width, height, format));
+                static_cast<void>(candidate.texture.ensure(device, width, height, format, &pool));
             },
             [&](Layer& candidate) {
                 SDL_GPUColorTargetInfo attachment{};
@@ -120,7 +217,8 @@ inline void render_ui_composite_sdl_gpu(
         [](UiFilterSdlResources::Workspace& workspace) -> auto& { return workspace; },
         [&](SDL_GPUTexture* source, UiFilterSdlResources::Texture& texture, const auto& composite,
             UiFilterCopyOrigin origin) {
-            auto* snapshot = texture.ensure(device, composite.width, composite.height, format);
+            auto* snapshot =
+                texture.ensure(device, composite.width, composite.height, format, &resources.pool);
             SdlCopyPass copy{SDL_BeginGPUCopyPass(command)};
             const SDL_GPUTextureLocation from{source, 0, 0, origin.x, origin.y, 0};
             const SDL_GPUTextureLocation to{snapshot, 0, 0, 0, 0, 0};
@@ -133,7 +231,8 @@ inline void render_ui_composite_sdl_gpu(
             UiFilterTargets<UiFilterSdlResources::Texture>& textures, const auto& plan) {
             for (const auto& draw : plan.draws) {
                 auto* output = textures.output(draw).ensure(
-                    device, draw.width, draw.height, SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT);
+                    device, draw.width, draw.height, SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT,
+                    &resources.pool);
                 SDL_GPUColorTargetInfo attachment{};
                 attachment.texture = output;
                 attachment.load_op = SDL_GPU_LOADOP_CLEAR;
@@ -183,7 +282,7 @@ inline void render_ui_composite_sdl_gpu(
             }
             pass.end();
         },
-        [&](auto& target) { target.release(device); });
+        [&](auto& target) { target.release(device, &resources.pool); });
 }
 
 } // namespace bbl::pal

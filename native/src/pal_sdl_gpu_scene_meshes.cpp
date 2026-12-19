@@ -199,19 +199,25 @@ GpuMeshSlotMembers mesh_slot_members(upstream::MaterialTextureSource source) {
     }
 }
 
-void bind_mesh_vertex_buffers(SDL_GPURenderPass* pass, const GpuMesh& mesh) {
+void bind_mesh_vertex_buffers(SDL_GPURenderPass* pass, const GpuMesh& mesh,
+                              SdlPassUniformCache* pass_cache) {
 #if BBLITE_GPU_INSTANCE_COLORS
     SDL_GPUBuffer* colors = mesh.instance_colors;
 #else
     SDL_GPUBuffer* colors = nullptr;
 #endif
-    bind_composed_mesh_vertex_buffers(pass, mesh.vertices, mesh.instances, colors);
+    bind_composed_mesh_vertex_buffers(pass, mesh.vertices, mesh.instances, colors, pass_cache);
 #if BBLITE_GPU_MORPH_STORAGE
     const std::array<SDL_GPUBuffer*, 2> storage{
         mesh.morph_deltas,
         mesh.morph_weights,
     };
-    SDL_BindGPUVertexStorageBuffers(pass, 0, storage.data(), static_cast<Uint32>(storage.size()));
+    if (pass_cache) {
+        pass_cache->bind_storage(pass, false, storage);
+    } else {
+        SDL_BindGPUVertexStorageBuffers(pass, 0, storage.data(),
+                                        static_cast<Uint32>(storage.size()));
+    }
 #endif
 }
 
@@ -343,7 +349,8 @@ void bind_shader_material_textures(GpuState& state, SDL_GPURenderPass* pass,
             },
             [&](const std::string& name, std::size_t packed) {
                 return resolve(name, declared.storage[packed]);
-            });
+            },
+            &state.pass_uniforms);
     };
     ensure_shader_variant(state, variant);
     bind(state.shader_vertex_slots[variant], state.shader_vertex_texture_slots[variant], false,
