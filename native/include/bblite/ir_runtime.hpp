@@ -75,7 +75,7 @@ struct Object;
 struct Class;
 class Shape;
 /** A reference to an object; empty only inside a `Value` being built. */
-using ObjectRef = std::shared_ptr<Object>;
+using ObjectRef = js::Ref<Object>;
 /** A function object: called with its receiver (`this`) and its arguments. */
 using Function = Callback<Value(Value, Args)>;
 
@@ -305,7 +305,7 @@ public:
           tag_(Tag::Function) {}
 
     // Trivial primitives copy, move, and destroy inline in 1-2 instructions without
-    // jumping through std::variant's visitation tables.
+    // bloating coroutine/caller CFGs; non-trivial tags dispatch through compact helpers.
     Value(const Value& other) : empty_{}, tag_(other.tag_) {
         if (tag_ == Tag::Number) {
             number_ = other.number_;
@@ -503,6 +503,10 @@ private:
     }
 
     BBLITE_NOINLINE void copy_non_trivial(const Value& other) {
+        if (other.tag_ == Tag::Object) [[likely]] {
+            new (&object_) ObjectRef(other.object_);
+            return;
+        }
         switch (other.tag_) {
         case Tag::Object:
             new (&object_) ObjectRef(other.object_);
@@ -528,6 +532,12 @@ private:
     }
 
     BBLITE_NOINLINE void move_non_trivial(Value&& other) noexcept {
+        if (other.tag_ == Tag::Object) [[likely]] {
+            new (&object_) ObjectRef(std::move(other.object_));
+            other.object_.~ObjectRef();
+            other.tag_ = Tag::Undefined;
+            return;
+        }
         switch (other.tag_) {
         case Tag::Object:
             new (&object_) ObjectRef(std::move(other.object_));
@@ -565,6 +575,10 @@ private:
     }
 
     BBLITE_NOINLINE void destroy_non_trivial() noexcept {
+        if (tag_ == Tag::Object) [[likely]] {
+            object_.~ObjectRef();
+            return;
+        }
         switch (tag_) {
         case Tag::Object:
             object_.~ObjectRef();
@@ -590,6 +604,10 @@ private:
     }
 
     BBLITE_NOINLINE void assign_copy_slow(const Value& other) {
+        if (tag_ == Tag::Object && other.tag_ == Tag::Object) [[likely]] {
+            object_ = other.object_;
+            return;
+        }
         if (tag_ <= Tag::Hole && other.tag_ != Tag::String && other.tag_ != Tag::BigInt) {
             tag_ = other.tag_;
             copy_non_trivial(other);
@@ -611,6 +629,13 @@ private:
     }
 
     BBLITE_NOINLINE void assign_move_slow(Value&& other) noexcept {
+        if (tag_ == Tag::Object && other.tag_ == Tag::Object) [[likely]] {
+            ObjectRef moved(std::move(other.object_));
+            other.object_.~ObjectRef();
+            other.tag_ = Tag::Undefined;
+            object_ = std::move(moved);
+            return;
+        }
         if (tag_ <= Tag::Hole) {
             // `operator=(Value&&)` already handled both-trivial, so `other.tag_ > Tag::Hole`.
             tag_ = other.tag_;
@@ -858,6 +883,7 @@ public:
     void dictionary_push(Property property) {
         if (!dictionary_)
             throw std::logic_error("Only a dictionary shape changes in place.");
+        version_ = next_dictionary_version();
         const auto slot = static_cast<std::uint32_t>(properties_.size());
         properties_.push_back(std::move(property));
         if (!dict_state_)
@@ -1249,7 +1275,7 @@ struct KeyHash {
             else if constexpr (std::is_same_v<Held, BigInt>)
                 return held.hash();
             else if constexpr (std::is_same_v<Held, ObjectRef>)
-                return std::hash<const void*>{}(held.get());
+                return std::hash<const void*>{}(held.gc_node());
             else if constexpr (std::is_same_v<Held, Array<Value>>)
                 return std::hash<const void*>{}(held.identity());
             else if constexpr (std::is_same_v<Held, Function>)
@@ -1299,7 +1325,7 @@ struct Collection {
     [[nodiscard]] bool keyed() const { return kind == Kind::map || kind == Kind::weak_map; }
     [[nodiscard]] static std::optional<js::WeakIdentity> weak_identity_of(const Value& key) {
         if (const auto* object = key.get_if<ObjectRef>())
-            return js::WeakIdentity(*object);
+            return object->weak_identity();
         if (const auto* array = key.get_if<Array<Value>>())
             return js::WeakIdentity(array->retained_storage());
         if (const auto* function = key.get_if<Function>())
@@ -1538,9 +1564,6 @@ struct Object {
     PrivateSlots privates;
     /** Whether `Object.freeze` froze it (in dictionary mode then: no cache writes it). */
     bool frozen = false;
-    js::gc::Node* allocation = nullptr;
-    void gc_bind_node(js::gc::Node* node) noexcept { allocation = node; }
-    [[nodiscard]] js::gc::Node* gc_bound_node() const noexcept { return allocation; }
     void gc_trace(const js::TraceVisitor& visitor) const {
         visitor(slots);
         visitor(internal);
@@ -1609,12 +1632,12 @@ private:
     auto slots = std::move(values).take();
     if (slots.size() != shape.properties().size())
         throw std::logic_error("An object literal gives one value per property of its shape.");
-    return Value(js::make_gc_shared<Object>(shape, std::move(slots)));
+    return Value(js::make_ref<Object>(shape, std::move(slots)));
 }
 
 /** A new instance of `cls`, before its constructor adds its properties. */
 [[nodiscard]] inline Value make_instance(const Class& cls) {
-    return Value(js::make_gc_shared<Object>(Shape::root(&cls), std::vector<Value>{}));
+    return Value(js::make_ref<Object>(Shape::root(&cls), std::vector<Value>{}));
 }
 
 /** The class an object was created as, or null for a literal or another value. */
@@ -1631,7 +1654,14 @@ private:
 /** A read or write site's 8-entry polymorphic inline cache. */
 struct PropertyCache {
     static constexpr std::uint8_t capacity = 8;
-    enum class Kind : std::uint8_t { data, transition, absent, class_accessor, class_method };
+    enum class Kind : std::uint8_t {
+        data,
+        transition,
+        absent,
+        class_accessor,
+        class_method,
+        own_accessor,
+    };
     struct Entry {
         const Shape* shape;
         /** `const Shape*` for transition, `const Accessor*` for class_accessor, `const Method*` for class_method. */
@@ -1698,6 +1728,8 @@ struct MethodCache {
         const Shape* shape;
         /** The class method, or null where the call reads an own property holding a function. */
         MethodThunk thunk;
+        /** 0 for shared shapes (matched by pointer); non-zero monotonic version for dictionary shapes. */
+        std::uint64_t version;
         std::uint32_t slot;
     };
 
@@ -1705,16 +1737,24 @@ struct MethodCache {
     std::uint8_t count = 0;
     std::uint8_t cursor = 0;
 
-    [[nodiscard]] const Entry* find(const Shape* shape) const noexcept {
-        for (std::uint8_t i = 0; i < count; ++i)
-            if (entries[i].shape == shape)
-                return &entries[i];
+    [[nodiscard]] const Entry* find(const Shape* shape, std::string_view key) const noexcept {
+        for (std::uint8_t i = 0; i < count; ++i) {
+            const Entry& e = entries[i];
+            if (e.shape == shape && e.version == 0)
+                return &e;
+            if (e.version != 0 && shape->version() == e.version &&
+                (e.thunk != nullptr ? e.shape == shape
+                                    : (e.slot < shape->properties().size() &&
+                                       shape->properties()[e.slot].key == key)))
+                return &e;
+        }
         return nullptr;
     }
 
     const Entry& record(Entry entry) noexcept {
         for (std::uint8_t i = 0; i < count; ++i) {
-            if (entries[i].shape == entry.shape) {
+            if ((entry.version == 0 && entries[i].version == 0 && entries[i].shape == entry.shape) ||
+                (entry.version != 0 && entries[i].version != 0)) {
                 entries[i] = entry;
                 return entries[i];
             }
@@ -1745,7 +1785,7 @@ inline const Class aggregate_error_class{"AggregateError", &error_class, {}, {},
 [[nodiscard]] inline Value make_named_error(std::string message, std::string name) {
     static const Shape& shape =
         Shape::root(&error_class).with("message", false).with("name", false);
-    return Value(js::make_gc_shared<Object>(
+    return Value(js::make_ref<Object>(
         shape, std::vector<Value>{Value(std::move(message)), Value(std::move(name))}));
 }
 
@@ -1757,23 +1797,20 @@ inline const Class aggregate_error_class{"AggregateError", &error_class, {}, {},
 [[nodiscard]] inline Value make_error(std::string_view name, std::string message) {
     if (name == "TypeError") {
         static const Shape& shape = Shape::root(&type_error_class).with("message", false);
-        return Value(
-            js::make_gc_shared<Object>(shape, std::vector<Value>{Value(std::move(message))}));
+        return Value(js::make_ref<Object>(shape, std::vector<Value>{Value(std::move(message))}));
     }
     if (name == "RangeError") {
         static const Shape& shape = Shape::root(&range_error_class).with("message", false);
-        return Value(
-            js::make_gc_shared<Object>(shape, std::vector<Value>{Value(std::move(message))}));
+        return Value(js::make_ref<Object>(shape, std::vector<Value>{Value(std::move(message))}));
     }
     if (name == "AggregateError") {
         static const Shape& shape = Shape::root(&aggregate_error_class).with("message", false);
-        return Value(
-            js::make_gc_shared<Object>(shape, std::vector<Value>{Value(std::move(message))}));
+        return Value(js::make_ref<Object>(shape, std::vector<Value>{Value(std::move(message))}));
     }
     if (name != "Error")
         return make_named_error(std::move(message), std::string(name));
     static const Shape& shape = Shape::root(&error_class).with("message", false);
-    return Value(js::make_gc_shared<Object>(shape, std::vector<Value>{Value(std::move(message))}));
+    return Value(js::make_ref<Object>(shape, std::vector<Value>{Value(std::move(message))}));
 }
 
 namespace detail {
@@ -3472,7 +3509,7 @@ namespace detail {
  * `object.key`, the cached shape's data slot first; then the class chain's
  * accessors, as the prototype chain holds them; then the object's own
  * properties. A missing property is undefined, a class method its function
- * value. A cache keeps only a data slot of a shared shape.
+ * value.
  */
 [[nodiscard]] inline Value get(const Value& object, std::string_view key, PropertyCache& cache) {
     if (const auto* reference = object.get_if<ObjectRef>()) {
@@ -3481,6 +3518,8 @@ namespace detail {
             if (hit->kind == PropertyCache::Kind::data)
                 return target.slots[hit->slot];
             if (target.internal.index() == 0) {
+                if (hit->kind == PropertyCache::Kind::own_accessor)
+                    return detail::read_accessor(object, target.slots[hit->slot]);
                 if (hit->kind == PropertyCache::Kind::absent)
                     return Value();
                 if (hit->kind == PropertyCache::Kind::class_accessor) {
@@ -3507,6 +3546,9 @@ namespace detail {
         if (const auto slot = target.shape->find(key)) {
             const auto& prop = target.shape->properties()[*slot];
             if (prop.accessor) {
+                if (target.internal.index() == 0)
+                    cache.record({target.shape, nullptr, target.shape->version(), *slot,
+                                  PropertyCache::Kind::own_accessor});
                 return detail::read_accessor(object, target.slots[*slot]);
             }
             cache.record({target.shape, nullptr, target.shape->version(), *slot,
@@ -3665,9 +3707,15 @@ own_property_slot(const Object& target, std::string_view key,
         if (const auto* hit = cache.find_read(target.shape, key)) {
             if (hit->kind == PropertyCache::Kind::data)
                 return target.slots[hit->slot];
-            if (hit->kind == PropertyCache::Kind::absent && target.internal.index() == 0) {
-                static const Value undefined_value;
-                return undefined_value;
+            if (target.internal.index() == 0) {
+                if (hit->kind == PropertyCache::Kind::own_accessor) {
+                    holder = detail::read_accessor(object, target.slots[hit->slot]);
+                    return holder;
+                }
+                if (hit->kind == PropertyCache::Kind::absent) {
+                    static const Value undefined_value;
+                    return undefined_value;
+                }
             }
         }
         if (const auto found = detail::own_property_slot(target, key)) {
@@ -3676,6 +3724,10 @@ own_property_slot(const Object& target, std::string_view key,
                               PropertyCache::Kind::data});
                 return target.slots[*found];
             }
+            cache.record({target.shape, nullptr, target.shape->version(), *found,
+                          PropertyCache::Kind::own_accessor});
+            holder = detail::read_accessor(object, target.slots[*found]);
+            return holder;
         }
     }
     holder = get(object, key, cache);
@@ -4964,13 +5016,12 @@ resolve_method_entry(const Object& target, std::string_view key, MethodCache& ca
         return std::nullopt;
     MethodCache::Entry entry;
     if (data)
-        entry = {target.shape, nullptr, *slot};
+        entry = {target.shape, nullptr, target.shape->version(), *slot};
     else if (const auto* method = find_method(target.shape->owner(), key))
-        entry = {target.shape, method->thunk, 0};
+        entry = {target.shape, method->thunk, target.shape->version(), 0};
     else
         throw js::NamedError("TypeError", "object." + std::string(key) + " is not a function");
-    if (!target.shape->is_dictionary())
-        cache.record(entry);
+    cache.record(entry);
     return entry;
 }
 } // namespace detail
@@ -4986,7 +5037,7 @@ resolve_method_entry(const Object& target, std::string_view key, MethodCache& ca
     if (!reference)
         return false;
     const Object& target = **reference;
-    if (const auto* hit = cache.find(target.shape))
+    if (const auto* hit = cache.find(target.shape, key))
         return hit->thunk == thunk;
     const auto resolved = detail::resolve_method_entry(target, key, cache);
     return resolved && resolved->thunk == thunk;
@@ -5006,7 +5057,7 @@ template <typename Environment>
         return nullptr;
     const Object& target = **reference;
     MethodCache::Entry entry;
-    if (const auto* hit = cache.find(target.shape)) {
+    if (const auto* hit = cache.find(target.shape, key)) {
         entry = *hit;
     } else {
         const auto resolved = detail::resolve_method_entry(target, key, cache);
@@ -5025,7 +5076,7 @@ template <typename Environment>
                                        MethodCache& cache, Args arguments) {
     if (const auto* reference = object.get_if<ObjectRef>()) {
         const Object& target = **reference;
-        if (const auto* hit = cache.find(target.shape)) {
+        if (const auto* hit = cache.find(target.shape, key)) {
             return hit->thunk ? hit->thunk(object, arguments)
                               : call(target.slots[hit->slot], object, arguments);
         }
@@ -5059,7 +5110,7 @@ struct ResolvedMethod {
         detail::nullish_property(object, key, "read");
     if (const auto* reference = object.get_if<ObjectRef>()) {
         const Object& target = **reference;
-        if (const auto* hit = cache.find(target.shape)) {
+        if (const auto* hit = cache.find(target.shape, key)) {
             if (hit->thunk)
                 return {hit->thunk, Value()};
             return {nullptr, target.slots[hit->slot]};
@@ -5071,13 +5122,11 @@ struct ResolvedMethod {
             return {nullptr, get(object, key, property)};
         }
         if (data) {
-            if (!target.shape->is_dictionary())
-                cache.record({target.shape, nullptr, *slot});
+            cache.record({target.shape, nullptr, target.shape->version(), *slot});
             return {nullptr, target.slots[*slot]};
         }
         if (const auto* method = find_method(target.shape->owner(), key)) {
-            if (!target.shape->is_dictionary())
-                cache.record({target.shape, method->thunk, 0});
+            cache.record({target.shape, method->thunk, target.shape->version(), 0});
             return {method->thunk, Value()};
         }
         PropertyCache property;
@@ -5291,7 +5340,7 @@ BBL_IR_TYPED_CLASS(double, "Float64Array")
 /** An object of a builtin class holding `internal`. */
 [[nodiscard]] inline Value make_builtin(const Class& cls, Internal internal) {
     return Value(
-        js::make_gc_shared<Object>(Shape::root(&cls), std::vector<Value>{}, std::move(internal)));
+        js::make_ref<Object>(Shape::root(&cls), std::vector<Value>{}, std::move(internal)));
 }
 
 template <typename T> [[nodiscard]] T* internal_of(const Value& value) {
@@ -7432,7 +7481,7 @@ inline void define_accessor(const Value& object, std::string_view key, Value get
 
 /** An empty object literal, its members defined after. */
 [[nodiscard]] inline Value make_literal() {
-    return Value(js::make_gc_shared<Object>(Shape::root(nullptr), std::vector<Value>{}));
+    return Value(js::make_ref<Object>(Shape::root(nullptr), std::vector<Value>{}));
 }
 
 [[nodiscard]] inline std::vector<std::pair<std::string, std::uint32_t>>

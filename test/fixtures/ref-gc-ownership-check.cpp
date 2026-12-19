@@ -287,6 +287,14 @@ void construction_failure() {
     }
 }
 
+struct GrowthPayload {
+    static inline int live = 0;
+    int value;
+    explicit GrowthPayload(int input) : value(input) { ++live; }
+    ~GrowthPayload() { --live; }
+    void gc_trace(const TraceVisitor&) const {}
+};
+
 void registry_growth_failure() {
     std::vector<Ref<Traced>> roots;
     roots.reserve(gc::registry.nodes.capacity());
@@ -301,16 +309,16 @@ void registry_growth_failure() {
         bool threw = false;
         try {
             if (shared)
-                (void)make_gc_shared<Payload>(29);
+                (void)make_gc_shared<GrowthPayload>(29);
             else
-                (void)make_ref<Payload>(29);
+                (void)make_ref<GrowthPayload>(29);
         } catch (const std::bad_alloc&) {
             threw = true;
         }
         allocation_failure_at = std::numeric_limits<std::size_t>::max();
         assert(threw && allocation_count == allocations + 1);
         assert(gc::registry.total_allocations == managed_allocations);
-        assert(Payload::live == 0 && managed_node_count() == nodes);
+        assert(GrowthPayload::live == 0 && managed_node_count() == nodes);
         assert(live_allocations() == outstanding);
         check_registry();
     }

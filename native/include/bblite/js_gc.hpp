@@ -2,6 +2,14 @@
 
 #include <bblite/teardown.hpp>
 
+// A function kept out of line (a cold path, or one its inlined callers only
+// call): MSVC's spelling, else the GNU attribute clang and GCC read.
+#if defined(_MSC_VER) && !defined(__clang__)
+#define BBLITE_NOINLINE __declspec(noinline)
+#else
+#define BBLITE_NOINLINE [[gnu::noinline]]
+#endif
+
 #include <algorithm>
 #include <array>
 #include <cstddef>
@@ -91,6 +99,29 @@ struct Node {
     virtual const std::weak_ptr<const void>* shared_owner_ptr() const noexcept { return nullptr; }
     virtual std::weak_ptr<const void> weak_owner() const noexcept { return shared_owner(); }
     virtual const void* payload_address() const noexcept { return nullptr; }
+};
+
+/** Intrusive single-threaded reference-counted GC node base. */
+struct CountedNode : Node {
+    std::size_t count = 1;
+    ~CountedNode() override = default;
+    virtual void destroy_self() noexcept = 0;
+
+    std::size_t owners() const noexcept override { return count; }
+    void retain() noexcept {
+        if (count == 0 || count == std::numeric_limits<std::size_t>::max())
+            std::terminate();
+        ++count;
+    }
+    void release() noexcept {
+        if (count == 0)
+            std::terminate();
+        if (--count == 0)
+            destroy_counted();
+    }
+    BBLITE_NOINLINE void destroy_counted() noexcept { destroy_self(); }
+    void pin() noexcept override { retain(); }
+    void unpin() noexcept override { release(); }
 };
 using SharedNodes = std::vector<std::pair<std::weak_ptr<const void>, Node*>>;
 
@@ -400,49 +431,69 @@ template <typename T> struct SharedBlock final : Node {
 namespace detail {
 
 /**
- * Heap allocations the thread's recycled lists hold: every kept item and each
- * list's own storage. Allocation accounting subtracts it, so memory a list
- * keeps for reuse is not counted as outstanding.
+ * Heap allocations the thread's recycled lists hold: every kept item (and its
+ * retained buffer, if any). Allocation accounting subtracts it, so memory a
+ * list keeps for reuse is not counted as outstanding.
  */
 inline thread_local std::size_t recycled_allocations_held = 0;
+
+/** RAII guard that retains a `gc::CountedNode` for the duration of a call. */
+struct CountedNodeGuard {
+    gc::CountedNode* node = nullptr;
+    explicit CountedNodeGuard(gc::CountedNode* target) noexcept : node(target) {
+        if (node)
+            node->retain();
+    }
+    CountedNodeGuard(const CountedNodeGuard&) = delete;
+    CountedNodeGuard& operator=(const CountedNodeGuard&) = delete;
+    ~CountedNodeGuard() noexcept {
+        if (node)
+            node->release();
+    }
+};
 
 /**
  * One thread's free list of `Item`s of one kind, keeping at most `Kept`, so
  * the cells, records and containers a frame creates and drops reuse their
  * memory instead of reaching the heap each time. `Free` releases an item the
  * list does not keep. An item released on another thread joins that
- * thread's list.
+ * thread's list. Inline fixed storage keeps list creation allocation-free and
+ * noexcept.
  */
 template <typename Item, std::size_t Kept, typename Free> struct RecycledList {
-    RecycledList() {
-        items.reserve(Kept);
-        ++recycled_allocations_held;
-    }
+    RecycledList() noexcept = default;
     RecycledList(const RecycledList&) = delete;
     RecycledList& operator=(const RecycledList&) = delete;
     ~RecycledList() {
-        for (Item* item : items)
-            Free{}(item);
-        recycled_allocations_held -= items.size() + 1;
+        for (std::size_t i = 0; i < count; ++i)
+            Free{}(items[i]);
+        recycled_allocations_held -= held_allocations;
     }
     /** A kept item, or null. */
     [[nodiscard]] Item* take() noexcept {
-        if (items.empty())
+        if (count == 0)
             return nullptr;
-        Item* item = items.back();
-        items.pop_back();
-        --recycled_allocations_held;
-        return item;
+        --count;
+        const std::size_t allocs = item_allocs[count];
+        held_allocations -= allocs;
+        recycled_allocations_held -= allocs;
+        return items[count];
     }
     /** Keeps `item` when there is room; the caller frees it otherwise. */
-    [[nodiscard]] bool keep(Item* item) noexcept {
-        if (items.size() >= Kept)
+    [[nodiscard]] bool keep(Item* item, std::uint8_t allocs = 1) noexcept {
+        if (count >= Kept)
             return false;
-        items.push_back(item); // Within the reserved capacity: no allocation.
-        ++recycled_allocations_held;
+        items[count] = item;
+        item_allocs[count] = allocs;
+        ++count;
+        held_allocations += allocs;
+        recycled_allocations_held += allocs;
         return true;
     }
-    std::vector<Item*> items;
+    std::array<Item*, Kept> items{};
+    std::array<std::uint8_t, Kept> item_allocs{};
+    std::size_t count = 0;
+    std::size_t held_allocations = 0;
 };
 
 // The thread's list, reached through a trivially destructible pointer so a
@@ -459,13 +510,20 @@ template <typename List> struct ThreadListOwner {
     }
 };
 
-/** The thread's list, created on first use; null once the thread is tearing down. */
-template <typename List> [[nodiscard]] List* recycled_list() {
-    if (thread_list<List> == nullptr && !thread_list_retired<List>) {
-        static thread_local ThreadListOwner<List> owner;
-        thread_list<List> = &owner.list;
-    }
+/** Initializes the thread's recycled list out of line so callers avoid TLS guard bloat. */
+template <typename List> [[nodiscard]] BBLITE_NOINLINE List* init_recycled_list() noexcept {
+    static thread_local ThreadListOwner<List> owner;
+    thread_list<List> = &owner.list;
     return thread_list<List>;
+}
+
+/** The thread's list, created on first use; null once the thread is tearing down. */
+template <typename List> [[nodiscard]] List* recycled_list() noexcept {
+    if (thread_list<List> != nullptr) [[likely]]
+        return thread_list<List>;
+    if (thread_list_retired<List>) [[unlikely]]
+        return nullptr;
+    return init_recycled_list<List>();
 }
 
 template <typename T> struct FreeBlock {
@@ -477,6 +535,44 @@ template <typename T> struct FreeBlock {
  * or a control block alone). The rebound block type owns its allocation contract.
  */
 template <typename T, typename Tag> struct RecycledBlocks : RecycledList<T, 128, FreeBlock<T>> {};
+
+/** Destroys a recycled `gc::Node` block and returns its raw storage to the thread's pool. */
+template <typename Block, typename Tag = Block>
+inline void destroy_recycled_node(Block* block) noexcept {
+    block->~Block();
+    auto* list = recycled_list<RecycledBlocks<Block, Tag>>();
+    if (list != nullptr && list->keep(block))
+        return;
+    std::allocator<Block>{}.deallocate(block, 1);
+}
+
+/** Allocates, constructs, and (when traceable) GC-attaches a recycled `gc::Node` block. */
+template <typename Block, typename Tag, bool Traceable, typename... Args>
+[[nodiscard]] BBLITE_NOINLINE inline Block* create_recycled_node(Args&&... args) {
+    Block* raw = nullptr;
+    if (auto* list = recycled_list<RecycledBlocks<Block, Tag>>())
+        raw = list->take();
+    if (raw == nullptr)
+        raw = std::allocator<Block>{}.allocate(1);
+    Block* built = nullptr;
+    try {
+        built = ::new (static_cast<void*>(raw)) Block(std::forward<Args>(args)...);
+    } catch (...) {
+        auto* list = recycled_list<RecycledBlocks<Block, Tag>>();
+        if (list == nullptr || !list->keep(raw))
+            std::allocator<Block>{}.deallocate(raw, 1);
+        throw;
+    }
+    if constexpr (Traceable) {
+        try {
+            built->attach();
+        } catch (...) {
+            built->destroy_self();
+            throw;
+        }
+    }
+    return built;
+}
 
 /** Shared-block memory drawn from and returned to the thread's list for `Tag`. */
 template <typename T, typename Tag> struct RecycledBlockAllocator {

@@ -150,16 +150,16 @@ ui_handle_of(const EngineObject& object) {
 
 namespace bbl::ir::detail {
 
-[[nodiscard]] inline std::unordered_map<const void*, std::weak_ptr<Object>>&
+[[nodiscard]] inline std::unordered_map<const void*, ObjectRef::Weak>&
 mesh_parent_providers() {
-    return js::realm_scratch<std::unordered_map<const void*, std::weak_ptr<Object>>>();
+    return js::realm_scratch<std::unordered_map<const void*, ObjectRef::Weak>>();
 }
 
 [[nodiscard]] BBLITE_IR_ENGINE_INLINE const void*
 remember_mesh_parent_provider(const Value& parent) {
     if (const auto* obj = parent.get_if<ObjectRef>()) {
         const void* identity = obj->get();
-        mesh_parent_providers()[identity] = *obj;
+        mesh_parent_providers()[identity] = ObjectRef::Weak(*obj);
         return identity;
     }
     return nullptr;

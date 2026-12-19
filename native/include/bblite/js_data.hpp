@@ -10,14 +10,6 @@
 #include <bblite/js_realm_state.hpp>
 #include <bblite/dom_event_state.hpp>
 
-// A function kept out of line (a cold path, or one its inlined callers only
-// call): MSVC's spelling, else the GNU attribute clang and GCC read.
-#if defined(_MSC_VER) && !defined(__clang__)
-#define BBLITE_NOINLINE __declspec(noinline)
-#else
-#define BBLITE_NOINLINE [[gnu::noinline]]
-#endif
-
 // Plain-data JavaScript runtime support for compiled scene logic: dynamic
 // arrays, nullable objects, readonly views, all-number tuples, JavaScript
 // Math semantics, and the deterministic seeded Math.random replacement.
@@ -200,23 +192,95 @@ template <typename F> [[nodiscard]] Finally<std::decay_t<F>> finally(F&& action)
 }
 
 namespace detail {
+inline constexpr std::size_t recycled_vector_capacity = 64;
+
+template <typename Item> struct DeleteItem {
+    void operator()(Item* item) const noexcept { delete item; }
+};
+
 /** The detachment bit lives as long as the vector, including a zero-length
  * one. The aliasing shared_ptr retains both in the same allocation. */
 template <class Storage> struct BufferOwner {
     Storage storage;
     bool detached = false;
 };
-template <class T, class... Args>
-std::shared_ptr<std::vector<T>> buffer_storage(bool*& detached, Args&&... args) {
-    auto owner =
-        std::make_shared<BufferOwner<std::vector<T>>>(std::vector<T>(std::forward<Args>(args)...));
-    detached = &owner->detached;
-    return {owner, &owner->storage};
+
+template <typename T>
+using RecycledBufferOwners =
+    RecycledList<BufferOwner<std::vector<T>>, 256, DeleteItem<BufferOwner<std::vector<T>>>>;
+
+template <typename T> struct RecycleBufferOwner {
+    void operator()(BufferOwner<std::vector<T>>* owner) const noexcept {
+        auto* list = thread_list<RecycledBufferOwners<T>>;
+        if (!owner->detached && list != nullptr &&
+            owner->storage.capacity() <= recycled_vector_capacity) {
+            owner->storage.clear();
+            const std::uint8_t allocs = owner->storage.capacity() > 0 ? 2u : 1u;
+            if (list->keep(owner, allocs))
+                return;
+        }
+        delete owner;
+    }
+};
+
+template <class T, class Fill>
+std::shared_ptr<std::vector<T>> make_recycled_buffer_storage(bool*& detached, Fill&& fill) {
+    using Owner = BufferOwner<std::vector<T>>;
+    Owner* owner = nullptr;
+    if (auto* list = recycled_list<RecycledBufferOwners<T>>())
+        owner = list->take();
+    if (owner == nullptr)
+        owner = new Owner();
+    owner->detached = false;
+    try {
+        std::forward<Fill>(fill)(owner->storage);
+    } catch (...) {
+        RecycleBufferOwner<T>{}(owner);
+        throw;
+    }
+    std::shared_ptr<Owner> retained(
+        owner, RecycleBufferOwner<T>{},
+        RecycledBlockAllocator<Owner, RecycledBufferOwners<T>>{});
+    detached = &retained->detached;
+    auto* storage = &retained->storage;
+    return {std::move(retained), storage};
+}
+
+template <class T> std::shared_ptr<std::vector<T>> buffer_storage(bool*& detached) {
+    return make_recycled_buffer_storage<T>(detached, [](std::vector<T>&) {});
+}
+template <class T>
+std::shared_ptr<std::vector<T>> buffer_storage(bool*& detached, std::size_t count) {
+    return make_recycled_buffer_storage<T>(
+        detached, [count](std::vector<T>& storage) { storage.assign(count, T{}); });
+}
+template <class T>
+std::shared_ptr<std::vector<T>> buffer_storage(bool*& detached, std::size_t count, const T& value) {
+    return make_recycled_buffer_storage<T>(
+        detached, [count, &value](std::vector<T>& storage) { storage.assign(count, value); });
+}
+template <class T>
+std::shared_ptr<std::vector<T>> buffer_storage(bool*& detached, std::initializer_list<T> init) {
+    return make_recycled_buffer_storage<T>(
+        detached, [init](std::vector<T>& storage) { storage.assign(init); });
+}
+template <class T>
+std::shared_ptr<std::vector<T>> buffer_storage(bool*& detached, std::vector<T>&& values) {
+    return make_recycled_buffer_storage<T>(
+        detached, [&values](std::vector<T>& storage) { storage = std::move(values); });
+}
+template <class T, class Iterator>
+std::shared_ptr<std::vector<T>> buffer_storage(bool*& detached, Iterator first, Iterator last) {
+    return make_recycled_buffer_storage<T>(
+        detached, [first, last](std::vector<T>& storage) { storage.assign(first, last); });
 }
 template <class T>
 std::shared_ptr<std::vector<T>> retain_storage(bool*& detached,
                                                std::shared_ptr<std::vector<T>> values) {
-    auto owner = std::make_shared<BufferOwner<std::shared_ptr<std::vector<T>>>>(std::move(values));
+    auto owner = std::allocate_shared<BufferOwner<std::shared_ptr<std::vector<T>>>>(
+        RecycledBlockAllocator<BufferOwner<std::shared_ptr<std::vector<T>>>,
+                               BufferOwner<std::shared_ptr<std::vector<T>>>>{},
+        std::move(values));
     detached = &owner->detached;
     return {owner, owner->storage.get()};
 }
@@ -404,7 +468,9 @@ public:
         if ((!count && available % sizeof(T) != 0) || (count && *count > available / sizeof(T))) {
             throw std::runtime_error("TypedArray length is unaligned or exceeds ArrayBuffer.");
         }
-        view_ = std::make_shared<BufferView>(buffer, offset, count.value_or(available / sizeof(T)));
+        view_ = std::allocate_shared<BufferView>(
+            detail::RecycledBlockAllocator<BufferView, BufferView>{}, buffer, offset,
+            count.value_or(available / sizeof(T)));
     }
 
     // Owned elements are reached inline; a buffer view's out-of-line paths
@@ -644,13 +710,60 @@ template <typename T> [[nodiscard]] T& present_pointee(T* pointer) {
  * time in them. The count and the object share one allocation, as
  * `make_shared` fuses them. WeakMap keys allocate a lifetime token on demand.
  */
+namespace gc {
+/** Non-templated ref-counted GC block base so `Ref<T>` supports incomplete `T`. */
+struct RefBase : Node {
+    struct LifetimeOwnerBase {
+        RefBase* block_ = nullptr;
+        LifetimeOwnerBase* previous_ = nullptr;
+        bool holds_lifetime_ = false;
+    };
+    std::size_t count = 1;
+    bool owned_by_self = true;
+    LifetimeOwnerBase* active_owner = nullptr;
+    mutable std::shared_ptr<const void> identity;
+
+    ~RefBase() override = default;
+    virtual void destroy_self() noexcept = 0;
+
+    std::size_t owners() const noexcept override { return count; }
+    std::weak_ptr<const void> weak_owner() const noexcept override { return identity; }
+    void retain() noexcept {
+        if (count == 0 || count == std::numeric_limits<std::size_t>::max())
+            std::terminate();
+        ++count;
+    }
+    void release() noexcept {
+        if (count == 0)
+            std::terminate();
+        if (--count == 0)
+            destroy_block();
+    }
+    BBLITE_NOINLINE void destroy_block() noexcept {
+        if (owned_by_self) {
+            owned_by_self = false;
+            destroy_self();
+        } else if (!active_owner) {
+            std::terminate();
+        }
+    }
+    void pin() noexcept override { retain(); }
+    void unpin() noexcept override { release(); }
+    [[nodiscard]] std::weak_ptr<const void> weak_identity() const {
+        if (!identity)
+            identity = std::make_shared<int>(0);
+        return identity;
+    }
+};
+} // namespace gc
+
 template <typename T> class Ref {
     struct Block;
 
 public:
     // Each block keeps its unique storage owner until its last counted reference.
     // Receiver scopes carry that owner temporarily and count as external GC roots.
-    class LifetimeOwner {
+    class LifetimeOwner : private gc::RefBase::LifetimeOwnerBase {
     public:
         LifetimeOwner(const LifetimeOwner&) = delete;
         LifetimeOwner& operator=(const LifetimeOwner&) = delete;
@@ -664,48 +777,56 @@ public:
                 auto* successor = block_->active_owner;
                 while (successor && successor->previous_ != this)
                     successor = successor->previous_;
-                if (!successor || owner_)
+                if (!successor || holds_lifetime_)
                     std::terminate();
                 successor->previous_ = previous_;
                 block_->release();
                 return;
             }
-            if (!owner_ || owner_.get() != block_)
+            if (!holds_lifetime_)
                 std::terminate();
+            holds_lifetime_ = false;
             block_->release();
             block_->active_owner = previous_;
             if (previous_)
-                previous_->owner_ = std::move(owner_);
+                previous_->holds_lifetime_ = true;
             else if (block_->count != 0)
-                block_->lifetime = std::move(owner_);
+                block_->owned_by_self = true;
+            else
+                block_->destroy_self();
         }
 
     private:
         friend class Ref;
-        explicit LifetimeOwner(Block* block)
-            : block_(block), previous_(block ? block->active_owner : nullptr) {
+        explicit LifetimeOwner(gc::RefBase* block) {
+            block_ = block;
+            previous_ = block ? block->active_owner : nullptr;
             if (!block_)
                 return;
             block_->retain();
-            owner_ = previous_ ? std::move(previous_->owner_) : std::move(block_->lifetime);
-            if (!owner_ || owner_.get() != block_)
-                std::terminate();
+            if (previous_) {
+                if (!previous_->holds_lifetime_)
+                    std::terminate();
+                previous_->holds_lifetime_ = false;
+            } else {
+                if (!block_->owned_by_self)
+                    std::terminate();
+                block_->owned_by_self = false;
+            }
+            holds_lifetime_ = true;
             block_->active_owner = this;
         }
-        Block* block_ = nullptr;
-        LifetimeOwner* previous_ = nullptr;
-        std::unique_ptr<Block> owner_;
     };
 
     using element_type = T;
 
-    Ref() = default;
-    Ref(const Ref& other) : block_(other.block_) {
+    Ref() noexcept = default;
+    Ref(const Ref& other) noexcept : block_(other.block_) {
         if (block_)
             block_->retain();
     }
     Ref(Ref&& other) noexcept : block_(other.block_) { other.block_ = nullptr; }
-    Ref& operator=(const Ref& other) {
+    Ref& operator=(const Ref& other) noexcept {
         auto* replacement = other.block_;
         if (replacement)
             replacement->retain();
@@ -725,47 +846,46 @@ public:
             released->release();
         return *this;
     }
-    ~Ref() { reset(); }
+    ~Ref() noexcept { reset(); }
 
     void swap(Ref& other) noexcept {
         auto* previous = block_;
         block_ = other.block_;
         other.block_ = previous;
     }
-    void reset() {
+    void reset() noexcept {
         auto* released = block_;
         block_ = nullptr;
         if (released)
             released->release();
     }
     [[nodiscard]] LifetimeOwner lifetime_owner() const { return LifetimeOwner(block_); }
-    [[nodiscard]] T* get() const { return block_ ? std::addressof(block_->value) : nullptr; }
+    [[nodiscard]] T* get() const noexcept {
+        return block_ ? std::addressof(static_cast<Block*>(block_)->value) : nullptr;
+    }
     [[nodiscard]] T& operator*() const { return require_value(); }
     [[nodiscard]] T* operator->() const { return std::addressof(require_value()); }
-    explicit operator bool() const { return block_ != nullptr; }
+    explicit operator bool() const noexcept { return block_ != nullptr; }
     /** Only a registered block is an edge; `make_ref` registers traceable payloads. */
     void gc_trace(const TraceVisitor& visitor) const { visitor.reference(block_); }
+    [[nodiscard]] gc::Node* gc_node() const noexcept { return block_; }
     [[nodiscard]] std::weak_ptr<const void> weak_identity() const {
-        if (!block_)
-            return {};
-        if (!block_->identity)
-            block_->identity = std::make_shared<int>(0);
-        return block_->identity;
+        return block_ ? block_->weak_identity() : std::weak_ptr<const void>{};
     }
 
-    [[nodiscard]] friend bool operator==(const Ref& left, const Ref& right) {
+    [[nodiscard]] friend bool operator==(const Ref& left, const Ref& right) noexcept {
         return left.block_ == right.block_;
     }
 
     /** A reference that does not count: `lock` answers its object while a counted one holds it. */
     class Weak {
     public:
-        Weak() = default;
+        Weak() noexcept = default;
         explicit Weak(const Ref& target)
             : identity_(target.weak_identity()), block_(target.block_) {}
         [[nodiscard]] bool expired() const noexcept { return identity_.expired(); }
-        [[nodiscard]] Ref lock() const {
-            if (identity_.expired() || block_->count == 0)
+        [[nodiscard]] Ref lock() const noexcept {
+            if (identity_.expired() || !block_ || block_->count == 0)
                 return {};
             block_->retain();
             return Ref(block_);
@@ -773,7 +893,7 @@ public:
 
     private:
         std::weak_ptr<const void> identity_;
-        Block* block_ = nullptr;
+        gc::RefBase* block_ = nullptr;
     };
 
 private:
@@ -784,10 +904,10 @@ private:
             throw_nullish_access();
         if (!block_->payload_alive)
             throw std::runtime_error("Cannot access a released object.");
-        return block_->value;
+        return static_cast<Block*>(block_)->value;
     }
 
-    struct Block final : gc::Node {
+    struct Block final : gc::RefBase {
         template <typename... Args>
         explicit Block(Args&&... args) : value(std::forward<Args>(args)...) {
             this->payload_alive = true;
@@ -796,49 +916,29 @@ private:
             this->detach();
             clear();
         }
-        std::size_t count = 1;
-        std::unique_ptr<Block> lifetime;
-        LifetimeOwner* active_owner = nullptr;
         union {
             T value;
         };
-        std::shared_ptr<const void> identity;
         void trace(const TraceVisitor& visitor) const override {
             if (this->payload_alive)
                 visitor(value);
         }
         void clear() noexcept override {
             if (std::exchange(this->payload_alive, false)) {
-                identity.reset();
+                this->identity.reset();
                 std::destroy_at(std::addressof(value));
             }
         }
-        std::size_t owners() const noexcept override { return count; }
-        std::weak_ptr<const void> weak_owner() const noexcept override { return identity; }
-        void retain() noexcept {
-            if (count == 0 || count == std::numeric_limits<std::size_t>::max())
-                std::terminate();
-            ++count;
+        void destroy_self() noexcept override {
+            detail::destroy_recycled_node<Block, T>(this);
         }
-        void release() noexcept {
-            if (count == 0)
-                std::terminate();
-            --count;
-            if (count == 0) {
-                auto owner = std::move(lifetime);
-                if (!owner && !active_owner)
-                    std::terminate();
-            }
-        }
-        void pin() noexcept override { retain(); }
-        void unpin() noexcept override { release(); }
     };
 
     template <typename U, typename... Args> friend Ref<U> make_ref(Args&&... args);
 
-    explicit Ref(Block* block) : block_(block) {}
+    explicit Ref(gc::RefBase* block) noexcept : block_(block) {}
 
-    Block* block_ = nullptr;
+    gc::RefBase* block_ = nullptr;
 };
 
 namespace gc {
@@ -854,12 +954,10 @@ template <typename T> struct Traceable<Ref<T>> : Traceable<std::remove_cv_t<T>> 
  * payload cannot close a cycle, and reference counting alone releases it.
  */
 template <typename T, typename... Args> [[nodiscard]] Ref<T> make_ref(Args&&... args) {
-    auto block = std::make_unique<typename Ref<T>::Block>(std::forward<Args>(args)...);
-    if constexpr (gc_traceable<T>)
-        block->attach();
-    auto* value = block.get();
-    value->lifetime = std::move(block);
-    Ref<T> result(value);
+    using Block = typename Ref<T>::Block;
+    Block* constructed = detail::create_recycled_node<Block, T, gc_traceable<T>>(
+        std::forward<Args>(args)...);
+    Ref<T> result(constructed);
     if constexpr (requires { result->bind_accessors(result); })
         result->bind_accessors(result);
     return result;
@@ -1324,20 +1422,7 @@ private:
 
 namespace detail {
 
-template <typename Vector> struct DeleteVector {
-    void operator()(Vector* vector) const noexcept { delete vector; }
-};
-
-/**
- * One thread's recycled vector storage of one type. Array and tuple storage
- * whose elements own no traced edge dies young -- a mesher's per-face corner
- * and light lists -- so a new array takes a cleared vector, capacity and
- * all, from here (and its control block from `RecycledBlocks`) instead of
- * allocating both. Only small vectors are kept, and only so many, so a
- * thread's list stays small.
- */
-template <typename Vector> using RecycledVectors = RecycledList<Vector, 256, DeleteVector<Vector>>;
-inline constexpr std::size_t recycled_vector_capacity = 64;
+template <typename Vector> using RecycledVectors = RecycledList<Vector, 256, DeleteItem<Vector>>;
 
 /** Returns a vector to its thread's list, cleared, or frees it. */
 template <typename Vector> struct RecycleVector {
@@ -1345,7 +1430,8 @@ template <typename Vector> struct RecycleVector {
         auto* list = thread_list<RecycledVectors<Vector>>;
         if (list != nullptr && vector->capacity() <= recycled_vector_capacity) {
             vector->clear();
-            if (list->keep(vector))
+            const std::uint8_t allocs = vector->capacity() > 0 ? 2u : 1u;
+            if (list->keep(vector, allocs))
                 return;
         }
         delete vector;
@@ -3028,6 +3114,9 @@ struct WeakKey {
     template <typename T>
     // NOLINTNEXTLINE(google-explicit-constructor): shared_ptr promotes directly to a WeakKey.
     WeakKey(const std::shared_ptr<T>& object) : weak(object) {}
+    template <typename T>
+    // NOLINTNEXTLINE(google-explicit-constructor): Ref promotes directly to a WeakKey.
+    WeakKey(const Ref<T>& object) : weak(object.weak_identity()) {}
     [[nodiscard]] static WeakKey
     from_value(const std::type_info* type, std::size_t hash, std::shared_ptr<const void> data,
                bool (*equals)(const void*, const void*),

@@ -142,21 +142,51 @@ inline std::size_t next_callback_identity() { return realm_state.callback_identi
 
 /** A JavaScript function object: copies share identity and mutable captures. */
 template <typename R, typename... Args> class Callback<R(Args...)> {
-    struct Body {
-        gc::Node* allocation = nullptr;
-        void gc_bind_node(gc::Node* node) noexcept { allocation = node; }
-        [[nodiscard]] gc::Node* gc_bound_node() const noexcept { return allocation; }
-        virtual ~Body() = default;
+    struct Body : gc::CountedNode {
+        std::size_t identity = 0;
+        mutable std::shared_ptr<const void> weak_id;
+        std::weak_ptr<const void> identity_override;
+        bool has_identity_override = false;
+
+        explicit Body(std::size_t id) noexcept : identity(id) {}
+        Body(std::size_t id, std::weak_ptr<const void> override_owner) noexcept
+            : identity(id), identity_override(std::move(override_owner)),
+              has_identity_override(true) {}
+        ~Body() override = default;
+
         virtual R call(Args... args) = 0;
         virtual bool present() const = 0;
-        virtual void gc_trace(const TraceVisitor&) const = 0;
         [[nodiscard]] virtual const void* closure_tag() const noexcept { return nullptr; }
         [[nodiscard]] virtual void* closure_env() noexcept { return nullptr; }
+
+        std::weak_ptr<const void> weak_owner() const noexcept override { return weak_id; }
+
+        [[nodiscard]] std::weak_ptr<const void> weak_identity() const {
+            if (has_identity_override)
+                return identity_override;
+            if (!weak_id)
+                weak_id = std::make_shared<int>(0);
+            return weak_id;
+        }
     };
     template <typename F> struct Callable final : Body {
-        explicit Callable(F body) : function(std::move(body)) {}
-        F function;
+        Callable(std::size_t id, F body) : Body(id), function(std::move(body)) {
+            this->payload_alive = true;
+        }
+        Callable(std::size_t id, F body, std::weak_ptr<const void> override_owner)
+            : Body(id, std::move(override_owner)), function(std::move(body)) {
+            this->payload_alive = true;
+        }
+        ~Callable() override {
+            this->detach();
+            clear();
+        }
+        union {
+            F function;
+        };
         R call(Args... args) override {
+            if (!this->payload_alive)
+                throw std::runtime_error("Cannot call a released callback.");
             if constexpr (std::is_pointer_v<F>) {
                 if (!function)
                     throw_not_a_function();
@@ -164,6 +194,8 @@ template <typename R, typename... Args> class Callback<R(Args...)> {
             return function(std::forward<Args>(args)...);
         }
         bool present() const override {
+            if (!this->payload_alive)
+                return false;
             if constexpr (requires { function.operator bool(); })
                 return function.operator bool();
             else if constexpr (std::is_pointer_v<F>)
@@ -171,26 +203,82 @@ template <typename R, typename... Args> class Callback<R(Args...)> {
             else
                 return true;
         }
-        void gc_trace(const TraceVisitor& visitor) const override { visitor(function); }
+        void trace(const TraceVisitor& visitor) const override {
+            if (this->payload_alive)
+                visitor(function);
+        }
+        void clear() noexcept override {
+            if (std::exchange(this->payload_alive, false)) {
+                this->weak_id.reset();
+                std::destroy_at(std::addressof(function));
+            }
+        }
         [[nodiscard]] const void* closure_tag() const noexcept override {
             if constexpr (requires { function.tag; })
-                return function.tag;
+                return this->payload_alive ? function.tag : nullptr;
             else
                 return nullptr;
         }
         [[nodiscard]] void* closure_env() noexcept override {
             if constexpr (requires { function.environment; })
-                return &function.environment;
+                return this->payload_alive ? &function.environment : nullptr;
             else
                 return nullptr;
+        }
+        void destroy_self() noexcept override {
+            detail::destroy_recycled_node<Callable>(this);
+        }
+
+        template <typename... CtorArgs> [[nodiscard]] static Body* create(CtorArgs&&... args) {
+            return detail::create_recycled_node<Callable, Callable, gc_traceable<F>>(
+                std::forward<CtorArgs>(args)...);
         }
     };
 
 public:
     class Invocation {
     public:
-        explicit Invocation(const Callback& callback)
-            : body_(callback.body_), recursive_owner_(callback.recursive_owner_) {}
+        explicit Invocation(const Callback& callback) noexcept
+            : body_(callback.body_), recursive_owner_(callback.recursive_owner_) {
+            if (body_)
+                body_->retain();
+        }
+        Invocation(const Invocation& other) noexcept
+            : body_(other.body_), recursive_owner_(other.recursive_owner_) {
+            if (body_)
+                body_->retain();
+        }
+        Invocation(Invocation&& other) noexcept
+            : body_(std::exchange(other.body_, nullptr)),
+              recursive_owner_(std::move(other.recursive_owner_)) {}
+        Invocation& operator=(const Invocation& other) noexcept {
+            Body* const replacement = other.body_;
+            if (replacement)
+                replacement->retain();
+            auto replacement_owner = other.recursive_owner_;
+            Body* const released = body_;
+            body_ = replacement;
+            auto released_owner = std::move(recursive_owner_);
+            recursive_owner_ = std::move(replacement_owner);
+            if (released)
+                released->release();
+            return *this;
+        }
+        Invocation& operator=(Invocation&& other) noexcept {
+            if (this != &other) {
+                Body* const released = body_;
+                body_ = std::exchange(other.body_, nullptr);
+                auto released_owner = std::move(recursive_owner_);
+                recursive_owner_ = std::move(other.recursive_owner_);
+                if (released)
+                    released->release();
+            }
+            return *this;
+        }
+        ~Invocation() noexcept {
+            if (body_)
+                body_->release();
+        }
         R operator()(Args... args) const {
             if (!body_)
                 throw_not_a_function();
@@ -198,38 +286,94 @@ public:
         }
         explicit operator bool() const { return body_ && body_->present(); }
         void gc_trace(const TraceVisitor& visitor) const {
-            visitor(body_);
-            visitor(recursive_owner_);
+            visitor.reference(body_);
+            if (recursive_owner_) [[unlikely]]
+                visitor(recursive_owner_);
         }
 
     private:
-        std::shared_ptr<Body> body_;
+        Body* body_ = nullptr;
         std::shared_ptr<Callback> recursive_owner_;
     };
 
-    Callback() = default;
+    Callback() noexcept = default;
     Callback(std::nullptr_t) noexcept {}
+    Callback(const Callback& other) noexcept : body_(other.body_) {
+        if (body_)
+            body_->retain();
+        if (other.recursive_owner_) [[unlikely]]
+            recursive_owner_ = other.recursive_owner_;
+    }
+    Callback(Callback&& other) noexcept : body_(std::exchange(other.body_, nullptr)) {
+        if (other.recursive_owner_) [[unlikely]]
+            recursive_owner_ = std::move(other.recursive_owner_);
+    }
+    Callback& operator=(const Callback& other) noexcept {
+        Body* const replacement = other.body_;
+        if (replacement)
+            replacement->retain();
+        std::shared_ptr<Callback> replacement_owner;
+        if (other.recursive_owner_) [[unlikely]]
+            replacement_owner = other.recursive_owner_;
+        Body* const released = body_;
+        body_ = replacement;
+        std::shared_ptr<Callback> released_owner;
+        if (recursive_owner_ || replacement_owner) [[unlikely]] {
+            released_owner = std::move(recursive_owner_);
+            recursive_owner_ = std::move(replacement_owner);
+        }
+        if (released)
+            released->release();
+        return *this;
+    }
+    Callback& operator=(Callback&& other) noexcept {
+        if (this != &other) {
+            Body* const released = body_;
+            body_ = std::exchange(other.body_, nullptr);
+            std::shared_ptr<Callback> released_owner;
+            if (recursive_owner_ || other.recursive_owner_) [[unlikely]] {
+                released_owner = std::move(recursive_owner_);
+                recursive_owner_ = std::move(other.recursive_owner_);
+            }
+            if (released)
+                released->release();
+        }
+        return *this;
+    }
+    ~Callback() noexcept {
+        if (body_)
+            body_->release();
+    }
+
     template <typename F>
         requires(!std::is_same_v<std::remove_cvref_t<F>, Callback>)
     Callback(F&& body) : Callback(next_callback_identity(), std::forward<F>(body)) {}
     template <typename F>
     Callback(std::size_t identity, F&& body)
-        : identity_(identity),
-          body_(make_gc_shared_if<gc_traceable<std::decay_t<F>>, Callable<std::decay_t<F>>>(
-              std::forward<F>(body))),
-          identity_owner_(body_) {}
+        : body_(Callable<std::decay_t<F>>::create(identity, std::forward<F>(body))) {}
     template <typename F>
     Callback(std::size_t identity, F&& body, std::weak_ptr<const void> identity_owner)
-        : Callback(identity, std::forward<F>(body)) {
-        identity_owner_ = std::move(identity_owner);
-    }
+        : body_(Callable<std::decay_t<F>>::create(identity, std::forward<F>(body),
+                                                  std::move(identity_owner))) {}
 
-    R operator()(Args... args) const { return snapshot()(std::forward<Args>(args)...); }
+    R operator()(Args... args) const {
+        Body* const b = body_;
+        if (!b) [[unlikely]]
+            throw_not_a_function();
+        detail::CountedNodeGuard guard(b);
+        if (recursive_owner_) [[unlikely]] {
+            const auto keep_owner = recursive_owner_;
+            return b->call(std::forward<Args>(args)...);
+        }
+        return b->call(std::forward<Args>(args)...);
+    }
     /** Retain once before argument evaluation, including recursive cells replaced by the call. */
     [[nodiscard]] Invocation snapshot() const { return Invocation(*this); }
     explicit operator bool() const { return body_ && body_->present(); }
-    [[nodiscard]] std::size_t identity() const { return identity_; }
-    [[nodiscard]] std::weak_ptr<const void> weak_identity() const { return identity_owner_; }
+    [[nodiscard]] std::size_t identity() const noexcept { return body_ ? body_->identity : 0; }
+    [[nodiscard]] std::weak_ptr<const void> weak_identity() const {
+        return body_ ? body_->weak_identity() : std::weak_ptr<const void>{};
+    }
     template <typename Environment>
     [[nodiscard]] Environment* tagged_environment(const void* tag) const noexcept {
         return body_ && body_->closure_tag() == tag
@@ -237,8 +381,9 @@ public:
                    : nullptr;
     }
     void gc_trace(const TraceVisitor& visitor) const {
-        visitor(body_);
-        visitor(recursive_owner_);
+        visitor.reference(body_);
+        if (recursive_owner_) [[unlikely]]
+            visitor(recursive_owner_);
     }
     // Erasing identity still shares mutable captures and retains any recursive
     // owner. Copying the pointed-to function would lose the aliasing owner.
@@ -249,23 +394,20 @@ public:
         if (!owner)
             throw std::bad_function_call();
         Callback retained;
-        retained.identity_ = owner->identity_;
         // The cell can be reassigned during invocation. Pin its current body
         // independently while retaining the cell for weak recursive reads.
         retained.body_ = owner->body_;
-        retained.identity_owner_ = owner->identity_owner_;
+        if (retained.body_)
+            retained.body_->retain();
         retained.recursive_owner_ = std::move(owner);
         return retained;
     }
-    [[nodiscard]] friend bool operator==(const Callback& left, const Callback& right) {
-        return left.identity_ == right.identity_;
+    [[nodiscard]] friend bool operator==(const Callback& left, const Callback& right) noexcept {
+        return left.identity() == right.identity();
     }
 
 private:
-    std::size_t identity_ = 0;
-    // A dispatch snapshot retains the closure without resetting its local state.
-    std::shared_ptr<Body> body_;
-    std::weak_ptr<const void> identity_owner_;
+    Body* body_ = nullptr;
     std::shared_ptr<Callback> recursive_owner_;
 };
 
@@ -275,20 +417,36 @@ template <typename R, typename... Args>
 }
 
 /** Type-erased GC-traced environment box for `FunctionRef<R(Args...)>`. */
-struct FunctionEnvBase {
-    gc::Node* allocation = nullptr;
-    void gc_bind_node(gc::Node* node) noexcept { allocation = node; }
-    [[nodiscard]] gc::Node* gc_bound_node() const noexcept { return allocation; }
-    virtual ~FunctionEnvBase() = default;
-    virtual void gc_trace(const TraceVisitor&) const = 0;
+struct FunctionEnvBase : gc::CountedNode {
+    ~FunctionEnvBase() override = default;
     [[nodiscard]] virtual void* raw() noexcept = 0;
 };
 
 template <typename Env> struct FunctionEnv final : FunctionEnvBase {
-    explicit FunctionEnv(Env value) : env(std::move(value)) {}
-    Env env;
-    void gc_trace(const TraceVisitor& visitor) const override { visitor(env); }
+    explicit FunctionEnv(Env value) : env(std::move(value)) { this->payload_alive = true; }
+    ~FunctionEnv() override {
+        this->detach();
+        clear();
+    }
+    union {
+        Env env;
+    };
+    void trace(const TraceVisitor& visitor) const override {
+        if (this->payload_alive)
+            visitor(env);
+    }
+    void clear() noexcept override {
+        if (std::exchange(this->payload_alive, false))
+            std::destroy_at(std::addressof(env));
+    }
     [[nodiscard]] void* raw() noexcept override { return &env; }
+    void destroy_self() noexcept override {
+        detail::destroy_recycled_node<FunctionEnv>(this);
+    }
+    [[nodiscard]] static FunctionEnvBase* create(Env&& value) {
+        return detail::create_recycled_node<FunctionEnv, FunctionEnv, gc_traceable<Env>>(
+            std::move(value));
+    }
 };
 
 template <typename Sig> class FunctionRef;
@@ -303,22 +461,46 @@ template <typename R, typename... Args> class FunctionRef<R(Args...)> {
 public:
     using Trampoline = R (*)(void*, Args...);
 
-    FunctionRef() = default;
+    FunctionRef() noexcept = default;
     FunctionRef(std::nullptr_t) noexcept {}
-    FunctionRef(const FunctionRef&) = default;
-    FunctionRef& operator=(const FunctionRef&) = default;
+    FunctionRef(const FunctionRef& other) noexcept
+        : env_(other.env_), raw_env_(other.raw_env_), trampoline_(other.trampoline_),
+          identity_(other.identity_) {
+        if (env_)
+            env_->retain();
+    }
+    FunctionRef& operator=(const FunctionRef& other) noexcept {
+        FunctionEnvBase* const replacement = other.env_;
+        if (replacement)
+            replacement->retain();
+        FunctionEnvBase* const released = env_;
+        env_ = replacement;
+        raw_env_ = other.raw_env_;
+        trampoline_ = other.trampoline_;
+        identity_ = other.identity_;
+        if (released)
+            released->release();
+        return *this;
+    }
     FunctionRef(FunctionRef&& other) noexcept
-        : env_(std::move(other.env_)), raw_env_(std::exchange(other.raw_env_, nullptr)),
+        : env_(std::exchange(other.env_, nullptr)), raw_env_(std::exchange(other.raw_env_, nullptr)),
           trampoline_(std::exchange(other.trampoline_, nullptr)),
           identity_(std::exchange(other.identity_, 0)) {}
     FunctionRef& operator=(FunctionRef&& other) noexcept {
         if (this != &other) {
-            env_ = std::move(other.env_);
+            FunctionEnvBase* const released = env_;
+            env_ = std::exchange(other.env_, nullptr);
             raw_env_ = std::exchange(other.raw_env_, nullptr);
             trampoline_ = std::exchange(other.trampoline_, nullptr);
             identity_ = std::exchange(other.identity_, 0);
+            if (released)
+                released->release();
         }
         return *this;
+    }
+    ~FunctionRef() noexcept {
+        if (env_)
+            env_->release();
     }
 
     [[nodiscard]] static FunctionRef stateless(Trampoline call) noexcept {
@@ -330,9 +512,7 @@ public:
 
     template <typename Env> [[nodiscard]] static FunctionRef make(Env env, Trampoline call) {
         FunctionRef out;
-        out.env_ =
-            make_gc_shared_if<gc_traceable<std::decay_t<Env>>, FunctionEnv<std::decay_t<Env>>>(
-                std::move(env));
+        out.env_ = FunctionEnv<std::decay_t<Env>>::create(std::move(env));
         out.raw_env_ = out.env_->raw();
         out.trampoline_ = call;
         out.identity_ = next_callback_identity();
@@ -343,7 +523,10 @@ public:
         if (!trampoline_)
             throw_not_a_function();
         // Retain the environment across the call so self-reassigning holders cannot free it mid-call.
-        const std::shared_ptr<FunctionEnvBase> keep = env_;
+        FunctionEnvBase* const keep = env_;
+        if (keep && !keep->payload_alive)
+            throw std::runtime_error("Cannot call a released callback.");
+        detail::CountedNodeGuard guard(keep);
         const Trampoline call = trampoline_;
         void* const env = raw_env_;
         return call(env, std::forward<Args>(args)...);
@@ -351,14 +534,14 @@ public:
 
     explicit operator bool() const noexcept { return trampoline_ != nullptr; }
     [[nodiscard]] std::size_t identity() const noexcept { return identity_; }
-    void gc_trace(const TraceVisitor& visitor) const { visitor(env_); }
+    void gc_trace(const TraceVisitor& visitor) const { visitor.reference(env_); }
     [[nodiscard]] friend bool operator==(const FunctionRef& left,
                                          const FunctionRef& right) noexcept {
         return left.identity_ == right.identity_;
     }
 
 private:
-    std::shared_ptr<FunctionEnvBase> env_;
+    FunctionEnvBase* env_ = nullptr;
     void* raw_env_ = nullptr;
     Trampoline trampoline_ = nullptr;
     std::size_t identity_ = 0;

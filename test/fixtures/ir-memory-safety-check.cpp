@@ -26,7 +26,7 @@ void check_view_properties() {
     js::WeakIdentity weak;
     {
         const Value view = typed_value_from<std::uint8_t>(Array<double>{2.0});
-        weak = *view.get_if<ObjectRef>();
+        weak = view.get_if<ObjectRef>()->weak_identity();
         const Value peer = typed_value_from<std::uint8_t>(Array<double>{3.0});
         PropertyCache cache;
         set(view, "01", Value(4.0), cache);
@@ -91,8 +91,8 @@ void check_cpp1_concurrent_realms_and_restarts() {
             assert(to_number(call(fn, Value(), {})) == 42.0);
 
             auto refs = library::texture_references();
-            refs.set(js::WeakIdentity(*cycle_a.get_if<ObjectRef>()), 1.0);
-            assert(refs.has(js::WeakIdentity(*cycle_a.get_if<ObjectRef>())));
+            refs.set(cycle_a.get_if<ObjectRef>()->weak_identity(), 1.0);
+            assert(refs.has(cycle_a.get_if<ObjectRef>()->weak_identity()));
 
             StoredEngine engine(std::make_shared<Engine>());
             const auto reads = install_engine_object_reads(*engine);
@@ -133,8 +133,8 @@ void check_cpp1_concurrent_realms_and_restarts() {
                            static_cast<double>(19 + id));
 
                     auto refs = library::texture_references();
-                    refs.set(js::WeakIdentity(*obj.get_if<ObjectRef>()), expected);
-                    const auto found = refs.get(js::WeakIdentity(*obj.get_if<ObjectRef>()));
+                    refs.set(obj.get_if<ObjectRef>()->weak_identity(), expected);
+                    const auto found = refs.get(obj.get_if<ObjectRef>()->weak_identity());
                     assert(found.has_value() && *found == expected);
 
                     StoredEngine engine(std::make_shared<Engine>());
@@ -321,7 +321,7 @@ void check_cpp4_weak_engine_and_traced_dispatcher_cleanup() {
                         [](auto&, Value, Args) -> Value { return Value(); }))),
                     cache);
                 proxy_pointer_dispatchers(*engine).set(
-                    js::WeakIdentity(*canvas.get_if<ObjectRef>()), dispatcher);
+                    canvas.get_if<ObjectRef>()->weak_identity(), dispatcher);
                 assert(pointer_dispatcher(*engine, canvas) == dispatcher);
             }
             static_cast<void>(js::collect_cycles());

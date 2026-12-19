@@ -291,7 +291,7 @@ template <> struct HandleUnion<DomEventTargetValue> : std::true_type {
     if (!object)
         return unbox_engine<SpriteAtlasHandle>(value, "a sprite-atlas");
     auto& made = engine_ir_table<js::WeakMap<SpriteAtlasHandle>>(engine);
-    const js::WeakIdentity key(*object);
+    const js::WeakIdentity key = object->weak_identity();
     if (const auto found = made.get(key))
         return *found;
     struct Caches {
@@ -1033,7 +1033,7 @@ pointer_dispatcher(Engine& engine, const Value& canvas) {
     const auto* object = canvas.get_if<ObjectRef>();
     if (!object)
         return engine.canvas_pointer_dispatcher.lock();
-    if (const auto found = proxy_pointer_dispatchers(engine).get(js::WeakIdentity(*object)))
+    if (const auto found = proxy_pointer_dispatchers(engine).get(object->weak_identity()))
         return *found;
     return nullptr;
 }
@@ -1072,7 +1072,7 @@ registered_pointer_dispatcher(Engine& engine, const Value& canvas, UtilityLayerH
                     Array<Value>{Value(std::string(events[index])), registered[index]}));
             }
         }));
-    proxy_pointer_dispatchers(engine).set(js::WeakIdentity(*object), dispatcher);
+    proxy_pointer_dispatchers(engine).set(object->weak_identity(), dispatcher);
     return dispatcher;
 }
 
