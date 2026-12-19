@@ -190,9 +190,11 @@ template <class Row, class BindBuffers>
 void publish_thin_binding(const ThinMaterialBinding& binding, Row& row, BindBuffers bind_buffers) {
     row.thin_pool = binding.pool;
     row.thin_draw_args = binding.draw_args;
-    row.indirect_args = nullptr;
-    if (binding.pool && binding.pool->gpu_buffer)
+    if (binding.pool && binding.pool->gpu_buffer) {
         bind_buffers(row, binding.draw_args);
+    } else {
+        row.indirect_args = nullptr;
+    }
 }
 
 template <class Row, class BindBuffers>

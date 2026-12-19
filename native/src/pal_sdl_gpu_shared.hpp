@@ -337,14 +337,6 @@ inline void resolve_stage_textures(const PinnedStageSlots& slots, const char* wh
     }
 }
 
-template <typename Resolve>
-inline std::vector<SDL_GPUTextureSamplerBinding>
-resolve_stage_textures(const PinnedStageSlots& slots, const char* what, Resolve resolve) {
-    std::vector<SDL_GPUTextureSamplerBinding> bindings;
-    resolve_stage_textures(slots, what, bindings, resolve);
-    return bindings;
-}
-
 /** Reusable binding storage; sampled and storage texture slots are separate dense lists. */
 struct StageTextureBindingScratch {
     std::vector<SDL_GPUTextureSamplerBinding> sampled;
@@ -353,18 +345,28 @@ struct StageTextureBindingScratch {
 
 /** Per-render-pass SDL_GPU bind cache: skips byte-identical uniforms and duplicate resource binds. */
 struct SdlPassUniformCache {
+    static constexpr std::size_t inline_sampler_cap = 16;
+    static constexpr std::size_t inline_storage_cap = 8;
     struct Stage {
         std::array<std::vector<std::uint8_t>, 4> slots;
         std::array<bool, 4> valid{};
-        std::vector<SDL_GPUTextureSamplerBinding> samplers;
+        std::array<SDL_GPUTextureSamplerBinding, inline_sampler_cap> inline_samplers{};
+        std::vector<SDL_GPUTextureSamplerBinding> overflow_samplers;
+        std::uint32_t sampler_count = 0;
         bool samplers_valid = false;
-        std::vector<SDL_GPUBuffer*> storage;
+        std::array<SDL_GPUBuffer*, inline_storage_cap> inline_storage{};
+        std::vector<SDL_GPUBuffer*> overflow_storage;
+        std::uint32_t storage_count = 0;
         bool storage_valid = false;
     };
     std::array<Stage, 2> stages{};
     std::array<SDL_GPUBufferBinding, 3> vertex_buffers{};
     Uint32 vertex_buffer_count = 0;
     SDL_GPUBuffer* index_buffer = nullptr;
+    MaterialHandle shader_material{};
+    std::uint32_t shader_variant = invalid_handle;
+    const void* shader_textures_key = nullptr;
+    bool shader_resources_valid = false;
 
     void reset_bindings() noexcept {
         for (Stage& stage : stages) {
@@ -373,12 +375,28 @@ struct SdlPassUniformCache {
         }
         vertex_buffer_count = 0;
         index_buffer = nullptr;
+        shader_resources_valid = false;
     }
 
     void reset() noexcept {
         for (Stage& stage : stages)
             stage.valid.fill(false);
         reset_bindings();
+    }
+
+    [[nodiscard]] bool matches_shader_resources(MaterialHandle material, std::uint32_t variant,
+                                                const void* textures_key) const noexcept {
+        return shader_resources_valid && shader_material.value == material.value &&
+               shader_material.generation == material.generation && shader_variant == variant &&
+               shader_textures_key == textures_key;
+    }
+
+    void mark_shader_resources(MaterialHandle material, std::uint32_t variant,
+                               const void* textures_key) noexcept {
+        shader_material = material;
+        shader_variant = variant;
+        shader_textures_key = textures_key;
+        shader_resources_valid = true;
     }
 
     void push(SDL_GPUCommandBuffer* command, bool fragment, Uint32 slot, const void* data,
@@ -401,14 +419,24 @@ struct SdlPassUniformCache {
     void bind_samplers(SDL_GPURenderPass* pass, bool fragment,
                        std::span<const SDL_GPUTextureSamplerBinding> bindings) {
         Stage& stage = stages[fragment ? 1u : 0u];
-        if (stage.samplers_valid && stage.samplers.size() == bindings.size() &&
-            std::equal(bindings.begin(), bindings.end(), stage.samplers.begin(),
-                       [](const SDL_GPUTextureSamplerBinding& a,
-                          const SDL_GPUTextureSamplerBinding& b) {
-                           return a.texture == b.texture && a.sampler == b.sampler;
-                       }))
-            return;
-        stage.samplers.assign(bindings.begin(), bindings.end());
+        const auto equal_binding = [](const SDL_GPUTextureSamplerBinding& a,
+                                      const SDL_GPUTextureSamplerBinding& b) {
+            return a.texture == b.texture && a.sampler == b.sampler;
+        };
+        if (stage.samplers_valid && stage.sampler_count == bindings.size()) {
+            const SDL_GPUTextureSamplerBinding* cached_ptr =
+                bindings.size() <= inline_sampler_cap ? stage.inline_samplers.data()
+                                                      : stage.overflow_samplers.data();
+            if (std::equal(bindings.begin(), bindings.end(), cached_ptr, equal_binding))
+                return;
+        }
+        shader_resources_valid = false;
+        stage.sampler_count = static_cast<std::uint32_t>(bindings.size());
+        if (bindings.size() <= inline_sampler_cap) {
+            std::copy(bindings.begin(), bindings.end(), stage.inline_samplers.begin());
+        } else {
+            stage.overflow_samplers.assign(bindings.begin(), bindings.end());
+        }
         stage.samplers_valid = true;
         if (fragment)
             SDL_BindGPUFragmentSamplers(pass, 0, bindings.data(),
@@ -421,10 +449,20 @@ struct SdlPassUniformCache {
     void bind_storage(SDL_GPURenderPass* pass, bool fragment,
                       std::span<SDL_GPUBuffer* const> buffers) {
         Stage& stage = stages[fragment ? 1u : 0u];
-        if (stage.storage_valid && stage.storage.size() == buffers.size() &&
-            std::equal(buffers.begin(), buffers.end(), stage.storage.begin()))
-            return;
-        stage.storage.assign(buffers.begin(), buffers.end());
+        if (stage.storage_valid && stage.storage_count == buffers.size()) {
+            SDL_GPUBuffer* const* cached_ptr =
+                buffers.size() <= inline_storage_cap ? stage.inline_storage.data()
+                                                     : stage.overflow_storage.data();
+            if (std::equal(buffers.begin(), buffers.end(), cached_ptr))
+                return;
+        }
+        shader_resources_valid = false;
+        stage.storage_count = static_cast<std::uint32_t>(buffers.size());
+        if (buffers.size() <= inline_storage_cap) {
+            std::copy(buffers.begin(), buffers.end(), stage.inline_storage.begin());
+        } else {
+            stage.overflow_storage.assign(buffers.begin(), buffers.end());
+        }
         stage.storage_valid = true;
         if (fragment)
             SDL_BindGPUFragmentStorageBuffers(pass, 0, buffers.data(),

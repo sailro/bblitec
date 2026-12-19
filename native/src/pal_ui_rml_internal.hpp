@@ -990,6 +990,12 @@ struct ProjectedUiElement {
     std::string inner_rml;
     std::string svg_markup;
     std::unique_ptr<UiSvgDrawing> svg_drawing;
+    std::uint64_t svg_drawing_revision = 0;
+    std::uint64_t svg_rect_drawing_revision = 0;
+    Rml::Vector2f svg_rect_origin{};
+    Rml::Vector2f svg_rect_size{};
+    float svg_rect_dpi = 0.0f;
+    bool svg_shapes_rects_valid = false;
     // A created SVG root's drawn geometry and viewBox, and its pointer-events while only children
     // take it.
     std::vector<UiSvgHitShape> svg_hits;
@@ -1948,13 +1954,6 @@ struct UiRmlRuntime {
     /** The topmost drawn child of an SVG root under a window point that takes the pointer. */
     std::optional<UiElementHandle> svg_hit(UiElementHandle root, Rml::Vector2f point) const;
 
-    /**
-     * An SVG child's bounding box: its drawn geometry's bounds (a text's, its textPath's glyphs)
-     * in its root's content box. SVG graphics have no client box.
-     */
-    void svg_client_rect(UiElementHandle handle, UiElementRecord& record,
-                         Rml::UnorderedSet<Rml::Element*>& resolved) const;
-
     void refresh_svg_elements();
 
     /**
@@ -2281,6 +2280,7 @@ struct UiRmlRuntime {
     bool metrics_partial = false;
     std::vector<std::uint32_t> tracked_metric_indices;
     std::vector<std::uint8_t> metric_visit_scratch;
+    Rml::UnorderedSet<Rml::Element*> resolved_transform_scratch;
     bool last_metrics_changed = true;
     bool last_update_mutated = true;
 };

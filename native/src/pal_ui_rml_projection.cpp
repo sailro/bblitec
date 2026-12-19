@@ -1281,6 +1281,7 @@ void UiRmlRuntime::sync_svg_element(UiElementHandle handle, Rml::Element& raw,
         matched_rules_cache;
     auto& drawing = handle_at(projected_elements, handle);
     auto previous = std::move(drawing.svg_drawing);
+    drawing.svg_shapes_rects_valid = false;
     const auto& computed = raw.GetComputedValues();
     const auto color = computed.color();
     UiSvgDrawing next;
@@ -1465,6 +1466,8 @@ void UiRmlRuntime::sync_svg_element(UiElementHandle handle, Rml::Element& raw,
     if (!has_image)
         next.rules.assign(matched_inputs.begin(), matched_inputs.end());
     drawing.svg_drawing = std::make_unique<UiSvgDrawing>(std::move(next));
+    ++drawing.svg_drawing_revision;
+    drawing.svg_shapes_rects_valid = false;
 }
 
 void UiRmlRuntime::record_projected_revisions() {
@@ -2117,6 +2120,7 @@ void UiRmlRuntime::sync_tree() {
         record.content_box = {};
         record.computed_style = {};
         record.pointer_states = 0;
+        projected_elements[index].svg_shapes_rects_valid = false;
         if (!projected_elements[index].element)
             continue;
         pruned_any = true;
@@ -2303,7 +2307,52 @@ static UiClientRect project_client_rect(UiClientRect rect, Rml::Element& element
 void UiRmlRuntime::sync_client_rects(bool all_elements,
                                      const std::vector<UiElementHandle>* dirty_roots) {
     const std::size_t limit = std::min(projected_elements.size(), engine.ui_elements.size());
-    Rml::UnorderedSet<Rml::Element*> resolved;
+    auto& resolved = resolved_transform_scratch;
+    resolved.clear();
+    struct SvgRootRectCache {
+        UiElementHandle root{};
+        const ProjectedUiElement* projected = nullptr;
+        pal::UiSvgViewport viewport{};
+        Rml::Vector2f origin{};
+        Rml::Vector2f size{};
+        float dpi = 0.0f;
+        bool has_transform = false;
+        bool skip_unchanged = false;
+    };
+    Rml::SmallUnorderedMap<std::uint32_t, SvgRootRectCache> svg_root_cache;
+    const bool full_pass =
+        (all_elements || metrics_partial) && metric_target.value == invalid_handle;
+    const auto resolve_svg_root = [&](UiElementHandle handle) -> const SvgRootRectCache* {
+        const auto root = svg_root_of(handle);
+        if (!root)
+            return nullptr;
+        if (const auto it = svg_root_cache.find(root->value); it != svg_root_cache.end())
+            return &it->second;
+        auto& projected = handle_at(projected_elements, *root);
+        if (!projected.svg_drawing || !projected.element)
+            return nullptr;
+        if (!full_pass)
+            projected.svg_shapes_rects_valid = false;
+        SvgRootRectCache entry;
+        entry.root = *root;
+        entry.projected = &projected;
+        entry.origin = projected.element->GetAbsoluteOffset(Rml::BoxArea::Content);
+        entry.size = projected.element->GetBox().GetSize(Rml::BoxArea::Content);
+        entry.dpi = Rml::ElementUtilities::GetDensityIndependentPixelRatio(projected.element);
+        entry.has_transform = projected.element->EnsureTransformMatrix(&resolved) != nullptr;
+        entry.skip_unchanged =
+            full_pass && projected.svg_shapes_rects_valid &&
+            projected.svg_rect_drawing_revision == projected.svg_drawing_revision &&
+            projected.svg_rect_origin == entry.origin && projected.svg_rect_size == entry.size &&
+            projected.svg_rect_dpi == entry.dpi && !entry.has_transform;
+        if (!entry.skip_unchanged) {
+            entry.viewport = pal::ui_svg_viewport(projected.svg_view_box, entry.size.x,
+                                                  entry.size.y, entry.dpi,
+                                                  pal::ui_svg_aspect_ratio(ui_element(engine, *root)));
+        }
+        auto [inserted, _] = svg_root_cache.emplace(root->value, entry);
+        return &inserted->second;
+    };
     const auto update_one = [&](std::uint32_t index, bool force_rect) -> bool {
         UiElementRecord& record = engine.ui_elements[index];
         if (record.retired)
@@ -2328,12 +2377,39 @@ void UiRmlRuntime::sync_client_rects(bool all_elements,
         if (!all_elements && !force_rect && !(record.client_rect_requested && animating))
             return updated;
         if (!element) {
+            if (pal::ui_svg_shape(record)) {
+                if (const SvgRootRectCache* cached =
+                        resolve_svg_root(UiElementHandle{index, record.generation})) {
+                    if (cached->skip_unchanged)
+                        return updated;
+                    const UiClientRect prev_rect = record.client_rect;
+                    const UiContentBox prev_box = record.content_box;
+                    record.client_rect = {};
+                    record.content_box = {};
+                    const auto& bounds = cached->projected->svg_drawing->bounds;
+                    if (const auto found = bounds.find(index); found != bounds.end()) {
+                        const auto& box = found->second;
+                        const auto start = cached->viewport.to_box({box.left, box.top});
+                        const auto end = cached->viewport.to_box({box.right, box.bottom});
+                        const double left = start.x + cached->origin.x;
+                        const double top = start.y + cached->origin.y;
+                        const UiClientRect base_rect{left, top, 0, 0,
+                                                     end.x + cached->origin.x - left,
+                                                     end.y + cached->origin.y - top, 0, 0, 1};
+                        record.client_rect =
+                            cached->has_transform
+                                ? project_client_rect(base_rect, *cached->projected->element,
+                                                      resolved)
+                                : base_rect;
+                    }
+                    return updated || record.client_rect != prev_rect ||
+                           record.content_box != prev_box;
+                }
+            }
             const UiClientRect prev_rect = record.client_rect;
             const UiContentBox prev_box = record.content_box;
             record.client_rect = {};
             record.content_box = {};
-            if (pal::ui_svg_shape(record))
-                svg_client_rect(UiElementHandle{index, record.generation}, record, resolved);
             return updated || record.client_rect != prev_rect || record.content_box != prev_box;
         }
         if (element->GetComputedValues().display() == Rml::Style::Display::None) {
@@ -2410,6 +2486,16 @@ void UiRmlRuntime::sync_client_rects(bool all_elements,
                     tracked_metric_indices.push_back(index);
                 update_one(index, true);
             }
+            for (const auto& [root_idx, entry] : svg_root_cache) {
+                if (root_idx < projected_elements.size()) {
+                    auto& proj = projected_elements[root_idx];
+                    proj.svg_rect_drawing_revision = proj.svg_drawing_revision;
+                    proj.svg_rect_origin = entry.origin;
+                    proj.svg_rect_size = entry.size;
+                    proj.svg_rect_dpi = entry.dpi;
+                    proj.svg_shapes_rects_valid = !entry.has_transform;
+                }
+            }
         }
         last_metrics_changed = true;
         return;
@@ -2479,33 +2565,6 @@ std::optional<UiElementHandle> UiRmlRuntime::svg_hit(UiElementHandle root,
         if (pal::ui_svg_hits(*hit, user))
             return hit->target;
     return std::nullopt;
-}
-
-/**
- * An SVG child's bounding box: its drawn geometry's bounds (a text's, its textPath's glyphs)
- * in its root's content box. SVG graphics have no client box.
- */
-void UiRmlRuntime::svg_client_rect(UiElementHandle handle, UiElementRecord& record,
-                                   Rml::UnorderedSet<Rml::Element*>& resolved) const {
-    const auto root = svg_root_of(handle);
-    if (!root)
-        return;
-    const auto& projected = handle_at(projected_elements, *root);
-    if (!projected.svg_drawing)
-        return;
-    const auto& bounds = projected.svg_drawing->bounds;
-    const auto found = bounds.find(handle.value);
-    if (found == bounds.end())
-        return;
-    Rml::Vector2f origin;
-    const auto viewport = svg_viewport(*root, origin);
-    const auto& box = found->second;
-    const auto start = viewport.to_box({box.left, box.top});
-    const auto end = viewport.to_box({box.right, box.bottom});
-    const double left = start.x + origin.x, top = start.y + origin.y;
-    record.client_rect = project_client_rect(
-        {left, top, 0, 0, end.x + origin.x - left, end.y + origin.y - top, 0, 0, 1},
-        *projected.element, resolved);
 }
 
 void UiRmlRuntime::refresh_svg_elements() {

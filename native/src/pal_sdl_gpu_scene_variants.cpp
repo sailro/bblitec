@@ -1084,9 +1084,9 @@ void append_prepared_sdl_draw(std::vector<PreparedSdlDraw>& deferred,
         prepare_sdl_gpu_uniforms(vertex_slots.uniforms, vertex_uniforms, deferred_scene);
     prepared.fragment_uniforms =
         prepare_sdl_gpu_uniforms(fragment_slots.uniforms, fragment_uniforms, deferred_scene);
-    prepared.vertex_textures = resolve_stage_textures(vertex_slots, family_label, vertex_textures);
-    prepared.fragment_textures =
-        resolve_stage_textures(fragment_slots, family_label, fragment_textures);
+    resolve_stage_textures(vertex_slots, family_label, prepared.vertex_textures, vertex_textures);
+    resolve_stage_textures(fragment_slots, family_label, prepared.fragment_textures,
+                           fragment_textures);
     resolve_stage_storage(fragment_slots, fragment_storage_label, prepared.fragment_storage,
                           fragment_storage);
     resolve_stage_storage(vertex_slots, vertex_storage_label, prepared.vertex_storage,

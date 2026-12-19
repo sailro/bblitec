@@ -225,7 +225,7 @@ struct GpuMeshResources {
     SDL_GPUBuffer* instance_colors = nullptr;
 #endif
     std::shared_ptr<ThinInstancePoolData> thin_pool;
-    GpuHandle instance_owner, instance_color_owner, thin_draw_args;
+    GpuHandle instance_owner, instance_color_owner, thin_draw_args, indirect_owner;
     SDL_GPUBuffer* indirect_args = nullptr;
     std::uint32_t instance_count() const {
         return thin_pool ? gpu_u32(gpu_size(thin_pool->count)) : 1u;
