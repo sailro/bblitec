@@ -1591,7 +1591,7 @@ const AccessorInfo& gltf_setup_accessor(
 }
 
 /**
- * Prevalidate a tightly-packed float32 accessor over `count` elements so
+ * Prevalidate a tightly-packed float32 accessor over count elements so
  * decode_planned_primitive() can read elements directly without per-component
  * bounds checks or type switches. Returns nullptr on any non-fast-path or
  * out-of-range case so the caller falls back to read_component() (which
