@@ -1,5 +1,7 @@
 #pragma once
+#include <bblite/mesh_cpu_streams.hpp>
 #include <bblite/runtime.hpp>
+#include <cstring>
 
 namespace bbl::pal {
 enum class MeshAttribute { Position, Normal, Uv, Uv2, Tangent, Color };
@@ -80,32 +82,35 @@ inline void write_mesh_attribute_bytes(MeshAttributeBuffer buffer, double destin
     auto& rendered = buffer.geometry->render_vertices_override;
     if (!rendered)
         rendered = buffer.geometry->vertices;
-    for (std::size_t index = 0; index < count; ++index) {
-        if (destination + index >= rendered->size())
-            break;
-        auto& vertex = (*rendered)[destination + index];
-        const auto offset = source + index * width;
+    const std::size_t writable =
+        destination < rendered->size() ? std::min(count, rendered->size() - destination) : 0u;
+    if (writable > 0) {
+        if (source > values.size() || writable * width > values.size() - source)
+            throw std::runtime_error("Mesh attribute upload exceeds represented buffer storage.");
+        const std::uint8_t* src = typed_array_raw_bytes(values) + source * sizeof(float);
+        ModelVertex* dst = rendered->data() + destination;
+        const auto copy_attr = [&](auto ModelVertex::* member, std::size_t elem_bytes) {
+            for (std::size_t index = 0; index < writable; ++index)
+                std::memcpy(&(dst[index].*member), src + index * elem_bytes, elem_bytes);
+        };
         switch (buffer.attribute) {
         case MeshAttribute::Position:
-            vertex.position = {values.load(offset), values.load(offset + 1),
-                               values.load(offset + 2)};
+            copy_attr(&ModelVertex::position, 3 * sizeof(float));
             break;
         case MeshAttribute::Normal:
-            vertex.normal = {values.load(offset), values.load(offset + 1), values.load(offset + 2)};
+            copy_attr(&ModelVertex::normal, 3 * sizeof(float));
             break;
         case MeshAttribute::Uv:
-            vertex.uv = {values.load(offset), values.load(offset + 1)};
+            copy_attr(&ModelVertex::uv, 2 * sizeof(float));
             break;
         case MeshAttribute::Uv2:
-            vertex.uv2 = {values.load(offset), values.load(offset + 1)};
+            copy_attr(&ModelVertex::uv2, 2 * sizeof(float));
             break;
         case MeshAttribute::Tangent:
-            vertex.tangent = {values.load(offset), values.load(offset + 1), values.load(offset + 2),
-                              values.load(offset + 3)};
+            copy_attr(&ModelVertex::tangent, 4 * sizeof(float));
             break;
         case MeshAttribute::Color:
-            vertex.color = {values.load(offset), values.load(offset + 1), values.load(offset + 2),
-                            values.load(offset + 3)};
+            copy_attr(&ModelVertex::color, 4 * sizeof(float));
             break;
         }
     }

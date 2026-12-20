@@ -1681,7 +1681,8 @@ public:
         }
 
 #if BBLITE_MESH_ATTRIBUTE_UPDATE || BBLITE_MESH_GEOMETRY_UPDATE
-        void upload_vertices(DawnMesh& gpu, const std::vector<GpuVertex>& vertices) {
+        void upload_vertices(DawnMesh& gpu, const ModelGeometry& geometry, const MeshRecord& mesh) {
+            const std::vector<GpuVertex> vertices = mesh_gpu_vertices(geometry, mesh);
             DawnGpuDevice{state.queue}.write_buffer(gpu.vertices, 0, vertices.data(),
                                                     vertices.size() * sizeof(GpuVertex));
 #if BBLITE_NODE_GEOMETRY_VARIANTS > 0

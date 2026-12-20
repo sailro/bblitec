@@ -467,7 +467,7 @@ refresh_overlay_render_plans(Engine& engine, const std::vector<std::shared_ptr<S
  * here; it reaches the draw through the mesh block.
  *
  * `Rows` supplies the GPU writes: `write_mesh_blocks(scene, item,
- * mesh, gpu)`, `upload_vertices(gpu, vertices)`, `upload_indices(gpu, indices)` and
+ * mesh, gpu)`, `upload_vertices(gpu, geometry, mesh)`, `upload_indices(gpu, indices)` and
  * `upload_morph_weights(gpu, geometry, mesh)`.
  */
 template <class Mesh, class Rows>
@@ -481,7 +481,7 @@ void sync_plan_mesh_rows(const Scene& scene, Engine& engine, const upstream::Ren
 #if BBLITE_MESH_ATTRIBUTE_UPDATE || BBLITE_MESH_GEOMETRY_UPDATE
         const ModelGeometry& geometry = engine.geometries[item.geometry];
         if (gpu.attribute_version != geometry.attribute_version) {
-            rows.upload_vertices(gpu, mesh_gpu_vertices(geometry, mesh));
+            rows.upload_vertices(gpu, geometry, mesh);
             gpu.attribute_version = geometry.attribute_version;
         }
 #endif

@@ -1959,9 +1959,25 @@ public:
 #endif
         }
 
-        void upload_vertices(GpuMesh& gpu, const std::vector<GpuVertex>& vertices) {
-            upload_geometry_stream(gpu.vertices, gpu.owns_vertex_buffer, SDL_GPU_BUFFERUSAGE_VERTEX,
-                                   vertices.data(), vertices.size() * sizeof(GpuVertex));
+        void upload_vertices(GpuMesh& gpu, const ModelGeometry& geometry, const MeshRecord& mesh) {
+            const std::size_t bytes = mesh_gpu_vertex_count(geometry) * sizeof(GpuVertex);
+            if (bytes == 0) {
+                upload_geometry_stream(gpu.vertices, gpu.owns_vertex_buffer,
+                                       SDL_GPU_BUFFERUSAGE_VERTEX, nullptr, 0);
+                return;
+            }
+            void* staging = nullptr;
+            if (!gpu.owns_vertex_buffer) {
+                gpu.vertices = state.kept_buffers.upload_uninitialized(
+                    uploads, SDL_GPU_BUFFERUSAGE_VERTEX, bytes, staging);
+                gpu.owns_vertex_buffer = true;
+            } else {
+                staging = uploads.update_uninitialized(gpu.vertices, bytes);
+            }
+            pack_mesh_gpu_vertices(geometry, mesh, staging);
+#if BBLITE_NODE_GEOMETRY_VARIANTS > 0
+            state.node_capture.update(gpu.vertices, staging, bytes);
+#endif
         }
 #endif
 

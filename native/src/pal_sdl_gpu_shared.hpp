@@ -1000,8 +1000,32 @@ public:
         return buffer.release();
     }
 
+    /**
+     * Create a buffer and reserve staging storage for the caller to fill directly.
+     * `out_staging` is invalidated by any subsequent staging call on this batch.
+     */
+    SDL_GPUBuffer* upload_uninitialized(SDL_GPUBufferUsageFlags usage, std::size_t size,
+                                        void*& out_staging) {
+        SDL_GPUBufferCreateInfo buffer_info{};
+        buffer_info.usage = usage;
+        buffer_info.size = gpu_u32(size);
+        OwnedSdlBuffer buffer{SDL_CreateGPUBuffer(device, &buffer_info), {device}};
+        if (!buffer)
+            gpu_error("SDL_CreateGPUBuffer");
+        out_staging = stage_uninitialized(buffer.get(), 0u, size, false);
+        return buffer.release();
+    }
+
     void update(SDL_GPUBuffer* buffer, const void* data, std::size_t size) {
         write_buffer(buffer, 0u, data, size, true);
+    }
+
+    /**
+     * Reserve whole-buffer cycled staging storage for the caller to fill directly.
+     * The returned pointer is invalidated by any subsequent staging call on this batch.
+     */
+    void* update_uninitialized(SDL_GPUBuffer* buffer, std::size_t size) {
+        return stage_uninitialized(buffer, 0u, size, true);
     }
 
     void update(SDL_GPUBuffer* buffer, std::size_t destination_offset, const void* data,
@@ -1157,10 +1181,21 @@ private:
                                 {static_cast<const std::uint8_t*>(data), size});
     }
 
-    void stage(SDL_GPUBuffer* buffer, std::size_t destination_offset, const void* data,
-               std::size_t size, bool cycle) {
+    /**
+     * Reserve staging storage for a buffer upload. The returned pointer is
+     * invalidated by any subsequent staging call on this batch.
+     */
+    void* stage_uninitialized(SDL_GPUBuffer* buffer, std::size_t destination_offset,
+                              std::size_t size, bool cycle) {
+        if (!buffer)
+            throw std::runtime_error("SDL buffer write has no resource.");
+        gpu_u32(destination_offset);
+        gpu_u32(size);
+        if (size > std::numeric_limits<Uint32>::max() - destination_offset)
+            throw std::runtime_error("SDL buffer write exceeds the native API size range.");
+        if (size == 0)
+            return nullptr;
         const std::size_t offset = reserve(size, 4);
-        std::memcpy(bytes_.get() + offset, data, size);
         uploads_.push_back(StagedUpload{
             .buffer = buffer,
             .offset = offset,
@@ -1168,6 +1203,13 @@ private:
             .size = size,
             .cycle = cycle,
         });
+        return bytes_.get() + offset;
+    }
+
+    void stage(SDL_GPUBuffer* buffer, std::size_t destination_offset, const void* data,
+               std::size_t size, bool cycle) {
+        if (void* dst = stage_uninitialized(buffer, destination_offset, size, cycle))
+            std::memcpy(dst, data, size);
     }
 
     /** Room for `size` staged bytes at an `alignment` offset, which it returns. */
@@ -1252,9 +1294,10 @@ public:
     // Room for one past the bound, so `release` never allocates.
     SdlKeptBuffers() { kept_.reserve(kept_limit + 1); }
 
-    /** A buffer holding `size` bytes of `data`: a kept one rewritten, or a new one. */
-    SDL_GPUBuffer* upload(GpuBufferUploadBatch& uploads, SDL_GPUBufferUsageFlags usage,
-                          const void* data, std::size_t size) {
+    /** A buffer with `size` bytes of uninitialized staging reserved for direct packing. */
+    SDL_GPUBuffer* upload_uninitialized(GpuBufferUploadBatch& uploads,
+                                        SDL_GPUBufferUsageFlags usage, std::size_t size,
+                                        void*& out_staging) {
         if (!closed_ && size > 0) {
             const bool sized_by_shader =
                 (usage & ~(SDL_GPU_BUFFERUSAGE_VERTEX | SDL_GPU_BUFFERUSAGE_INDEX)) != 0;
@@ -1272,15 +1315,27 @@ public:
             }
             if (best != kept_.end()) {
                 SDL_GPUBuffer* buffer = *best;
+                out_staging = uploads.update_uninitialized(buffer, size);
                 kept_.erase(best);
                 kept_bytes_ -= best_capacity;
-                uploads.update(buffer, data, size);
                 return buffer;
             }
         }
-        SDL_GPUBuffer* buffer = uploads.upload(usage, data, size);
+        SDL_GPUBuffer* buffer = uploads.upload_uninitialized(usage, size, out_staging);
         if (!closed_)
             shapes_.insert_or_assign(buffer, Shape{usage, size});
+        return buffer;
+    }
+
+    /** A buffer holding `size` bytes of `data`: a kept one rewritten, or a new one. */
+    SDL_GPUBuffer* upload(GpuBufferUploadBatch& uploads, SDL_GPUBufferUsageFlags usage,
+                          const void* data, std::size_t size) {
+        if (!data && size > 0)
+            throw std::runtime_error("SDL buffer write has no source bytes.");
+        void* staging = nullptr;
+        SDL_GPUBuffer* buffer = upload_uninitialized(uploads, usage, size, staging);
+        if (staging && size > 0)
+            std::memcpy(staging, data, size);
         return buffer;
     }
 

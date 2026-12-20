@@ -558,16 +558,46 @@ GpuMesh upload_sdl_gpu_scene_mesh(GpuState& state, Engine& engine, const upstrea
     const ModelGeometry& geometry = engine.geometries[item.geometry];
     const MeshRecord& mesh_record = handle_at(engine.meshes, item.mesh);
     const auto& upload_indices = mesh_gpu_indices(geometry);
+    const std::size_t vertex_count = mesh_gpu_vertex_count(geometry);
+    const std::size_t vertex_bytes = vertex_count * sizeof(GpuVertex);
     const bool shader_material = item.material_kind == upstream::RenderMaterialKind::shader;
-    const std::vector<GpuVertex> vertices = mesh_gpu_vertices(geometry, mesh_record);
     const auto upload_mesh_buffer = [&, buffer_uploads](SDL_GPUBufferUsageFlags usage,
                                                         const void* data, std::size_t size) {
         return upload_nonempty_sdl_buffer(state, buffer_uploads, usage, data, size);
     };
+    const auto upload_direct_vertices = [&](bool capture_node) -> SDL_GPUBuffer* {
+        if (buffer_uploads && vertex_bytes > 0) {
+            void* staging = nullptr;
+            SDL_GPUBuffer* buffer = state.kept_buffers.upload_uninitialized(
+                *buffer_uploads, SDL_GPU_BUFFERUSAGE_VERTEX, vertex_bytes, staging);
+            pack_mesh_gpu_vertices(geometry, mesh_record, staging);
+#if BBLITE_NODE_GEOMETRY_VARIANTS > 0
+            if (capture_node)
+                state.node_capture.upload(buffer, "node-vertices", staging, vertex_bytes);
+#else
+            static_cast<void>(capture_node);
+#endif
+            return buffer;
+        }
+        const std::vector<GpuVertex> packed = mesh_gpu_vertices(geometry, mesh_record);
+        SDL_GPUBuffer* buffer = upload_mesh_buffer(SDL_GPU_BUFFERUSAGE_VERTEX, packed.data(),
+                                                   packed.size() * sizeof(GpuVertex));
+#if BBLITE_NODE_GEOMETRY_VARIANTS > 0
+        if (capture_node)
+            state.node_capture.upload(buffer, "node-vertices", packed.data(),
+                                      packed.size() * sizeof(GpuVertex));
+#endif
+        return buffer;
+    };
     GpuMesh gpu_mesh{&state};
     if (shader_material) {
-        const bool share_geometry = geometry.attribute_version == 0 && geometry.index_version == 0;
+        // Large procedural/owned geometries rarely deduplicate and would otherwise pay a
+        // multi-megabyte content hash plus a non-owned buffer reallocation on first mutation.
+        const bool share_geometry =
+            geometry.attribute_version == 0 && geometry.index_version == 0 &&
+            !(geometry.owned_packed_geometry && vertex_count >= shared_geometry_bytes_kept_below);
         if (share_geometry) {
+            const std::vector<GpuVertex> vertices = mesh_gpu_vertices(geometry, mesh_record);
             const SharedGeometryIdentity identity =
                 shared_geometry_identity(vertices, upload_indices);
             gpu_mesh.shared_geometry = find_shared_shader_geometry(
@@ -597,20 +627,17 @@ GpuMesh upload_sdl_gpu_scene_mesh(GpuState& state, Engine& engine, const upstrea
             gpu_mesh.owns_vertex_buffer = false;
             gpu_mesh.owns_index_buffer = false;
         } else {
-            gpu_mesh.vertices = upload_mesh_buffer(SDL_GPU_BUFFERUSAGE_VERTEX, vertices.data(),
-                                                   vertices.size() * sizeof(GpuVertex));
+            gpu_mesh.vertices = upload_direct_vertices(false);
             gpu_mesh.indices = upload_mesh_buffer(SDL_GPU_BUFFERUSAGE_INDEX, upload_indices.data(),
                                                   upload_indices.size() * sizeof(std::uint32_t));
         }
     } else {
-        gpu_mesh.vertices = upload_mesh_buffer(SDL_GPU_BUFFERUSAGE_VERTEX, vertices.data(),
-                                               vertices.size() * sizeof(GpuVertex));
+        const bool capture_node = item.material_kind == upstream::RenderMaterialKind::node;
+        gpu_mesh.vertices = upload_direct_vertices(capture_node);
         gpu_mesh.indices = upload_mesh_buffer(SDL_GPU_BUFFERUSAGE_INDEX, upload_indices.data(),
                                               upload_indices.size() * sizeof(std::uint32_t));
 #if BBLITE_NODE_GEOMETRY_VARIANTS > 0
-        if (item.material_kind == upstream::RenderMaterialKind::node) {
-            state.node_capture.upload(gpu_mesh.vertices, "node-vertices", vertices.data(),
-                                      vertices.size() * sizeof(GpuVertex));
+        if (capture_node) {
             state.node_capture.upload(gpu_mesh.indices, "node-indices", upload_indices.data(),
                                       upload_indices.size() * sizeof(std::uint32_t));
         }

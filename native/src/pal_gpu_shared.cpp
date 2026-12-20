@@ -513,18 +513,15 @@ DeformationUniforms build_deformation_uniforms(const MeshRecord& mesh) {
 }
 #endif
 
-std::vector<GpuVertex> mesh_gpu_vertices(const ModelGeometry& geometry,
-                                         [[maybe_unused]] const MeshRecord& mesh) {
+void pack_mesh_gpu_vertices(const ModelGeometry& geometry,
+                            [[maybe_unused]] const MeshRecord& mesh, void* out) {
+    static_assert(std::is_trivially_copyable_v<GpuVertex>);
     const auto& vertices =
         geometry.render_vertices_override ? *geometry.render_vertices_override : geometry.vertices;
-    std::vector<GpuVertex> result;
-    result.reserve(vertices.size());
-    for (const ModelVertex& vertex : vertices) {
-#if BBLITE_GPU_DEFORMATION
-        const float weight_sum = vertex.weights.x + vertex.weights.y + vertex.weights.z +
-                                 vertex.weights.w + vertex.weights1.x + vertex.weights1.y +
-                                 vertex.weights1.z + vertex.weights1.w;
-#endif
+    if (vertices.empty())
+        return;
+    auto* dst = static_cast<std::uint8_t*>(out);
+    const auto write_one = [&](std::size_t index, const ModelVertex& vertex, float weight_x) {
         const GpuVertex packed{
             {vertex.position.x, vertex.position.y, vertex.position.z},
             {vertex.normal.x, vertex.normal.y, vertex.normal.z},
@@ -539,30 +536,48 @@ std::vector<GpuVertex> mesh_gpu_vertices(const ModelGeometry& geometry,
                 static_cast<std::uint32_t>(vertex.joints[2]),
                 static_cast<std::uint32_t>(vertex.joints[3]),
             },
-            {
-                // A deformed mesh with no skin weights reads the identity
-                // palette entry, so the influence sum is the identity.
-                mesh.gpu_deformation && weight_sum <= 0.0f ? 1.0f : vertex.weights.x,
-                vertex.weights.y,
-                vertex.weights.z,
-                vertex.weights.w,
-            },
+            {weight_x, vertex.weights.y, vertex.weights.z, vertex.weights.w},
             {
                 static_cast<std::uint32_t>(vertex.joints1[0]),
                 static_cast<std::uint32_t>(vertex.joints1[1]),
                 static_cast<std::uint32_t>(vertex.joints1[2]),
                 static_cast<std::uint32_t>(vertex.joints1[3]),
             },
-            {
-                vertex.weights1.x,
-                vertex.weights1.y,
-                vertex.weights1.z,
-                vertex.weights1.w,
-            },
+            {vertex.weights1.x, vertex.weights1.y, vertex.weights1.z, vertex.weights1.w},
 #endif
         };
-        result.push_back(packed);
+        static_cast<void>(weight_x);
+        std::memcpy(dst + index * sizeof(GpuVertex), &packed, sizeof(GpuVertex));
+    };
+#if BBLITE_GPU_DEFORMATION
+    if (mesh.gpu_deformation) {
+        for (std::size_t i = 0; i < vertices.size(); ++i) {
+            const ModelVertex& vertex = vertices[i];
+            const float weight_sum = vertex.weights.x + vertex.weights.y + vertex.weights.z +
+                                     vertex.weights.w + vertex.weights1.x + vertex.weights1.y +
+                                     vertex.weights1.z + vertex.weights1.w;
+            // A deformed mesh with no skin weights reads the identity palette
+            // entry, so the influence sum is the identity.
+            write_one(i, vertex, weight_sum <= 0.0f ? 1.0f : vertex.weights.x);
+        }
+        return;
     }
+#endif
+    for (std::size_t i = 0; i < vertices.size(); ++i) {
+        const ModelVertex& vertex = vertices[i];
+#if BBLITE_GPU_DEFORMATION
+        write_one(i, vertex, vertex.weights.x);
+#else
+        write_one(i, vertex, 0.0f);
+#endif
+    }
+}
+
+std::vector<GpuVertex> mesh_gpu_vertices(const ModelGeometry& geometry,
+                                         [[maybe_unused]] const MeshRecord& mesh) {
+    std::vector<GpuVertex> result(mesh_gpu_vertex_count(geometry));
+    if (!result.empty())
+        pack_mesh_gpu_vertices(geometry, mesh, result.data());
     return result;
 }
 
