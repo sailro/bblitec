@@ -86,6 +86,7 @@ import {
     renderTargetDepthFormat,
     renderTargetOptionsCpp,
     renderTargetSamplesRuntimeCpp,
+    renderTargetSurfaceScaleCpp,
 } from "../compiler/render-target-options.js";
 import { SceneManifestRecorder } from "../compiler/scene-manifest.js";
 import {
@@ -2543,7 +2544,11 @@ export function namedTargets(
  * named or the engine's own (`engine.format`), a depth format.
  */
 export interface RenderTargetRuntimeSpellings {
-    readonly extent?: (name: "width" | "height") => string;
+    readonly extent?: (name: "width" | "height") => string | undefined;
+    readonly runtimeSize?: (
+        resolveExtents: boolean,
+        alwaysScaledSurface: boolean,
+    ) => string;
     readonly samples?: () => string;
     readonly colorFormat?: () => string;
 }
@@ -2619,42 +2624,109 @@ export function renderTargetDescriptor(
         sized.layout.fields.every(
             (each) => each.name === "width" || each.name === "height",
         );
-    // The engine itself sizes a target to its surface: no extents of
-    // its own.
-    const isSurfaceMember = (member: ts.Type): boolean => {
-        if (
-            pinnedHandleKind(member) === "engine" ||
-            isPinnedType(member, ["SurfaceContext"])
-        )
-            return true;
+    const unionMembers = (type: ts.Type | undefined): readonly ts.Type[] => {
+        if (!type) return [];
+        const nonNull = state.checker.getNonNullableType(type);
+        return nonNull.isUnion() ? nonNull.types : [nonNull];
+    };
+    const isPlainSurfaceMember = (member: ts.Type): boolean =>
+        pinnedHandleKind(member) === "engine" ||
+        isPinnedType(member, ["SurfaceContext"]);
+    const isScaledSurfaceMember = (member: ts.Type): boolean => {
+        if (isPlainSurfaceMember(member)) return false;
         const surfaceProp = state.checker.getPropertyOfType(member, "surface");
         if (!surfaceProp) return false;
         const propType = state.checker.getNonNullableType(
             state.checker.getTypeOfSymbolAtLocation(surfaceProp, bag.node),
         );
-        return (
-            pinnedHandleKind(propType) === "engine" ||
-            isPinnedType(propType, ["SurfaceContext"])
-        );
+        return isPlainSurfaceMember(propType);
     };
+    const isSurfaceMember = (member: ts.Type): boolean =>
+        isPlainSurfaceMember(member) || isScaledSurfaceMember(member);
+    const sizeMembers = sized ? unionMembers(sized.type) : [];
     const surfaceSized =
         sized !== undefined &&
         ((sized.kind === "local" &&
             state.values.get(sized.local)?.kind === "engine") ||
             state.walk.runtimeValue(sized)?.kind === "engine" ||
             state.walk.runtimeValue(sized)?.kind === "surface" ||
-            (() => {
-                const nonNull = state.checker.getNonNullableType(sized.type);
-                const members = nonNull.isUnion() ? nonNull.types : [nonNull];
-                return members.length > 0 && members.every(isSurfaceMember);
-            })());
+            (sizeMembers.length > 0 && sizeMembers.every(isSurfaceMember)));
     let runTimeSized = false;
-    const sizeType =
-        sized && !surfaceSized
-            ? state.checker.getNonNullableType(sized.type)
+    let sizingCpp: string | undefined;
+    const literalScale =
+        sized?.kind === "object" && objectField(sized, "surface")
+            ? objectField(sized, "scale")
             : undefined;
+    const mayHaveSurface = sizeMembers.some(isSurfaceMember);
+    const mayHaveScaledSurface =
+        !literalScale && sizeMembers.some(isScaledSurfaceMember);
+    const alwaysScaledSurface =
+        literalScale !== undefined ||
+        (sizeMembers.length > 0 && sizeMembers.every(isScaledSurfaceMember));
+    const hasExtentOrSurfaceMember = sizeMembers.some(
+        (member) =>
+            state.checker.getPropertyOfType(member, "width") !== undefined ||
+            state.checker.getPropertyOfType(member, "height") !== undefined ||
+            state.checker.getPropertyOfType(member, "canvas") !== undefined ||
+            isSurfaceMember(member),
+    );
+    const dynamicSize =
+        !surfaceSized &&
+        !fixed &&
+        !literalScale &&
+        size !== undefined &&
+        hasExtentOrSurfaceMember;
+    // Direct unboxed extent reads are safe only when the static type excludes
+    // surface/EngineObject members (otherwise recordShape could read a missing
+    // property off a boxed EngineObject at runtime).
+    const directDynamicWidth =
+        dynamicSize && !mayHaveSurface
+            ? runTime?.extent?.("width")
+            : undefined;
+    const directDynamicHeight =
+        dynamicSize && !mayHaveSurface && directDynamicWidth !== undefined
+            ? runTime?.extent?.("height")
+            : undefined;
+    const useDirectDynamicExtents =
+        directDynamicWidth !== undefined && directDynamicHeight !== undefined;
+    const dynamicBoxedExtent =
+        dynamicSize &&
+        !useDirectDynamicExtents &&
+        runTime?.extent !== undefined &&
+        runTime?.runtimeSize !== undefined;
+    if (literalScale) {
+        const knownScale = generationValue(literalScale);
+        if (typeof knownScale === "number" && Number.isFinite(knownScale)) {
+            sizingCpp = renderTargetSurfaceScaleCpp(doubleLiteral(knownScale));
+        } else if (runTime?.runtimeSize) {
+            runTimeDynamic = true;
+            sizingCpp = runTime.runtimeSize(false, true);
+        } else {
+            refuse(
+                literalScale.node,
+                "A scaled render target's scale is a number generation knows here.",
+            );
+        }
+    } else if (dynamicBoxedExtent) {
+        runTimeSized = true;
+        sizingCpp = runTime.runtimeSize!(true, false);
+    } else if (mayHaveScaledSurface) {
+        if (runTime?.runtimeSize) {
+            runTimeDynamic = true;
+            sizingCpp = runTime.runtimeSize(false, alwaysScaledSurface);
+        } else {
+            refuse(
+                sized!.node,
+                "A scaled render target's scale requires a runtime descriptor.",
+            );
+        }
+    }
     const extent = (name: "width" | "height"): string => {
-        if (surfaceSized) return "0u";
+        if (surfaceSized || dynamicBoxedExtent) return "0u";
+        if (useDirectDynamicExtents) {
+            runTimeSized = true;
+            return name === "width" ? directDynamicWidth : directDynamicHeight;
+        }
         const lane = fixed && size ? objectField(size, name) : undefined;
         const value = lane && generationValue(lane);
         if (
@@ -2663,28 +2735,11 @@ export function renderTargetDescriptor(
             runTime?.extent &&
             holdsOnly(lane.type, ["number"])
         ) {
-            runTimeSized = true;
-            return runTime.extent(name);
-        }
-        if (
-            !lane &&
-            size &&
-            runTime?.extent &&
-            sizeType &&
-            (sizeType.isUnion() ? sizeType.types : [sizeType]).some(
-                (member) =>
-                    state.checker.getPropertyOfType(member, name) !==
-                        undefined ||
-                    state.checker.getPropertyOfType(member, "canvas") !==
-                        undefined ||
-                    state.checker.getPropertyOfType(member, "surface") !==
-                        undefined ||
-                    pinnedHandleKind(member) === "engine" ||
-                    isPinnedType(member, ["SurfaceContext"]),
-            )
-        ) {
-            runTimeSized = true;
-            return runTime.extent(name);
+            const direct = runTime.extent(name);
+            if (direct !== undefined) {
+                runTimeSized = true;
+                return direct;
+            }
         }
         if (
             typeof value !== "number" ||
@@ -2755,6 +2810,7 @@ export function renderTargetDescriptor(
                     depth.key,
                     depth.node,
                 ),
+            sizing: sizingCpp,
             mipmapped,
         }),
         signature: {

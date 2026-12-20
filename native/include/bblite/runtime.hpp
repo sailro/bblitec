@@ -10935,6 +10935,8 @@ inline VolumetricFogHandle enable_volumetric_fog(Engine& engine, Scene& scene,
                 linear_desc.scale_source = old_rt.scale_source;
                 linear_desc.width_ratio = old_rt.width_ratio;
                 linear_desc.height_ratio = old_rt.height_ratio;
+                linear_desc.scale_rounding = old_rt.scale_rounding;
+                linear_desc.resolve_surface_size = old_rt.resolve_surface_size;
             }
             const RenderTargetHandle linear_rt = create_render_target(engine, linear_desc);
             auto& linear_record = handle_at(engine.render_targets, linear_rt);

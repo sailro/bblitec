@@ -223,12 +223,17 @@ std::pair<std::uint32_t, std::uint32_t> surface_target_extent(const Engine& engi
                                                               std::uint32_t width,
                                                               std::uint32_t height) {
     const auto pane = surface_canvas_pane(engine, target.surface_canvas, width, height);
-    return {target.width > 0 ? target.width
-            : pane           ? static_cast<std::uint32_t>(pane->width)
-                             : width,
-            target.height > 0 ? target.height
-            : pane            ? static_cast<std::uint32_t>(pane->height)
-                              : height};
+    const std::uint32_t base_w = target.width > 0 ? target.width
+                                 : pane           ? static_cast<std::uint32_t>(pane->width)
+                                                  : width;
+    const std::uint32_t base_h = target.height > 0 ? target.height
+                                 : pane            ? static_cast<std::uint32_t>(pane->height)
+                                                   : height;
+    if (target.scale_source.value == invalid_handle && target.resolve_surface_size) {
+        const auto scaled = scaled_target_extents(target, base_w, base_h);
+        return {scaled.width, scaled.height};
+    }
+    return {base_w, base_h};
 }
 
 PixelViewport scene_surface_extent(const Engine& engine, const Scene& scene,

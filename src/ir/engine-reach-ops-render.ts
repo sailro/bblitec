@@ -112,7 +112,11 @@ import {
     registerNodeMaterial,
     selectedBlockEmitters,
 } from "../compiler/node-material.js";
-import { RENDER_TARGET_DEPTH_SAMPLING } from "../compiler/render-target-options.js";
+import {
+    RENDER_TARGET_DEPTH_SAMPLING,
+    renderTargetRuntimeSizeCpp,
+    renderTargetSurfaceScaleCpp,
+} from "../compiler/render-target-options.js";
 import { sceneMaterialCreationCpp } from "../compiler/runtime-construction.js";
 import {
     shaderExternalTextureSlot,
@@ -1444,22 +1448,17 @@ export function recordsNothingPerCall(operation: EngineOperation): boolean {
     );
 }
 
-/** Spells runtime `{ width, height }` render-target extents from either an inline literal or a boxed size object. */
-function renderTargetRuntimeExtent(
+/** Spells direct unboxed `{ width, height }` or `{ canvas: { width, height } }` render-target extents. */
+function renderTargetDirectExtent(
     size: SpelledField | undefined,
-    site: ts.Node,
-): (axis: "width" | "height") => string {
+): (axis: "width" | "height") => string | undefined {
     return (axis) => {
         const direct = size?.field?.(axis)?.number?.();
         if (direct !== undefined) return renderTargetDimensionCpp(direct);
-        const canvasField = size?.field?.("canvas");
-        const canvasDirect = canvasField?.field?.(axis)?.number?.();
+        const canvasDirect = size?.field?.("canvas")?.field?.(axis)?.number?.();
         if (canvasDirect !== undefined)
             return renderTargetDimensionCpp(canvasDirect);
-        const boxed = size?.boxed?.();
-        if (boxed !== undefined)
-            return `([](const bbl::ir::Value& s) -> std::uint32_t { if (bbl::ir::is_engine<bbl::Engine*>(s) || bbl::ir::is_engine<bbl::StoredEngine>(s) || bbl::ir::is_engine<bbl::Surface>(s)) return 0u; bbl::ir::PropertyCache c0; const auto sv = bbl::ir::get(s, "surface", c0); if (!sv.is<bbl::ir::Undefined>() && !sv.is<bbl::ir::Null>()) return 0u; bbl::ir::PropertyCache c1; const auto cv = bbl::ir::get(s, "canvas", c1); bbl::ir::PropertyCache c2; const auto raw = (!cv.is<bbl::ir::Undefined>() && !cv.is<bbl::ir::Null>()) ? bbl::ir::get(cv, ${stringLiteral(axis)}, c2) : bbl::ir::get(s, ${stringLiteral(axis)}, c2); const double n = bbl::ir::to_number(raw); return n > 0.0 ? static_cast<std::uint32_t>(n) : 1u; }(${boxed}))`;
-        return refuse(site, `A render target's ${axis} is a number here.`);
+        return undefined;
     };
 }
 
@@ -1473,9 +1472,26 @@ function renderTargetRuntimeSpellings(
     const samples = bag.field?.("samples");
     const format = bag.field?.("format");
     return {
-        ...(allowExtent
-            ? { extent: renderTargetRuntimeExtent(size, site) }
-            : {}),
+        ...(allowExtent ? { extent: renderTargetDirectExtent(size) } : {}),
+        runtimeSize: (resolveExtents, alwaysScaledSurface) => {
+            if (resolveExtents && !allowExtent)
+                return refuse(
+                    site,
+                    "A surface render target cannot carry runtime extents.",
+                );
+            if (alwaysScaledSurface && size?.field?.("surface") !== undefined) {
+                const directScale = size.field("scale")?.number?.();
+                if (directScale !== undefined)
+                    return renderTargetSurfaceScaleCpp(directScale);
+            }
+            const boxed = size?.boxed?.();
+            if (boxed !== undefined)
+                return renderTargetRuntimeSizeCpp(boxed, resolveExtents);
+            return refuse(
+                site,
+                "A runtime render target size must be representable as a value.",
+            );
+        },
         samples: () =>
             renderTargetSamplesRuntimeCpp(
                 samples?.boxed?.() ??
@@ -1500,6 +1516,7 @@ function renderTargetReachRuntime(
 ): RenderTargetRuntimeSpellings {
     return {
         ...(allowExtent ? { extent: () => "0u" } : {}),
+        runtimeSize: () => "/*runtimeSize*/",
         ...(realm
             ? {
                   samples: () => "1u",

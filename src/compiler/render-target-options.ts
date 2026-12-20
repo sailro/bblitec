@@ -66,6 +66,33 @@ export function renderTargetSamplesRuntimeCpp(boxedExpr: string): string {
     return `([](const bbl::ir::Value& v) -> std::uint32_t { if (v.is<bbl::ir::Undefined>()) return 1u; const double n = bbl::ir::to_number(v); if (n == 1.0) return 1u; if (n == 4.0) return 4u; throw std::runtime_error("A render attachment's sample count must be 1 or 4."); }(${boxedExpr}))`;
 }
 
+/** Sizing statements on `target` (`options` or `o`) for a `{ surface, scale }` descriptor. */
+export function renderTargetSurfaceScaleCpp(
+    scaleExpr: string,
+    target = "options",
+): string {
+    return `${target}.width_ratio = ${scaleExpr}; ${target}.height_ratio = ${target}.width_ratio; ${target}.resolve_surface_size = bbl::resolve_surface_render_target_size;`;
+}
+
+/**
+ * Capture-free runtime size resolver on `options`: evaluates `boxedExpr` once,
+ * handling plain surfaces, `{ surface, scale }`, `{ canvas }`, and `{ width, height }`.
+ */
+export function renderTargetRuntimeSizeCpp(
+    boxedExpr: string,
+    resolveExtents: boolean,
+): string {
+    const readAxis = (axis: "width" | "height", sourceExpr: string) =>
+        `{ bbl::ir::PropertyCache c_${axis}; const double n = bbl::ir::to_number(bbl::ir::get(${sourceExpr}, "${axis}", c_${axis})); o.${axis} = n > 0.0 ? static_cast<std::uint32_t>(n) : 1u; }`;
+    const engineArm = resolveExtents
+        ? `if (!bbl::ir::is_engine<bbl::Engine*>(s) && !bbl::ir::is_engine<bbl::StoredEngine>(s) && !bbl::ir::is_engine<bbl::Surface>(s)) { ${readAxis("width", "s")} ${readAxis("height", "s")} }`
+        : "";
+    const objectExtentArm = resolveExtents
+        ? ` bbl::ir::PropertyCache c_cv; const auto cv = bbl::ir::get(s, "canvas", c_cv); const bbl::ir::Value& ex = (!cv.is<bbl::ir::Undefined>() && !cv.is<bbl::ir::Null>()) ? cv : s; ${readAxis("width", "ex")} ${readAxis("height", "ex")}`
+        : "";
+    return `[](bbl::RenderTargetOptions& o, const bbl::ir::Value& s) { if (s.is<bbl::ir::EngineObject>()) { ${engineArm} return; } bbl::ir::PropertyCache c_sf; const auto sv = bbl::ir::get(s, "surface", c_sf); if (!sv.is<bbl::ir::Undefined>() && !sv.is<bbl::ir::Null>()) { bbl::ir::PropertyCache c_sc; const double sc = bbl::ir::to_number(bbl::ir::get(s, "scale", c_sc)); ${renderTargetSurfaceScaleCpp("sc", "o")} return; }${objectExtentArm} }(options, ${boxedExpr});`;
+}
+
 export const renderTargetDepthFormat: TableOption = {
     table: spelled(
         [
