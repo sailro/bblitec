@@ -67,6 +67,56 @@ inline bool render_target_samples_depth(const RenderTargetRecord& record) {
     return !record.has_color;
 }
 
+template <class Texture> struct DirectRenderTargetCopy {
+    Texture source;
+    Texture destination;
+    std::uint32_t width = 0;
+    std::uint32_t height = 0;
+};
+
+/**
+ * Mirrors pinned `CopyToTextureTask::tryBuildFastPath`: full-extent color
+ * copy between two distinct, single-sample, non-swapchain render targets
+ * with matching format and dimensions, avoiding a blit render pass.
+ */
+template <class GpuTargets, class IsSingleSample, class TextureOf, class Format>
+inline auto direct_copy_render_target_textures(const Engine& engine, GpuTargets& render_targets,
+                                               const CopyTaskOptions& copy,
+                                               bool force_full_viewport, TargetUser target_user,
+                                               IsSingleSample is_single_sample,
+                                               TextureOf texture_of, Format invalid_format)
+    -> std::optional<DirectRenderTargetCopy<decltype(texture_of(render_targets.front()))>> {
+    if (copy.resolve_target.value != invalid_handle ||
+        (copy.has_viewport && !force_full_viewport) ||
+        copy.source.source != RenderTextureSource::render_target || copy.source.depth_only) {
+        return std::nullopt;
+    }
+    const RenderTargetRecord& target_record =
+        resolve_render_target(engine, copy.target, target_user);
+    if (target_record.swapchain || render_target_samples_depth(target_record))
+        return std::nullopt;
+    const RenderTargetRecord& source_record =
+        resolve_render_target(engine, copy.source.target, target_user);
+    if (source_record.swapchain || render_target_samples_depth(source_record))
+        return std::nullopt;
+    if (!is_single_sample(source_record) || !is_single_sample(target_record))
+        return std::nullopt;
+    auto& source_gpu = resolve_gpu_target(engine, render_targets, copy.source.target, target_user);
+    auto& target_gpu = resolve_gpu_target(engine, render_targets, copy.target, target_user);
+    const auto src_tex = texture_of(source_gpu);
+    const auto dst_tex = texture_of(target_gpu);
+    if (!src_tex || !dst_tex || src_tex == dst_tex)
+        return std::nullopt;
+    if (source_gpu.color_format == invalid_format ||
+        source_gpu.color_format != target_gpu.color_format || source_gpu.width == 0 ||
+        source_gpu.height == 0 || source_gpu.width != target_gpu.width ||
+        source_gpu.height != target_gpu.height) {
+        return std::nullopt;
+    }
+    return DirectRenderTargetCopy<std::remove_cv_t<decltype(src_tex)>>{
+        src_tex, dst_tex, source_gpu.width, source_gpu.height};
+}
+
 /**
  * The sample count a render target's passes request: one for the swapchain,
  * otherwise the record's own, which each backend's multisample gate then

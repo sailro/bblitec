@@ -4376,6 +4376,16 @@ public:
 #endif
                         const bool force_full_viewport = frame_options.full_copy_viewport(copy);
                         PreparedSdlCopyPass prepared;
+                        const auto make_sdl_texture_copy = [](SDL_GPUTexture* src,
+                                                              SDL_GPUTexture* dst, std::uint32_t w,
+                                                              std::uint32_t h) {
+                            PreparedSdlCopyPass::TextureCopy texture_copy;
+                            texture_copy.source.texture = src;
+                            texture_copy.destination.texture = dst;
+                            texture_copy.width = w;
+                            texture_copy.height = h;
+                            return texture_copy;
+                        };
                         if (copy.resolve_target.value != invalid_handle &&
                             copy.target.value == invalid_handle) {
                             // The source's resolve path is always one pass.
@@ -4393,14 +4403,10 @@ public:
                                 // scene failed under BBLITE_MSAA=1.
                                 const GpuRenderTarget& resolve_source = pal::resolve_gpu_target(
                                     engine, state.render_targets, copy.source.target, target_user);
-                                PreparedSdlCopyPass::TextureCopy texture_copy;
-                                texture_copy.source.texture =
-                                    target_texture(copy.source.target, false);
-                                texture_copy.destination.texture =
-                                    target_texture(copy.resolve_target, false);
-                                texture_copy.width = resolve_source.width;
-                                texture_copy.height = resolve_source.height;
-                                prepared.texture_copy = texture_copy;
+                                prepared.texture_copy = make_sdl_texture_copy(
+                                    target_texture(copy.source.target, false),
+                                    target_texture(copy.resolve_target, false),
+                                    resolve_source.width, resolve_source.height);
                             } else {
                                 prepared.target.texture = target_texture(copy.source.target, false);
                                 prepared.target.load_op = SDL_GPU_LOADOP_LOAD;
@@ -4411,6 +4417,18 @@ public:
                                 prepared.target.resolve_texture =
                                     target_texture(copy.resolve_target, false);
                             }
+                        } else if (const auto direct_copy = pal::direct_copy_render_target_textures(
+                                       engine, state.render_targets, copy, force_full_viewport,
+                                       target_user,
+                                       [&](const RenderTargetRecord& record) {
+                                           return target_sample_count(state, record) ==
+                                                  SDL_GPU_SAMPLECOUNT_1;
+                                       },
+                                       [](const GpuRenderTarget& target) { return target.color; },
+                                       SDL_GPU_TEXTUREFORMAT_INVALID)) {
+                            prepared.texture_copy =
+                                make_sdl_texture_copy(direct_copy->source, direct_copy->destination,
+                                                      direct_copy->width, direct_copy->height);
                         } else {
                             const RenderTargetRecord& target_record =
                                 pal::resolve_render_target(engine, copy.target, target_user);
