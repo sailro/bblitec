@@ -209,7 +209,8 @@ int main() try {
         update();
         check(pal::record_ui_rml_frame(runtime, 640, 480).draws.size() == 1,
               "A written none paints no background");
-        // Equal gradients larger than the idle cache limit share pixels only while live.
+        // Equal gradients share live pixels, keep bounded idle gradients in LRU, and evict
+        // textures exceeding the 32 MiB idle cache limit.
         const auto peer = ui_create_element(engine, "div");
         ui_append_to_root(engine, peer);
         update();
@@ -228,6 +229,15 @@ int main() try {
         const auto pair = images();
         check(pair.size() == 2, "Two gradient draws required");
         check(pair.front() == pair.back(), "Live gradient textures differ");
+        // Axis-aligned linear gradients rasterize as 1D textures (1xH for vertical).
+        {
+            const auto& frame_1d = pal::record_ui_rml_frame(runtime, 640, 480);
+            const auto tex_1d = std::find_if(
+                frame_1d.textures.begin(), frame_1d.textures.end(),
+                [&](const auto& entry) { return entry.id == pair.front(); });
+            check(tex_1d != frame_1d.textures.end() && tex_1d->width == 1 && tex_1d->height == 200,
+                  "Vertical linear gradient must rasterize as 1xH");
+        }
         ui_set_background(engine, peer, "linear-gradient(blue,red)");
         const auto changed_pair = images();
         check(changed_pair.size() == 2 && changed_pair.front() == pair.front() &&
@@ -240,7 +250,19 @@ int main() try {
         check(images().empty(), "Released gradients still paint");
         ui_set_background(engine, owner, "linear-gradient(red,blue)");
         const auto restored = images();
-        check(restored.size() == 1 && restored.front() != pair.front(),
+        check(restored.size() == 1 && restored.front() == pair.front(),
+              "Bounded idle gradient texture should be reused from LRU cache");
+        // A 2D angled gradient larger than max_cached_gradient_bytes (32 MiB) is not retained idle.
+        ui_set_attribute(engine, owner, "style",
+                         "position:absolute;left:0px;top:0px;width:3000px;height:2800px;"
+                         "bbl-background-image:linear-gradient(45deg,red,blue);");
+        const auto oversized = images();
+        check(oversized.size() == 1, "Oversized 2D gradient draw required");
+        ui_set_style_property(engine, owner, "bbl-background-image", "none");
+        check(images().empty(), "Released oversized gradient still paints");
+        ui_set_background(engine, owner, "linear-gradient(45deg,red,blue)");
+        const auto oversized_restored = images();
+        check(oversized_restored.size() == 1 && oversized_restored.front() != oversized.front(),
               "Idle oversized texture retained");
         // The default image repeats from the padding edge out under a translucent border.
         ui_set_attribute(engine, owner, "style",

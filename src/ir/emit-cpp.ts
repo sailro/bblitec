@@ -13283,7 +13283,7 @@ class ProgramEmitter {
                     (!this.storage.speculativeMethodClosure(fn) ||
                         this.hasUnboxableNativeSignature(fn) ||
                         this.storage.settled(fn) !== undefined)
-                  ? 'throw bbl::ir::Unsupported("Non-dynamically-called closure invoked dynamically.");'
+                  ? `throw bbl::ir::Unsupported("Non-dynamically-called closure invoked dynamically. (${fnName})");`
                   : `return ${this.convert(
                       `${fnName}(${[
                           ...environment.map(

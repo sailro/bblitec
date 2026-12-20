@@ -39,8 +39,8 @@ int main() {
                     binding.texture = fake<SDL_GPUTexture*>();
                     ++textures;
                 } else {
+                    // Samplers in SdlSampledTextures are device-cached and borrowed.
                     binding.sampler = fake<SDL_GPUSampler*>();
-                    ++samplers;
                 }
             }
         } catch (const std::runtime_error&) {
@@ -52,9 +52,8 @@ int main() {
         auto material = std::make_unique<SdlSampledTextures>(fake<SDL_GPUDevice*>());
         material->bindings.push_back({fake<SDL_GPUTexture*>(), fake<SDL_GPUSampler*>()});
         ++textures;
-        ++samplers;
         cache.push_back(std::move(material));
-        assert(!material && textures == 1 && samplers == 1);
+        assert(!material && textures == 1 && samplers == 0);
         cache.front()->clear();
         cache.front()->clear();
     }
@@ -92,13 +91,11 @@ int main() {
         assert(flip_image != first);
         SdlSampledTextures a{fake<SDL_GPUDevice*>()}, b{fake<SDL_GPUDevice*>()};
         a.append_shared_texture(first).sampler = fake<SDL_GPUSampler*>();
-        ++samplers;
         // A generated/CSM slot can sit between shared image bindings.
         a.bindings.push_back({fake<SDL_GPUTexture*>(), nullptr});
         ++textures;
         a.append_shared_texture(first);
         b.append_shared_texture(second).sampler = fake<SDL_GPUSampler*>();
-        ++samplers;
         first.reset();
         second.reset();
         srgb.reset();
@@ -107,7 +104,7 @@ int main() {
         assert(textures == 2);
         a.clear();
         a.clear();
-        assert(textures == 1 && samplers == 1);
+        assert(textures == 1 && samplers == 0);
         b.clear();
         assert(textures == 0 && samplers == 0);
         images.prune();
@@ -173,8 +170,12 @@ int main() {
         ++buffers;
         auto second = std::move(first);
         assert(!first && second);
+        OwnedSdlSampler sampler{fake<SDL_GPUSampler*>(), {fake<SDL_GPUDevice*>()}};
+        ++samplers;
+        auto moved_sampler = std::move(sampler);
+        assert(!sampler && moved_sampler);
         throw std::runtime_error("second geometry upload failed");
     } catch (const std::runtime_error&) {
     }
-    assert(buffers == 0);
+    assert(buffers == 0 && samplers == 0);
 }

@@ -1017,7 +1017,8 @@ export function checkNativeUses(context: NativeUsesContext): NativeUsesResult {
                             // What a dynamic array takes is dynamic.
                             if (
                                 value.callee.receiver &&
-                                holds(value.callee.receiver).length > 0
+                                holds(value.callee.receiver).length > 0 &&
+                                holds(value.callee.receiver).every(array)
                             )
                                 value.arguments.forEach((argument, index) => {
                                     if (!argument.spread) {

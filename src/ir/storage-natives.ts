@@ -1017,17 +1017,42 @@ export function analyzeNativeAllocations(
                     case "assign":
                     case "update":
                         // Updating a field writes that key; it does not expose the receiver.
-                        if (value.kind === "assign") markTracked(value.value);
-                        if (value.target.kind === "property") {
+                        if (value.target.kind === "local" || value.target.kind === "static") {
+                            if (value.kind === "assign") markTracked(value.value);
+                        } else if (value.target.kind === "property") {
                             markTracked(value.target.object);
                             markOpenMethod(
                                 value.target.object,
                                 value.target.name,
                             );
+                            if (value.kind === "assign") {
+                                const targetHeld = holds(value.target.object);
+                                if (
+                                    !untracked(value.target.object) &&
+                                    targetHeld.length > 0 &&
+                                    targetHeld.every(
+                                        (a) => isLayout(a) && !reshaped.has(a),
+                                    )
+                                )
+                                    markTracked(value.value);
+                            }
                         } else if (value.target.kind === "element") {
                             markTracked(value.target.object);
                             markTracked(value.target.index);
                             markOpenLayout(value.target.object);
+                            if (value.kind === "assign") {
+                                const targetHeld = holds(value.target.object);
+                                if (
+                                    !untracked(value.target.object) &&
+                                    targetHeld.length > 0 &&
+                                    targetHeld.every(
+                                        (a) =>
+                                            isArraySite(a) ||
+                                            isDictionarySite(a),
+                                    )
+                                )
+                                    markTracked(value.value);
+                            }
                         } else if (value.target.kind === "private") {
                             markTracked(value.target.object);
                         }
@@ -1035,8 +1060,9 @@ export function analyzeNativeAllocations(
                     case "new":
                         if (value.arguments.some((arg) => arg.spread))
                             spreadConstructedClasses.add(value.class);
-                        for (const arg of value.arguments)
-                            if (!arg.spread) markTracked(arg.value);
+                        if (value.class.construct)
+                            for (const arg of value.arguments)
+                                if (!arg.spread) markTracked(arg.value);
                         break;
                     case "sequence":
                         for (const expr of value.expressions) markTracked(expr);
@@ -1046,7 +1072,10 @@ export function analyzeNativeAllocations(
                         if (
                             callee.kind === "function" &&
                             !value.optional &&
-                            value.arguments.every((a) => !a.spread)
+                            value.arguments.every((a) => !a.spread) &&
+                            (value.arguments.length <=
+                                callee.function.parameters.length ||
+                                callee.function.parameters.some((p) => p.rest))
                         ) {
                             markTracked(callee.receiver);
                             for (const arg of value.arguments)
@@ -1084,17 +1113,91 @@ export function analyzeNativeAllocations(
                         } else if (
                             callee.kind === "intrinsic" &&
                             trackedIntrinsicReceivers.has(callee.name) &&
+                            !value.optional &&
                             value.arguments.every((a) => !a.spread)
                         ) {
-                            markTracked(callee.receiver);
-                            value.arguments.forEach((arg, index) => {
+                            const recv = callee.receiver;
+                            const recvHeld = recv ? holds(recv) : [];
+                            const recvTracked =
+                                recv !== undefined &&
+                                !untracked(recv) &&
+                                recvHeld.length > 0;
+                            const name = callee.name;
+                            if (
+                                name === "Array.prototype.push" ||
+                                name === "Array.prototype.unshift"
+                            ) {
+                                if (recvTracked && recvHeld.every(isArraySite)) {
+                                    markTracked(recv);
+                                    for (const arg of value.arguments)
+                                        markTracked(arg.value);
+                                }
+                            } else if (
+                                name === "Map.prototype.set" ||
+                                name === "WeakMap.prototype.set"
+                            ) {
+                                if (recvTracked && recvHeld.every(isMapSite)) {
+                                    markTracked(recv);
+                                    if (value.arguments.length >= 2)
+                                        markTracked(value.arguments[1]!.value);
+                                }
+                            } else if (name === "Set.prototype.add") {
+                                if (recvTracked && recvHeld.every(isSetSite)) {
+                                    markTracked(recv);
+                                    if (value.arguments.length >= 1)
+                                        markTracked(value.arguments[0]!.value);
+                                }
+                            } else if (
+                                name === "Array.prototype.forEach" ||
+                                name === "Array.prototype.map" ||
+                                name === "Array.prototype.filter" ||
+                                name === "Array.prototype.some" ||
+                                name === "Array.prototype.every" ||
+                                name === "Array.prototype.find" ||
+                                name === "Array.prototype.findIndex" ||
+                                name === "Set.prototype.forEach"
+                            ) {
+                                const cbArg = value.arguments[0]?.value;
+                                const cbHeld = cbArg ? holds(cbArg) : [];
                                 if (
-                                    callee.name === "Map.prototype.set" &&
-                                    index === 0
+                                    value.arguments.length === 1 &&
+                                    recvTracked &&
+                                    recvHeld.every(
+                                        (a) =>
+                                            (name === "Set.prototype.forEach"
+                                                ? isSetSite(a)
+                                                : isArraySite(a) ||
+                                                  isEntriesArraySite(a)),
+                                    ) &&
+                                    cbArg !== undefined &&
+                                    !untracked(cbArg) &&
+                                    cbHeld.length > 0 &&
+                                    cbHeld.every(
+                                        (cb) =>
+                                            isFunction(cb) &&
+                                            !cb.parameters.some((p) => p.rest) &&
+                                            cb.parameters.length <= 2,
+                                    )
+                                ) {
+                                    markTracked(recv);
+                                }
+                            } else if (
+                                recvTracked &&
+                                recvHeld.every(
+                                    (a) =>
+                                        isArraySite(a) ||
+                                        isEntriesArraySite(a) ||
+                                        isMapSite(a) ||
+                                        isSetSite(a),
                                 )
-                                    return;
-                                markTracked(arg.value);
-                            });
+                            ) {
+                                // Lookup / read-only container intrinsics (`get`, `has`, `delete`,
+                                // `includes`, `indexOf`, `lastIndexOf`, `at`, `pop`, `shift`,
+                                // `slice`, `values`, `entries`, `keys`).
+                                markTracked(recv);
+                                for (const arg of value.arguments)
+                                    markTracked(arg.value);
+                            }
                         }
                         break;
                     }
@@ -1115,16 +1218,35 @@ export function analyzeNativeAllocations(
                         markTracked(statement.test);
                         markTracked(statement.update);
                         break;
-                    case "for-of":
-                        markTracked(statement.iterable);
+                    case "for-of": {
+                        const iterHeld = holds(statement.iterable);
+                        if (
+                            !statement.await &&
+                            !untracked(statement.iterable) &&
+                            iterHeld.length > 0 &&
+                            iterHeld.every(
+                                (a) =>
+                                    isArraySite(a) ||
+                                    isSetSite(a) ||
+                                    isMapSite(a) ||
+                                    isEntriesArraySite(a) ||
+                                    isEntriesSite(a),
+                            )
+                        )
+                            markTracked(statement.iterable);
                         break;
+                    }
                     case "switch":
                         markTracked(statement.discriminant);
                         for (const clause of statement.cases)
                             markTracked(clause.test);
                         break;
                     case "return":
-                        markTracked(statement.value);
+                        if (
+                            !fn.generator &&
+                            (!fn.async || nativeAsync.has(fn))
+                        )
+                            markTracked(statement.value);
                         break;
                 }
             },
@@ -1134,36 +1256,48 @@ export function analyzeNativeAllocations(
             if (value.kind === "closure" && !fieldClosureExprs.has(value))
                 nonFieldClosures.add(value.function);
         });
+    const fieldsByLayoutId = new Map<number, FlowNode[]>();
+    for (const [key, slot] of fields) {
+        const dot = key.indexOf(".");
+        if (dot <= 0) continue;
+        const id = Number(key.slice(0, dot));
+        let list = fieldsByLayoutId.get(id);
+        if (!list) fieldsByLayoutId.set(id, (list = []));
+        list.push(slot);
+    }
+    const propagateAllocations = (set: Set<Allocation>): void => {
+        // Set iteration visits newly added allocations, each exactly once.
+        for (const alloc of set) {
+            if (isLayout(alloc)) {
+                for (const slot of fieldsByLayoutId.get(alloc.id) ?? [])
+                    for (const held of slot.values) set.add(held);
+            } else if (
+                isArraySite(alloc) ||
+                isMapSite(alloc) ||
+                isDictionarySite(alloc) ||
+                isSetSite(alloc) ||
+                isPromiseSite(alloc)
+            ) {
+                for (const held of alloc.element.values) set.add(held);
+            } else if (isEntriesArraySite(alloc)) {
+                for (const held of alloc.pairNode.values) set.add(held);
+            } else if (isEntriesSite(alloc)) {
+                for (const held of alloc.value.values) set.add(held);
+            } else if (isFunction(alloc)) {
+                for (const held of returns.get(alloc)?.values ?? [])
+                    set.add(held);
+            }
+        }
+    };
     const leakedAllocations = new Set<Allocation>();
+    for (const layout of program.layouts)
+        if (reshaped.has(layout)) leakedAllocations.add(layout);
     for (const fn of program.functions)
         walkFunction(fn, (value) => {
             if (trackedExprs.has(value)) return;
             for (const held of holds(value)) leakedAllocations.add(held);
         });
-    // Set iteration visits newly added allocations, each exactly once.
-    for (const alloc of leakedAllocations) {
-        if (isLayout(alloc)) {
-            for (const name of fieldsOf(alloc))
-                for (const held of fields.get(`${alloc.id}.${name}`)?.values ??
-                    [])
-                    leakedAllocations.add(held);
-        } else if (
-            isArraySite(alloc) ||
-            isMapSite(alloc) ||
-            isDictionarySite(alloc) ||
-            isSetSite(alloc) ||
-            isPromiseSite(alloc)
-        ) {
-            for (const held of alloc.element.values)
-                leakedAllocations.add(held);
-        } else if (isEntriesArraySite(alloc)) {
-            for (const held of alloc.pairNode.values)
-                leakedAllocations.add(held);
-        } else if (isEntriesSite(alloc)) {
-            for (const held of alloc.value.values)
-                leakedAllocations.add(held);
-        }
-    }
+    propagateAllocations(leakedAllocations);
     const resolveClosedTarget = (
         layout: IrLayout,
         name: string,
@@ -1252,12 +1386,15 @@ export function analyzeNativeAllocations(
                             changed = true;
                         }
                     }
+                let leakedGrew = false;
                 for (const arg of call.arguments)
                     for (const held of holds(arg.value))
                         if (!leakedAllocations.has(held)) {
                             leakedAllocations.add(held);
+                            leakedGrew = true;
                             changed = true;
                         }
+                if (leakedGrew) propagateAllocations(leakedAllocations);
             }
         }
     }
@@ -1840,36 +1977,7 @@ export function analyzeNativeAllocations(
             if (nonInvokingTracked.has(value)) return;
             for (const held of holds(value)) mayBeInvoked.add(held);
         });
-    const fieldsByLayoutId = new Map<number, FlowNode[]>();
-    for (const [key, slot] of fields) {
-        const dot = key.indexOf(".");
-        if (dot <= 0) continue;
-        const id = Number(key.slice(0, dot));
-        let list = fieldsByLayoutId.get(id);
-        if (!list) fieldsByLayoutId.set(id, (list = []));
-        list.push(slot);
-    }
-    for (const alloc of mayBeInvoked) {
-        if (isLayout(alloc)) {
-            for (const slot of fieldsByLayoutId.get(alloc.id) ?? [])
-                for (const held of slot.values) mayBeInvoked.add(held);
-        } else if (
-            isArraySite(alloc) ||
-            isMapSite(alloc) ||
-            isDictionarySite(alloc) ||
-            isSetSite(alloc) ||
-            isPromiseSite(alloc)
-        ) {
-            for (const held of alloc.element.values) mayBeInvoked.add(held);
-        } else if (isEntriesArraySite(alloc)) {
-            for (const held of alloc.pairNode.values) mayBeInvoked.add(held);
-        } else if (isEntriesSite(alloc)) {
-            for (const held of alloc.value.values) mayBeInvoked.add(held);
-        } else if (isFunction(alloc)) {
-            for (const held of returns.get(alloc)?.values ?? [])
-                mayBeInvoked.add(held);
-        }
-    }
+    propagateAllocations(mayBeInvoked);
     const neverCalledDynamically = new Set<IrFunction>();
     for (const fn of program.functions) {
         if (
