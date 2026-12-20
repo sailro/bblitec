@@ -159,18 +159,21 @@ struct GpuSsrState {
 #endif
 
 #if BBLITE_HAS_SSR
+    struct SdlGenMipEntry {
+        std::vector<OwnedSdlTexture> scratch{};
+        std::uint32_t width = 0;
+        std::uint32_t height = 0;
+        SDL_GPUTextureFormat format = SDL_GPU_TEXTUREFORMAT_INVALID;
+    };
     std::optional<SdlSsrProgram> ssr_trace{};
     std::optional<SdlSsrProgram> ssr_resolve{};
     std::optional<SdlSsrProgram> ssr_filter{};
     std::optional<SdlSsrProgram> ssr_upsample{};
     std::optional<SdlSsrProgram> ssr_composite{};
-    std::optional<SdlSsrProgram> tent_single{};
+    std::unordered_map<int, SdlSsrProgram> tent_single_by_format{};
     std::optional<SdlSsrProgram> tent_pair{};
     std::vector<SdlSsrTaskEntry> tasks{};
-    std::vector<OwnedSdlTexture> gen_mip_scratch{};
-    std::uint32_t gen_mip_width = 0;
-    std::uint32_t gen_mip_height = 0;
-    SDL_GPUTextureFormat gen_mip_format = SDL_GPU_TEXTUREFORMAT_INVALID;
+    std::vector<SdlGenMipEntry> gen_mip_entries{};
 #endif
     std::unordered_map<int, std::array<OwnedSdlTexture, 2>> scratch_2x2{};
 
@@ -914,32 +917,39 @@ void record_generate_mipmaps_task(GpuState& state, Engine& engine, TaskHandle ha
     const auto timed = sdl_timed_pass(command, timing_sequence.pass());
     GpuSsrState& ssr = ensure_ssr_state(state);
     const SDL_GPUTextureFormat fmt = target.color_format;
-    if (!ssr.tent_single) {
-        ssr.tent_single =
-            build_ssr_program(ssr.device, "tent-mipmap.vert", "tent-mipmap.frag",
-                              std::span(&fmt, 1), "SDL_CreateGPUGraphicsPipeline tent mipmap");
+    auto tent_it = ssr.tent_single_by_format.find(static_cast<int>(fmt));
+    if (tent_it == ssr.tent_single_by_format.end()) {
+        tent_it = ssr.tent_single_by_format
+                      .emplace(static_cast<int>(fmt),
+                               build_ssr_program(ssr.device, "tent-mipmap.vert", "tent-mipmap.frag",
+                                                 std::span(&fmt, 1),
+                                                 "SDL_CreateGPUGraphicsPipeline tent mipmap"))
+                      .first;
     }
-    SDL_GPUGraphicsPipeline* const tent_single_pipeline = ssr.tent_single->pipeline.get();
-    if (ssr.gen_mip_width != target.width || ssr.gen_mip_height != target.height ||
-        ssr.gen_mip_format != fmt || ssr.gen_mip_scratch.size() != mips - 1u) {
-        ssr.gen_mip_scratch.clear();
-        ssr.gen_mip_scratch.reserve(mips - 1u);
+    SDL_GPUGraphicsPipeline* const tent_single_pipeline = tent_it->second.pipeline.get();
+    if (ssr.gen_mip_entries.size() <= handle.value)
+        ssr.gen_mip_entries.resize(handle.value + 1u);
+    auto& gm = ssr.gen_mip_entries[handle.value];
+    if (gm.width != target.width || gm.height != target.height || gm.format != fmt ||
+        gm.scratch.size() != mips - 1u) {
+        gm.scratch.clear();
+        gm.scratch.reserve(mips - 1u);
         for (std::uint32_t mip = 1; mip < mips; ++mip) {
             const std::uint32_t mw = (std::max)(1u, target.width >> mip);
             const std::uint32_t mh = (std::max)(1u, target.height >> mip);
-            ssr.gen_mip_scratch.push_back(make_2d_texture(
+            gm.scratch.push_back(make_2d_texture(
                 ssr.device, fmt, SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER,
                 mw, mh, 1u, "SDL_CreateGPUTexture gen mipmap scratch"));
         }
-        ssr.gen_mip_width = target.width;
-        ssr.gen_mip_height = target.height;
-        ssr.gen_mip_format = fmt;
+        gm.width = target.width;
+        gm.height = target.height;
+        gm.format = fmt;
     }
     for (std::uint32_t mip = 1; mip < mips; ++mip) {
         const bool via_2x2 = avoid_1x1_mip(target.width, target.height, mip);
         SDL_GPUTexture* scratch_out = via_2x2 ? ssr.ensure_2x2_scratch(fmt, 0) : nullptr;
         SDL_GPUColorTargetInfo color{};
-        color.texture = via_2x2 ? scratch_out : ssr.gen_mip_scratch[mip - 1u].get();
+        color.texture = via_2x2 ? scratch_out : gm.scratch[mip - 1u].get();
         color.mip_level = 0;
         color.load_op = via_2x2 ? SDL_GPU_LOADOP_CLEAR : SDL_GPU_LOADOP_DONT_CARE;
         color.clear_color = SDL_FColor{0.0f, 0.0f, 0.0f, 0.0f};
@@ -952,8 +962,7 @@ void record_generate_mipmaps_task(GpuState& state, Engine& engine, TaskHandle ha
             SDL_SetGPUViewport(pass, &viewport);
         }
         SDL_BindGPUGraphicsPipeline(pass, tent_single_pipeline);
-        SDL_GPUTexture* const src_tex =
-            mip == 1u ? target.color : ssr.gen_mip_scratch[mip - 2u].get();
+        SDL_GPUTexture* const src_tex = mip == 1u ? target.color : gm.scratch[mip - 2u].get();
         SDL_GPUSampler* const src_sampler =
             mip == 1u ? ssr.bilinear_mip0_sampler.get() : ssr.bilinear_sampler.get();
         const SDL_GPUTextureSamplerBinding binding{src_tex, src_sampler};
@@ -970,7 +979,7 @@ void record_generate_mipmaps_task(GpuState& state, Engine& engine, TaskHandle ha
             const std::uint32_t mh = (std::max)(1u, target.height >> mip);
             const bool via_2x2 = avoid_1x1_mip(target.width, target.height, mip);
             SDL_GPUTexture* const src_tex =
-                via_2x2 ? ssr.ensure_2x2_scratch(fmt, 0) : ssr.gen_mip_scratch[mip - 1u].get();
+                via_2x2 ? ssr.ensure_2x2_scratch(fmt, 0) : gm.scratch[mip - 1u].get();
             const SDL_GPUTextureLocation src_loc{src_tex, 0, 0, 0, 0, 0};
             const SDL_GPUTextureLocation dst_loc{target.color, mip, 0, 0, 0, 0};
             SDL_CopyGPUTextureToTexture(copy, &src_loc, &dst_loc, mw, mh, 1, false);

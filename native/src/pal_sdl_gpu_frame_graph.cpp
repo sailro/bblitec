@@ -406,7 +406,7 @@ public:
                 [[maybe_unused]] GpuTaskTimingSequence& timing_sequence) {
 #if BBLITE_HAS_EFFECT_TASK
                 EffectPass& pass = state.effects.at(handle.value);
-                if (!pass.pipeline) {
+                if (!pass.pipeline_handle()) {
                     pass = create_effect_pass(
                         state.gpu.device, engine, task.effect.effect, output.format,
                         gpu_sample_count_value(target_samples(state, record)));

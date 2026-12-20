@@ -967,6 +967,10 @@ struct GpuState : SdlGpuDevice {
     // lazily against the target's own format and sample count -- the pin
     // keys its own pipeline cache by exactly that pair.
     std::vector<EffectPass> effect_tasks;
+    // Compiled effect pipelines keyed by `(variant, format, samples)`. Outlives
+    // frame-graph resizes so `release_frame_graph_textures` only drops bindings
+    // and setup can pre-warm effect PSOs in parallel.
+    std::vector<std::shared_ptr<const EffectPipelineEntry>> effect_pipeline_cache;
 #endif
     // The id and cluster diagnostics, by `DiagnosticPipeline`.
     std::array<SDL_GPUGraphicsPipeline*, diagnostic_pipeline_count> id_pipelines{};
@@ -1589,6 +1593,9 @@ void encode_grab_pass(SDL_GPUCommandBuffer* command, SDL_GPUGraphicsPipeline* pi
 #endif
 
 #if BBLITE_DEPTH_RESOLVE_TASK
+/** Build `createDepthResolveTask`'s depth-only fullscreen pipeline for `depth_format`. */
+OwnedSdlPipeline build_depth_resolve_pipeline(SDL_GPUDevice* device,
+                                              SDL_GPUTextureFormat depth_format);
 /**
  * `createDepthResolveTask`'s execute: a depth-only pass over the target,
  * the pinned module writing sample 0 of the source's multisampled depth.
@@ -2787,6 +2794,9 @@ void record_screen_space_task(GpuState& state, Engine& engine, TaskHandle handle
 #endif
 
 #if BBLITE_HAS_SSAO
+/** Enqueue parallel compilation of every SSAO program not yet built. */
+void prepare_ssao_pipeline_jobs(GpuState& state, std::vector<std::function<void()>>& jobs);
+
 /**
  * One `createSsaoTask` frame: the generated decision, encoded from the plan.
  * `velocity` is the temporal velocity input with its built extent, or null.

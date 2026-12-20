@@ -45,9 +45,24 @@
 
 namespace bbl::pal {
 
+/**
+ * Compiled pipeline and sidecar reflection for one `(variant, format, samples)` key.
+ * Pure PSO state with no texture bindings or command submissions, so it can be built
+ * in parallel during setup and cached across frame-graph resizes.
+ */
+struct EffectPipelineEntry {
+    std::uint32_t variant = 0;
+    SDL_GPUTextureFormat format = SDL_GPU_TEXTUREFORMAT_INVALID;
+    std::uint32_t samples = 1;
+    OwnedSdlPipeline pipeline;
+    PinnedStageSlots fragment_slots;
+    bool has_uniform_block = false;
+    std::uint32_t uniform_bytes = 0;
+};
+
 /** One `EffectWrapper` as GPU state, for one target signature. */
 struct EffectResources {
-    OwnedSdlPipeline pipeline;
+    std::shared_ptr<const EffectPipelineEntry> compiled;
     /** Sampled images in compiled binding order; images borrow from texture_images. */
     std::vector<SDL_GPUTextureSamplerBinding> textures;
     EffectTextureImages<OwnedSdlTexture> texture_images;
@@ -69,7 +84,25 @@ struct EffectResources {
     /** The declared block's byte size from the variant table, so a push
      *  that would underfill it refuses instead (the Dawn twin's check). */
     std::uint32_t uniform_bytes = 0;
+
+    [[nodiscard]] SDL_GPUGraphicsPipeline* pipeline_handle() const noexcept {
+        return compiled ? compiled->pipeline.get() : nullptr;
+    }
 };
+
+/** Look up a cached effect pipeline by `(variant, format, samples)`. */
+inline std::shared_ptr<const EffectPipelineEntry>
+find_cached_effect_pipeline(const std::vector<std::shared_ptr<const EffectPipelineEntry>>& cache,
+                            std::uint32_t variant, SDL_GPUTextureFormat format,
+                            std::uint32_t samples) {
+    for (const auto& entry : cache) {
+        if (entry && entry->variant == variant && entry->format == format &&
+            entry->samples == samples) {
+            return entry;
+        }
+    }
+    return {};
+}
 
 inline void release_effect_resources(SDL_GPUDevice*, EffectResources&) noexcept;
 using EffectPass = OwnedGpuRecord<EffectResources, std::remove_pointer_t<SDL_GPUDevice*>,
@@ -106,12 +139,18 @@ inline OwnedSdlTexture upload_effect_image(SDL_GPUDevice* device, const EffectTe
  * sample count belong to the pipeline rather than to the wrapper; a caller
  * that draws one effect into two targets builds two passes.
  */
-inline EffectPass create_effect_pass(SDL_GPUDevice* device, const Engine& engine,
-                                     EffectWrapperHandle handle, SDL_GPUTextureFormat format,
-                                     std::uint32_t samples) {
-    const EffectWrapperRecord& wrapper = handle_at(engine.effect_wrappers, handle);
-    const upstream::EffectVariantEntry& entry = upstream::effect_variants.at(wrapper.variant);
-    EffectPass pass{device};
+/**
+ * Compile only the pipeline and reflection for `(variant, format, samples)`.
+ * Thread-safe against `device` (no command-buffer submission or texture upload).
+ */
+inline std::shared_ptr<const EffectPipelineEntry>
+create_effect_pipeline_entry(SDL_GPUDevice* device, std::uint32_t variant,
+                             SDL_GPUTextureFormat format, std::uint32_t samples) {
+    const upstream::EffectVariantEntry& entry = upstream::effect_variants.at(variant);
+    auto compiled = std::make_shared<EffectPipelineEntry>();
+    compiled->variant = variant;
+    compiled->format = format;
+    compiled->samples = samples;
     // What the compiled stage kept, from the sidecar the shader step wrote
     // beside it -- the same authority the composed material families bind
     // through. Counting the descriptor's own rows instead would over-count a
@@ -119,14 +158,14 @@ inline EffectPass create_effect_pass(SDL_GPUDevice* device, const Engine& engine
     // samplers and uniform buffers by dense slot.
     PinnedStage fragment =
         load_pinned_stage(device, std::string(entry.fragment_stem), SDL_GPU_SHADERSTAGE_FRAGMENT);
-    pass.has_uniform_block = !fragment.slots.uniforms.empty();
+    compiled->has_uniform_block = !fragment.slots.uniforms.empty();
     // The declared block's size, from the same variant table the Dawn
     // side sizes its buffer with.
     for (std::size_t index = 0; index < entry.binding_count; ++index) {
         const upstream::EffectVariantBinding& binding =
             upstream::effect_variant_bindings.at(entry.first_binding + index);
         if (binding.kind == upstream::EffectBindingKind::uniform) {
-            pass.uniform_bytes = binding.uniform_bytes;
+            compiled->uniform_bytes = binding.uniform_bytes;
         }
     }
 
@@ -153,22 +192,37 @@ inline EffectPass create_effect_pass(SDL_GPUDevice* device, const Engine& engine
     info.target_info.num_color_targets = 1;
     info.target_info.color_target_descriptions = &color;
     info.target_info.has_depth_stencil_target = false;
-    pass.pipeline =
+    compiled->pipeline =
         OwnedSdlPipeline{create_sdl_gpu_graphics_pipeline(device, vertex.shader, &info), {device}};
     vertex.shader.reset();
     fragment.shader.reset();
-    if (!pass.pipeline)
+    if (!compiled->pipeline)
         gpu_error("SDL_CreateGPUGraphicsPipeline effect");
+    compiled->fragment_slots = std::move(fragment.slots);
+    return compiled;
+}
+
+/** Build an `EffectPass` from an already-compiled pipeline entry and bind its textures. */
+inline EffectPass
+create_effect_pass_from_pipeline(SDL_GPUDevice* device, const Engine& engine,
+                                 EffectWrapperHandle handle,
+                                 std::shared_ptr<const EffectPipelineEntry> compiled) {
+    const EffectWrapperRecord& wrapper = handle_at(engine.effect_wrappers, handle);
+    EffectPass pass{device};
+    pass.has_uniform_block = compiled->has_uniform_block;
+    pass.uniform_bytes = compiled->uniform_bytes;
+    const PinnedStageSlots& fragment_slots = compiled->fragment_slots;
+    pass.compiled = std::move(compiled);
 
     // The textures the caller set, in the order the sidecar kept them: the
     // sidecar names each binding's number, and a texture the body never
     // samples does not survive to the compiled stage. The lookup and its
     // not-set refusal are the shared `effect_texture_slot`.
-    for (const std::string& name : fragment.slots.textures) {
+    for (const std::string& name : fragment_slots.textures) {
         const auto declared =
-            std::find_if(fragment.slots.bindings.begin(), fragment.slots.bindings.end(),
+            std::find_if(fragment_slots.bindings.begin(), fragment_slots.bindings.end(),
                          [&](const PinnedStageBinding& binding) { return binding.name == name; });
-        if (declared == fragment.slots.bindings.end())
+        if (declared == fragment_slots.bindings.end())
             throw std::runtime_error("Effect texture '" + name + "' has no declared binding.");
         const EffectTextureSlot& slot = effect_texture_slot(wrapper, declared->binding);
         const auto image = pass.texture_images.add(
@@ -183,6 +237,15 @@ inline EffectPass create_effect_pass(SDL_GPUDevice* device, const Engine& engine
     return pass;
 }
 
+inline EffectPass create_effect_pass(SDL_GPUDevice* device, const Engine& engine,
+                                     EffectWrapperHandle handle, SDL_GPUTextureFormat format,
+                                     std::uint32_t samples) {
+    const EffectWrapperRecord& wrapper = handle_at(engine.effect_wrappers, handle);
+    return create_effect_pass_from_pipeline(
+        device, engine, handle,
+        create_effect_pipeline_entry(device, wrapper.variant, format, samples));
+}
+
 inline void release_effect_resources([[maybe_unused]] SDL_GPUDevice* device,
                                      EffectResources& pass) noexcept {
     pass.texture_images.release_bindings([&](std::size_t position) {
@@ -190,7 +253,7 @@ inline void release_effect_resources([[maybe_unused]] SDL_GPUDevice* device,
             pass.textures[position].texture = nullptr;
     });
     release_sprite_fragment_textures(device, pass.textures);
-    pass.pipeline.reset();
+    pass.compiled.reset();
     pass = EffectResources{};
 }
 
@@ -241,7 +304,7 @@ inline void record_effect_pass(SDL_GPUCommandBuffer* command, SDL_GPURenderPass*
                                EffectWrapperHandle handle,
                                const EffectRenderTextureSource& render_texture = {},
                                const EffectCsmTextureSource& csm_texture = {}) {
-    SDL_BindGPUGraphicsPipeline(render_pass, pass.pipeline.get());
+    SDL_BindGPUGraphicsPipeline(render_pass, pass.pipeline_handle());
     const EffectWrapperRecord& wrapper = handle_at(engine.effect_wrappers, handle);
     if (pass.has_uniform_block && !wrapper.uniform_values.empty()) {
         // The symmetric size validation (shared GPU helpers): a short

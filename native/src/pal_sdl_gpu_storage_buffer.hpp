@@ -85,11 +85,17 @@ create_sdl_gpu_storage_buffer(SDL_GPUDevice* device, const StorageBufferDescript
     allocation->buffer = SDL_CreateGPUBuffer(device, &descriptor);
     if (!allocation->buffer)
         gpu_error("SDL_CreateGPUBuffer storage");
-    GpuBufferUploadBatch uploads(device);
-    uploads.update(allocation->buffer, 0, bytes.data(), bytes.size());
     if (!options.label.empty())
         SDL_SetGPUBufferName(device, allocation->buffer, options.label.c_str());
-    uploads.submit();
+    if (!bytes.empty()) {
+        if (auto* staged = SdlStagedWrites::batch_for(device)) {
+            staged->update(allocation->buffer, 0, bytes.data(), bytes.size());
+        } else {
+            GpuBufferUploadBatch uploads(device);
+            uploads.update(allocation->buffer, 0, bytes.data(), bytes.size());
+            uploads.submit();
+        }
+    }
     return allocation;
 }
 

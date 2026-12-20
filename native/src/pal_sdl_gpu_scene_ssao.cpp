@@ -178,32 +178,51 @@ SDL_GPUSampler* ssao_sampler(GpuSsaoState& ssao, std::uint32_t index) {
     return ssao_sampler(ssao, info.min_linear, info.mag_linear);
 }
 
+SdlSsaoProgram build_ssao_program(SDL_GPUDevice* device, std::uint32_t index) {
+    const upstream::SsaoProgramInfo& info = upstream::ssao_program_infos[index];
+    SdlSsaoProgram program;
+    if (info.compute) {
+        program.compute = load_sdl_gpu_compute_pipeline(device, std::string(info.stem),
+                                                        std::string(info.entry));
+    } else {
+        program.vertex_slots = read_pinned_stage_slots(std::string(info.vertex_stem));
+        program.fragment_slots = read_pinned_stage_slots(std::string(info.stem));
+        auto vertex = load_shader(device, std::string(info.vertex_stem), SDL_GPU_SHADERSTAGE_VERTEX,
+                                  program.vertex_slots);
+        auto fragment = load_shader(device, std::string(info.stem), SDL_GPU_SHADERSTAGE_FRAGMENT,
+                                    program.fragment_slots);
+        std::vector<SDL_GPUTextureFormat> formats;
+        for (const std::string_view format : info.targets)
+            formats.push_back(sdl_named_texture_format(format));
+        program.render = create_sdl_fullscreen_pipeline(device, vertex, fragment, formats,
+                                                        "SDL_CreateGPUGraphicsPipeline SSAO");
+    }
+    return program;
+}
+
 const SdlSsaoProgram& ssao_program(GpuSsaoState& ssao, std::uint32_t index) {
     if (ssao.programs.size() <= index)
         ssao.programs.resize(index + 1u);
     std::optional<SdlSsaoProgram>& slot = ssao.programs[index];
     if (slot)
         return *slot;
-    const upstream::SsaoProgramInfo& info = upstream::ssao_program_infos[index];
-    SdlSsaoProgram program;
-    if (info.compute) {
-        program.compute = load_sdl_gpu_compute_pipeline(ssao.device, std::string(info.stem),
-                                                        std::string(info.entry));
-    } else {
-        program.vertex_slots = read_pinned_stage_slots(std::string(info.vertex_stem));
-        program.fragment_slots = read_pinned_stage_slots(std::string(info.stem));
-        auto vertex = load_shader(ssao.device, std::string(info.vertex_stem),
-                                  SDL_GPU_SHADERSTAGE_VERTEX, program.vertex_slots);
-        auto fragment = load_shader(ssao.device, std::string(info.stem),
-                                    SDL_GPU_SHADERSTAGE_FRAGMENT, program.fragment_slots);
-        std::vector<SDL_GPUTextureFormat> formats;
-        for (const std::string_view format : info.targets)
-            formats.push_back(sdl_named_texture_format(format));
-        program.render = create_sdl_fullscreen_pipeline(ssao.device, vertex, fragment, formats,
-                                                        "SDL_CreateGPUGraphicsPipeline SSAO");
-    }
-    slot = std::move(program);
+    slot = build_ssao_program(ssao.device, index);
     return *slot;
+}
+
+void prepare_ssao_pipeline_jobs(GpuState& state, std::vector<std::function<void()>>& jobs) {
+    GpuSsaoState& ssao = ssao_state(state);
+    const std::size_t count = upstream::ssao_program_infos.size();
+    if (ssao.programs.size() < count)
+        ssao.programs.resize(count);
+    for (std::size_t index = 0; index < count; ++index) {
+        if (ssao.programs[index])
+            continue;
+        jobs.emplace_back([&ssao, index] {
+            ssao.programs[index] =
+                build_ssao_program(ssao.device, static_cast<std::uint32_t>(index));
+        });
+    }
 }
 
 /** The layout entry of a program's binding. */

@@ -257,9 +257,8 @@ void release_frame_graph_textures(GpuState& state, const Engine* preserve) {
         }
     }
     state.post_process_tasks.clear();
-    // The programs outlive no build: a rebuilt graph may target different
-    // formats, and every pass that borrowed one is being reset above.
-    state.post_process_programs.clear();
+    // `state.post_process_programs` keys `(module_index, format, samples, alpha_mode)`,
+    // so compiled pipelines survive frame-graph resizes and are cleared on device release.
     if (state.post_process_present) {
         SDL_ReleaseGPUTexture(state.device, state.post_process_present);
         state.post_process_present = nullptr;
@@ -738,6 +737,20 @@ void encode_grab_pass(SDL_GPUCommandBuffer* command, SDL_GPUGraphicsPipeline* pi
 #endif
 
 #if BBLITE_DEPTH_RESOLVE_TASK
+OwnedSdlPipeline build_depth_resolve_pipeline(SDL_GPUDevice* device,
+                                              SDL_GPUTextureFormat depth_format) {
+    const PinnedStage vertex =
+        load_pinned_stage(device, "depth-resolve.vert", SDL_GPU_SHADERSTAGE_VERTEX);
+    const PinnedStage fragment =
+        load_pinned_stage(device, "depth-resolve.frag", SDL_GPU_SHADERSTAGE_FRAGMENT);
+    // The pin's pipeline: no colour target, the target's depth written
+    // under `always`.
+    return OwnedSdlPipeline{
+        create_fullscreen_pipeline(device, vertex, fragment, depth_format,
+                                   "SDL_CreateGPUGraphicsPipeline depth resolve", true),
+        {device}};
+}
+
 void encode_depth_resolve(GpuState& state, const Engine& engine, SDL_GPUCommandBuffer* command,
                           const FrameTaskRecord& task) {
     const TargetUser user = task_target_user(task);
@@ -753,17 +766,8 @@ void encode_depth_resolve(GpuState& state, const Engine& engine, SDL_GPUCommandB
         std::find_if(state.depth_resolve_pipelines.begin(), state.depth_resolve_pipelines.end(),
                      [&](const auto& entry) { return entry.first == target.depth_format; });
     if (cached == state.depth_resolve_pipelines.end()) {
-        const PinnedStage vertex =
-            load_pinned_stage(state.device, "depth-resolve.vert", SDL_GPU_SHADERSTAGE_VERTEX);
-        const PinnedStage fragment =
-            load_pinned_stage(state.device, "depth-resolve.frag", SDL_GPU_SHADERSTAGE_FRAGMENT);
-        // The pin's pipeline: no colour target, the target's depth written
-        // under `always`.
-        OwnedSdlPipeline pipeline{
-            create_fullscreen_pipeline(state.device, vertex, fragment, target.depth_format,
-                                       "SDL_CreateGPUGraphicsPipeline depth resolve", true),
-            {state.device}};
-        state.depth_resolve_pipelines.emplace_back(target.depth_format, std::move(pipeline));
+        state.depth_resolve_pipelines.emplace_back(
+            target.depth_format, build_depth_resolve_pipeline(state.device, target.depth_format));
         cached = std::prev(state.depth_resolve_pipelines.end());
     }
     SDL_GPUDepthStencilTargetInfo depth{};
