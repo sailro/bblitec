@@ -1924,7 +1924,7 @@ public:
             state.overlay_meshes, overlay_topology_versions, state.shared_material_images,
             prepare_images, [&](const upstream::RenderItem& item) {
                 GpuMesh mesh = upload_sdl_gpu_scene_mesh(state, engine, item, &startup_uploads);
-                if (startup_uploads.pending_bytes() >= 16u * 1024u * 1024u)
+                if (startup_uploads.pending_bytes() >= 64u * 1024u * 1024u)
                     startup_uploads.submit();
                 return mesh;
             });

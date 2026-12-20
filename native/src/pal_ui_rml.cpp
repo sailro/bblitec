@@ -828,8 +828,8 @@ void update_ui_rml_runtime(UiRmlRuntime& runtime, std::uint32_t width, std::uint
                                        defer_targeted_layout && !focus_changed &&
                                        !focus_within_changed &&
                                        !runtime.input_pseudo_states_dirty;
-    const bool localize_hover = targeted_metric && !focus_changed && !focus_within_changed &&
-                                !runtime.last_sync_was_full &&
+    const bool localize_hover = targeted_metric && !style_sheet_changed && !focus_changed &&
+                                !focus_within_changed && !runtime.last_sync_was_full &&
                                 !runtime.last_sync_had_form_state_dirty &&
                                 !runtime.input_pseudo_states_dirty;
     bool hover_changed = false;
@@ -1146,7 +1146,10 @@ void update_ui_rml_runtime(UiRmlRuntime& runtime, std::uint32_t width, std::uint
             runtime.context->Update(false, allow_continuous);
     }
     cpu.split(cpu.sample.decor_layout, decor_mark);
-    if (deferred_layout && !deferred_containers_changed &&
+    const bool need_post_layout_scrollbars =
+        !targeted_metric || runtime.sheet_has_scrollbar_style ||
+        runtime.inline_has_scrollbar_style || runtime.has_styled_scrollbars;
+    if (deferred_layout && !deferred_containers_changed && need_post_layout_scrollbars &&
         (ui_dirty || pre_layout_styles_dirty) && !skip_subtree_decorations) {
         ensure_disjoint_rml_targets();
         // Scrollbar pseudo-classes depend on layout-generated scrollbars.

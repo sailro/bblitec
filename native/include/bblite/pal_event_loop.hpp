@@ -136,6 +136,20 @@ public:
             return true;
         }
 
+        /** Post a high-priority native wake (e.g. SetupSignal) ahead of queued tasks/ticks. */
+        bool post_priority(std::unique_ptr<ExternalEvent> event) {
+            if (!event)
+                throw std::invalid_argument("Cannot post an empty event.");
+            {
+                std::lock_guard lock(mutex_);
+                if (closed_ || terminated_.load(std::memory_order_relaxed))
+                    return false;
+                priority_tasks_.emplace_back(std::move(event));
+            }
+            wake_.notify_one();
+            return true;
+        }
+
         void terminate() noexcept {
             // The owner clears callback storage. Destroying it here could
             // release non-atomic JS identities on the requesting thread.
@@ -159,6 +173,7 @@ public:
         using QueuedTask = std::variant<Task, std::unique_ptr<ExternalEvent>, AnimationTick>;
         std::mutex mutex_;
         std::condition_variable wake_;
+        std::deque<QueuedTask> priority_tasks_;
         std::deque<QueuedTask> tasks_;
         std::atomic<bool> terminated_{false};
         bool closed_ = false;
@@ -512,6 +527,7 @@ public:
     void close() {
         require_owner();
         std::deque<Inbox::QueuedTask> discarded;
+        std::deque<Inbox::QueuedTask> discarded_priority;
         std::shared_ptr<const std::function<void()>> notifier;
         {
             std::lock_guard lock(inbox_->mutex_);
@@ -521,6 +537,7 @@ public:
             inbox_->cancel_animation_frames();
             notifier = inbox_->animation_frame_notifier_;
             discarded.swap(inbox_->tasks_);
+            discarded_priority.swap(inbox_->priority_tasks_);
         }
         if (notifier)
             (*notifier)();
@@ -993,14 +1010,17 @@ private:
             std::unique_lock lock(inbox_->mutex_);
             if (inbox_->closed_)
                 return false;
-            while (inbox_->tasks_.empty() && !inbox_->closed_ && !inbox_->terminated()) {
+            const auto has_tasks = [&] {
+                return !inbox_->priority_tasks_.empty() || !inbox_->tasks_.empty();
+            };
+            while (!has_tasks() && !inbox_->closed_ && !inbox_->terminated()) {
                 start_idle_period();
-                if (!inbox_->tasks_.empty())
+                if (has_tasks())
                     break;
                 if (!wait)
                     return false;
                 const auto ready = [&] {
-                    return !inbox_->tasks_.empty() || inbox_->closed_ || inbox_->terminated();
+                    return has_tasks() || inbox_->closed_ || inbox_->terminated();
                 };
                 if (deadlines_.empty())
                     inbox_->wake_.wait(lock, ready);
@@ -1013,8 +1033,13 @@ private:
             checkpoint();
             if (inbox_->closed_)
                 return false;
-            task = std::move(inbox_->tasks_.front());
-            inbox_->tasks_.pop_front();
+            if (!inbox_->priority_tasks_.empty()) {
+                task = std::move(inbox_->priority_tasks_.front());
+                inbox_->priority_tasks_.pop_front();
+            } else {
+                task = std::move(inbox_->tasks_.front());
+                inbox_->tasks_.pop_front();
+            }
         }
         if (auto* callback = std::get_if<Task>(&task)) {
             turn(std::move(*callback));

@@ -143,6 +143,11 @@ inline bool ascii_iequals(std::string_view left, std::string_view right) {
                       [](char lhs, char rhs) { return ascii_lower(lhs) == ascii_lower(rhs); });
 }
 
+inline bool ascii_icontains(std::string_view haystack, std::string_view lower_needle) {
+    return std::search(haystack.begin(), haystack.end(), lower_needle.begin(), lower_needle.end(),
+                       [](char a, char b) { return ascii_lower(a) == b; }) != haystack.end();
+}
+
 inline std::optional<std::int32_t> html_integer(std::string_view text) {
     std::size_t cursor = text.find_first_not_of(" \t\n\f\r");
     if (cursor == std::string_view::npos)
@@ -2445,6 +2450,7 @@ struct UiRmlRuntime {
     std::unordered_map<std::string, ResolvedUiStyle> projected_style_attributes;
     ResolvedUiStyle uncached_style_attribute;
     std::vector<CachedPrivateStyleRule> cached_private_style_rules;
+    std::vector<std::string> cached_private_rule_selectors;
     StyleRuleBucketIndex private_rule_index;
     bool any_private_rule_uses_interaction_state = false;
     std::vector<CachedGeneratedRule> cached_generated_rules;
@@ -2697,7 +2703,11 @@ struct UiRmlRuntime {
     bool tree_structure_or_selector_changed = false;
     bool svg_structure_changed = false;
     bool svg_elements_list_dirty = false;
+    bool svg_style_sheet_dirty = false;
     bool percentage_viewport_svg_dirty = false;
+    bool sheet_has_scrollbar_style = false;
+    bool inline_has_scrollbar_style = false;
+    bool has_styled_scrollbars = false;
     bool last_sync_had_form_state_dirty = false;
     bool input_pseudo_states_dirty = false;
     bool private_style_rules_dirty = true;

@@ -1587,6 +1587,7 @@ void UiRmlRuntime::sync_style_sheet(bool viewport_changed) {
     std::vector<std::string> style_raw_chunks;
     std::string* current_chunk_source = nullptr;
     bool next_sheet_has_absolute_inline = false;
+    bool next_sheet_has_scrollbar_style = false;
     std::vector<Rml::String> selectors;
     std::vector<MediaTheme> themes;
     std::vector<CachedPrivateStyleRule> private_rules_cache;
@@ -1684,7 +1685,8 @@ void UiRmlRuntime::sync_style_sheet(bool viewport_changed) {
     observes_generated_content = false;
     focus_within_revision = std::numeric_limits<std::uint64_t>::max();
     std::size_t rule_order = 0;
-    const auto append_rule = [&current_chunk_source, &next_sheet_has_absolute_inline, &selectors,
+    const auto append_rule = [&current_chunk_source, &next_sheet_has_absolute_inline,
+                              &next_sheet_has_scrollbar_style, &selectors,
                               &themes, &private_rules_cache, &private_rule_sources,
                               &generated_rules_cache, &generated_rule_sources, &element_rules_cache,
                               &element_rule_sources, &any_private_state_rule,
@@ -1746,6 +1748,11 @@ void UiRmlRuntime::sync_style_sheet(bool viewport_changed) {
             public_style.find("--bbl-absolute-inline") != std::string::npos) {
             next_sheet_has_absolute_inline = true;
         }
+        if (!next_sheet_has_scrollbar_style &&
+            (ascii_icontains(public_style, "scrollbar-width") ||
+             ascii_icontains(public_style, "scrollbar-color"))) {
+            next_sheet_has_scrollbar_style = true;
+        }
         require_parsed_motion(public_style);
         if (public_style.find("animation:") != std::string::npos ||
             public_style.find("animation :") != std::string::npos) {
@@ -1798,6 +1805,7 @@ void UiRmlRuntime::sync_style_sheet(bool viewport_changed) {
             style_raw_chunks.pop_back();
     });
     sheet_has_absolute_inline = next_sheet_has_absolute_inline;
+    sheet_has_scrollbar_style = next_sheet_has_scrollbar_style;
     std::vector<std::size_t> private_order(private_rules_cache.size());
     std::iota(private_order.begin(), private_order.end(), std::size_t{0});
     std::stable_sort(private_order.begin(), private_order.end(), [&](std::size_t a, std::size_t b) {
@@ -1807,8 +1815,10 @@ void UiRmlRuntime::sync_style_sheet(bool viewport_changed) {
             return left.specificity < right.specificity;
         return left.rule_order < right.rule_order;
     });
-    cached_private_style_rules.clear();
-    cached_private_style_rules.reserve(private_order.size());
+    std::vector<CachedPrivateStyleRule> next_private_rules;
+    std::vector<std::string> next_private_selectors;
+    next_private_rules.reserve(private_order.size());
+    next_private_selectors.reserve(private_order.size());
     private_rule_index.clear();
     bool any_private_has = false;
     bool any_private_sibling = false;
@@ -1823,9 +1833,32 @@ void UiRmlRuntime::sync_style_sheet(bool viewport_changed) {
         if (!any_private_sibling &&
             (sel.find('+') != std::string_view::npos || sel.find('~') != std::string_view::npos))
             any_private_sibling = true;
-        cached_private_style_rules.push_back(std::move(private_rules_cache[orig]));
+        next_private_rules.push_back(std::move(private_rules_cache[orig]));
+        next_private_selectors.emplace_back(sel);
         private_rule_index.add(*private_rule_sources[orig], sorted_idx);
     }
+    bool private_rules_changed = next_private_rules.size() != cached_private_style_rules.size() ||
+                                 next_private_selectors != cached_private_rule_selectors;
+    if (!private_rules_changed) {
+        for (std::size_t idx = 0; idx < next_private_rules.size(); ++idx) {
+            const auto& a = next_private_rules[idx];
+            const auto& b = cached_private_style_rules[idx];
+            if (a.specificity != b.specificity ||
+                a.private_declarations != b.private_declarations ||
+                a.declares_pointer_events != b.declares_pointer_events ||
+                a.uses_interaction_state != b.uses_interaction_state ||
+                a.orientation != b.orientation ||
+                a.viewport.max_width != b.viewport.max_width ||
+                a.viewport.min_width != b.viewport.min_width ||
+                a.viewport.max_height != b.viewport.max_height ||
+                a.viewport.min_height != b.viewport.min_height || a.media != b.media) {
+                private_rules_changed = true;
+                break;
+            }
+        }
+    }
+    cached_private_style_rules = std::move(next_private_rules);
+    cached_private_rule_selectors = std::move(next_private_selectors);
     any_private_rule_uses_interaction_state = any_private_state_rule;
     any_private_rule_uses_has = any_private_has;
     any_private_rule_uses_sibling = any_private_sibling;
@@ -1836,7 +1869,8 @@ void UiRmlRuntime::sync_style_sheet(bool viewport_changed) {
             break;
         }
     }
-    private_style_rules_dirty = true;
+    if (private_rules_changed)
+        private_style_rules_dirty = true;
     cached_generated_rules = std::move(generated_rules_cache);
     generated_rule_index.clear();
     for (std::size_t idx = 0; idx < cached_generated_rules.size(); ++idx)
@@ -2423,6 +2457,8 @@ void UiRmlRuntime::sync_style_sheet(bool viewport_changed) {
         cached_param_kf_sheet.reset();
     }
     document->SetStyleSheetContainer(std::move(style_sheet));
+    if (!svg_elements.empty())
+        svg_style_sheet_dirty = true;
     projected_style_revision = engine.ui_style_revision;
 }
 

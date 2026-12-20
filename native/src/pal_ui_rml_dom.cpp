@@ -1940,7 +1940,7 @@ void ui_clear_style_rules(Engine& engine, UiElementHandle stylesheet) {
         return;
     owner.style_rules.clear();
     owner.style_keyframes.clear();
-    mark_ui_changed(engine, owner);
+    mark_ui_records_changed(engine, {stylesheet}, true);
 }
 
 void ui_set_style_keyframes(Engine& engine, UiElementHandle stylesheet, std::string keyframes) {
@@ -1951,7 +1951,7 @@ void ui_set_style_keyframes(Engine& engine, UiElementHandle stylesheet, std::str
     if (owner.style_keyframes == keyframes)
         return;
     owner.style_keyframes = std::move(keyframes);
-    mark_ui_changed(engine, owner);
+    mark_ui_records_changed(engine, {stylesheet}, true);
 }
 
 void ui_add_id_style(Engine& engine, UiElementHandle stylesheet, std::string id,
@@ -1974,7 +1974,7 @@ void ui_add_style_rule(Engine& engine, UiElementHandle stylesheet, UiStyleRule r
             "A native UI stylesheet rule must have a target and declarations.");
     }
     owner.style_rules.push_back(std::move(rule));
-    mark_ui_changed(engine, owner);
+    mark_ui_records_changed(engine, {stylesheet}, true);
 }
 
 js::Array<UiElementHandle> ui_query_class(Engine& engine, UiElementHandle root,

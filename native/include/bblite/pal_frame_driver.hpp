@@ -136,7 +136,7 @@ public:
             {}, true);
         auto inbox = state->loop->inbox();
         if (signal.arm([inbox = std::move(inbox), id] {
-                inbox->post(std::make_unique<CompletionEvent>(id));
+                inbox->post_priority(std::make_unique<CompletionEvent>(id));
             })) {
             state->loop->cancel_completion(id);
             return true;

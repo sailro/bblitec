@@ -10,14 +10,6 @@
 
 namespace bbl {
 
-static bool ascii_icontains(std::string_view haystack, std::string_view lower_needle) {
-    return std::search(haystack.begin(), haystack.end(), lower_needle.begin(), lower_needle.end(),
-                       [](char a, char b) {
-                           const char lower = (a >= 'A' && a <= 'Z') ? static_cast<char>(a + 32) : a;
-                           return lower == b;
-                       }) != haystack.end();
-}
-
 #if BBLITE_UI_SVG_IMAGES
 static std::vector<std::uint8_t> svg_image_bytes(const std::string& href,
                                                  const pal::UiSvgImageHref& parsed) {
@@ -506,6 +498,10 @@ void UiRmlRuntime::append_element(Rml::Element& parent, UiElementHandle handle) 
     if (record.inner_rml.find("--bbl-absolute-inline") != std::string::npos ||
         record.style_properties.contains("--bbl-absolute-inline"))
         inline_has_absolute_inline = true;
+    if (ascii_icontains(record.inner_rml, "scrollbar-") ||
+        record.style_properties.contains("scrollbar-width") ||
+        record.style_properties.contains("scrollbar-color"))
+        inline_has_scrollbar_style = true;
     // Defer private-style matching and inline-style replay until run_pass2_private_style_recheck()
     // runs on the attached tree, avoiding duplicate selector matching and style application.
     projected.needs_initial_style_replay = true;
@@ -541,8 +537,11 @@ void UiRmlRuntime::append_element(Rml::Element& parent, UiElementHandle handle) 
         return;
     }
     for (const UiElementHandle child : record.children) {
-        if (ui_element(engine, child).tag == "style")
+        if (ui_element(engine, child).tag == "style") {
+            projected_elements[child.value].parent = handle;
+            projected_elements[child.value].child_order = ui_element(engine, child).children;
             continue;
+        }
         // A newly attached subtree may contain nodes moved out of the old tree.
         // Reuse their elements and listeners rather than materializing a second copy.
         if (pending_reparents.contains(child.value))
@@ -917,6 +916,8 @@ bool UiRmlRuntime::sync_private_style(UiElementHandle handle, bool properties_ch
             inline_has_text_gradient = true;
         if (style.find("--bbl-absolute-inline") != std::string::npos)
             inline_has_absolute_inline = true;
+        if (ascii_icontains(style, "scrollbar-"))
+            inline_has_scrollbar_style = true;
         if (!initial_replay)
             invalidate_gradient_text_self(handle);
         if (style.empty())
@@ -930,6 +931,9 @@ bool UiRmlRuntime::sync_private_style(UiElementHandle handle, bool properties_ch
     if (need_replay_props) {
         if (record.style_properties.contains("--bbl-absolute-inline"))
             inline_has_absolute_inline = true;
+        if (record.style_properties.contains("scrollbar-width") ||
+            record.style_properties.contains("scrollbar-color"))
+            inline_has_scrollbar_style = true;
         replay_style_properties(handle.value, projected, record, raw,
                                 resolved_changed || initial_replay);
     }
@@ -996,8 +1000,14 @@ bool UiRmlRuntime::update_element(UiElementHandle handle, bool force_style_reche
         // Forcing subsequent siblings here would project their entire subtrees twice.
         bool children_changed = order_changed;
         for (const UiElementHandle child : record.children) {
-            if (ui_element(engine, child).tag == "style")
+            const auto& child_record = ui_element(engine, child);
+            if (child_record.tag == "style") {
+                if (child.value < projected_elements.size()) {
+                    projected_elements[child.value].parent = handle;
+                    projected_elements[child.value].child_order = child_record.children;
+                }
                 continue;
+            }
             if (sync_element(children_parent, child, false))
                 children_changed = true;
         }
@@ -1205,6 +1215,8 @@ bool UiRmlRuntime::update_element(UiElementHandle handle, bool force_style_reche
             percentage_viewport_svg_dirty = true;
         if (record.inner_rml.find("--bbl-absolute-inline") != std::string::npos)
             inline_has_absolute_inline = true;
+        if (ascii_icontains(record.inner_rml, "scrollbar-"))
+            inline_has_scrollbar_style = true;
         const auto touches_form_control = [](std::string_view markup) {
             return (ascii_icontains(markup, "<input") && ascii_icontains(markup, "radio")) ||
                    ascii_icontains(markup, "<select") || ascii_icontains(markup, "<option") ||
@@ -1255,8 +1267,14 @@ bool UiRmlRuntime::update_element(UiElementHandle handle, bool force_style_reche
         Rml::Element& children_parent = raw;
         const bool order_changed = projected.child_order != record.children;
         for (const UiElementHandle child : record.children) {
-            if (ui_element(engine, child).tag == "style")
+            const auto& child_record = ui_element(engine, child);
+            if (child_record.tag == "style") {
+                if (child.value < projected_elements.size()) {
+                    projected_elements[child.value].parent = handle;
+                    projected_elements[child.value].child_order = child_record.children;
+                }
                 continue;
+            }
             sync_element(children_parent, child, force_style_recheck);
         }
         for (const UiElementHandle child : record.markup_children) {
@@ -1870,6 +1888,9 @@ bool UiRmlRuntime::sync_inline_updates() {
                 }
                 if (record.style_properties.contains("--bbl-absolute-inline"))
                     inline_has_absolute_inline = true;
+                if (record.style_properties.contains("scrollbar-width") ||
+                    record.style_properties.contains("scrollbar-color"))
+                    inline_has_scrollbar_style = true;
                 replay_style_properties(handle.value, projected, record, raw, false);
                 record_animation_property_change(handle, projected, record);
                 projected.style_properties = record.style_properties;
@@ -2143,16 +2164,17 @@ void UiRmlRuntime::sync_tree() {
     }
     // Compute branch dirtiness in the reach walk. A stylesheet pass, initial projection,
     // or untracked mutation still visits every node.
-    const bool sparse =
-        !private_style_rules_dirty && engine.ui_revision != projected_revision &&
+    const bool records_only_changed =
+        engine.ui_revision != projected_revision &&
         engine.ui_only_records_changed_since(projected_revision, projected_record_revision);
+    const bool sparse = !private_style_rules_dirty && records_only_changed;
     const bool dom_input_unchanged = dom_input_revision() == projected_dom_input_revision;
 
     // Sparse fast path: handles both non-structural updates (attributes, classes, styles,
-    // SVG shapes, listeners) AND localized structural append/remove edits on existing
-    // reachable containers in O(dirty + added/removed subtrees) instead of O(DOM).
-    if (sparse && projected_revision != ~std::uint64_t{0} && !reachable_scratch.empty() &&
-        projected_root_children == engine.ui_root_children) {
+    // SVG shapes, listeners), incremental <style> appends/updates, AND localized structural
+    // append/remove edits on existing reachable containers in O(dirty + added/removed subtrees).
+    if (records_only_changed && projected_revision != ~std::uint64_t{0} &&
+        !reachable_scratch.empty() && projected_root_children == engine.ui_root_children) {
         grow_geometric(reachable_scratch, engine.ui_elements.size(), std::uint8_t{0});
         grow_geometric(in_connected_list, engine.ui_elements.size(), std::uint8_t{0});
         std::vector<std::uint32_t> dirty_indices;
@@ -2175,18 +2197,41 @@ void UiRmlRuntime::sync_tree() {
                 return true;
             }
             if (!reachable_scratch[index]) {
-                if ((record.attached_to_root && record.tag != "style") || record.tag == "style" ||
-                    record.markup_owner.value != invalid_handle ||
+                if (record.attached_to_root || record.markup_owner.value != invalid_handle ||
                     record.markup_node_id != invalid_handle) {
                     can_incremental = false;
                     return false;
                 }
                 return true;
             }
-            if (record.tag == "style" ||
-                projected.markup_content_overridden != record.markup_content_overridden) {
+            if (projected.markup_content_overridden != record.markup_content_overridden) {
                 can_incremental = false;
                 return false;
+            }
+            if (record.tag == "style") {
+                if (record.retired) {
+                    has_structural = true;
+                    if (!use_dirty_list) {
+                        can_incremental = false;
+                        return false;
+                    }
+                    detached_candidates.push_back(index);
+                    return true;
+                }
+                if (projected.parent != record.parent) {
+                    has_structural = true;
+                    if (!use_dirty_list || record.parent.value != invalid_handle) {
+                        can_incremental = false;
+                        return false;
+                    }
+                    detached_candidates.push_back(index);
+                    return true;
+                }
+                if (projected.child_order != record.children) {
+                    can_incremental = false;
+                    return false;
+                }
+                return true;
             }
             if (projected.inner_rml != record.inner_rml) {
                 const bool simple_inner_rml =
@@ -2281,9 +2326,11 @@ void UiRmlRuntime::sync_tree() {
                 if (h.value >= engine.ui_elements.size())
                     return false;
                 const auto& rec = engine.ui_elements[h.value];
-                if (rec.retired || rec.tag == "style" || reachable_scratch[h.value] ||
+                if (rec.retired || reachable_scratch[h.value] ||
                     projected_elements[h.value].element != nullptr)
                     return false;
+                if (rec.tag == "style")
+                    return rec.children.empty() && rec.markup_children.empty();
                 for (const UiElementHandle c : rec.children)
                     if (!self(self, c))
                         return false;
@@ -2858,14 +2905,24 @@ void UiRmlRuntime::sync_tree() {
                     auto& p_proj = projected_elements[p_idx];
                     const auto& p_rec = engine.ui_elements[p_idx];
                     const UiElementHandle p_handle{p_idx, p_rec.generation};
+                    bool added_non_style = false;
                     for (const UiElementHandle new_c : diff.added) {
                         mark_added_subtree(mark_added_subtree, new_c);
-                        sync_element(*p_proj.element, new_c, false);
+                        if (engine.ui_elements[new_c.value].tag == "style") {
+                            projected_elements[new_c.value].parent = p_handle;
+                            projected_elements[new_c.value].child_order =
+                                engine.ui_elements[new_c.value].children;
+                        } else {
+                            added_non_style = true;
+                            sync_element(*p_proj.element, new_c, false);
+                        }
                     }
-                    tree_structure_or_selector_changed = true;
-                    mark_child_order_dirty(p_handle, p_proj.child_order, p_rec.children);
-                    mark_intrinsic_ancestors_dirty(p_handle);
-                    sync_child_order(*p_proj.element, p_rec.children);
+                    if (added_non_style || !diff.removed.empty()) {
+                        tree_structure_or_selector_changed = true;
+                        mark_child_order_dirty(p_handle, p_proj.child_order, p_rec.children);
+                        mark_intrinsic_ancestors_dirty(p_handle);
+                        sync_child_order(*p_proj.element, p_rec.children);
+                    }
                     p_proj.child_order = p_rec.children;
                 }
             }
@@ -2875,6 +2932,8 @@ void UiRmlRuntime::sync_tree() {
                 if (!reachable_scratch[index])
                     continue;
                 const auto& record = engine.ui_elements[index];
+                if (record.tag == "style")
+                    continue;
                 const bool was_newly_added =
                     index < newly_added_scratch.size() && newly_added_scratch[index] != 0;
                 if (is_nonlocal_form_control(record, was_newly_added))
@@ -2955,6 +3014,40 @@ void UiRmlRuntime::sync_tree() {
                     const auto& root_rec = engine.ui_elements[root_index];
                     sync_svg_element(UiElementHandle{root_index, root_rec.generation},
                                      *projected_elements[root_index].element, false, true);
+                }
+            }
+            if (private_style_rules_dirty) {
+                ensure_connected_indices_clean();
+                for (const std::uint32_t idx : connected_indices) {
+                    if (idx >= projected_elements.size() || idx >= engine.ui_elements.size())
+                        continue;
+                    const auto& rec = engine.ui_elements[idx];
+                    if (rec.retired || rec.tag == "#text" || rec.tag == "style" ||
+                        !projected_elements[idx].element)
+                        continue;
+                    sync_private_style(UiElementHandle{idx, rec.generation});
+                }
+                private_style_rules_dirty = false;
+            }
+            if (svg_style_sheet_dirty) {
+                if (svg_elements_list_dirty)
+                    refresh_svg_elements();
+                if (!svg_elements.empty()) {
+                    if (defer_svg_sync) {
+                        deferred_paint_svg = true;
+                    } else {
+                        svg_style_sheet_dirty = false;
+                        for (const ProjectedSvgEntry& entry : svg_elements) {
+                            if (entry.index != invalid_handle &&
+                                entry.index < projected_elements.size() &&
+                                projected_elements[entry.index].element) {
+                                const auto& root_rec = engine.ui_elements[entry.index];
+                                sync_svg_element(UiElementHandle{entry.index, root_rec.generation},
+                                                 *projected_elements[entry.index].element, false,
+                                                 true);
+                            }
+                        }
+                    }
                 }
             }
             run_pass2_private_style_recheck();
@@ -3072,6 +3165,7 @@ void UiRmlRuntime::sync_tree() {
     last_sync_was_full = full_style_recheck;
     last_sync_pruned = pruned_any;
     private_style_rules_dirty = false;
+    svg_style_sheet_dirty = false;
     if (full_style_recheck || svg_structure_changed)
         refresh_svg_elements();
     // Detaching a subtree from the DOM need not destroy its RmlUi elements.
@@ -3570,6 +3664,7 @@ void UiRmlRuntime::check_percentage_svg_viewports() {
 bool UiRmlRuntime::sync_svg_computed_styles() {
     if (svg_elements_list_dirty)
         refresh_svg_elements();
+    const bool sheet_dirty = std::exchange(svg_style_sheet_dirty, false);
     check_percentage_svg_viewports();
     bool changed = false;
     // A shape edit or focus rule can change the paint without changing the root list.
@@ -3582,16 +3677,20 @@ bool UiRmlRuntime::sync_svg_computed_styles() {
                 break;
             }
         }
-        if (hidden)
-            continue;
-        // Initial projection precedes attachment. After layout, inherited
-        // typography can change glyph cells, and color can change mixed paints
-        // and drop shadows even when the plugin's XML stays the same.
         auto* projected = entry.index < projected_elements.size()
                               ? &projected_elements[entry.index]
                               : nullptr;
-        if (projected && projected->svg_markup_deferred) {
-            sync_svg_element(ui_element_handle_at(engine, entry.index), *element, true, false);
+        if (hidden) {
+            if (sheet_dirty && projected)
+                projected->svg_markup_deferred = true;
+            continue;
+        }
+        // Initial projection precedes attachment. After layout, inherited
+        // typography can change glyph cells, and color can change mixed paints
+        // and drop shadows even when the plugin's XML stays the same.
+        if (projected && (projected->svg_markup_deferred || sheet_dirty)) {
+            sync_svg_element(ui_element_handle_at(engine, entry.index), *element,
+                             projected->svg_markup_deferred, false);
             changed = true;
         }
         const auto* drawing = projected ? projected->svg_drawing.get() : nullptr;

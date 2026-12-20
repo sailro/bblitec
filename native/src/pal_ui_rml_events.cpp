@@ -239,7 +239,10 @@ bool UiRmlRuntime::sync_control_states(const std::vector<Rml::Element*>* roots,
                                        bool include_scheme) {
     bool changed = false;
     const auto visit = [&](const auto& self, Rml::Element& element) -> void {
-        changed = sync_ui_scrollbar_element(element, scrollbar_properties) || changed;
+        if (sync_ui_scrollbar_element(element, scrollbar_properties)) {
+            has_styled_scrollbars = true;
+            changed = true;
+        }
         if (include_scheme)
             changed = sync_ui_control_scheme_element(element, control_scheme_properties) || changed;
         // Internal controls inherit the variables but are not scroll owners.
@@ -259,7 +262,10 @@ bool UiRmlRuntime::sync_control_states(const std::vector<Rml::Element*>* roots,
             for (Rml::Element* element : *self_elements) {
                 if (!element)
                     continue;
-                changed = sync_ui_scrollbar_element(*element, scrollbar_properties) || changed;
+                if (sync_ui_scrollbar_element(*element, scrollbar_properties)) {
+                    has_styled_scrollbars = true;
+                    changed = true;
+                }
                 if (include_scheme)
                     changed = sync_ui_control_scheme_element(*element, control_scheme_properties) ||
                               changed;

@@ -2286,12 +2286,11 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
             display.options = options;
             dom_input(display).canvas_background = false;
             std::unique_ptr<UiRmlRuntime, decltype(&destroy_ui_rml_runtime)> ui(
-                create_ui_rml_runtime(display, window.get(), options.width, options.height),
-                &destroy_ui_rml_runtime);
-            set_ui_rml_lazy_client_rects(*ui, true);
+                nullptr, &destroy_ui_rml_runtime);
             // Pre-seed viewport, display scale, and input capabilities before starting the
             // application realm so initial queries (`devicePixelRatio`, `innerWidth`/`innerHeight`,
-            // media queries) return immediately while GPU device creation overlaps on this thread.
+            // media queries) return immediately while GPU device and UI runtime creation overlap
+            // on this thread.
             {
                 int initial_width = 0, initial_height = 0;
                 if (SDL_GetWindowSizeInPixels(window.get(), &initial_width, &initial_height) &&
@@ -2490,9 +2489,9 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                         application.join();
                 }
             } stop{services, application};
-            // Overlap initial GPU device/presenter creation with application realm boot.
-            // Any realm call that needs the graphics device blocks in `wait_graphics()`
-            // until publication completes or fails.
+            // Overlap initial GPU device/presenter creation and RmlUi runtime initialization with
+            // application realm boot. Publish graphics first so realm WebGPU/engine setup unblocks
+            // while RmlUi initializes; any layout query waits on `services->wake` until ready.
             if (!presenter) {
                 try {
                     presenter = backend.create_window_presenter
@@ -2511,6 +2510,17 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                 }
                 services->set_graphics(
                     std::shared_ptr<OffscreenDevice>(presenter, &presenter->device()));
+            }
+            try {
+                ui.reset(
+                    create_ui_rml_runtime(display, window.get(), options.width, options.height));
+                set_ui_rml_lazy_client_rects(*ui, true);
+            } catch (...) {
+#if BBLITE_HAS_AUDIO
+                audio_cancel_subsystem();
+#endif
+                services->stop();
+                throw;
             }
             std::unordered_map<std::uint32_t, OffscreenFrame> latest;
             PageFullscreen page_fullscreen;
