@@ -1130,11 +1130,91 @@ const UiRenderTexture& UiRenderRecorder::Texture::svg_layer(std::uint64_t& next_
 UiSvgRootElement::Rasterizer UiSvgRootElement::GetRasterizer(Rml::Vector2f viewport) const {
     // The texture callback outlives the element. Keep its exact layout dimensions,
     // not the integer dimensions of the backing bitmap, for viewBox alignment.
-    return [effects = filters, viewport, phase = raster_phase](
-               lunasvg::Document& document, int width, int height, float density) {
+    std::weak_ptr<UiSvgRasterCache> cache_ref;
+    std::shared_ptr<const std::string> cache_source;
+    constexpr std::size_t max_svg_cache_source_bytes = 64u * 1024u;
+    if (!filters && !HasAttribute("src") && raster_source && !raster_source->empty() &&
+        raster_source->size() <= max_svg_cache_source_bytes && active_ui_runtime &&
+        active_ui_runtime->context == GetContext()) {
+        cache_ref = active_ui_runtime->render_interface.svg_raster_cache;
+        // Include root SVG attributes (viewBox, preserveAspectRatio, width/height, presentation)
+        // that ElementSVG::EnsureSourceLoaded serializes into the <svg> wrapper, excluding
+        // DOM identity/layout/data attributes that do not affect LunaSVG rasterization.
+        std::vector<std::pair<std::string_view, std::string>> attrs;
+        const auto& raw_attrs = GetAttributes();
+        attrs.reserve(raw_attrs.size());
+        for (const auto& [name, variant] : raw_attrs) {
+            if (name == "rmlui-svgdata-id" || name == "src" || name == "id" || name == "class" ||
+                name == "style" || name == "hidden" || name == "tabindex" || name == "role" ||
+                name == "pointer-events" || name.starts_with("data-") || name.starts_with("aria-"))
+                continue;
+            attrs.emplace_back(name, variant.Get<Rml::String>());
+        }
+        std::sort(attrs.begin(), attrs.end(),
+                  [](const auto& a, const auto& b) { return a.first < b.first; });
+        std::string full_source;
+        full_source.reserve(raster_source->size() + attrs.size() * 24u + 1u);
+        for (const auto& [name, value] : attrs) {
+            full_source.append(name);
+            full_source.push_back('=');
+            full_source.append(value);
+            full_source.push_back('\0');
+        }
+        full_source.push_back('\1');
+        full_source.append(*raster_source);
+        cache_source = std::make_shared<const std::string>(std::move(full_source));
+    }
+    return [effects = filters, viewport, phase = raster_phase, source = std::move(cache_source),
+            cache_ref = std::move(cache_ref)](lunasvg::Document& document, int width, int height,
+                                              float density) {
         if (!(document.width() > 0 && document.height() > 0))
             return lunasvg::Bitmap{};
+        const auto float_bits = [](float v) noexcept -> std::uint32_t {
+            return std::bit_cast<std::uint32_t>(v == 0.0f ? 0.0f : v);
+        };
+        const auto copy_rows = [](std::uint8_t* dst, std::size_t dst_stride,
+                                  const std::uint8_t* src, std::size_t src_stride,
+                                  std::size_t row_bytes, int rows) noexcept {
+            if (dst_stride == row_bytes && src_stride == row_bytes) {
+                std::memcpy(dst, src, row_bytes * static_cast<std::size_t>(rows));
+            } else {
+                for (int y = 0; y < rows; ++y) {
+                    std::memcpy(dst + static_cast<std::size_t>(y) * dst_stride,
+                                src + static_cast<std::size_t>(y) * src_stride, row_bytes);
+                }
+            }
+        };
+        constexpr std::size_t max_svg_raster_entry_bytes = 256u * 1024u;
+        const bool size_cacheable =
+            width > 0 && height > 0 &&
+            static_cast<std::uint64_t>(width) * static_cast<std::uint64_t>(height) * 4ull <=
+                max_svg_raster_entry_bytes;
+        std::shared_ptr<UiSvgRasterCache> cache = size_cacheable ? cache_ref.lock() : nullptr;
+        UiSvgRasterCacheKey cache_key;
+        if (cache && source) {
+            cache_key = UiSvgRasterCacheKey{
+                *source,
+                width,
+                height,
+                float_bits(density),
+                float_bits(viewport.x),
+                float_bits(viewport.y),
+                float_bits(phase.scale),
+                float_bits(phase.offset.x),
+                float_bits(phase.offset.y),
+            };
+            if (const auto* hit = cache->find(cache_key)) {
+                lunasvg::Bitmap copy(hit->width, hit->height);
+                if (!copy.isNull()) {
+                    const std::size_t row_bytes = static_cast<std::size_t>(hit->width) * 4;
+                    copy_rows(copy.data(), static_cast<std::size_t>(copy.stride()),
+                              hit->bgra.data(), row_bytes, row_bytes, hit->height);
+                    return copy;
+                }
+            }
+        }
         const auto scale = svg_coverage::viewport_matrix(document, viewport.x, viewport.y, density);
+        lunasvg::Bitmap bitmap;
         if (phase.scale > 1) {
             const auto bitmap_scale =
                 lunasvg::Matrix(phase.scale, 0, 0, phase.scale, phase.offset.x, phase.offset.y) *
@@ -1142,8 +1222,8 @@ UiSvgRootElement::Rasterizer UiSvgRootElement::GetRasterizer(Rml::Vector2f viewp
             const auto extent = [&](int size, float offset) {
                 return static_cast<int>(std::ceil(offset + phase.scale * size));
             };
-            auto bitmap = svg_coverage::render(document, extent(width, phase.offset.x),
-                                               extent(height, phase.offset.y), bitmap_scale, true);
+            bitmap = svg_coverage::render(document, extent(width, phase.offset.x),
+                                          extent(height, phase.offset.y), bitmap_scale, true);
             if (!bitmap.isNull()) {
                 auto bounds = document.boundingBox();
                 bounds.transform(bitmap_scale);
@@ -1151,10 +1231,23 @@ UiSvgRootElement::Rasterizer UiSvgRootElement::GetRasterizer(Rml::Vector2f viewp
                     bitmap, bounds,
                     {phase.offset.x, phase.offset.y, phase.scale * width, phase.scale * height});
             }
-            return bitmap;
+        } else {
+            bitmap = effects ? svg_coverage::filtered(document, width, height, scale, *effects)
+                             : svg_coverage::render(document, width, height, scale);
         }
-        return effects ? svg_coverage::filtered(document, width, height, scale, *effects)
-                       : svg_coverage::render(document, width, height, scale);
+        if (cache && source && !bitmap.isNull() && bitmap.width() > 0 && bitmap.height() > 0) {
+            const std::size_t row_bytes = static_cast<std::size_t>(bitmap.width()) * 4;
+            const std::size_t pixel_bytes = row_bytes * static_cast<std::size_t>(bitmap.height());
+            const std::size_t total_bytes = pixel_bytes + cache_key.source.size();
+            if (pixel_bytes <= max_svg_raster_entry_bytes) {
+                UiCachedSvgBitmap entry{bitmap.width(), bitmap.height(),
+                                        std::vector<std::uint8_t>(pixel_bytes)};
+                copy_rows(entry.bgra.data(), row_bytes, bitmap.data(),
+                          static_cast<std::size_t>(bitmap.stride()), row_bytes, bitmap.height());
+                cache->put(std::move(cache_key), std::move(entry), total_bytes);
+            }
+        }
+        return bitmap;
     };
 }
 
@@ -1368,36 +1461,16 @@ Rml::TextureHandle UiRenderRecorder::SaveLayerAsTexture() {
 
     std::shared_ptr<const std::vector<std::uint8_t>> rgba;
     if (cacheable) {
-        if (const auto found = saved_layer_cache.find(cache_key);
-            found != saved_layer_cache.end()) {
-            saved_layer_cache_order.splice(saved_layer_cache_order.end(), saved_layer_cache_order,
-                                           found->second.lru);
-            rgba = found->second.rgba;
-        }
+        if (const auto* hit = saved_layer_cache.find(cache_key))
+            rgba = *hit;
     }
     if (!rgba) {
         auto pixels = snapshot_ui_layer(frame, cp, layer.id, region.Left(), region.Top(), width,
                                         height, &snapshot_scratch);
         rgba = std::make_shared<const std::vector<std::uint8_t>>(std::move(pixels));
         if (cacheable) {
-            constexpr std::size_t max_saved_layer_cache_bytes = 16u * 1024u * 1024u;
             const std::size_t entry_bytes = rgba->size();
-            while (saved_layer_cache_bytes + entry_bytes > max_saved_layer_cache_bytes &&
-                   !saved_layer_cache_order.empty()) {
-                const auto victim = saved_layer_cache.find(*saved_layer_cache_order.front());
-                saved_layer_cache_order.pop_front();
-                if (victim != saved_layer_cache.end()) {
-                    saved_layer_cache_bytes -= victim->second.rgba->size();
-                    saved_layer_cache.erase(victim);
-                }
-            }
-            const auto [inserted, added] =
-                saved_layer_cache.emplace(std::move(cache_key), SavedLayerCacheEntry{rgba, {}});
-            if (added) {
-                inserted->second.lru =
-                    saved_layer_cache_order.insert(saved_layer_cache_order.end(), &inserted->first);
-                saved_layer_cache_bytes += entry_bytes;
-            }
+            saved_layer_cache.put(std::move(cache_key), rgba, entry_bytes);
         }
     }
     // The saved texture now owns these draws. Do not submit them again or

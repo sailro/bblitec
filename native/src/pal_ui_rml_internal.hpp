@@ -1197,6 +1197,100 @@ struct UiSvgRasterPhase {
     Rml::Vector2f offset{0, 0};
     bool operator==(const UiSvgRasterPhase&) const = default;
 };
+
+struct UiSvgRasterCacheKey {
+    std::string source;
+    int width = 0;
+    int height = 0;
+    std::uint32_t density_bits = 0;
+    std::uint32_t viewport_x_bits = 0;
+    std::uint32_t viewport_y_bits = 0;
+    std::uint32_t phase_scale_bits = 0;
+    std::uint32_t phase_ox_bits = 0;
+    std::uint32_t phase_oy_bits = 0;
+    bool operator==(const UiSvgRasterCacheKey&) const = default;
+};
+
+struct UiSvgRasterCacheKeyHash {
+    std::size_t operator()(const UiSvgRasterCacheKey& k) const noexcept {
+        std::size_t h = std::hash<std::string>{}(k.source);
+        const auto mix = [&](std::uint64_t v) noexcept {
+            h ^= std::hash<std::uint64_t>{}(v) + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
+        };
+        mix((static_cast<std::uint64_t>(static_cast<std::uint32_t>(k.width)) << 32) |
+            static_cast<std::uint32_t>(k.height));
+        mix((static_cast<std::uint64_t>(k.density_bits) << 32) | k.viewport_x_bits);
+        mix((static_cast<std::uint64_t>(k.viewport_y_bits) << 32) | k.phase_scale_bits);
+        mix((static_cast<std::uint64_t>(k.phase_ox_bits) << 32) | k.phase_oy_bits);
+        return h;
+    }
+};
+
+struct UiCachedSvgBitmap {
+    int width = 0;
+    int height = 0;
+    std::vector<std::uint8_t> bgra;
+};
+#endif
+
+/** Byte-bounded O(1) LRU cache shared by retained UI raster caches. */
+template <typename Key, typename Value, typename Hash = std::hash<Key>> class ByteLruCache {
+    struct Entry {
+        Value value;
+        std::size_t bytes = 0;
+        typename std::list<const Key*>::iterator lru;
+    };
+
+    std::size_t max_bytes_ = 0;
+    std::size_t total_bytes_ = 0;
+    std::unordered_map<Key, Entry, Hash> entries_;
+    std::list<const Key*> order_;
+
+public:
+    explicit ByteLruCache(std::size_t max_bytes) : max_bytes_(max_bytes) {}
+
+    const Value* find(const Key& key) {
+        const auto found = entries_.find(key);
+        if (found == entries_.end())
+            return nullptr;
+        order_.splice(order_.end(), order_, found->second.lru);
+        return &found->second.value;
+    }
+
+    void put(Key key, Value value, std::size_t entry_bytes) {
+        if (entry_bytes > max_bytes_)
+            return;
+        if (const auto existing = entries_.find(key); existing != entries_.end()) {
+            total_bytes_ -= existing->second.bytes;
+            order_.erase(existing->second.lru);
+            entries_.erase(existing);
+        }
+        while (total_bytes_ + entry_bytes > max_bytes_ && !order_.empty()) {
+            const auto victim = entries_.find(*order_.front());
+            order_.pop_front();
+            if (victim != entries_.end()) {
+                total_bytes_ -= victim->second.bytes;
+                entries_.erase(victim);
+            }
+        }
+        const auto [inserted, added] =
+            entries_.emplace(std::move(key), Entry{std::move(value), entry_bytes, {}});
+        if (added) {
+            inserted->second.lru = order_.insert(order_.end(), &inserted->first);
+            total_bytes_ += entry_bytes;
+        }
+    }
+
+    void clear() {
+        order_.clear();
+        entries_.clear();
+        total_bytes_ = 0;
+    }
+};
+
+#if BBLITE_UI_INLINE_SVG
+using UiSvgRasterCache =
+    ByteLruCache<UiSvgRasterCacheKey, UiCachedSvgBitmap, UiSvgRasterCacheKeyHash>;
 #endif
 
 /**
@@ -1296,6 +1390,9 @@ public:
     enum class SvgLayer { None, Sampled, Enlarged };
     SvgLayer svg_layer = SvgLayer::None;
     UiSvgRasterPhase svg_raster_phase(Rml::Element& element) const;
+    /** Realm-scoped byte-bounded LRU cache of unfiltered inline SVG rasters (shared by weak_ptr). */
+    std::shared_ptr<UiSvgRasterCache> svg_raster_cache =
+        std::make_shared<UiSvgRasterCache>(8u * 1024u * 1024u);
 
     /**
      * An SVG image LunaSVG rasterizes at `raster_density`. RmlUi scales a texture's dimensions
@@ -1475,13 +1572,8 @@ private:
     std::unordered_map<ClipMaskCacheKey, std::shared_ptr<const ClipMaskData>, ClipMaskCacheKeyHash>
         clip_mask_cache;
     // Bit-exact LRU cache for untextured SaveLayerAsTexture snapshots (primarily RmlUi box shadows).
-    struct SavedLayerCacheEntry {
-        std::shared_ptr<const std::vector<std::uint8_t>> rgba;
-        std::list<const std::string*>::iterator lru;
-    };
-    std::unordered_map<std::string, SavedLayerCacheEntry> saved_layer_cache;
-    std::list<const std::string*> saved_layer_cache_order;
-    std::size_t saved_layer_cache_bytes = 0;
+    ByteLruCache<std::string, std::shared_ptr<const std::vector<std::uint8_t>>> saved_layer_cache{
+        16u * 1024u * 1024u};
     UiSnapshotScratch snapshot_scratch;
     std::vector<UiRenderVertex> clip_vertices_scratch;
     std::vector<UiClipTriangle> clip_pieces_scratch;
@@ -1517,9 +1609,14 @@ public:
     explicit UiSvgRootElement(const Rml::String& tag) : Rml::ElementSVG(tag) {
         UseDemandUpdates();
     }
+    void SetInnerRML(const Rml::String& rml) override {
+        raster_source = rml.empty() ? nullptr : std::make_shared<const std::string>(rml);
+        Rml::ElementSVG::SetInnerRML(rml);
+    }
     Rasterizer GetRasterizer(Rml::Vector2f viewport) const override;
     void OnRender() override;
     UiSvgRasterPhase raster_phase;
+    std::shared_ptr<const std::string> raster_source;
     std::shared_ptr<const UiSvgFilters> filters;
     std::function<std::optional<UiElementHandle>(Rml::Vector2f)> hit;
     bool own_events = true;

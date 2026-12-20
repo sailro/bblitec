@@ -737,14 +737,10 @@ inline std::vector<std::uint8_t> snapshot_ui_layer(const UiRenderFrame& frame,
                 b += cell[k][2];
                 a += cell[k][3];
             }
-            out_row[x * 4 + 0] =
-                static_cast<std::uint8_t>(std::clamp(std::lround(r * inv_ss), 0l, 255l));
-            out_row[x * 4 + 1] =
-                static_cast<std::uint8_t>(std::clamp(std::lround(g * inv_ss), 0l, 255l));
-            out_row[x * 4 + 2] =
-                static_cast<std::uint8_t>(std::clamp(std::lround(b * inv_ss), 0l, 255l));
-            out_row[x * 4 + 3] =
-                static_cast<std::uint8_t>(std::clamp(std::lround(a * inv_ss), 0l, 255l));
+            out_row[x * 4 + 0] = round_u8_clamped(r * inv_ss);
+            out_row[x * 4 + 1] = round_u8_clamped(g * inv_ss);
+            out_row[x * 4 + 2] = round_u8_clamped(b * inv_ss);
+            out_row[x * 4 + 3] = round_u8_clamped(a * inv_ss);
         }
     }
     release_layers();

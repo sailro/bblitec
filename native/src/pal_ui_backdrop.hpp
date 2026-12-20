@@ -695,6 +695,31 @@ inline std::vector<UiClipTriangle> subtract_ui_masks(std::vector<UiClipTriangle>
     return left;
 }
 
+/**
+ * Exact inline round-half-away-from-zero clamped to [0, 255], matching
+ * `static_cast<std::uint8_t>(std::clamp(std::lround(v), 0l, 255l))` for finite inputs
+ * in range, while saturating non-positive/NaN values to 0 and values >= 255 to 255.
+ */
+inline std::uint8_t round_u8_clamped(float value) noexcept {
+    if (!(value > 0.0f))
+        return 0u;
+    if (value >= 255.0f)
+        return 255u;
+    const int truncated = static_cast<int>(value);
+    return static_cast<std::uint8_t>(
+        truncated + (value - static_cast<float>(truncated) >= 0.5f ? 1 : 0));
+}
+
+inline std::uint8_t round_u8_clamped(double value) noexcept {
+    if (!(value > 0.0))
+        return 0u;
+    if (value >= 255.0)
+        return 255u;
+    const int truncated = static_cast<int>(value);
+    return static_cast<std::uint8_t>(
+        truncated + (value - static_cast<double>(truncated) >= 0.5 ? 1 : 0));
+}
+
 inline void append_interpolated_ui_pieces(std::vector<UiRenderVertex>& vertices,
                                           const std::array<UiRenderVertex, 3>& source,
                                           const UiClipTriangle& triangle, float area,
@@ -707,9 +732,7 @@ inline void append_interpolated_ui_pieces(std::vector<UiRenderVertex>& vertices,
             const auto number = [&](auto field) {
                 return a * (source[0].*field) + b * (source[1].*field) + c * (source[2].*field);
             };
-            const auto color = [&](auto field) {
-                return static_cast<std::uint8_t>(std::clamp(std::lround(number(field)), 0l, 255l));
-            };
+            const auto color = [&](auto field) { return round_u8_clamped(number(field)); };
             vertices.push_back({point[0], point[1], color(&UiRenderVertex::red),
                                 color(&UiRenderVertex::green), color(&UiRenderVertex::blue),
                                 color(&UiRenderVertex::alpha), number(&UiRenderVertex::u),

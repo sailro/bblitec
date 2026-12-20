@@ -2276,6 +2276,17 @@ void UiRmlRuntime::sync_tree() {
             bool pruned_any = false;
             clear_dirty_handles();
             std::vector<std::uint32_t> newly_added_list;
+            const auto is_nonlocal_form_control = [](const UiElementRecord& rec,
+                                                     bool newly_added) -> bool {
+                if (rec.tag == "input") {
+                    const auto type_it = rec.attributes.find("type");
+                    return type_it != rec.attributes.end() &&
+                           ascii_iequals(type_it->second, "radio");
+                }
+                if (newly_added)
+                    return rec.tag == "option";
+                return rec.tag == "fieldset" || rec.tag == "select" || rec.tag == "option";
+            };
             if (has_structural) {
                 const auto prune_subtree = [&](const auto& self, std::uint32_t idx) -> void {
                     if (idx >= projected_elements.size() || idx >= engine.ui_elements.size())
@@ -2315,8 +2326,7 @@ void UiRmlRuntime::sync_tree() {
                         return;
                     connect_projected_node(h.value);
                     const auto& rec = engine.ui_elements[h.value];
-                    if (rec.tag == "input" || rec.tag == "fieldset" || rec.tag == "select" ||
-                        rec.tag == "option")
+                    if (is_nonlocal_form_control(rec, true))
                         last_sync_had_form_state_dirty = true;
                     for (const UiElementHandle c : rec.children)
                         self(self, c);
@@ -2755,11 +2765,10 @@ void UiRmlRuntime::sync_tree() {
                 if (!reachable_scratch[index])
                     continue;
                 const auto& record = engine.ui_elements[index];
-                if (record.tag == "input" || record.tag == "fieldset" || record.tag == "select" ||
-                    record.tag == "option")
-                    last_sync_had_form_state_dirty = true;
                 const bool was_newly_added =
                     index < newly_added_scratch.size() && newly_added_scratch[index] != 0;
+                if (is_nonlocal_form_control(record, was_newly_added))
+                    last_sync_had_form_state_dirty = true;
                 if (was_newly_added) {
                     if (record.tag == "option" && record.parent.value < engine.ui_elements.size() &&
                         engine.ui_elements[record.parent.value].tag == "select" &&

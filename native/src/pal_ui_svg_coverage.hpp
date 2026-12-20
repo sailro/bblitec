@@ -27,8 +27,7 @@ void raster(lunasvg::Bitmap& bitmap, const lunasvg::Box& box, const CanvasRgba& 
             const double keep = 1.0 - amount * paint.alpha / 255.0;
             auto* pixel = row + x * 4;
             for (int i = 0; i < 4; ++i)
-                pixel[i] =
-                    static_cast<std::uint8_t>(std::lround(amount * bgra[i] + keep * pixel[i]));
+                pixel[i] = round_u8_clamped(amount * bgra[i] + keep * pixel[i]);
         }
     }
 }
@@ -64,7 +63,7 @@ inline void clip_viewport(lunasvg::Bitmap& bitmap, const lunasvg::Box& ink,
         auto* pixel = bitmap.data() + static_cast<std::size_t>(y) * bitmap.stride() + x * 4;
         const double coverage = rect_coverage(u, v);
         for (int i = 0; i < 4; i++)
-            pixel[i] = static_cast<std::uint8_t>(std::lround(coverage * pixel[i]));
+            pixel[i] = round_u8_clamped(coverage * pixel[i]);
     };
     if (clip_top)
         for (int x = 0; x < w; ++x)
@@ -261,8 +260,7 @@ inline void apply_shadow(lunasvg::Bitmap& shape, const RasterShadow& effect) {
                 std::lerp(double(sample(u, v + 1)), double(sample(u + 1, v + 1)), fx), fy);
             const double amount = coverage * (1. - pixel[3] / 255.);
             for (int c = 0; c < 4; ++c)
-                pixel[c] =
-                    std::uint8_t(std::clamp(std::lround(pixel[c] + amount * bgra[c]), 0l, 255l));
+                pixel[c] = round_u8_clamped(pixel[c] + amount * bgra[c]);
         }
     }
 }
@@ -322,8 +320,7 @@ inline void draw_image(lunasvg::Bitmap& target, const lunasvg::Element& image,
                         v = float(std::clamp(src.y / bitmap.height, 0., 1.));
             for (int c = 0; c < 4; ++c) {
                 const int channel = c == 3 ? 3 : 2 - c;
-                out[c] =
-                    static_cast<std::uint8_t>(std::lround(alpha * sampler.sample(u, v, channel)));
+                out[c] = round_u8_clamped(alpha * sampler.sample(u, v, channel));
             }
         }
     }
@@ -429,8 +426,7 @@ inline lunasvg::Bitmap filtered(lunasvg::Document& document, int width, int heig
             for (int x = start; x < std::min(width, right); ++x, src += 4, dst += 4) {
                 const float keep = 1.f - opacity * src[3] / 255.f;
                 for (int c = 0; c < 4; ++c)
-                    dst[c] = std::uint8_t(
-                        std::clamp(std::lround(opacity * src[c] + keep * dst[c]), 0l, 255l));
+                    dst[c] = round_u8_clamped(opacity * src[c] + keep * dst[c]);
             }
         }
     }
