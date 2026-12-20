@@ -5357,6 +5357,17 @@ calls_tagged_closure(const ResolvedTaggedMethod& resolved, const void* tag) noex
     return {};
 }
 
+template <typename Environment>
+[[nodiscard]] inline TaggedClosureEnv<Environment>
+calls_tagged_closure(const Value& value, const void* tag) noexcept {
+    const auto* fn = value.get_if<Function>();
+    if (!fn)
+        return {};
+    if (auto* env = fn->tagged_environment<Environment>(tag))
+        return {*fn, env};
+    return {};
+}
+
 /**
  * Whether `object.key` is, through the site's cache, an own property holding a
  * tagged closure matching `tag`: returns a retaining handle to its live

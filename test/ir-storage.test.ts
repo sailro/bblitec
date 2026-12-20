@@ -1633,12 +1633,39 @@ console.log(runSealed(2));
         fileName: resolve("sealed-closed-method-d6.ts"),
     });
     assert.match(sealed.cpp, /calls_tagged_closure</);
+    assert.match(sealed.cpp, /bbl::ir::field_in\(/);
+    assert.doesNotMatch(sealed.cpp, /bbl::ir::MethodCache\b/);
+    assert.doesNotMatch(sealed.cpp, /bbl::ir::resolve_tagged_method\(/);
     assert.match(
         sealed.cpp,
         /Unexpected receiver in closed-set interface method call/,
     );
     assert.doesNotMatch(sealed.cpp, /call_resolved_tagged\(/);
 
+    // Multi-target closedMethodCall whose receiver is sealed across all targets
+    // also omits the dead call_resolved_tagged fallback (D7b Pass 3b).
+    const sealedPolySource = `
+interface Calc { tag: number; compute(x: number): number; }
+function runSealedPoly(c: Calc, x: number): number {
+    return c.compute(x);
+}
+let bias = 1;
+const w1: Calc = { tag: 1, compute(x: number) { return x + bias + this.tag; } };
+const w2: Calc = { tag: 2, compute(x: number) { return x * 2 + bias + this.tag; } };
+bias += 1;
+console.log(runSealedPoly(w1, 3), runSealedPoly(w2, 4));
+`;
+    const sealedPoly = compileIrSource(sealedPolySource, {
+        fileName: resolve("sealed-poly-closed-method-d7b.ts"),
+    });
+    assert.match(
+        sealedPoly.cpp,
+        /Unexpected receiver in closed-set interface method call/,
+    );
+    assert.doesNotMatch(sealedPoly.cpp, /call_resolved_tagged\(/);
+
+    // An unsealed receiver (e.g. spread-called parameter) must keep the dynamic
+    // call_resolved_tagged fallback.
     const unsealedSource = `
 interface Calc { tag: number; compute(x: number): number; }
 function runUnsealed(c: Calc, x: number): number {
@@ -1648,7 +1675,9 @@ let bias = 1;
 const w1: Calc = { tag: 1, compute(x: number) { return x + bias + this.tag; } };
 const w2: Calc = { tag: 2, compute(x: number) { return x * 2 + bias + this.tag; } };
 bias += 1;
-console.log(runUnsealed(w1, 3), runUnsealed(w2, 4));
+const args1: [Calc, number] = [w1, 3];
+const args2: [Calc, number] = [w2, 4];
+console.log(runUnsealed(...args1), runUnsealed(...args2));
 `;
     const unsealed = compileIrSource(unsealedSource, {
         fileName: resolve("unsealed-closed-method-d6.ts"),
@@ -1749,4 +1778,223 @@ console.log(r.x, r.y);
         fileName: resolve("self-spread-cycle-d6.ts"),
     });
     assert.match(selfSpreadCycle.cpp, /->f\d+_x\s*=/);
+});
+
+test("emits direct double arithmetic for -, *, /, %, ** when one operand cannot be BigInt (D7b Pass 1)", () => {
+    const directSource = `
+function compute(raw: unknown, flag: boolean): number {
+    const a = (raw as any) - 2;
+    const b = 3 * (raw as any);
+    const c = (raw as any) / (flag as any ? 2 : 4);
+    const d = (raw as any) % 5;
+    const e = (raw as any) ** 2;
+    const f = (raw as any) - flag;
+    return a + b + c + d + e + f;
+}
+console.log(compute(10, true));
+`;
+    const direct = compileIrSource(directSource, {
+        fileName: resolve("direct-double-arith-d7b.ts"),
+    });
+    assert.match(direct.cpp, /bbl::ir::to_number\(/);
+    assert.doesNotMatch(direct.cpp, /bbl::ir::arithmetic\(/);
+
+    // BigInt + dynamic value must keep bbl::ir::arithmetic (both may be BigInt).
+    const bigintSource = `
+function subBigInt(raw: unknown): unknown {
+    return 10n - (raw as any);
+}
+console.log(subBigInt(3n));
+`;
+    const bigintCompiled = compileIrSource(bigintSource, {
+        fileName: resolve("bigint-value-arith-d7b.ts"),
+    });
+    assert.match(bigintCompiled.cpp, /bbl::ir::arithmetic\(/);
+
+    // Two dynamic values must keep bbl::ir::arithmetic (both may be BigInt).
+    const bothValueSource = `
+function mulDyn(a: unknown, b: unknown): unknown {
+    return (a as any) * (b as any);
+}
+console.log(mulDyn(2, 3));
+`;
+    const bothValue = compileIrSource(bothValueSource, {
+        fileName: resolve("both-value-arith-d7b.ts"),
+    });
+    assert.match(bothValue.cpp, /bbl::ir::arithmetic\(/);
+
+    // '+' with value + number must keep bbl::ir::add (string concatenation).
+    const addSource = `
+function addDyn(raw: unknown): unknown {
+    return (raw as any) + 1;
+}
+console.log(addDyn("x"));
+`;
+    const addCompiled = compileIrSource(addSource, {
+        fileName: resolve("add-value-number-d7b.ts"),
+    });
+    assert.match(addCompiled.cpp, /bbl::ir::add\(/);
+});
+
+test("keeps T | null locals as std::optional when no store can produce undefined (D7b Pass 2)", () => {
+    const cleanSource = `
+function findHeading(ok: boolean): number | null {
+    if (ok) return 1.5;
+    return null;
+}
+function run(ok: boolean, arr: number[]): number {
+    let heading: number | null = null;
+    if (ok) heading = 42;
+    const fromFn = findHeading(ok);
+    const fromCoalesce: number | null = arr[0] ?? null;
+    let out = 0;
+    if (heading !== null) out += heading;
+    if (fromFn !== null) out += fromFn;
+    if (fromCoalesce !== null) out += fromCoalesce;
+    return out;
+}
+console.log(run(true, [7]));
+`;
+    const clean = compileIrSource(cleanSource, {
+        fileName: resolve("optional-null-clean-d7b.ts"),
+    });
+    assert.match(clean.cpp, /std::optional<double>\s+l\d+_heading\b/);
+    assert.match(clean.cpp, /std::optional<double>\s+l\d+_fromFn\b/);
+    assert.match(clean.cpp, /std::optional<double>\s+l\d+_fromCoalesce\b/);
+    assert.match(clean.cpp, /\bdouble\s+l\d+_out\b/);
+
+    // Soundness counterexamples: any undefined store, unchecked read,
+    // uninitialized declaration, or implicit-return call must degrade T | null
+    // to bbl::ir::Value so undefined is not conflated with null.
+    const poisonedSource = `
+function maybeImplicit(ok: boolean): number | null {
+    if (ok) return 1;
+    return undefined as unknown as null;
+}
+function runPoisoned(ok: boolean, arr: number[]): unknown {
+    let fromUndef: number | null = null;
+    if (ok) fromUndef = undefined as unknown as number | null;
+    let fromElem: number | null = null;
+    if (ok) fromElem = arr[0];
+    let uninit: number | null;
+    if (ok) uninit = 5;
+    const fromCall: number | null = maybeImplicit(ok);
+    return [fromUndef, fromElem, uninit!, fromCall];
+}
+console.log(runPoisoned(false, []));
+`;
+    const poisoned = compileIrSource(poisonedSource, {
+        fileName: resolve("optional-null-poisoned-d7b.ts"),
+    });
+    assert.match(poisoned.cpp, /bbl::ir::Value\s+l\d+_fromUndef\b/);
+    assert.match(poisoned.cpp, /bbl::ir::Value\s+l\d+_fromElem\b/);
+    assert.match(poisoned.cpp, /bbl::ir::Value\s+l\d+_uninit\b/);
+    assert.match(poisoned.cpp, /bbl::ir::Value\s+l\d+_fromCall\b/);
+});
+
+test("seals this calls inside closedMethodOnly non-subclassed class methods (D7b Pass 3c)", () => {
+    const thisSealedSource = `
+class Counter {
+    value: number;
+    constructor(v: number) {
+        this.value = v;
+    }
+    step(n: number): number {
+        return this.value + n;
+    }
+    run(n: number): number {
+        return this.step(n) + 1;
+    }
+}
+const c = new Counter(10);
+console.log(c.run(5));
+`;
+    const thisSealed = compileIrSource(thisSealedSource, {
+        fileName: resolve("this-sealed-method-d7b.ts"),
+    });
+    assert.doesNotMatch(thisSealed.cpp, /call_resolved_tagged\(/);
+});
+
+test("degrades T | null locals on string-literal union struct index and Map<string, number | undefined> entry reads", () => {
+    const unionIndexSource = `
+interface Box { a: number; b?: number }
+function readUnion(flag: boolean): unknown {
+    const box: Box = flag ? { a: 1, b: 2 } : { a: 1 };
+    const key: "a" | "b" = flag ? "a" : "b";
+    let fromUnion: number | null = null;
+    fromUnion = box[key] as number | null;
+    return fromUnion;
+}
+console.log(readUnion(false));
+`;
+    const unionIndex = compileIrSource(unionIndexSource, {
+        fileName: resolve("optional-null-union-index.ts"),
+    });
+    assert.match(unionIndex.cpp, /bbl::ir::Value\s+l\d+_fromUnion\b/);
+
+    const mapEntrySource = `
+function readMapEntry(): unknown {
+    const m = new Map<string, number | undefined>();
+    m.set("k", undefined);
+    m.set("n", 1);
+    let fromMap: number | null = null;
+    for (const entry of m) {
+        fromMap = entry[1] as number | null;
+    }
+    return fromMap;
+}
+console.log(readMapEntry());
+`;
+    const mapEntry = compileIrSource(mapEntrySource, {
+        fileName: resolve("optional-null-map-entry.ts"),
+    });
+    assert.match(mapEntry.cpp, /bbl::ir::Value\s+l\d+_fromMap\b/);
+});
+
+test("does not seal parameter method calls when an untracked target flows through super.run(...)", () => {
+    const superCallSource = `
+interface Runner {
+    step(): number;
+}
+class TrackedRunner implements Runner {
+    step(): number {
+        return 1;
+    }
+}
+class Base {
+    run(target: Runner): number {
+        return target.step();
+    }
+}
+class Sub extends Base {
+    override run(target: Runner): number {
+        return super.run(target);
+    }
+}
+const b = new Base();
+const s = new Sub();
+const untrackedTarget = JSON.parse("{}") as Runner;
+console.log(b.run(new TrackedRunner()), s.run(untrackedTarget));
+`;
+    const fileName = resolve("super-method-untracked-arg.ts");
+    const { program, checker, sourceFile } = createCompilerProgram(
+        superCallSource,
+        fileName,
+    );
+    const ir = lowerProgram(program, checker, sourceFile);
+    const storage = analyzeStorage(ir, checker);
+    const baseRun = ir.classes
+        .find((cls) => cls.name === "Base")!
+        .methods.get("run")!;
+    let stepCall: IrExpression | undefined;
+    walkFunction(baseRun, (expr) => {
+        if (
+            expr.kind === "call" &&
+            expr.callee.kind === "method" &&
+            expr.callee.name === "step"
+        )
+            stepCall = expr;
+    });
+    assert.ok(stepCall, "target.step() call inside Base.run should exist");
+    assert.equal(storage.sealedMethod(stepCall), false);
 });

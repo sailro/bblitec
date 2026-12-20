@@ -2270,6 +2270,18 @@ export function analyzeNativeAllocations(
                                                 );
                                     }
                                 }
+                        } else if (value.callee.kind === "super-method") {
+                            const method = classMethod(
+                                value.callee.class,
+                                value.callee.name,
+                            );
+                            if (method)
+                                method.parameters.forEach((parameter, index) =>
+                                    stored(
+                                        nodes.get(parameter.local),
+                                        value.arguments[index]?.value,
+                                    ),
+                                );
                         } else if (
                             value.callee.kind === "intrinsic" &&
                             value.callee.receiver
@@ -4334,24 +4346,35 @@ export function analyzeNativeAllocations(
     for (const native of all)
         if (escaped.has(find(native)))
             dynamic.set(native, reasons.get(find(native))!);
-    // Compute sealed single-target closed method calls after the escape fixpoint:
+    // Compute sealed closed method calls after the escape fixpoint:
     // a receiver is sealed only when every possible value entering it came through
     // tracked allocations and no escaped/leaked object or untracked caller can feed it.
     const unsealedParamsOf = new Set<IrFunction>(unsealedFunctions);
     for (const cls of program.classes) {
         if (cls.construct) unsealedParamsOf.add(cls.construct);
-        for (const method of cls.methods.values()) unsealedParamsOf.add(method);
+        for (const method of cls.methods.values())
+            if (
+                !closedMethodOnly.has(method) &&
+                !neverCalledDynamically.has(method)
+            )
+                unsealedParamsOf.add(method);
         for (const acc of cls.accessors.values()) {
             if (acc.get) unsealedParamsOf.add(acc.get);
             if (acc.set) unsealedParamsOf.add(acc.set);
         }
     }
     const unsealedLocals = new Set<IrLocal>();
+    const enclosingFunction = new Map<IrExpression, IrFunction>();
     for (const fn of program.functions)
         walkFunction(
             fn,
             (expr) => {
-                if (expr.kind === "closure")
+                if (expr.kind === "this") enclosingFunction.set(expr, fn);
+                if (
+                    expr.kind === "closure" &&
+                    !neverCalledDynamically.has(expr.function) &&
+                    !closedMethodOnly.has(expr.function)
+                )
                     unsealedParamsOf.add(expr.function);
                 else if (
                     expr.kind === "call" &&
@@ -4359,6 +4382,17 @@ export function analyzeNativeAllocations(
                     expr.arguments.some((a) => a.spread)
                 )
                     unsealedParamsOf.add(expr.callee.function);
+                else if (
+                    expr.kind === "call" &&
+                    expr.callee.kind === "super-method" &&
+                    expr.arguments.some((a) => a.spread)
+                ) {
+                    const method = classMethod(
+                        expr.callee.class,
+                        expr.callee.name,
+                    );
+                    if (method) unsealedParamsOf.add(method);
+                }
             },
             (stmt) => {
                 if (stmt.kind === "for-of" || stmt.kind === "for-in")
@@ -4369,62 +4403,6 @@ export function analyzeNativeAllocations(
         );
     for (const fn of unsealedParamsOf)
         for (const param of fn.parameters) unsealedLocals.add(param.local);
-    const sealedMethodCalls = new Set<IrExpression>();
-    const receiverIsSealed = (expr: IrExpression): boolean => {
-        if (primitiveUnionMembers(checker, expr.type).length > 0) return false;
-        const exprNode = nodes.get(expr);
-        if (
-            exprNode &&
-            (untrackedPlaces.has(exprNode) || variantPlaces.has(exprNode))
-        )
-            return false;
-        const r = unview(expr);
-        if (r !== expr && primitiveUnionMembers(checker, r.type).length > 0)
-            return false;
-        if (r.kind === "local") {
-            if (
-                unsealedLocals.has(r.local) ||
-                primitiveUnionMembers(checker, r.local.type).length > 0
-            )
-                return false;
-            const localNode = nodes.get(r.local);
-            return (
-                localNode !== undefined &&
-                !untrackedPlaces.has(localNode) &&
-                !variantPlaces.has(localNode) &&
-                (placeStores.get(localNode)?.length ?? 0) > 0
-            );
-        }
-        if (
-            r.kind === "new" ||
-            r.kind === "object" ||
-            r.kind === "object-members"
-        )
-            return true;
-        if (r.kind === "property") {
-            if (!receiverIsSealed(r.object)) return false;
-            const owners = holds(r.object);
-            return (
-                owners.length > 0 &&
-                owners.every((owner) => {
-                    if (
-                        !isLayout(owner) ||
-                        leakedAllocations.has(owner) ||
-                        !isCandidate(owner) ||
-                        escaped.has(find(owner))
-                    )
-                        return false;
-                    const slot = fields.get(`${owner.id}.${r.name}`);
-                    return (
-                        slot !== undefined &&
-                        !untrackedPlaces.has(slot) &&
-                        !variantPlaces.has(slot)
-                    );
-                })
-            );
-        }
-        return false;
-    };
     // Refine `reshaped` using whole-program `untracked` and escape analysis for
     // `Object.assign` calls: a mixed tracked + untracked source can carry excess
     // own properties at run time and reshape `target`, so `sealedMethodCalls`
@@ -4470,9 +4448,79 @@ export function analyzeNativeAllocations(
             }
         }
     }
+    const sealedMethodCalls = new Set<IrExpression>();
+    const receiverIsSealed = (expr: IrExpression): boolean => {
+        if (primitiveUnionMembers(checker, expr.type).length > 0) return false;
+        const exprNode = nodes.get(expr);
+        if (
+            exprNode &&
+            (untrackedPlaces.has(exprNode) || variantPlaces.has(exprNode))
+        )
+            return false;
+        const r = unview(expr);
+        if (r !== expr && primitiveUnionMembers(checker, r.type).length > 0)
+            return false;
+        if (r.kind === "this") {
+            const enclosing = enclosingFunction.get(r);
+            const cls = enclosing?.owner;
+            return (
+                enclosing !== undefined &&
+                cls !== undefined &&
+                [...cls.methods.values()].includes(enclosing) &&
+                !subclassed.has(cls) &&
+                !leakedAllocations.has(cls.layout) &&
+                !reshapedLayouts.has(cls.layout) &&
+                (closedMethodOnly.has(enclosing) ||
+                    neverCalledDynamically.has(enclosing))
+            );
+        }
+        if (r.kind === "local") {
+            if (
+                unsealedLocals.has(r.local) ||
+                primitiveUnionMembers(checker, r.local.type).length > 0
+            )
+                return false;
+            const localNode = nodes.get(r.local);
+            return (
+                localNode !== undefined &&
+                !untrackedPlaces.has(localNode) &&
+                !variantPlaces.has(localNode) &&
+                (placeStores.get(localNode)?.length ?? 0) > 0
+            );
+        }
+        if (
+            r.kind === "new" ||
+            r.kind === "object" ||
+            r.kind === "object-members"
+        )
+            return true;
+        if (r.kind === "property") {
+            if (!receiverIsSealed(r.object)) return false;
+            const owners = holds(r.object);
+            return (
+                owners.length > 0 &&
+                owners.every((owner) => {
+                    if (
+                        !isLayout(owner) ||
+                        leakedAllocations.has(owner) ||
+                        !isCandidate(owner) ||
+                        escaped.has(find(owner))
+                    )
+                        return false;
+                    const slot = fields.get(`${owner.id}.${r.name}`);
+                    return (
+                        slot !== undefined &&
+                        !untrackedPlaces.has(slot) &&
+                        !variantPlaces.has(slot)
+                    );
+                })
+            );
+        }
+        return false;
+    };
     for (const [call, targets] of closedMethodCalls) {
         if (
-            targets.length !== 1 ||
+            targets.length === 0 ||
             call.kind !== "call" ||
             call.callee.kind !== "method"
         )

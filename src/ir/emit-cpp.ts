@@ -10988,8 +10988,27 @@ class ProgramEmitter {
                     operator === "**"
                         ? `bbl::js::BigInt::pow(${l}, ${r})`
                         : `(${l} ${operator} ${r})`;
+                const admitsBigInt = (kind: Held): boolean => {
+                    const inner = optionalOf(kind)?.value ?? kind;
+                    return (
+                        inner === "bigint" ||
+                        (variantOf(inner)?.members.includes("bigint") ?? false)
+                    );
+                };
+                const guaranteedNonBigIntPrimitive = (kind: Held): boolean => {
+                    const inner = optionalOf(kind)?.value ?? kind;
+                    return (
+                        inner === "number" ||
+                        inner === "boolean" ||
+                        inner === "string"
+                    );
+                };
                 if (both("bigint")) return combine("bigint", bigints);
-                if (!kinds.includes("value") && !kinds.includes("bigint"))
+                if (
+                    !kinds.some(admitsBigInt) &&
+                    (!kinds.includes("value") ||
+                        kinds.some(guaranteedNonBigIntPrimitive))
+                )
                     return combine("number", (l, r) =>
                         numbers(number(l, left.held), number(r, right.held)),
                     );
@@ -14139,7 +14158,15 @@ class ProgramEmitter {
         const directSealed =
             sealedSingle !== undefined &&
             (sealedSingle.kind === "class-method" || sealedZeroEnvClosure);
-        const cache = directSealed ? "" : this.cache("MethodCache");
+        const sealedClosureSlot =
+            !directSealed &&
+            sealedSingle?.kind === "closure" &&
+            site.kind === "call" &&
+            site.callee.kind === "method"
+                ? this.fieldSlot({ object: site.callee.receiver, name })
+                : undefined;
+        const cache =
+            directSealed || sealedClosureSlot ? "" : this.cache("MethodCache");
         const maxTargetParams = targets.reduce(
             (max, target) => Math.max(max, target.fn.parameters.length),
             0,
@@ -14225,6 +14252,50 @@ class ProgramEmitter {
                         held: result,
                     };
                 }
+                const spellClosureTarget = (
+                    fn: IrFunction,
+                    passed: string[],
+                ): {
+                    readonly fnName: string;
+                    readonly envType: string;
+                    readonly returned: string;
+                } => {
+                    const fnName = this.functionNames.get(fn)!;
+                    const branchResult = held(this.resultRepresentation(fn));
+                    const envType = this.closureEnvType(fn);
+                    const envCount =
+                        this.cellCaptures(fn).length +
+                        (this.withSelf.has(fn) && this.lexicalThis(fn) ? 1 : 0);
+                    const envArgs = Array.from(
+                        { length: envCount },
+                        (_, index) => `env->c${index}`,
+                    );
+                    const selfArg =
+                        this.withSelf.has(fn) && !this.lexicalThis(fn)
+                            ? ["object"]
+                            : [];
+                    const call = `${fnName}(${[...envArgs, ...selfArg, ...passed].join(", ")})`;
+                    return {
+                        fnName,
+                        envType,
+                        returned: this.convert(
+                            call,
+                            branchResult,
+                            result,
+                            node,
+                        ),
+                    };
+                };
+                if (sealedClosureSlot && sealedSingle?.kind === "closure") {
+                    const { fnName, envType, returned } = spellClosureTarget(
+                        sealedSingle.fn,
+                        buildPassed(sealedSingle.fn),
+                    );
+                    return {
+                        cpp: `[&](const bbl::ir::Value& object) -> ${returnType} { if ([[maybe_unused]] auto env = bbl::ir::calls_tagged_closure<${envType}>(bbl::ir::field_in(object, ${sealedClosureSlot}, ${key}), &${fnName}_tag)) return ${returned}; throw bbl::ir::Unsupported("Unexpected receiver in closed-set interface method call."); }(${receiverValue!})`,
+                        held: result,
+                    };
+                }
                 const branches: string[] = [];
                 for (const target of targets) {
                     const fn = target.fn;
@@ -14243,26 +14314,9 @@ class ProgramEmitter {
                             `if (bbl::ir::calls_method(resolved_, &${fnName}_thunk)) return ${returned};`,
                         );
                     } else {
-                        const envType = this.closureEnvType(fn);
-                        const envCount =
-                            this.cellCaptures(fn).length +
-                            (this.withSelf.has(fn) && this.lexicalThis(fn)
-                                ? 1
-                                : 0);
-                        const envArgs = Array.from(
-                            { length: envCount },
-                            (_, index) => `env->c${index}`,
-                        );
-                        const selfArg =
-                            this.withSelf.has(fn) && !this.lexicalThis(fn)
-                                ? ["object"]
-                                : [];
-                        const call = `${fnName}(${[...envArgs, ...selfArg, ...passed].join(", ")})`;
-                        const returned = this.convert(
-                            call,
-                            branchResult,
-                            result,
-                            node,
+                        const { envType, returned } = spellClosureTarget(
+                            fn,
+                            passed,
                         );
                         branches.push(
                             `if ([[maybe_unused]] auto env = bbl::ir::calls_tagged_closure<${envType}>(resolved_, &${fnName}_tag)) return ${returned};`,
