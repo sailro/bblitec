@@ -1693,7 +1693,8 @@ public:
 #endif
 
 #if BBLITE_MESH_GEOMETRY_UPDATE
-        void upload_indices(DawnMesh& gpu, const std::vector<std::uint32_t>& indices) {
+        void upload_indices(DawnMesh& gpu, const ModelGeometry&,
+                            const std::vector<std::uint32_t>& indices) {
             DawnGpuDevice{state.queue}.write_buffer(gpu.indices, 0, indices.data(),
                                                     indices.size() * sizeof(std::uint32_t));
 #if BBLITE_NODE_GEOMETRY_VARIANTS > 0

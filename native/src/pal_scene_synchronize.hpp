@@ -470,12 +470,13 @@ refresh_overlay_render_plans(Engine& engine, const std::vector<std::shared_ptr<S
  * here; it reaches the draw through the mesh block.
  *
  * `Rows` supplies the GPU writes: `write_mesh_blocks(scene, item,
- * mesh, gpu)`, `upload_vertices(gpu, geometry, mesh)`, `upload_indices(gpu, indices)` and
- * `upload_morph_weights(gpu, geometry, mesh)`.
+ * mesh, gpu)`, `upload_vertices(gpu, geometry, mesh)`, `upload_indices(gpu, geometry, indices)`
+ * and `upload_morph_weights(gpu, geometry, mesh)`.
  */
 template <class Mesh, class Rows>
 void sync_plan_mesh_rows(const Scene& scene, Engine& engine, const upstream::RenderPlan& plan,
-                         std::vector<Mesh>& meshes, Rows& rows) {
+                         std::vector<Mesh>& meshes, Rows& rows,
+                         [[maybe_unused]] std::vector<std::size_t>* synced_geometries = nullptr) {
     for (std::size_t index = 0; index < plan.items.size() && index < meshes.size(); ++index) {
         const upstream::RenderItem& item = plan.items[index];
         const MeshRecord& mesh = handle_at(engine.meshes, item.mesh);
@@ -483,18 +484,25 @@ void sync_plan_mesh_rows(const Scene& scene, Engine& engine, const upstream::Ren
         rows.write_mesh_blocks(scene, item, mesh, gpu);
 #if BBLITE_MESH_ATTRIBUTE_UPDATE || BBLITE_MESH_GEOMETRY_UPDATE
         const ModelGeometry& geometry = engine.geometries[item.geometry];
+        bool geometry_synced = false;
         if (gpu.attribute_version != geometry.attribute_version) {
             rows.upload_vertices(gpu, geometry, mesh);
             gpu.attribute_version = geometry.attribute_version;
+            geometry_synced = true;
         }
 #endif
 #if BBLITE_MESH_GEOMETRY_UPDATE
         if (gpu.index_version != geometry.index_version) {
             const auto& indices = mesh_gpu_indices(geometry);
-            rows.upload_indices(gpu, indices);
+            rows.upload_indices(gpu, geometry, indices);
             gpu.index_count = static_cast<std::uint32_t>(indices.size());
             gpu.index_version = geometry.index_version;
+            geometry_synced = true;
         }
+#endif
+#if BBLITE_MESH_ATTRIBUTE_UPDATE || BBLITE_MESH_GEOMETRY_UPDATE
+        if (geometry_synced && synced_geometries)
+            synced_geometries->push_back(item.geometry);
 #endif
 #if BBLITE_GPU_MORPH_STORAGE
         if (mesh.gpu_deformation)
@@ -649,14 +657,40 @@ SceneSyncOutcome synchronize_scene(SceneSyncState<Mesh>& sync, Backend& backend)
     // After the rebuild: the previous plan can still list a mesh this frame
     // retired, whose slot a new mesh may already hold.
     auto& rows = backend.mesh_rows();
-    sync_plan_mesh_rows(scene, engine, sync.render_plan, sync.meshes, rows);
+#if BBLITE_MESH_ATTRIBUTE_UPDATE || BBLITE_MESH_GEOMETRY_UPDATE
+    std::vector<std::size_t> synced_geometries;
+    std::vector<std::size_t>* const synced_ptr = &synced_geometries;
+#else
+    std::vector<std::size_t>* const synced_ptr = nullptr;
+#endif
+    sync_plan_mesh_rows(scene, engine, sync.render_plan, sync.meshes, rows, synced_ptr);
     auto overlay = std::next(sync.scenes.begin());
     for (std::size_t layer = 0;
          layer < sync.overlay_plans.size() && layer < sync.overlay_meshes.size();
          ++layer, ++overlay) {
         sync_plan_mesh_rows(**overlay, engine, sync.overlay_plans[layer],
-                            sync.overlay_meshes[layer], rows);
+                            sync.overlay_meshes[layer], rows, synced_ptr);
     }
+#if BBLITE_MESH_ATTRIBUTE_UPDATE || BBLITE_MESH_GEOMETRY_UPDATE
+    const auto clear_dirty = [&](std::size_t geometry_index) {
+        if (geometry_index < engine.geometries.size()) {
+            const ModelGeometry& geometry = engine.geometries[geometry_index];
+            geometry.dirty_vertices.clear(geometry.attribute_version);
+            geometry.dirty_indices.clear(geometry.index_version);
+        }
+    };
+    if (outcome.topology_updated) {
+        for (const upstream::RenderItem& item : sync.render_plan.items)
+            clear_dirty(item.geometry);
+        for (const upstream::RenderPlan& overlay_plan : sync.overlay_plans) {
+            for (const upstream::RenderItem& item : overlay_plan.items)
+                clear_dirty(item.geometry);
+        }
+    } else {
+        for (const std::size_t geometry_index : synced_geometries)
+            clear_dirty(geometry_index);
+    }
+#endif
     // RAF callbacks write ShaderMaterial storage: publish it with the
     // frame's other uploads, before anything binds it.
     backend.publish_storage();

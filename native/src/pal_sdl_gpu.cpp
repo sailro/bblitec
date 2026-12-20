@@ -1962,14 +1962,42 @@ public:
         }
 
         void upload_vertices(GpuMesh& gpu, const ModelGeometry& geometry, const MeshRecord& mesh) {
-            const std::size_t bytes = mesh_gpu_vertex_count(geometry) * sizeof(GpuVertex);
+            const std::size_t vertex_count = mesh_gpu_vertex_count(geometry);
+            const std::size_t bytes = vertex_count * sizeof(GpuVertex);
             if (bytes == 0) {
                 upload_geometry_stream(gpu.vertices, gpu.owns_vertex_buffer,
                                        SDL_GPU_BUFFERUSAGE_VERTEX, nullptr, 0);
+                gpu.uploaded_vertex_count = 0;
+                return;
+            }
+            bool node_capture_enabled = false;
+#if BBLITE_NODE_GEOMETRY_VARIANTS > 0
+            node_capture_enabled = state.node_capture.capture.enabled();
+#endif
+            const bool can_partial =
+                gpu.owns_vertex_buffer && gpu.uploaded_vertex_count == vertex_count &&
+                geometry.dirty_vertices.can_partial(gpu.attribute_version, vertex_count) &&
+                !node_capture_enabled;
+            if (can_partial) {
+                const std::size_t begin = geometry.dirty_vertices.begin;
+                const std::size_t end = geometry.dirty_vertices.end;
+                if (begin < end) {
+                    const std::size_t byte_offset = begin * sizeof(GpuVertex);
+                    const std::size_t byte_count = (end - begin) * sizeof(GpuVertex);
+                    void* staging = uploads.update_uninitialized(gpu.vertices, byte_offset,
+                                                                 byte_count);
+                    pack_mesh_gpu_vertex_range(geometry, mesh, begin, end, staging);
+                }
                 return;
             }
             void* staging = nullptr;
-            if (!gpu.owns_vertex_buffer) {
+            if (!gpu.owns_vertex_buffer || gpu.uploaded_vertex_count != vertex_count) {
+                if (gpu.owns_vertex_buffer && gpu.vertices) {
+                    uploads.discard(gpu.vertices);
+                    state.kept_buffers.release(state.device, gpu.vertices);
+                    gpu.vertices = nullptr;
+                    gpu.owns_vertex_buffer = false;
+                }
                 gpu.vertices = state.kept_buffers.upload_uninitialized(
                     uploads, SDL_GPU_BUFFERUSAGE_VERTEX, bytes, staging);
                 gpu.owns_vertex_buffer = true;
@@ -1977,6 +2005,7 @@ public:
                 staging = uploads.update_uninitialized(gpu.vertices, bytes);
             }
             pack_mesh_gpu_vertices(geometry, mesh, staging);
+            gpu.uploaded_vertex_count = vertex_count;
 #if BBLITE_NODE_GEOMETRY_VARIANTS > 0
             state.node_capture.update(gpu.vertices, staging, bytes);
 #endif
@@ -1984,9 +2013,35 @@ public:
 #endif
 
 #if BBLITE_MESH_GEOMETRY_UPDATE
-        void upload_indices(GpuMesh& gpu, const std::vector<std::uint32_t>& indices) {
+        void upload_indices(GpuMesh& gpu, const ModelGeometry& geometry,
+                            const std::vector<std::uint32_t>& indices) {
+            const std::size_t count = indices.size();
+            bool node_capture_enabled = false;
+#if BBLITE_NODE_GEOMETRY_VARIANTS > 0
+            node_capture_enabled = state.node_capture.capture.enabled();
+#endif
+            const bool can_partial =
+                gpu.owns_index_buffer && gpu.uploaded_index_count == count &&
+                geometry.dirty_indices.can_partial(gpu.index_version, count) &&
+                !node_capture_enabled;
+            if (can_partial) {
+                const std::size_t begin = geometry.dirty_indices.begin;
+                const std::size_t end = geometry.dirty_indices.end;
+                if (begin < end) {
+                    uploads.update(gpu.indices, begin * sizeof(std::uint32_t),
+                                   indices.data() + begin, (end - begin) * sizeof(std::uint32_t));
+                }
+                return;
+            }
+            if (gpu.owns_index_buffer && gpu.indices && gpu.uploaded_index_count != count) {
+                uploads.discard(gpu.indices);
+                state.kept_buffers.release(state.device, gpu.indices);
+                gpu.indices = nullptr;
+                gpu.owns_index_buffer = false;
+            }
             upload_geometry_stream(gpu.indices, gpu.owns_index_buffer, SDL_GPU_BUFFERUSAGE_INDEX,
-                                   indices.data(), indices.size() * sizeof(std::uint32_t));
+                                   indices.data(), count * sizeof(std::uint32_t));
+            gpu.uploaded_index_count = count;
         }
 #endif
 

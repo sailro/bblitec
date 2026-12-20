@@ -3491,6 +3491,47 @@ struct ModelGeometry {
     /** Bumped after each in-place procedural attribute upload. */
     std::uint64_t attribute_version = 0;
     /**
+     * Coalesced dirty element subrange since the last synchronized GPU upload.
+     * `base_version` records the geometry version when this range was cleared;
+     * a GPU mesh can apply the partial slice only when `!full` and its own
+     * uploaded version equals `base_version`.
+     */
+    struct DirtyRange {
+        std::size_t begin = 0;
+        std::size_t end = 0;
+        std::uint64_t base_version = 0;
+        bool full = true;
+
+        void mark_range(std::size_t range_begin, std::size_t range_end) noexcept {
+            if (full || range_begin >= range_end)
+                return;
+            if (begin == end) {
+                begin = range_begin;
+                end = range_end;
+            } else {
+                begin = std::min(begin, range_begin);
+                end = std::max(end, range_end);
+            }
+        }
+        void mark_all() noexcept {
+            full = true;
+            begin = 0;
+            end = 0;
+        }
+        void clear(std::uint64_t current_version) noexcept {
+            full = false;
+            begin = 0;
+            end = 0;
+            base_version = current_version;
+        }
+        [[nodiscard]] bool can_partial(std::uint64_t gpu_version,
+                                       std::size_t element_count) const noexcept {
+            return !full && gpu_version == base_version && end <= element_count;
+        }
+    };
+    mutable DirtyRange dirty_vertices;
+    mutable DirtyRange dirty_indices;
+    /**
      * Mesh records whose `geometry` names this slot. A factory gives each
      * mesh its own slot; only an imported-root clone copies a record and so
      * shares one. The count is what lets a removal free the slot without
@@ -3527,6 +3568,8 @@ inline void release_geometry_storage(ModelGeometry& geometry) {
     release_storage(geometry.morph_normals);
     release_storage(geometry.morph_tangents);
     release_storage(geometry.indices);
+    geometry.dirty_vertices.mark_all();
+    geometry.dirty_indices.mark_all();
 }
 
 /**

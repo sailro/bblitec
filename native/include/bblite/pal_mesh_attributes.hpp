@@ -113,6 +113,7 @@ inline void write_mesh_attribute_bytes(MeshAttributeBuffer buffer, double destin
             copy_attr(&ModelVertex::color, 4 * sizeof(float));
             break;
         }
+        buffer.geometry->dirty_vertices.mark_range(destination, destination + writable);
     }
     ++buffer.geometry->attribute_version;
 }

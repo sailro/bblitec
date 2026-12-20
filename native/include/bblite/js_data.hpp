@@ -152,21 +152,26 @@ template <typename T> class TypedArray;
 template <typename Values, typename Owner = Values> class TypedArraySlot;
 template <typename T> [[nodiscard]] T numeric_store_value(double value);
 
-/** Integer-indexed typed-array stores ignore absent indices, as JavaScript does. */
-template <typename Values> void typed_array_write(Values& values, double index, double value) {
-    if (!std::isfinite(index) || index < 0 || std::trunc(index) != index ||
-        index >= static_cast<double>(values.size()))
-        return;
-    values.store(static_cast<std::size_t>(index),
-                 numeric_store_value<typename Values::value_type>(value));
+/** Converts an in-bounds integer double index to `std::size_t`, or `std::nullopt`. */
+[[nodiscard]] inline std::optional<std::size_t> try_array_index(std::size_t length, double index) {
+    // Range-check against 2^63 before conversion so NaN, infinities,
+    // negatives and huge values never reach the cast; comparing the cast
+    // back to the source tests integrality without std::trunc/std::floor.
+    constexpr double signed_limit = 9223372036854775808.0; // 2^63
+    if (!(index >= 0.0 && index < signed_limit))
+        return std::nullopt;
+    const auto native = static_cast<std::int64_t>(index);
+    if (static_cast<double>(native) != index)
+        return std::nullopt;
+    const auto position = static_cast<std::size_t>(native);
+    return position < length ? std::optional<std::size_t>(position) : std::nullopt;
 }
 
-[[nodiscard]] inline std::size_t accepted_index(double index);
-
-/** The same for a numeric typed array: its integer index test, no trunc call. */
-template <typename T> void typed_array_write(TypedArray<T>& values, double index, double value) {
-    if (array_has_index(values, index))
-        values.store(accepted_index(index), numeric_store_value<T>(value));
+/** Integer-indexed typed-array stores ignore absent indices, as JavaScript does. */
+template <typename Values> void typed_array_write(Values& values, double index, double value) {
+    if (const auto position = try_array_index(values.size(), index)) {
+        values.store(*position, numeric_store_value<typename Values::value_type>(value));
+    }
 }
 
 /** Runs a JavaScript finally block on every exit from its native scope. */
@@ -1543,6 +1548,26 @@ public:
             static_cast<void>(count);
         }
     }
+    void append_range(const Array& items) {
+        if (items.empty())
+            return;
+        if (identity() == items.identity()) {
+            const Storage copied(*items.values_);
+            reserve_additional(copied.size());
+            values_->insert(values_->end(), copied.begin(), copied.end());
+            return;
+        }
+        reserve_additional(items.size());
+        values_->insert(values_->end(), items.begin(), items.end());
+    }
+    template <typename... Items> void append_values(Items&&... items) {
+        if constexpr (sizeof...(Items) > 0) {
+            std::array<T, sizeof...(Items)> staged{T(std::forward<Items>(items))...};
+            reserve_additional(staged.size());
+            for (auto& item : staged)
+                values_->push_back(std::move(item));
+        }
+    }
     void resize(std::size_t count) { values_->resize(count); }
     void clear() { values_->clear(); }
     iterator erase(iterator position) { return values_->erase(position); }
@@ -1586,6 +1611,21 @@ private:
     // allocation per push for the first four pushes. Start at a small
     // fixed capacity instead, so a short-lived list is one allocation.
     static constexpr std::size_t initial_push_capacity = 8;
+    void reserve_additional(std::size_t extra) {
+        if constexpr (!std::is_same_v<T, bool>) {
+            const std::size_t size = values_->size();
+            const std::size_t max_size = values_->max_size();
+            const std::size_t needed = extra > max_size - size ? max_size : size + extra;
+            const std::size_t cap = values_->capacity();
+            if (needed > cap) {
+                const std::size_t grown = cap == 0 ? initial_push_capacity
+                                                   : (cap > max_size / 2u ? max_size : cap * 2u);
+                values_->reserve(needed > grown ? needed : grown);
+            }
+        } else {
+            static_cast<void>(extra);
+        }
+    }
     void reserve_for_push() {
         if constexpr (!std::is_same_v<T, bool>) {
             if (values_->capacity() == 0) {
@@ -1626,11 +1666,8 @@ template <typename T, typename Iterable>
 inline void array_append(Array<T>& target, const Iterable& values) {
     // A spread of itself appends the elements it held before.
     if constexpr (std::is_same_v<Iterable, Array<T>>) {
-        if (target.identity() == values.identity()) {
-            const std::vector<T> copied(values.begin(), values.end());
-            target.insert(target.end(), copied.begin(), copied.end());
-            return;
-        }
+        target.append_range(values);
+        return;
     }
     if constexpr (std::is_same_v<decltype(values.begin()), decltype(values.end())>) {
         target.insert(target.end(), values.begin(), values.end());
@@ -6088,21 +6125,7 @@ template <typename T> inline void array_grow_filled(Array<T>&& values, double co
 }
 
 template <typename T> [[nodiscard]] inline bool array_has_index(const T& values, double index) {
-    // Range-check against a constant before conversion so NaN, infinities,
-    // negatives and values past any container never reach the cast; the
-    // container's own bound is then an integer compare, where a size turned
-    // into a double costs an unsigned conversion on every read. Comparing
-    // the cast back to the source is the integer test, avoiding std::floor
-    // in every dynamic read while retaining JavaScript index semantics.
-    constexpr double signed_limit = 9223372036854775808.0; // 2^63
-    if (!(index >= 0.0 && index < signed_limit)) {
-        return false;
-    }
-    // Signed on purpose: the range check above bounds the value below
-    // 2^63, and a double-to-signed conversion is one instruction where the
-    // unsigned form needs a branch around the high half.
-    const auto native = static_cast<std::int64_t>(index);
-    return static_cast<double>(native) == index && static_cast<std::size_t>(native) < values.size();
+    return try_array_index(values.size(), index).has_value();
 }
 
 /**

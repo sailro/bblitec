@@ -171,6 +171,10 @@ inline std::size_t mesh_gpu_vertex_count(const ModelGeometry& geometry) {
         .size();
 }
 
+void pack_mesh_gpu_vertex_range(const ModelGeometry& geometry,
+                                [[maybe_unused]] const MeshRecord& mesh, std::size_t begin,
+                                std::size_t end, void* out);
+
 void pack_mesh_gpu_vertices(const ModelGeometry& geometry,
                             [[maybe_unused]] const MeshRecord& mesh, void* out);
 

@@ -1028,6 +1028,12 @@ public:
         return stage_uninitialized(buffer, 0u, size, true);
     }
 
+    /** Reserve non-cycling subrange staging storage (preserves bytes outside the range). */
+    void* update_uninitialized(SDL_GPUBuffer* buffer, std::size_t destination_offset,
+                               std::size_t size) {
+        return stage_uninitialized(buffer, destination_offset, size, false);
+    }
+
     void update(SDL_GPUBuffer* buffer, std::size_t destination_offset, const void* data,
                 std::size_t size) {
         // A region rewrite must preserve bytes outside the destination. A

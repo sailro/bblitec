@@ -399,6 +399,8 @@ struct GpuMeshResources {
     // same material; each mesh borrows this one backend upload.
     SharedComposedMaterialTextures* shared_composed_textures = nullptr;
     std::uint32_t index_count = 0;
+    std::size_t uploaded_vertex_count = 0;
+    std::size_t uploaded_index_count = 0;
     std::uint64_t attribute_version = 0;
 #if BBLITE_MESH_GEOMETRY_UPDATE
     std::uint64_t index_version = 0;

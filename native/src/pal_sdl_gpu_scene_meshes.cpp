@@ -666,6 +666,8 @@ GpuMesh upload_sdl_gpu_scene_mesh(GpuState& state, Engine& engine, const upstrea
     }
 #endif
     gpu_mesh.index_count = static_cast<std::uint32_t>(upload_indices.size());
+    gpu_mesh.uploaded_vertex_count = vertex_count;
+    gpu_mesh.uploaded_index_count = upload_indices.size();
     gpu_mesh.attribute_version = geometry.attribute_version;
 #if BBLITE_MESH_GEOMETRY_UPDATE
     gpu_mesh.index_version = geometry.index_version;

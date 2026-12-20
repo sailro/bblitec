@@ -4926,16 +4926,22 @@ template <typename T>
     return static_cast<double>(values.load(js::accepted_index(index)));
 }
 
+namespace detail {
+[[nodiscard]] BBLITE_NOINLINE inline double element_number_slow(const Value& object, double index) {
+    return unbox<double>(element(object, index));
+}
+} // namespace detail
+
 /** `object[index]` as `unbox<double>` reads it: a typed array's element without a value between. */
-[[nodiscard]] BBLITE_NOINLINE inline double element_number_checked(const Value& object,
-                                                                   double index) {
+[[nodiscard]] inline double element_number_checked(const Value& object, double index) {
     if (const auto* numbers = detail::typed_values(object)) {
         const auto read = detail::visit_typed_numbers(
-            *numbers, [index](const auto& values) { return native_element_optional(values, index); });
+            *numbers,
+            [index](const auto& values) { return native_element_optional(values, index); });
         if (read)
             return *read;
     }
-    return unbox<double>(element(object, index));
+    return detail::element_number_slow(object, index);
 }
 
 template <typename T>
@@ -4963,12 +4969,27 @@ namespace detail {
 }
 } // namespace detail
 
+namespace detail {
+BBLITE_NOINLINE inline void set_element_number_slow(const Value& object, double index,
+                                                    double number, Strictness strictness) {
+    if (const auto* engine_object = object.get_if<EngineObject>()) {
+        if (try_set_engine_axis(*engine_object, index, Value(number)))
+            return;
+    }
+    with_index_key(index, [&](std::string_view key) {
+        PropertyCache cache;
+        set(object, key, Value(number), cache, strictness);
+    });
+}
+} // namespace detail
+
 /** `object[index] = number` for a numeric index and unboxed number: avoids boxing and `to_number`. */
-BBLITE_NOINLINE inline void set_element(const Value& object, double index, double number,
-                                        Strictness strictness = Strictness::strict) {
+inline void set_element(const Value& object, double index, double number,
+                        Strictness strictness = Strictness::strict) {
     if (auto* numbers = detail::typed_values(object)) {
-        detail::visit_typed_numbers(
-            *numbers, [index, number](auto& values) { js::typed_array_write(values, index, number); });
+        detail::visit_typed_numbers(*numbers, [index, number](auto& values) {
+            js::typed_array_write(values, index, number);
+        });
         return;
     }
     if (const auto* values = object.get_if<Array<Value>>();
@@ -4976,14 +4997,7 @@ BBLITE_NOINLINE inline void set_element(const Value& object, double index, doubl
         detail::store_element(*values, index, Value(number), strictness);
         return;
     }
-    if (const auto* engine_object = object.get_if<EngineObject>()) {
-        if (detail::try_set_engine_axis(*engine_object, index, Value(number)))
-            return;
-    }
-    detail::with_index_key(index, [&](std::string_view key) {
-        PropertyCache cache;
-        set(object, key, Value(number), cache, strictness);
-    });
+    detail::set_element_number_slow(object, index, number, strictness);
 }
 
 template <typename T>
@@ -6383,8 +6397,9 @@ namespace detail {
 template <typename T, typename NumberAt>
 [[nodiscard]] js::TypedArray<T> typed_array_of_numbers(std::size_t count, NumberAt number_at) {
     js::TypedArray<T> numbers(count);
+    T* const dst = numbers.data();
     for (std::size_t index = 0; index < count; ++index)
-        js::typed_array_write(numbers, static_cast<double>(index), number_at(index));
+        dst[index] = js::numeric_store_value<T>(number_at(index));
     return numbers;
 }
 } // namespace detail
@@ -6408,6 +6423,46 @@ template <typename T>
                               length.is<Undefined>() ? std::nullopt
                                                      : std::optional<double>(to_number(length))),
             source);
+    if (const auto* arr_ptr = source.get_if<Array<Value>>()) {
+        // Fast-path dense numeric arrays without allocating a collect() copy;
+        // any non-double element falls through to collect() to preserve exact
+        // IterableToList snapshot semantics.
+        const Array<Value> arr = *arr_ptr;
+        const std::size_t count = arr.size();
+        const Value* const src = arr.data();
+        bool all_numbers = true;
+        for (std::size_t i = 0; i < count; ++i) {
+            if (!src[i].is<double>()) {
+                all_numbers = false;
+                break;
+            }
+        }
+        if (all_numbers) {
+            js::TypedArray<T> numbers(count);
+            T* const dst = numbers.data();
+            for (std::size_t i = 0; i < count; ++i)
+                dst[i] = js::numeric_store_value<T>(*src[i].get_if<double>());
+            return detail::make_typed_object(cls, std::move(numbers));
+        }
+    }
+    if (const auto* typed = detail::typed_values(source)) {
+        return std::visit(
+            [&](const auto& values) -> Value {
+                const std::size_t count = values.size();
+                js::TypedArray<T> numbers(count);
+                T* const dst = numbers.data();
+                if (values.owns_elements()) {
+                    const auto* const src = values.data();
+                    for (std::size_t i = 0; i < count; ++i)
+                        dst[i] = js::numeric_store_value<T>(static_cast<double>(src[i]));
+                } else {
+                    for (std::size_t i = 0; i < count; ++i)
+                        dst[i] = js::numeric_store_value<T>(static_cast<double>(values.load(i)));
+                }
+                return detail::make_typed_object(cls, std::move(numbers));
+            },
+            *typed);
+    }
     const auto values = collect(source);
     return detail::make_typed_object(
         cls, detail::typed_array_of_numbers<T>(
@@ -6476,6 +6531,20 @@ void native_typed_set_from(js::TypedArray<T>& target, std::size_t size, double o
     for (std::size_t i = 0; i < size; ++i)
         js::typed_array_write(target, static_cast<double>(start + i), read(i));
 }
+
+template <typename T, typename Read>
+void native_typed_set_pure(js::TypedArray<T>& target, std::size_t size, double offset, Read read) {
+    target.buffer().require_attached();
+    const auto start = js::typed_array_set_start(target.size(), size, offset);
+    if (target.owns_elements()) {
+        T* const dst = target.data() + start;
+        for (std::size_t i = 0; i < size; ++i)
+            dst[i] = js::numeric_store_value<T>(read(i));
+    } else {
+        for (std::size_t i = 0; i < size; ++i)
+            target.store(start + i, js::numeric_store_value<T>(read(i)));
+    }
+}
 } // namespace detail
 
 /** `target.set(source, offset)` from another native typed array or numeric array into a native typed array. */
@@ -6489,9 +6558,16 @@ void native_typed_set(js::TypedArray<T> target, const js::TypedArray<U>& source,
         buffer.require_attached();
         // Conversion can overwrite later source elements when the views alias.
         const auto input = target.buffer() == buffer ? source.copy_range(0, source.size()) : source;
-        detail::native_typed_set_from(target, input.size(), offset, [&](std::size_t i) {
-            return static_cast<double>(input.load(i));
-        });
+        if (input.owns_elements()) {
+            const U* const src = input.data();
+            detail::native_typed_set_pure(target, input.size(), offset, [src](std::size_t i) {
+                return static_cast<double>(src[i]);
+            });
+        } else {
+            detail::native_typed_set_pure(target, input.size(), offset, [&](std::size_t i) {
+                return static_cast<double>(input.load(i));
+            });
+        }
     }
 }
 
@@ -6504,20 +6580,53 @@ void native_typed_set(js::TypedArray<T> target, const std::variant<js::TypedArra
 template <typename T>
 void native_typed_set(js::TypedArray<T> target, const js::Array<double>& source,
                       double offset = 0.0) {
-    detail::native_typed_set_from(target, source.size(), offset,
-                                  [&](std::size_t i) { return source[i]; });
+    const double* const src = source.data();
+    detail::native_typed_set_pure(target, source.size(), offset,
+                                  [src](std::size_t i) { return src[i]; });
 }
 
 template <typename T>
 void native_typed_set(js::TypedArray<T> target, Array<Value> source, double offset = 0.0) {
-    // Capture the length once. Coercion can run user code and resize the array,
-    // so only borrow numeric slots; keep other values alive during conversion.
-    detail::native_typed_set_from(target, source.size(), offset, [&](std::size_t i) {
-        if (i < source.size())
-            if (const auto* number = source[i].get_if<double>())
-                return *number;
-        return to_number(detail::array_element(source, static_cast<double>(i)));
-    });
+    // Capture the length once. Coercion can run user code and resize the array
+    // or detach the target buffer, so fast-path contiguous double elements and
+    // re-validate after any non-double coercion.
+    target.buffer().require_attached();
+    const std::size_t size = source.size();
+    const auto start = js::typed_array_set_start(target.size(), size, offset);
+    bool detached = false;
+    if (target.owns_elements()) {
+        T* const dst = target.data() + start;
+        const Value* src = source.data();
+        for (std::size_t i = 0; i < size; ++i) {
+            if (i < source.size()) {
+                if (const auto* number = src[i].get_if<double>()) {
+                    if (!detached)
+                        dst[i] = js::numeric_store_value<T>(*number);
+                    continue;
+                }
+            }
+            const double coerced =
+                to_number(detail::array_element(source, static_cast<double>(i)));
+            detached = target.buffer().detached();
+            if (!detached)
+                dst[i] = js::numeric_store_value<T>(coerced);
+            src = source.data();
+        }
+        return;
+    }
+    for (std::size_t i = 0; i < size; ++i) {
+        if (i < source.size()) {
+            if (const auto* number = source[i].get_if<double>()) {
+                if (!detached && start + i < target.size())
+                    target.store(start + i, js::numeric_store_value<T>(*number));
+                continue;
+            }
+        }
+        const double value = to_number(detail::array_element(source, static_cast<double>(i)));
+        detached = target.buffer().detached();
+        if (!detached && start + i < target.size())
+            target.store(start + i, js::numeric_store_value<T>(value));
+    }
 }
 
 template <typename T>
@@ -8166,11 +8275,13 @@ namespace detail {
 }
 
 inline Array<Value> writable_array(const Value& array, std::string_view operation) {
-    auto values = array_of(array);
-    if (frozen(values))
+    const auto* values = array.get_if<Array<Value>>();
+    if (!values)
+        throw js::NamedError("TypeError", type_of(array) + " is not an array");
+    if (frozen(*values))
         throw js::NamedError("TypeError", "Cannot " + std::string(operation) +
                                               " a frozen array: its length is read-only");
-    return values;
+    return *values;
 }
 } // namespace detail
 
@@ -8182,15 +8293,15 @@ inline void append_spread(Array<Value>& target, const Value& spread) {
 /** `Array.prototype.push`: the new length. */
 inline double array_push(const Value& array, const Array<Value>& items) {
     auto values = detail::writable_array(array, "push");
-    for (const auto& item : items)
-        values.push_back(item);
+    values.append_range(items);
     return js::array_length(values);
 }
 
 /** `Array.prototype.push` of values passed as they are (no spread): the new length. */
 template <typename... Items> double array_push_values(const Value& array, Items&&... items) {
     auto values = detail::writable_array(array, "push");
-    (values.push_back(Value(std::forward<Items>(items))), ...);
+    if constexpr (sizeof...(Items) > 0)
+        values.append_values(std::forward<Items>(items)...);
     return js::array_length(values);
 }
 
