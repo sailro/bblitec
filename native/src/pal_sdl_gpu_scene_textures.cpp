@@ -150,8 +150,45 @@ upload_textures_batch(SDL_GPUDevice* device, std::span<const PreparedSceneTextur
         return results;
 
     constexpr std::size_t max_staged_bytes = 64u * 1024u * 1024u;
-    std::vector<OwnedSdlTransfer> transfers;
-    transfers.reserve(sources.size());
+    // 512 bytes satisfies D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT as well as Vulkan/Metal.
+    constexpr std::size_t staging_alignment = 512u;
+    const auto align_up = [](std::size_t value) -> std::size_t {
+        return (value + staging_alignment - 1u) & ~(staging_alignment - 1u);
+    };
+
+    std::size_t initial_staging_bytes = 0;
+    for (const PreparedSceneTextureSource& source : sources) {
+        const TextureData& td = source.data;
+        if (const auto& texels = td.float_texels) {
+            initial_staging_bytes += align_up(texels->rgba.size() * sizeof(float));
+        } else if (!td.compressed.mips.empty()) {
+            for (const CompressedMipLevel& mip : td.compressed.mips)
+                initial_staging_bytes += align_up(mip.bytes.size());
+        } else if (source.decoded) {
+            initial_staging_bytes += align_up(source.decoded->rgba.size());
+        }
+        if (initial_staging_bytes >= max_staged_bytes) {
+            initial_staging_bytes = max_staged_bytes;
+            break;
+        }
+    }
+
+    OwnedSdlTransfer staging_transfer{nullptr, {device}};
+    std::size_t staging_capacity = 0;
+    std::uint8_t* staging_mapped = nullptr;
+    std::size_t staging_cursor = 0;
+    struct UnmapGuard {
+        SDL_GPUDevice* device;
+        OwnedSdlTransfer& transfer;
+        std::uint8_t*& mapped;
+        ~UnmapGuard() {
+            if (mapped && transfer) {
+                SDL_UnmapGPUTransferBuffer(device, transfer.get());
+                mapped = nullptr;
+            }
+        }
+    } unmap_guard{device, staging_transfer, staging_mapped};
+
     SdlGpuCommand command{SDL_AcquireGPUCommandBuffer(device)};
     if (!command)
         gpu_error("SDL_AcquireGPUCommandBuffer material texture batch");
@@ -165,9 +202,12 @@ upload_textures_batch(SDL_GPUDevice* device, std::span<const PreparedSceneTextur
         std::uint32_t levels;
     };
     std::vector<PendingMipmap> mipmaps;
-    std::size_t staged_bytes = 0;
     const bool metal = SDL_strcmp(SDL_GetGPUDeviceDriver(device), "metal") == 0;
     const auto flush_batch = [&](bool reopen) {
+        if (staging_mapped && staging_transfer) {
+            SDL_UnmapGPUTransferBuffer(device, staging_transfer.get());
+            staging_mapped = nullptr;
+        }
         copy.end();
         for (const PendingMipmap& pending : mipmaps) {
             generate_texture_mipmaps(device, command, pending.texture, pending.width,
@@ -176,8 +216,7 @@ upload_textures_batch(SDL_GPUDevice* device, std::span<const PreparedSceneTextur
         mipmaps.clear();
         if (!command.submit())
             gpu_error("SDL_SubmitGPUCommandBuffer material texture batch");
-        transfers.clear();
-        staged_bytes = 0;
+        staging_cursor = 0;
         if (reopen) {
             command = SdlGpuCommand{SDL_AcquireGPUCommandBuffer(device)};
             if (!command)
@@ -188,6 +227,42 @@ upload_textures_batch(SDL_GPUDevice* device, std::span<const PreparedSceneTextur
         }
     };
 
+    const auto stage_and_upload = [&](const void* bytes, std::size_t byte_size,
+                                      const SDL_GPUTextureRegion& region, Uint32 pixels_per_row,
+                                      Uint32 rows_per_layer) {
+        if (byte_size == 0)
+            return;
+        std::size_t offset = align_up(staging_cursor);
+        if (!staging_transfer || offset + byte_size > staging_capacity) {
+            if (staging_cursor > 0)
+                flush_batch(true);
+            offset = 0;
+            if (!staging_transfer || byte_size > staging_capacity) {
+                const std::size_t new_capacity =
+                    align_up(std::max(byte_size, std::max(initial_staging_bytes, staging_alignment)));
+                SDL_GPUTransferBufferCreateInfo info{};
+                info.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
+                info.size = gpu_u32(new_capacity);
+                staging_transfer =
+                    OwnedSdlTransfer{SDL_CreateGPUTransferBuffer(device, &info), {device}};
+                if (!staging_transfer)
+                    gpu_error("SDL_CreateGPUTransferBuffer material texture batch");
+                staging_capacity = new_capacity;
+            }
+        }
+        if (!staging_mapped) {
+            staging_mapped = static_cast<std::uint8_t*>(
+                SDL_MapGPUTransferBuffer(device, staging_transfer.get(), true));
+            if (!staging_mapped)
+                gpu_error("SDL_MapGPUTransferBuffer material texture batch");
+        }
+        std::memcpy(staging_mapped + offset, bytes, byte_size);
+        staging_cursor = offset + byte_size;
+        const SDL_GPUTextureTransferInfo source{staging_transfer.get(), gpu_u32(offset),
+                                                pixels_per_row, rows_per_layer};
+        SDL_UploadToGPUTexture(copy, &source, &region, false);
+    };
+
     for (std::size_t source_index = 0; source_index < sources.size(); ++source_index) {
         const PreparedSceneTextureSource& source = sources[source_index];
         const TextureData& texture_data = source.data;
@@ -196,16 +271,11 @@ upload_textures_batch(SDL_GPUDevice* device, std::span<const PreparedSceneTextur
                                                          "SDL_CreateGPUTexture float material"),
                                     {device}};
             const std::size_t upload_bytes = texels->rgba.size() * sizeof(float);
-            const SDL_GPUTextureRegion region{texture.get(), 0, 0, 0, 0, 0, 0, 0, 1};
-            SdlCopyTextureDestination destination{device, copy, region, transfers};
-            SdlGpuWriteDevice{device}.write_texture(
-                destination,
-                {reinterpret_cast<const std::uint8_t*>(texels->rgba.data()), upload_bytes}, {},
-                {texels->width, texels->height, 1});
-            staged_bytes += upload_bytes;
+            const SDL_GPUTextureRegion region{
+                texture.get(), 0, 0, 0, 0, 0, texels->width, texels->height, 1};
+            stage_and_upload(texels->rgba.data(), upload_bytes, region, texels->width,
+                             texels->height);
             results.push_back(std::move(texture));
-            if (staged_bytes >= max_staged_bytes && source_index + 1u < sources.size())
-                flush_batch(true);
             continue;
         }
         if (!texture_data.compressed.mips.empty()) {
@@ -230,18 +300,15 @@ upload_textures_batch(SDL_GPUDevice* device, std::span<const PreparedSceneTextur
             for (std::size_t level = 0; level < compressed.mips.size(); ++level) {
                 const CompressedMipLevel& mip = compressed.mips[level];
                 const CompressedMipCopy& geometry = mip.copy;
+                const Uint32 extent_w = metal ? mip.width : geometry.width;
+                const Uint32 extent_h = metal ? mip.height : geometry.height;
                 const SDL_GPUTextureRegion region{
-                    texture.get(), static_cast<Uint32>(level), 0, 0, 0, 0, 0, 0, 1};
-                SdlCopyTextureDestination destination{device,    copy,           region,
-                                                      transfers, geometry.width, geometry.height};
-                SdlGpuWriteDevice{device}.write_texture(
-                    destination, mip.bytes, {},
-                    {metal ? mip.width : geometry.width, metal ? mip.height : geometry.height, 1});
-                staged_bytes += mip.bytes.size();
+                    texture.get(), static_cast<Uint32>(level), 0, 0, 0, 0, extent_w, extent_h, 1};
+                stage_and_upload(mip.bytes.data(), mip.bytes.size(), region,
+                                 geometry.width ? geometry.width : extent_w,
+                                 geometry.height ? geometry.height : extent_h);
             }
             results.push_back(std::move(texture));
-            if (staged_bytes >= max_staged_bytes && source_index + 1u < sources.size())
-                flush_batch(true);
             continue;
         }
         DecodedImage local_decoded;
@@ -263,19 +330,15 @@ upload_textures_batch(SDL_GPUDevice* device, std::span<const PreparedSceneTextur
         OwnedSdlTexture texture{SDL_CreateGPUTexture(device, &texture_info), {device}};
         if (!texture)
             gpu_error("SDL_CreateGPUTexture");
-        const SDL_GPUTextureRegion region{texture.get(), 0, 0, 0, 0, 0, 0, 0, 1};
-        SdlCopyTextureDestination destination{device, copy, region, transfers};
-        SdlGpuWriteDevice{device}.write_texture(
-            destination, {image.rgba.data(), image.rgba.size()}, {},
-            {texture_info.width, texture_info.height, 1});
-        staged_bytes += image.rgba.size();
+        const SDL_GPUTextureRegion region{
+            texture.get(), 0, 0, 0, 0, 0, texture_info.width, texture_info.height, 1};
+        stage_and_upload(image.rgba.data(), image.rgba.size(), region, texture_info.width,
+                         texture_info.height);
         if (texture_info.num_levels > 1) {
             mipmaps.push_back(
                 {texture.get(), texture_info.width, texture_info.height, texture_info.num_levels});
         }
         results.push_back(std::move(texture));
-        if (staged_bytes >= max_staged_bytes && source_index + 1u < sources.size())
-            flush_batch(true);
     }
 
     flush_batch(false);

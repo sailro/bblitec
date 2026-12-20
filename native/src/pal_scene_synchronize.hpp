@@ -208,8 +208,7 @@ prepare_scene_textures(const Engine& engine, std::vector<const upstream::RenderP
 #if BBLITE_WORKERS
     std::vector<PreparedSceneTextureSource> sources;
     const auto add = [&](const TextureData& data, bool srgb, std::array<std::uint8_t, 4> fallback) {
-        if (!data.has_image() || data.gpu_source || data.render_source ||
-            cache.find(data, srgb, fallback))
+        if (data.gpu_source || data.render_source || cache.find(data, srgb, fallback))
             return;
         if (std::none_of(sources.begin(), sources.end(), [&](const auto& other) {
                 return other.srgb == srgb && other.fallback == fallback &&
@@ -219,6 +218,7 @@ prepare_scene_textures(const Engine& engine, std::vector<const upstream::RenderP
     };
     if (!native)
         plans.clear();
+    static const TextureData empty_texture{};
     for (const upstream::RenderPlan* plan : plans)
         for (const upstream::RenderItem& item : plan->items) {
             const auto* material = handle_find(engine.materials, item.material);
@@ -227,14 +227,38 @@ prepare_scene_textures(const Engine& engine, std::vector<const upstream::RenderP
             const bool standard = item.material_kind == upstream::RenderMaterialKind::standard;
             if (standard || item.material_kind == upstream::RenderMaterialKind::pbr)
                 for (const auto& slot : upstream::material_texture_slots)
-                    if (slot.slot != upstream::material_texture_no_slot)
-                        if (const auto* data =
-                                material_slot_texture(*material, slot.source, standard))
-                            add(*data, material_slot_srgb(data, slot.fallback, material, standard),
-                                material_slot_fallback(slot.fallback, material, standard));
-            if (material->shader_material || material->node_material)
+                    if (slot.slot != upstream::material_texture_no_slot) {
+                        const auto* data =
+                            material_slot_texture(*material, slot.source, standard);
+                        const TextureData& image_data = data ? *data : empty_texture;
+                        add(image_data, material_slot_srgb(data, slot.fallback, material, standard),
+                            material_slot_fallback(slot.fallback, material, standard));
+                    }
+            if (material->node_material) {
                 for (const auto& texture : material->shader_textures)
                     add(texture.data, texture.data.srgb, {255, 255, 255, 255});
+            } else if (material->shader_material) {
+                if (material->shader_view_slots) {
+                    const std::size_t slot_count = material->shader_view_slots->samplers.size();
+                    for (std::size_t slot = 0; slot < slot_count; ++slot) {
+                        const auto owner = shader_slot_owner(
+                            engine, *material, ShaderDeclarationList::samplers,
+                            static_cast<std::uint32_t>(slot));
+                        if (owner.slot < owner.material.shader_textures.size() &&
+                            !shader_slot_binds_per_draw(owner.material, owner.slot)) {
+                            const auto& texture = owner.material.shader_textures[owner.slot];
+                            add(texture.data, texture.data.srgb, {255, 255, 255, 255});
+                        }
+                    }
+                } else {
+                    for (std::size_t slot = 0; slot < material->shader_textures.size(); ++slot) {
+                        if (!shader_slot_binds_per_draw(*material, slot)) {
+                            const auto& texture = material->shader_textures[slot];
+                            add(texture.data, texture.data.srgb, {255, 255, 255, 255});
+                        }
+                    }
+                }
+            }
 #if BBLITE_HAS_MATERIAL_PLUGIN_TEXTURES
             for (const auto& texture : material->plugin_textures)
                 add(texture.data, texture.data.srgb, {255, 255, 255, 255});
@@ -252,8 +276,15 @@ prepare_scene_textures(const Engine& engine, std::vector<const upstream::RenderP
         shared->decode_indices.reserve(shared->sources.size());
         for (std::size_t i = 0; i < shared->sources.size(); ++i) {
             const TextureData& data = shared->sources[i].data;
-            if (!data.float_texels && data.compressed.mips.empty())
-                shared->decode_indices.push_back(i);
+            if (!data.float_texels && data.compressed.mips.empty()) {
+                if (!data.has_image()) {
+                    // Build 1x1 fallback texels inline so fallback-only batches skip worker wakeup.
+                    shared->sources[i].decoded =
+                        decode_uploadable_image(data, shared->sources[i].fallback);
+                } else {
+                    shared->decode_indices.push_back(i);
+                }
+            }
         }
         if (!shared->decode_indices.empty()) {
             const std::size_t worker_count =

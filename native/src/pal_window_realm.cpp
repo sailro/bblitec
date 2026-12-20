@@ -345,6 +345,7 @@ struct LayoutSnapshot {
     UiElementHandle metric_target{};
     std::vector<UiElementHandle> metric_targets;
     bool lazy_rects = false;
+    bool preseeded = false;
     std::vector<std::uint32_t> measured_indices;
     std::uint32_t width = 0, height = 0;
     double pixel_ratio = 1;
@@ -354,8 +355,8 @@ struct LayoutSnapshot {
         return width == other.width && height == other.height && pixel_ratio == other.pixel_ratio &&
                screen == other.screen && input == other.input &&
                metric_target == other.metric_target && metric_targets == other.metric_targets &&
-               lazy_rects == other.lazy_rects && measured_indices == other.measured_indices &&
-               elements == other.elements;
+               lazy_rects == other.lazy_rects && preseeded == other.preseeded &&
+               measured_indices == other.measured_indices && elements == other.elements;
     }
 };
 
@@ -439,7 +440,7 @@ const std::optional<CaptureSettle>& capture_settle() {
 
 /** Only native records cross this mailbox. Source callbacks are removed on
  * their owning thread before a snapshot becomes visible to the window. */
-struct WindowServices final : CanvasProvider {
+struct WindowServices final : CanvasProvider, std::enable_shared_from_this<WindowServices> {
     explicit WindowServices(std::shared_ptr<OffscreenDevice> initial_graphics,
                             std::uint64_t capture_frame_count)
         : graphics(std::move(initial_graphics)), graphics_ready(graphics != nullptr),
@@ -481,13 +482,28 @@ struct WindowServices final : CanvasProvider {
                                                     std::uint64_t height) override {
         if (width > maximum_native_extent || height > maximum_native_extent)
             throw InvalidCanvasState("Native canvas allocation exceeds 16384 pixels.");
-        auto device = wait_graphics();
+        std::shared_ptr<OffscreenDevice> device;
+        {
+            std::lock_guard lock(graphics_mutex);
+            if (graphics_ready && !graphics_error)
+                device = graphics;
+        }
+        std::function<std::shared_ptr<OffscreenDevice>()> resolve_device;
+        if (!device) {
+            std::weak_ptr<const WindowServices> weak = shared_from_this();
+            resolve_device = [weak = std::move(weak)]() -> std::shared_ptr<OffscreenDevice> {
+                const auto self = weak.lock();
+                if (!self)
+                    throw WorkerTerminated{};
+                return self->wait_graphics();
+            };
+        }
         auto endpoint = std::make_shared<CanvasEndpoint>(
             std::make_shared<OffscreenSurface>(
                 static_cast<std::uint32_t>(std::max<std::uint64_t>(1, width)),
                 static_cast<std::uint32_t>(std::max<std::uint64_t>(1, height)), animation_frames,
                 capture_frame_count, capture_ready),
-            std::move(device));
+            std::move(device), std::move(resolve_device));
         std::lock_guard lock(mutex);
         if (stopping)
             throw WorkerTerminated{};
@@ -1885,15 +1901,19 @@ void publish_window_document(DocumentPublication mode, UiElementHandle metric_ta
         !snapshot && metric_target.value != invalid_handle &&
         !ui_is_connected(doc.engine, metric_target);
     const bool target_covered =
-        !host.layout || detached_target ||
-        (metric_target.value == invalid_handle
-             ? host.layout->metric_target.value == invalid_handle
-             : ((!host.layout->lazy_rects && host.layout->metric_target.value == invalid_handle) ||
-                host.layout->metric_target == metric_target ||
-                std::find(host.layout->metric_targets.begin(), host.layout->metric_targets.end(),
-                          metric_target) != host.layout->metric_targets.end() ||
-                std::binary_search(host.layout->measured_indices.begin(),
-                                   host.layout->measured_indices.end(), metric_target.value)));
+        !host.layout ||
+        (!host.layout->preseeded &&
+         (detached_target ||
+          (metric_target.value == invalid_handle
+               ? host.layout->metric_target.value == invalid_handle
+               : ((!host.layout->lazy_rects &&
+                   host.layout->metric_target.value == invalid_handle) ||
+                  host.layout->metric_target == metric_target ||
+                  std::find(host.layout->metric_targets.begin(),
+                            host.layout->metric_targets.end(),
+                            metric_target) != host.layout->metric_targets.end() ||
+                  std::binary_search(host.layout->measured_indices.begin(),
+                                     host.layout->measured_indices.end(), metric_target.value)))));
     const bool incomplete = host.layout && !target_covered;
     if (snapshot) {
         snapshot->metric_target = metric_target;
@@ -2268,6 +2288,31 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                 create_ui_rml_runtime(display, window.get(), options.width, options.height),
                 &destroy_ui_rml_runtime);
             set_ui_rml_lazy_client_rects(*ui, true);
+            // Pre-seed viewport, display scale, and input capabilities before starting the
+            // application realm so initial queries (`devicePixelRatio`, `innerWidth`/`innerHeight`,
+            // media queries) return immediately while GPU device creation overlaps on this thread.
+            {
+                int initial_width = 0, initial_height = 0;
+                if (SDL_GetWindowSizeInPixels(window.get(), &initial_width, &initial_height) &&
+                    initial_width > 0 && initial_height > 0) {
+                    const float density = SDL_GetWindowDisplayScale(window.get());
+                    const float effective_density = density > 0 ? density : 1.0f;
+                    const float pixel_density = SDL_GetWindowPixelDensity(window.get());
+                    const float effective_pixel_density = pixel_density > 0 ? pixel_density : 1.0f;
+                    const auto safe_area = window_safe_area(window.get(), display);
+                    update_engine_canvas_metrics(display, initial_width, initial_height,
+                                                 effective_density, effective_pixel_density,
+                                                 safe_area);
+                    auto initial_layout = std::make_shared<LayoutSnapshot>();
+                    initial_layout->lazy_rects = true;
+                    initial_layout->preseeded = true;
+                    initial_layout->width = display.ui_page_viewport.pixels.width;
+                    initial_layout->height = display.ui_page_viewport.pixels.height;
+                    initial_layout->pixel_ratio = effective_density;
+                    initial_layout->input = platform_input_capabilities();
+                    services->layout = std::move(initial_layout);
+                }
+            }
             std::atomic<bool> finished = false;
             std::exception_ptr application_error;
 #if BBLITE_HAS_AUDIO
@@ -2436,9 +2481,6 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                         application.join();
                 }
             } stop{services, application};
-#if BBLITE_HAS_AUDIO
-            audio_initialize_subsystem();
-#endif
             // Overlap initial GPU device/presenter creation with application realm boot.
             // Any realm call that needs the graphics device blocks in `wait_graphics()`
             // until publication completes or fails.
@@ -2452,12 +2494,21 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                     presenter->set_display_paced(compositor_clock.available());
                 } catch (...) {
                     services->set_graphics_error(std::current_exception());
+#if BBLITE_HAS_AUDIO
+                    try {
+                        audio_initialize_subsystem();
+                    } catch (...) {
+                    }
+#endif
                     services->stop();
                     throw;
                 }
                 services->set_graphics(
                     std::shared_ptr<OffscreenDevice>(presenter, &presenter->device()));
             }
+#if BBLITE_HAS_AUDIO
+            audio_initialize_subsystem();
+#endif
             std::unordered_map<std::uint32_t, OffscreenFrame> latest;
             PageFullscreen page_fullscreen;
             PlatformInputReplay input_replay;
