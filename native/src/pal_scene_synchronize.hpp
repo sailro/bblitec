@@ -30,6 +30,7 @@
 #include <functional>
 #include <iterator>
 #include <memory>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <unordered_map>
@@ -259,6 +260,43 @@ inline Iteration<bool> run_native_preparation(std::vector<std::function<void()>>
     co_return true;
 }
 
+#if BBLITE_WORKERS
+/** Fast hash consistent with `same_texture_image` for O(1) scene texture deduplication. */
+inline std::size_t prepared_texture_source_hash(const TextureData& data, bool srgb,
+                                                std::array<std::uint8_t, 4> fallback) noexcept {
+    std::size_t h = (static_cast<std::size_t>(fallback[0])) |
+                    (static_cast<std::size_t>(fallback[1]) << 8) |
+                    (static_cast<std::size_t>(fallback[2]) << 16) |
+                    (static_cast<std::size_t>(fallback[3]) << 24);
+    const auto mix = [&h](std::size_t v) noexcept {
+        h ^= v + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+    };
+    mix(srgb ? 1u : 0u);
+    if (data.pixels) {
+        mix(1u);
+        mix(reinterpret_cast<std::uintptr_t>(data.pixels.get()));
+        return h;
+    }
+    if (data.float_texels) {
+        mix(2u);
+        mix(reinterpret_cast<std::uintptr_t>(data.float_texels.get()));
+        return h;
+    }
+    mix(3u);
+    mix(reinterpret_cast<std::uintptr_t>(data.bytes.data()));
+    mix(data.bytes.size());
+    mix(data.rgba_width);
+    mix(data.rgba_height);
+    mix((data.invert_y ? 1u : 0u) | (data.premultiply_alpha ? 2u : 0u));
+    mix(data.compressed.width);
+    mix(data.compressed.height);
+    mix(data.compressed.mips.size());
+    if (!data.compressed.mips.empty())
+        mix(reinterpret_cast<std::uintptr_t>(data.compressed.mips[0].bytes.data()));
+    return h;
+}
+#endif
+
 /**
  * Setup's material images: every new one the `plans`' rows bind, decoded and
  * uploaded through `cache` as one piece of native work, so the rows' uploads
@@ -274,14 +312,20 @@ prepare_scene_textures(const Engine& engine, std::vector<const upstream::RenderP
                        [[maybe_unused]] bool native = true) {
 #if BBLITE_WORKERS
     std::vector<PreparedSceneTextureSource> sources;
+    std::unordered_map<std::size_t, std::vector<std::size_t>> dedup_buckets;
     const auto add = [&](const TextureData& data, bool srgb, std::array<std::uint8_t, 4> fallback) {
         if (data.gpu_source || data.render_source || cache.find(data, srgb, fallback))
             return;
-        if (std::none_of(sources.begin(), sources.end(), [&](const auto& other) {
-                return other.srgb == srgb && other.fallback == fallback &&
-                       same_texture_image(data, other.data);
-            }))
-            sources.push_back({data, srgb, fallback, std::nullopt});
+        const std::size_t hash = prepared_texture_source_hash(data, srgb, fallback);
+        auto& bucket = dedup_buckets[hash];
+        for (const std::size_t existing_index : bucket) {
+            const auto& other = sources[existing_index];
+            if (other.srgb == srgb && other.fallback == fallback &&
+                same_texture_image(data, other.data))
+                return;
+        }
+        bucket.push_back(sources.size());
+        sources.push_back({data, srgb, fallback, std::nullopt});
     };
     if (!native)
         plans.clear();
@@ -436,6 +480,48 @@ prepare_scene_textures(const Engine& engine, std::vector<const upstream::RenderP
     co_return {};
 }
 
+/** Key identifying one unique pre-packed vertex buffer for a startup mesh upload. */
+struct PrepackedSceneMeshKey {
+    std::size_t geometry = 0;
+    bool gpu_deformation = false;
+    bool operator==(const PrepackedSceneMeshKey&) const noexcept = default;
+};
+
+struct PrepackedSceneMeshKeyHash {
+    std::size_t operator()(const PrepackedSceneMeshKey& key) const noexcept {
+        return (key.geometry * 0x9e3779b97f4a7c15ULL) ^
+               (key.gpu_deformation ? 0x517cc1b727220a95ULL : 0ULL);
+    }
+};
+
+struct PrepackedSceneMeshEntry {
+    std::vector<GpuVertex> vertices;
+    std::optional<SharedGeometryIdentity> identity;
+};
+
+using PrepackedSceneMeshMap =
+    std::unordered_map<PrepackedSceneMeshKey, PrepackedSceneMeshEntry, PrepackedSceneMeshKeyHash>;
+
+inline const PrepackedSceneMeshMap*& active_prepacked_scene_meshes_slot() noexcept {
+    static thread_local const PrepackedSceneMeshMap* current = nullptr;
+    return current;
+}
+
+inline const PrepackedSceneMeshMap* active_prepacked_scene_meshes() noexcept {
+    return active_prepacked_scene_meshes_slot();
+}
+
+struct PrepackedSceneMeshScope {
+    const PrepackedSceneMeshMap* previous = nullptr;
+    explicit PrepackedSceneMeshScope(const PrepackedSceneMeshMap* map) noexcept
+        : previous(active_prepacked_scene_meshes_slot()) {
+        active_prepacked_scene_meshes_slot() = map;
+    }
+    ~PrepackedSceneMeshScope() { active_prepacked_scene_meshes_slot() = previous; }
+    PrepackedSceneMeshScope(const PrepackedSceneMeshScope&) = delete;
+    PrepackedSceneMeshScope& operator=(const PrepackedSceneMeshScope&) = delete;
+};
+
 /**
  * Setup's mesh rows, in the order both scene backends run: the plans of the
  * layers (every composited scene after the root; each owns a plan because a
@@ -475,6 +561,104 @@ Iteration<bool> upload_scene_meshes(const Engine& engine,
     while (textures.advance())
         co_yield false;
     const auto prepared = textures.result();
+#if BBLITE_WORKERS
+    // Parallel pure-CPU vertex packing & shared-geometry hashing for unique (geometry, mesh) pairs
+    // before GPU buffer uploads run on this thread.
+    PrepackedSceneMeshMap prepacked_meshes;
+    if (native && !detail::on_native_worker) {
+        struct PrepackTask {
+            PrepackedSceneMeshKey key;
+            const ModelGeometry* geometry = nullptr;
+            const MeshRecord* mesh = nullptr;
+            bool need_identity = false;
+            PrepackedSceneMeshEntry result;
+        };
+        std::vector<PrepackTask> tasks;
+        std::unordered_map<PrepackedSceneMeshKey, std::size_t, PrepackedSceneMeshKeyHash>
+            task_index;
+        std::size_t total_vertices = 0;
+        const auto collect_plan = [&](const upstream::RenderPlan& rows) {
+            for (const upstream::RenderItem& item : rows.items) {
+                const ModelGeometry& geometry = engine.geometries[item.geometry];
+                const MeshRecord& mesh_record = handle_at(engine.meshes, item.mesh);
+                bool gpu_deform = false;
+#if BBLITE_GPU_DEFORMATION
+                gpu_deform = mesh_record.gpu_deformation;
+#endif
+                const std::size_t vcount = mesh_gpu_vertex_count(geometry);
+                const bool need_identity =
+                    item.material_kind == upstream::RenderMaterialKind::shader &&
+                    geometry.attribute_version == 0 && geometry.index_version == 0 &&
+                    !(geometry.owned_packed_geometry &&
+                      vcount >= shared_geometry_bytes_kept_below);
+                const PrepackedSceneMeshKey key{item.geometry, gpu_deform};
+                const auto [it, inserted] = task_index.emplace(key, tasks.size());
+                if (inserted) {
+                    tasks.push_back(PrepackTask{key, &geometry, &mesh_record, need_identity, {}});
+                    total_vertices += vcount;
+                } else if (need_identity) {
+                    tasks[it->second].need_identity = true;
+                }
+            }
+        };
+        collect_plan(plan);
+        for (const upstream::RenderPlan& overlay : overlays)
+            collect_plan(overlay);
+        if (tasks.size() >= 2u && total_vertices >= 2048u) {
+            const std::size_t worker_count =
+                std::min(tasks.size(), NativeWorkers::instance().capacity());
+            if (worker_count >= 2u) {
+                struct SharedPack {
+                    std::vector<PrepackTask> tasks;
+                    std::atomic<std::size_t> next{0};
+                };
+                auto shared = std::make_shared<SharedPack>();
+                shared->tasks = std::move(tasks);
+                const auto drain = [shared] {
+                    for (;;) {
+                        const std::size_t index =
+                            shared->next.fetch_add(1, std::memory_order_relaxed);
+                        if (index >= shared->tasks.size())
+                            break;
+                        PrepackTask& task = shared->tasks[index];
+                        task.result.vertices = mesh_gpu_vertices(*task.geometry, *task.mesh);
+                        if (task.need_identity) {
+                            task.result.identity = shared_geometry_identity(
+                                task.result.vertices, mesh_gpu_indices(*task.geometry));
+                        }
+                    }
+                };
+                // Run synchronously with cooperative work-stealing so no worker thread can
+                // ever outlive raw pointers into `engine.geometries` / `engine.meshes`.
+                const std::size_t helper_count = worker_count - 1u;
+                std::vector<NativeWork<void>> pending;
+                pending.reserve(helper_count);
+                std::exception_ptr first_error;
+                try {
+                    for (std::size_t helper = 0; helper < helper_count; ++helper)
+                        pending.push_back(start_native_work(drain));
+                    drain();
+                } catch (...) {
+                    if (!first_error)
+                        first_error = std::current_exception();
+                }
+                for (NativeWork<void>& work : pending) {
+                    try {
+                        work.get();
+                    } catch (...) {
+                        if (!first_error)
+                            first_error = std::current_exception();
+                    }
+                }
+                if (first_error)
+                    std::rethrow_exception(first_error);
+                prepacked_meshes.reserve(shared->tasks.size());
+                for (PrepackTask& task : shared->tasks)
+                    prepacked_meshes.emplace(task.key, std::move(task.result));
+            }
+        }
+    }
+#endif
     StartupWorkBudget budget;
     for (std::size_t layer = 0; layer <= overlays.size(); ++layer) {
         const upstream::RenderPlan& rows = layer == 0 ? plan : overlays[layer - 1];
@@ -482,7 +666,13 @@ Iteration<bool> upload_scene_meshes(const Engine& engine,
         std::vector<Mesh>& uploaded = layer == 0 ? meshes : layer_meshes;
         uploaded.reserve(rows.items.size());
         for (const upstream::RenderItem& item : rows.items) {
-            uploaded.push_back(upload(item));
+            {
+#if BBLITE_WORKERS
+                PrepackedSceneMeshScope prepack_scope(
+                    prepacked_meshes.empty() ? nullptr : &prepacked_meshes);
+#endif
+                uploaded.push_back(upload(item));
+            }
             if (budget.exhausted()) {
                 co_yield false;
                 budget.resume();

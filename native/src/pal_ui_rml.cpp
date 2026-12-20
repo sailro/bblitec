@@ -383,25 +383,29 @@ UiRmlRuntime::UiRmlRuntime(Engine& engine, SDL_Window* window, std::uint32_t wid
             if (sync_generated_content())
                 context->Update();
         }
+        bool post_decorations_changed = false;
         if (sync_text_wrappers())
-            context->Update();
+            post_decorations_changed = true;
         if (sync_control_states())
-            context->Update();
+            post_decorations_changed = true;
         if (background_styles.sync(*document))
-            context->Update();
+            post_decorations_changed = true;
         if (refresh_gradient_text())
+            post_decorations_changed = true;
+        static_cast<void>(sync_hover_states());
+        if (sync_svg_computed_styles())
+            post_decorations_changed = true;
+        if (post_decorations_changed)
             context->Update();
         if (update_gradient_text())
             context->Update();
-        static_cast<void>(sync_hover_states());
-        if (sync_svg_computed_styles()) {
-            context->Update();
-        }
         update_intrinsic_widths();
-        if (sync_outlines(false))
+        const bool outlines_changed = sync_outlines(false);
+        const bool origins_changed = sync_transform_origins();
+        if (outlines_changed)
             context->Update();
-        if (sync_transform_origins())
-            context->Update();
+        else if (origins_changed)
+            context->UpdateStyles(false);
         // sync_tree already advanced projected_revision. Publish the initial boxes and
         // requested styles now, even when the first update has no layout changes.
         sync_client_rects(true);

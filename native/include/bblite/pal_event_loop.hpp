@@ -64,6 +64,15 @@ struct ContinuationContext {
     virtual void leave() noexcept = 0;
 };
 
+/** Independent FIFO ordering lanes for ordered native completions. */
+enum class CompletionLane : std::uint8_t {
+    Default = 0,
+    Gltf = 1,
+    Texture = 2,
+};
+
+inline constexpr std::size_t completion_lane_count = 3;
+
 /** One realm's scheduler. It has no dependency on Engine, SDL or a GPU. */
 class EventLoop {
 public:
@@ -331,14 +340,16 @@ public:
             ++pending_async_completions_;
         return id;
     }
-    /** A completion handled only after every earlier ordered completion: native work started in
-     * one order settles in it, each handler in its own task. That order does not depend on how
-     * long each job takes, so it is the same in every run; a slow job therefore delays the
-     * settlements started after it, whose order relative to it is observable. */
-    std::uint64_t register_ordered_completion(EventHandler handler, Task cancel = {}) {
+    /** A completion handled only after every earlier ordered completion in the same lane:
+     * native work started in one order settles in it, each handler in its own task. Independent
+     * lanes (e.g. glTF vs file textures) drain without head-of-line blocking each other. */
+    std::uint64_t register_ordered_completion(EventHandler handler, Task cancel = {},
+                                              CompletionLane lane = CompletionLane::Default) {
         const auto id = register_completion(std::move(handler), std::move(cancel), true);
-        completions_.at(id).ordered = true;
-        ordered_completions_.push_back(id);
+        auto& entry = completions_.at(id);
+        entry.ordered = true;
+        entry.lane = lane;
+        ordered_completions_[static_cast<std::size_t>(lane)].push_back(id);
         return id;
     }
     void cancel_completion(std::uint64_t id) {
@@ -769,7 +780,8 @@ private:
                 completion.cancel();
         }
         completions_.clear();
-        ordered_completions_.clear();
+        for (auto& queue : ordered_completions_)
+            queue.clear();
         pending_async_completions_ = 0;
         // A promise's frame unregisters itself in its destructor. Every
         // suspended activation is released by this realm's owning thread.
@@ -861,21 +873,23 @@ private:
             }
         }
     }
-    /** Drain every ready ordered completion at the head, each in its own task turn. */
-    void deliver_ordered_completion() {
-        if (delivering_ordered_)
+    /** Drain every ready ordered completion at the head of `lane`, each in its own task turn. */
+    void deliver_ordered_completion(CompletionLane lane) {
+        const auto lane_index = static_cast<std::size_t>(lane);
+        if (delivering_ordered_[lane_index])
             return;
-        delivering_ordered_ = true;
+        delivering_ordered_[lane_index] = true;
         struct Reset {
             bool& value;
             ~Reset() { value = false; }
-        } reset{delivering_ordered_};
-        const auto front = [this]() -> NativeCompletion* {
-            while (!ordered_completions_.empty()) {
-                const auto found = completions_.find(ordered_completions_.front());
+        } reset{delivering_ordered_[lane_index]};
+        auto& queue = ordered_completions_[lane_index];
+        const auto front = [this, &queue]() -> NativeCompletion* {
+            while (!queue.empty()) {
+                const auto found = completions_.find(queue.front());
                 if (found != completions_.end())
                     return &found->second;
-                ordered_completions_.pop_front(); // Cancelled.
+                queue.pop_front(); // Cancelled.
             }
             return nullptr;
         };
@@ -886,8 +900,8 @@ private:
             auto handler = std::move(next->handler);
             auto event = std::move(next->arrived);
             const bool keep_alive = next->keep_alive;
-            completions_.erase(ordered_completions_.front());
-            ordered_completions_.pop_front();
+            completions_.erase(queue.front());
+            queue.pop_front();
             if (keep_alive)
                 --pending_async_completions_;
             turn([&] { handler(std::move(event)); });
@@ -1015,8 +1029,9 @@ private:
                 if (found == completions_.end())
                     return true;
                 if (found->second.ordered) {
+                    const CompletionLane lane = found->second.lane;
                     found->second.arrived = std::move(event);
-                    deliver_ordered_completion();
+                    deliver_ordered_completion(lane);
                     return true;
                 }
                 auto handler = std::move(found->second.handler);
@@ -1069,7 +1084,7 @@ private:
     std::optional<Clock::duration> frame_interval_;
     unsigned timer_nesting_ = 0;
     bool draining_microtasks_ = false;
-    bool delivering_ordered_ = false;
+    std::array<bool, completion_lane_count> delivering_ordered_{};
     bool discarding_ = false;
     bool closing_ = false;
     bool active_ = false;
@@ -1088,9 +1103,10 @@ private:
         bool keep_alive = false;
         /** An ordered completion's event, held until the earlier ones are handled. */
         std::unique_ptr<ExternalEvent> arrived{};
+        CompletionLane lane = CompletionLane::Default;
     };
     std::map<std::uint64_t, NativeCompletion> completions_;
-    std::deque<std::uint64_t> ordered_completions_;
+    std::array<std::deque<std::uint64_t>, completion_lane_count> ordered_completions_{};
     std::size_t pending_async_completions_ = 0;
 };
 

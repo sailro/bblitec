@@ -19,14 +19,15 @@ namespace bbl::pal {
  * one, and never calls `done`. The realm-owned handler owns the job.
  */
 template <typename Work, typename Done>
-void start_native_job_impl(Work work, Done done, bool ordered) {
+void start_native_job_impl(Work work, Done done, bool ordered,
+                           CompletionLane lane = CompletionLane::Default) {
     using Output = std::invoke_result_t<Work&>;
     auto& loop = EventLoop::current();
     auto job = std::make_shared<NativeWork<Output>>();
     auto handler = [job, done = std::move(done)](std::unique_ptr<ExternalEvent>) mutable {
         done(*job);
     };
-    const auto id = ordered ? loop.register_ordered_completion(std::move(handler))
+    const auto id = ordered ? loop.register_ordered_completion(std::move(handler), {}, lane)
                             : loop.register_completion(std::move(handler), {}, true);
     try {
         *job = start_native_work(std::move(work), [inbox = loop.inbox(), id] {
@@ -38,8 +39,9 @@ void start_native_job_impl(Work work, Done done, bool ordered) {
     }
 }
 
-template <typename Work, typename Done> void start_native_job(Work work, Done done) {
-    start_native_job_impl(std::move(work), std::move(done), true);
+template <typename Work, typename Done>
+void start_native_job(Work work, Done done, CompletionLane lane = CompletionLane::Default) {
+    start_native_job_impl(std::move(work), std::move(done), true, lane);
 }
 
 /**
@@ -64,20 +66,23 @@ template <typename Work, typename Done> void start_native_job_unordered(Work wor
  * discards its settlement.
  */
 template <typename T, typename Work, typename Settle>
-js::Promise<T> run_native_job(Work work, Settle settle) {
+js::Promise<T> run_native_job(Work work, Settle settle,
+                              CompletionLane lane = CompletionLane::Default) {
     using Output = std::invoke_result_t<Work&>;
     static_assert(!std::is_void_v<Output>, "A native job returns the data it settles.");
     js::Promise<T> promise;
-    start_native_job(std::move(work),
-                     [promise, settle = std::move(settle)](NativeWork<Output>& job) mutable {
-                         try {
-                             promise.resolve(settle(job.get()));
-                         } catch (const WorkerTerminated&) {
-                             throw;
-                         } catch (...) {
-                             promise.reject(std::current_exception());
-                         }
-                     });
+    start_native_job(
+        std::move(work),
+        [promise, settle = std::move(settle)](NativeWork<Output>& job) mutable {
+            try {
+                promise.resolve(settle(job.get()));
+            } catch (const WorkerTerminated&) {
+                throw;
+            } catch (...) {
+                promise.reject(std::current_exception());
+            }
+        },
+        lane);
     return promise;
 }
 

@@ -966,8 +966,16 @@ ${sourceMeshWalks ? "    load_source_mesh_walks(asset, document);" : ""}${
     return AssetHandle{static_cast<std::uint32_t>(engine.assets.size() - 1)};`,
     ]);
     return `// ${provenance}
+#include <bblite/features/workers.hpp>
 #include <bblite/pal_gltf.hpp>
 #include <bblite/pal_image_canvas.hpp>
+#if BBLITE_WORKERS
+#include <bblite/pal_native_workers.hpp>
+#include <atomic>
+#include <condition_variable>
+#include <exception>
+#include <mutex>
+#endif
 #include <bblite/runtime.hpp>
 #include <bblite/js_data.hpp>
 #include <bblite/ts_runtime.hpp>
@@ -1583,6 +1591,85 @@ const AccessorInfo& gltf_setup_accessor(
 }
 
 /**
+ * Prevalidate a tightly-packed float32 accessor over `count` elements so
+ * decode_planned_primitive() can read elements directly without per-component
+ * bounds checks or type switches. Returns nullptr on any non-fast-path or
+ * out-of-range case so the caller falls back to read_component() (which
+ * preserves exact error messages and null-bufferView zero semantics).
+ */
+const std::uint8_t* fast_packed_float_stream(
+    const ts::ArrayBuffer& buffer,
+    const upstream::ParsedGlbContainer& container,
+    const std::vector<BufferViewInfo>& views,
+    const AccessorInfo& accessor,
+    std::size_t expected_components,
+    std::size_t count) {
+    if (count == 0) return nullptr;
+    if (accessor.component_type != 5126 || accessor.normalized) return nullptr;
+    if (accessor.buffer_view == std::numeric_limits<std::size_t>::max()) return nullptr;
+    if (accessor.count < count) return nullptr;
+    if (component_count(accessor.type) != expected_components) return nullptr;
+    if (accessor.buffer_view >= views.size()) return nullptr;
+    const BufferViewInfo& view = views[accessor.buffer_view];
+    const std::size_t packed_stride = expected_components * sizeof(float);
+    if (view.stride != 0 && view.stride != packed_stride) return nullptr;
+    if (accessor.offset > view.length) return nullptr;
+    const std::size_t available = view.length - accessor.offset;
+    if (count > std::numeric_limits<std::size_t>::max() / packed_stride) return nullptr;
+    if (count * packed_stride > available) return nullptr;
+    if (container.bin_offset > buffer.byte_length() ||
+        container.bin_length > buffer.byte_length() - container.bin_offset ||
+        view.offset > container.bin_length ||
+        view.length > container.bin_length - view.offset) {
+        return nullptr;
+    }
+    return buffer.data() + container.bin_offset + view.offset + accessor.offset;
+}
+
+const std::uint8_t* fast_packed_index_stream(
+    const ts::ArrayBuffer& buffer,
+    const upstream::ParsedGlbContainer& container,
+    const std::vector<BufferViewInfo>& views,
+    const AccessorInfo& accessor,
+    std::size_t expected_component_bytes) {
+    if (accessor.count == 0) return nullptr;
+    if (accessor.buffer_view == std::numeric_limits<std::size_t>::max()) return nullptr;
+    if (component_count(accessor.type) != 1) return nullptr;
+    if (accessor.buffer_view >= views.size()) return nullptr;
+    const BufferViewInfo& view = views[accessor.buffer_view];
+    if (view.stride != 0 && view.stride != expected_component_bytes) return nullptr;
+    if (accessor.offset > view.length) return nullptr;
+    const std::size_t available = view.length - accessor.offset;
+    if (accessor.count > std::numeric_limits<std::size_t>::max() / expected_component_bytes) return nullptr;
+    if (accessor.count * expected_component_bytes > available) return nullptr;
+    if (container.bin_offset > buffer.byte_length() ||
+        container.bin_length > buffer.byte_length() - container.bin_offset ||
+        view.offset > container.bin_length ||
+        view.length > container.bin_length - view.offset) {
+        return nullptr;
+    }
+    return buffer.data() + container.bin_offset + view.offset + accessor.offset;
+}
+
+inline Vec2 read_packed_vec2(const std::uint8_t* base, std::size_t index) noexcept {
+    float v[2];
+    std::memcpy(v, base + index * sizeof(v), sizeof(v));
+    return Vec2{v[0], v[1]};
+}
+
+inline Vec3 read_packed_vec3(const std::uint8_t* base, std::size_t index) noexcept {
+    float v[3];
+    std::memcpy(v, base + index * sizeof(v), sizeof(v));
+    return Vec3{v[0], v[1], v[2]};
+}
+
+inline Vec4 read_packed_vec4(const std::uint8_t* base, std::size_t index) noexcept {
+    float v[4];
+    std::memcpy(v, base + index * sizeof(v), sizeof(v));
+    return Vec4{v[0], v[1], v[2], v[3]};
+}
+
+/**
  * The CPU geometry of mesh-plan primitive \`primitive_index\` in its source winding: the
  * vertex, morph-target and index streams, validated, and the pin's local
  * bounds. It reads the file alone, so prepare_gltf decodes it off the realm;
@@ -1617,44 +1704,65 @@ ModelGeometry decode_planned_primitive(
     const bool flat_normal = streams.flat_normal;
     ModelGeometry geometry;
     geometry.topology = gltf_primitive_topology(topology);
-    geometry.vertices.resize(positions.count);
-    for (std::size_t index = 0; index < positions.count; ++index) {
-        ModelVertex vertex;
-        vertex.position = Vec3{
-            read_component(buffer, container, views, positions, index, 0),
-            read_component(buffer, container, views, positions, index, 1),
-            read_component(buffer, container, views, positions, index, 2),
-        };
-        vertex.normal = Vec3{
-            read_component(buffer, container, views, normals, index, 0),
-            read_component(buffer, container, views, normals, index, 1),
-            read_component(buffer, container, views, normals, index, 2),
-        };
+    const std::size_t vertex_count = positions.count;
+    geometry.vertices.resize(vertex_count);
+    const std::uint8_t* pos_ptr = fast_packed_float_stream(buffer, container, views, positions, 3, vertex_count);
+    const std::uint8_t* norm_ptr = fast_packed_float_stream(buffer, container, views, normals, 3, vertex_count);
+    const std::uint8_t* tan_ptr = tangents ? fast_packed_float_stream(buffer, container, views, *tangents, 4, vertex_count) : nullptr;
+    const std::uint8_t* uv_ptr = fast_packed_float_stream(buffer, container, views, texcoords, 2, vertex_count);
+    const std::uint8_t* uv2_ptr = texcoords1 ? fast_packed_float_stream(buffer, container, views, *texcoords1, 2, vertex_count) : nullptr;
+    const std::uint8_t* col_ptr = colors ? fast_packed_float_stream(buffer, container, views, *colors, 4, vertex_count) : nullptr;
+    const std::uint8_t* w0_ptr = (joints && weights) ? fast_packed_float_stream(buffer, container, views, *weights, 4, vertex_count) : nullptr;
+    const std::uint8_t* w1_ptr = (joints1 && weights1) ? fast_packed_float_stream(buffer, container, views, *weights1, 4, vertex_count) : nullptr;
+    for (std::size_t index = 0; index < vertex_count; ++index) {
+        ModelVertex& vertex = geometry.vertices[index];
+        vertex.position = pos_ptr
+            ? read_packed_vec3(pos_ptr, index)
+            : Vec3{
+                read_component(buffer, container, views, positions, index, 0),
+                read_component(buffer, container, views, positions, index, 1),
+                read_component(buffer, container, views, positions, index, 2),
+            };
+        vertex.normal = norm_ptr
+            ? read_packed_vec3(norm_ptr, index)
+            : Vec3{
+                read_component(buffer, container, views, normals, index, 0),
+                read_component(buffer, container, views, normals, index, 1),
+                read_component(buffer, container, views, normals, index, 2),
+            };
         if (tangents) {
-            vertex.tangent = Vec4{
-                read_component(buffer, container, views, *tangents, index, 0),
-                read_component(buffer, container, views, *tangents, index, 1),
-                read_component(buffer, container, views, *tangents, index, 2),
-                read_component(buffer, container, views, *tangents, index, 3),
-            };
+            vertex.tangent = tan_ptr
+                ? read_packed_vec4(tan_ptr, index)
+                : Vec4{
+                    read_component(buffer, container, views, *tangents, index, 0),
+                    read_component(buffer, container, views, *tangents, index, 1),
+                    read_component(buffer, container, views, *tangents, index, 2),
+                    read_component(buffer, container, views, *tangents, index, 3),
+                };
         }
-        vertex.uv = Vec2{
-            read_component(buffer, container, views, texcoords, index, 0),
-            read_component(buffer, container, views, texcoords, index, 1),
-        };
-        if (texcoords1) {
-            vertex.uv2 = Vec2{
-                read_component(buffer, container, views, *texcoords1, index, 0),
-                read_component(buffer, container, views, *texcoords1, index, 1),
+        vertex.uv = uv_ptr
+            ? read_packed_vec2(uv_ptr, index)
+            : Vec2{
+                read_component(buffer, container, views, texcoords, index, 0),
+                read_component(buffer, container, views, texcoords, index, 1),
             };
+        if (texcoords1) {
+            vertex.uv2 = uv2_ptr
+                ? read_packed_vec2(uv2_ptr, index)
+                : Vec2{
+                    read_component(buffer, container, views, *texcoords1, index, 0),
+                    read_component(buffer, container, views, *texcoords1, index, 1),
+                };
         }
         if (colors) {
-            vertex.color = Vec4{
-                read_component(buffer, container, views, *colors, index, 0),
-                read_component(buffer, container, views, *colors, index, 1),
-                read_component(buffer, container, views, *colors, index, 2),
-                read_component(buffer, container, views, *colors, index, 3),
-            };
+            vertex.color = col_ptr
+                ? read_packed_vec4(col_ptr, index)
+                : Vec4{
+                    read_component(buffer, container, views, *colors, index, 0),
+                    read_component(buffer, container, views, *colors, index, 1),
+                    read_component(buffer, container, views, *colors, index, 2),
+                    read_component(buffer, container, views, *colors, index, 3),
+                };
         }
         if (joints && weights) {
             for (std::size_t component = 0; component < 4; ++component) {
@@ -1668,12 +1776,14 @@ ModelGeometry decode_planned_primitive(
                             index,
                             component));
             }
-            vertex.weights = Vec4{
-                read_component(buffer, container, views, *weights, index, 0),
-                read_component(buffer, container, views, *weights, index, 1),
-                read_component(buffer, container, views, *weights, index, 2),
-                read_component(buffer, container, views, *weights, index, 3),
-            };
+            vertex.weights = w0_ptr
+                ? read_packed_vec4(w0_ptr, index)
+                : Vec4{
+                    read_component(buffer, container, views, *weights, index, 0),
+                    read_component(buffer, container, views, *weights, index, 1),
+                    read_component(buffer, container, views, *weights, index, 2),
+                    read_component(buffer, container, views, *weights, index, 3),
+                };
         }
         if (joints1 && weights1) {
             for (std::size_t component = 0; component < 4; ++component) {
@@ -1687,36 +1797,63 @@ ModelGeometry decode_planned_primitive(
                             index,
                             component));
             }
-            vertex.weights1 = Vec4{
-                read_component(buffer, container, views, *weights1, index, 0),
-                read_component(buffer, container, views, *weights1, index, 1),
-                read_component(buffer, container, views, *weights1, index, 2),
-                read_component(buffer, container, views, *weights1, index, 3),
-            };
+            vertex.weights1 = w1_ptr
+                ? read_packed_vec4(w1_ptr, index)
+                : Vec4{
+                    read_component(buffer, container, views, *weights1, index, 0),
+                    read_component(buffer, container, views, *weights1, index, 1),
+                    read_component(buffer, container, views, *weights1, index, 2),
+                    read_component(buffer, container, views, *weights1, index, 3),
+                };
         }
-        geometry.vertices[index] = vertex;
     }
     for (std::size_t target = 0; target < morph_positions.size(); ++target) {
-        auto& position_deltas = geometry.morph_positions.emplace_back(positions.count);
-        auto& normal_deltas = geometry.morph_normals.emplace_back(positions.count);
-        for (std::size_t index = 0; index < positions.count; ++index) {
-            position_deltas[index] = Vec3{
-                read_component(buffer, container, views, *morph_positions[target], index, 0),
-                read_component(buffer, container, views, *morph_positions[target], index, 1),
-                read_component(buffer, container, views, *morph_positions[target], index, 2),
-            };
-            normal_deltas[index] = Vec3{
-                read_component(buffer, container, views, *morph_normals[target], index, 0),
-                read_component(buffer, container, views, *morph_normals[target], index, 1),
-                read_component(buffer, container, views, *morph_normals[target], index, 2),
-            };
+        auto& position_deltas = geometry.morph_positions.emplace_back(vertex_count);
+        auto& normal_deltas = geometry.morph_normals.emplace_back(vertex_count);
+        const std::uint8_t* mp_ptr = fast_packed_float_stream(buffer, container, views, *morph_positions[target], 3, vertex_count);
+        const std::uint8_t* mn_ptr = fast_packed_float_stream(buffer, container, views, *morph_normals[target], 3, vertex_count);
+        for (std::size_t index = 0; index < vertex_count; ++index) {
+            position_deltas[index] = mp_ptr
+                ? read_packed_vec3(mp_ptr, index)
+                : Vec3{
+                    read_component(buffer, container, views, *morph_positions[target], index, 0),
+                    read_component(buffer, container, views, *morph_positions[target], index, 1),
+                    read_component(buffer, container, views, *morph_positions[target], index, 2),
+                };
+            normal_deltas[index] = mn_ptr
+                ? read_packed_vec3(mn_ptr, index)
+                : Vec3{
+                    read_component(buffer, container, views, *morph_normals[target], index, 0),
+                    read_component(buffer, container, views, *morph_normals[target], index, 1),
+                    read_component(buffer, container, views, *morph_normals[target], index, 2),
+                };
         }
     }
     {
         const AccessorInfo& indices = accessors.at(unsigned_value(required(planned_geometry, "indices")));
         geometry.indices.resize(indices.count);
-        for (std::size_t index = 0; index < indices.count; ++index) {
-            geometry.indices[index] = read_index(buffer, container, views, indices, index);
+        if (indices.component_type == 5125) {
+            if (const std::uint8_t* idx_ptr = fast_packed_index_stream(buffer, container, views, indices, sizeof(std::uint32_t))) {
+                std::memcpy(geometry.indices.data(), idx_ptr, indices.count * sizeof(std::uint32_t));
+            } else {
+                for (std::size_t index = 0; index < indices.count; ++index)
+                    geometry.indices[index] = read_index(buffer, container, views, indices, index);
+            }
+        } else if (indices.component_type == 5123) {
+            if (const std::uint8_t* idx_ptr = fast_packed_index_stream(buffer, container, views, indices, sizeof(std::uint16_t))) {
+                for (std::size_t index = 0; index < indices.count; ++index) {
+                    std::uint16_t value = 0;
+                    std::memcpy(&value, idx_ptr + index * sizeof(std::uint16_t), sizeof(std::uint16_t));
+                    geometry.indices[index] = value;
+                }
+            } else {
+                for (std::size_t index = 0; index < indices.count; ++index)
+                    geometry.indices[index] = read_index(buffer, container, views, indices, index);
+            }
+        } else {
+            for (std::size_t index = 0; index < indices.count; ++index) {
+                geometry.indices[index] = read_index(buffer, container, views, indices, index);
+            }
         }
     }${
         nonTrianglePrimitives
@@ -1830,6 +1967,99 @@ struct GltfSource {
 
 namespace {
 
+#if BBLITE_WORKERS
+/**
+ * Deadlock-free cooperative work-stealing batch for prepare_gltf_products().
+ * Because prepare_gltf_products() itself runs on a NativeWorkers thread, we
+ * NEVER wait on unstarted queued helpers: the caller drains the same atomic
+ * cursor and waits ONLY on helpers that already entered execution (active > 0).
+ * Queued helpers that wake up after closed=true return immediately without
+ * touching caller stack state.
+ */
+template <typename Fn>
+void run_cooperative_gltf_batch(std::size_t count, const Fn& fn) {
+    if (count == 0) return;
+    const std::size_t capacity = pal::NativeWorkers::instance().capacity();
+    if (count < 2 || capacity <= 1) {
+        for (std::size_t index = 0; index < count; ++index) fn(index);
+        return;
+    }
+    struct State {
+        std::atomic<std::size_t> next{0};
+        std::mutex mutex;
+        std::condition_variable cv;
+        std::size_t active = 0;
+        bool closed = false;
+        std::exception_ptr first_error;
+        const Fn* fn = nullptr;
+    };
+    struct HelperTask final : pal::detail::NativeWorkItem {
+        std::shared_ptr<State> state;
+        std::size_t count;
+        HelperTask(std::shared_ptr<State> s, std::size_t n) : state(std::move(s)), count(n) {}
+        void release() noexcept override { state.reset(); }
+        void execute() override {
+            {
+                std::lock_guard lock(state->mutex);
+                if (state->closed || state->next.load(std::memory_order_relaxed) >= count) return;
+                ++state->active;
+            }
+            struct Leave {
+                std::shared_ptr<State> s;
+                ~Leave() {
+                    std::lock_guard lock(s->mutex);
+                    if (--s->active == 0) s->cv.notify_one();
+                }
+            } leave{state};
+            for (;;) {
+                const std::size_t index = state->next.fetch_add(1, std::memory_order_relaxed);
+                if (index >= count) break;
+                try {
+                    (*state->fn)(index);
+                } catch (...) {
+                    std::lock_guard lock(state->mutex);
+                    if (!state->first_error) state->first_error = std::current_exception();
+                }
+            }
+        }
+    };
+    auto state = std::make_shared<State>();
+    state->fn = &fn;
+    struct CloseAndJoin {
+        std::shared_ptr<State> s;
+        ~CloseAndJoin() {
+            std::unique_lock lock(s->mutex);
+            s->closed = true;
+            s->cv.wait(lock, [&] { return s->active == 0; });
+        }
+    } join{state};
+    const std::size_t helper_count = std::min(count - 1, capacity - 1);
+    for (std::size_t helper = 0; helper < helper_count; ++helper) {
+        try {
+            pal::NativeWorkers::instance().submit(std::make_shared<HelperTask>(state, count));
+        } catch (...) {
+            break;
+        }
+    }
+    for (;;) {
+        const std::size_t index = state->next.fetch_add(1, std::memory_order_relaxed);
+        if (index >= count) break;
+        try {
+            fn(index);
+        } catch (...) {
+            std::lock_guard lock(state->mutex);
+            if (!state->first_error) state->first_error = std::current_exception();
+        }
+    }
+    {
+        std::unique_lock lock(state->mutex);
+        state->closed = true;
+        state->cv.wait(lock, [&] { return state->active == 0; });
+    }
+    if (state->first_error) std::rethrow_exception(state->first_error);
+}
+#endif
+
 /**
  * prepare_gltf's products, in load_gltf's order. A product's own failure is
  * settled in its promise; a document lookup that fails stops preparing, and
@@ -1844,21 +2074,52 @@ void prepare_gltf_products(GltfSource& file) {
     const GltfTables& tables = file.tables.get();
     const JsonArray& images = array_or_empty(document, "images");
     file.materials.images.resize(images.size());
+#if BBLITE_WORKERS
+    run_cooperative_gltf_batch(images.size(), [&](std::size_t index) {
+        file.materials.images[index] = GltfLoadPromise<TextureData>::settle([&] {
+            return image_data(file.buffer, container, tables.views, images, index);
+        });
+    });
+#else
     for (std::size_t index = 0; index < images.size(); ++index)
         file.materials.images[index] = GltfLoadPromise<TextureData>::settle([&] {
             return image_data(file.buffer, container, tables.views, images, index);
         });
+#endif
     const auto decode = [&](std::size_t image) { return decode_gltf_bitmap(file.materials.images.at(image).get()); };
-    for (const auto& pair : gltf_orm_composite_pairs(document, images))
+    const auto orm_pairs = gltf_orm_composite_pairs(document, images);
+#if BBLITE_WORKERS
+    if (orm_pairs.size() >= 2) {
+        const std::vector<std::pair<std::size_t, std::size_t>> orm_pair_list(orm_pairs.begin(), orm_pairs.end());
+        std::vector<GltfLoadPromise<std::shared_ptr<const pal::DecodedImage>>> orm_results(orm_pair_list.size());
+        run_cooperative_gltf_batch(orm_pair_list.size(), [&](std::size_t index) {
+            const auto& pair = orm_pair_list[index];
+            orm_results[index] = GltfLoadPromise<std::shared_ptr<const pal::DecodedImage>>::settle([&] {
+                return gltf_orm_composite(decode, pair.first, pair.second);
+            });
+        });
+        for (std::size_t index = 0; index < orm_pair_list.size(); ++index)
+            file.materials.orm_composites[orm_pair_list[index]] = std::move(orm_results[index]);
+    } else
+#endif
+    for (const auto& pair : orm_pairs)
         file.materials.orm_composites[pair] = GltfLoadPromise<std::shared_ptr<const pal::DecodedImage>>::settle([&] {
             return gltf_orm_composite(decode, pair.first, pair.second);
         });
     const auto& mesh_plan = required(document, "${GLTF_MESH_PLAN}").as_object();
     file.geometries.resize(required(mesh_plan, "meshes").as_array().size());
+#if BBLITE_WORKERS
+    run_cooperative_gltf_batch(file.geometries.size(), [&](std::size_t index) {
+        file.geometries[index] = GltfLoadPromise<ModelGeometry>::settle([&] {
+            return decode_planned_primitive(file.buffer, container, tables.views, tables.accessors, mesh_plan, index);
+        });
+    });
+#else
     for (std::size_t index = 0; index < file.geometries.size(); ++index)
         file.geometries[index] = GltfLoadPromise<ModelGeometry>::settle([&] {
             return decode_planned_primitive(file.buffer, container, tables.views, tables.accessors, mesh_plan, index);
         });
+#endif
 ${gltfIblPreparationCpp()}
 }
 

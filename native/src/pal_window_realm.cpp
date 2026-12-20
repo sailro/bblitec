@@ -2223,13 +2223,14 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
             std::filesystem::remove(detail::utf8_file_path(checkpoint.path + ".build-stamp"));
         }
         SDL_InitFlags init_flags = SDL_INIT_VIDEO | SDL_INIT_EVENTS;
-#if BBLITE_HAS_GAMEPAD
-        // This thread's SDL events announce the gamepads the realm reads.
-        init_flags |= SDL_INIT_GAMEPAD;
-#endif
         SDL_SetHint(SDL_HINT_MOUSE_FOCUS_CLICKTHROUGH, "1");
         if (!SDL_Init(init_flags))
             throw std::runtime_error(SDL_GetError());
+#if BBLITE_HAS_GAMEPAD
+        // Defer SDL_INIT_GAMEPAD until after the first window present so cold
+        // startup does not block on OS controller/HID enumeration before present=0.
+        bool gamepad_subsystem_initialized = false;
+#endif
         struct Quit {
             ~Quit() {
                 if (!active_sdl_application)
@@ -3477,6 +3478,13 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                         if (!hold_ui)
                             ui_mutated_since_present = false;
                         last_present_ms = monotonic_milliseconds();
+#if BBLITE_HAS_GAMEPAD
+                        if (!gamepad_subsystem_initialized) {
+                            gamepad_subsystem_initialized = true;
+                            if (!SDL_InitSubSystem(SDL_INIT_GAMEPAD))
+                                throw std::runtime_error(SDL_GetError());
+                        }
+#endif
                     }
                     if (cpu_profile)
                         present_ms = monotonic_milliseconds() - present_started;

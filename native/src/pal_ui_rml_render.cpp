@@ -1598,9 +1598,23 @@ void UiRenderRecorder::RenderShader(Rml::CompiledShaderHandle shader_handle,
         static_cast<std::uint32_t>(std::clamp(std::ceil(std::abs(extent.x)), 1.0f, 4096.0f));
     const std::uint32_t height =
         static_cast<std::uint32_t>(std::clamp(std::ceil(std::abs(extent.y)), 1.0f, 4096.0f));
+    const float linear_len2 = shader.function == GradientFunction::linear
+                                  ? shader.v.x * shader.v.x + shader.v.y * shader.v.y
+                                  : 0.0f;
+    const bool vertical_linear =
+        shader.function == GradientFunction::linear &&
+        (linear_len2 <= 1e-7f || std::abs(shader.v.x) * extent.x <= 1e-5f * linear_len2);
+    const bool horizontal_linear = !vertical_linear &&
+                                   shader.function == GradientFunction::linear &&
+                                   std::abs(shader.v.y) * extent.y <= 1e-5f * linear_len2;
+    // Axis-aligned linear gradients are constant along the perpendicular axis;
+    // UI samplers use clamp-to-edge on both axes, so a 1xH or Wx1 texture is
+    // bit-identical to WxH while avoiding millions of redundant pixel writes.
+    const std::uint32_t tex_width = vertical_linear ? 1u : width;
+    const std::uint32_t tex_height = horizontal_linear ? 1u : height;
 
     if (!shader.texture || shader.minimum != minimum || shader.extent != extent ||
-        shader.dimensions.x != int(width) || shader.dimensions.y != int(height)) {
+        shader.dimensions.x != int(tex_width) || shader.dimensions.y != int(tex_height)) {
         release_gradient_texture(shader);
         // A live gradient can share its immutable pixels at any size. The size limit
         // controls retention after the last shader releases the texture.
@@ -1615,8 +1629,8 @@ void UiRenderRecorder::RenderShader(Rml::CompiledShaderHandle shader_handle,
         append_bytes(shader.v);
         append_bytes(minimum);
         append_bytes(extent);
-        append_bytes(width);
-        append_bytes(height);
+        append_bytes(tex_width);
+        append_bytes(tex_height);
         for (const GradientStop& stop : shader.stops) {
             append_bytes(stop.position);
             append_bytes(stop.color);
@@ -1632,22 +1646,13 @@ void UiRenderRecorder::RenderShader(Rml::CompiledShaderHandle shader_handle,
             const UiCpuProfile::Timer timer(cpu, cpu.sample.gradient_ms);
             if (cpu.enabled)
                 ++cpu.sample.gradients;
-            std::vector<Rml::byte> pixels(static_cast<std::size_t>(width) * height * 4);
+            std::vector<Rml::byte> pixels(static_cast<std::size_t>(tex_width) * tex_height * 4);
             const auto write_rgba = [](Rml::byte* dst, Rml::ColourbPremultiplied c) noexcept {
                 dst[0] = c.red;
                 dst[1] = c.green;
                 dst[2] = c.blue;
                 dst[3] = c.alpha;
             };
-            const float linear_len2 = shader.function == GradientFunction::linear
-                                          ? shader.v.x * shader.v.x + shader.v.y * shader.v.y
-                                          : 0.0f;
-            const bool vertical_linear =
-                shader.function == GradientFunction::linear &&
-                (linear_len2 <= 1e-7f || std::abs(shader.v.x) * extent.x <= 1e-5f * linear_len2);
-            const bool horizontal_linear = !vertical_linear &&
-                                           shader.function == GradientFunction::linear &&
-                                           std::abs(shader.v.y) * extent.y <= 1e-5f * linear_len2;
             const auto coord_x_at = [&](std::uint32_t x) noexcept {
                 return minimum.x +
                        (static_cast<float>(x) + 0.5f) * extent.x / static_cast<float>(width);
@@ -1661,21 +1666,14 @@ void UiRenderRecorder::RenderShader(Rml::CompiledShaderHandle shader_handle,
                 for (std::uint32_t y = 0; y < height; ++y) {
                     const Rml::ColourbPremultiplied color =
                         sample_gradient(shader, Rml::Vector2f{mid_x, coord_y_at(y)});
-                    Rml::byte* row = pixels.data() + static_cast<std::size_t>(y) * width * 4;
-                    for (std::uint32_t x = 0; x < width; ++x)
-                        write_rgba(row + static_cast<std::size_t>(x) * 4, color);
+                    write_rgba(pixels.data() + static_cast<std::size_t>(y) * 4, color);
                 }
             } else if (horizontal_linear) {
                 const float mid_y = minimum.y + 0.5f * extent.y;
-                const std::size_t row_bytes = static_cast<std::size_t>(width) * 4;
                 for (std::uint32_t x = 0; x < width; ++x) {
                     const Rml::ColourbPremultiplied color =
                         sample_gradient(shader, Rml::Vector2f{coord_x_at(x), mid_y});
                     write_rgba(pixels.data() + static_cast<std::size_t>(x) * 4, color);
-                }
-                for (std::uint32_t y = 1; y < height; ++y) {
-                    std::memcpy(pixels.data() + static_cast<std::size_t>(y) * row_bytes,
-                                pixels.data(), row_bytes);
                 }
             } else {
                 for (std::uint32_t y = 0; y < height; ++y) {
@@ -1689,7 +1687,7 @@ void UiRenderRecorder::RenderShader(Rml::CompiledShaderHandle shader_handle,
                 }
             }
             cached.texture = GenerateTexture(
-                pixels, Rml::Vector2i{static_cast<int>(width), static_cast<int>(height)});
+                pixels, Rml::Vector2i{static_cast<int>(tex_width), static_cast<int>(tex_height)});
             if (!cached.texture) {
                 cached_gradient_textures.erase(cache_key);
                 return;
@@ -1701,7 +1699,7 @@ void UiRenderRecorder::RenderShader(Rml::CompiledShaderHandle shader_handle,
         shader.cache_key = std::move(cache_key);
         shader.minimum = minimum;
         shader.extent = extent;
-        shader.dimensions = {static_cast<int>(width), static_cast<int>(height)};
+        shader.dimensions = {static_cast<int>(tex_width), static_cast<int>(tex_height)};
     }
 
     Geometry geometry = source;

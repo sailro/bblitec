@@ -17,6 +17,7 @@
 #include <bblite/features/shadows_csm.hpp>
 
 #include "pal_sdl_gpu_scene.hpp"
+#include "pal_scene_synchronize.hpp"
 #include "pal_texture_sampler_cache.hpp"
 #include <unordered_set>
 #if BBLITE_GPU_MORPH_STORAGE
@@ -559,6 +560,17 @@ GpuMesh upload_sdl_gpu_scene_mesh(GpuState& state, Engine& engine, const upstrea
     const auto& upload_indices = mesh_gpu_indices(geometry);
     const std::size_t vertex_count = mesh_gpu_vertex_count(geometry);
     const std::size_t vertex_bytes = vertex_count * sizeof(GpuVertex);
+    const PrepackedSceneMeshEntry* prepacked = nullptr;
+    if (const auto* prepacked_map = active_prepacked_scene_meshes()) {
+        bool gpu_deform = false;
+#if BBLITE_GPU_DEFORMATION
+        gpu_deform = mesh_record.gpu_deformation;
+#endif
+        if (const auto found = prepacked_map->find({item.geometry, gpu_deform});
+            found != prepacked_map->end() && found->second.vertices.size() == vertex_count) {
+            prepacked = &found->second;
+        }
+    }
     const bool shader_material = item.material_kind == upstream::RenderMaterialKind::shader;
     const auto upload_mesh_buffer = [&, buffer_uploads](SDL_GPUBufferUsageFlags usage,
                                                         const void* data, std::size_t size) {
@@ -569,7 +581,10 @@ GpuMesh upload_sdl_gpu_scene_mesh(GpuState& state, Engine& engine, const upstrea
             void* staging = nullptr;
             SDL_GPUBuffer* buffer = state.kept_buffers.upload_uninitialized(
                 *buffer_uploads, SDL_GPU_BUFFERUSAGE_VERTEX, vertex_bytes, staging);
-            pack_mesh_gpu_vertices(geometry, mesh_record, staging);
+            if (prepacked)
+                std::memcpy(staging, prepacked->vertices.data(), vertex_bytes);
+            else
+                pack_mesh_gpu_vertices(geometry, mesh_record, staging);
 #if BBLITE_NODE_GEOMETRY_VARIANTS > 0
             if (capture_node)
                 state.node_capture.upload(buffer, "node-vertices", staging, vertex_bytes);
@@ -578,7 +593,9 @@ GpuMesh upload_sdl_gpu_scene_mesh(GpuState& state, Engine& engine, const upstrea
 #endif
             return buffer;
         }
-        const std::vector<GpuVertex> packed = mesh_gpu_vertices(geometry, mesh_record);
+        const std::vector<GpuVertex> local_packed =
+            prepacked ? std::vector<GpuVertex>{} : mesh_gpu_vertices(geometry, mesh_record);
+        const std::vector<GpuVertex>& packed = prepacked ? prepacked->vertices : local_packed;
         SDL_GPUBuffer* buffer = upload_mesh_buffer(SDL_GPU_BUFFERUSAGE_VERTEX, packed.data(),
                                                    packed.size() * sizeof(GpuVertex));
 #if BBLITE_NODE_GEOMETRY_VARIANTS > 0
@@ -596,9 +613,14 @@ GpuMesh upload_sdl_gpu_scene_mesh(GpuState& state, Engine& engine, const upstrea
             geometry.attribute_version == 0 && geometry.index_version == 0 &&
             !(geometry.owned_packed_geometry && vertex_count >= shared_geometry_bytes_kept_below);
         if (share_geometry) {
-            const std::vector<GpuVertex> vertices = mesh_gpu_vertices(geometry, mesh_record);
+            const std::vector<GpuVertex> local_vertices =
+                prepacked ? std::vector<GpuVertex>{} : mesh_gpu_vertices(geometry, mesh_record);
+            const std::vector<GpuVertex>& vertices =
+                prepacked ? prepacked->vertices : local_vertices;
             const SharedGeometryIdentity identity =
-                shared_geometry_identity(vertices, upload_indices);
+                prepacked && prepacked->identity
+                    ? *prepacked->identity
+                    : shared_geometry_identity(vertices, upload_indices);
             gpu_mesh.shared_geometry = find_shared_shader_geometry(
                 state.shared_shader_geometries, identity, vertices, upload_indices);
             if (!gpu_mesh.shared_geometry) {
