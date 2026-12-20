@@ -1115,3 +1115,241 @@ for (const [, v] of Object.entries(reshapedObj)) {
         );
     }
 });
+
+test("ignores unreachable namespace exports and lowers Array.from({ length }, fn) natively", () => {
+    const fileName = "unreachable-and-array-from-d5.ts";
+    const source = `
+interface SimState { x: number; items: { id: number }[]; }
+function liveHelper(state: SimState): number {
+    return state.x + state.items.length;
+}
+function deadExport(state: SimState): number {
+    return liveHelper(state) + 1;
+}
+const ns = { STRIDE: 4, liveHelper, deadExport };
+const digest = Object.entries(ns)
+    .filter(([, v]) => typeof v === "number")
+    .map(([k, v]) => \`\${k}=\${v}\`)
+    .join(";");
+const items = Array.from({ length: 4 }, (_, i) => ({ id: i }));
+const state: SimState = { x: 10, items };
+console.log(liveHelper(state), digest);
+`;
+    const { program, checker, sourceFile } = createCompilerProgram(
+        source,
+        fileName,
+    );
+    const ir = lowerProgram(program, checker, sourceFile);
+    const storage = analyzeStorage(ir, checker);
+    const stateLocal = ir.functions
+        .flatMap((fn) => fn.locals)
+        .find((local) => local.name === "state");
+    assert.ok(stateLocal, "state should exist");
+    assert.equal(storage.representation(stateLocal).kind, "struct");
+    const itemsLocal = ir.functions
+        .flatMap((fn) => fn.locals)
+        .find((local) => local.name === "items");
+    assert.ok(itemsLocal, "items should exist");
+    assert.equal(storage.representation(itemsLocal).kind, "typed-array");
+    const deadFn = ir.functions.find((f) => f.name === "deadExport")!;
+    const liveFn = ir.functions.find((f) => f.name === "liveHelper")!;
+    assert.equal(storage.reachable(deadFn), false);
+    assert.equal(storage.reachable(liveFn), true);
+
+    const emitted = compileIrSource(source, { fileName });
+    assert.match(emitted.cpp, /Unreachable function invoked/);
+    assert.match(emitted.cpp, /double f\d+_liveHelper\(.*Ref<native_/);
+    assert.doesNotMatch(emitted.cpp, /bbl::ir::array_from\(/);
+
+    // Non-double length operand in Array.from({ length }, fn) must convert to number.
+    const dynLenEmitted = compileIrSource(
+        `
+const raw: unknown = 3;
+const arr = Array.from({ length: raw as number }, (_, i) => i + 1);
+console.log(arr.length);
+`,
+        { fileName: "array-from-dynamic-length-d5.ts" },
+    );
+    assert.match(dynLenEmitted.cpp, /bbl::ir::native_from_length\(/);
+    assert.match(dynLenEmitted.cpp, /bbl::ir::to_number\(/);
+
+    // Mutable optional closure (`let cancel; cancel = ...; cancel?.()`),
+    // namespace method calls (`ns.liveMethod()`), private static methods /
+    // private closure fields, and static `this.<name>` reads must stay reachable.
+    const reachSource = `
+interface State { n: number; }
+function viaNs(s: State): number { return s.n + 1; }
+function viaStaticThis(s: State): number { return s.n + 2; }
+function viaSubStaticThis(s: State): number { return s.n + 5; }
+function viaClassValue(s: State): number { return s.n + 6; }
+function viaPrivateField(s: State): number { return s.n + 3; }
+class PrivAndStatic {
+    #cb: (s: State) => number;
+    constructor() { this.#cb = viaPrivateField; }
+    run(s: State): number { return this.#cb(s); }
+    static #privStatic(s: State): number { return s.n + 4; }
+    static fn = viaStaticThis;
+    static invoke(s: State): number {
+        const g = () => this.fn(s);
+        return g() + PrivAndStatic.#privStatic(s);
+    }
+}
+class SubStatic extends PrivAndStatic {
+    static override fn = viaSubStaticThis;
+}
+class ValClass {
+    static fn = viaClassValue;
+}
+const ns = { STRIDE: 1, viaNs };
+const digest = Object.entries(ns).filter(([, v]) => typeof v === "number").length;
+let cancel: (() => void) | undefined;
+cancel = function cancelImpl() { console.log(digest); };
+cancel?.();
+const ps = new PrivAndStatic();
+const K = ValClass;
+console.log(ns.viaNs({ n: 5 }), ps.run({ n: 5 }), SubStatic.invoke({ n: 5 }), K.fn({ n: 5 }));
+`;
+    const reachProg = createCompilerProgram(reachSource, "reachable-edges-d5.ts");
+    const reachIr = lowerProgram(
+        reachProg.program,
+        reachProg.checker,
+        reachProg.sourceFile,
+    );
+    const reachStorage = analyzeStorage(reachIr, reachProg.checker);
+    for (const name of [
+        "viaNs",
+        "cancelImpl",
+        "viaStaticThis",
+        "viaSubStaticThis",
+        "viaClassValue",
+        "viaPrivateField",
+        "#privStatic",
+    ]) {
+        const found = reachIr.functions.find(
+            (f) => f.name === name || f.name.endsWith(name),
+        );
+        assert.ok(found, `${name} should exist`);
+        assert.equal(
+            reachStorage.reachable(found),
+            true,
+            `${name} MUST be reachable`,
+        );
+    }
+});
+
+test("keeps escaped native-class constructor closed unless dynamically constructed or leaked", () => {
+    const fileName = "closed-class-constructor-d5.ts";
+    const source = `
+interface Sim { count: number; pos: Float32Array; }
+interface Env { score(sim: Sim, idx: number): number; }
+class PairBox {
+    private readonly cache: Float32Array;
+    constructor(sim: Sim) {
+        this.cache = new Float32Array(sim.pos.length);
+    }
+    score(sim: Sim, idx: number): number {
+        return sim.pos[idx]! + this.cache[idx]! + sim.count;
+    }
+    touch(sim: Sim): number {
+        return sim.count;
+    }
+}
+const fallbackEnv: Env = {
+    score: (sim, idx) => sim.pos[idx]! + sim.count,
+};
+const boxes = new WeakMap<Sim, PairBox>();
+function getEnv(sim: Sim, useBox: boolean): Env {
+    let box = boxes.get(sim);
+    if (!box) {
+        box = new PairBox(sim);
+        boxes.set(sim, box);
+    }
+    return useBox ? box : fallbackEnv;
+}
+const sim: Sim = { count: 2, pos: new Float32Array(4) };
+const env = getEnv(sim, true);
+console.log(env.score(sim, 0), boxes.get(sim)?.touch(sim) ?? 0);
+`;
+    const { program, checker, sourceFile } = createCompilerProgram(
+        source,
+        fileName,
+    );
+    const ir = lowerProgram(program, checker, sourceFile);
+    const storage = analyzeStorage(ir, checker);
+    const simLocal = ir.functions
+        .flatMap((fn) => fn.locals)
+        .find((local) => local.name === "sim");
+    assert.ok(simLocal, "sim should exist");
+    assert.equal(storage.representation(simLocal).kind, "struct");
+    const pairClass = ir.classes.find((c) => c.name === "PairBox")!;
+    assert.ok(pairClass?.construct, "PairBox.construct should exist");
+    assert.equal(storage.closedMethodOnly(pairClass.construct), true);
+
+    const emitted = compileIrSource(source, { fileName });
+    assert.match(emitted.cpp, /Closed class constructor called dynamically/);
+    assert.match(emitted.cpp, /void construct_\d+_PairBox\(.*Ref<native_/);
+
+    // Negative soundness cases: constructor must NOT be closedMethodOnly.
+    const negSource = `
+interface S { v: number; }
+class SpreadCtor {
+    v: number;
+    constructor(s: S) { this.v = s.v; }
+}
+class ReadCtorProp {
+    v: number;
+    constructor(s: S) { this.v = s.v; }
+}
+class RestCtor {
+    v: number;
+    constructor(...args: S[]) { this.v = args.length; }
+}
+class LeakedInst {
+    v: number;
+    constructor(s: S) { this.v = s.v; }
+}
+class MapKeyInst {
+    v: number;
+    constructor(s: S) { this.v = s.v; }
+}
+class SetLeakedInst {
+    v: number;
+    constructor(s: S) { this.v = s.v; }
+}
+const s: S = { v: 1 };
+const args = [s];
+const a = new SpreadCtor(...args);
+const b = new ReadCtorProp(s);
+const bCtor = b.constructor;
+const c = new RestCtor(s);
+const d = new LeakedInst(s);
+const m = new Map<MapKeyInst, number>();
+m.set(new MapKeyInst(s), 42);
+for (const k of m.keys()) {
+    const Ctor = k.constructor as new (s: S) => MapKeyInst;
+    console.log(new Ctor({ v: 2 }).v);
+}
+const st = new Set<SetLeakedInst>();
+st.add(new SetLeakedInst(s));
+console.log(a.v, bCtor, c.v, d, st);
+`;
+    const neg = createCompilerProgram(negSource, "open-class-constructor-d5.ts");
+    const negIr = lowerProgram(neg.program, neg.checker, neg.sourceFile);
+    const negStorage = analyzeStorage(negIr, neg.checker);
+    for (const name of [
+        "SpreadCtor",
+        "ReadCtorProp",
+        "RestCtor",
+        "LeakedInst",
+        "MapKeyInst",
+        "SetLeakedInst",
+    ]) {
+        const cls = negIr.classes.find((each) => each.name === name);
+        assert.ok(cls?.construct, `${name}.construct should exist`);
+        assert.equal(
+            negStorage.closedMethodOnly(cls.construct),
+            false,
+            `${name}.construct MUST NOT be closedMethodOnly`,
+        );
+    }
+});

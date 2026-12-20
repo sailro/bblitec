@@ -375,6 +375,7 @@ export function analyzeStorage(
         sealedMethod: (call) => natives.sealedMethodCalls.has(call),
         closedMethodOnly: (fn) => natives.closedMethodOnly.has(fn),
         neverCalledDynamically: (fn) => natives.neverCalledDynamically.has(fn),
+        reachable: (fn) => natives.reachableFunctions.has(fn),
         closedMethodClosure: (fn) => natives.closedMethodClosures.has(fn),
         speculativeMethodTargets: (call) =>
             natives.speculativeMethodCalls.get(call),

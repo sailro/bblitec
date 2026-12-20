@@ -890,6 +890,8 @@ export interface IrStorage {
     closedMethodOnly(fn: IrFunction): boolean;
     /** Whether `fn` is proven never invoked dynamically (direct/closed calls only, even if boxed as a value). */
     neverCalledDynamically(fn: IrFunction): boolean;
+    /** Whether `fn` is reachable at run time (direct/closed calls from entry, or potentially invoked dynamically). */
+    reachable(fn: IrFunction): boolean;
     /** Whether `fn` is a literal-field closure target of a closed-set method call (emits tagged closure). */
     closedMethodClosure(fn: IrFunction): boolean;
     /** Speculative guarded closure targets for an open method call site (always keeps dynamic fallback). */

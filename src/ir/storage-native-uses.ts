@@ -127,6 +127,7 @@ export interface NativeUsesContext {
     readonly lacked: (layouts: readonly IrLayout[], name: string) => boolean;
     readonly keys: (layout: IrLayout) => string;
     readonly viewedBuffers: ReadonlySet<IrExpression>;
+    readonly reachableFunctions: ReadonlySet<IrFunction>;
 }
 
 export interface NativeUsesResult {
@@ -181,6 +182,7 @@ export function checkNativeUses(context: NativeUsesContext): NativeUsesResult {
         lacked,
         keys,
         viewedBuffers,
+        reachableFunctions,
     } = context;
     const { entryLoops, fields, slotStores, lacking, fieldsOf, keyedFields } =
         flow;
@@ -220,11 +222,12 @@ export function checkNativeUses(context: NativeUsesContext): NativeUsesResult {
     // Calls consumed directly by a native `for...of`, `new Set(...)`, `Array.from(...)`, or array spread.
     const nativeConsumedCalls = new Set<IrExpression>();
     for (const fn of program.functions)
-        walkFunction(
-            fn,
-            (value) => {
-                if (
-                    value.kind === "new-intrinsic" &&
+        if (reachableFunctions.has(fn))
+            walkFunction(
+                fn,
+                (value) => {
+                    if (
+                        value.kind === "new-intrinsic" &&
                     value.name === "Set" &&
                     value.arguments.length === 1 &&
                     !value.arguments[0]!.spread &&
@@ -763,10 +766,11 @@ export function checkNativeUses(context: NativeUsesContext): NativeUsesResult {
     };
 
     for (const fn of program.functions)
-        walkFunction(
-            fn,
-            (value) => {
-                switch (value.kind) {
+        if (reachableFunctions.has(fn))
+            walkFunction(
+                fn,
+                (value) => {
+                    switch (value.kind) {
                     case "property":
                         // A typed array's buffer a native DataView views.
                         if (value.name === "buffer" && viewedBuffers.has(value))
@@ -1064,7 +1068,13 @@ export function checkNativeUses(context: NativeUsesContext): NativeUsesResult {
                                 directCallback(value))
                         ) {
                             const source = value.arguments[0]!.value;
-                            if (!isLengthOnlyObject(source)) {
+                            if (
+                                isLengthOnlyObject(source) &&
+                                value.arguments.length === 2 &&
+                                directCallback(value)
+                            ) {
+                                use(source, isLayout);
+                            } else if (!isLengthOnlyObject(source)) {
                                 const iter = mapIteration(source);
                                 if (iter)
                                     use(
@@ -2116,10 +2126,12 @@ export function checkNativeUses(context: NativeUsesContext): NativeUsesResult {
         );
     // A parameter's default is its value where none is given.
     for (const fn of program.functions)
-        for (const parameter of fn.parameters) use(parameter.initializer);
+        if (reachableFunctions.has(fn))
+            for (const parameter of fn.parameters) use(parameter.initializer);
     for (const fn of program.functions)
-        walkFunction(fn, (value) => {
-            const allowed = uses.get(value);
+        if (reachableFunctions.has(fn))
+            walkFunction(fn, (value) => {
+                const allowed = uses.get(value);
             if (allowed === allowAll) return;
             const allHeld = holds(value).filter(isCandidate);
             if (allHeld.length === 0) return;

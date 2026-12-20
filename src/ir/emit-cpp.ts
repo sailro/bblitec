@@ -2504,6 +2504,17 @@ class ProgramEmitter {
                 "}",
                 "",
             ];
+        if (
+            cls.construct &&
+            this.storage.closedMethodOnly(cls.construct) &&
+            this.hasUnboxableNativeSignature(cls.construct)
+        )
+            return [
+                `bbl::ir::Value ${name}_new([[maybe_unused]] bbl::ir::Args arguments) {`,
+                '    throw bbl::ir::Unsupported("Closed class constructor called dynamically.");',
+                "}",
+                "",
+            ];
         return [
             `bbl::ir::Value ${name}_new([[maybe_unused]] bbl::ir::Args arguments) {`,
             `    auto self = bbl::ir::make_instance(${this.classNames.get(cls)!});`,
@@ -6471,6 +6482,10 @@ class ProgramEmitter {
     }
 
     private functionBody(fn: IrFunction, scope: Scope): string[] {
+        if (!this.storage.reachable(fn))
+            return [
+                'throw bbl::ir::Unsupported("Unreachable function invoked.");',
+            ];
         this.findStringIndexes(fn);
         return [
             ...this.parameterPrologue(fn, scope),
@@ -12727,11 +12742,13 @@ class ProgramEmitter {
             this.withSelf.has(fn) && !this.lexicalThis(fn) ? ["self_"] : [];
         const fnName = this.functionNames.get(fn)!;
         const body =
-            (this.storage.closedMethodOnly(fn) ||
-                this.storage.neverCalledDynamically(fn)) &&
-            this.hasUnboxableNativeSignature(fn)
-                ? 'throw bbl::ir::Unsupported("Non-dynamically-called closure invoked dynamically.");'
-                : `return ${this.convert(
+            !this.storage.reachable(fn)
+                ? 'throw bbl::ir::Unsupported("Unreachable closure invoked.");'
+                : (this.storage.closedMethodOnly(fn) ||
+                        this.storage.neverCalledDynamically(fn)) &&
+                    this.hasUnboxableNativeSignature(fn)
+                  ? 'throw bbl::ir::Unsupported("Non-dynamically-called closure invoked dynamically.");'
+                  : `return ${this.convert(
                       `${fnName}(${[
                           ...environment.map(
                               (_, index) => `environment.c${index}`,

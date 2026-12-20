@@ -135,6 +135,8 @@ export interface NativeGroups {
     readonly closedMethodOnly: ReadonlySet<IrFunction>;
     /** Functions proven never invoked dynamically (direct/closed calls only, even if boxed as a value). */
     readonly neverCalledDynamically: ReadonlySet<IrFunction>;
+    /** Functions reachable at run time (direct/closed calls from entry, or potentially invoked dynamically). */
+    readonly reachableFunctions: ReadonlySet<IrFunction>;
     /** Literal-field closure targets of closed-set method calls (need tagged closures). */
     readonly closedMethodClosures: ReadonlySet<IrFunction>;
     /** Speculative guarded closure targets for open method calls (never feed back into representation). */

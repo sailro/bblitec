@@ -845,6 +845,7 @@ export function analyzeNativeAllocations(
         fieldClosureOwners.set(inner.function, list);
     };
     const methodCalls: Array<IrExpression & { kind: "call" }> = [];
+    const spreadConstructedClasses = new Set<IrClass>();
     for (const fn of program.functions)
         walkFunction(
             fn,
@@ -941,6 +942,8 @@ export function analyzeNativeAllocations(
                         }
                         break;
                     case "new":
+                        if (value.arguments.some((arg) => arg.spread))
+                            spreadConstructedClasses.add(value.class);
                         for (const arg of value.arguments)
                             if (!arg.spread) markTracked(arg.value);
                         break;
@@ -993,8 +996,14 @@ export function analyzeNativeAllocations(
                             value.arguments.every((a) => !a.spread)
                         ) {
                             markTracked(callee.receiver);
-                            for (const arg of value.arguments)
+                            value.arguments.forEach((arg, index) => {
+                                if (
+                                    callee.name === "Map.prototype.set" &&
+                                    index === 0
+                                )
+                                    return;
                                 markTracked(arg.value);
+                            });
                         }
                         break;
                     }
@@ -1050,7 +1059,9 @@ export function analyzeNativeAllocations(
         } else if (
             isArraySite(alloc) ||
             isMapSite(alloc) ||
-            isDictionarySite(alloc)
+            isDictionarySite(alloc) ||
+            isSetSite(alloc) ||
+            isPromiseSite(alloc)
         ) {
             for (const held of alloc.element.values)
                 leakedAllocations.add(held);
@@ -1212,6 +1223,17 @@ export function analyzeNativeAllocations(
                 }
             }
         }
+    }
+    for (const cls of nativeClasses) {
+        if (
+            cls.construct &&
+            !cls.construct.parameters.some((p) => p.rest) &&
+            !spreadConstructedClasses.has(cls) &&
+            !openLayouts.has(cls.layout) &&
+            !leakedAllocations.has(cls.layout) &&
+            !openMethods.has(`${cls.layout.id}.constructor`)
+        )
+            closedMethodOnly.add(cls.construct);
     }
     const closedOnlyOnEscaped = (fn: IrFunction): boolean =>
         closedMethodClosures.has(fn) &&
@@ -1392,7 +1414,6 @@ export function analyzeNativeAllocations(
                             markInvTracked(value.value);
                         } else if (value.target.kind === "private") {
                             markInvTracked(value.target.object);
-                            markInvTracked(value.value);
                         } else if (value.target.kind === "property") {
                             const targetHeld = holds(value.target.object);
                             if (
@@ -1601,6 +1622,47 @@ export function analyzeNativeAllocations(
                 mayBeInvoked.add(held);
     }
     for (const acc of accessorFns) mayBeInvoked.add(acc);
+    const subclassesByClass = new Map<IrClass, IrClass[]>();
+    for (const cls of program.classes) {
+        if (!cls.base) continue;
+        let subs = subclassesByClass.get(cls.base);
+        if (!subs) subclassesByClass.set(cls.base, (subs = []));
+        subs.push(cls);
+    }
+    const staticsMarked = new Set<IrClass>();
+    const markClassStaticsInvoked = (root: IrClass): void => {
+        const markOne = (cls: IrClass): void => {
+            if (staticsMarked.has(cls)) return;
+            staticsMarked.add(cls);
+            for (const fieldLocal of cls.statics.values())
+                for (const held of nodes.get(fieldLocal)?.values ?? [])
+                    mayBeInvoked.add(held);
+        };
+        for (let up: IrClass | undefined = root; up; up = up.base) markOne(up);
+        const down: IrClass[] = [root];
+        for (let i = 0; i < down.length; ++i) {
+            for (const sub of subclassesByClass.get(down[i]!) ?? []) {
+                markOne(sub);
+                down.push(sub);
+            }
+        }
+    };
+    for (const cls of unfit) markClassStaticsInvoked(cls);
+    for (const fn of program.functions) {
+        if (fn.owner) continue;
+        const owner = program.classes.find(
+            (cls) => cls.declaration === fn.declaration.parent,
+        );
+        if (!owner) continue;
+        const instance =
+            fn === owner.construct ||
+            [...owner.methods.values()].includes(fn) ||
+            [...owner.accessors.values()].some(
+                (accessor) => accessor.get === fn || accessor.set === fn,
+            );
+        if (instance) continue;
+        if (readsThis(fn)) markClassStaticsInvoked(owner);
+    }
     for (const fn of program.functions)
         walkFunction(fn, (value) => {
             if (nonInvokingTracked.has(value)) return;
@@ -1646,6 +1708,66 @@ export function analyzeNativeAllocations(
             !mayBeInvoked.has(fn)
         )
             neverCalledDynamically.add(fn);
+    }
+
+    // Whole-program reachability: functions reachable from entry or any
+    // potentially-dynamically-invoked function (plus async/generator/class/callback
+    // roots). Unreachable functions can never execute at run time, so their dead
+    // uninitialized parameters must not pollute live functions' storage analysis.
+    const reachableFunctions = new Set<IrFunction>([
+        program.entry,
+        ...program.startup,
+        ...callbacks,
+    ]);
+    for (const fn of program.functions) {
+        if (!neverCalledDynamically.has(fn) || fn.async || fn.generator)
+            reachableFunctions.add(fn);
+    }
+    for (const fn of reachableFunctions) {
+        walkFunction(fn, (value) => {
+            if (value.kind === "call") {
+                const callee = value.callee;
+                if (callee.kind === "function")
+                    reachableFunctions.add(callee.function);
+                else if (callee.kind === "super" && callee.class.construct)
+                    reachableFunctions.add(callee.class.construct);
+                else if (callee.kind === "super-method") {
+                    const method = classMethod(callee.class, callee.name);
+                    if (method) reachableFunctions.add(method);
+                } else if (callee.kind === "value") {
+                    for (const held of holds(callee.value))
+                        if (isFunction(held)) reachableFunctions.add(held);
+                } else if (callee.kind === "method") {
+                    for (const target of closedMethodCalls.get(value) ?? [])
+                        reachableFunctions.add(target.fn);
+                    for (const receiver of holds(callee.receiver)) {
+                        if (!isLayout(receiver)) continue;
+                        if (receiver.class) {
+                            const method = classMethod(
+                                receiver.class,
+                                callee.name,
+                            );
+                            if (method) reachableFunctions.add(method);
+                        }
+                        for (const held of fields.get(
+                            `${receiver.id}.${callee.name}`,
+                        )?.values ?? [])
+                            if (isFunction(held)) reachableFunctions.add(held);
+                    }
+                } else if (callee.kind === "private") {
+                    if (callee.name.member.kind === "method")
+                        reachableFunctions.add(callee.name.member.function);
+                    else if (callee.name.member.kind === "field")
+                        for (const held of nodes.get(callee.name)?.values ?? [])
+                            if (isFunction(held)) reachableFunctions.add(held);
+                } else if (callee.kind === "intrinsic") {
+                    const cb = directCallback(value);
+                    if (cb) reachableFunctions.add(cb);
+                }
+            } else if (value.kind === "new" && value.class.construct) {
+                reachableFunctions.add(value.class.construct);
+            }
+        });
     }
 
     // Places a dynamic caller writes: the parameters and results of
@@ -1739,9 +1861,10 @@ export function analyzeNativeAllocations(
     const viewedBuffers = new Set<IrExpression>();
     const dataViews: [TypedSite, IrExpression | undefined][] = [];
     for (const fn of program.functions)
-        walkFunction(fn, (value) => {
-            if (value.kind !== "new-intrinsic" || value.name !== DATA_VIEW)
-                return;
+        if (reachableFunctions.has(fn))
+            walkFunction(fn, (value) => {
+                if (value.kind !== "new-intrinsic" || value.name !== DATA_VIEW)
+                    return;
             const typed = typedSites.get(value.node);
             if (!typed) return;
             const [buffer, ...rest] = value.arguments;
@@ -1812,6 +1935,7 @@ export function analyzeNativeAllocations(
         lacked,
         keys,
         viewedBuffers,
+        reachableFunctions,
     });
 
     for (const cb of promiseReturningCallbacks)
@@ -1928,11 +2052,12 @@ export function analyzeNativeAllocations(
         }
     };
     for (const fn of program.functions)
-        walkFunction(
-            fn,
-            (value) => {
-                switch (value.kind) {
-                    case "assign": {
+        if (reachableFunctions.has(fn))
+            walkFunction(
+                fn,
+                (value) => {
+                    switch (value.kind) {
+                        case "assign": {
                         if (!storesValue(value) || value.overwritten) return;
                         const target = value.target;
                         if (target.kind === "local" || target.kind === "static")
@@ -2228,9 +2353,10 @@ export function analyzeNativeAllocations(
             },
         );
     for (const fn of program.functions)
-        for (const parameter of fn.parameters)
-            if (parameter.initializer)
-                stored(nodes.get(parameter.local), parameter.initializer);
+        if (reachableFunctions.has(fn))
+            for (const parameter of fn.parameters)
+                if (parameter.initializer)
+                    stored(nodes.get(parameter.local), parameter.initializer);
     // An escaped allocation's fields and elements are written by dynamic
     // code: what they hold escapes too, to a fixed point.
     const all = [
@@ -2699,9 +2825,10 @@ export function analyzeNativeAllocations(
     const copiedFrom: [TypedSite | SetSite, IrExpression][] = [];
     const dynamicIterableSets = new Set<SetSite>();
     for (const fn of program.functions)
-        walkFunction(fn, (value) => {
-            if (value.kind !== "new-intrinsic" || value.name === DATA_VIEW)
-                return;
+        if (reachableFunctions.has(fn))
+            walkFunction(fn, (value) => {
+                if (value.kind !== "new-intrinsic" || value.name === DATA_VIEW)
+                    return;
             const set = setSites.get(value.node);
             const [setMembers] = value.arguments;
             if (set && setMembers) {
@@ -2767,9 +2894,10 @@ export function analyzeNativeAllocations(
     const callbackCalls: [IrExpression & { kind: "call" }, IrFunction][] = [];
     const joinCalls: IrExpression[] = [];
     for (const fn of program.functions)
-        walkFunction(fn, (value) => {
-            if (value.kind !== "call") return;
-            const createdSite = sites.get(value.node);
+        if (reachableFunctions.has(fn))
+            walkFunction(fn, (value) => {
+                if (value.kind !== "call") return;
+                const createdSite = sites.get(value.node);
             if (createdSite && isCandidate(createdSite))
                 created.push([createdSite, value]);
             const callback = directCallback(value);
@@ -3218,8 +3346,7 @@ export function analyzeNativeAllocations(
                       valuesOf(call) ??
                       (call.callee.name === "Array.from" &&
                       call.arguments[0] &&
-                      !call.arguments[0].spread &&
-                      !isLengthOnlyObject(call.arguments[0].value)
+                      !call.arguments[0].spread
                           ? (mapIteration(call.arguments[0].value)?.receiver ??
                             call.arguments[0].value)
                           : undefined))
@@ -4339,6 +4466,7 @@ export function analyzeNativeAllocations(
         sealedMethodCalls,
         closedMethodOnly,
         neverCalledDynamically,
+        reachableFunctions,
         closedMethodClosures,
         speculativeMethodCalls,
         speculativeMethodClosures,

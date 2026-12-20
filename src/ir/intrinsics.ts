@@ -1522,7 +1522,7 @@ export function nativeArrayConstruction(
         return (call, spelling) => {
             const [length, callback] = plainArguments(call, spelling, 2, 2);
             return {
-                cpp: `bbl::ir::native_from_length(${length!.cpp}, ${callback!.cpp})`,
+                cpp: `bbl::ir::native_from_length(${spelling.number(length!)}, ${callback!.cpp})`,
                 held: result,
             };
         };
