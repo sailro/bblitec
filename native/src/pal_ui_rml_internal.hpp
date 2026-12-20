@@ -22,6 +22,7 @@
 #include <bit>
 #include <cstring>
 #include <deque>
+#include <list>
 #include <RmlUi/Core.h>
 #include <RmlUi/Core/Event.h>
 #include <RmlUi/Core/EventListener.h>
@@ -1473,10 +1474,13 @@ private:
     std::uint64_t next_mask_id = 0;
     std::unordered_map<ClipMaskCacheKey, std::shared_ptr<const ClipMaskData>, ClipMaskCacheKeyHash>
         clip_mask_cache;
-    // Bit-exact cache for untextured SaveLayerAsTexture snapshots (primarily RmlUi box shadows).
-    std::unordered_map<std::string, std::shared_ptr<const std::vector<std::uint8_t>>>
-        saved_layer_cache;
-    std::deque<const std::string*> saved_layer_cache_order;
+    // Bit-exact LRU cache for untextured SaveLayerAsTexture snapshots (primarily RmlUi box shadows).
+    struct SavedLayerCacheEntry {
+        std::shared_ptr<const std::vector<std::uint8_t>> rgba;
+        std::list<const std::string*>::iterator lru;
+    };
+    std::unordered_map<std::string, SavedLayerCacheEntry> saved_layer_cache;
+    std::list<const std::string*> saved_layer_cache_order;
     std::size_t saved_layer_cache_bytes = 0;
     UiSnapshotScratch snapshot_scratch;
     std::vector<UiRenderVertex> clip_vertices_scratch;

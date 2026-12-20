@@ -1241,7 +1241,7 @@ Rml::TextureHandle UiRenderRecorder::SaveLayerAsTexture() {
 
     // Build a bit-exact rebased key over the post-checkpoint recorded slice (refusing textured
     // draws or external backdrops). RmlUi generates box-shadow layers at origin (0,0).
-    bool cacheable = static_cast<std::uint64_t>(width) * height <= 512u * 512u;
+    bool cacheable = static_cast<std::uint64_t>(width) * height <= 1024u * 1024u;
     std::string cache_key;
     if (cacheable) {
         const auto append_raw = [&](const auto& value) {
@@ -1368,8 +1368,12 @@ Rml::TextureHandle UiRenderRecorder::SaveLayerAsTexture() {
 
     std::shared_ptr<const std::vector<std::uint8_t>> rgba;
     if (cacheable) {
-        if (const auto found = saved_layer_cache.find(cache_key); found != saved_layer_cache.end())
-            rgba = found->second;
+        if (const auto found = saved_layer_cache.find(cache_key);
+            found != saved_layer_cache.end()) {
+            saved_layer_cache_order.splice(saved_layer_cache_order.end(), saved_layer_cache_order,
+                                           found->second.lru);
+            rgba = found->second.rgba;
+        }
     }
     if (!rgba) {
         auto pixels = snapshot_ui_layer(frame, cp, layer.id, region.Left(), region.Top(), width,
@@ -1383,13 +1387,15 @@ Rml::TextureHandle UiRenderRecorder::SaveLayerAsTexture() {
                 const auto victim = saved_layer_cache.find(*saved_layer_cache_order.front());
                 saved_layer_cache_order.pop_front();
                 if (victim != saved_layer_cache.end()) {
-                    saved_layer_cache_bytes -= victim->second->size();
+                    saved_layer_cache_bytes -= victim->second.rgba->size();
                     saved_layer_cache.erase(victim);
                 }
             }
-            const auto [inserted, added] = saved_layer_cache.emplace(std::move(cache_key), rgba);
+            const auto [inserted, added] =
+                saved_layer_cache.emplace(std::move(cache_key), SavedLayerCacheEntry{rgba, {}});
             if (added) {
-                saved_layer_cache_order.push_back(&inserted->first);
+                inserted->second.lru =
+                    saved_layer_cache_order.insert(saved_layer_cache_order.end(), &inserted->first);
                 saved_layer_cache_bytes += entry_bytes;
             }
         }
@@ -1500,19 +1506,59 @@ void UiRenderRecorder::RenderShader(Rml::CompiledShaderHandle shader_handle,
             if (cpu.enabled)
                 ++cpu.sample.gradients;
             std::vector<Rml::byte> pixels(static_cast<std::size_t>(width) * height * 4);
-            for (std::uint32_t y = 0; y < height; ++y) {
+            const auto write_rgba = [](Rml::byte* dst, Rml::ColourbPremultiplied c) noexcept {
+                dst[0] = c.red;
+                dst[1] = c.green;
+                dst[2] = c.blue;
+                dst[3] = c.alpha;
+            };
+            const float linear_len2 = shader.function == GradientFunction::linear
+                                          ? shader.v.x * shader.v.x + shader.v.y * shader.v.y
+                                          : 0.0f;
+            const bool vertical_linear =
+                shader.function == GradientFunction::linear &&
+                (linear_len2 <= 1e-7f || std::abs(shader.v.x) * extent.x <= 1e-5f * linear_len2);
+            const bool horizontal_linear = !vertical_linear &&
+                                           shader.function == GradientFunction::linear &&
+                                           std::abs(shader.v.y) * extent.y <= 1e-5f * linear_len2;
+            const auto coord_x_at = [&](std::uint32_t x) noexcept {
+                return minimum.x +
+                       (static_cast<float>(x) + 0.5f) * extent.x / static_cast<float>(width);
+            };
+            const auto coord_y_at = [&](std::uint32_t y) noexcept {
+                return minimum.y +
+                       (static_cast<float>(y) + 0.5f) * extent.y / static_cast<float>(height);
+            };
+            if (vertical_linear) {
+                const float mid_x = minimum.x + 0.5f * extent.x;
+                for (std::uint32_t y = 0; y < height; ++y) {
+                    const Rml::ColourbPremultiplied color =
+                        sample_gradient(shader, Rml::Vector2f{mid_x, coord_y_at(y)});
+                    Rml::byte* row = pixels.data() + static_cast<std::size_t>(y) * width * 4;
+                    for (std::uint32_t x = 0; x < width; ++x)
+                        write_rgba(row + static_cast<std::size_t>(x) * 4, color);
+                }
+            } else if (horizontal_linear) {
+                const float mid_y = minimum.y + 0.5f * extent.y;
+                const std::size_t row_bytes = static_cast<std::size_t>(width) * 4;
                 for (std::uint32_t x = 0; x < width; ++x) {
-                    const Rml::Vector2f coordinate{
-                        minimum.x +
-                            (static_cast<float>(x) + 0.5f) * extent.x / static_cast<float>(width),
-                        minimum.y +
-                            (static_cast<float>(y) + 0.5f) * extent.y / static_cast<float>(height)};
-                    const Rml::ColourbPremultiplied color = sample_gradient(shader, coordinate);
-                    const std::size_t offset = (static_cast<std::size_t>(y) * width + x) * 4;
-                    pixels[offset] = color.red;
-                    pixels[offset + 1] = color.green;
-                    pixels[offset + 2] = color.blue;
-                    pixels[offset + 3] = color.alpha;
+                    const Rml::ColourbPremultiplied color =
+                        sample_gradient(shader, Rml::Vector2f{coord_x_at(x), mid_y});
+                    write_rgba(pixels.data() + static_cast<std::size_t>(x) * 4, color);
+                }
+                for (std::uint32_t y = 1; y < height; ++y) {
+                    std::memcpy(pixels.data() + static_cast<std::size_t>(y) * row_bytes,
+                                pixels.data(), row_bytes);
+                }
+            } else {
+                for (std::uint32_t y = 0; y < height; ++y) {
+                    const float coord_y = coord_y_at(y);
+                    Rml::byte* row = pixels.data() + static_cast<std::size_t>(y) * width * 4;
+                    for (std::uint32_t x = 0; x < width; ++x) {
+                        const Rml::ColourbPremultiplied color =
+                            sample_gradient(shader, Rml::Vector2f{coord_x_at(x), coord_y});
+                        write_rgba(row + static_cast<std::size_t>(x) * 4, color);
+                    }
                 }
             }
             cached.texture = GenerateTexture(

@@ -2677,9 +2677,10 @@ void UiRmlRuntime::sync_tree() {
                     projected_elements[new_h.value].child_order = new_children;
                 };
                 std::vector<std::uint8_t> diff_morphed(parent_diffs.size(), 0);
+                std::vector<std::pair<UiElementHandle, UiElementHandle>> morph_pairs;
                 for (std::size_t di = 0; di < parent_diffs.size(); ++di) {
                     const IncrementalParentDiff& diff = parent_diffs[di];
-                    if (diff.removed.size() != 1 || diff.added.size() != 1)
+                    if (diff.removed.empty() || diff.removed.size() != diff.added.size())
                         continue;
                     const std::uint32_t p_idx = diff.parent_index;
                     if (!reachable_scratch[p_idx] || !projected_elements[p_idx].element)
@@ -2688,24 +2689,32 @@ void UiRmlRuntime::sync_tree() {
                     const auto& p_rec = engine.ui_elements[p_idx];
                     if (p_proj.child_order.size() != p_rec.children.size())
                         continue;
-                    const UiElementHandle old_c = diff.removed[0];
-                    const UiElementHandle new_c = diff.added[0];
-                    bool single_slot = true;
-                    std::size_t mismatch_count = 0;
+                    morph_pairs.clear();
+                    morph_pairs.reserve(diff.removed.size());
                     for (std::size_t k = 0; k < p_rec.children.size(); ++k) {
                         if (p_proj.child_order[k] == p_rec.children[k])
                             continue;
-                        if (p_proj.child_order[k] == old_c && p_rec.children[k] == new_c) {
-                            ++mismatch_count;
-                        } else {
-                            single_slot = false;
+                        morph_pairs.emplace_back(p_proj.child_order[k], p_rec.children[k]);
+                        if (morph_pairs.size() > diff.removed.size())
+                            break;
+                    }
+                    // Handles are unique within child_order and children, and every removed
+                    // child sits at a differing slot, so equal counts guarantee a positional
+                    // bijection between removed and added children.
+                    if (morph_pairs.size() != diff.removed.size())
+                        continue;
+                    const bool sibling_changed = morph_pairs.size() > 1;
+                    bool all_morphable = true;
+                    for (const auto& [old_c, new_c] : morph_pairs) {
+                        if (!can_morph_node(old_c, new_c, *p_proj.element, sibling_changed)) {
+                            all_morphable = false;
                             break;
                         }
                     }
-                    if (!single_slot || mismatch_count != 1 ||
-                        !can_morph_node(old_c, new_c, *p_proj.element))
+                    if (!all_morphable)
                         continue;
-                    morph_subtree(morph_subtree, old_c, new_c, false);
+                    for (const auto& [old_c, new_c] : morph_pairs)
+                        morph_subtree(morph_subtree, old_c, new_c, sibling_changed);
                     p_proj.child_order = p_rec.children;
                     diff_morphed[di] = 1;
                 }
