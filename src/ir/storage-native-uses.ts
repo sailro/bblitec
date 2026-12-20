@@ -597,7 +597,9 @@ export function checkNativeUses(context: NativeUsesContext): NativeUsesResult {
         native.kind === "literal" &&
         (candidateLayoutsByRoot.get(find(native)) ?? []).every(
             (layout) =>
-                lacking(layout).length === 0 && keys(layout) === keys(native),
+                lacking(layout).length === 0 &&
+                !layout.fields.some((each) => lacked([layout], each.name)) &&
+                keys(layout) === keys(native),
         );
 
     // A literal of a group some of whose literals lack a field, where
@@ -1280,7 +1282,10 @@ export function checkNativeUses(context: NativeUsesContext): NativeUsesResult {
                                         lists.size > 1 ||
                                         layouts.some(
                                             (layout) =>
-                                                lacking(layout).length > 0,
+                                                lacking(layout).length > 0 ||
+                                                layout.fields.some((each) =>
+                                                    lacked([layout], each.name),
+                                                ),
                                         )
                                     )
                                         escape(

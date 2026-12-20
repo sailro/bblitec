@@ -52,6 +52,7 @@ import {
     isLayout,
     isLengthOnlyObject,
     isMapSite,
+    isNoOpSpreadSource,
     isPromiseSite,
     isSetSite,
     isTypedSite,
@@ -311,10 +312,14 @@ export function analyzeNativeAllocations(
                 .flatMap(fieldsOf),
         ),
     ];
+    /** Fields that an `object-members` literal may leave unset when constructed. */
+    const unsetFields = new Map<IrLayout, Set<string>>();
     /** Whether some of the layouts held together lack field `name` when made. */
     const lacked = (layouts: readonly IrLayout[], name: string): boolean =>
         layouts.some(
-            (layout) => !layout.fields.some((each) => each.name === name),
+            (layout) =>
+                !layout.fields.some((each) => each.name === name) ||
+                (unsetFields.get(layout)?.has(name) ?? false),
         );
     // Union-find over the candidates: the allocations a place holds
     // together are one struct, one array, one map or one typed array.
@@ -759,15 +764,98 @@ export function analyzeNativeAllocations(
             recordAbsent(slots.get(index), elem.type),
         );
     }
-    // A native field that some literals of its struct lack admits `undefined`.
-    for (const layouts of layoutsByRoot.values())
-        for (const name of fieldNames(layouts))
-            if (lacked(layouts, name))
-                for (const layout of layouts)
-                    recordAbsent(
-                        fields.get(`${layout.id}.${name}`),
-                        "undefined",
-                    );
+    // Collect `object-members` literals and propagate both fields that a
+    // spread may leave unset and `undefined` absence on lacked struct fields
+    // together until a fixed point.
+    const objectMembersExprs: Array<IrExpression & { kind: "object-members" }> =
+        [];
+    for (const fn of program.functions)
+        walkFunction(fn, (value) => {
+            if (value.kind === "object-members")
+                objectMembersExprs.push(value);
+        });
+    const leafSurelySets = (
+        expr: IrExpression,
+        name: string,
+        nonNullish: boolean,
+    ): boolean => {
+        if (!nonNullish && absentOf(expr.type) !== "none") return false;
+        const held = holds(expr);
+        if (held.length === 0) return false;
+        return held.every((each) => {
+            if (!isLayout(each) || !isCandidate(each)) return false;
+            const root = find(each);
+            if (!nonNullish && (absentKinds.get(root)?.size ?? 0) > 0)
+                return false;
+            return !lacked(layoutsByRoot.get(root) ?? [each], name);
+        });
+    };
+    const spreadSurelySets = (expr: IrExpression, name: string): boolean => {
+        const raw = unview(expr);
+        if (isNoOpSpreadSource(raw)) return false;
+        if (raw.kind === "conditional")
+            return (
+                spreadSurelySets(raw.then, name) &&
+                spreadSurelySets(raw.otherwise, name)
+            );
+        if (raw.kind === "logical" && raw.operator === "&&") return false;
+        if (raw.kind === "logical" && raw.operator === "??")
+            return (
+                leafSurelySets(raw.left, name, true) &&
+                spreadSurelySets(raw.right, name)
+            );
+        return leafSurelySets(expr, name, false);
+    };
+    for (let changed = true; changed;) {
+        changed = false;
+        for (const expr of objectMembersExprs) {
+            const explicitFields = new Set(
+                expr.members.flatMap((member) =>
+                    member.kind === "field"
+                        ? [expr.layout.fields[member.field]!.name]
+                        : [],
+                ),
+            );
+            const spreadMembers = expr.members.filter(
+                (member): member is Extract<typeof member, { kind: "spread" }> =>
+                    member.kind === "spread",
+            );
+            for (const each of expr.layout.fields) {
+                if (explicitFields.has(each.name)) continue;
+                if (
+                    spreadMembers.some((member) =>
+                        spreadSurelySets(member.value, each.name),
+                    )
+                )
+                    continue;
+                let set = unsetFields.get(expr.layout);
+                if (!set) unsetFields.set(expr.layout, (set = new Set()));
+                if (!set.has(each.name)) {
+                    set.add(each.name);
+                    changed = true;
+                }
+            }
+        }
+        // A native field that some literals of its struct lack admits `undefined`.
+        for (const layouts of layoutsByRoot.values())
+            for (const name of fieldNames(layouts))
+                if (lacked(layouts, name))
+                    for (const layout of layouts) {
+                        const place = fields.get(`${layout.id}.${name}`);
+                        if (!place?.values.length) continue;
+                        for (const value of place.values)
+                            if (isCandidate(value)) {
+                                const root = find(value);
+                                let kinds = absentKinds.get(root);
+                                if (!kinds)
+                                    absentKinds.set(root, (kinds = new Set()));
+                                if (!kinds.has("undefined")) {
+                                    kinds.add("undefined");
+                                    changed = true;
+                                }
+                            }
+                    }
+    }
     const globals = new Set(
         program.entry.body.statements.flatMap((statement) =>
             statement.kind === "declare" ? [statement.local] : [],
@@ -2287,10 +2375,6 @@ export function analyzeNativeAllocations(
                                 );
                             else if (member.kind === "spread") {
                                 const branches = spreadBranches(member.value);
-                                const surelySingle =
-                                    branches.length === 1 &&
-                                    unview(branches[0]!) ===
-                                        unview(member.value);
                                 for (const branch of branches)
                                     for (const each of value.layout.fields) {
                                         const slot = field(
@@ -2302,16 +2386,14 @@ export function analyzeNativeAllocations(
                                             {
                                                 object: branch,
                                                 name: each.name,
-                                                set:
-                                                    value.members.some(
-                                                        (other) =>
-                                                            other.kind ===
-                                                                "field" &&
-                                                            value.layout.fields[
-                                                                other.field
-                                                            ]!.name ===
-                                                                each.name,
-                                                    ) || !surelySingle,
+                                                set: value.members.some(
+                                                    (other) =>
+                                                        other.kind ===
+                                                            "field" &&
+                                                        value.layout.fields[
+                                                            other.field
+                                                        ]!.name === each.name,
+                                                ),
                                             },
                                         ]);
                                     }
@@ -4477,6 +4559,7 @@ export function analyzeNativeAllocations(
         structFields,
         resolveStructFields,
         absents,
+        lacked,
         keys: mapKeys,
         calledLocals,
         dynamic,

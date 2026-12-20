@@ -214,12 +214,7 @@ export function analyzeStorage(
                 )
                 .filter((absent) => absent !== "none"),
         );
-        if (
-            groupLayouts.some(
-                (layout) => !layout.fields.some((each) => each.name === name),
-            )
-        )
-            kinds.add("undefined");
+        if (natives.lacked(groupLayouts, name)) kinds.add("undefined");
         const [kind] = kinds;
         return kinds.size > 1 ? "both" : (kind ?? "none");
     };
@@ -352,11 +347,9 @@ export function analyzeStorage(
                     ? { length: tupleLengths.get(root.id)! }
                     : {}),
                 fields: slots.map((slot) => {
-                    const unset = (layoutsByGroup.get(root) ?? []).some(
-                        (layout) =>
-                            !layout.fields.some(
-                                (each) => each.name === slot.name,
-                            ),
+                    const unset = natives.lacked(
+                        layoutsByGroup.get(root) ?? [],
+                        slot.name,
                     );
                     return {
                         name: slot.name,

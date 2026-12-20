@@ -118,6 +118,8 @@ export interface NativeGroups {
     readonly resolveStructFields: () => Map<IrLayout, NativeField[]>;
     /** A struct group's absent value, where a place may hold none. */
     readonly absents: ReadonlyMap<IrLayout, "null" | "undefined">;
+    /** Whether any layout in `layouts` may lack `name` when constructed (omitted or conditionally spread). */
+    readonly lacked: (layouts: readonly IrLayout[], name: string) => boolean;
     /** A map group's keys, or a set group's members: all strings, all numbers, or weak object keys. */
     readonly keys: ReadonlyMap<MapSite, "string" | "number" | "weak">;
     /** The locals holding a closure every read calls directly. */

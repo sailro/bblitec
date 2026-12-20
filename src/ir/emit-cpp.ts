@@ -12445,7 +12445,10 @@ class ProgramEmitter {
                 : copied;
             return {
                 cpp: `{ const auto ${copied} = ${source.cpp}; if (${guard}) { ${inner.cpp} } }`,
-                guaranteed: fromOpt ? new Set() : inner.guaranteed,
+                guaranteed:
+                    fromOpt || this.nativeStruct(from).absent !== "none"
+                        ? new Set()
+                        : inner.guaranteed,
             };
         };
         const emitStructCopy = (

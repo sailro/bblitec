@@ -1676,3 +1676,77 @@ console.log(runPrimUnion(true));
         /Unexpected receiver in closed-set interface method call/,
     );
 });
+
+test("conditional and nullable spreads mark unset fields as optional instead of refusing", () => {
+    const source = `
+interface Costs {
+    opt?: number;
+    both: number;
+    fixed: number;
+}
+function makeCosts(opt: number | undefined, flag: boolean): Costs {
+    const bothBranch = flag ? { both: 1 } : { both: 2 };
+    return {
+        ...(opt === undefined ? {} : { opt }),
+        ...bothBranch,
+        fixed: 10,
+    };
+}
+function makeFromNullable(src: { a: number } | undefined): { a?: number; b: number } {
+    return {
+        ...src,
+        b: 7,
+    };
+}
+const c1 = makeCosts(undefined, true);
+const c2 = makeCosts(5, false);
+const n1 = makeFromNullable(undefined);
+const n2 = makeFromNullable({ a: 3 });
+console.log(c1.opt ?? 0, c1.both, c1.fixed, c2.opt ?? 0, c2.both, n1.a ?? -1, n1.b, n2.a ?? -1);
+`;
+    const compiled = compileIrSource(source, {
+        fileName: resolve("conditional-spread-unset-d6.ts"),
+    });
+    assert.match(compiled.cpp, /std::optional<double> f\d+_opt\b/);
+    assert.match(compiled.cpp, /\bdouble f\d+_both\b/);
+    assert.match(compiled.cpp, /\bdouble f\d+_fixed\b/);
+    assert.match(compiled.cpp, /std::optional<double> f\d+_a\b/);
+
+    // Nullable spread source holding a native array field (`slot.kind === "group"`)
+    // must get `undefined` absence via `slotAbsent` -> `natives.lacked`, not refuse.
+    const groupSpreadSource = `
+interface Src { child: number[]; }
+let nullableSrc: Src | null = null;
+function makeSrc(): Src {
+    const s: Src = { child: [1, 2] };
+    nullableSrc = s;
+    return s;
+}
+function makeOuter(src: Src): { child: number[]; x: number } {
+    return { ...src, x: 1 };
+}
+const o = makeOuter(makeSrc());
+console.log(o.child.length, o.x, nullableSrc ? 1 : 0);
+`;
+    const groupSpread = compileIrSource(groupSpreadSource, {
+        fileName: resolve("nullable-group-spread-d6.ts"),
+    });
+    assert.match(groupSpread.cpp, /f\d+_child/);
+
+    // Self-referential dynamic spread cycle must not mark live field `x` as `neverSet`
+    // (which would drop `x` during spread copy emission).
+    const selfSpreadCycleSource = `
+interface S { x?: number | string; y: number; }
+function f(prev: S | undefined, k: number): S {
+    if (k === 0) return { x: 1, y: 0 };
+    if (k === 1) return { x: "a", y: 1 };
+    return { ...(prev ?? {}), y: 2 };
+}
+const r = f(f(undefined, 0), 2);
+console.log(r.x, r.y);
+`;
+    const selfSpreadCycle = compileIrSource(selfSpreadCycleSource, {
+        fileName: resolve("self-spread-cycle-d6.ts"),
+    });
+    assert.match(selfSpreadCycle.cpp, /->f\d+_x\s*=/);
+});
