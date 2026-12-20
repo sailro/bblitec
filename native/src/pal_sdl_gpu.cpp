@@ -2167,13 +2167,15 @@ public:
                     GpuThinCullState& cull_state = *state.thin_cull;
                     if (need_cull_no_color && !cull_state.pipeline_no_color) {
                         extra_pipeline_jobs.emplace_back([&cull_state] {
-                            static_cast<void>(detail::thin_cull_pipeline(cull_state, false));
+                            static_cast<void>(
+                                bbl::pal::sdl_scene::detail::thin_cull_pipeline(cull_state, false));
                         });
                     }
 #if BBLITE_GPU_INSTANCE_COLORS
                     if (need_cull_color && !cull_state.pipeline_color) {
                         extra_pipeline_jobs.emplace_back([&cull_state] {
-                            static_cast<void>(detail::thin_cull_pipeline(cull_state, true));
+                            static_cast<void>(
+                                bbl::pal::sdl_scene::detail::thin_cull_pipeline(cull_state, true));
                         });
                     }
 #endif
