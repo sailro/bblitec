@@ -1622,6 +1622,9 @@ void encode_depth_resolve(GpuState& state, const Engine& engine, SDL_GPUCommandB
  */
 void encode_task_transmission_grab(GpuState& state, const Engine& engine,
                                    SDL_GPUCommandBuffer* command, TaskHandle task);
+/** Enqueue parallel compilation of any needed render-task transmission grab pipelines. */
+void prepare_task_transmission_pipeline_jobs(GpuState& state, const Engine& engine,
+                                             std::vector<std::function<void()>>& jobs);
 /** A material slot's binding of a task grab's colour or depth. */
 SDL_GPUTextureSamplerBinding task_transmission_binding(GpuState& state, const Engine& engine,
                                                        const RenderTextureRef& reference);

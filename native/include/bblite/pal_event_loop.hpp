@@ -318,13 +318,17 @@ public:
         cleanups_.push_back(std::move(cleanup));
     }
 
-    std::uint64_t register_completion(EventHandler handler, Task cancel = {}) {
+    std::uint64_t register_completion(EventHandler handler, Task cancel = {},
+                                      bool keep_alive = false) {
         require_owner();
         checkpoint();
         const auto id = next_completion_++;
         if (!id)
             throw std::overflow_error("Native completion identifiers exhausted.");
-        completions_.emplace(id, NativeCompletion{std::move(handler), std::move(cancel)});
+        completions_.emplace(id, NativeCompletion{std::move(handler), std::move(cancel), false,
+                                                  keep_alive, {}});
+        if (keep_alive)
+            ++pending_async_completions_;
         return id;
     }
     /** A completion handled only after every earlier ordered completion: native work started in
@@ -332,7 +336,7 @@ public:
      * long each job takes, so it is the same in every run; a slow job therefore delays the
      * settlements started after it, whose order relative to it is observable. */
     std::uint64_t register_ordered_completion(EventHandler handler, Task cancel = {}) {
-        const auto id = register_completion(std::move(handler), std::move(cancel));
+        const auto id = register_completion(std::move(handler), std::move(cancel), true);
         completions_.at(id).ordered = true;
         ordered_completions_.push_back(id);
         return id;
@@ -342,9 +346,17 @@ public:
         const auto found = completions_.find(id);
         if (found == completions_.end())
             return;
-        if (found->second.cancel)
-            found->second.cancel();
+        auto cancel = std::move(found->second.cancel);
+        const bool keep_alive = found->second.keep_alive;
         completions_.erase(found);
+        if (keep_alive)
+            --pending_async_completions_;
+        if (cancel)
+            cancel();
+    }
+    [[nodiscard]] bool has_pending_work() const {
+        require_owner();
+        return !timers_.empty() || pending_async_completions_ > 0;
     }
 
     /** A native event invokes each source listener with its own cleanup checkpoint. */
@@ -367,6 +379,13 @@ public:
         std::lock_guard lock(inbox_->mutex_);
         if (!inbox_->closed_ && !inbox_->terminated())
             inbox_->tasks_.emplace_back(std::move(task));
+    }
+
+    /** Queue any already-due timers first, then post `task` behind them. */
+    void post_after_timers(Task task) {
+        require_owner();
+        queue_due_timers();
+        post(std::move(task));
     }
 
     void queue_microtask(Task task) {
@@ -531,7 +550,7 @@ private:
         try {
             if (initialize)
                 turn(std::move(initialize));
-            while (dispatch_one(!while_pending || !timers_.empty())) {
+            while (dispatch_one(!while_pending || has_pending_work())) {
             }
         } catch (const WorkerTerminated&) {
             // Termination is not reported as an application error.
@@ -751,6 +770,7 @@ private:
         }
         completions_.clear();
         ordered_completions_.clear();
+        pending_async_completions_ = 0;
         // A promise's frame unregisters itself in its destructor. Every
         // suspended activation is released by this realm's owning thread.
         while (!continuations_.empty()) {
@@ -841,9 +861,15 @@ private:
             }
         }
     }
-    /** The oldest pending ordered completion, once its event has arrived; the next one that has
-     * also arrived gets its own task. */
+    /** Drain every ready ordered completion at the head, each in its own task turn. */
     void deliver_ordered_completion() {
+        if (delivering_ordered_)
+            return;
+        delivering_ordered_ = true;
+        struct Reset {
+            bool& value;
+            ~Reset() { value = false; }
+        } reset{delivering_ordered_};
         const auto front = [this]() -> NativeCompletion* {
             while (!ordered_completions_.empty()) {
                 const auto found = completions_.find(ordered_completions_.front());
@@ -853,16 +879,19 @@ private:
             }
             return nullptr;
         };
-        NativeCompletion* next = front();
-        if (!next || !next->arrived)
-            return;
-        auto handler = std::move(next->handler);
-        auto event = std::move(next->arrived);
-        completions_.erase(ordered_completions_.front());
-        ordered_completions_.pop_front();
-        if (const NativeCompletion* following = front(); following && following->arrived)
-            post([this] { deliver_ordered_completion(); });
-        handler(std::move(event));
+        while (!closed() && !aborting()) {
+            NativeCompletion* next = front();
+            if (!next || !next->arrived)
+                break;
+            auto handler = std::move(next->handler);
+            auto event = std::move(next->arrived);
+            const bool keep_alive = next->keep_alive;
+            completions_.erase(ordered_completions_.front());
+            ordered_completions_.pop_front();
+            if (keep_alive)
+                --pending_async_completions_;
+            turn([&] { handler(std::move(event)); });
+        }
     }
     void queue_due_timers() {
         const auto now = Clock::now();
@@ -980,26 +1009,29 @@ private:
         } else {
             // Keep the move-only packet on this stack; callbacks are invoked
             // synchronously by turn and cannot retain this native reference.
-            turn([&] {
-                auto& event = std::get<std::unique_ptr<ExternalEvent>>(task);
-                if (const auto* completion = dynamic_cast<const CompletionEvent*>(event.get())) {
-                    const auto found = completions_.find(completion->completion);
-                    if (found == completions_.end())
-                        return;
-                    if (found->second.ordered) {
-                        found->second.arrived = std::move(event);
-                        deliver_ordered_completion();
-                        return;
-                    }
-                    auto handler = std::move(found->second.handler);
-                    completions_.erase(found);
-                    handler(std::move(event));
-                    return;
+            auto& event = std::get<std::unique_ptr<ExternalEvent>>(task);
+            if (const auto* completion = dynamic_cast<const CompletionEvent*>(event.get())) {
+                const auto found = completions_.find(completion->completion);
+                if (found == completions_.end())
+                    return true;
+                if (found->second.ordered) {
+                    found->second.arrived = std::move(event);
+                    deliver_ordered_completion();
+                    return true;
                 }
+                auto handler = std::move(found->second.handler);
+                const bool keep_alive = found->second.keep_alive;
+                completions_.erase(found);
+                if (keep_alive)
+                    --pending_async_completions_;
+                turn([&] { handler(std::move(event)); });
+                return true;
+            }
+            turn([&] {
                 if (!event_handler_)
                     throw std::logic_error("No receiver for external event.");
                 const auto handler = event_handler_;
-                handler(std::move(std::get<std::unique_ptr<ExternalEvent>>(task)));
+                handler(std::move(event));
             });
         }
         return true;
@@ -1037,6 +1069,7 @@ private:
     std::optional<Clock::duration> frame_interval_;
     unsigned timer_nesting_ = 0;
     bool draining_microtasks_ = false;
+    bool delivering_ordered_ = false;
     bool discarding_ = false;
     bool closing_ = false;
     bool active_ = false;
@@ -1052,11 +1085,13 @@ private:
         EventHandler handler;
         Task cancel;
         bool ordered = false;
+        bool keep_alive = false;
         /** An ordered completion's event, held until the earlier ones are handled. */
         std::unique_ptr<ExternalEvent> arrived{};
     };
     std::map<std::uint64_t, NativeCompletion> completions_;
     std::deque<std::uint64_t> ordered_completions_;
+    std::size_t pending_async_completions_ = 0;
 };
 
 /** Dispatch a listener snapshot through the realm's callback/error checkpoint. */

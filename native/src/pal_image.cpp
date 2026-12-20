@@ -22,6 +22,7 @@
 #include <utility>
 #include <vector>
 #if defined(_WIN32) && BBLITE_HAS_IMAGE_DECODER
+#include <bblite/pal_native_workers.hpp>
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -61,11 +62,11 @@ template <typename T> struct ComPtr {
     explicit operator bool() const noexcept { return ptr != nullptr; }
 };
 
-struct ScopedWicFactory {
+struct WicThreadContext {
     bool com_initialized = false;
     IWICImagingFactory* factory = nullptr;
 
-    ScopedWicFactory() noexcept {
+    WicThreadContext() noexcept {
         const HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
         if (hr == S_OK || hr == S_FALSE) {
             com_initialized = true;
@@ -78,8 +79,8 @@ struct ScopedWicFactory {
         }
     }
 
-    ~ScopedWicFactory() noexcept {
-        // Release the WIC factory synchronously before tearing down this call's COM init.
+    ~WicThreadContext() noexcept {
+        // Release the WIC factory synchronously before tearing down this thread's COM init.
         if (factory) {
             factory->Release();
             factory = nullptr;
@@ -88,8 +89,8 @@ struct ScopedWicFactory {
             CoUninitialize();
     }
 
-    ScopedWicFactory(const ScopedWicFactory&) = delete;
-    ScopedWicFactory& operator=(const ScopedWicFactory&) = delete;
+    WicThreadContext(const WicThreadContext&) = delete;
+    WicThreadContext& operator=(const WicThreadContext&) = delete;
 };
 
 bool is_png_or_jpeg(std::span<const std::uint8_t> bytes) noexcept {
@@ -106,12 +107,23 @@ std::optional<DecodedImage> decode_image_wic(std::span<const std::uint8_t> bytes
         bytes.size() > static_cast<std::size_t>((std::numeric_limits<DWORD>::max)())) {
         return std::nullopt;
     }
-    ScopedWicFactory wic;
-    if (!wic.factory)
+    // Reuse a thread-local WIC context only on NativeWorkers threads (joined before process
+    // teardown). On other threads (e.g. main/SDL STA), keep it call-scoped so factory->Release()
+    // and CoUninitialize() never run during process-exit TLS teardown or after SDL_Quit().
+    std::optional<WicThreadContext> scoped_wic;
+    IWICImagingFactory* factory = nullptr;
+    if (detail::on_native_worker) {
+        thread_local WicThreadContext worker_wic;
+        factory = worker_wic.factory;
+    } else {
+        scoped_wic.emplace();
+        factory = scoped_wic->factory;
+    }
+    if (!factory)
         return std::nullopt;
 
     ComPtr<IWICStream> stream;
-    if (FAILED(wic.factory->CreateStream(stream.put())))
+    if (FAILED(factory->CreateStream(stream.put())))
         return std::nullopt;
     if (FAILED(stream->InitializeFromMemory(
             const_cast<BYTE*>(reinterpret_cast<const BYTE*>(bytes.data())),
@@ -120,9 +132,9 @@ std::optional<DecodedImage> decode_image_wic(std::span<const std::uint8_t> bytes
     }
 
     ComPtr<IWICBitmapDecoder> decoder;
-    if (FAILED(wic.factory->CreateDecoderFromStream(stream.get(), nullptr,
-                                                    WICDecodeMetadataCacheOnDemand,
-                                                    decoder.put()))) {
+    if (FAILED(factory->CreateDecoderFromStream(stream.get(), nullptr,
+                                                WICDecodeMetadataCacheOnDemand,
+                                                decoder.put()))) {
         return std::nullopt;
     }
 
@@ -153,7 +165,7 @@ std::optional<DecodedImage> decode_image_wic(std::span<const std::uint8_t> bytes
     ComPtr<IWICFormatConverter> converter;
     IWICBitmapSource* source = frame.get();
     if (!already_rgba32) {
-        if (FAILED(wic.factory->CreateFormatConverter(converter.put())))
+        if (FAILED(factory->CreateFormatConverter(converter.put())))
             return std::nullopt;
         if (FAILED(converter->Initialize(frame.get(), GUID_WICPixelFormat32bppRGBA,
                                          WICBitmapDitherTypeNone, nullptr, 0.0,
@@ -185,7 +197,7 @@ std::optional<DecodedImage> decode_image_wic(std::span<const std::uint8_t> bytes
 DecodedImage decode_image(std::span<const std::uint8_t> bytes) {
 #if BBLITE_HAS_IMAGE_DECODER
 #if defined(_WIN32)
-    // Decode PNG/JPEG lock-free via call-scoped Windows WIC directly into RGBA32;
+    // Decode PNG/JPEG lock-free via thread-local Windows WIC directly into RGBA32;
     // any unsupported or exotic format falls back to the locked SDL_image path below.
     if (is_png_or_jpeg(bytes)) {
         if (auto decoded = decode_image_wic(bytes))

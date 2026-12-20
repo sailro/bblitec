@@ -999,7 +999,7 @@ class DawnSceneRun {
             samples = target_sample_count(state, record);
             has_depth = borrowed || depth.depth;
             target = DawnTaskTarget{
-                gpu.color_format,
+                record.has_color ? gpu.color_format : WGPUTextureFormat_Undefined,
                 borrowed ? handle_at(state.geometry_tasks, task->render.depth.task).depth_format
                          : depth.depth_format,
                 record.depth_compare};

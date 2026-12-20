@@ -690,12 +690,39 @@ SDL_GPUTexture* upload_environment(SDL_GPUDevice* device, const EnvironmentState
     }
 #endif
 
-    std::vector<OwnedSdlTransfer> transfers;
-    transfers.reserve(static_cast<std::size_t>(mip_count) * layers);
-    SdlGpuCommand command{SDL_AcquireGPUCommandBuffer(device)};
-    if (!command)
-        gpu_error("SDL_AcquireGPUCommandBuffer environment");
-    SdlCopyPass copy{SDL_BeginGPUCopyPass(command)};
+    // Decode any remaining RGBD faces up front so all mip x face slices pack into one transfer buffer.
+    if (ready_faces.empty() && has_environment && !environment.specular_rgba16f) {
+        local_predecoded_faces.resize(total_faces);
+        for (std::size_t idx = 0; idx < total_faces; ++idx) {
+            const std::uint32_t mip = static_cast<std::uint32_t>(idx / layers);
+            int face_width = static_cast<int>(std::max(width >> mip, 1u));
+            int face_height = face_width;
+            local_predecoded_faces[idx].half_pixels =
+                decode_rgbd(environment.specular_faces[idx], face_width, face_height);
+            local_predecoded_faces[idx].width = face_width;
+            local_predecoded_faces[idx].height = face_height;
+        }
+        ready_faces = local_predecoded_faces;
+    }
+
+    constexpr std::size_t staging_alignment = 512u;
+    const auto align_up = [](std::size_t value) -> std::size_t {
+        return (value + staging_alignment - 1u) & ~(staging_alignment - 1u);
+    };
+    static constexpr std::array<std::uint16_t, 4> zero_half_pixel{0, 0, 0, 0};
+
+    struct EnvFaceSlice {
+        std::uint32_t mip = 0;
+        std::uint32_t face = 0;
+        Uint32 width = 1;
+        Uint32 height = 1;
+        const std::uint8_t* bytes = nullptr;
+        std::size_t byte_size = 0;
+        std::size_t offset = 0;
+    };
+    std::vector<EnvFaceSlice> slices;
+    slices.reserve(total_faces);
+    std::size_t total_staging_bytes = 0;
     for (std::uint32_t mip = 0; mip < mip_count; ++mip) {
         for (std::uint32_t face = 0; face < layers; ++face) {
             int image_width = static_cast<int>(std::max(width >> mip, 1u));
@@ -703,46 +730,68 @@ SDL_GPUTexture* upload_environment(SDL_GPUDevice* device, const EnvironmentState
             const std::size_t face_index = static_cast<std::size_t>(mip) * layers + face;
             const TextureData* face_data =
                 has_environment ? &environment.specular_faces[face_index] : nullptr;
-            std::vector<std::uint16_t> decoded_half_pixels;
             const std::uint8_t* source_bytes = nullptr;
             std::size_t byte_size = 0;
-            std::size_t row_size = 0;
             if (environment.specular_rgba16f && face_data) {
                 byte_size = static_cast<std::size_t>(image_width) * image_height * 8;
                 if (face_data->bytes.size() != byte_size) {
                     throw std::runtime_error("Compiled HDR cubemap face has an invalid size.");
                 }
                 source_bytes = face_data->bytes.data();
-                row_size = static_cast<std::size_t>(image_width) * 8;
             } else if (!ready_faces.empty()) {
                 const DecodedRgbdFace& decoded = ready_faces[face_index];
                 image_width = decoded.width;
                 image_height = decoded.height;
                 source_bytes = reinterpret_cast<const std::uint8_t*>(decoded.half_pixels.data());
                 byte_size = decoded.half_pixels.size() * sizeof(std::uint16_t);
-                row_size = static_cast<std::size_t>(image_width) * 4 * sizeof(std::uint16_t);
             } else {
                 // No environment: the pin composes no IBL arm without
                 // PBR_HAS_ENV (pbr-compose.ts `_hasIbl`), so no variant
                 // samples this texel; it exists only to fill the slot.
-                decoded_half_pixels = face_data ? decode_rgbd(*face_data, image_width, image_height)
-                                                : std::vector<std::uint16_t>(4, 0);
-                source_bytes = reinterpret_cast<const std::uint8_t*>(decoded_half_pixels.data());
-                byte_size = decoded_half_pixels.size() * sizeof(std::uint16_t);
-                row_size = static_cast<std::size_t>(image_width) * 4 * sizeof(std::uint16_t);
+                source_bytes = reinterpret_cast<const std::uint8_t*>(zero_half_pixel.data());
+                byte_size = sizeof(zero_half_pixel);
             }
-            const SDL_GPUTextureRegion region{texture, mip, face, 0, 0, 0, 0, 0, 1};
-            SdlCopyTextureDestination destination{
-                device, copy, region, transfers, 0, 0, environment.specular_rgba16f ? 0 : row_size};
-            SdlGpuWriteDevice{device}.write_texture(
-                destination, {source_bytes, byte_size}, {},
-                {static_cast<Uint32>(image_width), static_cast<Uint32>(image_height), 1});
+            const std::size_t offset = align_up(total_staging_bytes);
+            total_staging_bytes = offset + byte_size;
+            slices.push_back(EnvFaceSlice{mip, face, static_cast<Uint32>(image_width),
+                                          static_cast<Uint32>(image_height), source_bytes,
+                                          byte_size, offset});
         }
+    }
+
+    SDL_GPUTransferBufferCreateInfo transfer_info{};
+    transfer_info.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
+    transfer_info.size = gpu_u32(align_up(std::max(total_staging_bytes, staging_alignment)));
+    OwnedSdlTransfer transfer{SDL_CreateGPUTransferBuffer(device, &transfer_info), {device}};
+    if (!transfer)
+        gpu_error("SDL_CreateGPUTransferBuffer environment");
+    auto* mapped = static_cast<std::uint8_t*>(SDL_MapGPUTransferBuffer(device, transfer.get(), false));
+    if (!mapped)
+        gpu_error("SDL_MapGPUTransferBuffer environment");
+    for (const EnvFaceSlice& slice : slices) {
+        if (slice.byte_size > 0)
+            std::memcpy(mapped + slice.offset, slice.bytes, slice.byte_size);
+    }
+    SDL_UnmapGPUTransferBuffer(device, transfer.get());
+
+    SdlGpuCommand command{SDL_AcquireGPUCommandBuffer(device)};
+    if (!command)
+        gpu_error("SDL_AcquireGPUCommandBuffer environment");
+    SdlCopyPass copy{SDL_BeginGPUCopyPass(command)};
+    if (!copy)
+        gpu_error("SDL_BeginGPUCopyPass environment");
+    for (const EnvFaceSlice& slice : slices) {
+        if (slice.byte_size == 0)
+            continue;
+        const SDL_GPUTextureTransferInfo source{transfer.get(), gpu_u32(slice.offset), slice.width,
+                                                slice.height};
+        const SDL_GPUTextureRegion region{texture, slice.mip, slice.face, 0, 0, 0, slice.width,
+                                          slice.height, 1};
+        SDL_UploadToGPUTexture(copy, &source, &region, false);
     }
     copy.end();
     if (!command.submit())
         gpu_error("SDL_SubmitGPUCommandBuffer environment");
-    transfers.clear();
     return texture_owner.release();
 }
 #endif

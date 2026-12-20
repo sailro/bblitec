@@ -20,6 +20,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -88,7 +89,7 @@ struct PackagedRange {
  */
 inline js::Promise<HttpResponse> fetch_packaged(std::string url, std::string path,
                                                 std::string range = {}) {
-    return run_native_job<HttpResponse>(
+    return run_native_job_unordered<HttpResponse>(
         [path = std::move(path)] { return read_binary_file(path); },
         [url = std::move(url), range = std::move(range)](std::vector<std::uint8_t> body) {
             const auto size = body.size();
@@ -132,6 +133,8 @@ struct PackagedResponses {
     PackagedAssetPath asset_path = nullptr;
     /** The registered sites' constant tables. */
     std::vector<std::span<const PackagedFetchEntry>> tables;
+    /** O(1) lookup from canonical absolute URL to output path (first table wins). */
+    std::unordered_map<std::string_view, std::string_view> index;
 };
 
 /** The realm's tables. */
@@ -158,8 +161,12 @@ inline bool register_packaged_responses(std::string_view base, PackagedAssetPath
         return fetch_registered_packaged(url, std::move(range));
     };
     if (std::ranges::none_of(realm.tables,
-                             [&](const auto& table) { return table.data() == entries.data(); }))
+                             [&](const auto& table) { return table.data() == entries.data(); })) {
         realm.tables.push_back(entries);
+        realm.index.reserve(realm.index.size() + entries.size());
+        for (const auto& entry : entries)
+            realm.index.try_emplace(entry.url, entry.output);
+    }
     return true;
 }
 
@@ -181,8 +188,16 @@ struct PackagedResponse {
 /** What the program packaged for `url`; nothing when it packaged none or `url` does not parse. */
 [[nodiscard]] inline std::optional<PackagedResponse> packaged_response(const std::string& url) {
     const auto& realm = packaged_responses();
-    if (realm.tables.empty())
+    if (realm.index.empty())
         return std::nullopt;
+    const auto make_response = [&](std::string key, std::string_view output) {
+        return PackagedResponse{std::move(key), (output.empty() || !realm.asset_path)
+                                                    ? std::string()
+                                                    : realm.asset_path(std::string(output))};
+    };
+    // Exact canonical URL hits bypass js::Url parsing altogether.
+    if (const auto exact = realm.index.find(url); exact != realm.index.end())
+        return make_response(url, exact->second);
     std::string key;
     try {
         key = packaged_response_key(url, realm.base);
@@ -190,13 +205,8 @@ struct PackagedResponse {
         // A URL that does not parse selects nothing; a fetch leaves it to HTTP to reject.
         return std::nullopt;
     }
-    for (const auto& table : realm.tables)
-        for (const auto& entry : table)
-            if (entry.url == key)
-                return PackagedResponse{std::move(key),
-                                        (entry.output.empty() || !realm.asset_path)
-                                            ? std::string()
-                                            : realm.asset_path(std::string(entry.output))};
+    if (const auto found = realm.index.find(key); found != realm.index.end())
+        return make_response(std::move(key), found->second);
     return std::nullopt;
 }
 

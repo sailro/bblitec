@@ -97,7 +97,7 @@ js::Promise<AssetHandle> load_realm_gltf(Engine& engine, std::string path) {
         std::shared_ptr<GltfSource> file;
         std::exception_ptr error;
     };
-    return run_native_job<AssetHandle>(
+    return run_native_job_unordered<AssetHandle>(
         [path = std::move(path)] {
             try {
                 auto file = read_gltf(path);
@@ -148,7 +148,7 @@ inline js::Promise<StoredTexture> load_realm_file_texture(Engine& engine, Textur
     auto load = std::make_shared<FileTextureLoad>();
     load->key = key;
     FileTexture texture = file_texture_record(engine, sampler, invert_y, srgb, premultiply_alpha);
-    load->result = run_native_job<StoredTexture>(
+    load->result = run_native_job_unordered<StoredTexture>(
         [source = std::move(source), texture = std::move(texture)]() mutable {
             return decode_file_texture(std::move(texture), texture_image_bytes(source));
         },
@@ -194,7 +194,7 @@ template <typename Load> BBLITE_NOINLINE auto rejecting_load(Load&& load) -> dec
 inline js::Promise<StoredTexture> load_realm_ktx2_texture(Engine& engine, std::string path,
                                                           bool srgb) {
     const auto owner = owned_engine(engine);
-    return run_native_job<StoredTexture>(
+    return run_native_job_unordered<StoredTexture>(
         [path = std::move(path)] { return read_binary_file(path); },
         [owner, srgb](std::vector<std::uint8_t> container) {
             return StoredTexture{ktx2_texture(*owner, std::move(container), srgb)};

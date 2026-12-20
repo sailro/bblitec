@@ -125,7 +125,17 @@ public:
     }
 
     /** The most threads it runs at once. */
-    std::size_t capacity() const noexcept { return limit_; }
+    std::size_t capacity() const noexcept { return limit_.load(std::memory_order_relaxed); }
+
+    /** Reduce worker capacity when the physics solver activates so overlapping loads do not oversubscribe. */
+    void reserve_physics_threads(unsigned count) noexcept {
+        const unsigned hardware = std::thread::hardware_concurrency();
+        const unsigned reserved = std::min(count, hardware / 2);
+        const std::size_t updated =
+            std::max(2u, hardware > reserved ? hardware - reserved : 2u);
+        std::lock_guard lock(mutex_);
+        limit_.store(updated, std::memory_order_relaxed);
+    }
 
     void submit(std::shared_ptr<detail::NativeWorkItem> item) {
         std::vector<JoiningThread> exited;
@@ -135,7 +145,7 @@ public:
                 throw std::logic_error("Native workers are shutting down.");
             exited = take_exited();
             // Every idle thread already has queued work waiting for it.
-            if (queue_.size() >= idle_ && threads_.size() < limit_)
+            if (queue_.size() >= idle_ && threads_.size() < limit_.load(std::memory_order_relaxed))
                 threads_.emplace_back([this] { serve(); });
             queue_.push_back(std::move(item));
         }
@@ -147,7 +157,7 @@ private:
 
     NativeWorkers() {
         const unsigned hardware = std::thread::hardware_concurrency();
-        limit_ = std::max(2u, hardware - std::min(default_physics_threads, hardware / 2));
+        limit_.store(std::max(2u, hardware > 1u ? hardware - 1u : 2u), std::memory_order_relaxed);
     }
 
     void serve() {
@@ -195,7 +205,7 @@ private:
     std::vector<std::thread::id> exited_;
     std::size_t idle_ = 0;
     bool stopping_ = false;
-    std::size_t limit_ = 2;
+    std::atomic<std::size_t> limit_{2};
 };
 
 template <typename Output> class NativeWork;

@@ -18,12 +18,16 @@ namespace bbl::pal {
  * closes first withdraws a job no worker has started, or waits for a running
  * one, and never calls `done`. The realm-owned handler owns the job.
  */
-template <typename Work, typename Done> void start_native_job(Work work, Done done) {
+template <typename Work, typename Done>
+void start_native_job_impl(Work work, Done done, bool ordered) {
     using Output = std::invoke_result_t<Work&>;
     auto& loop = EventLoop::current();
     auto job = std::make_shared<NativeWork<Output>>();
-    const auto id = loop.register_ordered_completion(
-        [job, done = std::move(done)](std::unique_ptr<ExternalEvent>) mutable { done(*job); });
+    auto handler = [job, done = std::move(done)](std::unique_ptr<ExternalEvent>) mutable {
+        done(*job);
+    };
+    const auto id = ordered ? loop.register_ordered_completion(std::move(handler))
+                            : loop.register_completion(std::move(handler), {}, true);
     try {
         *job = start_native_work(std::move(work), [inbox = loop.inbox(), id] {
             inbox->post(std::make_unique<CompletionEvent>(id));
@@ -32,6 +36,19 @@ template <typename Work, typename Done> void start_native_job(Work work, Done do
         loop.cancel_completion(id);
         throw;
     }
+}
+
+template <typename Work, typename Done> void start_native_job(Work work, Done done) {
+    start_native_job_impl(std::move(work), std::move(done), true);
+}
+
+/**
+ * Like `start_native_job`, but settles as soon as this job finishes without
+ * waiting behind earlier ordered jobs. Keeps the same realm-close withdrawal
+ * and pending-work tracking as `start_native_job`.
+ */
+template <typename Work, typename Done> void start_native_job_unordered(Work work, Done done) {
+    start_native_job_impl(std::move(work), std::move(done), false);
 }
 
 /**
@@ -61,6 +78,29 @@ js::Promise<T> run_native_job(Work work, Settle settle) {
                              promise.reject(std::current_exception());
                          }
                      });
+    return promise;
+}
+
+/**
+ * Like `run_native_job`, but settles immediately upon completion without
+ * head-of-line blocking behind earlier jobs. Use for independent asset fetches,
+ * loads and decodes whose relative completion order is not constrained.
+ */
+template <typename T, typename Work, typename Settle>
+js::Promise<T> run_native_job_unordered(Work work, Settle settle) {
+    using Output = std::invoke_result_t<Work&>;
+    static_assert(!std::is_void_v<Output>, "A native job returns the data it settles.");
+    js::Promise<T> promise;
+    start_native_job_unordered(
+        std::move(work), [promise, settle = std::move(settle)](NativeWork<Output>& job) mutable {
+            try {
+                promise.resolve(settle(job.get()));
+            } catch (const WorkerTerminated&) {
+                throw;
+            } catch (...) {
+                promise.reject(std::current_exception());
+            }
+        });
     return promise;
 }
 

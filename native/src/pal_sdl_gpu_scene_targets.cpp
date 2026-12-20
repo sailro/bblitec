@@ -875,6 +875,56 @@ static GpuState::TaskTransmission& prepare_task_transmission(GpuState& state, co
     return grab;
 }
 
+void prepare_task_transmission_pipeline_jobs(GpuState& state, const Engine& engine,
+                                             std::vector<std::function<void()>>& jobs) {
+    bool need_color_single = false;
+    bool need_color_msaa = false;
+    bool need_depth_single = false;
+    bool need_depth_msaa = false;
+    for (const FrameTaskRecord& task : engine.frame_tasks) {
+        if (task.kind != FrameTaskKind::render || !frame_task_executes(task) || !task.transmission)
+            continue;
+        if (task.render.target.value >= engine.render_targets.size() ||
+            task.render.target.value >= state.render_targets.size())
+            continue;
+        const pal::TargetUser user = pal::task_target_user(task);
+        const bool multisampled =
+            target_sample_count(state, pal::resolve_render_target(engine, task.render.target,
+                                                                  user)) != SDL_GPU_SAMPLECOUNT_1;
+        (multisampled ? need_color_msaa : need_color_single) = true;
+        if (task.transmission->grab_depth.value_or(false))
+            (multisampled ? need_depth_msaa : need_depth_single) = true;
+    }
+    if (need_color_single && !state.task_grab_pipeline) {
+        jobs.emplace_back([&state] {
+            state.task_grab_pipeline = task_grab_pipeline(
+                state, "transmission-grab-single", SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT,
+                "SDL_CreateGPUGraphicsPipeline render-task transmission grab");
+        });
+    }
+    if (need_color_msaa && !state.task_grab_msaa_pipeline) {
+        jobs.emplace_back([&state] {
+            state.task_grab_msaa_pipeline = task_grab_pipeline(
+                state, "transmission-grab", SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT,
+                "SDL_CreateGPUGraphicsPipeline render-task transmission grab");
+        });
+    }
+    if (need_depth_single && !state.task_depth_grab_pipeline) {
+        jobs.emplace_back([&state] {
+            state.task_depth_grab_pipeline = task_grab_pipeline(
+                state, "transmission-depth-grab-single", SDL_GPU_TEXTUREFORMAT_R32_FLOAT,
+                "SDL_CreateGPUGraphicsPipeline render-task depth grab");
+        });
+    }
+    if (need_depth_msaa && !state.task_depth_grab_msaa_pipeline) {
+        jobs.emplace_back([&state] {
+            state.task_depth_grab_msaa_pipeline = task_grab_pipeline(
+                state, "transmission-depth-grab", SDL_GPU_TEXTUREFORMAT_R32_FLOAT,
+                "SDL_CreateGPUGraphicsPipeline render-task depth grab");
+        });
+    }
+}
+
 void encode_task_transmission_grab(GpuState& state, const Engine& engine,
                                    SDL_GPUCommandBuffer* command, TaskHandle task) {
     SDL_GPUTexture* depth_texture = nullptr;

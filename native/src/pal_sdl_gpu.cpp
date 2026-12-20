@@ -1191,7 +1191,7 @@ class SdlSceneRun {
             const auto& depth =
                 handle_at(state.render_targets, render_task_depth_target(task->render));
             target =
-                ShaderTaskTarget{gpu.color_format,
+                ShaderTaskTarget{record.has_color ? gpu.color_format : SDL_GPU_TEXTUREFORMAT_INVALID,
                                  task->render.depth.source == RenderTextureSource::geometry_depth
                                      ? state.depth_format
                                      : depth.depth_format,
@@ -2142,6 +2142,47 @@ public:
                 }
             }
 #endif
+#if BBLITE_THIN_INSTANCES && BBLITE_THIN_INSTANCE_GPU_CULLING
+            {
+                bool need_cull_no_color = false;
+#if BBLITE_GPU_INSTANCE_COLORS
+                bool need_cull_color = false;
+#endif
+                for (const MeshRecord& mesh : engine.meshes) {
+                    if (mesh.thin_instances && mesh.thin_instances->gpu_culling_enabled) {
+                        need_cull_no_color = true;
+#if BBLITE_GPU_INSTANCE_COLORS
+                        if (mesh.thin_instances->colors || mesh.thin_instances->color_gpu_buffer)
+                            need_cull_color = true;
+#endif
+                    }
+                }
+                if (need_cull_no_color
+#if BBLITE_GPU_INSTANCE_COLORS
+                    || need_cull_color
+#endif
+                ) {
+                    if (!state.thin_cull)
+                        state.thin_cull.reset(new GpuThinCullState(state.device));
+                    GpuThinCullState& cull_state = *state.thin_cull;
+                    if (need_cull_no_color && !cull_state.pipeline_no_color) {
+                        extra_pipeline_jobs.emplace_back([&cull_state] {
+                            static_cast<void>(detail::thin_cull_pipeline(cull_state, false));
+                        });
+                    }
+#if BBLITE_GPU_INSTANCE_COLORS
+                    if (need_cull_color && !cull_state.pipeline_color) {
+                        extra_pipeline_jobs.emplace_back([&cull_state] {
+                            static_cast<void>(detail::thin_cull_pipeline(cull_state, true));
+                        });
+                    }
+#endif
+                }
+            }
+#endif
+#if BBLITE_RENDER_TASK_TRANSMISSION
+            prepare_task_transmission_pipeline_jobs(state, engine, extra_pipeline_jobs);
+#endif
 #if BBLITE_PINNED_BACKGROUNDS
             // The background arms read the environment uploaded above and write
             // only `background_arms`.
@@ -2775,6 +2816,47 @@ public:
                                      data.camera_trace_state,
                                      data.pass_blocks};
         current_frame().topology_updated = synchronize_scene(sync, hooks).topology_updated;
+#if BBLITE_WORKERS
+        if (data.frame == 0 && current_frame().topology_updated) {
+            std::vector<std::function<void()>> jobs;
+            const auto& rt_gpu = data.resources.state.render_targets;
+            for (std::size_t layer = 0; layer < data.active_registered_scenes.size(); ++layer) {
+                const Scene& layer_scene = *data.active_registered_scenes[layer];
+                const upstream::RenderPlan& layer_plan =
+                    layer == 0 ? data.render_plan : data.overlay_plans[layer - 1];
+                auto tasks = layer_scene.frame_passes();
+                if (tasks.empty())
+                    tasks.push_back({});
+                for (const TaskHandle handle : tasks) {
+                    const FrameTaskRecord* task = nullptr;
+                    if (handle.value != invalid_handle) {
+                        if (handle.value >= data.engine.frame_tasks.size() ||
+                            handle.value >= data.task_draw_lists.size())
+                            continue;
+                        task = &handle_at(data.engine.frame_tasks, handle);
+                        if (!frame_task_executes(*task) ||
+                            (task->kind != FrameTaskKind::render &&
+                             task->kind != FrameTaskKind::geometry))
+                            continue;
+                        if (task->kind == FrameTaskKind::geometry &&
+                            upstream::geometry_task_skips(
+                                geometry_pass_camera(data.engine, layer_scene)))
+                            continue;
+                        if (task->kind == FrameTaskKind::render &&
+                            (task->render.target.value >= rt_gpu.size() ||
+                             render_task_depth_target(task->render).value >= rt_gpu.size()))
+                            continue;
+                    }
+                    const auto& lists =
+                        task ? handle_at(data.task_draw_lists, handle) : layer_plan.draw_lists;
+                    for (const auto* list : {&lists.opaque, &lists.transparent})
+                        for (const auto& draw : list->commands)
+                            prepare_pipeline(layer_scene, draw, task, jobs);
+                }
+            }
+            run_parallel_native_jobs(std::move(jobs));
+        }
+#endif
     }
 
 #if BBLITE_RENDERER_TRANSMISSION || BBLITE_RENDERER_VOLUMETRIC_FOG

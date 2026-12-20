@@ -202,6 +202,8 @@ public:
                 }
                 btSetTaskScheduler(scheduler.get());
                 scheduler->setNumThreads(thread_count_);
+                NativeWorkers::instance().reserve_physics_threads(
+                    static_cast<unsigned>(thread_count_));
                 initialized.set_value();
             } catch (...) {
                 initialization_error_ = std::current_exception();

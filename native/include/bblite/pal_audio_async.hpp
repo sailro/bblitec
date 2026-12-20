@@ -15,7 +15,7 @@ inline js::Promise<AudioBufferHandle> audio_decode_async(AudioContextHandle cont
                                                          js::ArrayBuffer encoded) {
     try {
         std::vector<std::uint8_t> bytes(encoded.data(), encoded.data() + encoded.byte_length());
-        return run_native_job<AudioBufferHandle>(
+        return run_native_job_unordered<AudioBufferHandle>(
             [bytes = std::move(bytes), rate = audio_sample_rate(context)] {
                 return audio_decode_samples(bytes, rate);
             },

@@ -16,6 +16,7 @@
 #include <bblite/features/workers.hpp>
 
 #include <bblite/runtime.hpp>
+#include <bblite/pal_frame_driver.hpp>
 #include <bblite/pal_iteration.hpp>
 #include <bblite/pal_native_workers.hpp>
 #include <bblite/upstream/render_capabilities.hpp>
@@ -127,6 +128,54 @@ void retain_task_shader_textures(const std::vector<std::shared_ptr<Scene>>& scen
  * builds and when `native` is false. The first `advance` starts them, so a
  * caller can start several preparations before awaiting any.
  */
+#if BBLITE_WORKERS
+/** Run `jobs` synchronously across `NativeWorkers` (or inline when <= 1 job or on a worker). */
+inline void run_parallel_native_jobs(std::vector<std::function<void()>> jobs) {
+    if (jobs.empty())
+        return;
+    if (jobs.size() == 1u || detail::on_native_worker) {
+        for (const auto& job : jobs)
+            job();
+        return;
+    }
+    const std::size_t worker_count = std::min(jobs.size(), NativeWorkers::instance().capacity());
+    if (worker_count <= 1u) {
+        for (const auto& job : jobs)
+            job();
+        return;
+    }
+    struct SharedBatch {
+        std::vector<std::function<void()>> jobs;
+        std::atomic<std::size_t> next{0};
+    };
+    auto batch = std::make_shared<SharedBatch>();
+    batch->jobs = std::move(jobs);
+    std::vector<NativeWork<void>> pending;
+    pending.reserve(worker_count);
+    for (std::size_t worker = 0; worker < worker_count; ++worker) {
+        pending.push_back(start_native_work([batch] {
+            for (;;) {
+                const std::size_t index = batch->next.fetch_add(1, std::memory_order_relaxed);
+                if (index >= batch->jobs.size())
+                    break;
+                batch->jobs[index]();
+            }
+        }));
+    }
+    std::exception_ptr first_error;
+    for (NativeWork<void>& work : pending) {
+        try {
+            work.get();
+        } catch (...) {
+            if (!first_error)
+                first_error = std::current_exception();
+        }
+    }
+    if (first_error)
+        std::rethrow_exception(first_error);
+}
+#endif
+
 inline Iteration<bool> run_native_preparation(std::vector<std::function<void()>> jobs,
                                               [[maybe_unused]] bool native = true,
                                               [[maybe_unused]] bool parallel = false) {
@@ -137,36 +186,54 @@ inline Iteration<bool> run_native_preparation(std::vector<std::function<void()>>
                 ? std::min(jobs.size(), NativeWorkers::instance().capacity())
                 : 1u;
         if (worker_count <= 1u) {
-            auto pending = start_native_work([jobs = std::move(jobs)] {
-                for (const auto& create : jobs)
-                    create();
-            });
-            while (!pending.ready())
+            auto signal = std::make_shared<SetupSignal>();
+            auto pending = start_native_work(
+                [jobs = std::move(jobs)] {
+                    for (const auto& create : jobs)
+                        create();
+                },
+                [signal] { signal->notify(); });
+            while (!pending.ready()) {
+                if (FrameDriver::park_setup_on(*signal))
+                    continue;
                 co_yield false;
+            }
             pending.get();
             co_return true;
         }
         struct SharedBatch {
             std::vector<std::function<void()>> jobs;
             std::atomic<std::size_t> next{0};
+            std::atomic<std::size_t> remaining{0};
+            SetupSignal signal;
         };
         auto batch = std::make_shared<SharedBatch>();
         batch->jobs = std::move(jobs);
+        batch->remaining.store(worker_count, std::memory_order_relaxed);
         std::vector<NativeWork<void>> pending;
         pending.reserve(worker_count);
         for (std::size_t worker = 0; worker < worker_count; ++worker) {
-            pending.push_back(start_native_work([batch] {
-                for (;;) {
-                    const std::size_t index = batch->next.fetch_add(1, std::memory_order_relaxed);
-                    if (index >= batch->jobs.size())
-                        break;
-                    batch->jobs[index]();
-                }
-            }));
+            pending.push_back(start_native_work(
+                [batch] {
+                    for (;;) {
+                        const std::size_t index =
+                            batch->next.fetch_add(1, std::memory_order_relaxed);
+                        if (index >= batch->jobs.size())
+                            break;
+                        batch->jobs[index]();
+                    }
+                },
+                [batch] {
+                    if (batch->remaining.fetch_sub(1, std::memory_order_acq_rel) == 1u)
+                        batch->signal.notify();
+                }));
         }
         while (std::any_of(pending.begin(), pending.end(),
-                           [](const NativeWork<void>& work) { return !work.ready(); }))
+                           [](const NativeWork<void>& work) { return !work.ready(); })) {
+            if (FrameDriver::park_setup_on(batch->signal))
+                continue;
             co_yield false;
+        }
         std::exception_ptr first_error;
         for (NativeWork<void>& work : pending) {
             try {
@@ -291,24 +358,38 @@ prepare_scene_textures(const Engine& engine, std::vector<const upstream::RenderP
                 !detail::on_native_worker
                     ? std::min(shared->decode_indices.size(), NativeWorkers::instance().capacity())
                     : 1u;
+            struct DecodeSync {
+                std::atomic<std::size_t> remaining;
+                SetupSignal signal;
+                explicit DecodeSync(std::size_t count) : remaining(count) {}
+            };
+            auto decode_sync = std::make_shared<DecodeSync>(worker_count);
             std::vector<NativeWork<void>> decode_pending;
             decode_pending.reserve(worker_count);
             for (std::size_t worker = 0; worker < worker_count; ++worker) {
-                decode_pending.push_back(start_native_work([shared] {
-                    for (;;) {
-                        const std::size_t cursor =
-                            shared->next.fetch_add(1, std::memory_order_relaxed);
-                        if (cursor >= shared->decode_indices.size())
-                            break;
-                        PreparedSceneTextureSource& target =
-                            shared->sources[shared->decode_indices[cursor]];
-                        target.decoded = decode_uploadable_image(target.data, target.fallback);
-                    }
-                }));
+                decode_pending.push_back(start_native_work(
+                    [shared] {
+                        for (;;) {
+                            const std::size_t cursor =
+                                shared->next.fetch_add(1, std::memory_order_relaxed);
+                            if (cursor >= shared->decode_indices.size())
+                                break;
+                            PreparedSceneTextureSource& target =
+                                shared->sources[shared->decode_indices[cursor]];
+                            target.decoded = decode_uploadable_image(target.data, target.fallback);
+                        }
+                    },
+                    [decode_sync] {
+                        if (decode_sync->remaining.fetch_sub(1, std::memory_order_acq_rel) == 1u)
+                            decode_sync->signal.notify();
+                    }));
             }
             while (std::any_of(decode_pending.begin(), decode_pending.end(),
-                               [](const NativeWork<void>& work) { return !work.ready(); }))
+                               [](const NativeWork<void>& work) { return !work.ready(); })) {
+                if (FrameDriver::park_setup_on(decode_sync->signal))
+                    continue;
                 co_yield false;
+            }
             std::exception_ptr first_error;
             for (NativeWork<void>& work : decode_pending) {
                 try {
@@ -322,11 +403,17 @@ prepare_scene_textures(const Engine& engine, std::vector<const upstream::RenderP
                 std::rethrow_exception(first_error);
         }
         // Phase 2: single batched GPU upload on a native worker, then cache registration on caller.
-        auto upload_pending = start_native_work([shared, prepare = std::move(prepare)] {
-            return prepare(std::span<const PreparedSceneTextureSource>(shared->sources));
-        });
-        while (!upload_pending.ready())
+        auto upload_signal = std::make_shared<SetupSignal>();
+        auto upload_pending = start_native_work(
+            [shared, prepare = std::move(prepare)] {
+                return prepare(std::span<const PreparedSceneTextureSource>(shared->sources));
+            },
+            [upload_signal] { upload_signal->notify(); });
+        while (!upload_pending.ready()) {
+            if (FrameDriver::park_setup_on(*upload_signal))
+                continue;
             co_yield false;
+        }
         std::vector<Resource> uploaded = upload_pending.get();
         if (uploaded.size() != shared->sources.size()) {
             throw std::runtime_error("Batched scene texture upload returned unexpected count.");
@@ -428,15 +515,10 @@ Iteration<bool> prepare_scene_pipeline_draws(Engine& engine, const Scene& scene,
         if (task && task->kind == FrameTaskKind::geometry &&
             upstream::geometry_task_skips(geometry_pass_camera(engine, scene)))
             continue;
-        // Ordinary depth-only tasks already use the eager generic pipelines.
-        if (task && task->kind == FrameTaskKind::render &&
-            task->render.shadow_generator.value == invalid_handle &&
-            !handle_at(engine.render_targets, task->render.target).has_color)
-            continue;
         const auto& lists = task ? task_lists(handle) : plan.draw_lists;
         for (const auto* list : {&lists.opaque, &lists.transparent})
             for (const auto& draw : list->commands) {
-                if (!upstream::render_item_draws_now(draw.item, engine))
+                if (!handle_find(engine.materials, draw.item.material))
                     continue;
                 prepare(draw, task);
                 if (budget.exhausted()) {
@@ -465,7 +547,12 @@ Iteration<bool> prepare_scene_pipelines(Engine& engine,
                                         std::vector<std::function<void()>> extra, bool native,
                                         bool parallel = false) {
     auto backgrounds = run_native_preparation(std::move(background), native);
-    static_cast<void>(backgrounds.advance());
+    {
+#if BBLITE_WORKERS
+        FrameDriver::SuspendSetupPark suspend_park;
+#endif
+        static_cast<void>(backgrounds.advance());
+    }
     std::vector<std::function<void()>> jobs;
     for (std::size_t layer = 0; layer < layers.size(); ++layer) {
         const Scene& layer_scene = *layers[layer];
