@@ -2589,9 +2589,12 @@ prepare_post_process_pass(GpuState& state, Engine& engine, TaskHandle handle,
     SDL_GPUColorTargetInfo& pass_target = prepared.target;
     pass_target.texture =
         presents ? state.post_process_present : target_texture(pass.output_target, false);
-    // The pin leaves the attachment's clear value at
-    // WebGPU's default, which is transparent black.
-    pass_target.load_op = pass.clear ? SDL_GPU_LOADOP_CLEAR : SDL_GPU_LOADOP_LOAD;
+    // Fullscreen opaque passes overwrite every pixel, so loading or clearing
+    // the attachment is wasted bandwidth; keep CLEAR/LOAD for viewports or
+    // blended passes (WebGPU's default clear value is transparent black).
+    pass_target.load_op = (!pass.has_viewport && pass.alpha_mode == 0)
+                              ? SDL_GPU_LOADOP_DONT_CARE
+                              : (pass.clear ? SDL_GPU_LOADOP_CLEAR : SDL_GPU_LOADOP_LOAD);
     pass_target.clear_color = SDL_FColor{0.0f, 0.0f, 0.0f, 0.0f};
     pass_target.store_op = SDL_GPU_STOREOP_STORE;
     if (pass.has_viewport)
@@ -2856,7 +2859,8 @@ void record_volumetric_fog_dust_task(GpuState& state, Engine& engine, const Scen
                                      SDL_GPUCommandBuffer* command, SDL_GPUTexture* color_texture,
                                      SDL_GPUTexture* depth_texture,
                                      SDL_GPUTextureFormat depth_format, std::uint32_t width,
-                                     std::uint32_t height, SDL_GPUSampleCount sample_count);
+                                     std::uint32_t height, SDL_GPUSampleCount sample_count,
+                                     bool store_depth = true);
 #endif
 #if BBLITE_LIGHT_COOKIES
 void prepare_light_cookies(GpuState& state, const Engine& engine, const Scene& scene,

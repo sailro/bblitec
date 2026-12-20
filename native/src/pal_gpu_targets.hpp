@@ -182,38 +182,215 @@ inline bool msaa_resolve_overwritten_before_read(const Engine& engine,
 }
 
 /**
- * Whether any active pass in `frame_passes` (later in this frame, or across
- * frames via a non-clearing load or resolve/copy) reads the unresolved MSAA
- * attachment of `target`.
+ * Whether any active pass in `frame_passes` reads the unresolved MSAA
+ * attachment of `target` before the next pass that clears it (scanning forward
+ * from `pass_index + 1` and wrapping around `0..pass_index` for next-frame
+ * liveness).
  */
 inline bool msaa_color_needed_after(const Engine& engine, std::span<const TaskHandle> frame_passes,
-                                    RenderTargetHandle target, TaskHandle skip = {}) {
-    for (const TaskHandle pass_handle : frame_passes) {
-        if (pass_handle == skip)
-            continue;
-        const FrameTaskRecord& next = handle_at(engine.frame_tasks, pass_handle);
+                                    std::size_t pass_index, RenderTargetHandle target,
+                                    RenderTargetHandle linear_scene_target = {},
+                                    RenderTargetHandle dust_color_target = {},
+                                    RenderTargetHandle linear_present_target = {}) {
+    if (frame_passes.empty() || target.value == invalid_handle)
+        return false;
+    const std::size_t count = frame_passes.size();
+    for (std::size_t offset = 1; offset <= count; ++offset) {
+        const std::size_t idx = (pass_index + offset) % count;
+        const FrameTaskRecord& next = handle_at(engine.frame_tasks, frame_passes[idx]);
         if (!frame_task_executes(next))
             continue;
-        if ((next.kind == FrameTaskKind::render && next.render.target == target &&
-             !next.render.clear) ||
-            (next.kind == FrameTaskKind::copy &&
-             next.copy.source.source == RenderTextureSource::render_target &&
-             next.copy.source.target == target) ||
-            (next.kind == FrameTaskKind::msaa_resolve &&
-             next.msaa_resolve.source_texture == target) ||
-            (next.kind == FrameTaskKind::geometry && next.geometry.target == target &&
-             !next.geometry.clear_target) ||
-            next.kind == FrameTaskKind::linear_after_opaque ||
-            next.kind == FrameTaskKind::volumetric_fog_dust ||
+        if (next.kind == FrameTaskKind::render) {
+            if (next.render.target == target)
+                return !next.render.clear;
+            continue;
+        }
+        if (next.kind == FrameTaskKind::copy) {
+            if (next.copy.source.source == RenderTextureSource::render_target &&
+                next.copy.source.target == target)
+                return true;
+            continue;
+        }
+        if (next.kind == FrameTaskKind::msaa_resolve) {
+            if (idx != pass_index && next.msaa_resolve.source_texture == target)
+                return true;
+            continue;
+        }
+        if (next.kind == FrameTaskKind::geometry) {
+            if (next.geometry.target == target)
+                return !next.geometry.clear_target;
+            continue;
+        }
+        if (next.kind == FrameTaskKind::linear_after_opaque ||
             next.kind == FrameTaskKind::linear_transparent) {
-            return true;
+            if (linear_scene_target == target)
+                return true;
+            continue;
+        }
+        if (next.kind == FrameTaskKind::volumetric_fog_dust) {
+            if (dust_color_target == target)
+                return true;
+            continue;
+        }
+        if (next.kind == FrameTaskKind::linear_image_processing) {
+            if (linear_present_target == target)
+                return true;
+            continue;
+        }
+        if (next.kind == FrameTaskKind::post_process ||
+            next.kind == FrameTaskKind::screen_space) {
+            for (const auto& pass : next.post_process.passes) {
+                if (pass.output_target == target)
+                    return (pass.has_viewport || pass.alpha_mode != 0) && !pass.clear;
+            }
+            continue;
         }
 #if BBLITE_HAS_EFFECT_TASK
-        if (next.kind == FrameTaskKind::effect && next.effect.target == target &&
-            !next.effect.clear) {
-            return true;
+        if (next.kind == FrameTaskKind::effect) {
+            if (next.effect.target == target)
+                return !next.effect.clear;
+            continue;
         }
 #endif
+    }
+    return false;
+}
+
+/**
+ * Whether any active pass in `frame_passes` reads `depth_target` (on
+ * `depth_layer`) before the next pass that clears it (scanning forward from
+ * `pass_index + 1` and wrapping around `0..pass_index` for next-frame
+ * liveness).
+ */
+inline bool depth_needed_after(const Engine& engine, std::span<const TaskHandle> frame_passes,
+                               std::size_t pass_index, RenderTargetHandle depth_target,
+                               std::uint32_t depth_layer = 0,
+                               RenderTargetHandle linear_scene_depth_target = {},
+                               RenderTargetHandle dust_depth_target = {}) {
+    if (frame_passes.empty() || depth_target.value == invalid_handle)
+        return false;
+    const RenderTargetRecord& depth_rec = handle_at(engine.render_targets, depth_target);
+    if (depth_rec.copy_source || (depth_rec.shadow_map && !depth_rec.has_color))
+        return true;
+
+    const auto ref_reads_target = [&](const RenderTextureRef& ref) {
+        return ref.source == RenderTextureSource::render_target && ref.target == depth_target;
+    };
+
+    const std::size_t count = frame_passes.size();
+    for (std::size_t offset = 1; offset <= count; ++offset) {
+        const std::size_t idx = (pass_index + offset) % count;
+        const FrameTaskRecord& next = handle_at(engine.frame_tasks, frame_passes[idx]);
+        if (!frame_task_executes(next))
+            continue;
+        switch (next.kind) {
+        case FrameTaskKind::render:
+            if (next.render.shadow_generator.value != invalid_handle) {
+                if (render_task_depth_target(next.render) == depth_target &&
+                    next.render.depth_layer == depth_layer)
+                    return true;
+                break;
+            }
+            if (next.render.depth.source != RenderTextureSource::geometry_depth &&
+                render_task_depth_target(next.render) == depth_target &&
+                next.render.depth_layer == depth_layer) {
+                return !next.render.depth_clear;
+            }
+            if (depth_rec.sampled_depth)
+                return true;
+            break;
+        case FrameTaskKind::geometry:
+            if (depth_rec.sampled_depth)
+                return true;
+            break;
+        case FrameTaskKind::depth_resolve:
+            if (next.depth_resolve.source == depth_target)
+                return true;
+            break;
+        case FrameTaskKind::msaa_resolve:
+            if (next.msaa_resolve.resolve_depth &&
+                next.msaa_resolve.source_texture == depth_target)
+                return true;
+            break;
+        case FrameTaskKind::depth_pyramid:
+            if (ref_reads_target(next.depth_pyramid.source))
+                return true;
+            break;
+        case FrameTaskKind::ssr:
+            if (ref_reads_target(next.ssr.source_texture) ||
+                ref_reads_target(next.ssr.normal_texture) ||
+                ref_reads_target(next.ssr.reflectivity_texture))
+                return true;
+            for (const TaskHandle pyramid_handle : frame_passes) {
+                const FrameTaskRecord& candidate = handle_at(engine.frame_tasks, pyramid_handle);
+                if (candidate.kind == FrameTaskKind::depth_pyramid &&
+                    candidate.depth_pyramid.pyramid == next.ssr.depth_pyramid &&
+                    ref_reads_target(candidate.depth_pyramid.source))
+                    return true;
+            }
+            break;
+        case FrameTaskKind::ssr_composite:
+            if (ref_reads_target(next.ssr_composite.color_texture) ||
+                ref_reads_target(next.ssr_composite.specular_texture))
+                return true;
+            break;
+        case FrameTaskKind::ssao:
+            if (ref_reads_target(next.ssao.depth) ||
+                (next.ssao.normal && ref_reads_target(*next.ssao.normal)) ||
+                (next.ssao.velocity && ref_reads_target(*next.ssao.velocity)))
+                return true;
+            break;
+        case FrameTaskKind::screen_space:
+            if (next.screen_space.depth == depth_target)
+                return true;
+            for (const PostProcessPassOptions& pass : next.post_process.passes) {
+                if (ref_reads_target(pass.source))
+                    return true;
+                for (const RenderTextureRef& extra : pass.extra_textures)
+                    if (ref_reads_target(extra))
+                        return true;
+            }
+            break;
+        case FrameTaskKind::post_process:
+            for (const PostProcessPassOptions& pass : next.post_process.passes) {
+                if (ref_reads_target(pass.source))
+                    return true;
+                for (const RenderTextureRef& extra : pass.extra_textures)
+                    if (ref_reads_target(extra))
+                        return true;
+            }
+            break;
+        case FrameTaskKind::copy:
+            if (ref_reads_target(next.copy.source))
+                return true;
+            break;
+        case FrameTaskKind::effect:
+#if BBLITE_HAS_EFFECT_TASK
+        {
+            const EffectWrapperRecord& wrapper =
+                handle_at(engine.effect_wrappers, next.effect.effect);
+            for (const EffectTextureSlot& slot : wrapper.textures) {
+                if (slot.render_texture && ref_reads_target(*slot.render_texture))
+                    return true;
+            }
+        }
+#endif
+            break;
+        case FrameTaskKind::linear_after_opaque:
+        case FrameTaskKind::linear_transparent:
+            if (linear_scene_depth_target == depth_target)
+                return true;
+            break;
+        case FrameTaskKind::volumetric_fog_dust:
+            if (dust_depth_target == depth_target)
+                return true;
+            break;
+        case FrameTaskKind::compute:
+            return true;
+        case FrameTaskKind::generate_mipmaps:
+        case FrameTaskKind::linear_image_processing:
+            break;
+        }
     }
     return false;
 }

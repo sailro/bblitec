@@ -2567,14 +2567,15 @@ public:
     static void
     encode_sdl_image_processing(GpuState& state, SDL_GPUCommandBuffer* command,
                                 const Scene& target_scene, SDL_GPUTexture* source_texture,
-                                std::optional<bool> source_multisampled = std::nullopt) {
+                                std::optional<bool> source_multisampled = std::nullopt,
+                                SDL_GPUTexture* target_texture = nullptr) {
         const bool msaa = source_multisampled.value_or(state.per_sample_image_processing);
         SDL_GPUGraphicsPipeline* const pipeline =
             msaa ? state.image_processing_pipeline : state.image_processing_single_pipeline;
         const int params_slot =
             msaa ? state.image_processing_params_slot : state.image_processing_single_params_slot;
         SDL_GPUColorTargetInfo image_processing_target{};
-        image_processing_target.texture = state.processed_color;
+        image_processing_target.texture = target_texture ? target_texture : state.processed_color;
         image_processing_target.load_op = SDL_GPU_LOADOP_DONT_CARE;
         image_processing_target.store_op = SDL_GPU_STOREOP_STORE;
         SdlRenderPass image_processing_pass{
@@ -3439,6 +3440,44 @@ public:
                     prepare_light_cookies(state, engine, graph_scene, command);
 #endif
                     const auto& frame_passes = graph_scene.frame_passes();
+                    const RenderTargetHandle linear_scene_color_target =
+                        graph_scene.state->linear_scene_tasks
+                            ? graph_scene.state->linear_scene_tasks->scene_texture
+                            : RenderTargetHandle{};
+                    const RenderTargetHandle dust_color_target = [&]() -> RenderTargetHandle {
+                        if (graph_scene.state->linear_scene_tasks)
+                            return graph_scene.state->linear_scene_tasks->scene_texture;
+                        if (graph_scene.state->default_render_task_handle.value <
+                            engine.frame_tasks.size())
+                            return handle_at(engine.frame_tasks,
+                                             graph_scene.state->default_render_task_handle)
+                                .render.target;
+                        return {};
+                    }();
+                    const RenderTargetHandle linear_present_target =
+                        pal::FrameOptions::linear_image_processing_source(engine, graph_scene);
+                    const RenderTargetHandle linear_scene_depth_target =
+                        [&]() -> RenderTargetHandle {
+                        if (graph_scene.state->linear_scene_tasks &&
+                            graph_scene.state->linear_scene_tasks->opaque_task.value <
+                                engine.frame_tasks.size()) {
+                            return render_task_depth_target(
+                                handle_at(engine.frame_tasks,
+                                          graph_scene.state->linear_scene_tasks->opaque_task)
+                                    .render);
+                        }
+                        return {};
+                    }();
+                    const RenderTargetHandle dust_depth_target = [&]() -> RenderTargetHandle {
+                        const TaskHandle owner =
+                            graph_scene.state->linear_scene_tasks
+                                ? graph_scene.state->linear_scene_tasks->opaque_task
+                                : graph_scene.state->default_render_task_handle;
+                        if (owner.value < engine.frame_tasks.size())
+                            return render_task_depth_target(
+                                handle_at(engine.frame_tasks, owner).render);
+                        return {};
+                    }();
                     for (std::size_t pass_index = 0; pass_index < frame_passes.size();
                          ++pass_index) {
                         const TaskHandle handle = frame_passes[pass_index];
@@ -3597,7 +3636,9 @@ public:
                                 shadow_depth.load_op = caster_plan.load_depth
                                                            ? SDL_GPU_LOADOP_LOAD
                                                            : SDL_GPU_LOADOP_CLEAR;
-                                shadow_depth.store_op = SDL_GPU_STOREOP_STORE;
+                                shadow_depth.store_op = target_record.has_color
+                                                            ? SDL_GPU_STOREOP_DONT_CARE
+                                                            : SDL_GPU_STOREOP_STORE;
                                 shadow_depth.stencil_load_op = SDL_GPU_LOADOP_DONT_CARE;
                                 shadow_depth.stencil_store_op = SDL_GPU_STOREOP_DONT_CARE;
                                 // An ESM caster pass STORES a colour: the
@@ -3711,9 +3752,18 @@ public:
                                                          false, false, task.render.depth_clear)
                                                          ? SDL_GPU_LOADOP_LOAD
                                                          : SDL_GPU_LOADOP_CLEAR;
-                                task_depth.store_op = SDL_GPU_STOREOP_STORE;
-                                task_depth.stencil_load_op = task_depth.load_op;
-                                task_depth.stencil_store_op = SDL_GPU_STOREOP_STORE;
+                                const bool depth_needed =
+                                    target.depth_copy != nullptr ||
+                                    overlay_targets.contains(task.render.target.value) ||
+                                    pal::depth_needed_after(engine, frame_passes, pass_index,
+                                                            task.render.target,
+                                                            task.render.depth_layer,
+                                                            linear_scene_depth_target,
+                                                            dust_depth_target);
+                                task_depth.store_op = depth_needed ? SDL_GPU_STOREOP_STORE
+                                                                   : SDL_GPU_STOREOP_DONT_CARE;
+                                task_depth.stencil_load_op = SDL_GPU_LOADOP_DONT_CARE;
+                                task_depth.stencil_store_op = SDL_GPU_STOREOP_DONT_CARE;
                                 const ShaderTaskTarget depth_target{
                                     SDL_GPU_TEXTUREFORMAT_INVALID, target.depth_format,
                                     target_sample_count(state, target_record),
@@ -3792,8 +3842,10 @@ public:
                                     const bool preserve_msaa =
                                         target_record.color_binding ||
                                         overlay_targets.contains(task.render.target.value) ||
-                                        pal::msaa_color_needed_after(engine, frame_passes,
-                                                                     task.render.target);
+                                        pal::msaa_color_needed_after(
+                                            engine, frame_passes, pass_index, task.render.target,
+                                            linear_scene_color_target, dust_color_target,
+                                            linear_present_target);
                                     target_info.store_op = preserve_msaa
                                                                ? SDL_GPU_STOREOP_RESOLVE_AND_STORE
                                                                : SDL_GPU_STOREOP_RESOLVE;
@@ -3822,10 +3874,20 @@ public:
                                 task_depth.texture = task_depth_texture(task.render.depth);
                                 task_depth.load_op = SDL_GPU_LOADOP_LOAD;
                                 task_depth.store_op = SDL_GPU_STOREOP_STORE;
-                                task_depth.stencil_load_op = SDL_GPU_LOADOP_LOAD;
-                                task_depth.stencil_store_op = SDL_GPU_STOREOP_STORE;
+                                task_depth.stencil_load_op = SDL_GPU_LOADOP_DONT_CARE;
+                                task_depth.stencil_store_op = SDL_GPU_STOREOP_DONT_CARE;
                                 task_depth_pointer = &task_depth;
                             } else if (pass_depth.depth) {
+                                const RenderTargetHandle pass_depth_handle =
+                                    render_task_depth_target(task.render);
+                                const bool depth_needed =
+                                    pass_depth.depth_copy != nullptr ||
+                                    overlay_targets.contains(pass_depth_handle.value) ||
+                                    pal::depth_needed_after(engine, frame_passes, pass_index,
+                                                            pass_depth_handle,
+                                                            task.render.depth_layer,
+                                                            linear_scene_depth_target,
+                                                            dust_depth_target);
                                 task_depth.texture = pass_depth.depth;
                                 // Its own layer, as the two passes above take
                                 // theirs; zero for every target but a layered
@@ -3837,9 +3899,10 @@ public:
                                                          false, false, task.render.depth_clear)
                                                          ? SDL_GPU_LOADOP_LOAD
                                                          : SDL_GPU_LOADOP_CLEAR;
-                                task_depth.store_op = SDL_GPU_STOREOP_STORE;
-                                task_depth.stencil_load_op = task_depth.load_op;
-                                task_depth.stencil_store_op = SDL_GPU_STOREOP_STORE;
+                                task_depth.store_op = depth_needed ? SDL_GPU_STOREOP_STORE
+                                                                   : SDL_GPU_STOREOP_DONT_CARE;
+                                task_depth.stencil_load_op = SDL_GPU_LOADOP_DONT_CARE;
+                                task_depth.stencil_store_op = SDL_GPU_STOREOP_DONT_CARE;
                                 task_depth_pointer = &task_depth;
                             }
                             // The pipelines this colour pass draws through: the
@@ -3943,13 +4006,19 @@ public:
                             const SDL_GPUStoreOp final_color_store_op = target_info.store_op;
                             SDL_GPUTexture* const final_resolve_texture =
                                 target_info.resolve_texture;
+                            const SDL_GPUStoreOp final_depth_store_op =
+                                task_depth_pointer ? task_depth.store_op : SDL_GPU_STOREOP_STORE;
                             const auto apply_segment_store_op = [&] {
                                 if (remaining_splits > 0) {
                                     target_info.store_op = SDL_GPU_STOREOP_STORE;
                                     target_info.resolve_texture = nullptr;
+                                    if (task_depth_pointer)
+                                        task_depth.store_op = SDL_GPU_STOREOP_STORE;
                                 } else {
                                     target_info.store_op = final_color_store_op;
                                     target_info.resolve_texture = final_resolve_texture;
+                                    if (task_depth_pointer)
+                                        task_depth.store_op = final_depth_store_op;
                                 }
                             };
                             apply_segment_store_op();
@@ -3969,7 +4038,7 @@ public:
                                 target_info.load_op = SDL_GPU_LOADOP_LOAD;
                                 if (task_depth_pointer) {
                                     task_depth.load_op = SDL_GPU_LOADOP_LOAD;
-                                    task_depth.stencil_load_op = SDL_GPU_LOADOP_LOAD;
+                                    task_depth.stencil_load_op = SDL_GPU_LOADOP_DONT_CARE;
                                 }
                                 task_pass = SDL_BeginGPURenderPass(command, &target_info, 1,
                                                                    task_depth_pointer);
@@ -4010,7 +4079,7 @@ public:
                                     target_info.load_op = SDL_GPU_LOADOP_LOAD;
                                     if (task_depth_pointer) {
                                         task_depth.load_op = SDL_GPU_LOADOP_LOAD;
-                                        task_depth.stencil_load_op = SDL_GPU_LOADOP_LOAD;
+                                        task_depth.stencil_load_op = SDL_GPU_LOADOP_DONT_CARE;
                                     }
                                     task_pass = SDL_BeginGPURenderPass(command, &target_info, 1,
                                                                        task_depth_pointer);
@@ -4475,8 +4544,10 @@ public:
                                 const bool preserve_msaa =
                                     src_rec.color_binding ||
                                     overlay_targets.contains(resolve.source_texture.value) ||
-                                    pal::msaa_color_needed_after(engine, frame_passes,
-                                                                 resolve.source_texture, handle);
+                                    pal::msaa_color_needed_after(
+                                        engine, frame_passes, pass_index, resolve.source_texture,
+                                        linear_scene_color_target, dust_color_target,
+                                        linear_present_target);
                                 SDL_GPUColorTargetInfo color_target{};
                                 color_target.texture =
                                     target_texture(resolve.source_texture, false);
@@ -4515,21 +4586,26 @@ public:
 #if BBLITE_RENDERER_TRANSMISSION || BBLITE_RENDERER_VOLUMETRIC_FOG
                         const auto present_processed_color = [&](SDL_GPUTexture* linear_color,
                                                                  bool source_multisampled) {
-                            create_processed_color(state, swapchain_format, width, height);
+                            if (need_readable_present)
+                                create_processed_color(state, swapchain_format, width, height);
+                            SDL_GPUTexture* const dest =
+                                need_readable_present ? state.processed_color : swapchain;
                             auto present_timing = sdl_timed_pass(command, timing_sequence.pass());
                             encode_sdl_image_processing(state, command, graph_scene, linear_color,
-                                                        source_multisampled);
+                                                        source_multisampled, dest);
                             present_timing.run();
-                            capture_texture = state.processed_color;
-                            SDL_GPUBlitInfo present_blit{};
-                            present_blit.source =
-                                SDL_GPUBlitRegion{state.processed_color, 0, 0, 0, 0, width, height};
-                            present_blit.destination =
-                                SDL_GPUBlitRegion{swapchain, 0, 0, 0, 0, width, height};
-                            present_blit.load_op = SDL_GPU_LOADOP_DONT_CARE;
-                            present_blit.flip_mode = SDL_FLIP_NONE;
-                            present_blit.filter = SDL_GPU_FILTER_NEAREST;
-                            SDL_BlitGPUTexture(command, &present_blit);
+                            if (need_readable_present) {
+                                capture_texture = state.processed_color;
+                                SDL_GPUBlitInfo present_blit{};
+                                present_blit.source = SDL_GPUBlitRegion{
+                                    state.processed_color, 0, 0, 0, 0, width, height};
+                                present_blit.destination =
+                                    SDL_GPUBlitRegion{swapchain, 0, 0, 0, 0, width, height};
+                                present_blit.load_op = SDL_GPU_LOADOP_DONT_CARE;
+                                present_blit.flip_mode = SDL_FLIP_NONE;
+                                present_blit.filter = SDL_GPU_FILTER_NEAREST;
+                                SDL_BlitGPUTexture(command, &present_blit);
+                            }
                         };
 #endif
                         if (task.kind == FrameTaskKind::linear_image_processing) {
@@ -4595,9 +4671,10 @@ public:
                                     pal::resolve_render_target(engine, color_handle, target_user);
                                 const GpuRenderTarget& color_rt = pal::resolve_gpu_target(
                                     engine, state.render_targets, color_handle, target_user);
+                                const RenderTargetHandle depth_handle =
+                                    render_task_depth_target(owner_rec.render);
                                 const GpuRenderTarget& depth_rt =
-                                    handle_at(state.render_targets,
-                                              render_task_depth_target(owner_rec.render));
+                                    handle_at(state.render_targets, depth_handle);
                                 CameraRecord* const dust_cam = task_pass_camera(engine, owner_rec);
                                 if (dust_cam && color_rt.color && depth_rt.depth) {
                                     CameraPassMatrices dust_pass = camera_pass_matrices(
@@ -4612,12 +4689,20 @@ public:
                                         write_pass_scene_block(pass_blocks.task(owner_handle),
                                                                graph_scene, engine, dust_cam,
                                                                dust_pass.view_projection);
+                                    const bool store_depth =
+                                        depth_rt.depth_copy != nullptr ||
+                                        overlay_targets.contains(depth_handle.value) ||
+                                        pal::depth_needed_after(engine, frame_passes, pass_index,
+                                                                depth_handle,
+                                                                owner_rec.render.depth_layer,
+                                                                linear_scene_depth_target,
+                                                                dust_depth_target);
                                     record_volumetric_fog_dust_task(
                                         state, engine, graph_scene, handle, *dust_cam,
                                         dust_scene_block, current_frame().delta_ms, command,
                                         color_rt.color, depth_rt.depth, depth_rt.depth_format,
                                         color_rt.width, color_rt.height,
-                                        target_sample_count(state, rt_rec));
+                                        target_sample_count(state, rt_rec), store_depth);
                                 }
                             }
 #endif
@@ -4638,9 +4723,10 @@ public:
                                     const GpuRenderTarget& target =
                                         pal::resolve_gpu_target(engine, state.render_targets,
                                                                 stages.scene_texture, target_user);
+                                    const RenderTargetHandle depth_handle =
+                                        render_task_depth_target(opaque_rec.render);
                                     const GpuRenderTarget& depth_rt =
-                                        handle_at(state.render_targets,
-                                                  render_task_depth_target(opaque_rec.render));
+                                        handle_at(state.render_targets, depth_handle);
                                     CameraRecord* const trans_cam =
                                         task_pass_camera(engine, opaque_rec);
                                     if (target.color && depth_rt.depth && trans_cam) {
@@ -4648,12 +4734,21 @@ public:
                                         color_info.texture = target.color;
                                         color_info.load_op = SDL_GPU_LOADOP_LOAD;
                                         color_info.store_op = SDL_GPU_STOREOP_STORE;
+                                        const bool store_depth =
+                                            depth_rt.depth_copy != nullptr ||
+                                            overlay_targets.contains(depth_handle.value) ||
+                                            pal::depth_needed_after(
+                                                engine, frame_passes, pass_index, depth_handle,
+                                                opaque_rec.render.depth_layer,
+                                                linear_scene_depth_target, dust_depth_target);
                                         SDL_GPUDepthStencilTargetInfo depth_info{};
                                         depth_info.texture = depth_rt.depth;
                                         depth_info.load_op = SDL_GPU_LOADOP_LOAD;
-                                        depth_info.store_op = SDL_GPU_STOREOP_STORE;
-                                        depth_info.stencil_load_op = SDL_GPU_LOADOP_LOAD;
-                                        depth_info.stencil_store_op = SDL_GPU_STOREOP_STORE;
+                                        depth_info.store_op = store_depth
+                                                                  ? SDL_GPU_STOREOP_STORE
+                                                                  : SDL_GPU_STOREOP_DONT_CARE;
+                                        depth_info.stencil_load_op = SDL_GPU_LOADOP_DONT_CARE;
+                                        depth_info.stencil_store_op = SDL_GPU_STOREOP_DONT_CARE;
                                         CameraPassMatrices trans_pass_cam = camera_pass_matrices(
                                             graph_scene, engine, trans_cam,
                                             static_cast<double>(target.width),
@@ -5014,7 +5109,6 @@ public:
                 if (color_info.store_op == SDL_GPU_STOREOP_RESOLVE)
                     color_info.store_op = SDL_GPU_STOREOP_RESOLVE_AND_STORE;
                 depth_info.store_op = SDL_GPU_STOREOP_STORE;
-                depth_info.stencil_store_op = SDL_GPU_STOREOP_STORE;
             }
 #endif
 #if BBLITE_PINNED_MATERIALS

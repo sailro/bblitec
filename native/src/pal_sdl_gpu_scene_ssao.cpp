@@ -40,6 +40,13 @@ struct SdlSsaoTask : SsaoTaskResources<OwnedSdlTexture, OwnedSdlBuffer> {
      * of that level, made right before the pass; texel copies are exact.
      */
     std::vector<std::vector<OwnedSdlTexture>> level_copies;
+    /**
+     * Bitmask of owned mip levels written (or not yet copied this frame) whose
+     * single-level copy texture must be refreshed before the next read. Reset
+     * once per `record_ssao_task` frame so repeated reads of an unmodified mip
+     * reuse the existing scratch copy across passes.
+     */
+    std::vector<std::uint64_t> level_copy_dirty;
 };
 
 /** The bindings one pass encodes, reused across passes and frames. */
@@ -227,7 +234,7 @@ public:
     SdlSsaoEncoder(GpuSsaoState& ssao, SdlSsaoTask& task, const SsaoFrame& frame,
                    SDL_GPUCommandBuffer* command, const SsaoSources<SDL_GPUTexture*>& sources)
         : ssao_(ssao), task_(task), frame_(frame), command_(command), sources_(sources),
-          scratch_(ssao.scratch), level_copy_dirty_(task.extents.size(), ~std::uint64_t{0}) {}
+          scratch_(ssao.scratch) {}
 
     void pass(const upstream::SsaoPassInfo& pass, std::uint32_t level) {
         switch (pass.stage) {
@@ -254,9 +261,6 @@ private:
     SDL_GPUCommandBuffer* command_;
     const SsaoSources<SDL_GPUTexture*>& sources_;
     SdlSsaoScratch& scratch_;
-    // Bitmask of owned mip levels written (or not yet copied this frame) whose
-    // single-level copy texture must be refreshed before the next read.
-    std::vector<std::uint64_t> level_copy_dirty_;
     struct PendingLevelCopy {
         std::uint32_t texture = 0;
         std::uint32_t mip = 0;
@@ -285,7 +289,7 @@ private:
         }
         for (const PendingLevelCopy& written : pending_writes_) {
             if (written.mip < 64u)
-                level_copy_dirty_[written.texture] |= (std::uint64_t{1} << written.mip);
+                task_.level_copy_dirty[written.texture] |= (std::uint64_t{1} << written.mip);
         }
         pending_writes_.clear();
     }
@@ -321,10 +325,10 @@ private:
                                        extent.height, 1u);
         const bool dirty =
             view.base_mip >= 64u ||
-            (level_copy_dirty_[view.texture] & (std::uint64_t{1} << view.base_mip)) != 0u;
+            (task_.level_copy_dirty[view.texture] & (std::uint64_t{1} << view.base_mip)) != 0u;
         if (dirty) {
             if (view.base_mip < 64u)
-                level_copy_dirty_[view.texture] &= ~(std::uint64_t{1} << view.base_mip);
+                task_.level_copy_dirty[view.texture] &= ~(std::uint64_t{1} << view.base_mip);
             pending_copies_.push_back({view.texture, view.base_mip});
         }
         return copy.get();
@@ -544,7 +548,11 @@ void record_ssao_task(GpuState& state, Engine& engine, TaskHandle handle,
         {depth, normal, velocity, velocity_width, velocity_height}, width, height, timing,
         [&](const upstream::SsaoPlanInfo& plan, const upstream::SsaoModeInfo& mode, bool resized) {
             prepare_ssao_resources(
-                task, plan, mode, width, height, resized, [&] { task.level_copies.clear(); },
+                task, plan, mode, width, height, resized,
+                [&] {
+                    task.level_copies.clear();
+                    task.level_copy_dirty.clear();
+                },
                 [&](const upstream::SsaoTextureInfo& info, const SsaoTextureExtent& extent) {
                     return make_ssao_texture(ssao, command, info, extent);
                 },
@@ -553,7 +561,9 @@ void record_ssao_task(GpuState& state, Engine& engine, TaskHandle handle,
                 });
             task.level_copies.resize(plan.textures.size());
         },
-        [](const SsaoFrame&) {},
+        [&](const SsaoFrame&) {
+            task.level_copy_dirty.assign(task.extents.size(), ~std::uint64_t{0});
+        },
         // Each of the pin's passes gets its timestamps around the native
         // passes that encode it.
         [&](const SsaoFrame& frame, const SsaoPassInstance& instance,
