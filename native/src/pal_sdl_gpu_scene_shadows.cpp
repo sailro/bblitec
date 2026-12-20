@@ -70,7 +70,7 @@ void run_esm_blur(GpuState& state, SDL_GPUCommandBuffer* command, std::uint32_t 
     const std::array<float, 4>& direction = resources.blur_directions[vertical ? 1 : 0];
     SDL_GPUColorTargetInfo target{};
     target.texture = vertical ? blur.blur_v : blur.blur_h;
-    target.load_op = SDL_GPU_LOADOP_CLEAR;
+    target.load_op = SDL_GPU_LOADOP_DONT_CARE;
     target.store_op = SDL_GPU_STOREOP_STORE;
     target.clear_color = SDL_FColor{0.0f, 0.0f, 0.0f, 0.0f};
     SdlRenderPass pass{SDL_BeginGPURenderPass(command, &target, 1, nullptr)};

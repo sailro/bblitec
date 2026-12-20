@@ -125,9 +125,12 @@ void bind_cached_shader_stage_storage(GpuState& state, SDL_GPURenderPass* pass,
             std::max<std::size_t>(material_handle.value + 1u, engine.materials.size()));
     }
     auto& slot = state.shader_storage_cache[material_handle.value];
+    const std::uint64_t resource_version =
+        shader_slot_version(engine, material, &MaterialRecord::shader_resource_version);
     const auto [entry, hit] =
         slot.find_or_victim([&](const GpuState::CachedShaderStorageEntry& candidate) {
-            return candidate.pass_serial == state.pass_uniforms.pass_serial &&
+            return candidate.storage_serial == state.storage_cache_serial &&
+                   candidate.resource_version == resource_version &&
                    candidate.generation == material_handle.generation &&
                    candidate.variant == shader_variant && candidate.fragment == fragment;
         });
@@ -138,7 +141,8 @@ void bind_cached_shader_stage_storage(GpuState& state, SDL_GPURenderPass* pass,
                 return shader_storage_buffer_at(state, engine, material,
                                                 declared_slots.storage_buffers[packed]);
             });
-        entry->pass_serial = state.pass_uniforms.pass_serial;
+        entry->storage_serial = state.storage_cache_serial;
+        entry->resource_version = resource_version;
         entry->generation = material_handle.generation;
         entry->variant = shader_variant;
         entry->fragment = fragment;
@@ -170,15 +174,13 @@ void push_cached_shader_stage_block(GpuState& state, SDL_GPUCommandBuffer* comma
     const double version = shader_uniform_version(*material.shader_uniforms);
     const auto [entry, hit] =
         slot.find_or_victim([&](const GpuState::CachedShaderStageBlock& candidate) {
-            return candidate.serial == state.encode_frame_serial &&
-                   candidate.generation == material_handle.generation &&
+            return candidate.generation == material_handle.generation &&
                    candidate.variant == shader_variant && candidate.fragment == fragment_stage &&
                    candidate.uniform_version == version;
         });
     if (!hit) {
         entry->variant = invalid_handle;
         shader_stage_block_gather_custom(block, material, entry->floats);
-        entry->serial = state.encode_frame_serial;
         entry->generation = material_handle.generation;
         entry->variant = shader_variant;
         entry->fragment = fragment_stage;
@@ -2437,6 +2439,12 @@ public:
             if (whole_frame) {
                 capture_texture = nullptr;
             }
+            [[maybe_unused]] const bool need_readable_present =
+                capture_frame
+#if BBLITE_SCREENSHOT_CAPTURE
+                || has_pending_screenshot_requests(engine)
+#endif
+                ;
 #if BBLITE_HAS_TAA
             // Only a frame running a TAA task submits temporally; any other
             // encodes as a build without TAA does.
@@ -2809,10 +2817,6 @@ public:
                                     return;
                                 }
                                 GpuMesh& mesh = draw_meshes[draw.item_index];
-#if BBLITE_THIN_INSTANCES
-                                publish_thin_binding(*draw.item.thin_binding, mesh,
-                                                     bind_thin_buffers);
-#endif
                                 const upstream::RenderItem& draw_item = draw.item;
                                 const MaterialRecord* material =
                                     handle_find(engine.materials, draw_item.material);
@@ -3222,6 +3226,7 @@ public:
                                     gpu_error("SDL_SubmitGPUCommandBuffer shadow prefix");
                                 command = std::exchange(surface_command, SdlGpuCommand{nullptr});
                                 begin_compute_frame_prefix(engine, true);
+                                ++state.storage_cache_serial;
                                 SdlGpuWriteDevice{}.write_vertex_uniform(
                                     command, 0, graph_matrix.data(), sizeof(graph_matrix));
                             }
@@ -4077,7 +4082,8 @@ public:
                                                     prepare_post_process_pass(
                                                         state, engine, handle, swapchain,
                                                         swapchain_format, width, height, child,
-                                                        source_texture, target_texture, false));
+                                                        source_texture, target_texture, false,
+                                                        need_readable_present));
                                                 return upstream::post_process_leaf_draw_count();
                                             },
                                             [&](TaaPostProcessState& value) {
@@ -4097,7 +4103,8 @@ public:
                                          child < task.post_process.passes.size(); ++child) {
                                         temporal_passes.emplace_back(prepare_post_process_pass(
                                             state, engine, handle, swapchain, swapchain_format,
-                                            width, height, child, source_texture, target_texture));
+                                            width, height, child, source_texture, target_texture,
+                                            true, need_readable_present));
                                     }
                                 }
                                 continue;
@@ -4112,7 +4119,7 @@ public:
                                 record_post_process_pass(state, engine, handle, command, swapchain,
                                                          swapchain_format, width, height, index,
                                                          capture_texture, source_texture,
-                                                         target_texture);
+                                                         target_texture, need_readable_present);
                             }
                             continue;
                         }
@@ -4121,7 +4128,8 @@ public:
                         if (task.kind == FrameTaskKind::screen_space) {
                             record_screen_space_task(
                                 state, engine, handle, command, swapchain, swapchain_format, width,
-                                height, capture_texture, source_texture, target_texture);
+                                height, capture_texture, source_texture, target_texture,
+                                need_readable_present);
                             continue;
                         }
 #endif
@@ -4227,11 +4235,18 @@ public:
                                                             false);
                                 SDL_EndGPUCopyPass(copy_pass);
                             } else {
+                                const bool preserve_msaa =
+                                    src_rec.color_binding ||
+                                    overlay_targets.contains(resolve.source_texture.value) ||
+                                    pal::msaa_color_needed_after(engine, frame_passes,
+                                                                 resolve.source_texture, handle);
                                 SDL_GPUColorTargetInfo color_target{};
                                 color_target.texture =
                                     target_texture(resolve.source_texture, false);
                                 color_target.load_op = SDL_GPU_LOADOP_LOAD;
-                                color_target.store_op = SDL_GPU_STOREOP_RESOLVE_AND_STORE;
+                                color_target.store_op =
+                                    preserve_msaa ? SDL_GPU_STOREOP_RESOLVE_AND_STORE
+                                                  : SDL_GPU_STOREOP_RESOLVE;
                                 color_target.resolve_texture =
                                     target_texture(resolve.output_target, false);
                                 SdlRenderPass pass{
@@ -4559,7 +4574,8 @@ public:
                                 if (whole_frame)
                                     prepared.capture = state.color;
                             } else {
-                                const bool partial_present = target_record.swapchain &&
+                                const bool partial_present = need_readable_present &&
+                                                             target_record.swapchain &&
                                                              copy.has_viewport &&
                                                              !force_full_viewport;
 #if BBLITE_HAS_POST_PROCESS

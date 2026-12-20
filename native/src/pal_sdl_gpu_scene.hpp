@@ -1223,6 +1223,7 @@ struct GpuState : SdlGpuDevice {
     std::vector<SDL_GPUBuffer*> storage_binding_scratch;
     SdlPassUniformCache pass_uniforms;
     std::uint64_t encode_frame_serial = 0;
+    std::uint64_t storage_cache_serial = 1;
     template <typename Entry, std::size_t Ways> struct AssociativeCacheSlot {
         std::array<Entry, Ways> entries{};
         std::uint8_t next_victim = 0;
@@ -1238,11 +1239,10 @@ struct GpuState : SdlGpuDevice {
             return {victim, false};
         }
     };
-    // Per-frame gathered ShaderMaterial stage custom-float cache (keyed by material handle +
-    // variant + stage + uniform version) so multi-pass/multi-mesh shader draws avoid re-zeroing
-    // and re-gathering custom uniforms, patching only system matrices when present.
+    // Cross-frame gathered ShaderMaterial stage custom-float cache (keyed by material handle +
+    // variant + stage + uniform version) so unchanged materials avoid re-zeroing and re-gathering
+    // custom uniforms every frame, patching only system matrices when present.
     struct CachedShaderStageBlock {
-        std::uint64_t serial = 0;
         std::uint32_t generation = 0;
         std::uint32_t variant = invalid_handle;
         bool fragment = false;
@@ -1253,10 +1253,12 @@ struct GpuState : SdlGpuDevice {
     std::vector<CachedShaderStageSlot> shader_stage_block_cache;
     // Scratch for unversioned shader-material stage blocks (fixtures without ShaderUniformState).
     std::vector<float> unversioned_shader_block_scratch;
-    // Per-pass resolved ShaderMaterial storage buffer list cache (invalidated automatically
-    // whenever `pass_uniforms.reset()` increments `pass_serial`).
+    // Cross-frame resolved ShaderMaterial storage buffer list cache, invalidated whenever
+    // `storage_cache_serial` advances (storage buffer sync/reallocation or compute prefix) or the
+    // material's effective `shader_resource_version` changes.
     struct CachedShaderStorageEntry {
-        std::uint64_t pass_serial = 0;
+        std::uint64_t storage_serial = 0;
+        std::uint64_t resource_version = 0;
         std::uint32_t generation = 0;
         std::uint32_t variant = invalid_handle;
         bool fragment = false;
@@ -2461,7 +2463,7 @@ prepare_post_process_pass(GpuState& state, Engine& engine, TaskHandle handle,
                           SDL_GPUTexture* swapchain, SDL_GPUTextureFormat swapchain_format,
                           std::uint32_t width, std::uint32_t height, std::size_t index,
                           SourceTexture source_texture, TargetTexture target_texture,
-                          bool write_uniforms = true) {
+                          bool write_uniforms = true, bool need_readable_present = true) {
     PreparedSdlPostProcessPass prepared;
     prepared.task = handle;
     prepared.child = index;
@@ -2476,10 +2478,10 @@ prepare_post_process_pass(GpuState& state, Engine& engine, TaskHandle handle,
         resolve_post_process_extent(output_record, state.render_targets, pass, width, height);
     const std::uint32_t output_width = extent.output_width;
     const std::uint32_t output_height = extent.output_height;
-    // A swapchain texture cannot be read back, so a pass
-    // that presents renders into this readable copy and
-    // blits it, which is also what the capture reads.
-    const bool presents = output_record.swapchain;
+    // A swapchain texture cannot be read back, so when capture or screenshot
+    // readback is active render into a readable copy and blit it; otherwise
+    // render directly into the swapchain and skip the extra fullscreen blit.
+    const bool presents = output_record.swapchain && need_readable_present;
     if (presents && !state.post_process_present) {
         state.post_process_present = create_frame_texture(
             state.device, swapchain_format, SDL_GPU_SAMPLECOUNT_1, width, height,
@@ -2570,10 +2572,10 @@ void record_post_process_pass(GpuState& state, Engine& engine, TaskHandle handle
                               SDL_GPUTextureFormat swapchain_format, std::uint32_t width,
                               std::uint32_t height, std::size_t index,
                               SDL_GPUTexture*& capture_texture, SourceTexture source_texture,
-                              TargetTexture target_texture) {
-    const auto prepared =
-        prepare_post_process_pass(state, engine, handle, swapchain, swapchain_format, width, height,
-                                  index, source_texture, target_texture);
+                              TargetTexture target_texture, bool need_readable_present = true) {
+    const auto prepared = prepare_post_process_pass(
+        state, engine, handle, swapchain, swapchain_format, width, height, index, source_texture,
+        target_texture, true, need_readable_present);
     encode_post_process_pass(state, command, prepared, capture_texture);
 }
 #endif
@@ -2656,7 +2658,8 @@ SDL_GPUTexture* screen_space_binding_texture(GpuState& state, const Engine& engi
  * A pass over one temporal target, cleared to zero: what every dedicated
  * stage draws into and what the identity clear leaves empty.
  */
-SDL_GPURenderPass* begin_screen_space_pass(SDL_GPUCommandBuffer* command, SDL_GPUTexture* target);
+SDL_GPURenderPass* begin_screen_space_pass(SDL_GPUCommandBuffer* command, SDL_GPUTexture* target,
+                                           bool clear = true);
 
 /**
  * One dedicated pass: the pin's clear-and-draw over a fullscreen triangle
@@ -2672,7 +2675,7 @@ void record_screen_space_stage(GpuState& state, const Engine& engine,
 
 /** The pin's `clearIdentity`: one clear-only pass over a temporal target. */
 inline void clear_screen_space_target(SDL_GPUCommandBuffer* command, SDL_GPUTexture* texture) {
-    SDL_EndGPURenderPass(begin_screen_space_pass(command, texture));
+    SDL_EndGPURenderPass(begin_screen_space_pass(command, texture, true));
 }
 
 /**
@@ -2688,7 +2691,8 @@ void record_screen_space_task(GpuState& state, Engine& engine, TaskHandle handle
                               SDL_GPUCommandBuffer* command, SDL_GPUTexture* swapchain,
                               SDL_GPUTextureFormat swapchain_format, std::uint32_t width,
                               std::uint32_t height, SDL_GPUTexture*& capture_texture,
-                              SourceTexture source_texture, TargetTexture target_texture) {
+                              SourceTexture source_texture, TargetTexture target_texture,
+                              bool need_readable_present = true) {
     FrameTaskRecord& record = handle_at(engine.frame_tasks, handle);
     const ScreenSpaceTaskOptions& task = record.screen_space;
     const upstream::ScreenSpacePlanInfo& plan = upstream::screen_space_plan_infos.at(task.plan);
@@ -2713,7 +2717,7 @@ void record_screen_space_task(GpuState& state, Engine& engine, TaskHandle handle
         [&](std::size_t child) {
             record_post_process_pass(state, engine, handle, command, swapchain, swapchain_format,
                                      width, height, child, capture_texture, source_texture,
-                                     target_texture);
+                                     target_texture, need_readable_present);
         });
 }
 #endif

@@ -224,7 +224,7 @@ void bind_mesh_vertex_buffers(SDL_GPURenderPass* pass, const GpuMesh& mesh,
 void sync_shader_storage_buffers(GpuState& state, const Engine& engine,
                                  GpuBufferUploadBatch& uploads) {
     sync_storage_records(
-        engine.storage_buffers, state.storage_buffers, [] {},
+        engine.storage_buffers, state.storage_buffers, [&] { ++state.storage_cache_serial; },
         [&](SDL_GPUBuffer* buffer) { SDL_ReleaseGPUBuffer(state.device, buffer); },
         [&](const void* bytes, std::size_t size) {
             return uploads.upload(SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ, bytes, size);

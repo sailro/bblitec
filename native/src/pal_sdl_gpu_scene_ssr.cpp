@@ -454,7 +454,7 @@ void record_depth_pyramid_task(GpuState& state, Engine& engine, TaskHandle handl
         SDL_GPUColorTargetInfo color{};
         color.texture = entry.texture.get();
         color.mip_level = 0;
-        color.load_op = SDL_GPU_LOADOP_CLEAR;
+        color.load_op = SDL_GPU_LOADOP_DONT_CARE;
         color.clear_color = SDL_FColor{0.0f, 0.0f, 0.0f, 0.0f};
         color.store_op = SDL_GPU_STOREOP_STORE;
         SdlRenderPass pass{SDL_BeginGPURenderPass(command, &color, 1, nullptr)};
@@ -478,7 +478,7 @@ void record_depth_pyramid_task(GpuState& state, Engine& engine, TaskHandle handl
         SDL_GPUColorTargetInfo color{};
         color.texture = via_2x2 ? scratch_out : entry.texture.get();
         color.mip_level = via_2x2 ? 0u : mip;
-        color.load_op = SDL_GPU_LOADOP_CLEAR;
+        color.load_op = via_2x2 ? SDL_GPU_LOADOP_CLEAR : SDL_GPU_LOADOP_DONT_CARE;
         color.clear_color = SDL_FColor{0.0f, 0.0f, 0.0f, 0.0f};
         color.store_op = SDL_GPU_STOREOP_STORE;
         SdlRenderPass pass{SDL_BeginGPURenderPass(command, &color, 1, nullptr)};
@@ -941,7 +941,7 @@ void record_generate_mipmaps_task(GpuState& state, Engine& engine, TaskHandle ha
         SDL_GPUColorTargetInfo color{};
         color.texture = via_2x2 ? scratch_out : target.color;
         color.mip_level = via_2x2 ? 0u : mip;
-        color.load_op = SDL_GPU_LOADOP_CLEAR;
+        color.load_op = via_2x2 ? SDL_GPU_LOADOP_CLEAR : SDL_GPU_LOADOP_DONT_CARE;
         color.clear_color = SDL_FColor{0.0f, 0.0f, 0.0f, 0.0f};
         color.store_op = SDL_GPU_STOREOP_STORE;
         SdlRenderPass pass{SDL_BeginGPURenderPass(command, &color, 1, nullptr)};

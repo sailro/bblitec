@@ -65,12 +65,15 @@ inline upstream::RenderDrawLists record_task_draw_lists(const upstream::RenderPl
     if (task.kind == FrameTaskKind::geometry && task.geometry.meshes) {
         const auto& allowed = *task.geometry.meshes;
         const auto filter_list = [&](upstream::RenderDrawList& list) {
-            list.commands.erase(std::remove_if(list.commands.begin(), list.commands.end(),
-                                               [&](const upstream::RenderDrawCommand& cmd) {
-                                                   return std::find(allowed.begin(), allowed.end(),
-                                                                    cmd.item.mesh) == allowed.end();
-                                               }),
-                                list.commands.end());
+            const auto excluded = [&](const upstream::RenderDrawCommand& cmd) {
+                return std::find(allowed.begin(), allowed.end(), cmd.item.mesh) == allowed.end();
+            };
+            list.commands.erase(
+                std::remove_if(list.commands.begin(), list.commands.end(), excluded),
+                list.commands.end());
+            list.binding_updates.erase(
+                std::remove_if(list.binding_updates.begin(), list.binding_updates.end(), excluded),
+                list.binding_updates.end());
         };
         filter_list(lists.opaque);
         filter_list(lists.transparent);

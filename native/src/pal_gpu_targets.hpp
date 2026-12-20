@@ -187,8 +187,10 @@ inline bool msaa_resolve_overwritten_before_read(const Engine& engine,
  * attachment of `target`.
  */
 inline bool msaa_color_needed_after(const Engine& engine, std::span<const TaskHandle> frame_passes,
-                                    RenderTargetHandle target) {
+                                    RenderTargetHandle target, TaskHandle skip = {}) {
     for (const TaskHandle pass_handle : frame_passes) {
+        if (pass_handle == skip)
+            continue;
         const FrameTaskRecord& next = handle_at(engine.frame_tasks, pass_handle);
         if (!frame_task_executes(next))
             continue;

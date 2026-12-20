@@ -722,7 +722,7 @@ void encode_grab_pass(SDL_GPUCommandBuffer* command, SDL_GPUGraphicsPipeline* pi
                       SDL_GPUTexture* storage) {
     SDL_GPUColorTargetInfo color{};
     color.texture = target;
-    color.load_op = SDL_GPU_LOADOP_CLEAR;
+    color.load_op = SDL_GPU_LOADOP_DONT_CARE;
     color.store_op = SDL_GPU_STOREOP_STORE;
     SdlRenderPass pass{SDL_BeginGPURenderPass(command, &color, 1, nullptr)};
     SDL_BindGPUGraphicsPipeline(pass, pipeline);
@@ -769,7 +769,7 @@ void encode_depth_resolve(GpuState& state, const Engine& engine, SDL_GPUCommandB
     SDL_GPUDepthStencilTargetInfo depth{};
     depth.texture = target.depth;
     depth.clear_depth = upstream::depth_resolve_clear_depth;
-    depth.load_op = SDL_GPU_LOADOP_CLEAR;
+    depth.load_op = SDL_GPU_LOADOP_DONT_CARE;
     depth.store_op = SDL_GPU_STOREOP_STORE;
     depth.stencil_load_op = SDL_GPU_LOADOP_DONT_CARE;
     depth.stencil_store_op = SDL_GPU_STOREOP_DONT_CARE;

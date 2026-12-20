@@ -398,7 +398,8 @@ private:
             SDL_GPUColorTargetInfo target{};
             target.texture = texture;
             target.mip_level = mip;
-            target.load_op = SDL_GPU_LOADOP_CLEAR;
+            target.load_op =
+                (draws && pass.buffer < 0) ? SDL_GPU_LOADOP_DONT_CARE : SDL_GPU_LOADOP_CLEAR;
             target.store_op = SDL_GPU_STOREOP_STORE;
             target.clear_color = SDL_FColor{
                 static_cast<float>(attachment.clear[0]), static_cast<float>(attachment.clear[1]),
