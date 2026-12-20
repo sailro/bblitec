@@ -896,6 +896,7 @@ class SdlSceneRun {
         ShaderPassMatrices frame_pass_matrices{};
         SDL_GPUTexture* capture_texture = nullptr;
         SDL_GPUTexture* visible_color = nullptr;
+        bool swapchain_opaque = false;
 #if BBLITE_FRAME_POST_SUBMIT
         std::optional<FramePostSubmitScope> post_submit;
 #endif
@@ -2450,6 +2451,8 @@ public:
         [[maybe_unused]] auto& command = current_frame().command;
         [[maybe_unused]] auto& capture_texture = current_frame().capture_texture;
         [[maybe_unused]] auto& visible_color = current_frame().visible_color;
+        bool& swapchain_opaque = current_frame().swapchain_opaque;
+        swapchain_opaque = scene_pass_clear_color(scene).a >= 1.0f;
 #if BBLITE_COMPUTE_FRAME_GRAPH
         SdlGpuCommand surface_command{nullptr};
         if (compute_frame_prefix_deferred(engine)) {
@@ -2546,6 +2549,34 @@ public:
                     // buffer; publish that rewrite before any caster or colour
                     // draw in this command buffer reads it.
                     sync_shader_storage_buffers(state, engine, frame_buffer_uploads);
+#endif
+                    // Pre-stage steady-frame geometry task params so they share the
+                    // single pre-graph transfer map and copy pass instead of opening
+                    // an extra copy pass mid-graph.
+#if BBLITE_PINNED_MATERIALS
+                    if (!upstream::geometry_task_skips(geometry_pass.camera)) {
+                        for (const TaskHandle pass_handle : graph_scene.frame_passes()) {
+                            if (pass_handle.value >= engine.frame_tasks.size() ||
+                                pass_handle.value >= state.geometry_tasks.size())
+                                continue;
+                            const FrameTaskRecord& pass_task =
+                                handle_at(engine.frame_tasks, pass_handle);
+                            if (pass_task.kind != FrameTaskKind::geometry ||
+                                !frame_task_executes(pass_task))
+                                continue;
+                            GpuGeometryTask& geom = handle_at(state.geometry_tasks, pass_handle);
+                            geom.params_uploaded_this_frame = false;
+                            if (geom.has_previous_view_projection && geom.params) {
+                                const PinnedGeometryParams pre_params =
+                                    pinned_geometry_params(geom.previous_view_projection,
+                                                           *geometry_pass.camera,
+                                                           pass_task.geometry);
+                                frame_buffer_uploads.update(geom.params, &pre_params,
+                                                            sizeof(pre_params));
+                                geom.params_uploaded_this_frame = true;
+                            }
+                        }
+                    }
 #endif
                     // Record staged frame uploads together with any shadow/storage
                     // writes from this graph layer in one transfer map and copy pass.
@@ -3065,52 +3096,50 @@ public:
                                 draw_list(list);
                                 return;
                             }
-                            if (shadow_generator == nullptr) {
-                                int monotonic_dir = 0;
-                                const DepthCompare fallback_compare =
-                                    shader_target && shader_target->depth_compare
-                                        ? *shader_target->depth_compare
-                                        : DepthCompare::greater_equal;
-                                for (const upstream::RenderDrawCommand& draw : list.commands) {
-                                    if (!upstream::render_item_draws_now(draw.item, engine) ||
-                                        draw.item_index >= draw_meshes.size())
-                                        continue;
-                                    DepthCompare compare = DepthCompare::greater_equal;
-                                    if (draw.item.material_kind ==
-                                        upstream::RenderMaterialKind::shader) {
-                                        const upstream::ShaderVariantInfo& info =
-                                            upstream::shader_variant_info(
-                                                draw.item.shader_variant);
-                                        if (!info.depth_write) {
-                                            draw_list(list);
-                                            return;
-                                        }
-                                        compare = info.depth_compare.value_or(fallback_compare);
-                                    }
-                                    const int dir =
-                                        (compare == DepthCompare::greater ||
-                                         compare == DepthCompare::greater_equal)
-                                            ? 1
-                                        : (compare == DepthCompare::less ||
-                                           compare == DepthCompare::less_equal)
-                                            ? -1
-                                            : 0;
-                                    if (dir == 0 || (monotonic_dir != 0 && dir != monotonic_dir)) {
-                                        draw_list(list);
-                                        return;
-                                    }
-                                    monotonic_dir = dir;
-                                }
-                            }
                             auto& order = state.sorted_draw_order;
                             order.clear();
-                            order.reserve(list.commands.size());
+                            bool can_sort = true;
+                            int monotonic_dir = 0;
+                            const DepthCompare fallback_compare =
+                                shader_target && shader_target->depth_compare
+                                    ? *shader_target->depth_compare
+                                    : DepthCompare::greater_equal;
                             for (std::uint32_t idx = 0;
                                  idx < static_cast<std::uint32_t>(list.commands.size()); ++idx) {
                                 const upstream::RenderDrawCommand& draw = list.commands[idx];
                                 if (!upstream::render_item_draws_now(draw.item, engine) ||
                                     draw.item_index >= draw_meshes.size())
                                     continue;
+                                if (can_sort && shadow_generator == nullptr) {
+                                    DepthCompare compare = DepthCompare::greater_equal;
+                                    if (draw.item.material_kind ==
+                                        upstream::RenderMaterialKind::shader) {
+                                        const upstream::ShaderVariantInfo& info =
+                                            upstream::shader_variant_info(
+                                                draw.item.shader_variant);
+                                        if (!info.depth_write || info.alpha_blending ||
+                                            info.additive_blending || info.blend.has_value()) {
+                                            can_sort = false;
+                                        } else {
+                                            compare = info.depth_compare.value_or(fallback_compare);
+                                        }
+                                    }
+                                    if (can_sort) {
+                                        const int dir =
+                                            (compare == DepthCompare::greater ||
+                                             compare == DepthCompare::greater_equal)
+                                                ? 1
+                                            : (compare == DepthCompare::less ||
+                                               compare == DepthCompare::less_equal)
+                                                ? -1
+                                                : 0;
+                                        if (dir == 0 ||
+                                            (monotonic_dir != 0 && dir != monotonic_dir))
+                                            can_sort = false;
+                                        else
+                                            monotonic_dir = dir;
+                                    }
+                                }
                                 const GpuMesh& mesh = draw_meshes[draw.item_index];
                                 order.push_back({idx,
                                                  static_cast<std::uint8_t>(draw.item.material_kind),
@@ -3118,25 +3147,27 @@ public:
                                                  draw.item.material.value, mesh.vertices,
                                                  mesh.indices});
                             }
-                            std::sort(order.begin(), order.end(),
-                                      [](const GpuState::SortedDrawEntry& a,
-                                         const GpuState::SortedDrawEntry& b) {
-                                          if (a.material_kind != b.material_kind)
-                                              return a.material_kind < b.material_kind;
-                                          if (a.pipeline != b.pipeline)
-                                              return a.pipeline < b.pipeline;
-                                          if (a.shader_variant != b.shader_variant)
-                                              return a.shader_variant < b.shader_variant;
-                                          if (a.material_value != b.material_value)
-                                              return a.material_value < b.material_value;
-                                          if (a.vertices != b.vertices)
-                                              return std::less<const SDL_GPUBuffer*>{}(a.vertices,
-                                                                                       b.vertices);
-                                          if (a.indices != b.indices)
-                                              return std::less<const SDL_GPUBuffer*>{}(a.indices,
-                                                                                       b.indices);
-                                          return a.cmd_index < b.cmd_index;
-                                      });
+                            if (can_sort && order.size() > 1u) {
+                                std::sort(order.begin(), order.end(),
+                                          [](const GpuState::SortedDrawEntry& a,
+                                             const GpuState::SortedDrawEntry& b) {
+                                              if (a.material_kind != b.material_kind)
+                                                  return a.material_kind < b.material_kind;
+                                              if (a.pipeline != b.pipeline)
+                                                  return a.pipeline < b.pipeline;
+                                              if (a.shader_variant != b.shader_variant)
+                                                  return a.shader_variant < b.shader_variant;
+                                              if (a.material_value != b.material_value)
+                                                  return a.material_value < b.material_value;
+                                              if (a.vertices != b.vertices)
+                                                  return std::less<const SDL_GPUBuffer*>{}(
+                                                      a.vertices, b.vertices);
+                                              if (a.indices != b.indices)
+                                                  return std::less<const SDL_GPUBuffer*>{}(
+                                                      a.indices, b.indices);
+                                              return a.cmd_index < b.cmd_index;
+                                          });
+                            }
                             for (const GpuState::SortedDrawEntry& entry : order)
                                 draw_one(list.commands[entry.cmd_index]);
                         };
@@ -3499,9 +3530,11 @@ public:
                                     prepared.viewport = upstream::pass_camera_viewport(
                                         task_camera, static_cast<double>(target.width),
                                         static_cast<double>(target.height));
-                                    upstream::sort_transparent_draws(
-                                        handle_at(task_draw_lists, handle).transparent, engine,
-                                        task_camera);
+                                    if (handle_at(task_draw_lists, handle)
+                                            .transparent.commands.size() > 1u)
+                                        upstream::sort_transparent_draws(
+                                            handle_at(task_draw_lists, handle).transparent, engine,
+                                            task_camera);
                                     draw_scene(graph_scene, graph_meshes, nullptr, {}, {},
                                                task_matrix, task_camera, task_pass_matrices, handle,
                                                handle_at(task_draw_lists, handle), nullptr, nullptr,
@@ -3552,9 +3585,11 @@ public:
                                     SDL_BeginGPURenderPass(command, nullptr, 0, &task_depth)};
                                 set_task_camera_viewport(task_pass, task_camera, target.width,
                                                          target.height);
-                                upstream::sort_transparent_draws(
-                                    handle_at(task_draw_lists, handle).transparent, engine,
-                                    task_camera);
+                                if (handle_at(task_draw_lists, handle)
+                                        .transparent.commands.size() > 1u)
+                                    upstream::sort_transparent_draws(
+                                        handle_at(task_draw_lists, handle).transparent, engine,
+                                        task_camera);
                                 draw_scene(graph_scene, graph_meshes, task_pass,
                                            state.shader_pipelines, state.shader_a2c_pipelines,
                                            task_matrix, task_camera, task_pass_matrices, handle,
@@ -3576,33 +3611,12 @@ public:
                             SDL_GPUColorTargetInfo target_info{};
                             target_info.texture =
                                 target_record.swapchain ? swapchain : target.color;
-                            const Color4 task_clear_color = task_pass_clear_color(task);
-                            if ((task.render.scene_stages ||
-                                 task.render.volumetric_fog_after_opaque) &&
-                                graph_scene.linear_scene_color_enabled()) {
-                                target_info.clear_color = SDL_FColor{
-                                    static_cast<float>(upstream::inverse_image_processed_channel(
-                                        task_clear_color.r, graph_scene.environment.exposure,
-                                        graph_scene.environment.contrast,
-                                        graph_scene.environment.tone_mapping_enabled)),
-                                    static_cast<float>(upstream::inverse_image_processed_channel(
-                                        task_clear_color.g, graph_scene.environment.exposure,
-                                        graph_scene.environment.contrast,
-                                        graph_scene.environment.tone_mapping_enabled)),
-                                    static_cast<float>(upstream::inverse_image_processed_channel(
-                                        task_clear_color.b, graph_scene.environment.exposure,
-                                        graph_scene.environment.contrast,
-                                        graph_scene.environment.tone_mapping_enabled)),
-                                    task_clear_color.a,
-                                };
-                            } else {
-                                target_info.clear_color = SDL_FColor{
-                                    task_clear_color.r,
-                                    task_clear_color.g,
-                                    task_clear_color.b,
-                                    task_clear_color.a,
-                                };
-                            }
+                            target_info.clear_color =
+                                resolved_render_task_clear_color(task, graph_scene.state.get());
+                            if (task.render.clear && target_info.clear_color.a < 1.0f &&
+                                (target_record.swapchain || task.render.scene_stages ||
+                                 handle == graph_scene.state->default_render_task_handle))
+                                swapchain_opaque = false;
                             target_info.load_op =
                                 task.render.clear ? SDL_GPU_LOADOP_CLEAR : SDL_GPU_LOADOP_LOAD;
                             target_info.store_op = SDL_GPU_STOREOP_STORE;
@@ -3818,9 +3832,10 @@ public:
                                                          target.height);
                                 return task_pass;
                             };
-                            upstream::sort_transparent_draws(
-                                handle_at(task_draw_lists, handle).transparent, engine,
-                                task_camera);
+                            if (handle_at(task_draw_lists, handle).transparent.commands.size() > 1u)
+                                upstream::sort_transparent_draws(
+                                    handle_at(task_draw_lists, handle).transparent, engine,
+                                    task_camera);
                             if (task.render.scene_stages) {
                                 if (!task_depth_pointer ||
                                     target.color_format != state.frame_color_format ||
@@ -3991,11 +4006,9 @@ public:
                             // geometry fragment whose gp the shader compile
                             // demoted out of SDL_GPU's four uniform slots --
                             // which happens to either family once scene, lights,
-                            // mesh and material fill them. Staged and recorded
-                            // into this frame's command buffer before the pass,
-                            // cycling the buffer so an in-flight frame keeps
-                            // last frame's contents.
-                            {
+                            // mesh and material fill them. Steady frames already
+                            // staged this before the pass loop.
+                            if (!geometry.params_uploaded_this_frame) {
                                 if (!geometry.params) {
                                     geometry.params = frame_buffer_uploads.upload(
                                         SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ, &geometry_params,
@@ -4006,6 +4019,7 @@ public:
                                 }
                                 frame_buffer_uploads.record(command);
                             }
+                            geometry.params_uploaded_this_frame = false;
 #endif
                             task_depth.texture = geometry.depth;
                             task_depth.clear_depth = upstream::pinned_depth_clear;
@@ -4038,9 +4052,10 @@ public:
                                                      height);
                             SdlGpuWriteDevice{}.write_vertex_uniform(
                                 command, 0, geometry_matrix.data(), sizeof(geometry_matrix));
-                            upstream::sort_transparent_draws(
-                                handle_at(task_draw_lists, handle).transparent, engine,
-                                geometry_pass.camera);
+                            if (handle_at(task_draw_lists, handle).transparent.commands.size() > 1u)
+                                upstream::sort_transparent_draws(
+                                    handle_at(task_draw_lists, handle).transparent, engine,
+                                    geometry_pass.camera);
                             draw_scene(graph_scene, graph_meshes, task_pass, {}, {},
                                        geometry_matrix, task_geometry_pass.camera,
                                        task_geometry_pass.pass(), handle,
@@ -4108,6 +4123,8 @@ public:
                             effect_pass.end();
                             if (target_record.swapchain) {
                                 capture_texture = effect_target.texture;
+                                if (!task.effect.clear || task.effect.clear_color.a < 1.0f)
+                                    swapchain_opaque = false;
                             }
                             continue;
                         }
@@ -4122,6 +4139,13 @@ public:
 #endif
 #if BBLITE_HAS_POST_PROCESS
                         if (task.kind == FrameTaskKind::post_process) {
+                            for (const auto& pp_pass : task.post_process.passes) {
+                                if (pal::resolve_render_target(engine, pp_pass.output_target,
+                                                               target_user)
+                                        .swapchain &&
+                                    (pp_pass.alpha_mode != 0 || pp_pass.has_viewport))
+                                    swapchain_opaque = false;
+                            }
 #if BBLITE_HAS_TAA
                             if (temporal) {
                                 // A temporal frame encodes every post-process pass
@@ -4626,11 +4650,15 @@ public:
                             // straight to the swapchain instead left the capture
                             // reading this copy's own source: half the frame, at
                             // half the width.
+                            if (target_record.swapchain && copy.has_viewport &&
+                                !force_full_viewport)
+                                swapchain_opaque = false;
                             const auto surface_pane =
                                 target_record.swapchain && !force_full_viewport
                                     ? scene_surface_pane(engine, graph_scene, width, height)
                                     : std::nullopt;
                             if (surface_pane) {
+                                swapchain_opaque = false;
                                 // After a direct pass, `swapchain` names that pass's image.
                                 if (whole_frame)
                                     create_color(state, swapchain_format, width, height, true);
@@ -5293,6 +5321,8 @@ public:
                         renderer.clear ? SDL_GPU_LOADOP_CLEAR : SDL_GPU_LOADOP_LOAD;
                     sprite_target.store_op = SDL_GPU_STOREOP_STORE;
                     const Color4 clear_value = sprite_renderer_clear_value(renderer);
+                    if (!renderer.has_target && renderer.clear && clear_value.a < 1.0f)
+                        swapchain_opaque = false;
                     sprite_target.clear_color =
                         SDL_FColor{clear_value.r, clear_value.g, clear_value.b, clear_value.a};
                     SdlRenderPass sprite_pass{
@@ -5343,6 +5373,7 @@ public:
         [[maybe_unused]] auto& command = current_frame().command;
         [[maybe_unused]] auto& capture_texture = current_frame().capture_texture;
         [[maybe_unused]] auto& visible_color = current_frame().visible_color;
+        const bool swapchain_opaque = current_frame().swapchain_opaque;
 #if BBLITE_SCREENSHOT_CAPTURE
         // `captureScreenshot`'s copy of the presented image, before any native UI over it.
         const SdlScreenshotCopy screenshot = record_sdl_screenshot(
@@ -5392,7 +5423,8 @@ public:
                                  height, screenshot_path);
                 captures.screenshot_saved = true;
             } else if (!data_.presentation.resolve_timestamps_and_submit(
-                           engine, state.device, command, offscreen, timestamps_resolved)) {
+                           engine, state.device, command, offscreen, timestamps_resolved,
+                           swapchain_opaque)) {
                 gpu_error("SDL_SubmitGPUCommandBuffer frame graph");
             }
             frozen_capture_ = {capture_frame ? capture_texture : nullptr, width, height};
@@ -5434,7 +5466,8 @@ public:
                                  height, screenshot_path);
                 captures.screenshot_saved = true;
             } else if (!data_.presentation.resolve_timestamps_and_submit(
-                           engine, state.device, command, offscreen, timestamps_resolved)) {
+                           engine, state.device, command, offscreen, timestamps_resolved,
+                           swapchain_opaque)) {
                 gpu_error("SDL_SubmitGPUCommandBuffer");
             }
             frozen_capture_ = {capture_frame ? visible_color : nullptr, width, height};

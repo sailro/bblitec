@@ -78,7 +78,48 @@ public:
             return false;
         const double swapchain_acquired = cpu_profile_ ? monotonic_milliseconds() : 0;
         const auto format = SDL_GetGPUSwapchainTextureFormat(device_.get(), window_);
-        const bool readable = !capture.empty() || ui_frame_reads_target(ui);
+        const auto find_external_frame = [&](std::uint64_t id) -> const WindowCanvasFrame* {
+            const auto texture = std::find_if(ui.textures.begin(), ui.textures.end(),
+                                              [&](const auto& value) { return value.id == id; });
+            if (texture == ui.textures.end() || texture->external_canvas == invalid_handle)
+                return nullptr;
+            const auto found = std::find_if(frames.begin(), frames.end(), [&](const auto& frame) {
+                return frame.element.value == texture->external_canvas;
+            });
+            return found == frames.end() ? nullptr : &*found;
+        };
+        const auto is_external_draw = [&](const UiRenderDraw& draw) {
+            if (!draw.texture_id)
+                return false;
+            const auto texture = std::find_if(ui.textures.begin(), ui.textures.end(),
+                                              [&](const auto& value) {
+                                                  return value.id == draw.texture_id;
+                                              });
+            return texture != ui.textures.end() && texture->external_canvas != invalid_handle;
+        };
+        const auto find_external_image = [&](const WindowCanvasFrame* found) -> const SdlOffscreenImage* {
+            if (!found || !found->frame.image)
+                return nullptr;
+            const auto* image = dynamic_cast<const SdlOffscreenImage*>(found->frame.image.get());
+            if (!image)
+                throw std::runtime_error("Window received an incompatible canvas GPU image.");
+            return image;
+        };
+        std::optional<UiOverlayPlan> overlay_plan;
+        if (ui_samples_.has_value() || !ui.backdrops.empty()) {
+            overlay_plan = ui_overlay_plan(
+                ui, is_external_draw,
+                [&](std::uint64_t id) -> std::optional<UiExternalCanvasExtent> {
+                    const WindowCanvasFrame* found = find_external_frame(id);
+                    const SdlOffscreenImage* image = find_external_image(found);
+                    if (!image || found->frame.width == 0 || found->frame.height == 0)
+                        return std::nullopt;
+                    return UiExternalCanvasExtent{found->frame.width, found->frame.height,
+                                                  image->opaque};
+                });
+        }
+        const bool readable =
+            !capture.empty() || (!overlay_plan.has_value() && ui_frame_reads_target(ui));
         const bool target_created = readable && (!composite_.texture || composite_.width != width ||
                                                  composite_.height != height);
         auto* destination =
@@ -87,24 +128,15 @@ public:
         const double target_prepared = cpu_profile_ ? monotonic_milliseconds() : 0;
 
         const auto external_texture = [&](std::uint64_t id) -> SDL_GPUTexture* {
-            const auto texture = std::find_if(ui.textures.begin(), ui.textures.end(),
-                                              [&](const auto& value) { return value.id == id; });
-            if (texture == ui.textures.end() || texture->external_canvas == invalid_handle)
-                return nullptr;
-            const auto found = std::find_if(frames.begin(), frames.end(), [&](const auto& frame) {
-                return frame.element.value == texture->external_canvas;
-            });
-            if (found == frames.end())
-                return nullptr;
-            const auto* image = dynamic_cast<SdlOffscreenImage*>(found->frame.image.get());
-            if (!image)
-                throw std::runtime_error("Window received an incompatible canvas GPU image.");
-            return image->texture;
+            const SdlOffscreenImage* image = find_external_image(find_external_frame(id));
+            return image ? image->texture : nullptr;
         };
         SpriteUiSdlCpuSample ui_sample;
         render_sprite_ui_sdl_gpu_frame(device_.get(), command, destination, format, ui_, ui,
                                        external_texture, cpu_profile_ ? &ui_sample : nullptr,
-                                       ui_samples_, destination_clear, ui_changed, true);
+                                       ui_samples_, destination_clear, ui_changed, true,
+                                       overlay_plan ? &*overlay_plan : nullptr,
+                                       sdl_offscreen_image_format);
         const double ui_recorded = cpu_profile_ ? monotonic_milliseconds() : 0;
         UiSdlReadableSurface::present(command, destination, swapchain, width, height);
         const double blit_recorded = cpu_profile_ ? monotonic_milliseconds() : 0;

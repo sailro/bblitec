@@ -171,6 +171,29 @@ inline void set_pass_camera_viewport(SDL_GPURenderPass* pass, const Scene& scene
 void set_task_camera_viewport(SDL_GPURenderPass* pass, const CameraRecord* camera,
                               std::uint32_t target_width, std::uint32_t target_height);
 
+[[nodiscard]] inline SDL_FColor
+resolved_render_task_clear_color(const FrameTaskRecord& task, const SceneState* source_scene) {
+    const Color4 c = task_pass_clear_color(task);
+    const bool linear_scene_color =
+        source_scene && (source_scene->transmission_enabled || source_scene->volumetric_fog.has_value());
+    if ((task.render.scene_stages || task.render.volumetric_fog_after_opaque) &&
+        linear_scene_color) {
+        return SDL_FColor{
+            static_cast<float>(upstream::inverse_image_processed_channel(
+                c.r, source_scene->environment.exposure, source_scene->environment.contrast,
+                source_scene->environment.tone_mapping_enabled)),
+            static_cast<float>(upstream::inverse_image_processed_channel(
+                c.g, source_scene->environment.exposure, source_scene->environment.contrast,
+                source_scene->environment.tone_mapping_enabled)),
+            static_cast<float>(upstream::inverse_image_processed_channel(
+                c.b, source_scene->environment.exposure, source_scene->environment.contrast,
+                source_scene->environment.tone_mapping_enabled)),
+            c.a,
+        };
+    }
+    return SDL_FColor{c.r, c.g, c.b, c.a};
+}
+
 [[maybe_unused]] inline SDL_GPUCullMode gpu_cull_mode(upstream::RenderCullMode cull) {
     return cull == upstream::RenderCullMode::none ? SDL_GPU_CULLMODE_NONE : SDL_GPU_CULLMODE_BACK;
 }
@@ -467,6 +490,13 @@ struct SharedMaterialTextures : SdlSampledTextures {
     std::uint64_t texture_version = 0;
     std::size_t users = 0;
     bool task_user = false;
+#if BBLITE_HAS_MATERIAL_PLUGIN_TEXTURES
+    struct PluginSlotMap {
+        std::uint64_t key = 0;
+        std::vector<std::int16_t> slots;
+    };
+    mutable std::vector<PluginSlotMap> plugin_slot_cache;
+#endif
 };
 
 /** Generated PBR/Standard texture-slot bindings owned once per material build. */
@@ -809,6 +839,7 @@ struct GpuGeometryTask {
     // shader compile demotes their gp block to a read-only storage
     // buffer and the encode uploads its contents here each frame.
     SDL_GPUBuffer* params = nullptr;
+    bool params_uploaded_this_frame = false;
     /** The task's renderables' velocity state (`PinnedVelocityHistory`). */
     PinnedVelocityHistory velocity;
 #if BBLITE_GEOMETRY_VELOCITY

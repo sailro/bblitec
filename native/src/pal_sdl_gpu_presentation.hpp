@@ -110,12 +110,12 @@ public:
 
     /** Submit the frame: the window presents its swapchain, the endpoint publishes its image. */
     bool submit(SdlGpuCommand& command, [[maybe_unused]] OffscreenRun* offscreen,
-                OwnedSdlFence* out_fence = nullptr) {
+                OwnedSdlFence* out_fence = nullptr, [[maybe_unused]] bool opaque = false) {
 #if BBLITE_OFFSCREEN_SURFACES
         if (offscreen) {
             if (!images_)
                 throw std::logic_error("An endpoint frame publishes before its run opened.");
-            images_->publish(command, *offscreen, out_fence);
+            images_->publish(command, *offscreen, out_fence, opaque);
             return true;
         }
 #endif
@@ -133,7 +133,7 @@ public:
      */
     bool resolve_timestamps_and_submit(Engine& engine, SDL_GPUDevice* device,
                                        SdlGpuCommand& command, OffscreenRun* offscreen,
-                                       bool& timestamps_resolved) {
+                                       bool& timestamps_resolved, bool opaque = false) {
         timestamps_resolved = false;
 #if BBLITE_GPU_TASK_TIMING && BBLITE_OFFSCREEN_SURFACES
         SdlOffscreenDevice* shared =
@@ -154,13 +154,13 @@ public:
             reset_active.run();
             timestamps_resolved = true;
             if (fence.use_count() > 1)
-                return submit(command, offscreen, fence.get());
+                return submit(command, offscreen, fence.get(), opaque);
         }
 #else
         (void)engine;
         (void)device;
 #endif
-        return submit(command, offscreen);
+        return submit(command, offscreen, nullptr, opaque);
     }
 
 private:

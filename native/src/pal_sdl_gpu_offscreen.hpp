@@ -185,6 +185,7 @@ struct SdlOffscreenImage final : OffscreenImage {
     ~SdlOffscreenImage() override { SDL_ReleaseGPUTexture(device, texture); }
     SDL_GPUDevice* device;
     SDL_GPUTexture* texture;
+    bool opaque = false;
 };
 
 /** Three GPU images, reused only after the presenter releases its GPU fences. */
@@ -193,13 +194,18 @@ public:
     explicit SdlOffscreenTarget(SDL_GPUDevice* device) : device_(device) {}
 
     SDL_GPUTexture* acquire(std::uint32_t width, std::uint32_t height, OffscreenRun& run) {
-        auto* image = images_.acquire(width, height, run, [&](auto w, auto h) {
+        current_ = images_.acquire(width, height, run, [&](auto w, auto h) {
             return std::make_shared<SdlOffscreenImage>(device_, w, h);
         });
-        return image ? image->texture : nullptr;
+        return current_ ? current_->texture : nullptr;
     }
 
-    void publish(SdlGpuCommand& command, OffscreenRun& run, OwnedSdlFence* out_fence = nullptr) {
+    void publish(SdlGpuCommand& command, OffscreenRun& run, OwnedSdlFence* out_fence = nullptr,
+                 bool opaque = false) {
+        if (current_) {
+            current_->opaque = opaque;
+            current_ = nullptr;
+        }
         if (out_fence) {
             out_fence->reset(command.submit_with_fence());
             if (!*out_fence)
@@ -214,6 +220,7 @@ public:
 private:
     SDL_GPUDevice* device_;
     OffscreenImagePool<SdlOffscreenImage> images_;
+    SdlOffscreenImage* current_ = nullptr;
 };
 
 } // namespace bbl::pal

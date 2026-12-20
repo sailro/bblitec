@@ -384,8 +384,7 @@ void create_frame_graph_textures(GpuState& state, const Engine& engine,
 #endif
                 if (task.kind == FrameTaskKind::render && task.render.clear &&
                     task.render.target.value == index && task.source_scene) {
-                    const Color4 c = task_pass_clear_color(task);
-                    return SDL_FColor{c.r, c.g, c.b, c.a};
+                    return resolved_render_task_clear_color(task, task.source_scene.get());
                 }
                 if (task.kind == FrameTaskKind::geometry && task.geometry.clear_target &&
                     task.geometry.target.value == index) {

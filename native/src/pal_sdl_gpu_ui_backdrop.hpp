@@ -55,6 +55,7 @@ struct UiBackdropSdlResources {
         SDL_GPUTexture* snapshot = nullptr;
         SDL_GPUTexture* first = nullptr;
         SDL_GPUTexture* second = nullptr;
+        SDL_GPUTextureFormat source_format = SDL_GPU_TEXTUREFORMAT_INVALID;
         std::uint32_t source_width = 0, source_height = 0;
         std::uint32_t blur_width = 0, blur_height = 0;
     };
@@ -76,25 +77,27 @@ struct UiBackdropSdlResources {
     }
 };
 
-inline void render_ui_backdrop_sdl_gpu(SDL_GPUDevice* device, SDL_GPUCommandBuffer* command,
-                                       SDL_GPUTexture* target, SDL_GPUTextureFormat target_format,
-                                       SDL_GPUBuffer* vertices, SDL_GPUBuffer* indices,
-                                       SDL_GPUSampler* sampler,
-                                       SDL_GPUGraphicsPipeline* composite_pipeline,
-                                       UiBackdropSdlResources& resources,
-                                       const UiRenderFrame& frame, std::size_t backdrop_index) {
+inline SDL_GPUTexture*
+prepare_ui_backdrop_sdl_gpu(SDL_GPUDevice* device, SDL_GPUCommandBuffer* command,
+                            SDL_GPUTexture* source_texture, std::int32_t source_offset_x,
+                            std::int32_t source_offset_y, SDL_GPUTextureFormat source_format,
+                            SDL_GPUBuffer* vertices, SDL_GPUBuffer* indices,
+                            SDL_GPUSampler* sampler, UiBackdropSdlResources& resources,
+                            const UiRenderFrame& frame, std::size_t backdrop_index) {
     const auto& backdrop = frame.backdrops[backdrop_index];
     if (resources.pairs.size() <= backdrop_index)
         resources.pairs.resize(backdrop_index + 1);
     auto& pair = resources.pairs[backdrop_index];
+    const bool has_snapshot = pair.snapshot != nullptr && pair.source_format == source_format;
     sync_ui_backdrop_targets(
-        pair, backdrop, pair.snapshot != nullptr, pair.first != nullptr,
+        pair, backdrop, has_snapshot, pair.first != nullptr,
         [&](std::uint32_t width, std::uint32_t height) {
             if (pair.snapshot)
                 SDL_ReleaseGPUTexture(device, pair.snapshot);
             pair.snapshot = create_frame_texture(
-                device, target_format, SDL_GPU_SAMPLECOUNT_1, width, height,
+                device, source_format, SDL_GPU_SAMPLECOUNT_1, width, height,
                 SDL_GPU_TEXTUREUSAGE_SAMPLER | SDL_GPU_TEXTUREUSAGE_COLOR_TARGET);
+            pair.source_format = source_format;
         },
         [&](std::uint32_t width, std::uint32_t height) {
             if (pair.first)
@@ -110,7 +113,8 @@ inline void render_ui_backdrop_sdl_gpu(SDL_GPUDevice* device, SDL_GPUCommandBuff
         });
     SdlCopyPass copy{SDL_BeginGPUCopyPass(command)};
     const SDL_GPUTextureLocation source{
-        target, 0, 0, static_cast<Uint32>(backdrop.left), static_cast<Uint32>(backdrop.top), 0};
+        source_texture, 0, 0, static_cast<Uint32>(backdrop.left - source_offset_x),
+        static_cast<Uint32>(backdrop.top - source_offset_y), 0};
     const SDL_GPUTextureLocation destination{pair.snapshot, 0, 0, 0, 0, 0};
     SDL_CopyGPUTextureToTexture(copy, &source, &destination, backdrop.width, backdrop.height, 1,
                                 false);
@@ -122,30 +126,57 @@ inline void render_ui_backdrop_sdl_gpu(SDL_GPUDevice* device, SDL_GPUCommandBuff
     SdlGpuWriteDevice{}.write_vertex_uniform(command, 0, projection.data(), sizeof(projection));
     SdlGpuWriteDevice{}.write_vertex_uniform(command, 1, translation.data(), sizeof(translation));
     const SDL_GPUBufferBinding vertex_binding{vertices, 0}, index_binding{indices, 0};
-    const auto draw = [&](SDL_GPUTexture* output, SDL_GPUTexture* input, std::uint32_t first,
-                          std::uint32_t count, bool composite) {
+    const std::array<SDL_GPUTexture*, 4> textures{nullptr, pair.snapshot, pair.first, pair.second};
+    for (const auto& step : ui_backdrop_draw_plan(backdrop)) {
+        if (step.output == UiBackdropSurface::target)
+            continue;
         SDL_GPUColorTargetInfo attachment{};
-        attachment.texture = output;
-        attachment.load_op = composite ? SDL_GPU_LOADOP_LOAD : SDL_GPU_LOADOP_CLEAR;
+        attachment.texture = textures[static_cast<std::size_t>(step.output)];
+        attachment.load_op = SDL_GPU_LOADOP_CLEAR;
         attachment.store_op = SDL_GPU_STOREOP_STORE;
         attachment.clear_color = {0, 0, 0, 0};
         SdlRenderPass pass{SDL_BeginGPURenderPass(command, &attachment, 1, nullptr)};
         if (!pass)
             throw std::runtime_error(SDL_GetError());
-        SDL_BindGPUGraphicsPipeline(pass, composite ? composite_pipeline : resources.pipeline);
+        SDL_BindGPUGraphicsPipeline(pass, resources.pipeline);
         SDL_BindGPUVertexBuffers(pass, 0, &vertex_binding, 1);
         SDL_BindGPUIndexBuffer(pass, &index_binding, SDL_GPU_INDEXELEMENTSIZE_32BIT);
-        const SDL_GPUTextureSamplerBinding texture_binding{input, sampler};
+        const SDL_GPUTextureSamplerBinding texture_binding{
+            textures[static_cast<std::size_t>(step.input)], sampler};
         SDL_BindGPUFragmentSamplers(pass, 0, &texture_binding, 1);
-        SDL_DrawGPUIndexedPrimitives(pass, count, 1, first, 0, 0);
+        SDL_DrawGPUIndexedPrimitives(pass, step.count, 1, step.first, 0, 0);
         pass.end();
-    };
-    const std::array<SDL_GPUTexture*, 4> textures{target, pair.snapshot, pair.first, pair.second};
-    for (const auto& pass : ui_backdrop_draw_plan(backdrop)) {
-        draw(textures[static_cast<std::size_t>(pass.output)],
-             textures[static_cast<std::size_t>(pass.input)], pass.first, pass.count,
-             pass.output == UiBackdropSurface::target);
     }
+    return pair.first;
+}
+
+inline void render_ui_backdrop_sdl_gpu(SDL_GPUDevice* device, SDL_GPUCommandBuffer* command,
+                                       SDL_GPUTexture* target, SDL_GPUTextureFormat target_format,
+                                       SDL_GPUBuffer* vertices, SDL_GPUBuffer* indices,
+                                       SDL_GPUSampler* sampler,
+                                       SDL_GPUGraphicsPipeline* composite_pipeline,
+                                       UiBackdropSdlResources& resources,
+                                       const UiRenderFrame& frame, std::size_t backdrop_index) {
+    SDL_GPUTexture* const blurred =
+        prepare_ui_backdrop_sdl_gpu(device, command, target, 0, 0, target_format, vertices, indices,
+                                    sampler, resources, frame, backdrop_index);
+    const auto& backdrop = frame.backdrops[backdrop_index];
+    const SDL_GPUBufferBinding vertex_binding{vertices, 0}, index_binding{indices, 0};
+    SDL_GPUColorTargetInfo attachment{};
+    attachment.texture = target;
+    attachment.load_op = SDL_GPU_LOADOP_LOAD;
+    attachment.store_op = SDL_GPU_STOREOP_STORE;
+    SdlRenderPass pass{SDL_BeginGPURenderPass(command, &attachment, 1, nullptr)};
+    if (!pass)
+        throw std::runtime_error(SDL_GetError());
+    SDL_BindGPUGraphicsPipeline(pass, composite_pipeline);
+    SDL_BindGPUVertexBuffers(pass, 0, &vertex_binding, 1);
+    SDL_BindGPUIndexBuffer(pass, &index_binding, SDL_GPU_INDEXELEMENTSIZE_32BIT);
+    const SDL_GPUTextureSamplerBinding texture_binding{blurred, sampler};
+    SDL_BindGPUFragmentSamplers(pass, 0, &texture_binding, 1);
+    SDL_DrawGPUIndexedPrimitives(pass, backdrop.composite_index_count, 1,
+                                 backdrop.composite_index(), 0, 0);
+    pass.end();
 }
 
 } // namespace bbl::pal

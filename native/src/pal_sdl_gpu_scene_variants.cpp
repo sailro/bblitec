@@ -499,38 +499,65 @@ pinned_resource_for(GpuState& state, const GpuMesh& mesh, const std::string& nam
                     [[maybe_unused]] const MaterialRecord* material,
                     [[maybe_unused]] const ShaderPassMatrices* pass) {
 #if BBLITE_HAS_MATERIAL_PLUGIN_TEXTURES
-    if (material && mesh.shared_plugin_textures) {
-        for (std::size_t index = 0; index < material->plugin_textures.size(); ++index) {
-            const auto& binding = material->plugin_textures[index];
-            if (binding.texture_name == name || binding.sampler_name == name) {
-                if (const auto& source = binding.data.render_source) {
-                    if (source->engine_lifetime.expired())
-                        throw std::runtime_error("Render texture engine has expired.");
-                    const auto& reference = source->reference;
-                    if (reference.source == RenderTextureSource::task_output) {
-                        const SDL_GPUTextureSamplerBinding sampled =
-                            SdlTaskOutputOwners::of(*source->engine, reference.task)
-                                .plugin(state, *source->engine, *material, pass)
-                                .binding;
-                        return {sampled.texture, sampled.sampler};
-                    }
-                    auto& target = handle_at(state.render_targets, reference.target);
-                    if (target.color || target.depth) {
-                        const auto texture =
-                            reference.depth_only ? target.depth : target.sampled_color;
-                        if (!texture)
-                            throw std::runtime_error("Render texture has no sampled allocation.");
-                        mesh.shared_plugin_textures->bind_external_texture(
-                            index, retain_render_target(state.device, target),
-                            {texture,
-                             reference.depth_only ? state.depth_sampler : state.ground_sampler});
+    if (material && mesh.shared_plugin_textures && !material->plugin_textures.empty()) {
+        const auto& stage_textures =
+            (fragment ? state.pinned_fragment_slots : state.pinned_vertex_slots)[variant].textures;
+        const std::uint64_t slot_key =
+            (static_cast<std::uint64_t>(variant) << 1u) | (fragment ? 1ull : 0ull);
+        auto& cache = mesh.shared_plugin_textures->plugin_slot_cache;
+        const std::vector<std::int16_t>* slot_map = nullptr;
+        for (const auto& entry : cache) {
+            if (entry.key == slot_key) {
+                slot_map = &entry.slots;
+                break;
+            }
+        }
+        if (!slot_map) {
+            std::vector<std::int16_t> built(stage_textures.size(), -1);
+            for (std::size_t s = 0; s < stage_textures.size(); ++s) {
+                const std::string& slot_name = stage_textures[s];
+                for (std::size_t index = 0; index < material->plugin_textures.size(); ++index) {
+                    const auto& binding = material->plugin_textures[index];
+                    if (binding.texture_name == slot_name || binding.sampler_name == slot_name) {
+                        built[s] = static_cast<std::int16_t>(index);
+                        break;
                     }
                 }
-                const auto& sampled = mesh.shared_plugin_textures->bindings.at(index);
-                if (!sampled.texture)
-                    throw std::runtime_error("Plugin texture has no live sampled allocation.");
-                return {sampled.texture, sampled.sampler};
             }
+            cache.push_back({slot_key, std::move(built)});
+            slot_map = &cache.back().slots;
+        }
+        const std::int16_t matched =
+            stage_slot < slot_map->size() ? (*slot_map)[stage_slot] : static_cast<std::int16_t>(-1);
+        if (matched >= 0) {
+            const std::size_t index = static_cast<std::size_t>(matched);
+            const auto& binding = material->plugin_textures[index];
+            if (const auto& source = binding.data.render_source) {
+                if (source->engine_lifetime.expired())
+                    throw std::runtime_error("Render texture engine has expired.");
+                const auto& reference = source->reference;
+                if (reference.source == RenderTextureSource::task_output) {
+                    const SDL_GPUTextureSamplerBinding sampled =
+                        SdlTaskOutputOwners::of(*source->engine, reference.task)
+                            .plugin(state, *source->engine, *material, pass)
+                            .binding;
+                    return {sampled.texture, sampled.sampler};
+                }
+                auto& target = handle_at(state.render_targets, reference.target);
+                if (target.color || target.depth) {
+                    const auto texture = reference.depth_only ? target.depth : target.sampled_color;
+                    if (!texture)
+                        throw std::runtime_error("Render texture has no sampled allocation.");
+                    mesh.shared_plugin_textures->bind_external_texture(
+                        index, retain_render_target(state.device, target),
+                        {texture,
+                         reference.depth_only ? state.depth_sampler : state.ground_sampler});
+                }
+            }
+            const auto& sampled = mesh.shared_plugin_textures->bindings.at(index);
+            if (!sampled.texture)
+                throw std::runtime_error("Plugin texture has no live sampled allocation.");
+            return {sampled.texture, sampled.sampler};
         }
     }
 #endif

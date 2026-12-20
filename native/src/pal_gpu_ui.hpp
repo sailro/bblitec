@@ -18,6 +18,7 @@
 #include <cstdio>
 #include <limits>
 #include <optional>
+#include <vector>
 
 namespace bbl::pal {
 
@@ -192,6 +193,325 @@ private:
     bool destination_drawn_ = false;
 };
 
+struct UiExternalCanvasExtent {
+    std::uint32_t width = 0;
+    std::uint32_t height = 0;
+    bool opaque = false;
+};
+
+struct UiCanvasBackdropSource {
+    std::size_t backdrop_index = 0;
+    std::uint64_t canvas_texture_id = 0;
+    std::int32_t offset_x = 0;
+    std::int32_t offset_y = 0;
+};
+
+struct UiOverlayPlan {
+    std::size_t prefix_end = 0;
+    std::vector<UiCanvasBackdropSource> backdrops;
+};
+
+namespace detail {
+
+struct UiPixelBox {
+    int left = 0;
+    int top = 0;
+    int right = 0;
+    int bottom = 0;
+
+    [[nodiscard]] bool empty() const noexcept { return right <= left || bottom <= top; }
+    [[nodiscard]] bool overlaps(const UiPixelBox& other) const noexcept {
+        return !empty() && !other.empty() && left < other.right && other.left < right &&
+               top < other.bottom && other.top < bottom;
+    }
+    [[nodiscard]] bool contains(const UiPixelBox& other) const noexcept {
+        return !empty() && !other.empty() && left <= other.left && top <= other.top &&
+               right >= other.right && bottom >= other.bottom;
+    }
+};
+
+struct UiVertexMinMax {
+    float min_x = 0.0f;
+    float min_y = 0.0f;
+    float max_x = 0.0f;
+    float max_y = 0.0f;
+};
+
+inline std::optional<UiVertexMinMax>
+ui_indexed_vertex_minmax(const UiRenderFrame& frame, std::uint32_t first_index,
+                         std::uint32_t index_count, bool require_opaque_white = false) noexcept {
+    if (index_count == 0 || first_index > frame.indices.size() ||
+        index_count > frame.indices.size() - first_index)
+        return std::nullopt;
+    float min_x = std::numeric_limits<float>::infinity();
+    float min_y = std::numeric_limits<float>::infinity();
+    float max_x = -std::numeric_limits<float>::infinity();
+    float max_y = -std::numeric_limits<float>::infinity();
+    for (std::uint32_t i = 0; i < index_count; ++i) {
+        const std::uint32_t vi = frame.indices[first_index + i];
+        if (vi >= frame.vertices.size())
+            return std::nullopt;
+        const UiRenderVertex& v = frame.vertices[vi];
+        if (!std::isfinite(v.x) || !std::isfinite(v.y))
+            return std::nullopt;
+        if (require_opaque_white &&
+            (v.red != 255 || v.green != 255 || v.blue != 255 || v.alpha != 255 ||
+             !std::isfinite(v.u) || !std::isfinite(v.v)))
+            return std::nullopt;
+        min_x = std::min(min_x, v.x);
+        min_y = std::min(min_y, v.y);
+        max_x = std::max(max_x, v.x);
+        max_y = std::max(max_y, v.y);
+    }
+    return UiVertexMinMax{min_x, min_y, max_x, max_y};
+}
+
+inline std::optional<UiPixelBox>
+ui_indexed_vertex_box(const UiRenderFrame& frame, std::uint32_t first_index,
+                      std::uint32_t index_count) noexcept {
+    const auto bounds = ui_indexed_vertex_minmax(frame, first_index, index_count);
+    if (!bounds)
+        return std::nullopt;
+    const auto clamped = [](double value, std::uint32_t limit) noexcept {
+        return static_cast<int>(std::clamp(value, 0.0, static_cast<double>(limit)));
+    };
+    return UiPixelBox{clamped(std::floor(bounds->min_x), frame.width),
+                      clamped(std::floor(bounds->min_y), frame.height),
+                      clamped(std::ceil(bounds->max_x), frame.width),
+                      clamped(std::ceil(bounds->max_y), frame.height)};
+}
+
+inline std::optional<UiPixelBox> ui_draw_clipped_box(const UiRenderFrame& frame,
+                                                     const UiRenderDraw& draw) noexcept {
+    const std::optional<UiScissorRect> scissor = clamped_ui_scissor(draw, frame.width, frame.height);
+    if (!scissor)
+        return UiPixelBox{};
+    const auto bounds = ui_indexed_vertex_box(frame, draw.first_index, draw.index_count);
+    if (!bounds)
+        return std::nullopt;
+    return UiPixelBox{std::max(bounds->left, scissor->left),
+                      std::max(bounds->top, scissor->top),
+                      std::min(bounds->right, scissor->left + scissor->width),
+                      std::min(bounds->bottom, scissor->top + scissor->height)};
+}
+
+struct UiDirectCanvasQuad {
+    UiPixelBox clipped{};
+    std::int32_t offset_x = 0;
+    std::int32_t offset_y = 0;
+    UiExternalCanvasExtent extent{};
+    bool valid_1to1 = false;
+};
+
+inline UiDirectCanvasQuad
+classify_direct_canvas_draw(const UiRenderFrame& frame, const UiRenderDraw& draw,
+                            std::optional<UiExternalCanvasExtent> extent) noexcept {
+    UiDirectCanvasQuad out{};
+    const auto clipped = ui_draw_clipped_box(frame, draw);
+    if (!clipped)
+        return out;
+    out.clipped = *clipped;
+    if (!extent || extent->width == 0 || extent->height == 0 || draw.index_count != 6)
+        return out;
+    const auto bounds = ui_indexed_vertex_minmax(frame, draw.first_index, draw.index_count, true);
+    if (!bounds)
+        return out;
+    const float rx0 = std::round(bounds->min_x);
+    const float ry0 = std::round(bounds->min_y);
+    const float rx1 = std::round(bounds->max_x);
+    const float ry1 = std::round(bounds->max_y);
+    if (std::abs(bounds->min_x - rx0) > 1e-3f || std::abs(bounds->min_y - ry0) > 1e-3f ||
+        std::abs(bounds->max_x - rx1) > 1e-3f || std::abs(bounds->max_y - ry1) > 1e-3f)
+        return out;
+    const auto min_i32 = static_cast<double>(std::numeric_limits<std::int32_t>::min());
+    const auto max_i32 = static_cast<double>(std::numeric_limits<std::int32_t>::max());
+    if (static_cast<double>(rx0) < min_i32 || static_cast<double>(rx0) > max_i32 ||
+        static_cast<double>(ry0) < min_i32 || static_cast<double>(ry0) > max_i32)
+        return out;
+    const auto width = static_cast<double>(rx1) - static_cast<double>(rx0);
+    const auto height = static_cast<double>(ry1) - static_cast<double>(ry0);
+    if (width != static_cast<double>(extent->width) ||
+        height != static_cast<double>(extent->height))
+        return out;
+    const float inv_w = 1.0f / static_cast<float>(extent->width);
+    const float inv_h = 1.0f / static_cast<float>(extent->height);
+    for (std::uint32_t i = 0; i < draw.index_count; ++i) {
+        const UiRenderVertex& v = frame.vertices[frame.indices[draw.first_index + i]];
+        const float expected_u = (v.x - rx0) * inv_w;
+        const float expected_v = (v.y - ry0) * inv_h;
+        if (std::abs(v.u - expected_u) > 1e-4f || std::abs(v.v - expected_v) > 1e-4f)
+            return out;
+    }
+    out.offset_x = static_cast<std::int32_t>(rx0);
+    out.offset_y = static_cast<std::int32_t>(ry0);
+    out.extent = *extent;
+    out.valid_1to1 = true;
+    return out;
+}
+
+inline bool is_axis_aligned_rect_draw(const UiRenderFrame& frame, const UiRenderDraw& draw) noexcept {
+    if (draw.index_count != 6)
+        return false;
+    const auto bounds = ui_indexed_vertex_minmax(frame, draw.first_index, draw.index_count);
+    if (!bounds)
+        return false;
+    const float rx0 = std::round(bounds->min_x), ry0 = std::round(bounds->min_y);
+    const float rx1 = std::round(bounds->max_x), ry1 = std::round(bounds->max_y);
+    if (std::abs(bounds->min_x - rx0) > 1e-3f || std::abs(bounds->min_y - ry0) > 1e-3f ||
+        std::abs(bounds->max_x - rx1) > 1e-3f || std::abs(bounds->max_y - ry1) > 1e-3f)
+        return false;
+    for (std::uint32_t i = 0; i < draw.index_count; ++i) {
+        const UiRenderVertex& v = frame.vertices[frame.indices[draw.first_index + i]];
+        const bool on_x = std::abs(v.x - rx0) <= 1e-3f || std::abs(v.x - rx1) <= 1e-3f;
+        const bool on_y = std::abs(v.y - ry0) <= 1e-3f || std::abs(v.y - ry1) <= 1e-3f;
+        if (!on_x || !on_y)
+            return false;
+    }
+    return true;
+}
+
+} // namespace detail
+
+/**
+ * Plan a retained premultiplied overlay texture above leading external canvas
+ * draws on layer 0 (and any preceding axis-aligned layer-0 background quads).
+ * When `external_extent` supplies 1:1 external canvas extents, mutually
+ * disjoint backdrops whose layer-0 region beneath them contains only an
+ * unobstructed 1:1 external canvas draw can sample that canvas directly
+ * without an intermediate full-frame composition surface or swapchain blit.
+ */
+template <typename IsExternal, typename ExternalExtent>
+std::optional<UiOverlayPlan> ui_overlay_plan(const UiRenderFrame& frame, IsExternal&& is_external,
+                                             ExternalExtent&& external_extent) {
+    if (frame.composite_first_index >= frame.indices.size())
+        return std::nullopt;
+    if (std::any_of(frame.composites.begin(), frame.composites.end(), [](const auto& composite) {
+            return composite.reads_layer(0) ||
+                   (composite.destination == 0 && composite.blend != UiBlendMode::Normal);
+        }))
+        return std::nullopt;
+    std::size_t first_ext = frame.draws.size();
+    std::size_t last_ext = 0;
+    for (std::size_t i = 0; i < frame.draws.size(); ++i) {
+        if (is_external(frame.draws[i])) {
+            if (first_ext == frame.draws.size())
+                first_ext = i;
+            last_ext = i;
+        }
+    }
+    if (first_ext == frame.draws.size())
+        return std::nullopt;
+    const std::size_t prefix_end = last_ext + 1;
+    if (prefix_end >= frame.draws.size())
+        return std::nullopt;
+    for (std::size_t i = 0; i < prefix_end; ++i) {
+        const UiRenderDraw& draw = frame.draws[i];
+        if (draw.layer != 0)
+            return std::nullopt;
+        if (!is_external(draw)) {
+            if (draw.texture_id != 0 || !detail::is_axis_aligned_rect_draw(frame, draw))
+                return std::nullopt;
+        }
+    }
+    if (std::any_of(frame.operations.begin(), frame.operations.end(),
+                    [&](const UiRenderOperation& op) {
+                        return op.before_draw < prefix_end &&
+                               op.kind != UiRenderOperation::Kind::ResetLayer;
+                    }))
+        return std::nullopt;
+    if (frame.backdrops.empty())
+        return UiOverlayPlan{prefix_end, {}};
+
+    std::vector<detail::UiDirectCanvasQuad> prefix_quads;
+    prefix_quads.reserve(prefix_end);
+    for (std::size_t i = 0; i < prefix_end; ++i) {
+        const UiRenderDraw& draw = frame.draws[i];
+        if (is_external(draw)) {
+            prefix_quads.push_back(
+                detail::classify_direct_canvas_draw(frame, draw, external_extent(draw.texture_id)));
+        } else {
+            const auto box = detail::ui_draw_clipped_box(frame, draw);
+            if (!box)
+                return std::nullopt;
+            detail::UiDirectCanvasQuad non_ext{};
+            non_ext.clipped = *box;
+            prefix_quads.push_back(non_ext);
+        }
+    }
+
+    UiOverlayPlan plan{prefix_end, {}};
+    plan.backdrops.reserve(frame.backdrops.size());
+    std::vector<detail::UiPixelBox> prior_backdrop_boxes;
+    prior_backdrop_boxes.reserve(frame.backdrops.size());
+    for (std::size_t op_i = 0; op_i < frame.operations.size(); ++op_i) {
+        const UiRenderOperation& op = frame.operations[op_i];
+        if (op.kind != UiRenderOperation::Kind::Backdrop)
+            continue;
+        if (op.index >= frame.backdrops.size())
+            return std::nullopt;
+        const UiBackdrop& backdrop = frame.backdrops[op.index];
+        if (backdrop.width == 0 || backdrop.height == 0 || backdrop.left < 0 || backdrop.top < 0)
+            return std::nullopt;
+        const detail::UiPixelBox box{backdrop.left, backdrop.top,
+                                     backdrop.left + static_cast<int>(backdrop.width),
+                                     backdrop.top + static_cast<int>(backdrop.height)};
+        // Find the topmost leading external canvas draw that intersects `box`;
+        // it must be a 1:1 opaque untinted canvas completely covering `box`.
+        std::optional<std::size_t> canvas_draw_index;
+        for (std::size_t c = prefix_end; c-- > 0;) {
+            if (!prefix_quads[c].clipped.overlaps(box))
+                continue;
+            canvas_draw_index = c;
+            break;
+        }
+        if (!canvas_draw_index)
+            return std::nullopt;
+        const detail::UiDirectCanvasQuad& quad = prefix_quads[*canvas_draw_index];
+        if (!quad.valid_1to1 || !quad.extent.opaque || !quad.clipped.contains(box))
+            return std::nullopt;
+        const std::int64_t rel_x = static_cast<std::int64_t>(backdrop.left) - quad.offset_x;
+        const std::int64_t rel_y = static_cast<std::int64_t>(backdrop.top) - quad.offset_y;
+        if (rel_x < 0 || rel_y < 0 ||
+            rel_x + static_cast<std::int64_t>(backdrop.width) > quad.extent.width ||
+            rel_y + static_cast<std::int64_t>(backdrop.height) > quad.extent.height)
+            return std::nullopt;
+        for (const detail::UiPixelBox& prev : prior_backdrop_boxes) {
+            if (prev.overlaps(box))
+                return std::nullopt;
+        }
+        // Any non-external layer-0 draw preceding this backdrop must not overlap `box`.
+        const std::size_t draw_limit =
+            std::min<std::size_t>(op.before_draw, frame.draws.size());
+        for (std::size_t d = prefix_end; d < draw_limit; ++d) {
+            const UiRenderDraw& draw = frame.draws[d];
+            if (draw.layer != 0)
+                continue;
+            const auto draw_box = detail::ui_draw_clipped_box(frame, draw);
+            if (!draw_box || draw_box->overlaps(box))
+                return std::nullopt;
+        }
+        // Any layer-0 composite preceding this backdrop must not overlap `box`.
+        for (std::size_t prev_op = 0; prev_op < op_i; ++prev_op) {
+            const UiRenderOperation& prior = frame.operations[prev_op];
+            if (prior.kind != UiRenderOperation::Kind::Composite)
+                continue;
+            if (prior.index >= frame.composites.size())
+                return std::nullopt;
+            const UiLayerComposite& comp = frame.composites[prior.index];
+            if (comp.destination != 0)
+                continue;
+            const auto comp_box =
+                detail::ui_indexed_vertex_box(frame, comp.first_index, comp.index_count);
+            if (!comp_box || comp_box->overlaps(box))
+                return std::nullopt;
+        }
+        prior_backdrop_boxes.push_back(box);
+        plan.backdrops.push_back(UiCanvasBackdropSource{
+            op.index, frame.draws[*canvas_draw_index].texture_id, quad.offset_x, quad.offset_y});
+    }
+    return plan;
+}
+
 /**
  * Leading prefix of external canvas draws on layer 0 when the remaining UI
  * draws can be retained in a premultiplied overlay texture: nothing reads layer
@@ -201,32 +521,15 @@ private:
 template <typename Textures>
 std::optional<std::size_t> ui_overlay_prefix_end(const UiRenderFrame& frame,
                                                  const Textures& owned_textures) {
-    if (ui_frame_reads_target(frame) || frame.composite_first_index >= frame.indices.size())
+    if (ui_frame_reads_target(frame))
         return std::nullopt;
-    if (std::any_of(frame.composites.begin(), frame.composites.end(), [](const auto& composite) {
-            return composite.destination == 0 && composite.blend != UiBlendMode::Normal;
-        }))
-        return std::nullopt;
-    const auto is_external = [&](const UiRenderDraw& draw) {
-        return draw.texture_id && !owned_textures.contains(draw.texture_id);
-    };
-    std::size_t prefix_end = 0;
-    while (prefix_end < frame.draws.size() && frame.draws[prefix_end].layer == 0 &&
-           is_external(frame.draws[prefix_end])) {
-        ++prefix_end;
-    }
-    if (prefix_end == 0 || prefix_end >= frame.draws.size())
-        return std::nullopt;
-    if (std::any_of(frame.draws.begin() + static_cast<std::ptrdiff_t>(prefix_end),
-                    frame.draws.end(), is_external))
-        return std::nullopt;
-    if (std::any_of(frame.operations.begin(), frame.operations.end(),
-                    [&](const UiRenderOperation& op) {
-                        return op.before_draw < prefix_end &&
-                               op.kind != UiRenderOperation::Kind::ResetLayer;
-                    }))
-        return std::nullopt;
-    return prefix_end;
+    const auto plan = ui_overlay_plan(
+        frame,
+        [&](const UiRenderDraw& draw) {
+            return draw.texture_id && !owned_textures.contains(draw.texture_id);
+        },
+        [](std::uint64_t) -> std::optional<UiExternalCanvasExtent> { return std::nullopt; });
+    return plan ? std::optional<std::size_t>{plan->prefix_end} : std::nullopt;
 }
 
 /** Orthographic projection mapping pixel coordinates [0, width] x [0, height] to clip space. */
