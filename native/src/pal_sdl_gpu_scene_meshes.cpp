@@ -470,7 +470,7 @@ void upload_shader_material_textures(GpuState& state, const Engine& engine,
             upload_material_slot_texture(state, textures, texture.data);
         }
     } else {
-        ensure_shader_variant(state, material.shader_variant);
+        ensure_shader_variant_slots(state, material.shader_variant);
         const upstream::ShaderVariantInfo& shader_info =
             upstream::shader_variant_info(material.shader_variant);
         textures.reserve(shader_info.samplers.size());

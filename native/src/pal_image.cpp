@@ -10,8 +10,10 @@
 #include <bblite/js_search_params.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cmath>
+#include <cstring>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -25,15 +27,24 @@ namespace bbl::pal {
 // decodes right rather than the PAL rebuilding its palette afterwards.
 DecodedImage decode_image(std::span<const std::uint8_t> bytes) {
 #if BBLITE_HAS_IMAGE_DECODER
-    SDL_IOStream* stream = SDL_IOFromConstMem(bytes.data(), bytes.size());
+    using Stream = std::unique_ptr<SDL_IOStream, decltype(&SDL_CloseIO)>;
+    const Stream stream{SDL_IOFromConstMem(bytes.data(), bytes.size()), SDL_CloseIO};
     if (!stream)
         throw std::runtime_error(std::string("Unable to open image: ") + SDL_GetError());
     using Surface = std::unique_ptr<SDL_Surface, decltype(&SDL_DestroySurface)>;
     Surface source{nullptr, SDL_DestroySurface};
-    {
-        // SDL_image's codec initializers mutate process-wide library state.
+    const bool is_webp = bytes.size() >= 12 && std::memcmp(bytes.data(), "RIFF", 4) == 0 &&
+                         std::memcmp(bytes.data() + 8, "WEBP", 4) == 0;
+    static std::atomic<bool> webp_initialized{false};
+    if (is_webp && webp_initialized.load(std::memory_order_acquire)) {
+        // Static libwebp decoding is reentrant once SDL_image's one-time WebP init completes.
+        source.reset(IMG_LoadWEBP_IO(stream.get()));
+    } else {
+        // SDL_image's codec initializers (and Windows WIC factory) mutate process-wide state.
         std::lock_guard lock(image_decoder_mutex());
-        source.reset(IMG_Load_IO(stream, true));
+        source.reset(IMG_Load_IO(stream.get(), false));
+        if (is_webp && source)
+            webp_initialized.store(true, std::memory_order_release);
     }
     if (!source)
         throw std::runtime_error(std::string("Unable to decode image: ") + SDL_GetError());

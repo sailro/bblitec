@@ -1370,10 +1370,16 @@ public:
             rebuild_task_draw_lists();
         };
         {
-            const auto prepare_image = [&state](const TextureData& data, bool srgb,
-                                                std::array<std::uint8_t, 4> fallback) {
-                std::uint32_t mips = 1;
-                return DawnTexture{upload_material_texture(state, data, srgb, fallback, mips)};
+            const auto prepare_images = [&state](std::span<const PreparedSceneTextureSource> batch) {
+                std::vector<DawnTexture> results;
+                results.reserve(batch.size());
+                for (const PreparedSceneTextureSource& source : batch) {
+                    std::uint32_t mips = 1;
+                    results.emplace_back(upload_material_texture(
+                        state, source.data, source.srgb, source.fallback, mips,
+                        source.decoded ? &*source.decoded : nullptr));
+                }
+                return results;
             };
             render_plan = upstream::build_render_plan(scene, engine);
             // Validate every item's kind and variant before uploading anything.
@@ -1382,7 +1388,7 @@ public:
             auto uploads = upload_scene_meshes(
                 engine, active_registered_scenes, render_plan, state.meshes, overlay_plans,
                 state.overlay_meshes, overlay_topology_versions, state.shared_material_images,
-                prepare_image,
+                prepare_images,
                 [&](const upstream::RenderItem& item) {
                     return upload_dawn_scene_mesh(state, engine, item);
                 },

@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <optional>
 #include <ostream>
 #include <stdexcept>
 #include <string>
@@ -60,6 +61,14 @@ inline std::uint16_t float_to_half_toward_zero(float value) {
  */
 DecodedImage decode_uploadable_image(const TextureData& texture_data,
                                      const std::array<std::uint8_t, 4>& fallback);
+
+/** One deduplicated scene material image queued for parallel CPU decode and batched GPU upload. */
+struct PreparedSceneTextureSource {
+    TextureData data;
+    bool srgb{};
+    std::array<std::uint8_t, 4> fallback{};
+    std::optional<DecodedImage> decoded;
+};
 
 /**
  * The block-compressed formats this port uploads, as the pin's own WebGPU

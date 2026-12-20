@@ -715,15 +715,20 @@ pinned_variant_pipeline(GpuState& state, std::size_t variant, upstream::RenderPi
     const auto key = std::make_tuple(
         variant_key, target ? target->samples : task_samples.value_or(state.sample_count),
         color_format, depth_format);
-    const auto existing = state.pinned_pipelines.find(key);
-    if (existing != state.pinned_pipelines.end())
-        return existing->second.get();
-    ensure_pinned_slots(state, variant);
+    PinnedStageSlots vertex_slots;
+    PinnedStageSlots fragment_slots;
+    {
+        std::lock_guard lock(*state.pipeline_cache_mutex);
+        const auto existing = state.pinned_pipelines.find(key);
+        if (existing != state.pinned_pipelines.end())
+            return existing->second.get();
+        ensure_pinned_slots(state, variant);
+        vertex_slots = state.pinned_vertex_slots[variant];
+        fragment_slots = state.pinned_fragment_slots[variant];
+    }
     const upstream::PbrVariantEntry& entry = upstream::pbr_variants[variant];
     const std::string vertex_name = pinned_stage_name(entry.vertex_shader);
     const std::string fragment_name = pinned_stage_name(entry.fragment_shader);
-    const PinnedStageSlots& vertex_slots = state.pinned_vertex_slots[variant];
-    const PinnedStageSlots& fragment_slots = state.pinned_fragment_slots[variant];
     auto vertex_shader =
         load_shader(state.device, vertex_name, SDL_GPU_SHADERSTAGE_VERTEX, vertex_slots);
     auto fragment_shader =
@@ -800,6 +805,7 @@ pinned_variant_pipeline(GpuState& state, std::size_t variant, upstream::RenderPi
                               {state.device}};
     if (!pipeline)
         gpu_error("SDL_CreateGPUGraphicsPipeline pinned variant");
+    std::lock_guard lock(*state.pipeline_cache_mutex);
     return state.pinned_pipelines.emplace(key, std::move(pipeline)).first->second.get();
 }
 #endif
@@ -1513,17 +1519,22 @@ node_variant_pipeline(GpuState& state, std::size_t variant, upstream::RenderPipe
     const auto key = std::make_tuple(
         variant_key, target ? target->samples : task_samples.value_or(state.sample_count),
         color_format, depth_format);
-    const auto existing = state.node_variant_pipelines.find(key);
-    if (existing != state.node_variant_pipelines.end()) {
-        return existing->second.get();
+    PinnedStageSlots vertex_slots;
+    PinnedStageSlots fragment_slots;
+    {
+        std::lock_guard lock(*state.pipeline_cache_mutex);
+        const auto existing = state.node_variant_pipelines.find(key);
+        if (existing != state.node_variant_pipelines.end()) {
+            return existing->second.get();
+        }
+        ensure_node_slots(state, slot);
+        vertex_slots = state.node_vertex_slots[slot];
+        fragment_slots = state.node_fragment_slots[slot];
     }
-    ensure_node_slots(state, slot);
     // The compiled view this slot draws: the graph's own row for a colour
     // or caster slot, the geometry emit's row for a geometry one.
     const upstream::NodeVariantEntry& view = pal::node_slot_view(slot);
     const upstream::NodeVariantStems stems = pal::node_variant_stems(slot);
-    const PinnedStageSlots& vertex_slots = state.node_vertex_slots[slot];
-    const PinnedStageSlots& fragment_slots = state.node_fragment_slots[slot];
     auto vertex_shader = load_shader(state.device, std::string(stems.vertex),
                                      SDL_GPU_SHADERSTAGE_VERTEX, vertex_slots);
     auto fragment_shader = load_shader(state.device, std::string(stems.fragment),
@@ -1602,10 +1613,12 @@ node_variant_pipeline(GpuState& state, std::size_t variant, upstream::RenderPipe
     if (!pipeline) {
         gpu_error("SDL_CreateGPUGraphicsPipeline node variant");
     }
+    std::lock_guard lock(*state.pipeline_cache_mutex);
+    const auto [it, inserted] = state.node_variant_pipelines.emplace(key, std::move(pipeline));
 #if BBLITE_NODE_GEOMETRY_VARIANTS > 0
-    if (state.node_capture.capture.enabled()) {
+    if (inserted && state.node_capture.capture.enabled()) {
         NodeGpuPipelineCapture receipt;
-        receipt.id = state.node_capture.allocate(pipeline.get(), "node-pipeline");
+        receipt.id = state.node_capture.allocate(it->second.get(), "node-pipeline");
         receipt.variant = static_cast<std::uint32_t>(variant);
         receipt.geometry_variant = geometry_view ? static_cast<int>(geometry_variant) : -1;
         receipt.color_target_count = info.target_info.num_color_targets;
@@ -1637,8 +1650,10 @@ node_variant_pipeline(GpuState& state, std::size_t variant, upstream::RenderPipe
         }
         state.node_capture.capture.pipeline(std::move(receipt));
     }
+#else
+    static_cast<void>(inserted);
 #endif
-    return state.node_variant_pipelines.emplace(key, std::move(pipeline)).first->second.get();
+    return it->second.get();
 }
 
 void draw_node_variant(GpuState& state, SDL_GPUCommandBuffer* command, SDL_GPURenderPass* pass,
@@ -2063,16 +2078,21 @@ standard_variant_pipeline(GpuState& state, std::size_t variant, upstream::Render
     const auto key = std::make_tuple(
         variant_key, target ? target->samples : task_samples.value_or(state.sample_count),
         color_format, depth_format);
-    const auto existing = state.standard_variant_pipelines.find(key);
-    if (existing != state.standard_variant_pipelines.end()) {
-        return existing->second.get();
+    PinnedStageSlots vertex_slots;
+    PinnedStageSlots fragment_slots;
+    {
+        std::lock_guard lock(*state.pipeline_cache_mutex);
+        const auto existing = state.standard_variant_pipelines.find(key);
+        if (existing != state.standard_variant_pipelines.end()) {
+            return existing->second.get();
+        }
+        ensure_standard_slots(state, variant);
+        vertex_slots = state.standard_vertex_slots[variant];
+        fragment_slots = state.standard_fragment_slots[variant];
     }
-    ensure_standard_slots(state, variant);
     const upstream::StandardVariantEntry& entry = upstream::standard_variants[variant];
     const std::string vertex_name = standard_stage_name(entry.vertex_shader);
     const std::string fragment_name = standard_stage_name(entry.fragment_shader);
-    const PinnedStageSlots& vertex_slots = state.standard_vertex_slots[variant];
-    const PinnedStageSlots& fragment_slots = state.standard_fragment_slots[variant];
     auto vertex_shader =
         load_shader(state.device, vertex_name, SDL_GPU_SHADERSTAGE_VERTEX, vertex_slots);
     auto fragment_shader =
@@ -2146,6 +2166,7 @@ standard_variant_pipeline(GpuState& state, std::size_t variant, upstream::Render
     if (!pipeline) {
         gpu_error("SDL_CreateGPUGraphicsPipeline standard variant");
     }
+    std::lock_guard lock(*state.pipeline_cache_mutex);
     return state.standard_variant_pipelines.emplace(key, std::move(pipeline)).first->second.get();
 }
 

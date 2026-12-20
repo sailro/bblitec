@@ -440,26 +440,54 @@ const std::optional<CaptureSettle>& capture_settle() {
 /** Only native records cross this mailbox. Source callbacks are removed on
  * their owning thread before a snapshot becomes visible to the window. */
 struct WindowServices final : CanvasProvider {
-    explicit WindowServices(std::shared_ptr<OffscreenDevice> graphics,
+    explicit WindowServices(std::shared_ptr<OffscreenDevice> initial_graphics,
                             std::uint64_t capture_frame_count)
-        : graphics(std::move(graphics)), capture_frame_count(capture_frame_count) {}
+        : graphics(std::move(initial_graphics)), graphics_ready(graphics != nullptr),
+          capture_frame_count(capture_frame_count) {}
+    void set_graphics(std::shared_ptr<OffscreenDevice> device) {
+        {
+            std::lock_guard lock(graphics_mutex);
+            graphics = std::move(device);
+            graphics_ready = true;
+        }
+        graphics_wake.notify_all();
+    }
+    void set_graphics_error(std::exception_ptr error) {
+        {
+            std::lock_guard lock(graphics_mutex);
+            graphics_error = std::move(error);
+            graphics_ready = true;
+        }
+        graphics_wake.notify_all();
+    }
+    std::shared_ptr<OffscreenDevice> wait_graphics() const {
+        std::unique_lock lock(graphics_mutex);
+        graphics_wake.wait(lock, [&] { return graphics_ready || graphics_stopping; });
+        if (graphics_error)
+            std::rethrow_exception(graphics_error);
+        if (!graphics_ready)
+            throw WorkerTerminated{};
+        return graphics;
+    }
     std::shared_ptr<AnimationFrameSource> animation_frame_source() const override {
         return animation_frames;
     }
-    const void* graphics_identity() const override { return graphics.get(); }
+    const void* graphics_identity() const override { return wait_graphics().get(); }
     std::optional<GpuAdapterInfo> graphics_adapter_info() const override {
-        return graphics ? graphics->adapter_info() : std::nullopt;
+        const auto device = wait_graphics();
+        return device ? device->adapter_info() : std::nullopt;
     }
     std::shared_ptr<CanvasEndpoint> create_endpoint(std::uint64_t width,
                                                     std::uint64_t height) override {
         if (width > maximum_native_extent || height > maximum_native_extent)
             throw InvalidCanvasState("Native canvas allocation exceeds 16384 pixels.");
+        auto device = wait_graphics();
         auto endpoint = std::make_shared<CanvasEndpoint>(
             std::make_shared<OffscreenSurface>(
                 static_cast<std::uint32_t>(std::max<std::uint64_t>(1, width)),
                 static_cast<std::uint32_t>(std::max<std::uint64_t>(1, height)), animation_frames,
                 capture_frame_count, capture_ready),
-            graphics);
+            std::move(device));
         std::lock_guard lock(mutex);
         if (stopping)
             throw WorkerTerminated{};
@@ -481,6 +509,11 @@ struct WindowServices final : CanvasProvider {
     }
     void stop() {
         {
+            std::lock_guard lock(graphics_mutex);
+            graphics_stopping = true;
+        }
+        graphics_wake.notify_all();
+        {
             std::lock_guard lock(mutex);
             stopping = true;
             for (const auto& endpoint : endpoints)
@@ -490,7 +523,12 @@ struct WindowServices final : CanvasProvider {
         inbox->terminate();
         wake.notify_all();
     }
+    mutable std::mutex graphics_mutex;
+    mutable std::condition_variable graphics_wake;
     std::shared_ptr<OffscreenDevice> graphics;
+    std::exception_ptr graphics_error;
+    bool graphics_ready = false;
+    bool graphics_stopping = false;
     const std::uint64_t capture_frame_count;
     std::shared_ptr<std::atomic<bool>> capture_ready =
         std::make_shared<std::atomic<bool>>(!capture_settle());
@@ -2190,16 +2228,11 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
         if (!window)
             throw std::runtime_error(SDL_GetError());
         const GpuBackend& backend = selected_gpu_backend();
-        const std::shared_ptr<WindowPresenter> presenter =
-            backend.create_window_presenter ? backend.create_window_presenter(window.get())
-                                            : nullptr;
-        if (!presenter)
-            throw std::runtime_error("Requested Window GPU backend is unavailable.");
+        std::shared_ptr<WindowPresenter> presenter;
         const bool cpu_profile = environment_variable("BBLITE_CPU_PROFILE") == "1";
         // A frame budget or capture bounds the run: a clock that stops ticking fails it.
         WindowFrameClock compositor_clock(cpu_profile, capture_frame_count != 0 ||
                                                            frame_options.frame_budget() > 0);
-        presenter->set_display_paced(compositor_clock.available());
         // Under the fixed capture clock each repaint waits for its animation
         // frame, as the browser capture's turns do, paced or not.
         const bool fixed_clock = frame_options.frame_delta_ms > 0;
@@ -2208,7 +2241,8 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
         const auto location = std::make_shared<WindowLocation>();
         for (;;) {
             auto services = std::make_shared<WindowServices>(
-                std::shared_ptr<OffscreenDevice>(presenter, &presenter->device()),
+                presenter ? std::shared_ptr<OffscreenDevice>(presenter, &presenter->device())
+                          : std::shared_ptr<OffscreenDevice>{},
                 capture_frame_count);
             services->location = location;
             const auto wake_window = [services] {
@@ -2405,6 +2439,25 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
 #if BBLITE_HAS_AUDIO
             audio_initialize_subsystem();
 #endif
+            // Overlap initial GPU device/presenter creation with application realm boot.
+            // Any realm call that needs the graphics device blocks in `wait_graphics()`
+            // until publication completes or fails.
+            if (!presenter) {
+                try {
+                    presenter = backend.create_window_presenter
+                                    ? backend.create_window_presenter(window.get())
+                                    : nullptr;
+                    if (!presenter)
+                        throw std::runtime_error("Requested Window GPU backend is unavailable.");
+                    presenter->set_display_paced(compositor_clock.available());
+                } catch (...) {
+                    services->set_graphics_error(std::current_exception());
+                    services->stop();
+                    throw;
+                }
+                services->set_graphics(
+                    std::shared_ptr<OffscreenDevice>(presenter, &presenter->device()));
+            }
             std::unordered_map<std::uint32_t, OffscreenFrame> latest;
             PageFullscreen page_fullscreen;
             PlatformInputReplay input_replay;

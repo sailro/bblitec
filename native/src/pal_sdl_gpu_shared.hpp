@@ -754,7 +754,22 @@ inline SDL_GPUDevice* create_compiled_shader_device(bool debug) {
     SDL_SetBooleanProperty(properties, SDL_PROP_GPU_DEVICE_CREATE_SHADERS_MSL_BOOLEAN, true);
     SDL_SetBooleanProperty(properties, SDL_PROP_GPU_DEVICE_CREATE_DEBUGMODE_BOOLEAN, debug);
     SDL_SetPointerProperty(properties, SDL_PROP_GPU_DEVICE_CREATE_VULKAN_OPTIONS_POINTER, &vulkan);
+#if defined(_WIN32)
+    // Prefer Direct3D 12 on Windows when no driver override is set, avoiding
+    // unnecessary backend probing before SDL selects D3D12. Fall back to the
+    // default property set if Direct3D 12 creation fails.
+    const bool prefer_d3d12 = environment_variable("SDL_GPU_DRIVER").empty();
+    if (prefer_d3d12) {
+        SDL_SetStringProperty(properties, SDL_PROP_GPU_DEVICE_CREATE_NAME_STRING, "direct3d12");
+    }
+#endif
     SDL_GPUDevice* device = SDL_CreateGPUDeviceWithProperties(properties);
+#if defined(_WIN32)
+    if (!device && prefer_d3d12) {
+        SDL_ClearProperty(properties, SDL_PROP_GPU_DEVICE_CREATE_NAME_STRING);
+        device = SDL_CreateGPUDeviceWithProperties(properties);
+    }
+#endif
     SDL_DestroyProperties(properties);
     return device;
 }

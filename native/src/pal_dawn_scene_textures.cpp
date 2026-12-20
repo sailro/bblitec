@@ -112,7 +112,8 @@ void write_float_texture(WGPUQueue queue, WGPUTexture texture, const float* data
 WGPUTexture upload_material_texture(WGPUDevice device, WGPUQueue queue, DawnMipGenerator& mips,
                                     const TextureData& texture_data, bool srgb,
                                     const std::array<std::uint8_t, 4>& fallback,
-                                    std::uint32_t& out_mip_count) {
+                                    std::uint32_t& out_mip_count,
+                                    const DecodedImage* predecoded) {
     if (const auto& texels = texture_data.float_texels) {
         out_mip_count = 1;
         WGPUTexture texture = create_float_texture(device, texels->width, texels->height,
@@ -133,7 +134,10 @@ WGPUTexture upload_material_texture(WGPUDevice device, WGPUQueue queue, DawnMipG
         out_mip_count = static_cast<std::uint32_t>(compressed.mips.size());
         return upload_compressed_texture(device, queue, compressed);
     }
-    const DecodedImage image = decode_uploadable_image(texture_data, fallback);
+    DecodedImage local_decoded;
+    const DecodedImage& image =
+        predecoded ? *predecoded
+                   : (local_decoded = decode_uploadable_image(texture_data, fallback));
     const std::uint32_t mip_count = full_mip_chain(static_cast<std::uint32_t>(image.width),
                                                    static_cast<std::uint32_t>(image.height));
     out_mip_count = mip_count;
@@ -171,9 +175,10 @@ WGPUTexture upload_material_texture(WGPUDevice device, WGPUQueue queue, DawnMipG
 
 WGPUTexture upload_material_texture(DawnState& state, const TextureData& texture_data, bool srgb,
                                     const std::array<std::uint8_t, 4>& fallback,
-                                    std::uint32_t& out_mip_count) {
+                                    std::uint32_t& out_mip_count,
+                                    const DecodedImage* predecoded) {
     return upload_material_texture(state.device, state.queue, state.mips, texture_data, srgb,
-                                   fallback, out_mip_count);
+                                   fallback, out_mip_count, predecoded);
 }
 
 WGPUTexture upload_reflection_cube(DawnState& state,

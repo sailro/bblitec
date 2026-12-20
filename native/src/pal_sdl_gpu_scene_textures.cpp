@@ -6,6 +6,12 @@
 #include "pal_gpu_textures.hpp"
 #include <bblite/features/compute_textures.hpp>
 #include <bblite/features/has_pbr_renderer.hpp>
+#include <bblite/features/workers.hpp>
+#if BBLITE_WORKERS
+#include <bblite/pal_native_workers.hpp>
+#include <atomic>
+#include <exception>
+#endif
 
 #include "pal_sdl_gpu_scene.hpp"
 
@@ -134,6 +140,146 @@ SDL_GPUTexture* upload_texture(SDL_GPUDevice* device, const TextureData& texture
                            texture_info.width, texture_info.height, "material image",
                            texture_info.num_levels);
     return texture_owner.release();
+}
+
+std::vector<OwnedSdlTexture>
+upload_textures_batch(SDL_GPUDevice* device, std::span<const PreparedSceneTextureSource> sources) {
+    std::vector<OwnedSdlTexture> results;
+    results.reserve(sources.size());
+    if (sources.empty())
+        return results;
+
+    constexpr std::size_t max_staged_bytes = 64u * 1024u * 1024u;
+    std::vector<OwnedSdlTransfer> transfers;
+    transfers.reserve(sources.size());
+    SdlGpuCommand command{SDL_AcquireGPUCommandBuffer(device)};
+    if (!command)
+        gpu_error("SDL_AcquireGPUCommandBuffer material texture batch");
+    SdlCopyPass copy{SDL_BeginGPUCopyPass(command)};
+    if (!copy)
+        gpu_error("SDL_BeginGPUCopyPass material texture batch");
+    struct PendingMipmap {
+        SDL_GPUTexture* texture;
+        std::uint32_t width;
+        std::uint32_t height;
+        std::uint32_t levels;
+    };
+    std::vector<PendingMipmap> mipmaps;
+    std::size_t staged_bytes = 0;
+    const bool metal = SDL_strcmp(SDL_GetGPUDeviceDriver(device), "metal") == 0;
+    const auto flush_batch = [&](bool reopen) {
+        copy.end();
+        for (const PendingMipmap& pending : mipmaps) {
+            generate_texture_mipmaps(device, command, pending.texture, pending.width,
+                                     pending.height, pending.levels);
+        }
+        mipmaps.clear();
+        if (!command.submit())
+            gpu_error("SDL_SubmitGPUCommandBuffer material texture batch");
+        transfers.clear();
+        staged_bytes = 0;
+        if (reopen) {
+            command = SdlGpuCommand{SDL_AcquireGPUCommandBuffer(device)};
+            if (!command)
+                gpu_error("SDL_AcquireGPUCommandBuffer material texture batch");
+            copy = SdlCopyPass{SDL_BeginGPUCopyPass(command)};
+            if (!copy)
+                gpu_error("SDL_BeginGPUCopyPass material texture batch");
+        }
+    };
+
+    for (std::size_t source_index = 0; source_index < sources.size(); ++source_index) {
+        const PreparedSceneTextureSource& source = sources[source_index];
+        const TextureData& texture_data = source.data;
+        if (const auto& texels = texture_data.float_texels) {
+            OwnedSdlTexture texture{create_float_texture(device, texels->width, texels->height,
+                                                         "SDL_CreateGPUTexture float material"),
+                                    {device}};
+            const std::size_t upload_bytes = texels->rgba.size() * sizeof(float);
+            const SDL_GPUTextureRegion region{texture.get(), 0, 0, 0, 0, 0, 0, 0, 1};
+            SdlCopyTextureDestination destination{device, copy, region, transfers};
+            SdlGpuWriteDevice{device}.write_texture(
+                destination,
+                {reinterpret_cast<const std::uint8_t*>(texels->rgba.data()), upload_bytes}, {},
+                {texels->width, texels->height, 1});
+            staged_bytes += upload_bytes;
+            results.push_back(std::move(texture));
+            if (staged_bytes >= max_staged_bytes && source_index + 1u < sources.size())
+                flush_batch(true);
+            continue;
+        }
+        if (!texture_data.compressed.mips.empty()) {
+            const auto& compressed =
+                select_compressed_texture(texture_data, [&](std::string_view format) {
+                    return SDL_GPUTextureSupportsFormat(device, compressed_texture_format(format),
+                                                        SDL_GPU_TEXTURETYPE_2D,
+                                                        SDL_GPU_TEXTUREUSAGE_SAMPLER);
+                });
+            SDL_GPUTextureCreateInfo texture_info{};
+            texture_info.type = SDL_GPU_TEXTURETYPE_2D;
+            texture_info.format = compressed_texture_format(compressed.format);
+            texture_info.usage = SDL_GPU_TEXTUREUSAGE_SAMPLER;
+            texture_info.width = compressed.width;
+            texture_info.height = compressed.height;
+            texture_info.layer_count_or_depth = 1;
+            texture_info.num_levels = static_cast<Uint32>(compressed.mips.size());
+            texture_info.sample_count = SDL_GPU_SAMPLECOUNT_1;
+            OwnedSdlTexture texture{SDL_CreateGPUTexture(device, &texture_info), {device}};
+            if (!texture)
+                gpu_error("SDL_CreateGPUTexture compressed");
+            for (std::size_t level = 0; level < compressed.mips.size(); ++level) {
+                const CompressedMipLevel& mip = compressed.mips[level];
+                const CompressedMipCopy& geometry = mip.copy;
+                const SDL_GPUTextureRegion region{
+                    texture.get(), static_cast<Uint32>(level), 0, 0, 0, 0, 0, 0, 1};
+                SdlCopyTextureDestination destination{device,    copy,           region,
+                                                      transfers, geometry.width, geometry.height};
+                SdlGpuWriteDevice{device}.write_texture(
+                    destination, mip.bytes, {},
+                    {metal ? mip.width : geometry.width, metal ? mip.height : geometry.height, 1});
+                staged_bytes += mip.bytes.size();
+            }
+            results.push_back(std::move(texture));
+            if (staged_bytes >= max_staged_bytes && source_index + 1u < sources.size())
+                flush_batch(true);
+            continue;
+        }
+        DecodedImage local_decoded;
+        const DecodedImage& image =
+            source.decoded
+                ? *source.decoded
+                : (local_decoded = decode_uploadable_image(texture_data, source.fallback));
+        SDL_GPUTextureCreateInfo texture_info{};
+        texture_info.type = SDL_GPU_TEXTURETYPE_2D;
+        texture_info.format = source.srgb ? SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM_SRGB
+                                          : SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
+        texture_info.usage = SDL_GPU_TEXTUREUSAGE_SAMPLER | SDL_GPU_TEXTUREUSAGE_COLOR_TARGET;
+        texture_info.width = static_cast<Uint32>(image.width);
+        texture_info.height = static_cast<Uint32>(image.height);
+        texture_info.layer_count_or_depth = 1;
+        texture_info.num_levels = full_mip_chain(static_cast<std::uint32_t>(image.width),
+                                                 static_cast<std::uint32_t>(image.height));
+        texture_info.sample_count = SDL_GPU_SAMPLECOUNT_1;
+        OwnedSdlTexture texture{SDL_CreateGPUTexture(device, &texture_info), {device}};
+        if (!texture)
+            gpu_error("SDL_CreateGPUTexture");
+        const SDL_GPUTextureRegion region{texture.get(), 0, 0, 0, 0, 0, 0, 0, 1};
+        SdlCopyTextureDestination destination{device, copy, region, transfers};
+        SdlGpuWriteDevice{device}.write_texture(
+            destination, {image.rgba.data(), image.rgba.size()}, {},
+            {texture_info.width, texture_info.height, 1});
+        staged_bytes += image.rgba.size();
+        if (texture_info.num_levels > 1) {
+            mipmaps.push_back(
+                {texture.get(), texture_info.width, texture_info.height, texture_info.num_levels});
+        }
+        results.push_back(std::move(texture));
+        if (staged_bytes >= max_staged_bytes && source_index + 1u < sources.size())
+            flush_batch(true);
+    }
+
+    flush_batch(false);
+    return results;
 }
 
 SDL_GPUTexture* upload_cube_texture(SDL_GPUDevice* device,
@@ -403,7 +549,8 @@ SDL_GPUTexture* upload_brdf_lut(SDL_GPUDevice* device, const EnvironmentState& e
 
 SDL_GPUTexture* upload_environment(SDL_GPUDevice* device, const EnvironmentState& environment,
                                    std::uint32_t layers, bool cube_array,
-                                   std::shared_ptr<ComputeTextureAllocation>* borrowed) {
+                                   std::shared_ptr<ComputeTextureAllocation>* borrowed,
+                                   std::span<const DecodedRgbdFace> predecoded_faces) {
 #if BBLITE_COMPUTE_TEXTURES
     if (environment.specular_gpu) {
         const auto image = std::dynamic_pointer_cast<SdlComputeTexture>(environment.specular_gpu);
@@ -433,20 +580,66 @@ SDL_GPUTexture* upload_environment(SDL_GPUDevice* device, const EnvironmentState
     if (!texture)
         gpu_error("SDL_CreateGPUTexture environment");
 
+    std::vector<DecodedRgbdFace> local_predecoded_faces;
+    const std::size_t total_faces = static_cast<std::size_t>(mip_count) * layers;
+    std::span<const DecodedRgbdFace> ready_faces =
+        predecoded_faces.size() == total_faces ? predecoded_faces
+                                               : std::span<const DecodedRgbdFace>{};
+#if BBLITE_WORKERS
+    if (ready_faces.empty() && has_environment && !environment.specular_rgba16f &&
+        !detail::on_native_worker && total_faces > 1u) {
+        const std::size_t worker_count =
+            std::min(total_faces, NativeWorkers::instance().capacity());
+        if (worker_count > 1u) {
+            local_predecoded_faces.resize(total_faces);
+            std::atomic<std::size_t> next_face{0};
+            std::vector<NativeWork<void>> pending;
+            pending.reserve(worker_count);
+            for (std::size_t worker = 0; worker < worker_count; ++worker) {
+                pending.push_back(start_native_work([&, total_faces] {
+                    for (;;) {
+                        const std::size_t idx = next_face.fetch_add(1, std::memory_order_relaxed);
+                        if (idx >= total_faces)
+                            break;
+                        const std::uint32_t mip = static_cast<std::uint32_t>(idx / layers);
+                        int face_width = static_cast<int>(std::max(width >> mip, 1u));
+                        int face_height = face_width;
+                        local_predecoded_faces[idx].half_pixels =
+                            decode_rgbd(environment.specular_faces[idx], face_width, face_height);
+                        local_predecoded_faces[idx].width = face_width;
+                        local_predecoded_faces[idx].height = face_height;
+                    }
+                }));
+            }
+            std::exception_ptr first_error;
+            for (NativeWork<void>& work : pending) {
+                try {
+                    work.get();
+                } catch (...) {
+                    if (!first_error)
+                        first_error = std::current_exception();
+                }
+            }
+            if (first_error)
+                std::rethrow_exception(first_error);
+            ready_faces = local_predecoded_faces;
+        }
+    }
+#endif
+
+    std::vector<OwnedSdlTransfer> transfers;
+    transfers.reserve(static_cast<std::size_t>(mip_count) * layers);
     SdlGpuCommand command{SDL_AcquireGPUCommandBuffer(device)};
     if (!command)
         gpu_error("SDL_AcquireGPUCommandBuffer environment");
     SdlCopyPass copy{SDL_BeginGPUCopyPass(command)};
-    std::vector<OwnedSdlTransfer> transfers;
-    transfers.reserve(static_cast<std::size_t>(mip_count) * 6);
     for (std::uint32_t mip = 0; mip < mip_count; ++mip) {
         for (std::uint32_t face = 0; face < layers; ++face) {
             int image_width = static_cast<int>(std::max(width >> mip, 1u));
             int image_height = image_width;
+            const std::size_t face_index = static_cast<std::size_t>(mip) * layers + face;
             const TextureData* face_data =
-                has_environment
-                    ? &environment.specular_faces[static_cast<std::size_t>(mip) * layers + face]
-                    : nullptr;
+                has_environment ? &environment.specular_faces[face_index] : nullptr;
             std::vector<std::uint16_t> decoded_half_pixels;
             const std::uint8_t* source_bytes = nullptr;
             std::size_t byte_size = 0;
@@ -458,6 +651,13 @@ SDL_GPUTexture* upload_environment(SDL_GPUDevice* device, const EnvironmentState
                 }
                 source_bytes = face_data->bytes.data();
                 row_size = static_cast<std::size_t>(image_width) * 8;
+            } else if (!ready_faces.empty()) {
+                const DecodedRgbdFace& decoded = ready_faces[face_index];
+                image_width = decoded.width;
+                image_height = decoded.height;
+                source_bytes = reinterpret_cast<const std::uint8_t*>(decoded.half_pixels.data());
+                byte_size = decoded.half_pixels.size() * sizeof(std::uint16_t);
+                row_size = static_cast<std::size_t>(image_width) * 4 * sizeof(std::uint16_t);
             } else {
                 // No environment: the pin composes no IBL arm without
                 // PBR_HAS_ENV (pbr-compose.ts `_hasIbl`), so no variant

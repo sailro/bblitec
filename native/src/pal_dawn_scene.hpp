@@ -2414,10 +2414,12 @@ WGPUTexture upload_compressed_texture(DawnState& state, const CompressedTexture&
 WGPUTexture upload_material_texture(WGPUDevice device, WGPUQueue queue, DawnMipGenerator& mips,
                                     const TextureData& texture_data, bool srgb,
                                     const std::array<std::uint8_t, 4>& fallback,
-                                    std::uint32_t& out_mip_count);
+                                    std::uint32_t& out_mip_count,
+                                    const DecodedImage* predecoded = nullptr);
 WGPUTexture upload_material_texture(DawnState& state, const TextureData& texture_data, bool srgb,
                                     const std::array<std::uint8_t, 4>& fallback,
-                                    std::uint32_t& out_mip_count);
+                                    std::uint32_t& out_mip_count,
+                                    const DecodedImage* predecoded = nullptr);
 
 /** A sampled rgba32float texture of one level, `width` x `height`. */
 WGPUTexture create_float_texture(WGPUDevice device, std::uint32_t width, std::uint32_t height,

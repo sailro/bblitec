@@ -22,11 +22,14 @@
 #include <bblite/upstream/renderer_plan.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <functional>
 #include <iterator>
 #include <memory>
+#include <span>
 #include <stdexcept>
 #include <unordered_map>
 #include <unordered_set>
@@ -34,6 +37,7 @@
 #include <vector>
 
 #include "pal_camera_controls.hpp"
+#include "pal_gpu_images.hpp"
 #include "pal_gpu_surface.hpp"
 #include "pal_gpu_vertex.hpp"
 #include "pal_gpu_materials.hpp"
@@ -124,16 +128,56 @@ void retain_task_shader_textures(const std::vector<std::shared_ptr<Scene>>& scen
  * caller can start several preparations before awaiting any.
  */
 inline Iteration<bool> run_native_preparation(std::vector<std::function<void()>> jobs,
-                                              [[maybe_unused]] bool native = true) {
+                                              [[maybe_unused]] bool native = true,
+                                              [[maybe_unused]] bool parallel = false) {
 #if BBLITE_WORKERS
     if (native && !jobs.empty()) {
-        auto pending = start_native_work([jobs = std::move(jobs)] {
-            for (const auto& create : jobs)
-                create();
-        });
-        while (!pending.ready())
+        const std::size_t worker_count =
+            parallel && jobs.size() > 1u && !detail::on_native_worker
+                ? std::min(jobs.size(), NativeWorkers::instance().capacity())
+                : 1u;
+        if (worker_count <= 1u) {
+            auto pending = start_native_work([jobs = std::move(jobs)] {
+                for (const auto& create : jobs)
+                    create();
+            });
+            while (!pending.ready())
+                co_yield false;
+            pending.get();
+            co_return true;
+        }
+        struct SharedBatch {
+            std::vector<std::function<void()>> jobs;
+            std::atomic<std::size_t> next{0};
+        };
+        auto batch = std::make_shared<SharedBatch>();
+        batch->jobs = std::move(jobs);
+        std::vector<NativeWork<void>> pending;
+        pending.reserve(worker_count);
+        for (std::size_t worker = 0; worker < worker_count; ++worker) {
+            pending.push_back(start_native_work([batch] {
+                for (;;) {
+                    const std::size_t index = batch->next.fetch_add(1, std::memory_order_relaxed);
+                    if (index >= batch->jobs.size())
+                        break;
+                    batch->jobs[index]();
+                }
+            }));
+        }
+        while (std::any_of(pending.begin(), pending.end(),
+                           [](const NativeWork<void>& work) { return !work.ready(); }))
             co_yield false;
-        pending.get();
+        std::exception_ptr first_error;
+        for (NativeWork<void>& work : pending) {
+            try {
+                work.get();
+            } catch (...) {
+                if (!first_error)
+                    first_error = std::current_exception();
+            }
+        }
+        if (first_error)
+            std::rethrow_exception(first_error);
         co_return true;
     }
 #endif
@@ -162,12 +206,7 @@ prepare_scene_textures(const Engine& engine, std::vector<const upstream::RenderP
                        TextureUploadCache<Resource>& cache, Prepare prepare,
                        [[maybe_unused]] bool native = true) {
 #if BBLITE_WORKERS
-    struct Request {
-        TextureData data;
-        bool srgb{};
-        std::array<std::uint8_t, 4> fallback{};
-    };
-    std::vector<Request> sources;
+    std::vector<PreparedSceneTextureSource> sources;
     const auto add = [&](const TextureData& data, bool srgb, std::array<std::uint8_t, 4> fallback) {
         if (!data.has_image() || data.gpu_source || data.render_source ||
             cache.find(data, srgb, fallback))
@@ -176,7 +215,7 @@ prepare_scene_textures(const Engine& engine, std::vector<const upstream::RenderP
                 return other.srgb == srgb && other.fallback == fallback &&
                        same_texture_image(data, other.data);
             }))
-            sources.push_back({data, srgb, fallback});
+            sources.push_back({data, srgb, fallback, std::nullopt});
     };
     if (!native)
         plans.clear();
@@ -202,20 +241,73 @@ prepare_scene_textures(const Engine& engine, std::vector<const upstream::RenderP
 #endif
         }
     if (!sources.empty()) {
-        // Only native snapshots and GPU handles cross the thread boundary.
-        auto pending =
-            start_native_work([sources = std::move(sources), &cache, prepare = std::move(prepare)] {
-                std::vector<std::shared_ptr<Resource>> images;
-                images.reserve(sources.size());
-                for (const auto& source : sources)
-                    images.push_back(cache.acquire(source.data, source.srgb, source.fallback, [&] {
-                        return prepare(source.data, source.srgb, source.fallback);
-                    }));
-                return images;
-            });
-        while (!pending.ready())
+        // Phase 1: parallel CPU image decode across NativeWorkers (never waiting inside a worker).
+        struct SharedDecode {
+            std::vector<PreparedSceneTextureSource> sources;
+            std::vector<std::size_t> decode_indices;
+            std::atomic<std::size_t> next{0};
+        };
+        auto shared = std::make_shared<SharedDecode>();
+        shared->sources = std::move(sources);
+        shared->decode_indices.reserve(shared->sources.size());
+        for (std::size_t i = 0; i < shared->sources.size(); ++i) {
+            const TextureData& data = shared->sources[i].data;
+            if (!data.float_texels && data.compressed.mips.empty())
+                shared->decode_indices.push_back(i);
+        }
+        if (!shared->decode_indices.empty()) {
+            const std::size_t worker_count =
+                !detail::on_native_worker
+                    ? std::min(shared->decode_indices.size(), NativeWorkers::instance().capacity())
+                    : 1u;
+            std::vector<NativeWork<void>> decode_pending;
+            decode_pending.reserve(worker_count);
+            for (std::size_t worker = 0; worker < worker_count; ++worker) {
+                decode_pending.push_back(start_native_work([shared] {
+                    for (;;) {
+                        const std::size_t cursor =
+                            shared->next.fetch_add(1, std::memory_order_relaxed);
+                        if (cursor >= shared->decode_indices.size())
+                            break;
+                        PreparedSceneTextureSource& target =
+                            shared->sources[shared->decode_indices[cursor]];
+                        target.decoded = decode_uploadable_image(target.data, target.fallback);
+                    }
+                }));
+            }
+            while (std::any_of(decode_pending.begin(), decode_pending.end(),
+                               [](const NativeWork<void>& work) { return !work.ready(); }))
+                co_yield false;
+            std::exception_ptr first_error;
+            for (NativeWork<void>& work : decode_pending) {
+                try {
+                    work.get();
+                } catch (...) {
+                    if (!first_error)
+                        first_error = std::current_exception();
+                }
+            }
+            if (first_error)
+                std::rethrow_exception(first_error);
+        }
+        // Phase 2: single batched GPU upload on a native worker, then cache registration on caller.
+        auto upload_pending = start_native_work([shared, prepare = std::move(prepare)] {
+            return prepare(std::span<const PreparedSceneTextureSource>(shared->sources));
+        });
+        while (!upload_pending.ready())
             co_yield false;
-        co_return pending.get();
+        std::vector<Resource> uploaded = upload_pending.get();
+        if (uploaded.size() != shared->sources.size()) {
+            throw std::runtime_error("Batched scene texture upload returned unexpected count.");
+        }
+        std::vector<std::shared_ptr<Resource>> images;
+        images.reserve(shared->sources.size());
+        for (std::size_t i = 0; i < shared->sources.size(); ++i) {
+            const PreparedSceneTextureSource& source = shared->sources[i];
+            images.push_back(cache.acquire(source.data, source.srgb, source.fallback,
+                                           [&] { return std::move(uploaded[i]); }));
+        }
+        co_return images;
     }
 #else
     static_cast<void>(engine);
@@ -339,7 +431,8 @@ Iteration<bool> prepare_scene_pipelines(Engine& engine,
                                         const std::vector<upstream::RenderPlan>& overlay_plans,
                                         TaskLists task_lists, Prepare prepare,
                                         std::vector<std::function<void()>> background,
-                                        std::vector<std::function<void()>> extra, bool native) {
+                                        std::vector<std::function<void()>> extra, bool native,
+                                        bool parallel = false) {
     auto backgrounds = run_native_preparation(std::move(background), native);
     static_cast<void>(backgrounds.advance());
     std::vector<std::function<void()>> jobs;
@@ -354,7 +447,7 @@ Iteration<bool> prepare_scene_pipelines(Engine& engine,
             co_yield false;
     }
     std::move(extra.begin(), extra.end(), std::back_inserter(jobs));
-    auto preparation = run_native_preparation(std::move(jobs), native);
+    auto preparation = run_native_preparation(std::move(jobs), native, parallel);
     while (preparation.advance())
         co_yield false;
     while (backgrounds.advance())

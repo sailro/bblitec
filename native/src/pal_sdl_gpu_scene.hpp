@@ -664,7 +664,8 @@ struct ShaderTaskPipeline {
     /** `ordinary` and `alpha_to_coverage`: the frame-target pipelines at `clockwise`. */
     SDL_GPUGraphicsPipeline* get(SDL_GPUDevice* device, const ShaderTaskTarget& target, bool cutout,
                                  bool clockwise, SDL_GPUGraphicsPipeline* ordinary,
-                                 SDL_GPUGraphicsPipeline* alpha_to_coverage) {
+                                 SDL_GPUGraphicsPipeline* alpha_to_coverage,
+                                 std::mutex* cache_mutex = nullptr) {
         const bool coverage =
             alpha_to_coverage_enabled(cutout, gpu_sample_count_value(target.samples));
         const auto base_depth = base.target_info.has_depth_stencil_target
@@ -679,8 +680,13 @@ struct ShaderTaskPipeline {
         }
         const auto key = std::make_tuple(target.color, target.depth, target.samples, coverage,
                                          depth_compare, clockwise);
-        if (const auto found = pipelines.find(key); found != pipelines.end())
-            return found->second.get();
+        {
+            std::unique_lock<std::mutex> lock;
+            if (cache_mutex)
+                lock = std::unique_lock<std::mutex>(*cache_mutex);
+            if (const auto found = pipelines.find(key); found != pipelines.end())
+                return found->second.get();
+        }
         auto info = base;
         auto attachment = color;
         attachment.format = target.color;
@@ -705,6 +711,9 @@ struct ShaderTaskPipeline {
                                   {device}};
         if (!pipeline)
             gpu_error("SDL_CreateGPUGraphicsPipeline shader render task");
+        std::unique_lock<std::mutex> lock;
+        if (cache_mutex)
+            lock = std::unique_lock<std::mutex>(*cache_mutex);
         return pipelines.emplace(key, std::move(pipeline)).first->second.get();
     }
 };
@@ -936,6 +945,8 @@ struct GpuState : SdlGpuDevice {
     std::unique_ptr<std::atomic<std::uint8_t>[]> shader_variant_loaded;
     std::size_t shader_variant_count = 0;
     std::unique_ptr<std::mutex> shader_variant_mutex = std::make_unique<std::mutex>();
+    /** Synchronizes concurrent startup pipeline cache lookups/insertions across workers. */
+    std::unique_ptr<std::mutex> pipeline_cache_mutex = std::make_unique<std::mutex>();
     // What the compaction pass assigned each shader-material stage, by the
     // caller's own block and sampler names. The stage's contents depend on
     // scene code, so this sidecar -- not the WGSL, and not the reflection
@@ -1535,6 +1546,9 @@ struct GpuState : SdlGpuDevice {
 #endif
 };
 
+/** Ensures a shader-material variant's `.slots` reflection is loaded without creating GPU shaders. */
+void ensure_shader_variant_slots(GpuState& state, std::uint32_t variant);
+
 /** Ensures a shader-material variant's stages, reflection slots and pipelines are loaded. */
 void ensure_shader_variant(GpuState& state, std::uint32_t variant);
 
@@ -1546,7 +1560,8 @@ inline SDL_GPUGraphicsPipeline* shader_task_pipeline(GpuState& state, std::uint3
     const std::size_t slot = shader_pipeline_slot(variant, kind.clockwise_front_face);
     return state.shader_task_pipelines.at(variant).get(
         state.device, target, pipeline_kind_wants_a2c(kind), kind.clockwise_front_face,
-        state.shader_pipelines.at(slot), state.shader_a2c_pipelines.at(slot));
+        state.shader_pipelines.at(slot), state.shader_a2c_pipelines.at(slot),
+        state.pipeline_cache_mutex.get());
 }
 
 #if BBLITE_RENDERER_TRANSMISSION || BBLITE_RENDER_TASK_TRANSMISSION ||                             \
@@ -1868,9 +1883,16 @@ void apply_geometry_color_targets(SDL_GPUGraphicsPipelineCreateInfo& info,
  * a resource the table does not know fails by name instead of sampling
  * whatever sat at that index.
  */
+struct DecodedRgbdFace {
+    int width = 0;
+    int height = 0;
+    std::vector<std::uint16_t> half_pixels;
+};
+
 SDL_GPUTexture* upload_environment(SDL_GPUDevice* device, const EnvironmentState& environment,
                                    std::uint32_t layers = 6, bool cube_array = false,
-                                   std::shared_ptr<ComputeTextureAllocation>* borrowed = nullptr);
+                                   std::shared_ptr<ComputeTextureAllocation>* borrowed = nullptr,
+                                   std::span<const DecodedRgbdFace> predecoded_faces = {});
 
 #if BBLITE_LOCAL_CUBEMAP
 GpuState::LocalCubemap* ensure_local_cubemap(GpuState& state, const MaterialRecord* material);
@@ -2285,6 +2307,10 @@ SDL_GPUTexture* upload_texture(SDL_GPUDevice* device, const TextureData& texture
                                std::array<std::uint8_t, 4> fallback,
                                std::array<std::uint32_t, 2>* size = nullptr);
 
+/** Uploads pre-decoded material textures in one command buffer and one copy pass. */
+std::vector<OwnedSdlTexture>
+upload_textures_batch(SDL_GPUDevice* device, std::span<const PreparedSceneTextureSource> sources);
+
 /** A sampled rgba32float texture of one level, `width` x `height`. */
 SDL_GPUTexture* create_float_texture(SDL_GPUDevice* device, std::uint32_t width,
                                      std::uint32_t height, const char* label);
@@ -2318,7 +2344,8 @@ const GpuState::AreaLightEmissionGpu& area_light_emission_binding(const GpuState
 
 SDL_GPUTexture* upload_environment(SDL_GPUDevice* device, const EnvironmentState& environment,
                                    std::uint32_t layers, bool cube_array,
-                                   std::shared_ptr<ComputeTextureAllocation>* borrowed);
+                                   std::shared_ptr<ComputeTextureAllocation>* borrowed,
+                                   std::span<const DecodedRgbdFace> predecoded_faces);
 
 #if BBLITE_PINNED_BACKGROUNDS
 SDL_GPUTexture* upload_dds_skybox(SDL_GPUDevice* device, const EnvironmentState& environment);
