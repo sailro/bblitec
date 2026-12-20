@@ -31,6 +31,8 @@
 #include <bblite/features/mesh_geometry_update.hpp>
 #include <bblite/features/mesh_opacity.hpp>
 #include <bblite/features/offscreen_surfaces.hpp>
+#include <bblite/features/thin_instances.hpp>
+#include <bblite/features/thin_instance_gpu_culling.hpp>
 #include <bblite/features/workers.hpp>
 
 #include <bblite/pal.hpp>
@@ -443,6 +445,10 @@ void release_sdl_volumetric_fog_state(GpuVolumetricFogState* ptr) noexcept;
 #if BBLITE_LIGHT_COOKIES
 struct GpuLightCookieState;
 void release_sdl_light_cookie_state(GpuLightCookieState* ptr) noexcept;
+#endif
+#if BBLITE_THIN_INSTANCES && BBLITE_THIN_INSTANCE_GPU_CULLING
+struct GpuThinCullState;
+void release_sdl_thin_cull_state(GpuThinCullState* ptr) noexcept;
 #endif
 void release_gpu_mesh_resources(GpuState*, GpuMeshResources&) noexcept;
 using GpuMesh =
@@ -1533,6 +1539,10 @@ struct GpuState : SdlGpuDevice {
 #if BBLITE_LIGHT_COOKIES
     std::unique_ptr<GpuLightCookieState, void (*)(GpuLightCookieState*)> light_cookies{
         nullptr, &release_sdl_light_cookie_state};
+#endif
+#if BBLITE_THIN_INSTANCES && BBLITE_THIN_INSTANCE_GPU_CULLING
+    std::unique_ptr<GpuThinCullState, void (*)(GpuThinCullState*)> thin_cull{
+        nullptr, &release_sdl_thin_cull_state};
 #endif
 #if BBLITE_PINNED_BACKGROUNDS
     // The arms this run draws (`select_pinned_backgrounds`), one each.

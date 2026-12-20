@@ -691,15 +691,17 @@ export function compileAdaptations(
                 "conservative, and a pool it cannot cull falls back to " +
                 "drawing every instance.",
             nativeSemantics:
-                "The opt-in is recorded on the mesh and the culler is " +
-                "omitted: every ACTIVE instance is drawn, which is the " +
-                "pin's own fallback and therefore the same pixels. The " +
-                "second effect needs nothing, because this port records no " +
+                "The opt-in is recorded on the mesh. On SDL_GPU, opaque " +
+                "thin-instanced passes run the pinned compute frustum culler " +
+                "(CULL_WGSL_NO_COLOR / CULL_WGSL_COLOR) into per-(pass, mesh) " +
+                "compacted buffers and indexed indirect arguments. On Dawn, " +
+                "the culler is omitted and every ACTIVE instance is drawn, " +
+                "which is the pin's own fallback and therefore the same pixels. " +
+                "The second effect needs nothing, because this port records no " +
                 "render bundles at all -- both backends re-upload every " +
                 "live pool from the record's version and bind the mesh's " +
                 "buffers at the draw, every frame, whether or not culling " +
-                "was asked for. What is given up is the performance: a " +
-                "far-off-screen instance still costs a vertex fetch.",
+                "was asked for.",
             risk: "low",
             validation: [
                 "the recorded flag keeps an opted-in pool distinguishable " +

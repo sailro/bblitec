@@ -45,6 +45,25 @@ export interface PinnedPrefilterCubeShaders {
     readonly face: string;
 }
 
+export interface PinnedThinInstanceCullShaders {
+    readonly noColor: string;
+    readonly color: string;
+}
+
+export async function composeThinInstanceCullShaders(): Promise<PinnedThinInstanceCullShaders> {
+    const mod = await importPinnedModuleWithExports<{
+        CULL_WGSL_NO_COLOR: string;
+        CULL_WGSL_COLOR: string;
+    }>("mesh/thin-instance-gpu-culling.js", [
+        "CULL_WGSL_NO_COLOR",
+        "CULL_WGSL_COLOR",
+    ]);
+    return {
+        noColor: mod.CULL_WGSL_NO_COLOR,
+        color: mod.CULL_WGSL_COLOR,
+    };
+}
+
 function projectPrefilterCubeToSingleFace(wgsl: string): string {
     const replacements: readonly [string, string][] = [
         [

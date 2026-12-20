@@ -15,6 +15,7 @@ import type {
     PinnedDepthPyramidShaders,
     PinnedPrefilterCubeShaders,
     PinnedSsrShaders,
+    PinnedThinInstanceCullShaders,
 } from "./pinned-ssr.js";
 import type { ComposedVolumetricFogProgram } from "./pinned-volumetric-fog.js";
 import { lowerLocalCubemap } from "./lowering/local-cubemap-lowerer.js";
@@ -614,6 +615,7 @@ export interface UpstreamEmitOptions {
     esmShadows?: readonly ComposedEsmShadow[];
     depthPyramidShaders?: PinnedDepthPyramidShaders;
     prefilterCubeShader?: PinnedPrefilterCubeShaders;
+    thinInstanceCullShaders?: PinnedThinInstanceCullShaders;
     ssrShaders?: PinnedSsrShaders;
     volumetricFogPrograms?: readonly ComposedVolumetricFogProgram[];
     lightCookieBlitWgsl?: string;
@@ -1691,6 +1693,29 @@ ${lowerThinInstanceSync(context)}
                     output: "upstream/shaders/prefilter-cube-face.comp.native.wgsl",
                     data: `// ${provenance}\n${options.prefilterCubeShader.face}`,
                     entryPoint: "prefilterMain",
+                    family: "compute",
+                },
+            );
+        }
+        if (
+            features.includes("mesh:thin-instance-gpu-culling") &&
+            options.thinInstanceCullShaders
+        ) {
+            const provenance = context.provenance(
+                "src/mesh/thin-instance-gpu-culling.ts",
+                "prepareTiCull",
+            );
+            composedShaders.push(
+                {
+                    output: "upstream/shaders/thin-instance-cull.comp.native.wgsl",
+                    data: `// ${provenance}\n${options.thinInstanceCullShaders.noColor}`,
+                    entryPoint: "main",
+                    family: "compute",
+                },
+                {
+                    output: "upstream/shaders/thin-instance-cull-color.comp.native.wgsl",
+                    data: `// ${provenance}\n${options.thinInstanceCullShaders.color}`,
+                    entryPoint: "mainColor",
                     family: "compute",
                 },
             );

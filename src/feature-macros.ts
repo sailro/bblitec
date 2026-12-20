@@ -41,6 +41,10 @@ export const featureMacros: readonly FeatureMacro[] = [
     { macro: "BBLITE_GPU_RETIREMENT", anyOf: ["engine:gpu-retirement"] },
     { macro: "BBLITE_THIN_INSTANCES", anyOf: ["mesh:thin-instances"] },
     {
+        macro: "BBLITE_THIN_INSTANCE_GPU_CULLING",
+        anyOf: ["mesh:thin-instance-gpu-culling"],
+    },
+    {
         macro: "BBLITE_SCENE_NODE_TRANSFORMS",
         anyOf: ["scene:node-transforms", "scene:node-hierarchy"],
     },

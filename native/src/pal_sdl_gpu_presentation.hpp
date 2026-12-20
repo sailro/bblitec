@@ -1,6 +1,7 @@
 // Where an SDL_GPU renderer's frames land.
 #pragma once
 #include <bblite/features/gpu_retirement.hpp>
+#include <bblite/features/gpu_task_timing.hpp>
 #include <bblite/features/offscreen_surfaces.hpp>
 #include <bblite/features/workers.hpp>
 

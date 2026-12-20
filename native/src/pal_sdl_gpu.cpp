@@ -1,8 +1,10 @@
 #include <bblite/features/geometry_velocity.hpp>
+#include <bblite/features/compute_textures.hpp>
 #include <bblite/features/mesh_opacity.hpp>
 #include <bblite/features/render_task_transmission.hpp>
 #include <bblite/features/depth_resolve_task.hpp>
 #include <bblite/features/thin_instances.hpp>
+#include <bblite/features/thin_instance_gpu_culling.hpp>
 #include <bblite/features/has_depth_pyramid.hpp>
 #include <bblite/features/has_prefilter_cube.hpp>
 #include <bblite/features/has_ssr.hpp>
@@ -56,6 +58,9 @@
 #include <bblite/features/workers.hpp>
 
 #include "pal_sdl_gpu_scene.hpp"
+#if BBLITE_THIN_INSTANCES && BBLITE_THIN_INSTANCE_GPU_CULLING
+#include "pal_sdl_gpu_thin_cull.hpp"
+#endif
 #include "pal_sdl_gpu_presentation.hpp"
 #if BBLITE_SCREENSHOT_CAPTURE
 #include "pal_sdl_gpu_screenshot.hpp"
@@ -315,6 +320,9 @@ void release(GpuState& state) {
 #endif
 #if BBLITE_RENDERER_VOLUMETRIC_FOG
     state.volumetric_fog.reset();
+#endif
+#if BBLITE_THIN_INSTANCES && BBLITE_THIN_INSTANCE_GPU_CULLING
+    state.thin_cull.reset();
 #endif
     for (GpuState::StorageBuffer& storage : state.storage_buffers) {
         if (storage.buffer && !storage.borrowed_owner) {
@@ -3180,10 +3188,23 @@ public:
                                                     externals = nullptr,
                                                 [[maybe_unused]] std::optional<
                                                     pal::FunctionRef<SDL_GPURenderPass*()>>
-                                                    after_opaque = {}) {
-                        update_material_bindings(draw_context, engine, draw_lists.opaque,
-                                                 draw_pass_matrices, draw_meshes,
-                                                 bind_thin_buffers);
+                                                    after_opaque = {}
+#if BBLITE_THIN_INSTANCES && BBLITE_THIN_INSTANCE_GPU_CULLING
+                                                ,
+                                                const SdlThinCullPassOverrides* thin_cull = nullptr
+#endif
+                    ) {
+                        const bool opaque_bindings_synced =
+#if BBLITE_THIN_INSTANCES && BBLITE_THIN_INSTANCE_GPU_CULLING
+                            thin_cull && thin_cull->opaque_bindings_synced;
+#else
+                            false;
+#endif
+                        if (!opaque_bindings_synced) {
+                            update_material_bindings(draw_context, engine, draw_lists.opaque,
+                                                     draw_pass_matrices, draw_meshes,
+                                                     bind_thin_buffers);
+                        }
                         update_material_bindings(draw_context, engine, draw_lists.transparent,
                                                  draw_pass_matrices, draw_meshes,
                                                  bind_thin_buffers);
@@ -3454,8 +3475,16 @@ public:
                                 // which of the graph's compiled modules draws.
                                 if (draw_item.material_kind == upstream::RenderMaterialKind::node) {
 #if BBLITE_THIN_INSTANCES
-                                    synchronize_node_thin_draw(engine, draw_item, mesh,
-                                                               bind_thin_buffers);
+                                    const bool node_culled =
+#if BBLITE_THIN_INSTANCE_GPU_CULLING
+                                        thin_cull && thin_cull->find(draw.item_index) != nullptr;
+#else
+                                        false;
+#endif
+                                    if (!node_culled) {
+                                        synchronize_node_thin_draw(engine, draw_item, mesh,
+                                                                   bind_thin_buffers);
+                                    }
 #endif
                                     draw_node_variant(
                                         state, command, task_pass, draw_context, engine,
@@ -3536,12 +3565,17 @@ public:
 #endif
                         };
 #endif
-#if BBLITE_EXTERNAL_RENDERABLES
-                        draw_opaque_bucket(draw_lists.opaque, externals, draw_opaque_list,
-                                           draw_external);
-#else
-                    draw_opaque_list(draw_lists.opaque);
+                        {
+#if BBLITE_THIN_INSTANCES && BBLITE_THIN_INSTANCE_GPU_CULLING
+                            const SdlThinCullScope thin_cull_scope(draw_meshes, thin_cull);
 #endif
+#if BBLITE_EXTERNAL_RENDERABLES
+                            draw_opaque_bucket(draw_lists.opaque, externals, draw_opaque_list,
+                                               draw_external);
+#else
+                            draw_opaque_list(draw_lists.opaque);
+#endif
+                        }
 #if BBLITE_HAS_BILLBOARDS
                         if (draw_scene_billboard_stages) {
                             if (!draw_pass_matrices.view)
@@ -3864,6 +3898,20 @@ public:
                                     // `createRenderTask({clrColor:{0,0,0,0}})`.
                                     shadow_color.clear_color = SDL_FColor{0.0f, 0.0f, 0.0f, 0.0f};
                                 }
+                                ShaderPassMatrices caster_pass_matrices{
+                                    caster_view_projection.data(), &caster_view, nullptr};
+                                caster_pass_matrices.camera_position =
+                                    &task_camera_pass.camera_position;
+                                caster_pass_matrices.shadow_camera_facade = true;
+#if BBLITE_THIN_INSTANCES && BBLITE_THIN_INSTANCE_GPU_CULLING
+                                const SdlThinCullPassOverrides shadow_thin_cull =
+                                    run_sdl_thin_instance_cull(
+                                        state, command, graph_scene, engine, handle.value,
+                                        task.render.depth_layer, caster_view_projection,
+                                        caster_pass_matrices,
+                                        handle_at(task_draw_lists, handle).opaque, graph_meshes,
+                                        bind_thin_buffers, /*allow_colors=*/false);
+#endif
                                 auto caster_timing =
                                     sdl_timed_pass(command, timing_sequence.pass());
                                 SdlRenderPass shadow_pass{SDL_BeginGPURenderPass(
@@ -3872,17 +3920,23 @@ public:
                                 SdlGpuWriteDevice{}.write_vertex_uniform(
                                     command, 0, caster_view_projection.data(),
                                     sizeof(caster_view_projection));
-                                ShaderPassMatrices caster_pass_matrices{
-                                    caster_view_projection.data(), &caster_view, nullptr};
-                                caster_pass_matrices.camera_position =
-                                    &task_camera_pass.camera_position;
-                                caster_pass_matrices.shadow_camera_facade = true;
                                 draw_scene(graph_scene, graph_meshes, shadow_pass,
                                            state.shader_shadow_pipelines,
                                            state.shader_shadow_pipelines, caster_view_projection,
                                            task_camera, caster_pass_matrices, handle,
                                            handle_at(task_draw_lists, handle), nullptr, nullptr,
-                                           nullptr, nullptr, &generator);
+                                           nullptr, nullptr, &generator
+#if BBLITE_THIN_INSTANCES && BBLITE_THIN_INSTANCE_GPU_CULLING
+                                           ,
+                                           false
+#if BBLITE_HAS_TAA
+                                           ,
+                                           nullptr, {}
+#endif
+                                           ,
+                                           {}, nullptr, {}, nullptr, {}, &shadow_thin_cull
+#endif
+                                );
                                 shadow_pass.end();
                                 caster_timing.run();
 #if BBLITE_SHADOWS_ESM
@@ -3981,6 +4035,18 @@ public:
                                     continue;
                                 }
 #endif
+#if BBLITE_THIN_INSTANCES && BBLITE_THIN_INSTANCE_GPU_CULLING
+                                const SdlThinCullPassOverrides depth_thin_cull =
+                                    task_camera
+                                        ? run_sdl_thin_instance_cull(
+                                              state, command, graph_scene, engine, handle.value,
+                                              task.render.depth_layer, task_matrix,
+                                              task_pass_matrices,
+                                              handle_at(task_draw_lists, handle).opaque,
+                                              graph_meshes, bind_thin_buffers,
+                                              /*allow_colors=*/false)
+                                        : SdlThinCullPassOverrides{};
+#endif
                                 auto depth_timing = sdl_timed_pass(command, timing_sequence.pass());
                                 SdlRenderPass task_pass{
                                     SDL_BeginGPURenderPass(command, nullptr, 0, &task_depth)};
@@ -4001,7 +4067,12 @@ public:
                                            nullptr, {}
 #endif
                                            ,
-                                           depth_target);
+                                           depth_target
+#if BBLITE_THIN_INSTANCES && BBLITE_THIN_INSTANCE_GPU_CULLING
+                                           ,
+                                           nullptr, {}, nullptr, {}, &depth_thin_cull
+#endif
+                                );
                                 task_pass.end();
                                 depth_timing.run();
                                 if (target.depth_copy)
@@ -4228,6 +4299,15 @@ public:
                                 }
                             };
                             apply_segment_store_op();
+#if BBLITE_THIN_INSTANCES && BBLITE_THIN_INSTANCE_GPU_CULLING
+                            const SdlThinCullPassOverrides color_thin_cull =
+                                task_camera
+                                    ? run_sdl_thin_instance_cull(
+                                          state, command, graph_scene, engine, handle.value,
+                                          task.render.depth_layer, task_matrix, task_pass_matrices,
+                                          pass_draw_lists.opaque, graph_meshes, bind_thin_buffers)
+                                    : SdlThinCullPassOverrides{};
+#endif
                             auto color_timing = sdl_timed_pass(command, timing_sequence.pass());
                             SdlRenderPass task_pass{SDL_BeginGPURenderPass(command, &target_info, 1,
                                                                            task_depth_pointer)};
@@ -4305,7 +4385,12 @@ public:
 #endif
                                        ,
                                        task_shader_target, &pass_breaks, resume_pass,
-                                       task_externals, after_opaque_fog);
+                                       task_externals, after_opaque_fog
+#if BBLITE_THIN_INSTANCES && BBLITE_THIN_INSTANCE_GPU_CULLING
+                                       ,
+                                       &color_thin_cull
+#endif
+                            );
                             if (task.render.scene_stages && !task.render.split_linear_opaque) {
 #if BBLITE_HAS_TEXT
                                 // The scene's text, bound for this pass's
@@ -4461,6 +4546,16 @@ public:
 #endif
                             );
 #endif
+                            const ShaderPassMatrices geometry_pass_matrices =
+                                task_geometry_pass.pass();
+#if BBLITE_THIN_INSTANCES && BBLITE_THIN_INSTANCE_GPU_CULLING
+                            const SdlThinCullPassOverrides geometry_thin_cull =
+                                run_sdl_thin_instance_cull(
+                                    state, command, graph_scene, engine, handle.value, 0u,
+                                    geometry_matrix, geometry_pass_matrices,
+                                    handle_at(task_draw_lists, handle).opaque, graph_meshes,
+                                    bind_thin_buffers);
+#endif
                             const auto geometry_timing =
                                 sdl_timed_pass(command, timing_sequence.pass());
                             SdlRenderPass task_pass{SDL_BeginGPURenderPass(
@@ -4478,9 +4573,20 @@ public:
                                     geometry_pass.camera);
                             draw_scene(graph_scene, graph_meshes, task_pass, {}, {},
                                        geometry_matrix, task_geometry_pass.camera,
-                                       task_geometry_pass.pass(), handle,
+                                       geometry_pass_matrices, handle,
                                        handle_at(task_draw_lists, handle), &task, &geometry_params,
-                                       geometry.params, &geometry.velocity);
+                                       geometry.params, &geometry.velocity
+#if BBLITE_THIN_INSTANCES && BBLITE_THIN_INSTANCE_GPU_CULLING
+                                       ,
+                                       nullptr, false
+#if BBLITE_HAS_TAA
+                                       ,
+                                       nullptr, {}
+#endif
+                                       ,
+                                       {}, nullptr, {}, nullptr, {}, &geometry_thin_cull
+#endif
+                            );
 #if BBLITE_GEOMETRY_TASK_FAMILIES
                             // The previous view-projection is a property of the
                             // TASK, tracked only when a composed family reads it.
@@ -5365,6 +5471,14 @@ public:
             if (external_frame)
                 external_frame->encode(command);
 #endif
+#if BBLITE_THIN_INSTANCES && BBLITE_THIN_INSTANCE_GPU_CULLING
+            const SdlThinCullPassOverrides main_thin_cull =
+                camera ? run_sdl_thin_instance_cull(
+                             state, command, scene, engine, invalid_handle, 0u, matrix,
+                             frame_pass_matrices, render_plan.draw_lists.opaque, state.meshes,
+                             bind_thin_buffers)
+                       : SdlThinCullPassOverrides{};
+#endif
             SdlRenderPass pass{SDL_BeginGPURenderPass(command, &color_info, 1, &depth_info)};
             set_pass_camera_viewport(pass, scene, engine, camera, width, height);
             bool scene_matrix_bound = true;
@@ -5449,8 +5563,16 @@ public:
             };
 #endif
             ShaderPassMatrices active_shader_pass = frame_pass_matrices;
-            update_material_bindings(scene, engine, render_plan.draw_lists.opaque,
-                                     active_shader_pass, *pass_meshes, bind_thin_buffers);
+            const bool main_opaque_bindings_synced =
+#if BBLITE_THIN_INSTANCES && BBLITE_THIN_INSTANCE_GPU_CULLING
+                main_thin_cull.opaque_bindings_synced;
+#else
+                false;
+#endif
+            if (!main_opaque_bindings_synced) {
+                update_material_bindings(scene, engine, render_plan.draw_lists.opaque,
+                                         active_shader_pass, *pass_meshes, bind_thin_buffers);
+            }
             update_material_bindings(scene, engine, render_plan.draw_lists.transparent,
                                      active_shader_pass, *pass_meshes, bind_thin_buffers);
             const auto draw_render_one =
@@ -5569,7 +5691,15 @@ public:
                     // which the plan carries on the item.
                     if (item.material_kind == upstream::RenderMaterialKind::node) {
 #if BBLITE_THIN_INSTANCES
-                        synchronize_node_thin_draw(engine, item, mesh, bind_thin_buffers);
+                        const bool node_culled =
+#if BBLITE_THIN_INSTANCE_GPU_CULLING
+                            main_thin_cull.find(draw.item_index) != nullptr;
+#else
+                            false;
+#endif
+                        if (!node_culled) {
+                            synchronize_node_thin_draw(engine, item, mesh, bind_thin_buffers);
+                        }
 #endif
                         draw_node_variant(state, command, pass, *pass_scene, engine,
                                           pass_scene_block, pass_lights_block, draw, mesh,
@@ -5654,12 +5784,17 @@ public:
 #endif
                     break;
                 case upstream::RenderStage::opaque:
-#if BBLITE_EXTERNAL_RENDERABLES
-                    draw_opaque_bucket(render_plan.draw_lists.opaque, externals,
-                                       draw_render_list, draw_external);
-#else
-                    draw_render_list(render_plan.draw_lists.opaque);
+                    {
+#if BBLITE_THIN_INSTANCES && BBLITE_THIN_INSTANCE_GPU_CULLING
+                        const SdlThinCullScope thin_cull_scope(*pass_meshes, &main_thin_cull);
 #endif
+#if BBLITE_EXTERNAL_RENDERABLES
+                        draw_opaque_bucket(render_plan.draw_lists.opaque, externals,
+                                           draw_render_list, draw_external);
+#else
+                        draw_render_list(render_plan.draw_lists.opaque);
+#endif
+                    }
 #if BBLITE_HAS_SPRITE_RENDERER
                     if (has_scene_sprite_pass) {
                         record_scene_sprite_pass(command, pass, engine, scene_sprite_pass,
