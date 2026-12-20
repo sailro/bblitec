@@ -84,6 +84,7 @@ export function emitEngineCall(
     args: readonly EngineOperand[],
     node: ts.Node,
     expression: IrExpression,
+    factoredInit?: string,
 ): EngineSpelled | undefined {
     const operation = engineOperation(name);
     if (!operation) return undefined;
@@ -275,6 +276,19 @@ export function emitEngineCall(
             ? cpp
             : runtimeMeshCreationCpp(requireEngine(), profile, cpp);
     const preparedEntry = options.preparedCalls.get(expression);
+    if (factoredInit !== undefined && preparedEntry?.factored) {
+        const created = profiled(
+            spelledCall(
+                preparedEntry.factored.create(
+                    preparedEntry.engineless ? "" : requireEngine(),
+                ),
+            ),
+        );
+        return {
+            cpp: `${factoredInit}(${created})`,
+            ...result,
+        };
+    }
     const spell = preparedEntry?.spell ?? operation.spellOperands;
     if (spell)
         return {
@@ -603,6 +617,27 @@ export function emitEngineRenderTargetColorTexture(
         cpp: `bbl::StoredTexture{bbl::retained_render_texture(${requireEngineCpp(options.engine, node)}, bbl::render_target_texture(${rtCpp}))}`,
         handle: "texture",
     };
+}
+
+/** Spells the shared post-creation statements of a factored prepared call. */
+export function emitEngineFactoredPostCreate(
+    options: EngineEmissionOptions,
+    name: string,
+    args: readonly EngineOperand[],
+    node: ts.Node,
+    expression: IrExpression,
+    target: string,
+): string | undefined {
+    const preparedEntry = options.preparedCalls.get(expression);
+    if (!preparedEntry?.factored) return undefined;
+    const engine = preparedEntry.engineless
+        ? ""
+        : requireEngineCpp(options.engine, node);
+    return preparedEntry.factored.postCreate(
+        engine,
+        target,
+        args.map((operand) => spelledField(operand, name)),
+    );
 }
 
 /** Spells a statement method call on an engine handle (`EngineEmission.method`). */

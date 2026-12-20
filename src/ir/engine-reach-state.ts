@@ -413,6 +413,16 @@ export interface PreparedCallEntry {
     readonly textureStorage?: PreparedTextureStorage;
     readonly engineless?: true;
     readonly spell: PreparedCall;
+    /** Optional factored form for multi-arm case-split chains: `create` produces the handle per arm, `postCreate` runs identical post-creation writes once per group. */
+    readonly factored?: {
+        readonly key: string;
+        readonly create: (engine: string) => string;
+        readonly postCreate: (
+            engine: string,
+            target: string,
+            args: readonly import("../engine-operations.js").SpelledField[],
+        ) => string;
+    };
 }
 
 /** Constructs a described prepared call. */

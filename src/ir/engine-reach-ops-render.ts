@@ -3868,7 +3868,77 @@ export function reachRenderOperation(
                 );
             // A default only the run knows is written once the material
             // is made, as the pin's creation stores it.
-            else
+            else {
+                const defaultSpec = runtimeDefaults.map((u) => [
+                    u.index,
+                    u.spreadIndex ?? -1,
+                    u.name,
+                    u.lifted,
+                    u.components,
+                ]);
+                const postCreate = (
+                    engine: string,
+                    target: string,
+                    operands: readonly SpelledField[],
+                ): string => {
+                    const uniforms = spelledOperand(
+                        call,
+                        name,
+                        operands,
+                    )(0).field?.("uniforms");
+                    const entries = uniforms?.elements?.();
+                    const spreadBindings = new Map<number, string>();
+                    const spreadDecls: string[] = [];
+                    const writes = runtimeDefaults.map((uniform) => {
+                        if (uniform.spreadIndex !== undefined) {
+                            let spreadVar = spreadBindings.get(uniform.index);
+                            if (!spreadVar) {
+                                const spread = uniforms?.elementAt?.(
+                                    uniform.index,
+                                );
+                                if (!spread?.boxed)
+                                    refuse(
+                                        options.node,
+                                        `Shader uniform default '${uniform.name}' is not spelled here.`,
+                                    );
+                                spreadVar = `spread_${uniform.index}`;
+                                spreadBindings.set(uniform.index, spreadVar);
+                                spreadDecls.push(
+                                    `const auto ${spreadVar} = ${spread.boxed()};`,
+                                );
+                            }
+                            const defExpr = `bbl::ir::get(bbl::ir::element(${spreadVar}, ${uniform.spreadIndex}.0), "defaultValue")`;
+                            const valueCpp =
+                                uniform.components === 1
+                                    ? `bbl::ir::to_number(${defExpr})`
+                                    : `bbl::ir::tuple_numbers(${defExpr}, ${uniform.components})`;
+                            return `${shaderUniformByNameCpp(
+                                engine,
+                                target,
+                                stringLiteral(uniform.name),
+                                valueCpp,
+                            )};`;
+                        }
+                        const entry =
+                            uniforms?.elementAt?.(uniform.index) ??
+                            entries?.[uniform.index];
+                        const value =
+                            (uniform.lifted
+                                ? entry
+                                : entry?.field?.("defaultValue")) ??
+                            refuse(
+                                options.node,
+                                `Shader uniform default '${uniform.name}' is not spelled here.`,
+                            );
+                        return `${shaderUniformByNameCpp(
+                            engine,
+                            target,
+                            stringLiteral(uniform.name),
+                            runtimeUniformValueCpp(value, uniform.components),
+                        )};`;
+                    });
+                    return [...spreadDecls, ...writes].join(" ");
+                };
                 state.preparedCalls.set(
                     call,
                     preparedCall(
@@ -3878,83 +3948,25 @@ export function reachRenderOperation(
                             atRunTime,
                             id,
                             transmissive,
-                            runtimeDefaults.map((u) => [
-                                u.index,
-                                u.spreadIndex ?? -1,
-                                u.name,
-                                u.lifted,
-                                u.components,
-                            ]),
+                            defaultSpec,
                         ),
-                        (engine, operands) => {
-                            const uniforms = spelledOperand(
-                                call,
-                                name,
-                                operands,
-                            )(0).field?.("uniforms");
-                            const entries = uniforms?.elements?.();
-                            const spreadBindings = new Map<number, string>();
-                            const spreadDecls: string[] = [];
-                            const writes = runtimeDefaults.map((uniform) => {
-                                if (uniform.spreadIndex !== undefined) {
-                                    let spreadVar = spreadBindings.get(
-                                        uniform.index,
-                                    );
-                                    if (!spreadVar) {
-                                        const spread = uniforms?.elementAt?.(
-                                            uniform.index,
-                                        );
-                                        if (!spread?.boxed)
-                                            refuse(
-                                                options.node,
-                                                `Shader uniform default '${uniform.name}' is not spelled here.`,
-                                            );
-                                        spreadVar = `spread_${uniform.index}`;
-                                        spreadBindings.set(
-                                            uniform.index,
-                                            spreadVar,
-                                        );
-                                        spreadDecls.push(
-                                            `const auto ${spreadVar} = ${spread.boxed()};`,
-                                        );
-                                    }
-                                    const defExpr = `bbl::ir::get(bbl::ir::element(${spreadVar}, ${uniform.spreadIndex}.0), "defaultValue")`;
-                                    const valueCpp =
-                                        uniform.components === 1
-                                            ? `bbl::ir::to_number(${defExpr})`
-                                            : `bbl::ir::tuple_numbers(${defExpr}, ${uniform.components})`;
-                                    return `${shaderUniformByNameCpp(
-                                        engine,
-                                        "material",
-                                        stringLiteral(uniform.name),
-                                        valueCpp,
-                                    )};`;
-                                }
-                                const entry =
-                                    uniforms?.elementAt?.(uniform.index) ??
-                                    entries?.[uniform.index];
-                                const value =
-                                    (uniform.lifted
-                                        ? entry
-                                        : entry?.field?.("defaultValue")) ??
-                                    refuse(
-                                        options.node,
-                                        `Shader uniform default '${uniform.name}' is not spelled here.`,
-                                    );
-                                return `${shaderUniformByNameCpp(
-                                    engine,
-                                    "material",
-                                    stringLiteral(uniform.name),
-                                    runtimeUniformValueCpp(
-                                        value,
-                                        uniform.components,
-                                    ),
-                                )};`;
-                            });
-                            return `[&]() { const auto material = ${creation(engine)}; ${[...spreadDecls, ...writes].join(" ")} return material; }()`;
+                        (engine, operands) =>
+                            `[&]() { const auto material = ${creation(engine)}; ${postCreate(engine, "material", operands)} return material; }()`,
+                        {
+                            factored: {
+                                key: JSON.stringify([
+                                    name,
+                                    slot,
+                                    atRunTime,
+                                    defaultSpec,
+                                ]),
+                                create: creation,
+                                postCreate,
+                            },
                         },
                     ),
                 );
+            }
             return {
                 kind: "material",
                 value: {

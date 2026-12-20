@@ -1354,6 +1354,7 @@ export function analyzeNativeAllocations(
         lengthReads,
         frozenTargets,
         mutatedAllocations,
+        assignCopies,
     } = checkNativeUses({
         program,
         checker,
@@ -1431,6 +1432,18 @@ export function analyzeNativeAllocations(
     // The fields a spread copies into a literal's field slot, and
     // whether a member of the literal sets the field too.
     const spreadCopies = new Map<FlowNode, SpreadCopy[]>();
+    for (const [target, sources] of assignCopies)
+        for (const held of holds(target)) {
+            if (!isLayout(held) || !isCandidate(held)) continue;
+            for (const source of sources)
+                for (const each of held.fields) {
+                    const slot = field(held, each.name);
+                    spreadCopies.set(slot, [
+                        ...(spreadCopies.get(slot) ?? []),
+                        { object: source, name: each.name, set: false },
+                    ]);
+                }
+        }
     const primitiveKindOf = (
         rep: IrRepresentation,
     ): "number" | "string" | "boolean" | "bigint" | undefined =>
@@ -2904,6 +2917,14 @@ export function analyzeNativeAllocations(
                         held.element.values,
                         `elements boxed for dynamic ${isSetSite(held) ? "iterator" : "Object.entries"} at ${site(source.node)}`,
                     );
+                else if (isLayout(held) && isCandidate(held))
+                    for (const layout of members(find(held)).filter(isLayout))
+                        for (const field of layout.fields)
+                            escapeAll(
+                                fields.get(`${layout.id}.${field.name}`)
+                                    ?.values ?? [],
+                                `field ${field.name} boxed for Object.entries at ${site(source.node)}`,
+                            );
         for (const [spreadCall, spreadExpr, targetFn] of tupleSpreadCalls) {
             const held = holds(spreadExpr);
             const isNativeTuple = (expr: IrExpression): boolean => {
@@ -3170,6 +3191,110 @@ export function analyzeNativeAllocations(
                                             ?.values ?? [],
                                         `field ${name} receives a dynamic spread copy at ${site(source.node)}`,
                                     );
+                        }
+                    }
+            }
+        }
+        // Native `Object.assign(target, ...sources)`: target and sources stay native together.
+        for (const [target, sources] of assignCopies) {
+            const targetHeld = holds(target);
+            const allAlive =
+                targetHeld.length > 0 &&
+                !untracked(target) &&
+                targetHeld.every(
+                    (each) =>
+                        isLayout(each) &&
+                        isCandidate(each) &&
+                        !escaped.has(find(each)),
+                ) &&
+                sources.every((source) => {
+                    const srcHeld = holds(source);
+                    return (
+                        srcHeld.length > 0 &&
+                        !untracked(source) &&
+                        srcHeld.every(
+                            (each) =>
+                                isLayout(each) &&
+                                isCandidate(each) &&
+                                !escaped.has(find(each)),
+                        )
+                    );
+                });
+            if (!allAlive) {
+                escapeAll(
+                    targetHeld,
+                    `Object.assign with a dynamic target or source at ${site(target.node)}`,
+                );
+                for (const source of sources)
+                    escapeAll(
+                        holds(source),
+                        `Object.assign with a dynamic target or source at ${site(source.node)}`,
+                    );
+            } else {
+                const targetRoots = new Set(targetHeld.map(find));
+                const targetLayouts = [...targetRoots].flatMap((root) =>
+                    members(root).filter(isLayout),
+                );
+                for (const source of sources)
+                    for (const from of holds(source)) {
+                        if (!isLayout(from) || escaped.has(find(from)))
+                            continue;
+                        const fromLayouts = members(find(from)).filter(
+                            isLayout,
+                        );
+                        for (const name of fieldNames(fromLayouts)) {
+                            const fromSlots = fromLayouts
+                                .map((layout) =>
+                                    fields.get(`${layout.id}.${name}`),
+                                )
+                                .filter(
+                                    (slot): slot is FlowNode =>
+                                        slot !== undefined,
+                                );
+                            const fromValues = fromSlots.flatMap((slot) => [
+                                ...slot.values,
+                            ]);
+                            const fromNative =
+                                fromValues.length > 0 &&
+                                fromValues.every(
+                                    (each) =>
+                                        isCandidate(each) &&
+                                        !escaped.has(find(each)),
+                                );
+                            const toSlots = targetLayouts
+                                .map((layout) =>
+                                    fields.get(`${layout.id}.${name}`),
+                                )
+                                .filter(
+                                    (slot): slot is FlowNode =>
+                                        slot !== undefined,
+                                );
+                            const toValues = toSlots.flatMap((slot) => [
+                                ...slot.values,
+                            ]);
+                            const toEscaped =
+                                toSlots.some(
+                                    (slot) =>
+                                        escapedFields.has(slot) ||
+                                        hasNonAllocationStore(slot),
+                                ) ||
+                                toValues.some(
+                                    (each) =>
+                                        !isCandidate(each) ||
+                                        escaped.has(find(each)),
+                                );
+                            if (!fromNative)
+                                for (const layout of targetLayouts)
+                                    escapeAll(
+                                        fields.get(`${layout.id}.${name}`)
+                                            ?.values ?? [],
+                                        `field ${name} receives a dynamic Object.assign copy at ${site(source.node)}`,
+                                    );
+                            if (toEscaped)
+                                escapeAll(
+                                    fromValues,
+                                    `field ${name} is copied into a dynamic Object.assign target field at ${site(source.node)}`,
+                                );
                         }
                     }
             }
@@ -3644,6 +3769,51 @@ export function analyzeNativeAllocations(
         }
         return false;
     };
+    // Refine `reshaped` using whole-program `untracked` and escape analysis for
+    // `Object.assign` calls: a mixed tracked + untracked source can carry excess
+    // own properties at run time and reshape `target`, so `sealedMethodCalls`
+    // and `IrStorage.field` must treat `target` as reshaped.
+    const reshapedLayouts = new Map(reshaped);
+    let assignReshaped = true;
+    while (assignReshaped) {
+        assignReshaped = false;
+        for (const [
+            at,
+            targetNode,
+            sourceNodes,
+            sourceExprs,
+        ] of flow.objectAssigns) {
+            const why = `Object.assign at ${site(at.node)}`;
+            const fixedCall =
+                at.kind === "call" &&
+                at.arguments.length >= 2 &&
+                at.arguments.every((arg) => !arg.spread) &&
+                sourceExprs.length === sourceNodes.length;
+            for (const allocation of targetNode.values) {
+                if (!isLayout(allocation) || reshapedLayouts.has(allocation))
+                    continue;
+                const safe =
+                    fixedCall &&
+                    sourceExprs.every(
+                        (sourceExpr, index) =>
+                            !untracked(sourceExpr) &&
+                            sourceNodes[index]!.values.length > 0 &&
+                            sourceNodes[index]!.values.every(
+                                (s) =>
+                                    isLayout(s) &&
+                                    s.kind === "literal" &&
+                                    !reshapedLayouts.has(s) &&
+                                    isCandidate(s) &&
+                                    !escaped.has(find(s)),
+                            ),
+                    );
+                if (!safe) {
+                    reshapedLayouts.set(allocation, why);
+                    assignReshaped = true;
+                }
+            }
+        }
+    }
     for (const [call, targets] of closedMethodCalls) {
         if (
             targets.length !== 1 ||
@@ -3658,7 +3828,7 @@ export function analyzeNativeAllocations(
             recvHolds.every(
                 (each) =>
                     isLayout(each) &&
-                    !reshaped.has(each) &&
+                    !reshapedLayouts.has(each) &&
                     !leakedAllocations.has(each) &&
                     (!each.class || !subclassed.has(each.class)),
             )
@@ -3746,5 +3916,6 @@ export function analyzeNativeAllocations(
         promises,
         variantPlaces,
         functionRefs,
+        reshaped: reshapedLayouts,
     };
 }

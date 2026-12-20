@@ -465,8 +465,20 @@ function engineOriginated(
         : options.engine;
     return {
         handleType: (handle) => engine(() => emission.handleType(handle)),
-        call: (name, args, node, expression) =>
-            engine(() => emission.call(name, args, node, expression)),
+        call: (name, args, node, expression, factoredInit) =>
+            engine(() =>
+                emission.call(name, args, node, expression, factoredInit),
+            ),
+        factoredPostCreate: (name, args, node, expression, target) =>
+            engine(() =>
+                emission.factoredPostCreate(
+                    name,
+                    args,
+                    node,
+                    expression,
+                    target,
+                ),
+            ),
         inTest: (object, key) => engine(() => emission.inTest(object, key)),
         read: (object, name, site) =>
             uiElementRead(
@@ -602,6 +614,10 @@ function engineProgram(
             return spelling?.kind === STORE_SPELLING_KIND.loweredFlat
                 ? spelling
                 : undefined;
+        },
+        factoredCallKey: (call) => {
+            if (lowered.reach.runtimeMeshes.has(call)) return undefined;
+            return lowered.reach.preparedCalls.get(call)?.factored?.key;
         },
         native,
         // A realm's document is made before its entry runs (`realmBody`).

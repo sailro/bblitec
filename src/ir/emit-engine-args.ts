@@ -86,7 +86,16 @@ export interface EngineEmission {
         args: readonly EngineOperand[],
         node: ts.Node,
         expression: IrExpression,
+        factoredInit?: string,
     ): EngineSpelled | undefined;
+    /** Spells the shared post-creation statements of a factored prepared call (`target` the created handle variable). */
+    factoredPostCreate(
+        name: string,
+        args: readonly EngineOperand[],
+        node: ts.Node,
+        expression: IrExpression,
+        target: string,
+    ): string | undefined;
     /**
      * `key in object` on a handle-held object, where the engine answers
      * it (a scene node's `thinInstances`); undefined for another key.

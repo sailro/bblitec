@@ -105,7 +105,7 @@ export function analyzeStorage(
         bindNatives,
         decideUnchecked,
     } = resolver;
-    const { nodes, fields, reshaped, fieldType, storedNode } = flow;
+    const { nodes, fields, fieldType, storedNode } = flow;
 
     const natives = analyzeNativeAllocations(
         program,
@@ -334,14 +334,14 @@ export function analyzeStorage(
             if (
                 !layout ||
                 !isLayout(layout) ||
-                reshaped.has(layout) ||
+                natives.reshaped.has(layout) ||
                 !others.every(
                     (other) =>
                         isLayout(other) &&
                         other.kind === "literal" &&
                         layout.kind === "literal" &&
                         keys(other) === keys(layout) &&
-                        !reshaped.has(other),
+                        !natives.reshaped.has(other),
                 )
             )
                 return undefined;

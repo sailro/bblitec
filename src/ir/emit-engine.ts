@@ -15,6 +15,7 @@ import {
 } from "./emit-engine-args.js";
 import {
     emitEngineCall,
+    emitEngineFactoredPostCreate,
     emitEngineMethod,
     emitEnginePartsTexture,
     emitEngineRenderTargetColorTexture,
@@ -54,8 +55,17 @@ export {
 export function engineEmission(options: EngineEmissionOptions): EngineEmission {
     return {
         handleType: engineObjectCppType,
-        call: (name, args, node, expression) =>
-            emitEngineCall(options, name, args, node, expression),
+        call: (name, args, node, expression, factoredInit) =>
+            emitEngineCall(options, name, args, node, expression, factoredInit),
+        factoredPostCreate: (name, args, node, expression, target) =>
+            emitEngineFactoredPostCreate(
+                options,
+                name,
+                args,
+                node,
+                expression,
+                target,
+            ),
         inTest: (object, key) => emitEngineInTest(options, object, key),
         read: (object, name, site) =>
             emitEngineRead(options, object, name, site),

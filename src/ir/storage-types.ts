@@ -155,6 +155,8 @@ export interface NativeGroups {
             readonly result: NativeElement;
         }
     >;
+    /** Layouts reshaped after creation, refined with whole-program untracked/escape analysis. */
+    readonly reshaped: ReadonlyMap<IrLayout, string>;
 }
 
 /** The `type` of a binary view site that is a DataView, not a typed array. */

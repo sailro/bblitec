@@ -887,3 +887,93 @@ console.log(a === getOther(), calls);
     assert.doesNotMatch(emitted.cpp, /unbox_engine<bbl::UiElementHandle>/);
     assert.doesNotMatch(emitted.cpp, /nullable_engine\(/);
 });
+
+test("keeps fixed-field structs native across Object.assign and Object.entries", () => {
+    const fileName = "native-assign-entries-d3.ts";
+    const source = `
+function makeState() {
+    return { x: 1, y: 2, label: "idle" };
+}
+const state = makeState();
+Object.assign(state, makeState());
+const packed = { u0: [1, 2, 3, 4], u1: [5, 6, 7, 8] };
+for (const [k, v] of Object.entries(packed)) {
+    console.log(k, v);
+}
+console.log(state.x, state.y, state.label, packed.u0[0]);
+`;
+    const { program, checker, sourceFile } = createCompilerProgram(
+        source,
+        fileName,
+    );
+    const ir = lowerProgram(program, checker, sourceFile);
+    const storage = analyzeStorage(ir, checker);
+    const stateLocal = ir.functions
+        .flatMap((fn) => fn.locals)
+        .find((local) => local.name === "state");
+    assert.ok(stateLocal, "state should exist");
+    assert.equal(storage.representation(stateLocal).kind, "struct");
+    const packedLocal = ir.functions
+        .flatMap((fn) => fn.locals)
+        .find((local) => local.name === "packed");
+    assert.ok(packedLocal, "packed should exist");
+    assert.equal(storage.representation(packedLocal).kind, "struct");
+
+    const emitted = compileIrSource(source, { fileName });
+    assert.doesNotMatch(emitted.cpp, /bbl::ir::object_assign\(/);
+    assert.doesNotMatch(emitted.cpp, /bbl::ir::object_entries\(/);
+    assert.match(emitted.cpp, /->f0_x = /);
+    assert.match(emitted.cpp, /->f0_u0/);
+
+    // Edge cases: mixed dynamic target field, await arguments, and double-optional source.
+    const edgeSource = `
+interface Box { a: string | number[]; }
+const dst: Box = { a: "hi" };
+const src = { a: [1, 2] };
+Object.assign(dst, src);
+
+async function assignAsync() {
+    const a = { n: 1 };
+    const b = { n: 2 };
+    const getA = async () => a;
+    const getB = async () => b;
+    const merged = Object.assign(await getA(), await getB());
+    console.log(merged.n);
+}
+let maybeSrc: { n: number } | null | undefined = Math.random() > 0.5 ? { n: 3 } : null;
+if (Math.random() > 0.8) maybeSrc = undefined;
+const target = { n: 0 };
+Object.assign(target, maybeSrc);
+console.log(dst.a, target.n);
+void assignAsync();
+`;
+    const edgeEmitted = compileIrSource(edgeSource, {
+        fileName: "native-assign-edges-d3.ts",
+    });
+    assert.match(edgeEmitted.cpp, /->f0_a = t\d+->f0_a/);
+    assert.match(edgeEmitted.cpp, /t\d+\.has_value\(\) && \(\*t\d+\)/);
+
+    // Unsafe Object.assign sources (spread literal, mixed tracked+untracked, top/generic types)
+    // must mark target as reshaped so dynamic shape-slot reads are NOT emitted.
+    const unsafeSource = `
+const tSpread = { x: 1 };
+const extra: { x: number } = { x: 2, y: 3 } as { x: number };
+const spreadSrc = { ...extra };
+Object.assign(tSpread, spreadSrc);
+
+const tMixed = { x: 1 };
+const ext = JSON.parse('{"x":2,"extra":9}') as { x: number };
+const mixedSrc: { x: number } = Math.random() > 0.5 ? { x: 2 } : ext;
+Object.assign(tMixed, mixedSrc);
+
+const tTop = { x: 1 };
+const topSrc: {} = Math.random() > 0.5 ? { x: 2 } : { x: 2, z: 4 };
+Object.assign(tTop, topSrc);
+
+console.log(tSpread.x, tMixed.x, tTop.x);
+`;
+    const unsafeEmitted = compileIrSource(unsafeSource, {
+        fileName: "unsafe-assign-reshape-d3.ts",
+    });
+    assert.doesNotMatch(unsafeEmitted.cpp, /bbl::ir::field\(/);
+});

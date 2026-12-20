@@ -149,6 +149,10 @@ export interface NativeUsesResult {
     readonly lengthReads: ReadonlySet<ArraySite>;
     readonly frozenTargets: readonly IrExpression[];
     readonly mutatedAllocations: ReadonlySet<Allocation>;
+    readonly assignCopies: readonly (readonly [
+        IrExpression,
+        readonly IrExpression[],
+    ])[];
 }
 
 /**
@@ -212,6 +216,7 @@ export function checkNativeUses(context: NativeUsesContext): NativeUsesResult {
     const boxedValueSources: IrExpression[] = [];
     const frozenTargets: IrExpression[] = [];
     const mutatedAllocations = new Set<Allocation>();
+    const assignCopies: [IrExpression, IrExpression[]][] = [];
     // Calls consumed directly by a native `for...of`, `new Set(...)`, `Array.from(...)`, or array spread.
     const nativeConsumedCalls = new Set<IrExpression>();
     for (const fn of program.functions)
@@ -1283,11 +1288,62 @@ export function checkNativeUses(context: NativeUsesContext): NativeUsesResult {
                             use(
                                 entriesArg,
                                 (native) =>
+                                    fixedFields(native) ||
                                     isDictionarySite(native) ||
                                     isJsonSite(native),
                             );
-                            if (!nativeConsumedCalls.has(value))
+                            if (
+                                !nativeConsumedCalls.has(value) ||
+                                holds(entriesArg).some(isLayout)
+                            )
                                 boxedValueSources.push(entriesArg);
+                        } else if (
+                            value.callee.kind === "intrinsic" &&
+                            value.callee.name === "Object.assign" &&
+                            value.arguments.length >= 2 &&
+                            value.arguments.every((arg) => !arg.spread) &&
+                            holds(value.arguments[0]!.value).length > 0 &&
+                            holds(value.arguments[0]!.value).every(
+                                (native) =>
+                                    isLayout(native) && isCandidate(native),
+                            ) &&
+                            value.arguments
+                                .slice(1)
+                                .every(
+                                    (arg) =>
+                                        holds(arg.value).length > 0 &&
+                                        holds(arg.value).every(
+                                            (native) =>
+                                                isCandidate(native) &&
+                                                fixedFields(native),
+                                        ),
+                                )
+                        ) {
+                            const target = value.arguments[0]!.value;
+                            const sources = value.arguments
+                                .slice(1)
+                                .map((arg) => arg.value);
+                            const targetLayouts =
+                                holds(target).filter(isLayout);
+                            const allFieldsPresent = sources.every((source) =>
+                                holds(source)
+                                    .filter(isLayout)
+                                    .every((srcLayout) =>
+                                        srcLayout.fields.every((f) =>
+                                            targetLayouts.every((dstLayout) =>
+                                                hasField(f.name)(dstLayout),
+                                            ),
+                                        ),
+                                    ),
+                            );
+                            if (allFieldsPresent) {
+                                for (const each of holds(target))
+                                    mutatedAllocations.add(each);
+                                use(target, isLayout);
+                                for (const source of sources)
+                                    use(source, fixedFields);
+                                assignCopies.push([target, sources]);
+                            }
                         } else if (
                             value.callee.kind === "intrinsic" &&
                             value.callee.name === "Array.isArray" &&
@@ -2038,6 +2094,7 @@ export function checkNativeUses(context: NativeUsesContext): NativeUsesResult {
                             use(
                                 entriesObject,
                                 (native) =>
+                                    fixedFields(native) ||
                                     isDictionarySite(native) ||
                                     isJsonSite(native),
                             );
@@ -2098,5 +2155,6 @@ export function checkNativeUses(context: NativeUsesContext): NativeUsesResult {
         lengthReads,
         frozenTargets,
         mutatedAllocations,
+        assignCopies,
     };
 }

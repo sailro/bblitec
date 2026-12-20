@@ -66,7 +66,6 @@ import {
 
 /** The library calls that define or delete properties of their first argument. */
 const PROPERTY_DEFINING_INTRINSICS: ReadonlySet<string> = new Set([
-    "Object.assign",
     "Object.defineProperty",
     "Object.defineProperties",
     "Object.setPrototypeOf",
@@ -533,6 +532,12 @@ export interface StorageFlowResult {
         readonly IrExpression[],
         IrExpression,
     ][];
+    readonly objectAssigns: readonly [
+        IrExpression,
+        FlowNode,
+        readonly FlowNode[],
+        readonly IrExpression[],
+    ][];
     readonly field: (layout: IrLayout, name: string) => FlowNode;
     readonly lacking: (layout: IrLayout) => readonly string[];
     readonly fieldsOf: (layout: IrLayout) => readonly string[];
@@ -696,6 +701,13 @@ export function buildStorageFlow(
     };
     /** Each literal's spreads: the layout, its active branches, and the whole spread expression. */
     const spreads: [IrLayout, readonly IrExpression[], IrExpression][] = [];
+    /** Each `Object.assign(target, ...sources)` call, checked for reshaping after flow converges. */
+    const objectAssigns: [
+        IrExpression,
+        FlowNode,
+        readonly FlowNode[],
+        readonly IrExpression[],
+    ][] = [];
     const reshapes = (on: FlowNode, why: string): void =>
         rule(on, (allocation) => {
             if (isLayout(allocation)) reshape(allocation, why);
@@ -1657,6 +1669,15 @@ export function buildStorageFlow(
                 // values of the sources' own properties flow into it.
                 const [target, ...sources] = args;
                 if (!target) return;
+                objectAssigns.push([
+                    at,
+                    target,
+                    sources,
+                    at.kind === "call" &&
+                    at.arguments.every((arg) => !arg.spread)
+                        ? at.arguments.slice(1).map((arg) => arg.value)
+                        : [],
+                ]);
                 rule(target, (allocation) => {
                     // A callable with attached properties stays a dynamic
                     // object, not a closed call target.
@@ -1961,6 +1982,87 @@ export function buildStorageFlow(
         if (at.rules) for (const fire of at.rules) fire(value);
     }
 
+    // `Object.assign(target, ...sources)` reshapes `target` unless every source
+    // is a non-spread, non-reshaped literal layout whose own keys (and concrete
+    // checked type's keys, with no index signature or top/generic type) are
+    // already own keys of `target`. Run to a fixed point because reshaping a
+    // source can reshape a downstream target.
+    const spreadLayouts = new Set(spreads.map(([layout]) => layout));
+    const UNSAFE_ASSIGN_SOURCE_FLAGS =
+        ts.TypeFlags.Any |
+        ts.TypeFlags.Unknown |
+        ts.TypeFlags.NonPrimitive |
+        ts.TypeFlags.TypeParameter |
+        ts.TypeFlags.Conditional |
+        ts.TypeFlags.IndexedAccess |
+        ts.TypeFlags.Substitution;
+    const sourceTypeFitsTarget = (
+        type: ts.Type,
+        targetFieldNames: ReadonlySet<string>,
+    ): boolean => {
+        const members = presentMembers(type);
+        if (members.length === 0) return false;
+        return members.every((member) => {
+            if (member.flags & UNSAFE_ASSIGN_SOURCE_FLAGS) return false;
+            if (
+                checker.getIndexTypeOfType(member, ts.IndexKind.String) ||
+                checker.getIndexTypeOfType(member, ts.IndexKind.Number)
+            )
+                return false;
+            const props = checker.getPropertiesOfType(member);
+            return (
+                props.length > 0 &&
+                props.every((prop) => targetFieldNames.has(prop.getName()))
+            );
+        });
+    };
+    let assignReshaped = true;
+    while (assignReshaped) {
+        assignReshaped = false;
+        for (const [at, targetNode, sourceNodes, sourceExprs] of objectAssigns) {
+            const why = `Object.assign at ${site(at.node)}`;
+            const fixedCall =
+                at.kind === "call" &&
+                at.arguments.length >= 2 &&
+                at.arguments.every((arg) => !arg.spread) &&
+                sourceExprs.length === sourceNodes.length;
+            for (const allocation of targetNode.values) {
+                if (!isLayout(allocation) || reshaped.has(allocation)) continue;
+                if (!fixedCall) {
+                    reshape(allocation, why);
+                    assignReshaped = true;
+                    continue;
+                }
+                const targetFieldNames = new Set(
+                    allocation.fields.map((f) => f.name),
+                );
+                const safe = sourceNodes.every((sourceNode, index) => {
+                    if (sourceNode.values.length === 0) return false;
+                    if (
+                        !sourceTypeFitsTarget(
+                            sourceExprs[index]!.type,
+                            targetFieldNames,
+                        )
+                    )
+                        return false;
+                    return sourceNode.values.every(
+                        (s) =>
+                            isLayout(s) &&
+                            s.kind === "literal" &&
+                            !reshaped.has(s) &&
+                            !spreadLayouts.has(s) &&
+                            lacking(s).length === 0 &&
+                            s.fields.every((f) => targetFieldNames.has(f.name)),
+                    );
+                });
+                if (!safe) {
+                    reshape(allocation, why);
+                    assignReshaped = true;
+                }
+            }
+        }
+    }
+
     // A function's layouts are those its calls return.
     const storedNode = (value: IrStored): FlowNode | undefined =>
         "body" in value
@@ -1989,6 +2091,7 @@ export function buildStorageFlow(
         slotStores,
         reshaped,
         spreads,
+        objectAssigns,
         field,
         lacking,
         fieldsOf,
