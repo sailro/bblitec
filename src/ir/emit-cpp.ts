@@ -312,6 +312,8 @@ export interface EngineProgram {
     >;
     /** The stores by a key of several names, each name's (`EngineReach.keyedStores`). */
     readonly keyedStores: ReadonlyMap<IrExpression, readonly KeyedStore[]>;
+    /** Engine calls whose lowered expression already yields a specific handle or JS value (`EngineReach.heldResults`). */
+    readonly heldResults?: EngineReach["heldResults"];
     /** ShaderMaterial view derivations lowered to `bbl::derive_shader_material_view`. */
     readonly shaderViewDerivations?: ReadonlyMap<
         IrFunction,
@@ -14726,8 +14728,10 @@ class ProgramEmitter {
      */
     private receiverOperand(receiver: IrExpression, scope: Scope): Operand {
         const operand = this.operand(receiver, scope);
-        const name = engineCallName(unview(receiver));
+        const unwrapped = unview(receiver);
+        const name = engineCallName(unwrapped);
         return name !== undefined &&
+            this.engineProgram?.heldResults?.get(unwrapped) !== "value" &&
             engineOperation(name)?.synchronous &&
             libraryName(receiver.type) === "Promise"
             ? {

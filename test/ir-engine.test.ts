@@ -197,15 +197,18 @@ test("settles Promise.all over a then reaction that may run at once, its callbac
     assert.doesNotMatch(cpp, /run_window_application/);
 });
 
-test("reacts at run time to the promise of a load the native runtime completes at once", () => {
+test("reacts at run time to the promise of a realm glTF load and a synchronous texture load", () => {
     const { cpp } = compileIrSource(
-        `import { addToScene, createEngine, createSceneContext, loadGltf, registerScene, startEngine } from "babylon-lite";
+        `import { addToScene, createEngine, createSceneContext, loadGltf, loadTexture2D, registerScene, startEngine } from "babylon-lite";
 async function main(): Promise<void> {
     const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
     const engine = await createEngine(canvas);
     await new Promise<void>((resolve) => setTimeout(resolve, 1));
     const scene = createSceneContext(engine);
-    await Promise.all([loadGltf(engine, "https://example.com/model.glb").then((asset) => addToScene(scene, asset))]);
+    await Promise.all([
+        loadGltf(engine, "https://example.com/model.glb").then((asset) => addToScene(scene, asset)),
+        loadTexture2D(engine, "https://example.com/tex.png").then((tex) => void tex),
+    ]);
     await registerScene(scene);
     await startEngine(engine);
     canvas.dataset.ready = "true";
@@ -214,11 +217,15 @@ main().catch(console.error);
 `,
         { fileName: "realm-load-then.ts" },
     );
-    // A realm program: the load's result is held, its promise resolved with it.
+    // A realm program: loadGltf runs on NativeWorkers via load_realm_gltf; non-awaited loadTexture2D wraps its resolved handle.
     assert.match(cpp, /run_window_application/);
     assert.match(
         cpp,
-        /bbl::ir::(?:native_)?promise_then\(bbl::ir::promise_resolve\(bbl::ir::box_engine<bbl::AssetHandle>\(bbl::load_gltf\(/,
+        /bbl::ir::(?:native_)?promise_then\(bbl::ir::promise_boxed\(bbl::pal::rejecting_load\(\[&\] \{ return bbl::pal::load_realm_gltf\(/,
+    );
+    assert.match(
+        cpp,
+        /bbl::ir::(?:native_)?promise_then\(bbl::ir::promise_resolve\(bbl::ir::box_engine<bbl::StoredTexture>\(bbl::load_file_texture\(/,
     );
 });
 

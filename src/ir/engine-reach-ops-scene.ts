@@ -129,6 +129,7 @@ import {
     FRAME_GRAPH_CONTEXT_TASK_OPERATIONS,
     gltfAnimationGroupOnly,
     gltfLoadCpp,
+    gltfRealmLoadCpp,
     madeMaterialFacts,
     nullablePhysicsFieldCpp,
     PHYSICS_CHILD_PLACEMENT_REFUSAL,
@@ -228,6 +229,8 @@ import {
     knownString,
     libraryUrlSources,
     patternUrls,
+    promisedCalls,
+    realmLoadCpp,
     retainedClearColor,
     selectedUrls,
 } from "./engine-reach-ui.js";
@@ -1762,6 +1765,20 @@ export function operation(
             if (state.unorderedDepth > 0) {
                 state.sceneManifest.recordProfiledGltfLoads();
             }
+            const withCameras = state.features.has("loader:gltf-cameras");
+            // In an application realm, a load consumed as a promise reads and
+            // prepares the GLB on NativeWorkers while the realm keeps running.
+            const realmLoad =
+                state.facts.realm && promisedCalls(state).has(call);
+            if (realmLoad) state.heldResults.set(call, "value");
+            const loadGltfCallCpp = (
+                engine: string,
+                path: string,
+                cameras: boolean,
+            ) =>
+                realmLoad
+                    ? realmLoadCpp(gltfRealmLoadCpp(engine, path, cameras))
+                    : gltfLoadCpp(engine, path, cameras);
             const urls =
                 fetchedGltfUrl === undefined && sourceArg
                     ? (selectedUrls(state, sourceArg) ??
@@ -1771,7 +1788,6 @@ export function operation(
                           : undefined))
                     : undefined;
             if (urls && sourceArg) {
-                const withCameras = state.features.has("loader:gltf-cameras");
                 const table = packagedAssetTableCpp(
                     urls.map((entry) => ({
                         key: entry,
@@ -1788,9 +1804,15 @@ export function operation(
                 state.preparedCalls.set(
                     call,
                     preparedCall(
-                        preparedKey(name, "table", withCameras, table),
+                        preparedKey(
+                            name,
+                            "table",
+                            Boolean(realmLoad),
+                            withCameras,
+                            table,
+                        ),
                         (engine, operands) =>
-                            gltfLoadCpp(
+                            loadGltfCallCpp(
                                 engine,
                                 packagedAssetLookupCpp(
                                     table,
@@ -1852,20 +1874,27 @@ export function operation(
                 return registerGltfContainer(state.gltf, call.node, source);
             });
             state.prepared.set(value, assetPathCpp(asset.output));
-            // A load after the cameras' activation takes them
-            // (`gltfLoadCpp`).
-            if (state.features.has("loader:gltf-cameras"))
+            if (realmLoad || withCameras)
                 state.preparedCalls.set(
                     call,
                     preparedCall(
-                        preparedKey(name, asset.output, "cameras"),
+                        preparedKey(
+                            name,
+                            asset.output,
+                            Boolean(realmLoad),
+                            withCameras,
+                        ),
                         (_engine, [engine]) =>
-                            gltfLoadCpp(
+                            loadGltfCallCpp(
                                 engine?.cpp ?? "",
                                 assetPathCpp(asset.output),
-                                true,
+                                withCameras,
                             ),
-                        { features: ["loader:gltf-cameras"] },
+                        {
+                            features: withCameras
+                                ? ["loader:gltf-cameras"]
+                                : [],
+                        },
                     ),
                 );
             return {

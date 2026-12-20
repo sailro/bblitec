@@ -403,6 +403,7 @@ void UiRmlRuntime::bind_markup_descendant(UiElementHandle owner, Rml::Element& o
             break;
         reset_projected_slot(child.value);
         set_projected_element(child.value, raw, record.tag);
+        projected_elements[child.value].branch_changed = true;
         return;
     }
     throw std::runtime_error("RmlUi could not bind lowered static markup node " +
@@ -1691,13 +1692,16 @@ bool UiRmlRuntime::sync_inline_updates() {
         const auto& record = engine.ui_elements[idx];
         if (record.attached_to_root ||
             (record.parent.value != invalid_handle && record.parent.value < old_projected_size) ||
-            record.tag == "style" || ui_svg_shape(record))
+            record.markup_owner.value != invalid_handle ||
+            record.markup_node_id != invalid_handle || record.tag == "style" ||
+            ui_svg_shape(record))
             return fail("new-attached-or-special", &record);
     }
     const bool sparse =
         engine.ui_only_records_changed_since(projected_revision, projected_record_revision);
     const bool dom_input_unchanged = dom_input_revision() == projected_dom_input_revision;
     std::vector<std::uint32_t> dirty_indices;
+    std::vector<std::uint32_t> metric_request_indices;
     const auto check_index = [&](std::uint32_t index) -> bool {
         if (index >= old_projected_size)
             return true;
@@ -1718,6 +1722,9 @@ bool UiRmlRuntime::sync_inline_updates() {
         if (!projected.element) {
             if (record.attached_to_root && record.tag != "style")
                 return fail("unprojected-root", &record);
+            if (record.markup_owner.value != invalid_handle ||
+                record.markup_node_id != invalid_handle)
+                return fail("unprojected-markup", &record);
             if (ui_svg_shape(record) && svg_shape_changed(projected, record) &&
                 svg_root_of({index, record.generation}))
                 return fail("svg-shape", &record);
@@ -1779,6 +1786,8 @@ bool UiRmlRuntime::sync_inline_updates() {
             return fail("checked-or-selected", &record);
         if (attr_changed || style_changed || text_changed)
             dirty_indices.push_back(index);
+        else if (record.computed_style_requested || record.client_rect_requested)
+            metric_request_indices.push_back(index);
         return true;
     };
     const bool use_dirty_list = sparse && pending_dirty_indices_valid &&
@@ -1806,7 +1815,10 @@ bool UiRmlRuntime::sync_inline_updates() {
     last_sync_dirty_roots.clear();
     last_sync_dirty_self.clear();
     last_sync_dirty_metric_roots.clear();
-    last_sync_dirty_self.reserve(dirty_indices.size());
+    last_sync_dirty_self.reserve(dirty_indices.size() + metric_request_indices.size());
+    for (const std::uint32_t index : metric_request_indices) {
+        last_sync_dirty_self.push_back(UiElementHandle{index, engine.ui_elements[index].generation});
+    }
     for (const std::uint32_t index : dirty_indices) {
         const auto& record = engine.ui_elements[index];
         auto& projected = projected_elements[index];
@@ -2163,7 +2175,9 @@ void UiRmlRuntime::sync_tree() {
                 return true;
             }
             if (!reachable_scratch[index]) {
-                if ((record.attached_to_root && record.tag != "style") || record.tag == "style") {
+                if ((record.attached_to_root && record.tag != "style") || record.tag == "style" ||
+                    record.markup_owner.value != invalid_handle ||
+                    record.markup_node_id != invalid_handle) {
                     can_incremental = false;
                     return false;
                 }
@@ -3431,10 +3445,19 @@ void UiRmlRuntime::sync_client_rects(bool all_elements,
         !transforms.empty()) {
         auto& visited = metric_visit_scratch;
         visited.assign(limit, 0);
+        const auto track_if_subscribed = [&](std::uint32_t index) {
+            const auto& rec = engine.ui_elements[index];
+            if (!rec.retired && (rec.client_rect_requested || rec.computed_style_requested) &&
+                std::find(tracked_metric_indices.begin(), tracked_metric_indices.end(), index) ==
+                    tracked_metric_indices.end()) {
+                tracked_metric_indices.push_back(index);
+            }
+        };
         const auto visit_one = [&](std::uint32_t index) {
             if (index >= limit || visited[index])
                 return;
             visited[index] = 1;
+            track_if_subscribed(index);
             if (update_one(index, true))
                 any_updated = true;
         };
@@ -3442,6 +3465,7 @@ void UiRmlRuntime::sync_client_rects(bool all_elements,
             if (index >= limit || visited[index])
                 return;
             visited[index] = 1;
+            track_if_subscribed(index);
             if (update_one(index, true))
                 any_updated = true;
             const auto& rec = engine.ui_elements[index];

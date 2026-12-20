@@ -956,10 +956,46 @@ public:
 
     /** The shape of a literal's properties, added in order. */
     [[nodiscard]] static const Shape& literal(std::initializer_list<std::string_view> keys) {
-        const Shape* shape = &root(nullptr);
+        if (keys.size() == 0)
+            return root(nullptr);
+        if (keys.size() <= max_shared_properties) {
+            const Shape* shape = &root(nullptr);
+            std::lock_guard<std::mutex> lock(shape_mutex());
+            for (const auto key : keys)
+                shape = shape->transition_locked(key, true, false, /*capped=*/false);
+            return *shape;
+        }
+        // Dynamic `try_with` caps at `max_shared_properties`, so a shape with more keys
+        // can never be reached by incremental transitions. Build it in one O(K) pass and
+        // deduplicate identical large literal key sequences directly.
+        const std::uint64_t h = hash_key_sequence(keys);
+        std::lock_guard<std::mutex> lock(shape_mutex());
+        static std::unordered_map<std::uint64_t, std::vector<std::unique_ptr<Shape>>> large_literals;
+        auto& bucket = large_literals[h];
+        for (const auto& candidate : bucket) {
+            const auto& props = candidate->properties_;
+            if (props.size() != keys.size())
+                continue;
+            bool equal = true;
+            std::size_t index = 0;
+            for (const auto key : keys) {
+                if (props[index].key != key) {
+                    equal = false;
+                    break;
+                }
+                ++index;
+            }
+            if (equal)
+                return *candidate;
+        }
+        std::vector<Property> properties;
+        properties.reserve(keys.size());
         for (const auto key : keys)
-            shape = &shape->with(key);
-        return *shape;
+            properties.push_back(Property{std::string(key), true, false});
+        auto created = std::unique_ptr<Shape>(new Shape(nullptr, std::move(properties), false));
+        const Shape& result = *created;
+        bucket.push_back(std::move(created));
+        return result;
     }
 
     [[nodiscard]] std::optional<std::uint32_t> find(std::string_view key) const {
@@ -1017,6 +1053,22 @@ private:
         std::uint64_t hash = 14695981039346656037ULL;
         for (const unsigned char ch : key) {
             hash ^= ch;
+            hash *= 1099511628211ULL;
+        }
+        return hash;
+    }
+
+    [[nodiscard]] static std::uint64_t
+    hash_key_sequence(std::initializer_list<std::string_view> keys) noexcept {
+        std::uint64_t hash = 14695981039346656037ULL;
+        for (const auto key : keys) {
+            hash ^= static_cast<std::uint64_t>(key.size());
+            hash *= 1099511628211ULL;
+            for (const unsigned char ch : key) {
+                hash ^= ch;
+                hash *= 1099511628211ULL;
+            }
+            hash ^= 0xffULL;
             hash *= 1099511628211ULL;
         }
         return hash;
@@ -1203,6 +1255,12 @@ private:
     [[nodiscard]] const Shape* transition(std::string_view key, bool enumerable, bool accessor,
                                           bool capped) const {
         std::lock_guard<std::mutex> lock(shape_mutex());
+        return transition_locked(key, enumerable, accessor, capped);
+    }
+
+    /** Caller must hold `shape_mutex()`. */
+    [[nodiscard]] const Shape* transition_locked(std::string_view key, bool enumerable,
+                                                 bool accessor, bool capped) const {
         if (transitions_) {
             if (const Shape* found = transitions_->find(key, enumerable, accessor))
                 return found;

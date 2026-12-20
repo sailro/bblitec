@@ -5,6 +5,7 @@
 #include <bblite/js_data.hpp>
 #include <bblite/js_encoding.hpp>
 #include <bblite/js_promise.hpp>
+#include <bblite/pal_native_job.hpp>
 
 #include <algorithm>
 #include <atomic>
@@ -567,6 +568,7 @@ struct ByteTransformSide {
     std::shared_ptr<HttpBodyState> source;
     std::deque<std::vector<std::uint8_t>> output;
     bool pulling = false;
+    bool offloaded = false;
 };
 
 /**
@@ -676,9 +678,75 @@ inline void transform_part(const std::shared_ptr<HttpBodyState>& state,
     if (!state->transform)
         return;
     auto& transform = *state->transform;
-    transform.pulling = false;
-    if (state->phase != HttpBodyState::Phase::readable || !transform.transformer)
+    if (state->phase != HttpBodyState::Phase::readable || !transform.transformer) {
+        transform.pulling = false;
         return;
+    }
+    // Offload non-trivial chunks (e.g. gzip/deflate blobs) onto NativeWorkers when a realm
+    // event loop is active so decompression does not stall the main app thread.
+    constexpr std::size_t worker_offload_threshold = 8u * 1024u;
+    const bool offload_chunk =
+        EventLoop::current_if_any() != nullptr &&
+        ((!part.done && part.value.size() >= worker_offload_threshold) ||
+         (part.done && transform.offloaded));
+    if (offload_chunk) {
+        transform.offloaded = true;
+        struct TransformJobResult {
+            std::unique_ptr<ByteTransformer> transformer;
+            std::deque<std::vector<std::uint8_t>> output;
+            std::exception_ptr error;
+        };
+        auto transformer = std::move(transform.transformer);
+        std::vector<std::uint8_t> input;
+        if (!part.done && part.value.size() > 0)
+            input.assign(part.value.data(), part.value.data() + part.value.size());
+        const bool done = part.done;
+        try {
+            start_native_job(
+                [transformer = std::move(transformer), input = std::move(input),
+                 done]() mutable -> TransformJobResult {
+                    TransformJobResult result;
+                    try {
+                        if (done) {
+                            transformer->flush(result.output);
+                        } else {
+                            transformer->transform(
+                                std::span<const std::uint8_t>(input.data(), input.size()),
+                                result.output);
+                            result.transformer = std::move(transformer);
+                        }
+                    } catch (...) {
+                        result.error = std::current_exception();
+                    }
+                    return result;
+                },
+                [state, done](NativeWork<TransformJobResult>& job) {
+                    auto result = job.get();
+                    if (!state->transform || state->phase != HttpBodyState::Phase::readable)
+                        return;
+                    auto& current = *state->transform;
+                    current.pulling = false;
+                    if (result.error) {
+                        error(*state, std::move(result.error));
+                        return;
+                    }
+                    for (auto& chunk : result.output)
+                        current.output.push_back(std::move(chunk));
+                    if (done) {
+                        if (const auto source = std::exchange(current.source, nullptr))
+                            source->locked = false;
+                    } else {
+                        current.transformer = std::move(result.transformer);
+                    }
+                    pump(state, false);
+                });
+        } catch (...) {
+            transform.pulling = false;
+            error(*state, std::current_exception());
+        }
+        return;
+    }
+    transform.pulling = false;
     try {
         if (part.done) {
             const auto transformer = std::move(transform.transformer);
@@ -781,9 +849,11 @@ inline void pump(const std::shared_ptr<HttpBodyState>& state, bool delivery_task
                 read.resolve(BodyReadResult{false, js::U8Array(js::ArrayBuffer(std::move(chunk)))});
                 continue;
             }
+            if (transform.pulling)
+                return;
             if (!transform.transformer)
                 close(*state);
-            else if (transform.source && !transform.pulling)
+            else if (transform.source)
                 pull_transform_source(state, transform);
             return;
         }

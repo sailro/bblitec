@@ -282,7 +282,7 @@ import {
     knownString,
     objectUrlHandleCpp,
     patternUrls,
-    realmTextureLoadCpp,
+    realmLoadCpp,
     retainedClearColor,
     selectedUrls,
 } from "./engine-reach-ui.js";
@@ -4244,7 +4244,7 @@ export function reachRenderOperation(
                                   "loadKtx2Texture2D's srgb is a boolean here.",
                               ))
                             : "false";
-                        return realmTextureLoadCpp(
+                        return realmLoadCpp(
                             `bbl::pal::load_realm_ktx2_texture(${engine}, bbl::js::object_url_ktx2_path(bbl::pal::window_document_engine(), ${objectUrlHandleCpp(call, at(1))}), ${srgb})`,
                         );
                     },
@@ -4348,7 +4348,7 @@ export function reachRenderOperation(
                                       "loadTexture2D's srgb is a boolean here.",
                                   ))
                                 : undefined;
-                            return realmTextureLoadCpp(
+                            return realmLoadCpp(
                                 `bbl::pal::load_realm_file_texture(${engine}, ${texture2DLoadSpelling(
                                     `bbl::js::object_url_image(bbl::pal::window_document_engine(), ${objectUrlHandleCpp(call, at(1))})`,
                                     settings,
@@ -4392,7 +4392,7 @@ export function reachRenderOperation(
             if (realmLoad) state.heldResults.set(call, "value");
             const loadCpp = (engine: string, load: string) =>
                 realmLoad
-                    ? realmTextureLoadCpp(
+                    ? realmLoadCpp(
                           `bbl::pal::load_realm_file_texture(${engine}, ${load})`,
                       )
                     : spellEngineOperation(reached, engine, [engine, load]);

@@ -3023,6 +3023,15 @@ export function gltfLoadCpp(
     return `bbl::load_gltf(${engine}, ${path}${cameras ? ", true" : ""})`;
 }
 
+/** `loadGltf(engine, url)` in an application realm: reads and prepares on NativeWorkers. */
+export function gltfRealmLoadCpp(
+    engine: string,
+    path: string,
+    cameras: boolean,
+): string {
+    return `bbl::pal::load_realm_gltf${cameras ? "<true>" : ""}(${engine}, ${path})`;
+}
+
 /** What `bbl::create_node_material` takes after the engine: the graph's variant index and its textures. */
 export function nodeMaterialCreation(index: number, textures: string): string {
     return `${index}u, {${textures}}`;

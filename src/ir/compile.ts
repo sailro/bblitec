@@ -595,6 +595,7 @@ function engineProgram(
         nodeParameterKinds: lowered.reach.nodeParameterKinds,
         passedHandleParameters: lowered.reach.passedHandleParameters,
         keyedStores: lowered.reach.keyedStores,
+        heldResults: lowered.reach.heldResults,
         shaderViewDerivations: lowered.reach.shaderViewDerivations,
         flatMarkup: (store) => {
             const spelling = lowered.reach.storeSpellings.get(store);

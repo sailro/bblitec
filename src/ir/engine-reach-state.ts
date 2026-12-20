@@ -1771,6 +1771,7 @@ export class ReachState {
     urlAlternatives: ReturnType<typeof stringAlternatives> | undefined;
     /** The calls an await takes whole, found once. */
     awaited: Set<IrExpression> | undefined;
+    promised: Set<IrExpression> | undefined;
     /** Whether the program calls an engine operation making a mesh of its own. */
     ownMeshes: boolean | undefined;
     /**
@@ -2229,6 +2230,7 @@ export class ReachState {
         this.alternatives = undefined;
         this.urlAlternatives = undefined;
         this.awaited = undefined;
+        this.promised = undefined;
         this.ownMeshes = undefined;
         this.depth = undefined;
         this.pools = undefined;

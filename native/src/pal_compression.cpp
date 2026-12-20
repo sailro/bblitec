@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <limits>
+#include <memory>
 #include <new>
 #include <stdexcept>
 
@@ -41,6 +42,7 @@ template <typename Step>
 void run_zlib(z_stream& stream, std::span<const std::uint8_t> input,
               std::deque<std::vector<std::uint8_t>>& output, Step step) {
     constexpr std::size_t slice = (std::numeric_limits<uInt>::max)();
+    auto scratch = std::make_unique_for_overwrite<std::uint8_t[]>(output_buffer);
     std::size_t offset = 0;
     do {
         const auto length = (std::min)(slice, input.size() - offset);
@@ -49,14 +51,13 @@ void run_zlib(z_stream& stream, std::span<const std::uint8_t> input,
         const bool last = offset + length == input.size();
         offset += length;
         for (;;) {
-            std::vector<std::uint8_t> chunk(output_buffer);
-            stream.next_out = chunk.data();
-            stream.avail_out = static_cast<uInt>(chunk.size());
+            stream.next_out = scratch.get();
+            stream.avail_out = static_cast<uInt>(output_buffer);
             const bool more = step(last);
-            chunk.resize(chunk.size() - stream.avail_out);
+            const std::size_t produced = output_buffer - stream.avail_out;
             const bool filled = stream.avail_out == 0;
-            if (!chunk.empty())
-                output.push_back(std::move(chunk));
+            if (produced > 0)
+                output.emplace_back(scratch.get(), scratch.get() + produced);
             if (!more)
                 return;
             if (!filled)

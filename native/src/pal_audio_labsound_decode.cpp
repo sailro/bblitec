@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <stdexcept>
@@ -41,6 +42,65 @@ AudioNodeRecord& require_buffer_source(AudioNodeHandle source) {
 #else
 [[noreturn]] void buffer_sources_absent() {
     throw std::runtime_error("Audio buffer source support was not compiled.");
+}
+#endif
+
+#if BBLITE_HAS_AUDIO_BUFFER_SOURCE && BBLITE_HAS_AUDIO_DECODE_FILE
+/**
+ * Resample `source` to `target_rate` using 4-point Catmull-Rom cubic interpolation,
+ * bypassing conversion when the rates already match. Targets the common 44.1 kHz -> 48 kHz
+ * upsampling path (no anti-aliasing pre-filter for high-ratio downsampling) and avoids
+ * libsamplerate's high-tap sinc converter (~85% of worker CPU during startup MP3 decoding).
+ */
+std::unique_ptr<lab::AudioBus> resample_audio_bus(std::unique_ptr<lab::AudioBus> source,
+                                                  float target_rate) {
+    if (!source || source->numberOfChannels() <= 0 || source->length() <= 0)
+        return nullptr;
+    const float source_rate = source->sampleRate();
+    if (!(source_rate > 0.0f) || !(target_rate > 0.0f) ||
+        std::abs(source_rate - target_rate) < 0.5f) {
+        if (target_rate > 0.0f)
+            source->setSampleRate(target_rate);
+        return source;
+    }
+    const int channels = source->numberOfChannels();
+    const int src_len = source->length();
+    const double ratio = static_cast<double>(source_rate) / static_cast<double>(target_rate);
+    const double scaled_len =
+        std::ceil((static_cast<double>(src_len) * static_cast<double>(target_rate)) /
+                  static_cast<double>(source_rate));
+    if (!(scaled_len >= 1.0) ||
+        scaled_len > static_cast<double>((std::numeric_limits<int>::max)()))
+        return nullptr;
+    const int dst_len = static_cast<int>(scaled_len);
+    auto out = std::make_unique<lab::AudioBus>(channels, dst_len);
+    out->setSampleRate(target_rate);
+    for (int ch = 0; ch < channels; ++ch) {
+        const float* src = source->channel(ch)->data();
+        float* dst = out->channel(ch)->mutableData();
+        const auto at = [src, src_len](int idx) noexcept -> float {
+            if (idx <= 0)
+                return src[0];
+            if (idx >= src_len - 1)
+                return src[src_len - 1];
+            return src[idx];
+        };
+        for (int i = 0; i < dst_len; ++i) {
+            const double pos = static_cast<double>(i) * ratio;
+            const int idx = static_cast<int>(pos);
+            const float t = static_cast<float>(pos - static_cast<double>(idx));
+            const float y0 = at(idx - 1);
+            const float y1 = at(idx);
+            const float y2 = at(idx + 1);
+            const float y3 = at(idx + 2);
+            const float a0 = -0.5f * y0 + 1.5f * y1 - 1.5f * y2 + 0.5f * y3;
+            const float a1 = y0 - 2.5f * y1 + 2.0f * y2 - 0.5f * y3;
+            const float a2 = -0.5f * y0 + 0.5f * y2;
+            const float a3 = y1;
+            dst[i] = ((a0 * t + a1) * t + a2) * t + a3;
+        }
+    }
+    return out;
 }
 #endif
 
@@ -104,11 +164,10 @@ audio_decode_samples([[maybe_unused]] const std::vector<std::uint8_t>& bytes,
         const auto extension = audio_container_extension(bytes);
         if (extension.empty())
             return nullptr;
-        const auto source = decode_audio_bus(bytes, extension);
+        auto source = decode_audio_bus(bytes, extension);
         auto decoded = std::make_shared<DecodedAudio>();
         if (source)
-            decoded->bus = lab::AudioBus::createBySampleRateConverting(
-                source.get(), false, static_cast<float>(sample_rate));
+            decoded->bus = resample_audio_bus(std::move(source), static_cast<float>(sample_rate));
         if (!decoded->bus || decoded->bus->numberOfChannels() <= 0 || decoded->bus->length() <= 0)
             return nullptr;
         return decoded;
