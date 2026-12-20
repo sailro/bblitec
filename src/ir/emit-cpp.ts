@@ -2533,7 +2533,8 @@ class ProgramEmitter {
         const name = `${this.functionNames.get(method)!}_thunk`;
         if (
             this.storage.closedMethodOnly(method) &&
-            this.hasUnboxableNativeSignature(method)
+            (this.hasUnboxableNativeSignature(method) ||
+                this.storage.settled(method) !== undefined)
         ) {
             return [
                 `inline bbl::ir::Value ${name}(const bbl::ir::Value&, [[maybe_unused]] bbl::ir::Args) {`,
@@ -5277,8 +5278,16 @@ class ProgramEmitter {
                 return `bbl::ir::unbox_optional_engine<${this.heldType(toOptional.value)}>(${cpp}, ${toOptional.absent === "null"}, ${stringLiteral(engineObjectLabel(optToHandle))})`;
             if (toOptional && from === "value" && optToTyped !== undefined)
                 return `bbl::ir::optional_typed_array<${optToTyped}>(${cpp}, "A typed array", ${toOptional.absent === "null"})`;
-            if (fromOptional && heldEquals(to, fromOptional.value))
+            if (fromOptional && heldEquals(to, fromOptional.value)) {
+                const toStruct = structOf(to);
+                if (
+                    fromOptional.absent === "undefined" &&
+                    toStruct !== undefined &&
+                    this.nativeStruct(toStruct).absent === "undefined"
+                )
+                    return `${cpp}.value_or(${this.heldType(to)}{})`;
                 return `bbl::ir::present_optional(${cpp}, ${siteLiteral(node)})`;
+            }
             if (toOptional && heldEquals(from, toOptional.value))
                 return optToHandle !== undefined
                     ? `bbl::ir::optional_engine_handle<${this.heldType(toOptional.value)}>(${cpp})`
@@ -9062,14 +9071,40 @@ class ProgramEmitter {
                         (param, index) =>
                             `[[maybe_unused]] ${this.heldType(param)} a${index}`,
                     );
-                    const callArgs = fn.parameters.map((parameter, index) =>
-                        this.convert(
+                    const callArgs = fn.parameters.map((parameter, index) => {
+                        const paramKind = this.localHeld(parameter.local);
+                        const fromKind = fnRef.parameters[index]!;
+                        if (parameter.initializer) {
+                            const mode = this.defaultedArgumentMode(
+                                parameter,
+                                fromKind,
+                                paramKind,
+                                false,
+                            );
+                            if (mode === "matching-optional")
+                                return `a${index}`;
+                            if (mode === "same-optional")
+                                return `bbl::ir::present_optional_argument(a${index})`;
+                            if (mode === "dynamic")
+                                return this.presentArgument(
+                                    this.convert(
+                                        `a${index}`,
+                                        fromKind,
+                                        "value",
+                                        node,
+                                    ),
+                                    paramKind,
+                                    node,
+                                );
+                            return `std::optional<${this.heldType(paramKind)}>(${this.convert(`a${index}`, fromKind, paramKind, node)})`;
+                        }
+                        return this.convert(
                             `a${index}`,
-                            fnRef.parameters[index]!,
-                            this.localHeld(parameter.local),
+                            fromKind,
+                            paramKind,
                             node,
-                        ),
-                    );
+                        );
+                    });
                     const fnResult = held(this.resultRepresentation(fn));
                     const envArgs = envValues.map((_, i) => `env->c${i}`);
                     const invoke = `${fnName}(${[...envArgs, ...callArgs].join(", ")})`;
@@ -9442,6 +9477,27 @@ class ProgramEmitter {
                         held: called.held,
                         awaitNode: node,
                     };
+                }
+                const closedTargets =
+                    awaited.kind === "call"
+                        ? this.storage.closedMethodTargets(awaited)
+                        : undefined;
+                if (
+                    awaited.kind === "call" &&
+                    closedTargets !== undefined &&
+                    closedTargets.length === 1 &&
+                    this.storage.settled(closedTargets[0]!.fn) !== undefined
+                ) {
+                    const called = this.call(awaited, scope);
+                    const inner = promiseOf(this.unwrapNativeHeld(called.held));
+                    if (inner !== undefined) {
+                        const present = this.presentNative(called, node);
+                        return {
+                            cpp: `(co_await ${present.cpp})`,
+                            held: inner,
+                            awaitNode: node,
+                        };
+                    }
                 }
                 const spelled = this.spell(expression.value, scope);
                 const inner = promiseOf(this.unwrapNativeHeld(spelled.held));
@@ -13225,7 +13281,8 @@ class ProgramEmitter {
                 : (this.storage.closedMethodOnly(fn) ||
                         this.storage.neverCalledDynamically(fn)) &&
                     (!this.storage.speculativeMethodClosure(fn) ||
-                        this.hasUnboxableNativeSignature(fn))
+                        this.hasUnboxableNativeSignature(fn) ||
+                        this.storage.settled(fn) !== undefined)
                   ? 'throw bbl::ir::Unsupported("Non-dynamically-called closure invoked dynamically.");'
                   : `return ${this.convert(
                       `${fnName}(${[
@@ -14209,6 +14266,52 @@ class ProgramEmitter {
                         scope,
                         node,
                     );
+                const closedTargets = this.storage.closedMethodTargets(site);
+                if (
+                    field.held === "value" &&
+                    closedTargets &&
+                    closedTargets.length === 1 &&
+                    closedTargets[0]!.kind === "closure" &&
+                    this.storage.settled(closedTargets[0]!.fn) !== undefined &&
+                    !args.some((argument) => argument.spread) &&
+                    !(
+                        this.withSelf.has(closedTargets[0]!.fn) &&
+                        !this.lexicalThis(closedTargets[0]!.fn)
+                    )
+                ) {
+                    const fn = closedTargets[0]!.fn;
+                    const fnName = this.functionNames.get(fn)!;
+                    const envType = this.closureEnvType(fn);
+                    const envCount =
+                        this.cellCaptures(fn).length +
+                        (this.withSelf.has(fn) && this.lexicalThis(fn) ? 1 : 0);
+                    const envArgs = Array.from(
+                        { length: envCount },
+                        (_, index) => `env->c${index}`,
+                    );
+                    const callResult = heldPromise(this.settledHeld(fn));
+                    const { operands, spell, bindOnce } = this.callArguments(
+                        fn.parameters,
+                        args,
+                        scope,
+                        node,
+                    );
+                    const fieldOperand: Operand = {
+                        ...field,
+                        node,
+                        effects: true,
+                        constant: false,
+                    };
+                    const shifted = this.shiftBindOnce(bindOnce, 1);
+                    return this.sequenced(
+                        [fieldOperand, ...operands],
+                        ([closureVal, ...values]) => ({
+                            cpp: `[&](const bbl::ir::Value& resolved_) -> ${this.heldType(callResult)} { if ([[maybe_unused]] auto env = bbl::ir::calls_tagged_closure<${envType}>(resolved_, &${fnName}_tag)) return ${fnName}_async(${[...envArgs, ...spell(values)].join(", ")}); throw bbl::ir::Unsupported("Unexpected receiver in closed-set interface method call."); }(${closureVal!})`,
+                            held: callResult,
+                        }),
+                        shifted,
+                    );
+                }
                 const { operands, array } = this.dynamicCallArguments(
                     args,
                     scope,
@@ -14231,11 +14334,14 @@ class ProgramEmitter {
                 node,
             );
             const shifted = this.shiftBindOnce(bindOnce, 1);
+            const settledMethod = this.storage.settled(method) !== undefined;
             return this.sequenced(
                 [receiver, ...operands],
                 ([object, ...values]) => ({
-                    cpp: `${this.functionNames.get(method)!}(${[object!, ...spell(values)].join(", ")})`,
-                    held: held(this.resultRepresentation(method)),
+                    cpp: `${this.functionNames.get(method)!}${settledMethod ? "_async" : ""}(${[object!, ...spell(values)].join(", ")})`,
+                    held: settledMethod
+                        ? heldPromise(this.settledHeld(method))
+                        : held(this.resultRepresentation(method)),
                 }),
                 shifted,
             );
@@ -14340,7 +14446,18 @@ class ProgramEmitter {
             this.operand(argument.value, scope),
         );
         const key = stringLiteral(name);
-        const result = this.heldOf(site);
+        const settledTargets =
+            !speculative &&
+            targets.every((t) => this.storage.settled(t.fn) !== undefined) &&
+            targets.every((t) =>
+                heldEquals(
+                    this.settledHeld(t.fn),
+                    this.settledHeld(targets[0]!.fn),
+                ),
+            );
+        const result = settledTargets
+            ? heldPromise(this.settledHeld(targets[0]!.fn))
+            : this.heldOf(site);
         const returnType = this.heldType(result);
         const canFallbackDynamic =
             argOperands.every((operand) =>
@@ -14475,13 +14592,16 @@ class ProgramEmitter {
                     const fn = sealedSingle.fn;
                     const fnName = this.functionNames.get(fn)!;
                     const passed = buildPassed(fn);
-                    const branchResult = held(this.resultRepresentation(fn));
+                    const isSettled = settledTargets;
+                    const branchResult = isSettled
+                        ? result
+                        : held(this.resultRepresentation(fn));
                     const selfArg =
                         sealedSingle.kind === "class-method" ||
                         (this.withSelf.has(fn) && !this.lexicalThis(fn))
                             ? [receiverValue!]
                             : [];
-                    const call = `${fnName}(${[...selfArg, ...passed].join(", ")})`;
+                    const call = `${fnName}${isSettled ? "_async" : ""}(${[...selfArg, ...passed].join(", ")})`;
                     const expr =
                         selfArg.length === 0
                             ? `(static_cast<void>(${receiverValue!}), ${call})`
@@ -14500,7 +14620,10 @@ class ProgramEmitter {
                     readonly returned: string;
                 } => {
                     const fnName = this.functionNames.get(fn)!;
-                    const branchResult = held(this.resultRepresentation(fn));
+                    const isSettled = settledTargets;
+                    const branchResult = isSettled
+                        ? result
+                        : held(this.resultRepresentation(fn));
                     const envType = this.closureEnvType(fn);
                     const envCount =
                         this.cellCaptures(fn).length +
@@ -14513,7 +14636,7 @@ class ProgramEmitter {
                         this.withSelf.has(fn) && !this.lexicalThis(fn)
                             ? ["object"]
                             : [];
-                    const call = `${fnName}(${[...envArgs, ...selfArg, ...passed].join(", ")})`;
+                    const call = `${fnName}${isSettled ? "_async" : ""}(${[...envArgs, ...selfArg, ...passed].join(", ")})`;
                     return {
                         fnName,
                         envType,
@@ -14540,9 +14663,12 @@ class ProgramEmitter {
                     const fn = target.fn;
                     const fnName = this.functionNames.get(fn)!;
                     const passed = buildPassed(fn);
-                    const branchResult = held(this.resultRepresentation(fn));
+                    const isSettled = settledTargets;
+                    const branchResult = isSettled
+                        ? result
+                        : held(this.resultRepresentation(fn));
                     if (target.kind === "class-method") {
-                        const call = `${fnName}(${["object", ...passed].join(", ")})`;
+                        const call = `${fnName}${isSettled ? "_async" : ""}(${["object", ...passed].join(", ")})`;
                         const returned = this.convert(
                             call,
                             branchResult,
@@ -14830,6 +14956,7 @@ class ProgramEmitter {
         const native = closureOf(unwrappedCallee);
         if (native !== undefined) {
             const fn = this.closureFunction(native);
+            const settledFn = this.storage.settled(fn) !== undefined;
             const cells = this.cellCaptures(fn).length;
             const { operands, spell, bindOnce } = this.callArguments(
                 fn.parameters,
@@ -14844,7 +14971,7 @@ class ProgramEmitter {
                     const envExpr = optionalCallee
                         ? `bbl::ir::present_optional(${environment!}, ${siteLiteral(node)})`
                         : environment!;
-                    const call = `${this.functionNames.get(fn)!}(${[
+                    const call = `${this.functionNames.get(fn)!}${settledFn ? "_async" : ""}(${[
                         ...Array.from(
                             { length: cells },
                             (_, index) => `${envExpr}.c${index}`,
@@ -14860,7 +14987,9 @@ class ProgramEmitter {
                         cpp: mustEvalCallee
                             ? `(static_cast<void>(${envExpr}), ${call})`
                             : call,
-                        held: held(this.resultRepresentation(fn)),
+                        held: settledFn
+                            ? heldPromise(this.settledHeld(fn))
+                            : held(this.resultRepresentation(fn)),
                     };
                 },
                 shifted,

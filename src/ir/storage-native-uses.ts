@@ -117,6 +117,7 @@ export interface NativeUsesContext {
         IrExpression,
         readonly IrClosedMethodTarget[]
     >;
+    readonly closedNativeAsync: ReadonlySet<IrFunction>;
     readonly directLocal: (value: IrExpression & { kind: "call" }) => boolean;
     readonly readsThis: (fn: IrFunction) => boolean;
     readonly isCandidate: (value: Allocation) => boolean;
@@ -172,6 +173,7 @@ export function checkNativeUses(context: NativeUsesContext): NativeUsesResult {
         nativeClasses,
         dynamicFunctions,
         closedMethodCalls,
+        closedNativeAsync,
         directLocal,
         readsThis,
         isCandidate,
@@ -2060,9 +2062,19 @@ export function checkNativeUses(context: NativeUsesContext): NativeUsesResult {
                     case "view":
                         use(value.value);
                         return;
-                    case "await":
-                        use(value.value, isPromiseSite);
+                    case "await": {
+                        const awaited = unview(value.value);
+                        const closedTargets = closedMethodCalls.get(awaited);
+                        const isClosedNativeAsync =
+                            closedTargets !== undefined &&
+                            closedTargets.length === 1 &&
+                            closedNativeAsync.has(closedTargets[0]!.fn);
+                        use(
+                            value.value,
+                            isClosedNativeAsync ? allowAll : isPromiseSite,
+                        );
                         return;
+                    }
                 }
             },
             (statement) => {

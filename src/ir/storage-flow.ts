@@ -1415,6 +1415,25 @@ export function buildStorageFlow(
                     awaited.callee.function.async
                 )
                     flow(returned(awaited.callee.function), result);
+                else if (
+                    awaited.kind === "call" &&
+                    !awaited.optional &&
+                    awaited.callee.kind === "method"
+                ) {
+                    const name = awaited.callee.name;
+                    rule(node(awaited.callee.receiver), (allocation) => {
+                        if (!isLayout(allocation)) return;
+                        const found = classMethod(allocation.class, name);
+                        if (found) {
+                            if (found.async) flow(returned(found), result);
+                            return;
+                        }
+                        rule(field(allocation, name), (held) => {
+                            if (isFunction(held) && held.async)
+                                flow(returned(held), result);
+                        });
+                    });
+                }
                 break;
             }
             case "view":

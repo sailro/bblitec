@@ -72,6 +72,11 @@ export type NativeElement =
     | { readonly kind: "held"; readonly representation: IrRepresentation }
     | { readonly kind: "group"; readonly group: Allocation }
     | {
+          readonly kind: "optional";
+          readonly absent: "undefined";
+          readonly value: NativeElement;
+      }
+    | {
           readonly kind: "variant";
           readonly members: readonly (
               | {

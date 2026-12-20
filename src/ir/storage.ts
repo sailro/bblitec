@@ -221,17 +221,23 @@ export function analyzeStorage(
     const elementRepresentation = (element: NativeElement): IrRepresentation =>
         element.kind === "group"
             ? groupRepresentation(element.group)
-            : element.kind === "variant"
+            : element.kind === "optional"
               ? {
-                    kind: "variant",
-                    members: element.members.map((member) =>
-                        member.kind === "group"
-                            ? groupRepresentation(member.group)
-                            : member.representation,
-                    ),
+                    kind: "optional",
                     absent: element.absent,
+                    value: elementRepresentation(element.value),
                 }
-              : element.representation;
+              : element.kind === "variant"
+                ? {
+                      kind: "variant",
+                      members: element.members.map((member) =>
+                          member.kind === "group"
+                              ? groupRepresentation(member.group)
+                              : member.representation,
+                      ),
+                      absent: element.absent,
+                  }
+                : element.representation;
     const groupRepresentation = (root: Allocation): IrRepresentation =>
         isArraySite(root) && natives.tuples.has(root)
             ? {

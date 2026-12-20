@@ -15,6 +15,7 @@ import {
     type IrFunction,
     type IrLayout,
     type IrLocal,
+    type IrParameter,
     type IrProgram,
     type IrRepresentation,
     type IrStatement,
@@ -24,6 +25,7 @@ import {
     unview,
 } from "./model.js";
 import { walkFunction } from "./walk.js";
+import { nativeArrayCallbackIndex } from "./intrinsics.js";
 import {
     NATIVE_HANDLE_ARRAY_KINDS,
     SCENE_NODE_HANDLES,
@@ -1181,7 +1183,6 @@ export function analyzeNativeAllocations(
             const method = classMethod(layout.class, name);
             if (
                 !method ||
-                method.async ||
                 method.generator ||
                 method.parameters.some((p) => p.rest) ||
                 method.captures.some((l) => !globals.has(l))
@@ -1196,7 +1197,6 @@ export function analyzeNativeAllocations(
         for (const each of held) {
             if (
                 !isFunction(each) ||
-                each.async ||
                 each.generator ||
                 each.parameters.some((p) => p.rest) ||
                 nonFieldClosures.has(each)
@@ -1329,6 +1329,87 @@ export function analyzeNativeAllocations(
         (fieldClosureOwners.get(fn) ?? []).some(
             ({ layout }) => !isCandidate(layout) || escaped.has(find(layout)),
         );
+
+    // Async methods only ever reached through monomorphic immediately-awaited
+    // closed-set method calls settle a native `bbl::js::Promise<T>` without
+    // escaping their returned struct or boxing a dynamic Promise object.
+    const closedNativeAsync = new Set<IrFunction>();
+    {
+        const awaitedExprs = new Set<IrExpression>();
+        const directOrPrivateCalled = new Set<IrFunction>();
+        const returnsThenable = new Set<IrFunction>();
+        const thenable = (type: ts.Type): boolean =>
+            (type.isUnion() ? type.types : [type]).some(
+                (each) => checker.getPropertyOfType(each, "then") !== undefined,
+            );
+        for (const fn of program.functions) {
+            walkFunction(
+                fn,
+                (value) => {
+                    if (value.kind === "await")
+                        awaitedExprs.add(unview(value.value));
+                    else if (value.kind === "call") {
+                        if (value.callee.kind === "function")
+                            directOrPrivateCalled.add(value.callee.function);
+                        else if (
+                            value.callee.kind === "private" &&
+                            value.callee.name.member.kind === "method"
+                        )
+                            directOrPrivateCalled.add(
+                                value.callee.name.member.function,
+                            );
+                        else if (value.callee.kind === "super-method") {
+                            const method = classMethod(
+                                value.callee.class,
+                                value.callee.name,
+                            );
+                            if (method) directOrPrivateCalled.add(method);
+                        }
+                    }
+                },
+                (statement) => {
+                    if (
+                        statement.kind === "return" &&
+                        statement.value &&
+                        thenable(statement.value.type)
+                    )
+                        returnsThenable.add(fn);
+                },
+            );
+        }
+        const closedCallsByFn = new Map<
+            IrFunction,
+            (readonly [IrExpression, readonly IrClosedMethodTarget[]])[]
+        >();
+        for (const [call, targets] of closedMethodCalls) {
+            for (const target of targets) {
+                let list = closedCallsByFn.get(target.fn);
+                if (!list) closedCallsByFn.set(target.fn, (list = []));
+                list.push([call, targets]);
+            }
+        }
+        for (const fn of closedMethodOnly) {
+            if (
+                !fn.async ||
+                fn.generator ||
+                nativeAsync.has(fn) ||
+                directOrPrivateCalled.has(fn) ||
+                returnsThenable.has(fn) ||
+                (fieldClosureOwners.has(fn) && readsThis(fn))
+            )
+                continue;
+            const calls = closedCallsByFn.get(fn);
+            if (
+                calls &&
+                calls.length > 0 &&
+                calls.every(
+                    ([call, targets]) =>
+                        targets.length === 1 && awaitedExprs.has(call),
+                )
+            )
+                closedNativeAsync.add(fn);
+        }
+    }
 
     // Whole-program proof of functions that are NEVER invoked dynamically (only
     // called directly or through closed-set method dispatch), even when their
@@ -1693,7 +1774,9 @@ export function analyzeNativeAllocations(
                     case "return":
                         if (
                             !fn.generator &&
-                            (!fn.async || nativeAsync.has(fn))
+                            (!fn.async ||
+                                nativeAsync.has(fn) ||
+                                closedNativeAsync.has(fn))
                         )
                             markInvTracked(statement.value);
                         break;
@@ -1932,7 +2015,7 @@ export function analyzeNativeAllocations(
     // What an async function returns settles a promise value, unless
     // each call stays native (`nativeAsync`).
     for (const fn of program.functions)
-        if (fn.async && !nativeAsync.has(fn))
+        if (fn.async && !nativeAsync.has(fn) && !closedNativeAsync.has(fn))
             escapePlace(
                 returns.get(fn),
                 `returned by ${fn.name || "an async function"} (${site(fn.declaration)}), whose promise is held as a value`,
@@ -2014,6 +2097,7 @@ export function analyzeNativeAllocations(
         nativeClasses,
         dynamicFunctions,
         closedMethodCalls,
+        closedNativeAsync,
         directLocal,
         readsThis,
         isCandidate,
@@ -2086,14 +2170,21 @@ export function analyzeNativeAllocations(
     for (const [target, sources] of assignCopies)
         for (const held of holds(target)) {
             if (!isLayout(held) || !isCandidate(held)) continue;
-            for (const source of sources)
+            for (const source of sources) {
+                const sourceFieldNames = new Set(
+                    holds(source)
+                        .filter(isLayout)
+                        .flatMap((s) => s.fields.map((f) => f.name)),
+                );
                 for (const each of held.fields) {
+                    if (!sourceFieldNames.has(each.name)) continue;
                     const slot = field(held, each.name);
                     spreadCopies.set(slot, [
                         ...(spreadCopies.get(slot) ?? []),
                         { object: source, name: each.name, set: false },
                     ]);
                 }
+            }
         }
     const primitiveKindOf = (
         rep: IrRepresentation,
@@ -3200,15 +3291,17 @@ export function analyzeNativeAllocations(
     const nativeElementKey = (element: NativeElement): string =>
         element.kind === "group"
             ? `group:${String(nativeIndex(element.group))}`
-            : element.kind === "variant"
-              ? `variant:${element.absent}:${element.members.map((m) => (m.kind === "group" ? `g:${String(nativeIndex(m.group))}` : m.representation.kind)).join("|")}`
-              : element.representation.kind === "handle"
-                ? `handle:${element.representation.handle}:${element.representation.absent}`
-                : element.representation.kind === "resource"
-                  ? `resource:${element.representation.resource}:${element.representation.absent}`
-                  : element.representation.kind === "optional"
-                    ? `optional:${element.representation.absent}:${element.representation.value.kind}`
-                    : `held:${element.representation.kind}`;
+            : element.kind === "optional"
+              ? `optional-elem:${element.absent}:${nativeElementKey(element.value)}`
+              : element.kind === "variant"
+                ? `variant:${element.absent}:${element.members.map((m) => (m.kind === "group" ? `g:${String(nativeIndex(m.group))}` : m.representation.kind)).join("|")}`
+                : element.representation.kind === "handle"
+                  ? `handle:${element.representation.handle}:${element.representation.absent}`
+                  : element.representation.kind === "resource"
+                    ? `resource:${element.representation.resource}:${element.representation.absent}`
+                    : element.representation.kind === "optional"
+                      ? `optional:${element.representation.absent}:${nativeElementKey({ kind: "held", representation: element.representation.value })}`
+                      : `held:${element.representation.kind}`;
     const closureValueRep = (
         place: FlowNode | undefined,
         type: ts.Type,
@@ -3227,8 +3320,17 @@ export function analyzeNativeAllocations(
             if (roots.size !== 1) return undefined;
             const [group] = roots;
             const abs = absentOf(type);
-            if (!isLayout(group!) && abs !== "none") return undefined;
-            if (isLayout(group!) && abs === "both") return undefined;
+            if (!isLayout(group!)) {
+                if (abs === "none") return { kind: "group", group: group! };
+                if (abs === "undefined")
+                    return {
+                        kind: "optional",
+                        absent: "undefined",
+                        value: { kind: "group", group: group! },
+                    };
+                return undefined;
+            }
+            if (abs === "both") return undefined;
             return { kind: "group", group: group! };
         }
         if (
@@ -3244,6 +3346,130 @@ export function analyzeNativeAllocations(
             return { kind: "held", representation: fallbackRep };
         return undefined;
     };
+    const wrapOptionalUndefined = (
+        elem: NativeElement,
+    ): NativeElement | undefined => {
+        if (elem.kind === "optional")
+            return elem.absent === "undefined" ? elem : undefined;
+        if (elem.kind === "group")
+            return { kind: "optional", absent: "undefined", value: elem };
+        if (elem.kind === "held") {
+            const rep = elem.representation;
+            if (rep.kind === "dynamic") return elem;
+            if (rep.kind === "optional")
+                return rep.absent === "undefined" ? elem : undefined;
+            if (primitiveKindOf(rep) !== undefined)
+                return {
+                    kind: "held",
+                    representation: {
+                        kind: "optional",
+                        absent: "undefined",
+                        value: rep,
+                    },
+                };
+            if (rep.kind === "handle" && rep.absent === "none")
+                return {
+                    kind: "held",
+                    representation: {
+                        kind: "optional",
+                        absent: "undefined",
+                        value: rep,
+                    },
+                };
+            return undefined;
+        }
+        return undefined;
+    };
+    const widenOptionalUndefined = (
+        a: NativeElement,
+        b: NativeElement,
+    ): NativeElement | undefined => {
+        if (nativeElementKey(a) === nativeElementKey(b)) return a;
+        const wa = wrapOptionalUndefined(a);
+        const wb = wrapOptionalUndefined(b);
+        if (wa && wb && nativeElementKey(wa) === nativeElementKey(wb))
+            return wa;
+        return undefined;
+    };
+    const acceptsUndefinedElement = (elem: NativeElement): boolean =>
+        (elem.kind === "optional" && elem.absent === "undefined") ||
+        (elem.kind === "held" &&
+            (elem.representation.kind === "dynamic" ||
+                (elem.representation.kind === "optional" &&
+                    elem.representation.absent === "undefined")));
+    const paramAcceptsUndefined = (param: IrParameter): boolean => {
+        if (param.initializer !== undefined) return true;
+        const rep = representation(param.local);
+        if (
+            rep.kind === "dynamic" ||
+            (rep.kind === "optional" && rep.absent === "undefined")
+        )
+            return true;
+        const abs = absentOf(param.local.type);
+        return abs === "undefined" || abs === "both";
+    };
+    // Track expressions whose result is discarded so multi-closure groups
+    // mixing `T` and `void` returns can unify as `FunctionRef<void(...)>`.
+    const discardedExpressions = new Set<IrExpression>();
+    const markDiscarded = (expr: IrExpression | undefined): void => {
+        if (!expr) return;
+        discardedExpressions.add(expr);
+        const inner = unview(expr);
+        discardedExpressions.add(inner);
+        if (inner.kind === "optional-chain") markDiscarded(inner.value);
+        else if (inner.kind === "conditional") {
+            markDiscarded(inner.then);
+            markDiscarded(inner.otherwise);
+        } else if (inner.kind === "logical") markDiscarded(inner.right);
+        else if (inner.kind === "sequence")
+            for (const each of inner.expressions) markDiscarded(each);
+    };
+    const usedReturnFunctions = new Set<IrFunction>();
+    for (const fn of program.functions)
+        if (reachableFunctions.has(fn))
+            walkFunction(
+                fn,
+                (value) => {
+                    if (value.kind === "unary" && value.operator === "void")
+                        markDiscarded(value.operand);
+                    else if (value.kind === "sequence")
+                        for (let i = 0; i < value.expressions.length - 1; ++i)
+                            markDiscarded(value.expressions[i]);
+                    else if (
+                        value.kind === "call" &&
+                        value.callee.kind === "intrinsic"
+                    ) {
+                        const cbIndex = nativeArrayCallbackIndex(
+                            value.callee.name,
+                        );
+                        if (
+                            cbIndex !== undefined &&
+                            !value.callee.name.endsWith(".forEach") &&
+                            cbIndex < value.arguments.length
+                        )
+                            for (const held of holds(
+                                value.arguments[cbIndex]!.value,
+                            ))
+                                if (isFunction(held))
+                                    usedReturnFunctions.add(held);
+                    }
+                },
+                (statement) => {
+                    if (statement.kind === "expression")
+                        markDiscarded(statement.value);
+                    else if (statement.kind === "loop" && statement.update)
+                        markDiscarded(statement.update);
+                },
+            );
+    for (const [closureCall, fns] of closureValueCalls)
+        if (!discardedExpressions.has(closureCall))
+            for (const fn of fns) usedReturnFunctions.add(fn);
+    for (const [call, callback] of callbackCalls)
+        if (
+            call.callee.kind !== "intrinsic" ||
+            !call.callee.name.endsWith(".forEach")
+        )
+            usedReturnFunctions.add(callback);
     // Signatures depend on evolving escapes, but whether a parameter or
     // result group contains its function group does not. Cache just that
     // query for the group pairs actually used by signatures.
@@ -3261,7 +3487,7 @@ export function analyzeNativeAllocations(
         for (const fn of fns) {
             if (
                 closedOnlyOnEscaped(fn) ||
-                fn.parameters.some((p) => p.initializer !== undefined || p.rest)
+                fn.parameters.some((p) => p.rest)
             )
                 return undefined;
         }
@@ -3269,27 +3495,33 @@ export function analyzeNativeAllocations(
         const parameters: NativeElement[] = [];
         for (let i = 0; i < arity; ++i) {
             let common: NativeElement | undefined;
-            let commonKey: string | undefined;
             for (const fn of fns) {
                 if (i >= fn.parameters.length) continue;
-                const paramLocal = fn.parameters[i]!.local;
-                const rep = closureValueRep(
+                const param = fn.parameters[i]!;
+                const paramLocal = param.local;
+                const baseRep = closureValueRep(
                     nodes.get(paramLocal),
                     paramLocal.type,
                     representation(paramLocal),
                 );
+                if (!baseRep) return undefined;
+                const rep =
+                    param.initializer !== undefined
+                        ? wrapOptionalUndefined(baseRep)
+                        : baseRep;
                 if (!rep) return undefined;
-                const key = nativeElementKey(rep);
                 if (common === undefined) {
                     common = rep;
-                    commonKey = key;
-                } else if (commonKey !== key) return undefined;
+                } else {
+                    const widened = widenOptionalUndefined(common, rep);
+                    if (!widened) return undefined;
+                    common = widened;
+                }
             }
             if (!common) return undefined;
             parameters.push(common);
         }
-        let result: NativeElement | undefined;
-        let resultKey: string | undefined;
+        const resultReps: NativeElement[] = [];
         for (const fn of fns) {
             const fnRep = representation(fn);
             const retFallback =
@@ -3302,26 +3534,45 @@ export function analyzeNativeAllocations(
                 retFallback,
             );
             if (!rep) return undefined;
-            const key = nativeElementKey(rep);
-            if (result === undefined) {
-                result = rep;
-                resultKey = key;
-            } else if (resultKey !== key) {
-                const isVoidOrDyn = (e: NativeElement) =>
-                    e.kind === "held" &&
-                    (e.representation.kind === "void" ||
-                        e.representation.kind === "dynamic");
-                if (isVoidOrDyn(result) && isVoidOrDyn(rep)) {
-                    result = {
-                        kind: "held",
-                        representation: { kind: "dynamic" },
-                    };
-                    resultKey = "held:dynamic";
-                } else return undefined;
+            resultReps.push(rep);
+        }
+        const isVoid = (e: NativeElement) =>
+            e.kind === "held" && e.representation.kind === "void";
+        const isVoidOrDyn = (e: NativeElement) =>
+            e.kind === "held" &&
+            (e.representation.kind === "void" ||
+                e.representation.kind === "dynamic");
+        const allCallsDiscardResult = fns.every(
+            (fn) => !usedReturnFunctions.has(fn),
+        );
+        let result: NativeElement | undefined;
+        if (allCallsDiscardResult && resultReps.some(isVoid)) {
+            result = { kind: "held", representation: { kind: "void" } };
+        } else {
+            let resultKey: string | undefined;
+            for (const rep of resultReps) {
+                const key = nativeElementKey(rep);
+                if (result === undefined) {
+                    result = rep;
+                    resultKey = key;
+                } else if (resultKey !== key) {
+                    const widened = widenOptionalUndefined(result, rep);
+                    if (widened) {
+                        result = widened;
+                        resultKey = nativeElementKey(widened);
+                    } else if (isVoidOrDyn(result) && isVoidOrDyn(rep)) {
+                        result = {
+                            kind: "held",
+                            representation: { kind: "dynamic" },
+                        };
+                        resultKey = "held:dynamic";
+                    } else return undefined;
+                }
             }
         }
         if (!result) return undefined;
         const reachesRoot = (elem: NativeElement): boolean => {
+            if (elem.kind === "optional") return reachesRoot(elem.value);
             if (elem.kind !== "group") return false;
             let cycles = signatureCycles.get(root);
             if (!cycles) {
@@ -3702,18 +3953,37 @@ export function analyzeNativeAllocations(
                     members(root).filter(isFunction).length <= 1
                 )
                     continue;
+                const fnsInRoot = members(root).filter(isFunction);
                 const sig = functionRefSignature(root);
                 const callOk =
                     sig !== undefined &&
                     !closureCall.arguments.some((a) => a.spread) &&
                     sig.parameters.every((param, index) => {
-                        if (index < closureCall.arguments.length) return true;
+                        const allAcceptUndefined = fnsInRoot.every(
+                            (fn) =>
+                                index >= fn.parameters.length ||
+                                paramAcceptsUndefined(fn.parameters[index]!),
+                        );
+                        if (index < closureCall.arguments.length) {
+                            const arg = closureCall.arguments[index]!.value;
+                            const argRep = representation(arg);
+                            const argMayBeUndefined =
+                                absent(arg) ||
+                                argRep.kind === "dynamic" ||
+                                (argRep.kind === "optional" &&
+                                    argRep.absent === "undefined") ||
+                                absentOf(arg.type) === "undefined" ||
+                                absentOf(arg.type) === "both";
+                            if (
+                                !allAcceptUndefined &&
+                                acceptsUndefinedElement(param) &&
+                                argMayBeUndefined
+                            )
+                                return false;
+                            return true;
+                        }
                         return (
-                            param.kind === "held" &&
-                            (param.representation.kind === "dynamic" ||
-                                (param.representation.kind === "optional" &&
-                                    param.representation.absent ===
-                                        "undefined"))
+                            acceptsUndefinedElement(param) && allAcceptUndefined
                         );
                     });
                 if (callOk) continue;
@@ -3844,30 +4114,51 @@ export function analyzeNativeAllocations(
             }
         }
         // Native `Object.assign(target, ...sources)`: target and sources stay native together.
-        for (const [target, sources] of assignCopies) {
-            const targetHeld = holds(target);
-            const allAlive =
-                targetHeld.length > 0 &&
-                !untracked(target) &&
-                targetHeld.every(
+        const assignOperandAlive = (expr: IrExpression): boolean => {
+            const held = holds(expr);
+            if (
+                held.length === 0 ||
+                !held.every(
                     (each) =>
                         isLayout(each) &&
                         isCandidate(each) &&
                         !escaped.has(find(each)),
-                ) &&
-                sources.every((source) => {
-                    const srcHeld = holds(source);
-                    return (
-                        srcHeld.length > 0 &&
-                        !untracked(source) &&
-                        srcHeld.every(
-                            (each) =>
-                                isLayout(each) &&
-                                isCandidate(each) &&
-                                !escaped.has(find(each)),
-                        )
-                    );
-                });
+                )
+            )
+                return false;
+            const exprNode = nodes.get(expr);
+            if (exprNode && variantPlaces.has(exprNode)) return false;
+            const r = unview(expr);
+            if (r.kind === "element" && !r.optional) {
+                const arrays = holds(r.object);
+                if (
+                    arrays.length > 0 &&
+                    arrays.every(
+                        (each) =>
+                            isArraySite(each) &&
+                            isCandidate(each) &&
+                            !escaped.has(find(each)) &&
+                            !untrackedPlaces.has(each.element) &&
+                            !variantPlaces.has(each.element) &&
+                            each.element.values.length > 0 &&
+                            each.element.values.every(
+                                (v) =>
+                                    isLayout(v) &&
+                                    isCandidate(v) &&
+                                    !escaped.has(find(v)),
+                            ),
+                    ) &&
+                    primitiveUnionMembers(checker, expr.type).length === 0
+                )
+                    return true;
+            }
+            return !untracked(expr);
+        };
+        for (const [target, sources] of assignCopies) {
+            const targetHeld = holds(target);
+            const allAlive =
+                assignOperandAlive(target) &&
+                sources.every(assignOperandAlive);
             if (!allAlive) {
                 escapeAll(
                     targetHeld,
@@ -4258,6 +4549,7 @@ export function analyzeNativeAllocations(
             settledAsync.add(fn);
         }
     }
+    for (const fn of closedNativeAsync) settledAsync.add(fn);
     const functionRefs = new Map<
         IrFunction,
         {

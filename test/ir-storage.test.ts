@@ -2354,3 +2354,440 @@ console.log(chooseLoose({ mode: 5 }));
     });
     assert.doesNotMatch(withLoose.cpp, /std::optional<bbl::ir::Value> bbl_v_/);
 });
+
+test("relaxes FunctionRef signatures for multi-closure groups with default params, trailing params, and widened returns (D8b)", () => {
+    // 1. Extra ignored trailing params + default initializer + omitted call arg.
+    const paramsSource = `
+function runParams(flag: boolean): number {
+    let base = 3;
+    const f: (x?: number) => number = flag
+        ? () => base
+        : (x: number = 10) => x + base;
+    return f() + f(4);
+}
+console.log(runParams(true), runParams(false));
+`;
+    const paramsProg = createCompilerProgram(
+        paramsSource,
+        resolve("fnref-default-trailing-d8b.ts"),
+    );
+    const paramsIr = lowerProgram(
+        paramsProg.program,
+        paramsProg.checker,
+        paramsProg.sourceFile,
+    );
+    const paramsStorage = analyzeStorage(paramsIr, paramsProg.checker);
+    const fLocal = paramsIr.functions
+        .flatMap((fn) => fn.locals)
+        .find((local) => local.name === "f");
+    assert.ok(fLocal);
+    const fRep = paramsStorage.representation(fLocal);
+    assert.equal(fRep.kind, "function-ref");
+    assert.equal(fRep.parameters.length, 1);
+    assert.equal(fRep.parameters[0]?.kind, "optional");
+    assert.equal(fRep.result.kind, "number");
+    const paramsEmitted = compileIrSource(paramsSource, {
+        fileName: resolve("fnref-default-trailing-d8b.ts"),
+    });
+    assert.match(
+        paramsEmitted.cpp,
+        /bbl::js::FunctionRef<double\(std::optional<double>\)>/,
+    );
+    assert.match(paramsEmitted.cpp, /\[\[maybe_unused\]\] std::optional<double> a0/);
+    assert.doesNotMatch(paramsEmitted.cpp, /bbl::ir::call\(/);
+
+    // 2. T + optional<undefined, T> return widening.
+    const retOptSource = `
+function runRetOpt(flag: boolean): number {
+    const g: (x: number) => number | undefined = flag
+        ? (x: number) => x + 1
+        : (x: number) => (x > 0 ? x * 2 : undefined);
+    return g(5) ?? 0;
+}
+console.log(runRetOpt(true), runRetOpt(false));
+`;
+    const retOptProg = createCompilerProgram(
+        retOptSource,
+        resolve("fnref-ret-opt-d8b.ts"),
+    );
+    const retOptIr = lowerProgram(
+        retOptProg.program,
+        retOptProg.checker,
+        retOptProg.sourceFile,
+    );
+    const retOptStorage = analyzeStorage(retOptIr, retOptProg.checker);
+    const gLocal = retOptIr.functions
+        .flatMap((fn) => fn.locals)
+        .find((local) => local.name === "g");
+    assert.ok(gLocal);
+    const gRep = retOptStorage.representation(gLocal);
+    assert.equal(gRep.kind, "function-ref");
+    assert.equal(gRep.result.kind, "optional");
+    const retOptEmitted = compileIrSource(retOptSource, {
+        fileName: resolve("fnref-ret-opt-d8b.ts"),
+    });
+    assert.match(
+        retOptEmitted.cpp,
+        /bbl::js::FunctionRef<std::optional<double>\(double\)>/,
+    );
+    assert.doesNotMatch(retOptEmitted.cpp, /bbl::ir::call\(/);
+
+    // 3. T + void return widening when every call site discards the result.
+    const retVoidSource = `
+let acc = 0;
+function runRetVoid(flag: boolean): number {
+    const h: (x: number) => unknown = flag
+        ? (x: number) => { acc += x; return acc; }
+        : (x: number) => { acc += x * 2; };
+    h(3);
+    return acc;
+}
+console.log(runRetVoid(true), runRetVoid(false));
+`;
+    const retVoidProg = createCompilerProgram(
+        retVoidSource,
+        resolve("fnref-ret-void-d8b.ts"),
+    );
+    const retVoidIr = lowerProgram(
+        retVoidProg.program,
+        retVoidProg.checker,
+        retVoidProg.sourceFile,
+    );
+    const retVoidStorage = analyzeStorage(retVoidIr, retVoidProg.checker);
+    const hLocal = retVoidIr.functions
+        .flatMap((fn) => fn.locals)
+        .find((local) => local.name === "h");
+    assert.ok(hLocal);
+    const hRep = retVoidStorage.representation(hLocal);
+    assert.equal(hRep.kind, "function-ref");
+    assert.equal(hRep.result.kind, "void");
+    const retVoidEmitted = compileIrSource(retVoidSource, {
+        fileName: resolve("fnref-ret-void-d8b.ts"),
+    });
+    assert.match(retVoidEmitted.cpp, /bbl::js::FunctionRef<void\(double\)>/);
+    assert.doesNotMatch(retVoidEmitted.cpp, /bbl::ir::call\(/);
+
+    // Soundness counterexample 1: recursive FunctionRef cycle MUST still escape.
+    const cycleSource = `
+type Rec = (next: Rec) => void;
+function runCycle(flag: boolean): void {
+    const a: Rec = (next) => { if (flag) next(b); };
+    const b: Rec = (next) => { if (!flag) next(a); };
+    const chosen: Rec = flag ? a : b;
+    chosen(chosen);
+}
+runCycle(true);
+`;
+    const cycleProg = createCompilerProgram(
+        cycleSource,
+        resolve("fnref-cycle-d8b.ts"),
+    );
+    const cycleIr = lowerProgram(
+        cycleProg.program,
+        cycleProg.checker,
+        cycleProg.sourceFile,
+    );
+    const cycleStorage = analyzeStorage(cycleIr, cycleProg.checker);
+    const chosenLocal = cycleIr.functions
+        .flatMap((fn) => fn.locals)
+        .find((local) => local.name === "chosen");
+    assert.ok(chosenLocal);
+    assert.notEqual(
+        cycleStorage.representation(chosenLocal).kind,
+        "function-ref",
+    );
+
+    // Soundness counterexample 2: T + optional<null, T> MUST NOT widen to optional<undefined, T>.
+    const nullMixSource = `
+function runNullMix(flag: boolean): number {
+    const k: (x: number) => number | null = flag
+        ? (x: number) => x + 1
+        : (x: number) => (x > 0 ? x : null);
+    return k(2) ?? 0;
+}
+console.log(runNullMix(true), runNullMix(false));
+`;
+    const nullMixProg = createCompilerProgram(
+        nullMixSource,
+        resolve("fnref-null-mix-d8b.ts"),
+    );
+    const nullMixIr = lowerProgram(
+        nullMixProg.program,
+        nullMixProg.checker,
+        nullMixProg.sourceFile,
+    );
+    const nullMixStorage = analyzeStorage(nullMixIr, nullMixProg.checker);
+    const kLocal = nullMixIr.functions
+        .flatMap((fn) => fn.locals)
+        .find((local) => local.name === "k");
+    assert.ok(kLocal);
+    assert.notEqual(
+        nullMixStorage.representation(kLocal).kind,
+        "function-ref",
+    );
+});
+
+test("keeps structs native across Object.assign on tracked ArraySite elements with OOB TypeError guard (D8b)", () => {
+    const source = `
+function makeState(x: number, y: number) {
+    return { x, y, alive: true };
+}
+function resetSlot(i: number): number {
+    const states = [makeState(1, 2), makeState(3, 4)];
+    Object.assign(states[i], makeState(10, 20));
+    return states[i]!.x + states[i]!.y;
+}
+console.log(resetSlot(0));
+`;
+    const prog = createCompilerProgram(
+        source,
+        resolve("assign-array-elem-d8b.ts"),
+    );
+    const ir = lowerProgram(prog.program, prog.checker, prog.sourceFile);
+    const storage = analyzeStorage(ir, prog.checker);
+    const statesLocal = ir.functions
+        .flatMap((fn) => fn.locals)
+        .find((local) => local.name === "states");
+    assert.ok(statesLocal);
+    const statesRep = storage.representation(statesLocal);
+    assert.equal(statesRep.kind, "typed-array");
+    assert.equal(statesRep.element.kind, "struct");
+
+    const emitted = compileIrSource(source, {
+        fileName: resolve("assign-array-elem-d8b.ts"),
+    });
+    assert.match(
+        emitted.cpp,
+        /bbl::ir::make_error\("TypeError", "Cannot convert undefined or null to object"\)/,
+    );
+    assert.match(emitted.cpp, /->f0_x = t\d+->f0_x;/);
+    assert.doesNotMatch(emitted.cpp, /bbl::ir::assign\(/);
+
+    // Soundness counterexample: untracked / dynamic source still escapes.
+    const unsafeSource = `
+function makeState(x: number) {
+    return { x };
+}
+function resetUnsafe(i: number, raw: string): number {
+    const states = [makeState(1)];
+    const parsed = JSON.parse(raw) as { x: number };
+    Object.assign(states[i], parsed);
+    return states[i]!.x;
+}
+console.log(resetUnsafe(0, '{"x":9}'));
+`;
+    const unsafeProg = createCompilerProgram(
+        unsafeSource,
+        resolve("assign-array-elem-unsafe-d8b.ts"),
+    );
+    const unsafeIr = lowerProgram(
+        unsafeProg.program,
+        unsafeProg.checker,
+        unsafeProg.sourceFile,
+    );
+    const unsafeStorage = analyzeStorage(unsafeIr, unsafeProg.checker);
+    const unsafeStates = unsafeIr.functions
+        .flatMap((fn) => fn.locals)
+        .find((local) => local.name === "states");
+    assert.ok(unsafeStates);
+    assert.notEqual(
+        unsafeStorage.representation(unsafeStates).kind,
+        "typed-array",
+    );
+});
+
+test("keeps returned structs native for awaited closed-method async calls (D8b)", () => {
+    const source = `
+class AnimalSpawner {
+    count = 0;
+    async spawn(id: number) {
+        this.count += 1;
+        return { id, hp: 100 };
+    }
+}
+const literalSpawner = {
+    async spawn(id: number) {
+        return { id, hp: 50 };
+    },
+};
+async function main() {
+    const spawner = new AnimalSpawner();
+    const a = await spawner.spawn(1);
+    const b = await literalSpawner.spawn(2);
+    console.log(a.id + a.hp + b.id + b.hp + spawner.count);
+}
+void main();
+`;
+    const prog = createCompilerProgram(
+        source,
+        resolve("closed-method-native-async-d8b.ts"),
+    );
+    const ir = lowerProgram(prog.program, prog.checker, prog.sourceFile);
+    const storage = analyzeStorage(ir, prog.checker);
+    const aLocal = ir.functions
+        .flatMap((fn) => fn.locals)
+        .find((local) => local.name === "a");
+    const bLocal = ir.functions
+        .flatMap((fn) => fn.locals)
+        .find((local) => local.name === "b");
+    assert.ok(aLocal && bLocal);
+    assert.equal(storage.representation(aLocal).kind, "struct");
+    assert.equal(storage.representation(bLocal).kind, "struct");
+
+    const emitted = compileIrSource(source, {
+        fileName: resolve("closed-method-native-async-d8b.ts"),
+    });
+    assert.match(emitted.cpp, /co_await /);
+    assert.match(emitted.cpp, /_async\(/);
+
+    // Soundness counterexample: unawaited closed-method async call must NOT use settled native Promise.
+    const unawaitedSource = `
+class Spawner {
+    async spawn(id: number) {
+        return { id, hp: 100 };
+    }
+}
+async function main() {
+    const spawner = new Spawner();
+    const p = spawner.spawn(1);
+    const item = await p;
+    console.log(item.id);
+}
+void main();
+`;
+    const unawaitedProg = createCompilerProgram(
+        unawaitedSource,
+        resolve("closed-method-unawaited-d8b.ts"),
+    );
+    const unawaitedIr = lowerProgram(
+        unawaitedProg.program,
+        unawaitedProg.checker,
+        unawaitedProg.sourceFile,
+    );
+    const unawaitedStorage = analyzeStorage(unawaitedIr, unawaitedProg.checker);
+    const spawnFn = unawaitedIr.classes
+        .find((cls) => cls.name === "Spawner")
+        ?.methods.get("spawn");
+    assert.ok(spawnFn);
+    assert.equal(unawaitedStorage.settled(spawnFn), undefined);
+});
+
+test("escapes FunctionRef when a T | undefined argument hits a non-optional parameter (D8b regression)", () => {
+    const source = `
+function runMaybe(flag: boolean, maybe: number | undefined): number {
+    const f = flag
+        ? (x: number) => x + 1
+        : (x?: number) => (x ?? 0) + 2;
+    return f(maybe as number);
+}
+console.log(runMaybe(true, undefined), runMaybe(false, 5));
+`;
+    const prog = createCompilerProgram(
+        source,
+        resolve("fnref-maybe-undefined-arg.ts"),
+    );
+    const ir = lowerProgram(prog.program, prog.checker, prog.sourceFile);
+    const storage = analyzeStorage(ir, prog.checker);
+    const fLocal = ir.functions
+        .flatMap((fn) => fn.locals)
+        .find((local) => local.name === "f");
+    assert.ok(fLocal);
+    assert.notEqual(storage.representation(fLocal).kind, "function-ref");
+});
+
+test("converts optional-struct FunctionRef parameter to undefined-absent struct via value_or (D8b regression)", () => {
+    const source = `
+interface Box { v: number; }
+function runStructOpt(flag: boolean): number {
+    const def: Box = { v: 10 };
+    const f: (s?: Box) => number = flag
+        ? (s?: Box) => (s ? s.v : 0)
+        : (s: Box = def) => s.v;
+    return f() + f(undefined) + f({ v: 7 });
+}
+console.log(runStructOpt(true), runStructOpt(false));
+`;
+    const prog = createCompilerProgram(
+        source,
+        resolve("fnref-optional-struct-default.ts"),
+    );
+    const ir = lowerProgram(prog.program, prog.checker, prog.sourceFile);
+    const storage = analyzeStorage(ir, prog.checker);
+    const fLocal = ir.functions
+        .flatMap((fn) => fn.locals)
+        .find((local) => local.name === "f");
+    assert.ok(fLocal);
+    assert.equal(storage.representation(fLocal).kind, "function-ref");
+
+    const emitted = compileIrSource(source, {
+        fileName: resolve("fnref-optional-struct-default.ts"),
+    });
+    assert.match(emitted.cpp, /\.value_or\(/);
+    assert.doesNotMatch(emitted.cpp, /bbl::ir::present_optional\(a0,/);
+});
+
+test("excludes super-method targets and this-reading field closures from closedNativeAsync (D8b regression)", () => {
+    const superSource = `
+class BaseSpawner {
+    async spawn(id: number) {
+        return { id, hp: 100 };
+    }
+}
+class DerivedSpawner extends BaseSpawner {
+    override async spawn(id: number) {
+        const base = await super.spawn(id);
+        return { id: base.id, hp: base.hp + 10 };
+    }
+}
+async function main() {
+    const b = new BaseSpawner();
+    const d = new DerivedSpawner();
+    const r1 = await b.spawn(1);
+    const r2 = await d.spawn(2);
+    console.log(r1.hp + r2.hp);
+}
+void main();
+`;
+    const superProg = createCompilerProgram(
+        superSource,
+        resolve("closed-native-async-super.ts"),
+    );
+    const superIr = lowerProgram(
+        superProg.program,
+        superProg.checker,
+        superProg.sourceFile,
+    );
+    const superStorage = analyzeStorage(superIr, superProg.checker);
+    const baseClass = superIr.classes.find((c) => c.name === "BaseSpawner");
+    assert.ok(baseClass);
+    const baseSpawn = baseClass.methods.get("spawn");
+    assert.ok(baseSpawn);
+    assert.equal(superStorage.settled(baseSpawn), undefined);
+
+    const thisFieldSource = `
+const holder = {
+    x: 42,
+    async get() {
+        return { v: this.x };
+    },
+};
+async function main() {
+    const r = await holder.get();
+    console.log(r.v);
+}
+void main();
+`;
+    const thisProg = createCompilerProgram(
+        thisFieldSource,
+        resolve("closed-native-async-this-field.ts"),
+    );
+    const thisIr = lowerProgram(
+        thisProg.program,
+        thisProg.checker,
+        thisProg.sourceFile,
+    );
+    const thisStorage = analyzeStorage(thisIr, thisProg.checker);
+    const getFn = thisIr.functions.find((fn) => fn.name === "get");
+    assert.ok(getFn);
+    assert.equal(thisStorage.settled(getFn), undefined);
+});
