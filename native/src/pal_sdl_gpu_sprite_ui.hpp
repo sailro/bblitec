@@ -1140,7 +1140,7 @@ inline void render_sprite_ui_sdl_gpu_frame(
         const UiOverlayPlan* overlay_plan = precomputed_overlay_plan;
         if (!overlay_plan && layer_samples.has_value()) {
             if (const auto prefix = ui_overlay_prefix_end(frame, ui.textures))
-                computed_overlay_plan = UiOverlayPlan{*prefix, {}};
+                computed_overlay_plan = UiOverlayPlan{*prefix, {}, std::nullopt};
             overlay_plan = computed_overlay_plan ? &*computed_overlay_plan : nullptr;
         }
         if (overlay_plan) {

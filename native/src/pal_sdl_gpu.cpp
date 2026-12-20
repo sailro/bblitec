@@ -24,6 +24,7 @@
 #include "pal_gpu_scene_blocks.hpp"
 #include "pal_gpu_picking.hpp"
 #include "pal_gpu_targets.hpp"
+#include "pal_gpu_textures.hpp"
 #include "pal_gpu_pipeline.hpp"
 #include "pal_gpu_shader_passes.hpp"
 #include "pal_gpu_scene_loop.hpp"
@@ -5141,9 +5142,10 @@ public:
                                      active_shader_pass, *pass_meshes, bind_thin_buffers);
             update_material_bindings(scene, engine, render_plan.draw_lists.transparent,
                                      active_shader_pass, *pass_meshes, bind_thin_buffers);
-            const auto draw_render_one = [&](const upstream::RenderDrawCommand& draw) {
-                if (!upstream::render_item_draws_now(draw.item, engine))
-                    return;
+            const auto draw_render_one =
+                [&](const upstream::RenderDrawCommand& draw) {
+                    if (!upstream::render_item_draws_now(draw.item, engine))
+                        return;
                     if (draw.item_index >= (*pass_meshes).size()) {
                         return;
                     }
