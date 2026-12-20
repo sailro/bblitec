@@ -62,9 +62,9 @@ inline void normalize_sdl_gpu_timestamps(std::vector<std::uint64_t>& values,
 
 struct SdlGpuTimestampTransfer {
     OwnedSdlTransfer buffer;
-    OwnedSdlFence fence;
+    std::shared_ptr<OwnedSdlFence> fence;
     explicit SdlGpuTimestampTransfer(SDL_GPUDevice* device, Uint32 count)
-        : buffer(nullptr, {device}), fence(nullptr, {device}) {
+        : buffer(nullptr, {device}) {
         SDL_GPUTransferBufferCreateInfo info{};
         info.usage = SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD;
         info.size = count * static_cast<Uint32>(sizeof(Uint64));
@@ -96,7 +96,8 @@ struct SdlGpuTimestampQuerySet final : GpuTimestampQuerySet {
     std::shared_ptr<SdlGpuTimestampTransfer> acquire_transfer() {
         for (const auto& transfer : transfers) {
             if (transfer.use_count() == 1 &&
-                (!transfer->fence || SDL_QueryGPUFence(device, transfer->fence.get()))) {
+                (!transfer->fence ||
+                 (*transfer->fence && SDL_QueryGPUFence(device, transfer->fence->get())))) {
                 transfer->fence.reset();
                 return transfer;
             }
@@ -148,13 +149,28 @@ struct SdlGpuTimestampReadback final : GpuTimestampReadback {
             gpu_error("SDL timestamp resolve command");
         if (!SDL_BBLiteResolveGPUTimestamps(command, queries->pool, count, transfer->buffer.get()))
             gpu_error("SDL timestamp resolve");
-        transfer->fence.reset(command.submit_with_fence());
-        if (!transfer->fence)
+        transfer->fence = std::make_shared<OwnedSdlFence>(
+            command.submit_with_fence(), OwnedSdlFence::deleter_type{queries->device});
+        if (!*transfer->fence)
             gpu_error("SDL timestamp resolve submit");
     }
 
+    SdlGpuTimestampReadback(std::shared_ptr<SdlGpuTimestampQuerySet> source, std::uint32_t length,
+                            SDL_GPUCommandBuffer* command,
+                            std::shared_ptr<OwnedSdlFence> shared_fence)
+        : queries(std::move(source)), count(length) {
+        if (!count || count > queries->count ||
+            count > std::numeric_limits<Uint32>::max() / sizeof(Uint64))
+            throw std::runtime_error("SDL timestamp resolve range is invalid.");
+        transfer = queries->acquire_transfer();
+        if (!SDL_BBLiteResolveGPUTimestamps(command, queries->pool, count, transfer->buffer.get()))
+            gpu_error("SDL timestamp resolve");
+        transfer->fence = std::move(shared_fence);
+    }
+
     std::optional<std::vector<std::uint64_t>> poll() override {
-        if (!SDL_QueryGPUFence(queries->device, transfer->fence.get()))
+        if (!transfer->fence || !*transfer->fence ||
+            !SDL_QueryGPUFence(queries->device, transfer->fence->get()))
             return std::nullopt;
         std::vector<std::uint64_t> values(count);
         const auto* mapped = static_cast<const Uint64*>(

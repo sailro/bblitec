@@ -83,15 +83,7 @@ public:
                                                  composite_.height != height);
         auto* destination =
             composite_.target(device_.get(), swapchain, format, width, height, readable);
-        SDL_GPUColorTargetInfo target{};
-        target.texture = destination;
-        target.load_op = SDL_GPU_LOADOP_CLEAR;
-        target.store_op = SDL_GPU_STOREOP_STORE;
-        target.clear_color = {0, 0, 0, 1};
-        SdlRenderPass pass{SDL_BeginGPURenderPass(command, &target, 1, nullptr)};
-        if (!pass)
-            gpu_error("SDL_BeginGPURenderPass Window");
-        pass.end();
+        const SDL_FColor destination_clear{0, 0, 0, 1};
         const double target_prepared = cpu_profile_ ? monotonic_milliseconds() : 0;
 
         const auto external_texture = [&](std::uint64_t id) -> SDL_GPUTexture* {
@@ -112,7 +104,7 @@ public:
         SpriteUiSdlCpuSample ui_sample;
         render_sprite_ui_sdl_gpu_frame(device_.get(), command, destination, format, ui_, ui,
                                        external_texture, cpu_profile_ ? &ui_sample : nullptr,
-                                       ui_samples_, target.clear_color, ui_changed);
+                                       ui_samples_, destination_clear, ui_changed, true);
         const double ui_recorded = cpu_profile_ ? monotonic_milliseconds() : 0;
         UiSdlReadableSurface::present(command, destination, swapchain, width, height);
         const double blit_recorded = cpu_profile_ ? monotonic_milliseconds() : 0;

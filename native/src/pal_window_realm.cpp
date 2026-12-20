@@ -2449,6 +2449,7 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
             bool ui_has_visible_anim = false;
             double ui_next_update_due_ms = 0.0;
             double last_present_ms = 0.0;
+            double last_visible_anim_ms = 0.0;
             double last_hidden_anim_ms = 0.0;
             bool ui_recorded_valid = false;
             bool ui_geometry_upload_pending = true;
@@ -3136,10 +3137,12 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                         continue;
                     }
                     if (anim_due) {
-                        if (ui_has_visible_anim)
+                        if (ui_has_visible_anim) {
+                            last_visible_anim_ms = now_ms;
                             ui_mutated_since_present = true;
-                        else
+                        } else {
                             last_hidden_anim_ms = now_ms;
+                        }
                     }
                     // If the realm completed the early-ticked frame and published a newer
                     // DOM revision while update_layout ran, apply it before presenting.
@@ -3248,10 +3251,16 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                                      (capture_ready || checkpoint_ready);
                 if (!overlapped_tick && presenter_ready && interactive_live_canvas &&
                     !layout_requested && !anim_due && canvas_updated && ui_has_visible_anim &&
-                    std::isfinite(ui_next_update_due_ms) &&
-                    monotonic_milliseconds() >= ui_next_update_due_ms) {
-                    if (update_layout() && ui_has_visible_anim)
-                        ui_mutated_since_present = true;
+                    std::isfinite(ui_next_update_due_ms)) {
+                    const double piggyback_now_ms = monotonic_milliseconds();
+                    if (piggyback_now_ms >= ui_next_update_due_ms &&
+                        piggyback_now_ms - last_visible_anim_ms >= interactive_anim_interval_ms) {
+                        if (update_layout()) {
+                            last_visible_anim_ms = piggyback_now_ms;
+                            if (ui_has_visible_anim)
+                                ui_mutated_since_present = true;
+                        }
+                    }
                 }
                 // A slow callback can outlive the display heartbeat. Its layout changes
                 // stay dirty until the completed UI can replace the one on screen.

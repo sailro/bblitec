@@ -76,6 +76,7 @@ struct SdlWebGpuOwner : std::enable_shared_from_this<SdlWebGpuOwner> {
      * commands the device encodes or submits (`record_sdl_webgpu_uploads`).
      */
     std::shared_ptr<SdlWebGpuTransferLease> upload_ring;
+    std::uint8_t* upload_mapped = nullptr;
     std::uint32_t upload_capacity = 0, upload_used = 0;
     /** The ring was submitted: the next staging maps a fresh backing. */
     bool upload_cycle = false;
@@ -100,7 +101,13 @@ struct SdlWebGpuOwner : std::enable_shared_from_this<SdlWebGpuOwner> {
         leases.track(lease);
         return lease;
     }
+    void unmap_upload_ring() noexcept {
+        if (upload_mapped && device && upload_ring && upload_ring->live())
+            SDL_UnmapGPUTransferBuffer(device, upload_ring->get());
+        upload_mapped = nullptr;
+    }
     void retire() noexcept {
+        unmap_upload_ring();
         uploads.clear();
         leases.retire();
         zeros.reset();
@@ -151,6 +158,7 @@ inline void record_sdl_webgpu_zeros(SdlWebGpuOwner& owner, SDL_GPUCopyPass* pass
  * destroyed since is dropped, as WebGPU's write to it would be moot.
  */
 inline void record_sdl_webgpu_uploads(SdlWebGpuOwner& owner, SDL_GPUCommandBuffer* command) {
+    owner.unmap_upload_ring();
     if (owner.uploads.empty())
         return;
     std::uint32_t zeros = 0;
@@ -217,6 +225,7 @@ inline std::uint32_t stage_sdl_webgpu_upload(SdlWebGpuOwner& owner,
     if (owner.upload_ring && aligned() + count > owner.upload_capacity && !owner.uploads.empty())
         submit_sdl_webgpu_uploads(owner);
     if (!owner.upload_ring || aligned() + count > owner.upload_capacity) {
+        owner.unmap_upload_ring();
         const std::uint64_t capacity = std::max<std::uint64_t>(
             {std::uint64_t{4} << 20, std::uint64_t{owner.upload_capacity} * 2, count});
         SDL_GPUTransferBufferCreateInfo info{};
@@ -229,13 +238,14 @@ inline std::uint32_t stage_sdl_webgpu_upload(SdlWebGpuOwner& owner,
         owner.upload_cycle = false;
     }
     const auto start = static_cast<std::uint32_t>(aligned());
-    auto* mapped = static_cast<std::uint8_t*>(
-        SDL_MapGPUTransferBuffer(device, owner.upload_ring->get(), owner.upload_cycle));
-    if (!mapped)
-        gpu_error("SDL_MapGPUTransferBuffer uploads");
-    owner.upload_cycle = false;
-    std::memcpy(mapped + start, bytes.data(), bytes.size());
-    SDL_UnmapGPUTransferBuffer(device, owner.upload_ring->get());
+    if (!owner.upload_mapped) {
+        owner.upload_mapped = static_cast<std::uint8_t*>(
+            SDL_MapGPUTransferBuffer(device, owner.upload_ring->get(), owner.upload_cycle));
+        if (!owner.upload_mapped)
+            gpu_error("SDL_MapGPUTransferBuffer uploads");
+        owner.upload_cycle = false;
+    }
+    std::memcpy(owner.upload_mapped + start, bytes.data(), bytes.size());
     owner.upload_used = start + static_cast<std::uint32_t>(count);
     return start;
 }
@@ -448,10 +458,17 @@ struct SdlWebGpuComputePipeline final : GpuObject {
     GpuHandle layout;
     GpuHandle get_bind_group_layout(double index) override;
 };
-/** A render stage's sidecar: its slots and the WGSL binding each resource name has. */
+struct SdlWebGpuBindingPoint {
+    std::uint32_t group = 0;
+    std::uint32_t binding = 0;
+};
+/** A render stage's sidecar: its slots and pre-resolved WGSL group/binding indices per slot. */
 struct SdlWebGpuRenderStage {
     PinnedStageSlots slots;
-    std::map<std::string, std::pair<std::uint32_t, std::uint32_t>> bindings;
+    std::vector<SdlWebGpuBindingPoint> texture_points;
+    std::vector<SdlWebGpuBindingPoint> sampler_points;
+    std::vector<SdlWebGpuBindingPoint> uniform_points;
+    std::vector<SdlWebGpuBindingPoint> storage_points;
 };
 struct SdlWebGpuRenderPipeline final : GpuObject {
     std::shared_ptr<SdlWebGpuGraphicsLease> lease;
@@ -942,13 +959,38 @@ inline SDL_GPUCullMode sdl_webgpu_cull(const std::string& name) {
     webgpu_refuse("cull mode '" + name + "' is not admitted.");
 }
 
-/** A render stage's resource names to their WGSL group and binding (its sidecar rows). */
-inline std::map<std::string, std::pair<std::uint32_t, std::uint32_t>>
-sdl_webgpu_stage_bindings(const PinnedStageSlots& slots) {
-    std::map<std::string, std::pair<std::uint32_t, std::uint32_t>> result;
+/** Pre-resolve every stage slot to its WGSL group and binding once at pipeline creation. */
+inline SdlWebGpuRenderStage make_sdl_webgpu_render_stage(PinnedStageSlots slots) {
+    if (!slots.storage_textures.empty())
+        webgpu_refuse("render stages read no storage textures.");
+    std::map<std::string, SdlWebGpuBindingPoint> by_name;
     for (const auto& row : slots.bindings)
-        result[row.name] = {row.group, row.binding};
-    return result;
+        by_name[row.name] = {row.group, row.binding};
+    const auto lookup = [&](const std::string& name) -> SdlWebGpuBindingPoint {
+        const auto found = by_name.find(name);
+        if (found == by_name.end())
+            webgpu_refuse("a stage slot '" + name + "' has no WGSL binding.");
+        return found->second;
+    };
+    SdlWebGpuRenderStage stage;
+    stage.texture_points.reserve(slots.textures.size());
+    stage.sampler_points.reserve(slots.textures.size());
+    for (std::size_t slot = 0; slot < slots.textures.size(); ++slot) {
+        stage.texture_points.push_back(lookup(slots.textures[slot]));
+        if (slot >= slots.samplers.size() || slots.samplers[slot].empty()) {
+            webgpu_refuse("a texture slot '" + slots.textures[slot] +
+                          "' binds no view and sampler.");
+        }
+        stage.sampler_points.push_back(lookup(slots.samplers[slot]));
+    }
+    stage.uniform_points.reserve(slots.uniforms.size());
+    for (const std::string& name : slots.uniforms)
+        stage.uniform_points.push_back(lookup(name));
+    stage.storage_points.reserve(slots.storage.size());
+    for (const std::string& name : slots.storage)
+        stage.storage_points.push_back(lookup(name));
+    stage.slots = std::move(slots);
+    return stage;
 }
 
 /** A renderer's open pass, for a renderable's `draw`. */
@@ -970,22 +1012,16 @@ struct SdlWebGpuRenderPass final : WebGpuLentPass<SDL_GPURenderPass*> {
         bind_sdl_webgpu_group(groups, index, group, {});
     }
     void bind_stage(const SdlWebGpuRenderStage& stage, bool fragment) {
-        const auto point = [&](const std::string& name) {
-            const auto found = stage.bindings.find(name);
-            if (found == stage.bindings.end())
-                webgpu_refuse("a stage slot '" + name + "' has no WGSL binding.");
-            return resolve_sdl_webgpu_binding(groups, found->second.first, found->second.second);
+        const auto resolve = [&](SdlWebGpuBindingPoint point) {
+            return resolve_sdl_webgpu_binding(groups, point.group, point.binding);
         };
-        if (!stage.slots.storage_textures.empty())
-            webgpu_refuse("render stages read no storage textures.");
         bind_stage_textures(
             pass, stage.slots, fragment, "WebGPU subset stage", texture_scratch,
             [&](const std::string& name, std::size_t slot) {
-                const auto texture = point(name);
-                if (!texture.view || slot >= stage.slots.samplers.size() ||
-                    stage.slots.samplers[slot].empty())
+                const auto texture = resolve(stage.texture_points[slot]);
+                if (!texture.view)
                     webgpu_refuse("a texture slot '" + name + "' binds no view and sampler.");
-                const auto sampler = point(stage.slots.samplers[slot]);
+                const auto sampler = resolve(stage.sampler_points[slot]);
                 if (!sampler.sampler)
                     webgpu_refuse("a sampler slot '" + stage.slots.samplers[slot] +
                                   "' binds no sampler.");
@@ -996,13 +1032,16 @@ struct SdlWebGpuRenderPass final : WebGpuLentPass<SDL_GPURenderPass*> {
                 webgpu_refuse("a storage texture slot '" + name + "' is not in the subset.");
             });
         push_stage_uniforms(command, stage.slots, fragment, "WebGPU subset stage",
-                            [&](const std::string& name, std::size_t) {
-                                const auto bytes = sdl_webgpu_uniform(point(name));
+                            [&](const std::string&, std::size_t slot) {
+                                const auto bytes =
+                                    sdl_webgpu_uniform(resolve(stage.uniform_points[slot]));
                                 return PinnedStageBlock{bytes.data(), bytes.size()};
                             });
         bind_stage_storage(
             pass, stage.slots, fragment, "WebGPU subset stage", storage_scratch,
-            [&](const std::string& name, std::size_t) { return sdl_webgpu_storage(point(name)); });
+            [&](const std::string&, std::size_t slot) {
+                return sdl_webgpu_storage(resolve(stage.storage_points[slot]));
+            });
     }
     void bind() {
         if (!pipeline)
@@ -1298,10 +1337,8 @@ struct SdlWebGpuDevice : GpuDevice {
         pipeline->lease = owner->adopt<SdlWebGpuGraphicsLease>(
             create_sdl_gpu_graphics_pipeline(device, vertex.shader, &info),
             "SDL_CreateGPUGraphicsPipeline");
-        auto vertex_bindings = sdl_webgpu_stage_bindings(vertex.slots);
-        auto fragment_bindings = sdl_webgpu_stage_bindings(fragment.slots);
-        pipeline->vertex = {std::move(vertex.slots), std::move(vertex_bindings)};
-        pipeline->fragment = {std::move(fragment.slots), std::move(fragment_bindings)};
+        pipeline->vertex = make_sdl_webgpu_render_stage(std::move(vertex.slots));
+        pipeline->fragment = make_sdl_webgpu_render_stage(std::move(fragment.slots));
         return pipeline;
     }
 

@@ -3575,21 +3575,8 @@ public:
                                     target_info.store_op = SDL_GPU_STOREOP_STORE;
                                     target_info.resolve_texture = nullptr;
                                 } else {
-                                    bool has_mid_pass_split = false;
-#if BBLITE_RENDER_TASK_TRANSMISSION
-                                    has_mid_pass_split =
-                                        has_mid_pass_split || task.transmission.has_value();
-#endif
-#if BBLITE_RENDERER_VOLUMETRIC_FOG
-                                    has_mid_pass_split =
-                                        has_mid_pass_split ||
-                                        ((task.render.scene_stages ||
-                                          task.render.volumetric_fog_after_opaque) &&
-                                         !task.render.split_linear_opaque &&
-                                         graph_scene.volumetric_fog);
-#endif
                                     const bool preserve_msaa =
-                                        target_record.color_binding || has_mid_pass_split ||
+                                        target_record.color_binding ||
                                         overlay_targets.contains(task.render.target.value) ||
                                         pal::msaa_color_needed_after(engine, frame_passes,
                                                                      task.render.target);
@@ -3710,24 +3697,61 @@ public:
                                                                               graph_scene, command);
                             }
 #endif
-                            auto color_timing = sdl_timed_pass(command, timing_sequence.pass());
-                            SdlRenderPass task_pass{SDL_BeginGPURenderPass(command, &target_info, 1,
-                                                                           task_depth_pointer)};
-                            set_task_camera_viewport(task_pass, task_camera, target.width,
-                                                     target.height);
                             // The task's colour-pass plan (`_copies` reset per
-                            // execution) and its break: end the pass, grab, and
-                            // resume loading what the first segment stored.
+                            // execution) and its break: keep pre-split segments on
+                            // STORE without resolving so the GPU resolves once on
+                            // the final segment (and skips dead MSAA writeback).
                             pal::TaskPassBreaks pass_breaks = pal::task_pass_breaks(
                                 task, {.swapchain = target_record.swapchain,
                                        .billboard_stages =
                                            BBLITE_HAS_BILLBOARDS && task.render.scene_stages,
                                        .external_renderables = task_externals != nullptr});
+                            upstream::RenderDrawLists split_opaque_only{};
+                            const upstream::RenderDrawLists& pass_draw_lists =
+                                [&]() -> const upstream::RenderDrawLists& {
+                                if (!task.render.split_linear_opaque)
+                                    return handle_at(task_draw_lists, handle);
+                                split_opaque_only.opaque =
+                                    handle_at(task_draw_lists, handle).opaque;
+                                return split_opaque_only;
+                            }();
+                            bool will_run_volumetric_fog = false;
+#if BBLITE_RENDERER_VOLUMETRIC_FOG
+                            will_run_volumetric_fog =
+                                (task.render.scene_stages ||
+                                 task.render.volumetric_fog_after_opaque) &&
+                                !task.render.split_linear_opaque && graph_scene.volumetric_fog &&
+                                task_camera && target.color && pass_depth.depth;
+#endif
+                            std::size_t remaining_splits =
+                                pass_breaks.count(pass_draw_lists.transparent, engine) +
+                                (will_run_volumetric_fog ? 1u : 0u);
+                            const SDL_GPUStoreOp final_color_store_op = target_info.store_op;
+                            SDL_GPUTexture* const final_resolve_texture =
+                                target_info.resolve_texture;
+                            const auto apply_segment_store_op = [&] {
+                                if (remaining_splits > 0) {
+                                    target_info.store_op = SDL_GPU_STOREOP_STORE;
+                                    target_info.resolve_texture = nullptr;
+                                } else {
+                                    target_info.store_op = final_color_store_op;
+                                    target_info.resolve_texture = final_resolve_texture;
+                                }
+                            };
+                            apply_segment_store_op();
+                            auto color_timing = sdl_timed_pass(command, timing_sequence.pass());
+                            SdlRenderPass task_pass{SDL_BeginGPURenderPass(command, &target_info, 1,
+                                                                           task_depth_pointer)};
+                            set_task_camera_viewport(task_pass, task_camera, target.width,
+                                                     target.height);
                             const auto resume_pass = [&]() -> SDL_GPURenderPass* {
                                 task_pass.end();
 #if BBLITE_RENDER_TASK_TRANSMISSION
                                 encode_task_transmission_grab(state, engine, command, handle);
 #endif
+                                if (remaining_splits > 0)
+                                    --remaining_splits;
+                                apply_segment_store_op();
                                 target_info.load_op = SDL_GPU_LOADOP_LOAD;
                                 if (task_depth_pointer) {
                                     task_depth.load_op = SDL_GPU_LOADOP_LOAD;
@@ -3759,16 +3783,15 @@ public:
                             }
                             const auto after_opaque_fog = [&]() -> SDL_GPURenderPass* {
 #if BBLITE_RENDERER_VOLUMETRIC_FOG
-                                if ((task.render.scene_stages ||
-                                     task.render.volumetric_fog_after_opaque) &&
-                                    !task.render.split_linear_opaque &&
-                                    graph_scene.volumetric_fog && task_camera && target.color &&
-                                    pass_depth.depth) {
+                                if (will_run_volumetric_fog) {
                                     task_pass.end();
                                     record_volumetric_fog_phase(
                                         state, engine, graph_scene, *task_camera, command,
                                         target.color, pass_depth.depth, target.width, target.height,
                                         target_sample_count(state, target_record));
+                                    if (remaining_splits > 0)
+                                        --remaining_splits;
+                                    apply_segment_store_op();
                                     target_info.load_op = SDL_GPU_LOADOP_LOAD;
                                     if (task_depth_pointer) {
                                         task_depth.load_op = SDL_GPU_LOADOP_LOAD;
@@ -3782,15 +3805,6 @@ public:
 #endif
                                 return task_pass;
                             };
-                            upstream::RenderDrawLists split_opaque_only{};
-                            const upstream::RenderDrawLists& pass_draw_lists =
-                                [&]() -> const upstream::RenderDrawLists& {
-                                if (!task.render.split_linear_opaque)
-                                    return handle_at(task_draw_lists, handle);
-                                split_opaque_only.opaque =
-                                    handle_at(task_draw_lists, handle).opaque;
-                                return split_opaque_only;
-                            }();
                             draw_scene(graph_scene, graph_meshes, task_pass, state.shader_pipelines,
                                        state.shader_a2c_pipelines, task_matrix, task_camera,
                                        task_pass_matrices, handle, pass_draw_lists, nullptr,
@@ -5280,6 +5294,7 @@ public:
             engine, state.device, command, current_frame().graph ? capture_texture : visible_color,
             swapchain_format, width, height);
 #endif
+        bool timestamps_resolved = false;
         if (current_frame().graph) {
             if (capture_texture == state.color && capture_texture) {
                 SDL_GPUBlitInfo present{};
@@ -5321,7 +5336,8 @@ public:
                 save_texture_png(state.device, command, capture_texture, swapchain_format, width,
                                  height, screenshot_path);
                 captures.screenshot_saved = true;
-            } else if (!data_.presentation.submit(command, offscreen)) {
+            } else if (!data_.presentation.resolve_timestamps_and_submit(
+                           engine, state.device, command, offscreen, timestamps_resolved)) {
                 gpu_error("SDL_SubmitGPUCommandBuffer frame graph");
             }
             frozen_capture_ = {capture_frame ? capture_texture : nullptr, width, height};
@@ -5362,7 +5378,8 @@ public:
                 save_texture_png(state.device, command, visible_color, swapchain_format, width,
                                  height, screenshot_path);
                 captures.screenshot_saved = true;
-            } else if (!data_.presentation.submit(command, offscreen)) {
+            } else if (!data_.presentation.resolve_timestamps_and_submit(
+                           engine, state.device, command, offscreen, timestamps_resolved)) {
                 gpu_error("SDL_SubmitGPUCommandBuffer");
             }
             frozen_capture_ = {capture_frame ? visible_color : nullptr, width, height};
@@ -5370,7 +5387,7 @@ public:
 #if BBLITE_SCREENSHOT_CAPTURE
         finish_sdl_screenshot(state.device, screenshot);
 #endif
-        finish_scene_frame_submit(engine, current_frame());
+        finish_scene_frame_submit(engine, current_frame(), timestamps_resolved);
         current_frame().submitted = data_.cpu_profile ? monotonic_milliseconds() : 0.0;
         if (capture_ids) {
             save_geometry_id_buffer_png(state, width, height, matrix, render_plan.scene_items(),

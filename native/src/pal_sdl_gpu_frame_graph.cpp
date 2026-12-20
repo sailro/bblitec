@@ -453,6 +453,7 @@ public:
             encode_sdl_gpu_timestamp(command, *frame_timer);
         const bool capture_frame = screenshot_due();
         captures.maybe_write_standalone_render_capture("sdl_gpu", engine, width, height, frame);
+        bool timestamps_resolved = false;
         if (capture_frame) {
             if (!capture_texture) {
                 throw std::runtime_error(
@@ -461,11 +462,14 @@ public:
             save_texture_png(state.gpu.device, command, capture_texture, state.gpu.swapchain_format,
                              width, height, frame_options.screenshot_path);
             captures.screenshot_saved = true;
-        } else if (!presentation.submit(command, offscreen)) {
+        } else if (!presentation.resolve_timestamps_and_submit(
+                       engine, state.gpu.device, command, offscreen, timestamps_resolved)) {
             gpu_error("SDL_SubmitGPUCommandBuffer frame graph");
         }
-        finish_gpu_task_timing_frame(engine);
-        resolve_gpu_frame_timer(engine);
+        if (!timestamps_resolved) {
+            finish_gpu_task_timing_frame(engine);
+            resolve_gpu_frame_timer(engine);
+        }
     }
     void finish_run() {
         if (!SDL_WaitForGPUIdle(state.gpu.device))

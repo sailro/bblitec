@@ -1086,6 +1086,26 @@ struct UiSvgDrawing {
     std::vector<Face> faces;
 };
 
+struct UiCachedCanvasDraw {
+    Rml::CompiledGeometryHandle geometry{};
+    Rml::Geometry text_geometry;
+    Rml::Texture text_texture;
+    std::size_t source_draw_index = 0;
+    bool is_text = false;
+    bool is_blit = false;
+    bool nearest_sampling = false;
+};
+
+struct UiCachedCanvasState {
+    bool valid = false;
+    std::uint64_t draw_revision = 0;
+    double canvas_width = 0.0;
+    double canvas_height = 0.0;
+    double scale_x = 0.0;
+    double scale_y = 0.0;
+    std::vector<UiCachedCanvasDraw> draws;
+};
+
 struct ProjectedUiElement {
     Rml::Element* element = nullptr;
     std::string text;
@@ -1132,6 +1152,7 @@ struct ProjectedUiElement {
     bool had_pointer_listeners = false;
     bool branch_changed = true;
     FlatStringMap<bool> event_listeners_attached;
+    UiCachedCanvasState canvas_cache;
 };
 
 struct ProjectedGradientText {
@@ -2024,8 +2045,17 @@ struct UiRmlRuntime {
             event_targets[raw] = DomEventTarget::node(index);
     }
 
+    void release_projected_canvas_cache(ProjectedUiElement& projected) {
+        for (auto& entry : projected.canvas_cache.draws) {
+            if (entry.geometry)
+                render_interface.ReleaseGeometry(entry.geometry);
+        }
+        projected.canvas_cache = {};
+    }
+
     void reset_projected_slot(std::uint32_t index) {
         auto& projected = projected_elements[index];
+        release_projected_canvas_cache(projected);
         if (projected.element)
             event_targets.erase(projected.element);
         projected = {};
@@ -2143,7 +2173,9 @@ struct UiRmlRuntime {
     void render_canvas(UiElementHandle handle, Rml::Element& element);
 
     bool render_canvas_text(const UiElementRecord::CanvasDrawCommand& draw,
-                            Rml::Vector2f canvas_offset, double scale_x, double scale_y);
+                            Rml::Vector2f canvas_offset, double scale_x, double scale_y,
+                            std::vector<UiCachedCanvasDraw>* cache_out = nullptr,
+                            std::size_t source_draw_index = 0);
 
     void invalidate_gradient_text() {
         gradient_text_full_dirty = true;

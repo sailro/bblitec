@@ -58,8 +58,14 @@ struct SdlOffscreenDevice final : OffscreenDevice {
         const auto native = std::dynamic_pointer_cast<SdlGpuTimestampQuerySet>(queries);
         if (!native || native->device != device)
             throw std::runtime_error("Timestamp queries belong to a different GPU device.");
+        if (active_timestamp_command && active_timestamp_fence) {
+            return std::make_shared<SdlGpuTimestampReadback>(
+                native, count, active_timestamp_command, active_timestamp_fence);
+        }
         return std::make_shared<SdlGpuTimestampReadback>(native, count);
     }
+    SDL_GPUCommandBuffer* active_timestamp_command = nullptr;
+    std::shared_ptr<OwnedSdlFence> active_timestamp_fence;
 #endif
 #if BBLITE_COMPUTE_SHADERS || BBLITE_COMPUTE_MIPMAPS || BBLITE_GPU_TASK_TIMING
     void submit_compute_commands(std::span<const ComputeCommand> commands) override {
@@ -193,9 +199,14 @@ public:
         return image ? image->texture : nullptr;
     }
 
-    void publish(SdlGpuCommand& command, OffscreenRun& run) {
-        if (!command.submit())
+    void publish(SdlGpuCommand& command, OffscreenRun& run, OwnedSdlFence* out_fence = nullptr) {
+        if (out_fence) {
+            out_fence->reset(command.submit_with_fence());
+            if (!*out_fence)
+                gpu_error("SDL_SubmitGPUCommandBufferAndAcquireFence offscreen");
+        } else if (!command.submit()) {
             gpu_error("SDL_SubmitGPUCommandBuffer offscreen");
+        }
         // The presenter's submit follows this one on the same device queue.
         images_.publish(run);
     }

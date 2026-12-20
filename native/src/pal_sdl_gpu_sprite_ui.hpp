@@ -523,8 +523,20 @@ inline void render_sprite_ui_sdl_gpu_frame(
     SDL_GPUTextureFormat target_format, SpriteUiSdlResources& ui, const UiRenderFrame& frame,
     ExternalTexture external_texture = nullptr, SpriteUiSdlCpuSample* cpu_sample = nullptr,
     std::optional<SDL_GPUSampleCount> layer_samples = std::nullopt,
-    std::optional<SDL_FColor> destination_clear = std::nullopt, bool geometry_dirty = true) {
+    std::optional<SDL_FColor> destination_clear = std::nullopt, bool geometry_dirty = true,
+    bool clear_destination = false) {
     const double started = cpu_sample ? monotonic_milliseconds() : 0;
+    const auto clear_target_pass = [&](SDL_GPUTexture* clear_tex, SDL_FColor color) {
+        SDL_GPUColorTargetInfo clear_info{};
+        clear_info.texture = clear_tex;
+        clear_info.load_op = SDL_GPU_LOADOP_CLEAR;
+        clear_info.store_op = SDL_GPU_STOREOP_STORE;
+        clear_info.clear_color = color;
+        SdlRenderPass pass{SDL_BeginGPURenderPass(command, &clear_info, 1, nullptr)};
+        if (!pass)
+            gpu_error("SDL_BeginGPURenderPass UI clear");
+        pass.end();
+    };
     ui.filters.pool.reset_frame_stats();
     const auto released = prune_ui_texture_cache(
         ui.textures,
@@ -543,6 +555,8 @@ inline void render_sprite_ui_sdl_gpu_frame(
         cpu_sample->textures_released += released;
     if ((frame.draws.empty() && frame.operations.empty()) || frame.width == 0 ||
         frame.height == 0) {
+        if (clear_destination && destination_clear)
+            clear_target_pass(target, *destination_clear);
         ui.overlay_valid = false;
         ui.overlay.release(device, &ui.filters.pool);
         ui.filters.begin_frame();
@@ -743,7 +757,15 @@ inline void render_sprite_ui_sdl_gpu_frame(
 
     const auto record_frame_segments = [&](SDL_GPUTexture* segment_root,
                                            std::optional<SDL_FColor> segment_clear,
-                                           std::size_t segment_start, bool has_external) {
+                                           std::size_t segment_start, bool has_external,
+                                           bool clear_root) {
+        bool root_cleared = !clear_root || !segment_clear.has_value();
+        const auto ensure_root_cleared = [&] {
+            if (root_cleared)
+                return;
+            root_cleared = true;
+            clear_target_pass(segment_root, *segment_clear);
+        };
         ui.filters.begin_frame();
         auto& layer_remaining_uses = ui.layer_remaining_uses;
         layer_remaining_uses.assign(frame.layer_count + 1, 0);
@@ -819,13 +841,23 @@ inline void render_sprite_ui_sdl_gpu_frame(
                         const auto targets =
                             ui_run_targets(composition, draw_target, run_layer.texture,
                                            run_layer.multisample, segment_clear);
+                        std::optional<SDL_FColor> run_clear = targets.clear;
+                        if (draw_target == segment_root && !root_cleared) {
+                            if (composition == UiRunComposition::layered) {
+                                ensure_root_cleared();
+                            } else {
+                                if (!run_clear)
+                                    run_clear = segment_clear;
+                                root_cleared = true;
+                            }
+                        }
                         color_target.texture = targets.draw;
                         color_target.resolve_texture = targets.resolve;
                         color_target.load_op =
-                            targets.clear ? SDL_GPU_LOADOP_CLEAR : SDL_GPU_LOADOP_LOAD;
+                            run_clear ? SDL_GPU_LOADOP_CLEAR : SDL_GPU_LOADOP_LOAD;
                         color_target.store_op =
                             targets.resolve ? SDL_GPU_STOREOP_RESOLVE : SDL_GPU_STOREOP_STORE;
-                        color_target.clear_color = targets.clear.value_or(SDL_FColor{});
+                        color_target.clear_color = run_clear.value_or(SDL_FColor{});
                         SdlRenderPass pass{
                             SDL_BeginGPURenderPass(command, &color_target, 1, nullptr)};
                         if (!pass)
@@ -944,11 +976,14 @@ inline void render_sprite_ui_sdl_gpu_frame(
                 if (operation.kind == UiRenderOperation::Kind::ResetLayer) {
                     ui.filters.reset_layer(operation.index);
                 } else if (operation.kind == UiRenderOperation::Kind::Backdrop) {
+                    ensure_root_cleared();
                     render_ui_backdrop_sdl_gpu(device, command, segment_root, target_format,
                                                ui.vertices, ui.indices, ui.sampler, target_pipeline,
                                                ui.backdrop, frame, operation.index);
                 } else {
                     const auto& composite = frame.composites[operation.index];
+                    if (composite.destination == 0 || composite.reads_layer(0))
+                        ensure_root_cleared();
                     if (composite.blend == UiBlendMode::Multiply &&
                         !ui.multiply_pipelines.back()) {
                         const auto vertex =
@@ -972,6 +1007,7 @@ inline void render_sprite_ui_sdl_gpu_frame(
                     consume_layer_uses(composite.destination, 1);
                 }
             });
+        ensure_root_cleared();
         ui.filters.finish_frame(device, frame.composites.size());
         ui.profile.composed(policy.counts);
     };
@@ -996,7 +1032,7 @@ inline void render_sprite_ui_sdl_gpu_frame(
                     gpu_error("SDL_BeginGPURenderPass UI overlay clear");
                 clear_pass.end();
                 record_frame_segments(overlay_target, SDL_FColor{0, 0, 0, 0}, *overlay_prefix,
-                                      false);
+                                      false, false);
                 ui.overlay_valid = true;
             } else {
                 ui.filters.pool.advance_frame(device);
@@ -1004,8 +1040,11 @@ inline void render_sprite_ui_sdl_gpu_frame(
             const auto projection = ui_ortho_projection(frame.width, frame.height);
             SDL_GPUColorTargetInfo color_target{};
             color_target.texture = target;
-            color_target.load_op = SDL_GPU_LOADOP_LOAD;
+            color_target.load_op = (clear_destination && destination_clear)
+                                       ? SDL_GPU_LOADOP_CLEAR
+                                       : SDL_GPU_LOADOP_LOAD;
             color_target.store_op = SDL_GPU_STOREOP_STORE;
+            color_target.clear_color = destination_clear.value_or(SDL_FColor{});
             SdlRenderPass pass{SDL_BeginGPURenderPass(command, &color_target, 1, nullptr)};
             if (!pass)
                 gpu_error("SDL_BeginGPURenderPass UI overlay composite");
@@ -1049,12 +1088,12 @@ inline void render_sprite_ui_sdl_gpu_frame(
         } else {
             ui.overlay_valid = false;
             ui.overlay.release(device, &ui.filters.pool);
-            record_frame_segments(target, destination_clear, 0, true);
+            record_frame_segments(target, destination_clear, 0, true, clear_destination);
         }
     } else {
         ui.overlay_valid = false;
         ui.overlay.release(device, &ui.filters.pool);
-        record_frame_segments(target, destination_clear, 0, false);
+        record_frame_segments(target, destination_clear, 0, false, clear_destination);
     }
     if (cpu_sample) {
         cpu_sample->resources_ms = resources_finished - started;

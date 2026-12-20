@@ -202,7 +202,10 @@ inline bool msaa_color_needed_after(const Engine& engine, std::span<const TaskHa
             (next.kind == FrameTaskKind::msaa_resolve &&
              next.msaa_resolve.source_texture == target) ||
             (next.kind == FrameTaskKind::geometry && next.geometry.target == target &&
-             !next.geometry.clear_target)) {
+             !next.geometry.clear_target) ||
+            next.kind == FrameTaskKind::linear_after_opaque ||
+            next.kind == FrameTaskKind::volumetric_fog_dust ||
+            next.kind == FrameTaskKind::linear_transparent) {
             return true;
         }
 #if BBLITE_HAS_EFFECT_TASK
@@ -343,6 +346,21 @@ public:
 #endif
     }
     [[nodiscard]] bool enabled() const { return enabled_; }
+    /** How many pass breaks `transparent` will trigger without mutating latch state. */
+    template <class DrawList>
+    [[nodiscard]] std::size_t count(const DrawList& transparent, const Engine& engine) const {
+        if (!enabled_)
+            return 0;
+        std::size_t total = 0;
+        for (const auto& draw : transparent.commands) {
+            if (transmissive_draw_material(handle_find(engine.materials, draw.item.material))) {
+                ++total;
+                if (limit_ != 0 && total >= limit_)
+                    break;
+            }
+        }
+        return total;
+    }
     /** Whether the pass breaks before this draw; a break counts as one copy. */
     bool before(const MaterialRecord* material) {
         if (!enabled_ || !transmissive_draw_material(material) ||

@@ -569,6 +569,8 @@ UiRmlRuntime::UiRmlRuntime(Engine& engine, SDL_Window* window, std::uint32_t wid
 }
 
 UiRmlRuntime::~UiRmlRuntime() {
+    for (std::size_t index = 0; index < projected_elements.size(); ++index)
+        release_projected_canvas_cache(projected_elements[index]);
     engine.ui_lays_out_page = false;
     if (engine.dom_input) {
         engine.dom_input->hit_test = {};
