@@ -63,10 +63,15 @@ export {
  * object as one that may be absent, the struct being made before its
  * fields are stored; its reads are of the present one.
  */
-function fieldRepresentation(held: IrRepresentation): IrRepresentation {
-    return held.kind === "handle" || held.kind === "resource"
-        ? { kind: "optional", value: held, absent: "undefined" }
-        : held;
+function fieldRepresentation(
+    held: IrRepresentation,
+    unset: boolean,
+): IrRepresentation {
+    if (held.kind !== "handle" && held.kind !== "resource") return held;
+    if (held.absent === "none")
+        return { kind: "optional", value: held, absent: "undefined" };
+    if (unset && held.absent === "null") return { kind: "dynamic" };
+    return held;
 }
 
 /**
@@ -312,7 +317,10 @@ export function analyzeStorage(
                                   )
                                 : slot.kind === "value"
                                   ? ({ kind: "dynamic" } as const)
-                                  : fieldRepresentation(slot.representation),
+                                  : fieldRepresentation(
+                                        slot.representation,
+                                        unset,
+                                    ),
                     };
                 }),
             })),

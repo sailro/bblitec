@@ -1772,9 +1772,12 @@ function element(
     what: string,
     refusal = `${what} is not a DOM element the IR holds.`,
 ): string {
-    return (operand && handleOf(operand.held) === "ui-element") ||
+    const inner = operand
+        ? (optionalOf(operand.held)?.value ?? operand.held)
+        : undefined;
+    return (inner && handleOf(inner) === "ui-element") ||
         operand?.held === "value"
-        ? spelling.convert(operand, heldHandle("ui-element"))
+        ? spelling.convert(operand!, heldHandle("ui-element"))
         : spelling.refuse(refusal);
 }
 
@@ -2006,11 +2009,11 @@ function uiRows(): [string, Speller][] {
                       held: "boolean",
                   };
         };
-    // The element of an id, or null: held as a value, boxed.
+    // The element of an id, or null: held as an optional UI element handle.
     const getElementById: Speller = (call, spelling) => {
         const [id] = plainArguments(call, spelling, 1, 1);
         return {
-            cpp: `bbl::ir::nullable_engine(${uiFindElementByIdCpp(
+            cpp: `bbl::ir::optional_engine(${uiFindElementByIdCpp(
                 domEngine(spelling),
                 id?.held === "string"
                     ? id.cpp
@@ -2018,7 +2021,7 @@ function uiRows(): [string, Speller][] {
                           "An element id not held as a string is not spelled yet.",
                       ),
             )})`,
-            held: "value",
+            held: heldOptional("null", heldHandle("ui-element")),
         };
     };
     // A query's literal selector list, as retained queries parse it.
@@ -2085,15 +2088,15 @@ function uiRows(): [string, Speller][] {
             all,
             cppStringLiteral,
         );
-    /** The first element a query matches under `root` (the document's `{}`), or null, held boxed; in the receiver's known markup, its element. */
+    /** The first element a query matches under `root` (the document's `{}`), or null; in the receiver's known markup, its element. */
     const query =
         (root: "document" | "receiver", closest = false): Speller =>
         (call, spelling) => {
             const markup = spelling.markupQuery();
             if (markup?.query)
                 return {
-                    cpp: `bbl::ir::nullable_engine(${markupAmong(call, spelling, markup.nodes, markup.query, false)})`,
-                    held: "value",
+                    cpp: `bbl::ir::optional_engine(${markupAmong(call, spelling, markup.nodes, markup.query, false)})`,
+                    held: heldOptional("null", heldHandle("ui-element")),
                 };
             const [found] = markup?.nodes ?? [];
             return found
@@ -2106,7 +2109,7 @@ function uiRows(): [string, Speller][] {
     const unmarkedQuery =
         (root: "document" | "receiver", closest: boolean): Speller =>
         (call, spelling) => ({
-            cpp: `bbl::ir::nullable_engine(${uiQueryElementCpp(
+            cpp: `bbl::ir::optional_engine(${uiQueryElementCpp(
                 domEngine(spelling),
                 root === "document"
                     ? "{}"
@@ -2114,7 +2117,7 @@ function uiRows(): [string, Speller][] {
                 selectors(call, spelling),
                 closest,
             )})`,
-            held: "value",
+            held: heldOptional("null", heldHandle("ui-element")),
         });
     /** Every element a query matches under `root`, as an array of them boxed; in the receiver's known markup, its elements. */
     const queryAll =
@@ -2192,8 +2195,8 @@ function uiRows(): [string, Speller][] {
             (call, spelling) => {
                 const [name] = plainArguments(call, spelling, 1, 1);
                 return {
-                    cpp: `bbl::ir::nullable_engine(bbl::ui_form_named_item(${domEngine(spelling)}, ${element(call.receiver, spelling, "A form")}, ${spelling.string(name!)}))`,
-                    held: "value",
+                    cpp: `bbl::ir::optional_engine(bbl::ui_form_named_item(${domEngine(spelling)}, ${element(call.receiver, spelling, "A form")}, ${spelling.string(name!)}))`,
+                    held: heldOptional("null", heldHandle("ui-element")),
                 };
             },
         ],
@@ -2249,6 +2252,14 @@ function uiRows(): [string, Speller][] {
                         cpp: `bbl::ui_contains(${eng}, ${parent}, ${other!.cpp})`,
                         held: "boolean",
                     };
+                if (
+                    optionalOf(other!.held) &&
+                    handleOf(optionalOf(other!.held)!.value) === "ui-element"
+                )
+                    return {
+                        cpp: `[&](const bbl::UiElementHandle anc, const std::optional<bbl::UiElementHandle>& node) -> bool { return node.has_value() && bbl::ui_contains(${eng}, anc, *node); }(${parent}, ${other!.cpp})`,
+                        held: "boolean",
+                    };
                 return {
                     cpp: `[&](const bbl::UiElementHandle anc, const bbl::ir::Value& node) -> bool { if (bbl::ir::is_nullish(node)) return false; if (const auto handle = bbl::ir::engine_handle_if<bbl::UiElementHandle>(node)) return bbl::ui_contains(${eng}, anc, *handle); if (bbl::ir::is_engine<bbl::DomEventTargetValue>(node)) return false; return bbl::ui_contains(${eng}, anc, bbl::ir::unbox_engine<bbl::UiElementHandle>(node, "a DOM node")); }(${parent}, ${spelling.convert(other!, "value")})`,
                     held: "boolean",
@@ -2293,8 +2304,8 @@ function uiRows(): [string, Speller][] {
                     "insertAdjacentElement's element",
                 );
                 return {
-                    cpp: `bbl::ir::nullable_engine(bbl::ui_insert_adjacent_element(${domEngine(spelling)}, ${target}, ${spelling.string(position!)}, ${child}))`,
-                    held: "value",
+                    cpp: `bbl::ir::optional_engine(bbl::ui_insert_adjacent_element(${domEngine(spelling)}, ${target}, ${spelling.string(position!)}, ${child}))`,
+                    held: heldOptional("null", heldHandle("ui-element")),
                 };
             },
         ],
@@ -2312,7 +2323,11 @@ function uiRows(): [string, Speller][] {
                 const refCpp =
                     ref!.held === heldHandle("ui-element")
                         ? ref!.cpp
-                        : `[&](const bbl::ir::Value& r) -> bbl::UiElementHandle { return bbl::ir::is_nullish(r) ? bbl::UiElementHandle{} : bbl::ir::unbox_engine<bbl::UiElementHandle>(r, "a DOM node"); }(${spelling.convert(ref!, "value")})`;
+                        : optionalOf(ref!.held) &&
+                            handleOf(optionalOf(ref!.held)!.value) ===
+                                "ui-element"
+                          ? `(${ref!.cpp}).value_or(bbl::UiElementHandle{})`
+                          : `[&](const bbl::ir::Value& r) -> bbl::UiElementHandle { return bbl::ir::is_nullish(r) ? bbl::UiElementHandle{} : bbl::ir::unbox_engine<bbl::UiElementHandle>(r, "a DOM node"); }(${spelling.convert(ref!, "value")})`;
                 return {
                     cpp: `bbl::ui_insert_child(${eng}, ${parentCpp}, ${childCpp}, ${refCpp})`,
                     held: heldHandle("ui-element"),
@@ -3656,7 +3671,14 @@ function domListenerRows(): [string, Speller][] {
                 arg: "",
                 dynamic: false,
             };
-        if (call.receiver && handleOf(call.receiver.held) === "ui-element")
+        const receiverInner = call.receiver
+            ? (optionalOf(call.receiver.held)?.value ?? call.receiver.held)
+            : undefined;
+        if (
+            call.receiver &&
+            receiverInner &&
+            handleOf(receiverInner) === "ui-element"
+        )
             return {
                 targetCpp: "bbl::DomEventTarget::node(element.value)",
                 param: "const bbl::UiElementHandle element, ",
@@ -7167,7 +7189,9 @@ function webAudioRows(): NativeIntrinsicRow[] {
         // `connect(node)` returns the node; `connect(param)` undefined.
         row("AudioNode.prototype.connect", (call, spelling) => {
             const [destination] = plainArguments(call, spelling, 1, 1);
-            const param = handleOf(destination!.held) === "audio-param";
+            const destInner =
+                optionalOf(destination!.held)?.value ?? destination!.held;
+            const param = handleOf(destInner) === "audio-param";
             const cpp = webAudioMemberCall("AudioNode", "connect")(
                 node(call, spelling),
                 [

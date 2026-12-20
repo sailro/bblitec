@@ -2283,27 +2283,55 @@ template <typename... Handles>
 }
 } // namespace detail
 
+/** Whether a native engine handle names a live object (not an invalid/null sentinel). */
+template <typename T> [[nodiscard]] bool truthy_engine(const T& handle) {
+    if constexpr (detail::is_handle_union<T>) {
+        return std::visit([](const auto& member) { return truthy_engine(member); }, handle);
+    } else if constexpr (requires { handle.value == T{}.value; }) {
+        using Id = decltype(handle.value);
+        return !(T{}.value == std::numeric_limits<Id>::max() && handle.value == T{}.value);
+    } else if constexpr (requires { handle == nullptr; }) {
+        // A platform object a binding holds before its creation (`std::shared_ptr`): none yet.
+        return handle != nullptr;
+    } else if constexpr (requires {
+                             { handle.identity() } -> std::convertible_to<const void*>;
+                         }) {
+        // An object named by identity (a stored engine) before it names one: none yet.
+        return handle.identity() != nullptr;
+    } else {
+        return true;
+    }
+}
+
+/** Whether an optional native engine handle is present and names a live object. */
+template <typename T>
+[[nodiscard]] bool truthy_optional_engine(const std::optional<T>& value) {
+    return value.has_value() && truthy_engine(*value);
+}
+
 template <typename T> [[nodiscard]] Value box_engine(T handle) {
     if constexpr (detail::is_handle_union<T>) {
         return detail::box_engine_union(handle);
     } else {
-        if constexpr (requires { handle.value == T{}.value; }) {
-            using Id = decltype(handle.value);
-            if (T{}.value == std::numeric_limits<Id>::max() && handle.value == T{}.value)
-                return Value();
-        } else if constexpr (requires { handle == nullptr; }) {
-            // A platform object a binding holds before its creation (`std::shared_ptr`): none yet.
-            if (handle == nullptr)
-                return Value();
-        } else if constexpr (requires {
-                                 { handle.identity() } -> std::convertible_to<const void*>;
-                             }) {
-            // An object named by identity (a stored engine) before it names one: none yet.
-            if (handle.identity() == nullptr)
-                return Value();
-        }
+        if (!truthy_engine(handle))
+            return Value();
         return Value(EngineObject(std::move(handle)));
     }
+}
+
+/** A native engine handle as `std::optional<T>`: `std::nullopt` for an invalid/null sentinel. */
+template <typename T, typename U = T>
+[[nodiscard]] std::optional<T> optional_engine_handle(U&& value) {
+    T handle(std::forward<U>(value));
+    if (!truthy_engine(handle))
+        return std::nullopt;
+    return std::optional<T>(std::move(handle));
+}
+
+/** A native result that may be absent (`js::Nullable<T>`): none, or its handle as `std::optional<T>`. */
+template <typename T>
+[[nodiscard]] std::optional<T> optional_engine(const js::Nullable<T>& value) {
+    return value.has_value() ? optional_engine_handle<T>(*value) : std::nullopt;
 }
 
 /**

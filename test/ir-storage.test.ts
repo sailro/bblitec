@@ -844,3 +844,46 @@ console.log(lookup("hello"), c.addAll([1, 2, 3]), mapMixed([1, null, "a"]).lengt
     assert.match(emitted.cpp, /bbl::ir::array_map\(/);
     assert.doesNotMatch(emitted.cpp, /make_closure/);
 });
+
+test("lowers nullable engine handles to std::optional without boxing and hoists stylesheet unbox once", () => {
+    const source = `
+const a = document.getElementById("a");
+const b = document.querySelector(".b");
+const host = document.createElement("div");
+const child = document.createElement("span");
+if (a) {
+    console.log(host.contains(b));
+    host.insertBefore(child, b);
+}
+function applyStyle(css: string) {
+    let style = document.getElementById("s") as HTMLStyleElement | null;
+    if (!style) {
+        style = document.createElement("style");
+    }
+    style.textContent = css;
+}
+applyStyle(".a{color:red}.b{color:blue}");
+applyStyle(".c{color:green}.d{color:white}");
+// Two static sheet writes on an optional HTMLStyleElement in the same block must not redefine bbl_style_el.
+const st = document.getElementById("st") as HTMLStyleElement | null;
+if (st) {
+    st.textContent = ".x{color:red}.y{color:blue}";
+    st.textContent = ".z{color:green}.w{color:black}";
+}
+// Disjoint optional === must evaluate RHS side effects eagerly.
+let calls = 0;
+function getOther(): string | null { calls++; return null; }
+console.log(a === getOther(), calls);
+`;
+    const emitted = compileIrSource(source, {
+        fileName: "optional-handles-d2.ts",
+    });
+    assert.match(emitted.cpp, /std::optional<bbl::UiElementHandle>/);
+    assert.match(emitted.cpp, /bbl::ir::truthy_optional_engine\(/);
+    assert.match(emitted.cpp, /\.value_or\(bbl::UiElementHandle\{\}\)/);
+    assert.match(emitted.cpp, /\{ const auto bbl_style_el = bbl::ir::present_optional\(bbl_target,/);
+    assert.match(emitted.cpp, /\{ const auto bbl_style_el = bbl::ir::present_optional\(g\d+_st/);
+    assert.match(emitted.cpp, /f2_getOther\(\);.*!t\d+\.has_value\(\) && !t\d+\.has_value\(\)/);
+    assert.doesNotMatch(emitted.cpp, /unbox_engine<bbl::UiElementHandle>/);
+    assert.doesNotMatch(emitted.cpp, /nullable_engine\(/);
+});

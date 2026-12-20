@@ -78,6 +78,7 @@ import {
 } from "../compiler/js-cpp-spelling.js";
 import {
     engineObjectCppType,
+    NATIVE_HANDLE_ARRAY_KINDS,
     SCENE_NODE_HANDLES,
     type EngineObjectKind,
 } from "../compiler/data-types/handles.js";
@@ -396,6 +397,17 @@ const unboxedTypes: ReadonlyMap<Held, string> = new Map([
     ["bigint", "bbl::js::BigInt"],
 ]);
 
+function isSceneNodeBridge(
+    a: EngineObjectKind | undefined,
+    b: EngineObjectKind | undefined,
+): boolean {
+    const united = (kind: EngineObjectKind | undefined): boolean =>
+        kind !== undefined && SCENE_NODE_HANDLES.includes(kind);
+    return (
+        (a === "scene-node" && united(b)) || (b === "scene-node" && united(a))
+    );
+}
+
 function held(representation: IrRepresentation): Held {
     switch (representation.kind) {
         case "number":
@@ -404,12 +416,19 @@ function held(representation: IrRepresentation): Held {
         case "bigint":
         case "void":
             return representation.kind;
-        // An engine object that may be absent is a dynamic value: null,
-        // undefined, or its handle boxed (`bbl::ir::EngineObject`).
+        // Lightweight copyable/comparable engine handles with a single absent
+        // kind (`T | null` or `T | undefined`) are held as `std::optional<Handle>`;
+        // other absent engine objects remain dynamic (`bbl::ir::EngineObject`).
         case "handle":
             return representation.absent === "none"
                 ? heldHandle(representation.handle)
-                : "value";
+                : representation.absent !== "both" &&
+                    NATIVE_HANDLE_ARRAY_KINDS.has(representation.handle)
+                  ? heldOptional(
+                        representation.absent,
+                        heldHandle(representation.handle),
+                    )
+                  : "value";
         case "resource":
             return representation.absent === "none"
                 ? heldHandle(representation.resource)
@@ -3279,14 +3298,21 @@ class ProgramEmitter {
                 },
                 asOptionalHandle: (kind) => {
                     const spelled = spelledValue();
-                    return spelled.held === "value"
-                        ? `bbl::ir::unbox_engine_or_none<${this.heldType(heldHandle(kind))}>(${spelled.cpp}, ${stringLiteral(engineObjectLabel(kind))})`
-                        : this.convert(
-                              spelled.cpp,
-                              spelled.held,
-                              heldHandle(kind),
-                              expression.node,
-                          );
+                    if (spelled.held === "value")
+                        return `bbl::ir::unbox_engine_or_none<${this.heldType(heldHandle(kind))}>(${spelled.cpp}, ${stringLiteral(engineObjectLabel(kind))})`;
+                    const opt = optionalOf(spelled.held);
+                    if (opt && opt.absent === "undefined") {
+                        if (heldEquals(opt.value, heldHandle(kind)))
+                            return `(${spelled.cpp}).value_or(${this.heldType(heldHandle(kind))}{})`;
+                        if (isSceneNodeBridge(handleOf(opt.value), kind))
+                            return `bbl::ir::unbox_engine_or_none<${this.heldType(heldHandle(kind))}>(${this.convert(spelled.cpp, spelled.held, "value", expression.node)}, ${stringLiteral(engineObjectLabel(kind))})`;
+                    }
+                    return this.convert(
+                        spelled.cpp,
+                        spelled.held,
+                        heldHandle(kind),
+                        expression.node,
+                    );
                 },
                 ...(this.isNativeCallable(this.heldOf(expression))
                     ? {
@@ -3498,9 +3524,10 @@ class ProgramEmitter {
         const { node } = read;
         const local = this.readLocal(read.local, scope, node);
         const handle = heldHandle("ui-element");
+        const localInner = optionalOf(local.held)?.value ?? local.held;
         if (
             !local.identifier ||
-            (local.held !== "value" && !heldEquals(local.held, handle)) ||
+            (local.held !== "value" && !heldEquals(localInner, handle)) ||
             this.convert(local.cpp, local.held, handle, node) !== receiver
         )
             return undefined;
@@ -3514,6 +3541,11 @@ class ProgramEmitter {
         body: (element: string) => string,
         css: string,
     ): string {
+        const opt = optionalOf(receiver.held);
+        if (opt && heldEquals(opt.value, heldHandle("ui-element"))) {
+            const definition = `[](const ${this.heldType(receiver.held)}& bbl_target, const std::string& bbl_css, const char* bbl_site) { ${body("bbl::ir::present_optional(bbl_target, bbl_site)")} }`;
+            return `${this.dispatcher(scope, "sheet", definition)}(${receiver.cpp}, ${css}, ${siteLiteral(node)});`;
+        }
         const target = this.convert(
             "bbl_target",
             receiver.held,
@@ -3931,10 +3963,32 @@ class ProgramEmitter {
                 cpp: this.convert(cpp, spelled.primitive, held, node),
                 held,
             };
+        if (spelled.optionalHandle)
+            return {
+                cpp,
+                held: heldOptional(
+                    spelled.optionalHandle.absent,
+                    heldHandle(spelled.optionalHandle.handle),
+                ),
+                ...fill,
+            };
+        // A bare handle read whose expected type is an optional handle
+        // (`scene.camera`, `mesh.material`, etc.) may carry an invalid
+        // sentinel: map sentinels to `std::nullopt` via `optional_engine_handle`.
+        const opt = optionalOf(held);
+        if (
+            spelled.handle &&
+            opt &&
+            heldEquals(opt.value, heldHandle(spelled.handle))
+        )
+            return {
+                cpp: `bbl::ir::optional_engine_handle<${this.heldType(opt.value)}>(${cpp})`,
+                held,
+                ...fill,
+            };
         // No engine spelling yields a primitive that may be absent: a value
         // it yields there is a dynamic one.
-        if (!spelled.handle && optionalOf(held))
-            return { cpp, held: "value", ...fill };
+        if (!spelled.handle && opt) return { cpp, held: "value", ...fill };
         return {
             cpp,
             held: spelled.handle
@@ -4884,7 +4938,9 @@ class ProgramEmitter {
             if (fromOptional && heldEquals(to, fromOptional.value))
                 return `bbl::ir::present_optional(${cpp}, ${siteLiteral(node)})`;
             if (toOptional && heldEquals(from, toOptional.value))
-                return `${this.heldType(to)}(${cpp})`;
+                return optToHandle !== undefined
+                    ? `bbl::ir::optional_engine_handle<${this.heldType(toOptional.value)}>(${cpp})`
+                    : `${this.heldType(to)}(${cpp})`;
             // An optional of an optional: its value, present, as the other.
             if (
                 fromOptional &&
@@ -4913,6 +4969,37 @@ class ProgramEmitter {
                     node,
                     absent,
                 );
+            // A scene node and a node handle it unites, when either or both
+            // sides may be absent: checked through the union's handle or box.
+            if (
+                fromOptional &&
+                toOptional &&
+                isSceneNodeBridge(optFromHandle, optToHandle)
+            )
+                return this.convert(
+                    this.convert(cpp, from, "value", node, absent),
+                    "value",
+                    to,
+                    node,
+                    absent,
+                );
+            if (
+                fromOptional &&
+                !toOptional &&
+                isSceneNodeBridge(optFromHandle, handleOf(to))
+            )
+                return this.convert(
+                    `bbl::ir::present_optional(${cpp}, ${siteLiteral(node)})`,
+                    fromOptional.value,
+                    to,
+                    node,
+                );
+            if (
+                !fromOptional &&
+                toOptional &&
+                isSceneNodeBridge(handleOf(from), optToHandle)
+            )
+                return `bbl::ir::optional_engine_handle<${this.heldType(toOptional.value)}>(${this.convert(cpp, from, toOptional.value, node, absent)})`;
             return refuse(
                 node,
                 `A ${formatHeld(from)} is used as a ${formatHeld(to)}; the IR states no conversion.`,
@@ -4968,12 +5055,7 @@ class ProgramEmitter {
             }
             // A scene node and a node handle it unites, either way (a type
             // guard's narrowing): through its engine object, checked.
-            const united = (kind: EngineObjectKind | undefined): boolean =>
-                kind !== undefined && SCENE_NODE_HANDLES.includes(kind);
-            if (
-                (fromHandle === "scene-node" && united(toHandle)) ||
-                (toHandle === "scene-node" && united(fromHandle))
-            )
+            if (isSceneNodeBridge(fromHandle, toHandle))
                 return `bbl::ir::unbox_engine<${this.heldType(to)}>(bbl::ir::box_engine<${this.heldType(from)}>(${cpp}), ${stringLiteral(engineObjectLabel(toHandle!))})`;
             return refuseEngine(
                 node,
@@ -5183,7 +5265,9 @@ class ProgramEmitter {
                       ? `[&]() { const auto& t = ${operand.cpp}; return t.has_value() && static_cast<bool>(*t); }()`
                       : optionalOf(optional.value)
                         ? `[&]() { const auto& t = ${operand.cpp}; return t.has_value() && t->has_value(); }()`
-                        : `${asOperand(operand, CPP_PRECEDENCE.postfix)}.has_value()`,
+                        : handleOf(optional.value) !== undefined
+                          ? `bbl::ir::truthy_optional_engine(${operand.cpp})`
+                          : `${asOperand(operand, CPP_PRECEDENCE.postfix)}.has_value()`,
                 held: "boolean",
             };
         // A struct reference is truthy unless absent; an array always is.
@@ -5202,10 +5286,10 @@ class ProgramEmitter {
                 cpp: `(static_cast<void>(${operand.cpp}), true)`,
                 held: "boolean",
             };
-        // An engine object is truthy, unless its handle names none (`box_engine`).
+        // An engine object is truthy, unless its handle names none (`truthy_engine`).
         if (handleOf(operand.held))
             return {
-                cpp: `bbl::ir::truthy(bbl::ir::box_engine<${this.heldType(operand.held)}>(${operand.cpp}))`,
+                cpp: `bbl::ir::truthy_engine(${operand.cpp})`,
                 held: "boolean",
             };
         return {
@@ -10656,6 +10740,62 @@ class ProgramEmitter {
                 cpp: `${boxedOperand(a, left)} == ${boxedOperand(b, right)}`,
                 held: "boolean",
                 precedence: CPP_PRECEDENCE.equality,
+            }));
+        // A scene node and a handle it unites (present or optional): compare
+        // through boxed engine objects so matching handles and shared absence match.
+        if (
+            isSceneNodeBridge(
+                handleOf(leftOptional?.value ?? left.held),
+                handleOf(rightOptional?.value ?? right.held),
+            )
+        )
+            return compare((a, b) => ({
+                cpp: `${boxedOperand(a, left)} == ${boxedOperand(b, right)}`,
+                held: "boolean",
+                precedence: CPP_PRECEDENCE.equality,
+            }));
+        const compareEager = (
+            spell: (a: string, b: string) => Spelled,
+        ): Spelled =>
+            this.sequenced(
+                [left, right],
+                ([a, b]) => spell(a!, b!),
+                right.effects ? new Set([0, 1]) : undefined,
+            );
+        // Disjoint optional types sharing the same absent kind (`null === null`
+        // or `undefined === undefined`): equal iff both are absent.
+        if (
+            leftOptional &&
+            rightOptional &&
+            leftOptional.absent === rightOptional.absent
+        )
+            return compareEager((a, b) => ({
+                cpp: `!${operand(a, left, CPP_PRECEDENCE.postfix)}.has_value() && !${operand(b, right, CPP_PRECEDENCE.postfix)}.has_value()`,
+                held: "boolean",
+                precedence: CPP_PRECEDENCE.logicalAnd,
+            }));
+        // An optional and a nullable/undefinable struct sharing the same absent kind.
+        const leftStructId = structOf(left.held);
+        const rightStructId = structOf(right.held);
+        if (
+            leftOptional &&
+            rightStructId !== undefined &&
+            this.nativeStruct(rightStructId).absent === leftOptional.absent
+        )
+            return compareEager((a, b) => ({
+                cpp: `!${operand(a, left, CPP_PRECEDENCE.postfix)}.has_value() && !${operand(b, right, CPP_PRECEDENCE.unary)}`,
+                held: "boolean",
+                precedence: CPP_PRECEDENCE.logicalAnd,
+            }));
+        if (
+            rightOptional &&
+            leftStructId !== undefined &&
+            this.nativeStruct(leftStructId).absent === rightOptional.absent
+        )
+            return compareEager((a, b) => ({
+                cpp: `!${operand(a, left, CPP_PRECEDENCE.unary)} && !${operand(b, right, CPP_PRECEDENCE.postfix)}.has_value()`,
+                held: "boolean",
+                precedence: CPP_PRECEDENCE.logicalAnd,
             }));
         if (left.held !== "value" && right.held !== "value")
             return compare((a, b) => ({

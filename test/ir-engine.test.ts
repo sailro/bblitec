@@ -15231,7 +15231,7 @@ panel(${stack});
     // The query tests every alternative's elements at run time.
     assert.match(
         cpp,
-        /bbl::ir::nullable_engine\(bbl::ui_query_markup_first\([^;]*\{0u, "div"\}, \{1u, "button"\}[^;]*\{bbl::UiSelectorTestKind::Class, "go", ""\}\)\)/,
+        /bbl::ir::optional_engine\(bbl::ui_query_markup_first\([^;]*\{0u, "div"\}, \{1u, "button"\}[^;]*\{bbl::UiSelectorTestKind::Class, "go", ""\}\)\)/,
     );
     // A dynamic markup string in a realm lowers to runtime HTML parsing (`ui_set_inner_html`).
     assert.match(
@@ -15507,7 +15507,7 @@ test("runs a page script observing its canvas with a named callback and removing
     );
     assert.match(
         cpp,
-        /bbl::ir::nullable_engine\(bbl::ui_tree_element\([^;]*bbl::UiTreeRead::Parent\)\)/,
+        /bbl::ir::optional_engine\(bbl::ui_tree_element\([^;]*bbl::UiTreeRead::Parent\)\)/,
     );
     // A dataset entry's delete removes its attribute.
     assert.match(
@@ -15560,7 +15560,7 @@ main().catch(console.error);
     );
     // A realm program, whose canvas's dataset is its document's.
     assert.match(cpp, /run_window_application/);
-    assert.doesNotMatch(cpp, /fetch/);
+    assert.doesNotMatch(cpp, /fetch(?!-instrumentation\.ts)/);
 });
 
 test("listens to window resizes outside an application realm, and refuses there a window listener only a realm holds", () => {

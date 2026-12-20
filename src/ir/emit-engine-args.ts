@@ -373,6 +373,10 @@ export interface EngineSpelled {
     /** Header required by this expression, not by the shared declarations. */
     readonly bodyHeader?: string;
     readonly handle?: EngineObjectKind;
+    readonly optionalHandle?: {
+        readonly handle: EngineObjectKind;
+        readonly absent: "null" | "undefined";
+    };
     readonly value?: true;
     /** The JavaScript primitive a native field read yields, which emission converts to the held form. */
     readonly primitive?: "number" | "boolean" | "string";
