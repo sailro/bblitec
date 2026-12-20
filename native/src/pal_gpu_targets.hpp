@@ -4,6 +4,7 @@
 #pragma once
 #include "pal_gpu_surface.hpp"
 #include "pal_gpu_target_lifetimes.hpp"
+#include <bblite/features/has_effect_task.hpp>
 #include <bblite/features/has_post_process.hpp>
 #include <bblite/features/has_screen_space.hpp>
 #include <bblite/features/effect_wrapper_disposal.hpp>
@@ -17,6 +18,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <span>
 #include <stdexcept>
 #include <string_view>
 #include <vector>
@@ -115,6 +117,100 @@ inline auto direct_copy_render_target_textures(const Engine& engine, GpuTargets&
     }
     return DirectRenderTargetCopy<std::remove_cv_t<decltype(src_tex)>>{
         src_tex, dst_tex, source_gpu.width, source_gpu.height};
+}
+
+/**
+ * Whether a multisampled render pass's resolve into `resolve_target` is
+ * unconditionally overwritten by a subsequent active multisampled colour
+ * resolve into the same non-swapchain target before any intervening task can
+ * read it.
+ */
+template <class IsMultisampled>
+inline bool msaa_resolve_overwritten_before_read(const Engine& engine,
+                                                 std::span<const TaskHandle> frame_passes,
+                                                 std::size_t pass_index,
+                                                 RenderTargetHandle resolve_target,
+                                                 TargetUser target_user,
+                                                 IsMultisampled is_multisampled) {
+    if (resolve_target.value == invalid_handle ||
+        resolve_render_target(engine, resolve_target, target_user).swapchain)
+        return false;
+    for (std::size_t later = pass_index + 1; later < frame_passes.size(); ++later) {
+        const FrameTaskRecord& next = handle_at(engine.frame_tasks, frame_passes[later]);
+        if (!frame_task_executes(next))
+            continue;
+        if (next.kind == FrameTaskKind::render) {
+            if (next.render.resolve_target == resolve_target &&
+                next.render.shadow_generator.value == invalid_handle) {
+                const RenderTargetRecord& next_target =
+                    resolve_render_target(engine, next.render.target, task_target_user(next));
+                if (next_target.has_color && is_multisampled(next_target))
+                    return true;
+            }
+            return false;
+        }
+        if (next.kind == FrameTaskKind::copy) {
+            if (next.copy.source.source == RenderTextureSource::render_target &&
+                next.copy.source.target == resolve_target)
+                return false;
+            continue;
+        }
+        if (next.kind == FrameTaskKind::msaa_resolve) {
+            if (next.msaa_resolve.source_texture == resolve_target)
+                return false;
+            continue;
+        }
+#if BBLITE_HAS_EFFECT_TASK
+        if (next.kind == FrameTaskKind::effect) {
+            if (next.effect.target == resolve_target && !next.effect.clear)
+                return false;
+            const EffectWrapperRecord& wrapper =
+                handle_at(engine.effect_wrappers, next.effect.effect);
+            for (const EffectTextureSlot& slot : wrapper.textures) {
+                if (slot.render_texture &&
+                    slot.render_texture->source == RenderTextureSource::render_target &&
+                    slot.render_texture->target == resolve_target) {
+                    return false;
+                }
+            }
+            continue;
+        }
+#endif
+        return false;
+    }
+    return false;
+}
+
+/**
+ * Whether any active pass in `frame_passes` (later in this frame, or across
+ * frames via a non-clearing load or resolve/copy) reads the unresolved MSAA
+ * attachment of `target`.
+ */
+inline bool msaa_color_needed_after(const Engine& engine, std::span<const TaskHandle> frame_passes,
+                                    RenderTargetHandle target) {
+    for (const TaskHandle pass_handle : frame_passes) {
+        const FrameTaskRecord& next = handle_at(engine.frame_tasks, pass_handle);
+        if (!frame_task_executes(next))
+            continue;
+        if ((next.kind == FrameTaskKind::render && next.render.target == target &&
+             !next.render.clear) ||
+            (next.kind == FrameTaskKind::copy &&
+             next.copy.source.source == RenderTextureSource::render_target &&
+             next.copy.source.target == target) ||
+            (next.kind == FrameTaskKind::msaa_resolve &&
+             next.msaa_resolve.source_texture == target) ||
+            (next.kind == FrameTaskKind::geometry && next.geometry.target == target &&
+             !next.geometry.clear_target)) {
+            return true;
+        }
+#if BBLITE_HAS_EFFECT_TASK
+        if (next.kind == FrameTaskKind::effect && next.effect.target == target &&
+            !next.effect.clear) {
+            return true;
+        }
+#endif
+    }
+    return false;
 }
 
 /**

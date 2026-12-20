@@ -2778,9 +2778,14 @@ public:
 #endif
                         SDL_GPUGraphicsPipeline* bound_pipeline = nullptr;
                         state.pass_uniforms.reset();
-                        // Shadow caster passes force one depth compare across every pipeline,
-                        // so sorting opaque casters by state is strictly depth-invariant.
-                        const bool sort_shadow_opaque = shadow_generator != nullptr;
+                        // Shadow caster passes force one depth compare across every pipeline;
+                        // colour-less depth-only passes are also depth-invariant when every
+                        // draw writes depth with the same monotonic compare direction.
+                        const bool depth_only_pass =
+                            shadow_generator != nullptr ||
+                            (shader_target &&
+                             shader_target->color == SDL_GPU_TEXTUREFORMAT_INVALID &&
+                             shader_target->depth != SDL_GPU_TEXTUREFORMAT_INVALID);
                         const auto draw_one = [&](const upstream::RenderDrawCommand& draw) {
                                 if (!upstream::render_item_draws_now(draw.item, engine))
                                     return;
@@ -2981,9 +2986,46 @@ public:
                                 draw_one(draw);
                         };
                         const auto draw_opaque_list = [&](const auto& list) {
-                            if (!sort_shadow_opaque || list.commands.size() <= 1u) {
+                            if (!depth_only_pass || list.commands.size() <= 1u) {
                                 draw_list(list);
                                 return;
+                            }
+                            if (shadow_generator == nullptr) {
+                                int monotonic_dir = 0;
+                                const DepthCompare fallback_compare =
+                                    shader_target && shader_target->depth_compare
+                                        ? *shader_target->depth_compare
+                                        : DepthCompare::greater_equal;
+                                for (const upstream::RenderDrawCommand& draw : list.commands) {
+                                    if (!upstream::render_item_draws_now(draw.item, engine) ||
+                                        draw.item_index >= draw_meshes.size())
+                                        continue;
+                                    DepthCompare compare = DepthCompare::greater_equal;
+                                    if (draw.item.material_kind ==
+                                        upstream::RenderMaterialKind::shader) {
+                                        const upstream::ShaderVariantInfo& info =
+                                            upstream::shader_variant_info(
+                                                draw.item.shader_variant);
+                                        if (!info.depth_write) {
+                                            draw_list(list);
+                                            return;
+                                        }
+                                        compare = info.depth_compare.value_or(fallback_compare);
+                                    }
+                                    const int dir =
+                                        (compare == DepthCompare::greater ||
+                                         compare == DepthCompare::greater_equal)
+                                            ? 1
+                                        : (compare == DepthCompare::less ||
+                                           compare == DepthCompare::less_equal)
+                                            ? -1
+                                            : 0;
+                                    if (dir == 0 || (monotonic_dir != 0 && dir != monotonic_dir)) {
+                                        draw_list(list);
+                                        return;
+                                    }
+                                    monotonic_dir = dir;
+                                }
                             }
                             auto& order = state.sorted_draw_order;
                             order.clear();
@@ -3145,7 +3187,10 @@ public:
 #if BBLITE_LIGHT_COOKIES
                     prepare_light_cookies(state, engine, graph_scene, command);
 #endif
-                    for (const TaskHandle handle : graph_scene.frame_passes()) {
+                    const auto& frame_passes = graph_scene.frame_passes();
+                    for (std::size_t pass_index = 0; pass_index < frame_passes.size();
+                         ++pass_index) {
+                        const TaskHandle handle = frame_passes[pass_index];
                         [[maybe_unused]] FrameTaskRecord& task =
                             handle_at(engine.frame_tasks, handle);
                         if (!frame_task_executes(task))
@@ -3493,9 +3538,46 @@ public:
                             if (task.render.resolve_target.value != invalid_handle &&
                                 target_sample_count(state, target_record) !=
                                     SDL_GPU_SAMPLECOUNT_1) {
-                                target_info.store_op = SDL_GPU_STOREOP_RESOLVE_AND_STORE;
-                                target_info.resolve_texture =
-                                    target_texture(task.render.resolve_target, false);
+                                const bool dead_resolve =
+                                    !(graph_scene.state->overlay_base &&
+                                      handle == graph_scene.state->default_render_task_handle &&
+                                      capture_frame && capture_texture) &&
+                                    !overlay_targets.contains(task.render.resolve_target.value) &&
+                                    pal::msaa_resolve_overwritten_before_read(
+                                        engine, frame_passes, pass_index,
+                                        task.render.resolve_target, target_user,
+                                        [&](const RenderTargetRecord& record) {
+                                            return target_sample_count(state, record) !=
+                                                   SDL_GPU_SAMPLECOUNT_1;
+                                        });
+                                if (dead_resolve) {
+                                    target_info.store_op = SDL_GPU_STOREOP_STORE;
+                                    target_info.resolve_texture = nullptr;
+                                } else {
+                                    bool has_mid_pass_split = false;
+#if BBLITE_RENDER_TASK_TRANSMISSION
+                                    has_mid_pass_split =
+                                        has_mid_pass_split || task.transmission.has_value();
+#endif
+#if BBLITE_RENDERER_VOLUMETRIC_FOG
+                                    has_mid_pass_split =
+                                        has_mid_pass_split ||
+                                        ((task.render.scene_stages ||
+                                          task.render.volumetric_fog_after_opaque) &&
+                                         !task.render.split_linear_opaque &&
+                                         graph_scene.volumetric_fog);
+#endif
+                                    const bool preserve_msaa =
+                                        target_record.color_binding || has_mid_pass_split ||
+                                        overlay_targets.contains(task.render.target.value) ||
+                                        pal::msaa_color_needed_after(engine, frame_passes,
+                                                                     task.render.target);
+                                    target_info.store_op = preserve_msaa
+                                                               ? SDL_GPU_STOREOP_RESOLVE_AND_STORE
+                                                               : SDL_GPU_STOREOP_RESOLVE;
+                                    target_info.resolve_texture =
+                                        target_texture(task.render.resolve_target, false);
+                                }
                             }
                             if (graph_scene.state->overlay_base &&
                                 handle == graph_scene.state->default_render_task_handle &&
@@ -4794,9 +4876,6 @@ public:
                     const upstream::RenderItem& item = draw.item;
                     GpuMesh& mesh = (*pass_meshes)[draw.item_index];
                     pass_drawn = true;
-#if BBLITE_THIN_INSTANCES
-                    publish_thin_binding(*item.thin_binding, mesh, bind_thin_buffers);
-#endif
                     const MaterialRecord* material = handle_find(engine.materials, item.material);
 #if BBLITE_RENDERER_TRANSMISSION
                     if (transmission_enabled && !transmission_copied &&

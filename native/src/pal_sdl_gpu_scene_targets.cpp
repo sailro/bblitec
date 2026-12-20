@@ -3,9 +3,11 @@
 // pal_dawn_scene_targets.cpp.
 #include "pal_gpu_common.hpp"
 #include "pal_gpu_canvas_targets.hpp"
+#include "pal_gpu_shadows.hpp"
 #include "pal_gpu_surface.hpp"
 #include "pal_gpu_targets.hpp"
 #include "pal_gpu_pipeline.hpp"
+#include "pal_pass_camera.hpp"
 #include <bblite/features/geometry_velocity.hpp>
 #include <bblite/features/has_effect_task.hpp>
 #include <bblite/features/has_pbr_renderer.hpp>
@@ -37,23 +39,15 @@ void create_depth(GpuState& state, std::uint32_t width, std::uint32_t height) {
     if (state.depth && state.depth_width == width && state.depth_height == height)
         return;
     release_sized_texture(state, state.depth, state.depth_width, state.depth_height);
-    SDL_GPUTextureCreateInfo info{};
-    info.type = SDL_GPU_TEXTURETYPE_2D;
-    info.format = state.depth_format;
-    info.usage = SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET;
+    SDL_GPUTextureUsageFlags usage = SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET;
 #if BBLITE_RENDERER_VOLUMETRIC_FOG
-    info.usage |= state.sample_count == SDL_GPU_SAMPLECOUNT_1
-                      ? SDL_GPU_TEXTUREUSAGE_SAMPLER
-                      : SDL_GPU_TEXTUREUSAGE_GRAPHICS_STORAGE_READ;
+    usage |= state.sample_count == SDL_GPU_SAMPLECOUNT_1
+                 ? SDL_GPU_TEXTUREUSAGE_SAMPLER
+                 : SDL_GPU_TEXTUREUSAGE_GRAPHICS_STORAGE_READ;
 #endif
-    info.width = width;
-    info.height = height;
-    info.layer_count_or_depth = 1;
-    info.num_levels = 1;
-    info.sample_count = state.sample_count;
-    state.depth = SDL_CreateGPUTexture(state.device, &info);
-    if (!state.depth)
-        gpu_error("SDL_CreateGPUTexture depth");
+    state.depth = create_frame_texture(
+        state.device, state.depth_format, state.sample_count, width, height, usage, 1, false, 1,
+        SdlOptimizedClear{std::nullopt, upstream::pinned_depth_clear});
     state.depth_width = width;
     state.depth_height = height;
 }
@@ -375,6 +369,32 @@ void create_frame_graph_textures(GpuState& state, const Engine& engine,
         engine.render_targets[index].attachment_allocation = target.allocation;
         const auto samples = task_sample_count(state, record.samples);
         const auto color_format = planned.color_format;
+        const auto optimized_clear_color = [&]() -> std::optional<SDL_FColor> {
+            if (record.shadow_map)
+                return SDL_FColor{0.0f, 0.0f, 0.0f, 0.0f};
+            for (const FrameTaskRecord& task : engine.frame_tasks) {
+                if (!frame_task_executes(task))
+                    continue;
+#if BBLITE_HAS_EFFECT_TASK
+                if (task.kind == FrameTaskKind::effect && task.effect.clear &&
+                    task.effect.target.value == index) {
+                    const Color4& c = task.effect.clear_color;
+                    return SDL_FColor{c.r, c.g, c.b, c.a};
+                }
+#endif
+                if (task.kind == FrameTaskKind::render && task.render.clear &&
+                    task.render.target.value == index && task.source_scene) {
+                    const Color4 c = task_pass_clear_color(task);
+                    return SDL_FColor{c.r, c.g, c.b, c.a};
+                }
+                if (task.kind == FrameTaskKind::geometry && task.geometry.clear_target &&
+                    task.geometry.target.value == index) {
+                    const Color4& c = task.geometry.target_clear_color;
+                    return SDL_FColor{c.r, c.g, c.b, c.a};
+                }
+            }
+            return std::nullopt;
+        };
         if (record.has_color) {
             const std::uint32_t color_mips =
                 (record.mipmapped && samples == SDL_GPU_SAMPLECOUNT_1)
@@ -388,21 +408,26 @@ void create_frame_graph_textures(GpuState& state, const Engine& engine,
                 // Its samples are Load()-ed through a storage binding.
                 color_usage |= SDL_GPU_TEXTUREUSAGE_GRAPHICS_STORAGE_READ;
             }
+            const SdlOptimizedClear color_clear{optimized_clear_color(), std::nullopt};
             target.color = create_frame_texture(state.device, color_format, samples, target.width,
                                                 target.height, color_usage, 1,
-                                                canvas_resolves[index], color_mips);
+                                                canvas_resolves[index], color_mips, color_clear);
             target.sampled_color =
                 samples == SDL_GPU_SAMPLECOUNT_1
                     ? target.color
-                    : create_frame_texture(state.device, color_format, SDL_GPU_SAMPLECOUNT_1,
-                                           target.width, target.height,
-                                           SDL_GPU_TEXTUREUSAGE_COLOR_TARGET |
-                                               SDL_GPU_TEXTUREUSAGE_SAMPLER);
+                    : create_frame_texture(
+                          state.device, color_format, SDL_GPU_SAMPLECOUNT_1, target.width,
+                          target.height,
+                          SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER, 1,
+                          false, 1, color_clear);
         }
         if (record.has_depth) {
             // A shadow map states its own format: the pinned generator
             // creates `depth32float` where every other attachment takes the
             // device's own preferred sampled-depth format.
+            const SdlOptimizedClear depth_clear{
+                std::nullopt,
+                record.shadow_map ? pass_depth_clear(true) : upstream::pinned_depth_clear};
             target.depth = create_frame_texture(
                 state.device, target.depth_format, samples, target.width, target.height,
                 SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET |
@@ -414,7 +439,7 @@ void create_frame_graph_textures(GpuState& state, const Engine& engine,
                 // One layer per cascade for a cascaded shadow map, one for
                 // every other attachment. `create_render_target` normalises
                 // it, so the record's own invariant is at least one.
-                record.depth_layers);
+                record.depth_layers, false, 1, depth_clear);
             if (record.sampled_depth && !record.shadow_map && !record.has_color &&
                 std::strcmp(SDL_GetGPUDeviceDriver(state.device), "metal") == 0) {
                 if (record.depth_layers != 1 || samples != SDL_GPU_SAMPLECOUNT_1) {
@@ -473,22 +498,27 @@ void create_frame_graph_textures(GpuState& state, const Engine& engine,
         task.sampled_colors.reserve(record.geometry.attachments.size());
         for (const GeometryTextureDescription& description : record.geometry.attachments) {
             const SDL_GPUTextureFormat format = geometry_texture_format(description);
+            const SdlOptimizedClear geom_clear{geometry_clear_color(description.type),
+                                               std::nullopt};
             SDL_GPUTexture* color = create_frame_texture(
                 state.device, format, samples, width, height,
                 SDL_GPU_TEXTUREUSAGE_COLOR_TARGET |
-                    (samples == SDL_GPU_SAMPLECOUNT_1 ? SDL_GPU_TEXTUREUSAGE_SAMPLER : 0));
+                    (samples == SDL_GPU_SAMPLECOUNT_1 ? SDL_GPU_TEXTUREUSAGE_SAMPLER : 0),
+                1, false, 1, geom_clear);
             task.colors.push_back(color);
             task.sampled_colors.push_back(
                 samples == SDL_GPU_SAMPLECOUNT_1
                     ? color
                     : create_frame_texture(
                           state.device, format, SDL_GPU_SAMPLECOUNT_1, width, height,
-                          SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER));
+                          SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER, 1,
+                          false, 1, geom_clear));
         }
         task.depth = create_frame_texture(
             state.device, state.depth_format, samples, width, height,
             SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET |
-                (geometry_depth_is_sampled(engine, index) ? SDL_GPU_TEXTUREUSAGE_SAMPLER : 0));
+                (geometry_depth_is_sampled(engine, index) ? SDL_GPU_TEXTUREUSAGE_SAMPLER : 0),
+            1, false, 1, SdlOptimizedClear{std::nullopt, upstream::pinned_depth_clear});
     }
     state.frame_graph_width = width;
     state.render_targets_version = engine.render_targets_version;
