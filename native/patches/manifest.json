@@ -238,6 +238,13 @@
     },
     {
       "library": "sdl3",
+      "file": "native/vcpkg-overlay-ports/sdl3/d3d12-view-table-cache.patch",
+      "purpose": "Per-command-buffer D3D12 read-only view descriptor table deduplication cache across graphics and read-only compute stages",
+      "upstream": { "state": "unsubmitted" },
+      "variants": ["vcpkg", "trimmed"]
+    },
+    {
+      "library": "sdl3",
       "file": "native/vcpkg-overlay-ports/sdl3/d3d12-storage-array.patch",
       "purpose": "Opt-in whole-array D3D12 compute storage views with matching barriers",
       "upstream": { "state": "unsubmitted", "related": "https://github.com/libsdl-org/SDL/pull/15170" },
