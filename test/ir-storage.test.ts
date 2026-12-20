@@ -977,3 +977,141 @@ console.log(tSpread.x, tMixed.x, tTop.x);
     });
     assert.doesNotMatch(unsafeEmitted.cpp, /bbl::ir::field\(/);
 });
+
+test("keeps functions and their struct parameters native when only inspected via Object.entries", () => {
+    const fileName = "never-called-dynamically-d4.ts";
+    const source = `
+const STRIDE = 8;
+const OFF_X = 0;
+interface SimState { x: number; z: number; }
+function stepIdle(state: SimState, dt: number): number {
+    state.x += dt;
+    return state.x + state.z;
+}
+const ns = { STRIDE, OFF_X, stepIdle };
+function digestTable(table: Record<string, unknown>): string {
+    return Object.entries(table)
+        .filter(([, value]) => typeof value === "number")
+        .map(([name, value]) => \`\${name}=\${value}\`)
+        .sort()
+        .join(";");
+}
+const sim: SimState = { x: 1, z: 2 };
+console.log(stepIdle(sim, 0.5), digestTable(ns));
+`;
+    const { program, checker, sourceFile } = createCompilerProgram(
+        source,
+        fileName,
+    );
+    const ir = lowerProgram(program, checker, sourceFile);
+    const storage = analyzeStorage(ir, checker);
+    const simLocal = ir.functions
+        .flatMap((fn) => fn.locals)
+        .find((local) => local.name === "sim");
+    assert.ok(simLocal, "sim should exist");
+    assert.equal(storage.representation(simLocal).kind, "struct");
+    const stepIdleFn = ir.functions.find((fn) => fn.name === "stepIdle");
+    assert.ok(stepIdleFn, "stepIdle should exist");
+    assert.equal(storage.neverCalledDynamically(stepIdleFn), true);
+
+    const emitted = compileIrSource(source, { fileName });
+    assert.match(emitted.cpp, /double f\d+_stepIdle\(.*Ref<native_/);
+    assert.match(
+        emitted.cpp,
+        /Non-dynamically-called closure invoked dynamically/,
+    );
+
+    // Negative cases: ALL indirect/implicit invocation paths MUST NOT mark neverCalledDynamically.
+    const invokedSource = `
+interface S { v: number; }
+function viaEntries(s: S): number { return s.v + 1; }
+function viaToString(): string { return "ok"; }
+function viaFindLastIndex(s: S): number { return s.v; }
+function viaThirdParam(s: S): number { return s.v; }
+function viaMapKey(s: S): number { return s.v; }
+function viaSetIter(s: S): number { return s.v; }
+function viaEntriesPush(s: S): number { return s.v; }
+function viaEntriesWrite(s: S): number { return s.v; }
+function viaEntriesArr(s: S): number { return s.v; }
+function viaDictToString(): S { return { v: 1 }; }
+function viaAsyncReturn(s: S): number { return s.v; }
+function viaConcatTupleCast(s: S): number { return s.v; }
+function viaReshapedProp(s: S): number { return s.v; }
+
+const t1 = { viaEntries };
+for (const [, val] of Object.entries(t1)) {
+    if (typeof val === "function") (val as (s: S) => number)({ v: 1 });
+}
+const t2 = { toString: viaToString };
+console.log(String(t2));
+
+[viaFindLastIndex].findLastIndex((fn) => { fn({ v: 1 }); return true; });
+[viaThirdParam].forEach((_el, i, arr) => { arr[i]!({ v: 1 }); });
+
+const m = new Map<(s: S) => number, number>();
+m.set(viaMapKey, 1);
+for (const k of m.keys()) k({ v: 1 });
+
+const set = new Set<(s: S) => number>();
+set.add(viaSetIter);
+const it = set.values();
+for (const fn of it) fn({ v: 1 });
+
+const e1 = Object.entries({ a: 1 } as Record<string, unknown>);
+e1.push(["b", viaEntriesPush]);
+for (const [, v] of e1) if (typeof v === "function") (v as (s: S) => number)({ v: 1 });
+
+const e2 = Object.entries({ a: 1 } as Record<string, unknown>);
+e2[0]![1] = viaEntriesWrite;
+(e2[0]![1] as (s: S) => number)({ v: 1 });
+
+for (const [, v] of Object.entries([viaEntriesArr])) (v as (s: S) => number)({ v: 1 });
+
+const dict: Record<string, unknown> = {};
+const k = "toString";
+dict[k] = viaDictToString;
+console.log(String(dict));
+
+async function getAsyncFn() { return viaAsyncReturn; }
+void getAsyncFn().then((f) => f({ v: 1 }));
+
+const tupObj = { f: viaConcatTupleCast } as unknown as [(s: S) => number];
+const cat = ([] as unknown[]).concat(tupObj);
+((cat[0] as unknown) as { f: (s: S) => number }).f({ v: 1 });
+
+const reshapedObj = { a: 1 };
+(reshapedObj as unknown as { extra: (s: S) => number }).extra = viaReshapedProp;
+for (const [, v] of Object.entries(reshapedObj)) {
+    if (typeof v === "function") (v as (s: S) => number)({ v: 1 });
+}
+`;
+    const neg = createCompilerProgram(
+        invokedSource,
+        "invoked-dynamically-d4.ts",
+    );
+    const negIr = lowerProgram(neg.program, neg.checker, neg.sourceFile);
+    const negStorage = analyzeStorage(negIr, neg.checker);
+    for (const name of [
+        "viaEntries",
+        "viaToString",
+        "viaFindLastIndex",
+        "viaThirdParam",
+        "viaMapKey",
+        "viaSetIter",
+        "viaEntriesPush",
+        "viaEntriesWrite",
+        "viaEntriesArr",
+        "viaDictToString",
+        "viaAsyncReturn",
+        "viaConcatTupleCast",
+        "viaReshapedProp",
+    ]) {
+        const found = negIr.functions.find((f) => f.name === name);
+        assert.ok(found, `${name} should exist`);
+        assert.equal(
+            negStorage.neverCalledDynamically(found),
+            false,
+            `${name} MUST NOT be marked neverCalledDynamically`,
+        );
+    }
+});

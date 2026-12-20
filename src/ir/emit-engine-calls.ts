@@ -88,12 +88,15 @@ export function emitEngineCall(
 ): EngineSpelled | undefined {
     const operation = engineOperation(name);
     if (!operation) return undefined;
-    if (args.length < operation.required)
+    const isFactored =
+        factoredInit !== undefined &&
+        options.preparedCalls.get(expression)?.factored !== undefined;
+    if (!isFactored && args.length < operation.required)
         refuse(
             node,
             `${name} takes at least ${operation.required} argument(s).`,
         );
-    if (args.length > operation.parameters.length)
+    if (!isFactored && args.length > operation.parameters.length)
         refuse(
             node,
             `${name} takes at most ${operation.parameters.length} argument(s).`,

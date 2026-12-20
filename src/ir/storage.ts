@@ -20,6 +20,8 @@ import {
     functionIndex,
     isArraySite,
     isDictionarySite,
+    isEntriesArraySite,
+    isEntriesSite,
     isFunction,
     isJsonSite,
     isLayout,
@@ -154,7 +156,13 @@ export function analyzeStorage(
         number
     >();
     for (const root of new Set(natives.groups.values()))
-        if (!isLayout(root) && !isFunction(root) && !isPromiseSite(root))
+        if (
+            !isLayout(root) &&
+            !isFunction(root) &&
+            !isPromiseSite(root) &&
+            !isEntriesArraySite(root) &&
+            !isEntriesSite(root)
+        )
             arrayIds.set(root, arrayIds.size);
     /** The absent value a struct or tuple group's field admits, across its layouts. */
     const slotAbsent = (root: IrLayout, name: string): Absent => {
@@ -267,13 +275,15 @@ export function analyzeStorage(
                                         ? { weak: true as const }
                                         : {}),
                                 }
-                              : {
-                                    kind: "typed-array",
-                                    id: arrayIds.get(root)!,
-                                    element: elementRepresentation(
-                                        natives.elements.get(root)!,
-                                    ),
-                                };
+                              : isArraySite(root)
+                                ? {
+                                      kind: "typed-array",
+                                      id: arrayIds.get(root)!,
+                                      element: elementRepresentation(
+                                          natives.elements.get(root)!,
+                                      ),
+                                  }
+                                : { kind: "dynamic" };
     bindNatives(natives, groupRepresentation);
     // The native allocations decided, a native struct's field read is no
     // unchecked one.
@@ -364,6 +374,7 @@ export function analyzeStorage(
         closedMethodTargets: (call) => natives.closedMethodCalls.get(call),
         sealedMethod: (call) => natives.sealedMethodCalls.has(call),
         closedMethodOnly: (fn) => natives.closedMethodOnly.has(fn),
+        neverCalledDynamically: (fn) => natives.neverCalledDynamically.has(fn),
         closedMethodClosure: (fn) => natives.closedMethodClosures.has(fn),
         speculativeMethodTargets: (call) =>
             natives.speculativeMethodCalls.get(call),

@@ -45,6 +45,8 @@ import {
     isArraySite,
     isDictionarySite,
     isElementSite,
+    isEntriesArraySite,
+    isEntriesSite,
     isFunction,
     isJsonSite,
     isLayout,
@@ -1052,6 +1054,12 @@ export function analyzeNativeAllocations(
         ) {
             for (const held of alloc.element.values)
                 leakedAllocations.add(held);
+        } else if (isEntriesArraySite(alloc)) {
+            for (const held of alloc.pairNode.values)
+                leakedAllocations.add(held);
+        } else if (isEntriesSite(alloc)) {
+            for (const held of alloc.value.values)
+                leakedAllocations.add(held);
         }
     }
     const resolveClosedTarget = (
@@ -1211,6 +1219,435 @@ export function analyzeNativeAllocations(
             ({ layout }) => !isCandidate(layout) || escaped.has(find(layout)),
         );
 
+    // Whole-program proof of functions that are NEVER invoked dynamically (only
+    // called directly or through closed-set method dispatch), even when their
+    // closure value is boxed in a table/namespace object inspected by
+    // non-invoking operations (e.g. `Object.entries(ns).filter(...typeof v === "number")`).
+    const IMPLICIT_CALL_FIELDS: ReadonlySet<string> = new Set([
+        "toString",
+        "valueOf",
+        "toJSON",
+        "then",
+    ]);
+    // Pure intrinsics returning primitives (or `Object.freeze` / `Array.of`
+    // whose full flow is unconditional in `storage-flow.ts`).
+    const NON_INVOKING_PRIMITIVE_INTRINSICS: ReadonlySet<string> = new Set([
+        "Object.keys",
+        "Object.freeze",
+        "String",
+        "Boolean",
+        "Array.isArray",
+        "Array.of",
+        "Array.prototype.join",
+        "Array.prototype.includes",
+        "Array.prototype.indexOf",
+        "Array.prototype.lastIndexOf",
+    ]);
+    // Non-mutating array intrinsics whose output flow in `storage-flow.ts`
+    // depends on the receiver being a tracked `ArraySite` or `EntriesArraySite`.
+    const TRACKED_ARRAY_INTRINSICS: ReadonlySet<string> = new Set([
+        "Array.prototype.slice",
+        "Array.prototype.concat",
+        "Array.prototype.reverse",
+        "Array.prototype.at",
+        "Array.prototype.pop",
+        "Array.prototype.shift",
+    ]);
+    const CALLBACK_RECEIVER_INTRINSICS: ReadonlySet<string> = new Set([
+        "Array.prototype.filter",
+        "Array.prototype.map",
+        "Array.prototype.forEach",
+        "Array.prototype.some",
+        "Array.prototype.every",
+        "Array.prototype.find",
+        "Array.prototype.findIndex",
+        "Array.prototype.findLast",
+        "Array.prototype.findLastIndex",
+        "Array.prototype.flatMap",
+    ]);
+    const isTrackedArrayLike = (expr: IrExpression | undefined): boolean => {
+        if (!expr || untracked(expr)) return false;
+        const held = holds(expr);
+        return (
+            held.length > 0 &&
+            held.every((a) => isArraySite(a) || isEntriesArraySite(a))
+        );
+    };
+    const isTrackedEntriesTarget = (expr: IrExpression | undefined): boolean => {
+        if (!expr || untracked(expr)) return false;
+        const held = holds(expr);
+        return (
+            held.length > 0 &&
+            held.every(
+                (a) =>
+                    (isLayout(a) && !reshaped.has(a)) ||
+                    isDictionarySite(a) ||
+                    isArraySite(a),
+            )
+        );
+    };
+    const accessorFns = new Set<IrFunction>();
+    for (const cls of program.classes) {
+        for (const acc of cls.accessors.values()) {
+            if (acc.get) accessorFns.add(acc.get);
+            if (acc.set) accessorFns.add(acc.set);
+        }
+        for (const priv of cls.privates) {
+            if (priv.member.kind === "accessor") {
+                if (priv.member.get) accessorFns.add(priv.member.get);
+                if (priv.member.set) accessorFns.add(priv.member.set);
+            }
+        }
+    }
+    const nonInvokingTracked = new Set<IrExpression>();
+    const markInvTracked = (expr: IrExpression | undefined): void => {
+        if (expr) nonInvokingTracked.add(expr);
+    };
+    const mayBeInvoked = new Set<Allocation>();
+    for (const fn of program.functions) {
+        for (const parameter of fn.parameters)
+            markInvTracked(parameter.initializer);
+        walkFunction(
+            fn,
+            (value) => {
+                switch (value.kind) {
+                    case "object":
+                        value.fields.forEach((fieldExpr, index) => {
+                            const fieldName = value.layout.fields[index]!.name;
+                            if (!IMPLICIT_CALL_FIELDS.has(fieldName))
+                                markInvTracked(fieldExpr);
+                        });
+                        break;
+                    case "object-members":
+                        for (const member of value.members) {
+                            if (member.kind === "accessor") {
+                                if (member.get) accessorFns.add(member.get);
+                                if (member.set) accessorFns.add(member.set);
+                            } else if (member.kind === "field") {
+                                const fieldName =
+                                    value.layout.fields[member.field]!.name;
+                                if (!IMPLICIT_CALL_FIELDS.has(fieldName))
+                                    markInvTracked(member.value);
+                            }
+                        }
+                        break;
+                    case "array":
+                        for (const element of value.elements)
+                            if (!element.spread) markInvTracked(element.value);
+                        break;
+                    case "view":
+                    case "optional-chain":
+                        markInvTracked(value.value);
+                        break;
+                    case "conditional":
+                        markInvTracked(value.test);
+                        markInvTracked(value.then);
+                        markInvTracked(value.otherwise);
+                        break;
+                    case "logical":
+                        markInvTracked(value.left);
+                        markInvTracked(value.right);
+                        break;
+                    case "binary":
+                        if (
+                            value.operator === "===" ||
+                            value.operator === "!==" ||
+                            value.operator === "==" ||
+                            value.operator === "!=" ||
+                            value.operator === "+" ||
+                            value.operator === "instanceof" ||
+                            value.operator === "in"
+                        ) {
+                            markInvTracked(value.left);
+                            markInvTracked(value.right);
+                        }
+                        break;
+                    case "unary":
+                        if (
+                            value.operator === "!" ||
+                            value.operator === "typeof" ||
+                            value.operator === "void"
+                        )
+                            markInvTracked(value.operand);
+                        break;
+                    case "template":
+                        for (const expr of value.values) markInvTracked(expr);
+                        break;
+                    case "property":
+                        markInvTracked(value.object);
+                        break;
+                    case "element":
+                        markInvTracked(value.object);
+                        markInvTracked(value.index);
+                        break;
+                    case "private":
+                    case "has-private":
+                        markInvTracked(value.object);
+                        break;
+                    case "assign":
+                        if (
+                            value.target.kind === "local" ||
+                            value.target.kind === "static"
+                        ) {
+                            markInvTracked(value.value);
+                        } else if (value.target.kind === "private") {
+                            markInvTracked(value.target.object);
+                            markInvTracked(value.value);
+                        } else if (value.target.kind === "property") {
+                            const targetHeld = holds(value.target.object);
+                            if (
+                                !untracked(value.target.object) &&
+                                targetHeld.length > 0 &&
+                                targetHeld.every(
+                                    (a) => isLayout(a) && !reshaped.has(a),
+                                )
+                            ) {
+                                markInvTracked(value.target.object);
+                                if (!IMPLICIT_CALL_FIELDS.has(value.target.name))
+                                    markInvTracked(value.value);
+                            }
+                        } else if (value.target.kind === "element") {
+                            const targetHeld = holds(value.target.object);
+                            if (
+                                !untracked(value.target.object) &&
+                                targetHeld.length > 0 &&
+                                targetHeld.every(isArraySite) &&
+                                representationOf(
+                                    checker,
+                                    value.target.index.type,
+                                    bakedVideos,
+                                ).kind === "number"
+                            ) {
+                                markInvTracked(value.target.object);
+                                markInvTracked(value.target.index);
+                                markInvTracked(value.value);
+                            }
+                        }
+                        break;
+                    case "update":
+                        if (value.target.kind === "property")
+                            markInvTracked(value.target.object);
+                        else if (value.target.kind === "element") {
+                            markInvTracked(value.target.object);
+                            markInvTracked(value.target.index);
+                        } else if (value.target.kind === "private")
+                            markInvTracked(value.target.object);
+                        break;
+                    case "sequence":
+                        for (const expr of value.expressions)
+                            markInvTracked(expr);
+                        break;
+                    case "call": {
+                        const callee = value.callee;
+                        if (
+                            callee.kind === "function" &&
+                            !value.optional &&
+                            value.arguments.every((a) => !a.spread) &&
+                            (value.arguments.length <=
+                                callee.function.parameters.length ||
+                                callee.function.parameters.some((p) => p.rest))
+                        ) {
+                            markInvTracked(callee.receiver);
+                            for (const arg of value.arguments)
+                                markInvTracked(arg.value);
+                        } else if (
+                            callee.kind === "value" &&
+                            directLocal(value) &&
+                            !value.optional &&
+                            value.arguments.every((a) => !a.spread)
+                        ) {
+                            markInvTracked(callee.value);
+                            for (const arg of value.arguments)
+                                markInvTracked(arg.value);
+                        } else if (
+                            callee.kind === "method" &&
+                            closedMethodCalls.has(value)
+                        ) {
+                            markInvTracked(callee.receiver);
+                            for (const arg of value.arguments)
+                                markInvTracked(arg.value);
+                        } else if (
+                            callee.kind === "intrinsic" &&
+                            !value.optional &&
+                            value.arguments.every((a) => !a.spread)
+                        ) {
+                            if (
+                                NON_INVOKING_PRIMITIVE_INTRINSICS.has(
+                                    callee.name,
+                                )
+                            ) {
+                                markInvTracked(callee.receiver);
+                                for (const arg of value.arguments)
+                                    markInvTracked(arg.value);
+                            } else if (
+                                (callee.name === "Object.entries" ||
+                                    callee.name === "Object.values") &&
+                                value.arguments.length === 1 &&
+                                isTrackedEntriesTarget(value.arguments[0]!.value)
+                            ) {
+                                markInvTracked(value.arguments[0]!.value);
+                            } else if (
+                                TRACKED_ARRAY_INTRINSICS.has(callee.name) &&
+                                isTrackedArrayLike(callee.receiver)
+                            ) {
+                                markInvTracked(callee.receiver);
+                                if (callee.name !== "Array.prototype.concat") {
+                                    for (const arg of value.arguments)
+                                        markInvTracked(arg.value);
+                                } else {
+                                    for (const arg of value.arguments) {
+                                        const argNonNull =
+                                            checker.getNonNullableType(
+                                                arg.value.type,
+                                            );
+                                        if (
+                                            isTrackedArrayLike(arg.value) ||
+                                            (!checker.isArrayType(argNonNull) &&
+                                                !checker.isTupleType(
+                                                    argNonNull,
+                                                ))
+                                        )
+                                            markInvTracked(arg.value);
+                                    }
+                                }
+                            } else if (
+                                callee.name === "Array.prototype.sort" &&
+                                value.arguments.length === 0 &&
+                                isTrackedArrayLike(callee.receiver)
+                            ) {
+                                markInvTracked(callee.receiver);
+                            } else if (
+                                (CALLBACK_RECEIVER_INTRINSICS.has(
+                                    callee.name,
+                                ) ||
+                                    callee.name === "Array.prototype.sort") &&
+                                value.arguments.length === 1 &&
+                                isTrackedArrayLike(callee.receiver)
+                            ) {
+                                const cbArg = value.arguments[0]!.value;
+                                const cbHeld = holds(cbArg);
+                                const safeCallback = (
+                                    cb: Allocation,
+                                ): boolean =>
+                                    isFunction(cb) &&
+                                    !cb.parameters.some((p) => p.rest) &&
+                                    cb.parameters.length <= 2;
+                                if (
+                                    !untracked(cbArg) &&
+                                    cbHeld.length > 0 &&
+                                    cbHeld.every(safeCallback)
+                                )
+                                    markInvTracked(callee.receiver);
+                            }
+                        }
+                        break;
+                    }
+                }
+            },
+            (statement) => {
+                switch (statement.kind) {
+                    case "declare":
+                        markInvTracked(statement.initializer);
+                        break;
+                    case "expression":
+                        markInvTracked(statement.value);
+                        break;
+                    case "if":
+                        markInvTracked(statement.test);
+                        break;
+                    case "loop":
+                        markInvTracked(statement.test);
+                        markInvTracked(statement.update);
+                        break;
+                    case "for-of": {
+                        const iterHeld = holds(statement.iterable);
+                        if (
+                            !statement.await &&
+                            !untracked(statement.iterable) &&
+                            iterHeld.length > 0 &&
+                            iterHeld.every(
+                                (a) =>
+                                    isArraySite(a) ||
+                                    isSetSite(a) ||
+                                    isEntriesArraySite(a),
+                            )
+                        )
+                            markInvTracked(statement.iterable);
+                        break;
+                    }
+                    case "switch":
+                        markInvTracked(statement.discriminant);
+                        for (const clause of statement.cases)
+                            markInvTracked(clause.test);
+                        break;
+                    case "return":
+                        if (
+                            !fn.generator &&
+                            (!fn.async || nativeAsync.has(fn))
+                        )
+                            markInvTracked(statement.value);
+                        break;
+                }
+            },
+        );
+    }
+    for (const layout of program.layouts) {
+        if (reshaped.has(layout)) {
+            mayBeInvoked.add(layout);
+            continue;
+        }
+        for (const name of IMPLICIT_CALL_FIELDS)
+            for (const held of fields.get(`${layout.id}.${name}`)?.values ?? [])
+                mayBeInvoked.add(held);
+    }
+    for (const acc of accessorFns) mayBeInvoked.add(acc);
+    for (const fn of program.functions)
+        walkFunction(fn, (value) => {
+            if (nonInvokingTracked.has(value)) return;
+            for (const held of holds(value)) mayBeInvoked.add(held);
+        });
+    const fieldsByLayoutId = new Map<number, FlowNode[]>();
+    for (const [key, slot] of fields) {
+        const dot = key.indexOf(".");
+        if (dot <= 0) continue;
+        const id = Number(key.slice(0, dot));
+        let list = fieldsByLayoutId.get(id);
+        if (!list) fieldsByLayoutId.set(id, (list = []));
+        list.push(slot);
+    }
+    for (const alloc of mayBeInvoked) {
+        if (isLayout(alloc)) {
+            for (const slot of fieldsByLayoutId.get(alloc.id) ?? [])
+                for (const held of slot.values) mayBeInvoked.add(held);
+        } else if (
+            isArraySite(alloc) ||
+            isMapSite(alloc) ||
+            isDictionarySite(alloc) ||
+            isSetSite(alloc) ||
+            isPromiseSite(alloc)
+        ) {
+            for (const held of alloc.element.values) mayBeInvoked.add(held);
+        } else if (isEntriesArraySite(alloc)) {
+            for (const held of alloc.pairNode.values) mayBeInvoked.add(held);
+        } else if (isEntriesSite(alloc)) {
+            for (const held of alloc.value.values) mayBeInvoked.add(held);
+        } else if (isFunction(alloc)) {
+            for (const held of returns.get(alloc)?.values ?? [])
+                mayBeInvoked.add(held);
+        }
+    }
+    const neverCalledDynamically = new Set<IrFunction>();
+    for (const fn of program.functions) {
+        if (
+            !fn.owner &&
+            !accessorFns.has(fn) &&
+            !fn.generator &&
+            !fn.parameters.some((p) => p.rest) &&
+            !mayBeInvoked.has(fn)
+        )
+            neverCalledDynamically.add(fn);
+    }
+
     // Places a dynamic caller writes: the parameters and results of
     // functions called through a value (closures, methods), a Map's values.
     const dynamicFunctions = new Map<IrFunction, string>();
@@ -1223,7 +1660,8 @@ export function analyzeNativeAllocations(
                 !callbacks.has(value.function) &&
                 !closureCandidates.has(value.function) &&
                 !nativeAsync.has(value.function) &&
-                !closedMethodOnly.has(value.function)
+                !closedMethodOnly.has(value.function) &&
+                !neverCalledDynamically.has(value.function)
             ) {
                 const why = closureIneligibility(value.function)!;
                 dynamicFunctions.set(value.function, why);
@@ -2480,18 +2918,6 @@ export function analyzeNativeAllocations(
     // A layout native code never holds (a class's, a reshaped
     // literal's) holds its fields dynamically.
     // Its fields are every key stored into it, declared or added.
-    const fieldsByLayoutId = new Map<
-        number,
-        (typeof fields extends ReadonlyMap<string, infer V> ? V : never)[]
-    >();
-    for (const [key, place] of fields) {
-        const dot = key.indexOf(".");
-        if (dot <= 0) continue;
-        const id = Number(key.slice(0, dot));
-        let list = fieldsByLayoutId.get(id);
-        if (!list) fieldsByLayoutId.set(id, (list = []));
-        list.push(place);
-    }
     for (const layout of program.layouts) {
         if (!candidate(layout)) {
             const list = fieldsByLayoutId.get(layout.id);
@@ -3404,7 +3830,10 @@ export function analyzeNativeAllocations(
         }
         for (const fn of closureCandidates)
             if (escaped.has(find(fn))) {
-                if (!closedMethodOnly.has(fn))
+                if (
+                    !closedMethodOnly.has(fn) &&
+                    !neverCalledDynamically.has(fn)
+                )
                     calledDynamically(fn, "a closure held dynamically");
             } else {
                 const root = find(fn);
@@ -3909,6 +4338,7 @@ export function analyzeNativeAllocations(
         closedMethodCalls,
         sealedMethodCalls,
         closedMethodOnly,
+        neverCalledDynamically,
         closedMethodClosures,
         speculativeMethodCalls,
         speculativeMethodClosures,

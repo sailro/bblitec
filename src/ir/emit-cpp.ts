@@ -2438,11 +2438,15 @@ class ProgramEmitter {
     /** Whether `fn` takes or returns a native allocation that cannot cross `bbl::ir::Value`. */
     private hasUnboxableNativeSignature(fn: IrFunction): boolean {
         return (
-            fn.parameters.some(
-                (parameter) =>
-                    !parameter.rest &&
-                    !this.isDynamicBoxable(this.localHeld(parameter.local)),
-            ) || !this.isDynamicBoxable(held(this.resultRepresentation(fn)))
+            fn.parameters.some((parameter) => {
+                const paramHeld = this.localHeld(parameter.local);
+                if (parameter.rest)
+                    return (
+                        paramHeld !== "value" &&
+                        elementsOf(paramHeld) !== "value"
+                    );
+                return !this.isDynamicBoxable(paramHeld);
+            }) || !this.isDynamicBoxable(held(this.resultRepresentation(fn)))
         );
     }
 
@@ -12723,9 +12727,10 @@ class ProgramEmitter {
             this.withSelf.has(fn) && !this.lexicalThis(fn) ? ["self_"] : [];
         const fnName = this.functionNames.get(fn)!;
         const body =
-            this.storage.closedMethodOnly(fn) &&
+            (this.storage.closedMethodOnly(fn) ||
+                this.storage.neverCalledDynamically(fn)) &&
             this.hasUnboxableNativeSignature(fn)
-                ? 'throw bbl::ir::Unsupported("Closed-set interface closure called dynamically.");'
+                ? 'throw bbl::ir::Unsupported("Non-dynamically-called closure invoked dynamically.");'
                 : `return ${this.convert(
                       `${fnName}(${[
                           ...environment.map(

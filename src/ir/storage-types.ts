@@ -63,7 +63,9 @@ export type Allocation =
     | DictionarySite
     | TypedSite
     | JsonSite
-    | PromiseSite;
+    | PromiseSite
+    | EntriesArraySite
+    | EntriesSite;
 
 /** What a native array or map holds: one primitive kind, one native group's values, or a variant. */
 export type NativeElement =
@@ -131,6 +133,8 @@ export interface NativeGroups {
     readonly sealedMethodCalls: ReadonlySet<IrExpression>;
     /** Functions only invoked through closed-set method dispatch. */
     readonly closedMethodOnly: ReadonlySet<IrFunction>;
+    /** Functions proven never invoked dynamically (direct/closed calls only, even if boxed as a value). */
+    readonly neverCalledDynamically: ReadonlySet<IrFunction>;
     /** Literal-field closure targets of closed-set method calls (need tagged closures). */
     readonly closedMethodClosures: ReadonlySet<IrFunction>;
     /** Speculative guarded closure targets for open method calls (never feed back into representation). */
@@ -216,6 +220,21 @@ export interface PromiseSite {
     readonly element: FlowNode;
 }
 
+/** A `[key, value]` pair inside an `Object.entries(obj)` result, tracking flow of `obj`'s field values. */
+export interface EntriesSite {
+    readonly kind: "entries-site";
+    readonly node: ts.Node;
+    readonly value: FlowNode;
+}
+
+/** The dynamic array returned by `Object.entries(obj)`, tracking flow of its `[key, value]` pairs. */
+export interface EntriesArraySite {
+    readonly kind: "entries-array-site";
+    readonly node: ts.Node;
+    readonly pair: EntriesSite;
+    readonly pairNode: FlowNode;
+}
+
 /** A container whose elements the analysis follows: an array, a map's values, a dictionary's, or a set's. */
 export type ElementSite = ArraySite | MapSite | DictionarySite | SetSite;
 
@@ -279,6 +298,14 @@ export const isJsonSite = (value: Allocation): value is JsonSite =>
 export const isPromiseSite = (value: Allocation): value is PromiseSite =>
     "kind" in value && value.kind === "promise-site";
 
+export const isEntriesSite = (value: Allocation): value is EntriesSite =>
+    "kind" in value && value.kind === "entries-site";
+
+export const isEntriesArraySite = (
+    value: Allocation,
+): value is EntriesArraySite =>
+    "kind" in value && value.kind === "entries-array-site";
+
 export const isElementSite = (value: Allocation): value is ElementSite =>
     isArraySite(value) ||
     isMapSite(value) ||
@@ -291,7 +318,7 @@ export function describeAllocation(value: Allocation): string {
         ? `${value.class ? `class ${value.class.name}` : "object literal"} at ${site(value.site)}`
         : isFunction(value)
           ? `closure ${value.name || "(anonymous)"} at ${site(value.declaration)}`
-          : `${isArraySite(value) ? "array" : isMapSite(value) ? "map" : isSetSite(value) ? "set" : isDictionarySite(value) ? "dictionary" : isJsonSite(value) ? "json" : isPromiseSite(value) ? "promise" : value.type === DATA_VIEW ? "DataView" : "typed array"} at ${site(value.node)}`;
+          : `${isArraySite(value) ? "array" : isMapSite(value) ? "map" : isSetSite(value) ? "set" : isDictionarySite(value) ? "dictionary" : isJsonSite(value) ? "json" : isPromiseSite(value) ? "promise" : isEntriesArraySite(value) ? "Object.entries array" : isEntriesSite(value) ? "Object.entries pair" : value.type === DATA_VIEW ? "DataView" : "typed array"} at ${site(value.node)}`;
 }
 
 /**

@@ -888,6 +888,8 @@ export interface IrStorage {
     sealedMethod(call: IrExpression): boolean;
     /** Whether `fn` is only invoked via closed-set method dispatch (parameters/return need not box). */
     closedMethodOnly(fn: IrFunction): boolean;
+    /** Whether `fn` is proven never invoked dynamically (direct/closed calls only, even if boxed as a value). */
+    neverCalledDynamically(fn: IrFunction): boolean;
     /** Whether `fn` is a literal-field closure target of a closed-set method call (emits tagged closure). */
     closedMethodClosure(fn: IrFunction): boolean;
     /** Speculative guarded closure targets for an open method call site (always keeps dynamic fallback). */

@@ -3901,7 +3901,7 @@ export function reachRenderOperation(
                                         options.node,
                                         `Shader uniform default '${uniform.name}' is not spelled here.`,
                                     );
-                                spreadVar = `spread_${uniform.index}`;
+                                spreadVar = `spread_${target}_${uniform.index}`;
                                 spreadBindings.set(uniform.index, spreadVar);
                                 spreadDecls.push(
                                     `const auto ${spreadVar} = ${spread.boxed()};`,
@@ -3954,12 +3954,7 @@ export function reachRenderOperation(
                             `[&]() { const auto material = ${creation(engine)}; ${postCreate(engine, "material", operands)} return material; }()`,
                         {
                             factored: {
-                                key: JSON.stringify([
-                                    name,
-                                    slot,
-                                    atRunTime,
-                                    defaultSpec,
-                                ]),
+                                key: JSON.stringify([name, defaultSpec]),
                                 create: creation,
                                 postCreate,
                             },

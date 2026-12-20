@@ -42,6 +42,8 @@ import {
     enclosingClassOfArrow,
     isArraySite,
     isDictionarySite,
+    isEntriesArraySite,
+    isEntriesSite,
     isFunction,
     isJsonSite,
     isLayout,
@@ -57,6 +59,7 @@ import {
     type Allocation,
     type ArraySite,
     type DictionarySite,
+    type EntriesArraySite,
     type JsonSite,
     type MapSite,
     type PromiseSite,
@@ -789,6 +792,24 @@ export function buildStorageFlow(
             element: new FlowNode(),
         }));
     };
+    const entriesArraySites = new Map<ts.Node, EntriesArraySite>();
+    const entriesArraySite = (at: ts.Node): EntriesArraySite => {
+        return memo(entriesArraySites, at, () => {
+            const pair = {
+                kind: "entries-site" as const,
+                node: at,
+                value: new FlowNode(),
+            };
+            const pairNode = new FlowNode();
+            add(pairNode, pair);
+            return {
+                kind: "entries-array-site",
+                node: at,
+                pair,
+                pairNode,
+            };
+        });
+    };
     const mapSites = new Map<ts.Node, MapSite>();
     const mapSite = (at: ts.Node, weak = false): MapSite => {
         return memo(mapSites, at, () => ({
@@ -879,6 +900,10 @@ export function buildStorageFlow(
             rule(value, (allocation) => {
                 if (isArraySite(allocation) || isSetSite(allocation))
                     flow(allocation.element, elements);
+                else if (isEntriesArraySite(allocation))
+                    flow(allocation.pairNode, elements);
+                else if (isEntriesSite(allocation))
+                    flow(allocation.value, elements);
             });
             result.push(elements);
         }
@@ -1065,7 +1090,11 @@ export function buildStorageFlow(
                                 : allocation.element,
                             result,
                         );
-                    else if (isDictionarySite(allocation))
+                    else if (isEntriesArraySite(allocation))
+                        flow(allocation.pairNode, result);
+                    else if (isEntriesSite(allocation)) {
+                        if (index !== 0) flow(allocation.value, result);
+                    } else if (isDictionarySite(allocation))
                         flow(allocation.element, result);
                     else if (isJsonSite(allocation)) add(result, allocation);
                     // A computed key reads any of an object's fields.
@@ -1156,6 +1185,10 @@ export function buildStorageFlow(
                                     isSetSite(allocation)
                                 )
                                     flow(allocation.element, site.element);
+                                else if (isEntriesArraySite(allocation))
+                                    flow(allocation.pairNode, site.element);
+                                else if (isEntriesSite(allocation))
+                                    flow(allocation.value, site.element);
                             });
                         }
                     }
@@ -1520,6 +1553,9 @@ export function buildStorageFlow(
             if (self)
                 rule(self, (allocation) => {
                     if (isArraySite(allocation)) each(allocation.element);
+                    else if (isEntriesArraySite(allocation))
+                        each(allocation.pairNode);
+                    else if (isEntriesSite(allocation)) each(allocation.value);
                 });
         };
         const callback = (
@@ -1650,6 +1686,10 @@ export function buildStorageFlow(
                                     isSetSite(allocation)
                                 )
                                     flow(allocation.element, target);
+                                else if (isEntriesArraySite(allocation))
+                                    flow(allocation.pairNode, target);
+                                else if (isEntriesSite(allocation))
+                                    flow(allocation.value, target);
                             });
                         }
                     };
@@ -1715,6 +1755,25 @@ export function buildStorageFlow(
             case "Object.keys":
                 add(result, arraySite(at.node));
                 return;
+            case "Object.entries": {
+                const entriesArr = entriesArraySite(at.node);
+                add(result, entriesArr);
+                if (args[0])
+                    rule(args[0], (allocation) => {
+                        if (isLayout(allocation))
+                            for (const name of fieldsOf(allocation))
+                                flow(
+                                    field(allocation, name),
+                                    entriesArr.pair.value,
+                                );
+                        else if (
+                            isDictionarySite(allocation) ||
+                            isArraySite(allocation)
+                        )
+                            flow(allocation.element, entriesArr.pair.value);
+                    });
+                return;
+            }
             // An object's values: an array of its fields' or entries'.
             case "Object.values": {
                 const site = arraySite(at.node);
@@ -1724,7 +1783,10 @@ export function buildStorageFlow(
                         if (isLayout(allocation))
                             for (const name of fieldsOf(allocation))
                                 flow(field(allocation, name), site.element);
-                        else if (isDictionarySite(allocation))
+                        else if (
+                            isDictionarySite(allocation) ||
+                            isArraySite(allocation)
+                        )
                             flow(allocation.element, site.element);
                     });
                 return;
@@ -1747,6 +1809,7 @@ export function buildStorageFlow(
             case "Array.prototype.some":
             case "Array.prototype.every":
             case "Array.prototype.findIndex":
+            case "Array.prototype.findLastIndex":
                 elements((element) => callback(0, [element], new FlowNode()));
                 return;
             // `array.sort(compare)` and `array.reverse()` mutate in place and return the array.
@@ -1786,6 +1849,10 @@ export function buildStorageFlow(
                             rule(arg, (allocation) => {
                                 if (isArraySite(allocation))
                                     flow(allocation.element, site.element);
+                                else if (isEntriesArraySite(allocation))
+                                    flow(allocation.pairNode, site.element);
+                                else if (isEntriesSite(allocation))
+                                    flow(allocation.value, site.element);
                             });
                         else flow(arg, site.element);
                     });
@@ -1864,6 +1931,10 @@ export function buildStorageFlow(
                 rule(iterable, (allocation) => {
                     if (isArraySite(allocation) || isSetSite(allocation))
                         flow(allocation.element, local);
+                    else if (isEntriesArraySite(allocation))
+                        flow(allocation.pairNode, local);
+                    else if (isEntriesSite(allocation))
+                        flow(allocation.value, local);
                     else if (isJsonSite(allocation)) add(local, allocation);
                     else if (
                         entries &&
