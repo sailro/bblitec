@@ -997,13 +997,14 @@ inline SdlWebGpuRenderStage make_sdl_webgpu_render_stage(PinnedStageSlots slots)
 struct SdlWebGpuRenderPass final : WebGpuLentPass<SDL_GPURenderPass*> {
     SDL_GPUCommandBuffer* command = nullptr;
     std::shared_ptr<SdlWebGpuRenderPipeline> pipeline;
+    bool pipeline_dirty = false;
     std::vector<SdlWebGpuBoundGroup> groups;
     std::vector<SDL_GPUBuffer*> storage_scratch;
     StageTextureBindingScratch texture_scratch;
 
     void set_pipeline(const GpuHandle& handle) override {
         pipeline = webgpu_object<SdlWebGpuRenderPipeline>(handle, "render pipeline");
-        SDL_BindGPUGraphicsPipeline(pass, pipeline->lease->get());
+        pipeline_dirty = true;
     }
     void set_vertex_buffer(double, const GpuHandle&) override {
         webgpu_refuse("the subset's render pipelines take no vertex buffers.");
@@ -1046,6 +1047,10 @@ struct SdlWebGpuRenderPass final : WebGpuLentPass<SDL_GPURenderPass*> {
     void bind() {
         if (!pipeline)
             webgpu_refuse("a draw needs a pipeline.");
+        if (pipeline_dirty) {
+            SDL_BindGPUGraphicsPipeline(pass, pipeline->lease->get());
+            pipeline_dirty = false;
+        }
         bind_stage(pipeline->vertex, false);
         bind_stage(pipeline->fragment, true);
     }
@@ -1066,13 +1071,14 @@ struct SdlWebGpuRenderPass final : WebGpuLentPass<SDL_GPURenderPass*> {
     /** A draw's own state: a renderable sets what it draws with. */
     void clear() {
         pipeline.reset();
+        pipeline_dirty = false;
         groups.clear();
     }
 
 protected:
     void resumed() override {
         if (pipeline)
-            SDL_BindGPUGraphicsPipeline(pass, pipeline->lease->get());
+            pipeline_dirty = true;
     }
 };
 

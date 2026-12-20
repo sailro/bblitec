@@ -1299,12 +1299,13 @@ struct GpuState : SdlGpuDevice {
     };
     using CachedShaderStorageSlot = AssociativeCacheSlot<CachedShaderStorageEntry, 4>;
     std::vector<CachedShaderStorageSlot> shader_storage_cache;
-    // Reusable scratch for state-sorting shadow-caster opaque passes.
+    // Reusable scratch for state-sorting strictly-opaque runs.
     struct SortedDrawEntry {
         std::uint32_t cmd_index = 0;
         std::uint8_t material_kind = 0;
         upstream::RenderPipelineKind pipeline{};
-        std::uint32_t shader_variant = 0;
+        std::uint32_t resolved_variant = 0;
+        std::uint32_t resolved_features = 0;
         std::uint32_t material_value = 0;
         const SDL_GPUBuffer* vertices = nullptr;
         const SDL_GPUBuffer* indices = nullptr;
@@ -2354,10 +2355,10 @@ void release_sized_texture(GpuState& state, SDL_GPUTexture*& texture, std::uint3
 void create_depth(GpuState& state, std::uint32_t width, std::uint32_t height);
 
 void create_msaa_color(GpuState& state, SDL_GPUTextureFormat format, std::uint32_t width,
-                       std::uint32_t height);
+                       std::uint32_t height, const SdlOptimizedClear& optimized_clear = {});
 
 void create_color(GpuState& state, SDL_GPUTextureFormat format, std::uint32_t width,
-                  std::uint32_t height, bool canvas);
+                  std::uint32_t height, bool canvas, const SdlOptimizedClear& optimized_clear = {});
 
 #if BBLITE_RENDERER_TRANSMISSION || BBLITE_RENDERER_VOLUMETRIC_FOG
 /** The image-processing resolve's target: the linear scene frame's output. */

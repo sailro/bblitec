@@ -53,42 +53,35 @@ void create_depth(GpuState& state, std::uint32_t width, std::uint32_t height) {
 }
 
 void create_msaa_color(GpuState& state, SDL_GPUTextureFormat format, std::uint32_t width,
-                       std::uint32_t height) {
+                       std::uint32_t height, const SdlOptimizedClear& optimized_clear) {
     if (state.sample_count == SDL_GPU_SAMPLECOUNT_1)
         return;
     if (state.msaa_color && state.msaa_color_width == width && state.msaa_color_height == height) {
         return;
     }
     release_sized_texture(state, state.msaa_color, state.msaa_color_width, state.msaa_color_height);
-    SDL_GPUTextureCreateInfo info{};
-    info.type = SDL_GPU_TEXTURETYPE_2D;
-    info.format = format;
     // GRAPHICS_STORAGE_READ is what lets the final pass process each
     // sample instead of the resolved pixel. Stock SDL rejects a
     // multisample texture carrying any read usage; libsdl-org/SDL#15838
     // relaxes that to COMPUTE_STORAGE_WRITE only and gives D3D12 a
     // TEXTURE2DMS shader-resource view.
-    info.usage = SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_GRAPHICS_STORAGE_READ;
-    info.width = width;
-    info.height = height;
-    info.layer_count_or_depth = 1;
-    info.num_levels = 1;
-    info.sample_count = state.sample_count;
-    state.msaa_color = SDL_CreateGPUTexture(state.device, &info);
-    if (!state.msaa_color)
-        gpu_error("SDL_CreateGPUTexture MSAA color");
+    state.msaa_color = create_frame_texture(
+        state.device, format, state.sample_count, width, height,
+        SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_GRAPHICS_STORAGE_READ, 1, false, 1,
+        optimized_clear);
     state.msaa_color_width = width;
     state.msaa_color_height = height;
 }
 
 void create_color(GpuState& state, SDL_GPUTextureFormat format, std::uint32_t width,
-                  std::uint32_t height, bool canvas) {
+                  std::uint32_t height, bool canvas, const SdlOptimizedClear& optimized_clear) {
     if (state.color && state.color_width == width && state.color_height == height)
         return;
     release_sized_texture(state, state.color, state.color_width, state.color_height);
     state.color = create_frame_texture(
         state.device, format, SDL_GPU_SAMPLECOUNT_1, width, height,
-        SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER, 1, canvas);
+        SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER, 1, canvas, 1,
+        optimized_clear);
     state.color_width = width;
     state.color_height = height;
 }
@@ -380,6 +373,14 @@ void create_frame_graph_textures(GpuState& state, const Engine& engine,
                     task.effect.target.value == index) {
                     const Color4& c = task.effect.clear_color;
                     return SDL_FColor{c.r, c.g, c.b, c.a};
+                }
+#endif
+#if BBLITE_HAS_POST_PROCESS
+                if (task.kind == FrameTaskKind::post_process) {
+                    for (const PostProcessPassOptions& pass : task.post_process.passes) {
+                        if (pass.clear && pass.output_target.value == index)
+                            return SDL_FColor{0.0f, 0.0f, 0.0f, 0.0f};
+                    }
                 }
 #endif
                 if (task.kind == FrameTaskKind::render && task.render.clear &&

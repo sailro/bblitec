@@ -408,6 +408,18 @@ struct SdlPassUniformCache {
         reset_bindings();
     }
 
+    /** External renderables never bind vertex/index buffers, so preserve geometry bindings. */
+    void reset_after_external_draw() noexcept {
+        for (Stage& stage : stages) {
+            stage.valid.fill(false);
+            stage.immutable_ptr.fill(nullptr);
+            stage.samplers_valid = false;
+            stage.storage_valid = false;
+        }
+        ++pass_serial;
+        shader_resources_valid = false;
+    }
+
     [[nodiscard]] bool matches_shader_resources(MaterialHandle material, std::uint32_t variant,
                                                 const void* textures_key) const noexcept {
         return shader_resources_valid && shader_material.value == material.value &&

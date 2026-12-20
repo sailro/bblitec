@@ -104,12 +104,15 @@ prepare_ui_backdrop_sdl_gpu(SDL_GPUDevice* device, SDL_GPUCommandBuffer* command
                 SDL_ReleaseGPUTexture(device, pair.first);
             if (pair.second)
                 SDL_ReleaseGPUTexture(device, pair.second);
+            const SdlOptimizedClear clear_black{SDL_FColor{0.0f, 0.0f, 0.0f, 0.0f}, std::nullopt};
             pair.first = create_frame_texture(
                 device, SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT, SDL_GPU_SAMPLECOUNT_1, width,
-                height, SDL_GPU_TEXTUREUSAGE_SAMPLER | SDL_GPU_TEXTUREUSAGE_COLOR_TARGET);
+                height, SDL_GPU_TEXTUREUSAGE_SAMPLER | SDL_GPU_TEXTUREUSAGE_COLOR_TARGET, 1, false,
+                1, clear_black);
             pair.second = create_frame_texture(
                 device, SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT, SDL_GPU_SAMPLECOUNT_1, width,
-                height, SDL_GPU_TEXTUREUSAGE_SAMPLER | SDL_GPU_TEXTUREUSAGE_COLOR_TARGET);
+                height, SDL_GPU_TEXTUREUSAGE_SAMPLER | SDL_GPU_TEXTUREUSAGE_COLOR_TARGET, 1, false,
+                1, clear_black);
         });
     SdlCopyPass copy{SDL_BeginGPUCopyPass(command)};
     const SDL_GPUTextureLocation source{

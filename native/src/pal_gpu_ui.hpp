@@ -209,6 +209,7 @@ struct UiCanvasBackdropSource {
 struct UiOverlayPlan {
     std::size_t prefix_end = 0;
     std::vector<UiCanvasBackdropSource> backdrops;
+    std::optional<std::size_t> opaque_full_frame_draw;
 };
 
 namespace detail {
@@ -419,9 +420,27 @@ std::optional<UiOverlayPlan> ui_overlay_plan(const UiRenderFrame& frame, IsExter
                                op.kind != UiRenderOperation::Kind::ResetLayer;
                     }))
         return std::nullopt;
-    if (frame.backdrops.empty())
-        return UiOverlayPlan{prefix_end, {}};
+    const auto is_full_frame_opaque = [&](const detail::UiDirectCanvasQuad& quad) noexcept {
+        return quad.valid_1to1 && quad.extent.opaque && quad.clipped.left == 0 &&
+               quad.clipped.top == 0 &&
+               quad.clipped.right == static_cast<int>(frame.width) &&
+               quad.clipped.bottom == static_cast<int>(frame.height);
+    };
+    if (frame.backdrops.empty()) {
+        std::optional<std::size_t> opaque_draw;
+        for (std::size_t i = 0; i < prefix_end; ++i) {
+            const UiRenderDraw& draw = frame.draws[i];
+            if (!is_external(draw))
+                continue;
+            const detail::UiDirectCanvasQuad quad = detail::classify_direct_canvas_draw(
+                frame, draw, external_extent(draw.texture_id));
+            if (is_full_frame_opaque(quad))
+                opaque_draw = i;
+        }
+        return UiOverlayPlan{prefix_end, {}, opaque_draw};
+    }
 
+    std::optional<std::size_t> opaque_draw;
     std::vector<detail::UiDirectCanvasQuad> prefix_quads;
     prefix_quads.reserve(prefix_end);
     for (std::size_t i = 0; i < prefix_end; ++i) {
@@ -429,6 +448,8 @@ std::optional<UiOverlayPlan> ui_overlay_plan(const UiRenderFrame& frame, IsExter
         if (is_external(draw)) {
             prefix_quads.push_back(
                 detail::classify_direct_canvas_draw(frame, draw, external_extent(draw.texture_id)));
+            if (is_full_frame_opaque(prefix_quads.back()))
+                opaque_draw = i;
         } else {
             const auto box = detail::ui_draw_clipped_box(frame, draw);
             if (!box)
@@ -439,7 +460,7 @@ std::optional<UiOverlayPlan> ui_overlay_plan(const UiRenderFrame& frame, IsExter
         }
     }
 
-    UiOverlayPlan plan{prefix_end, {}};
+    UiOverlayPlan plan{prefix_end, {}, opaque_draw};
     plan.backdrops.reserve(frame.backdrops.size());
     std::vector<detail::UiPixelBox> prior_backdrop_boxes;
     prior_backdrop_boxes.reserve(frame.backdrops.size());

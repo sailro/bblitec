@@ -793,6 +793,128 @@ namespace {
         pass_depth_compare(true),
     };
 }
+
+[[nodiscard]] int depth_compare_sign(DepthCompare compare) noexcept {
+    switch (compare) {
+    case DepthCompare::greater:
+    case DepthCompare::greater_equal:
+        return 1;
+    case DepthCompare::less:
+    case DepthCompare::less_equal:
+        return -1;
+    default:
+        return 0;
+    }
+}
+
+template <class DrawList, class DrawFn>
+void draw_sorted_opaque_list(GpuState& state, [[maybe_unused]] const Scene& draw_context,
+                             const Engine& engine, const std::vector<GpuMesh>& draw_meshes,
+                             const DrawList& list, bool depth_only_pass, bool shadow_pass,
+                             DepthCompare fallback_compare,
+                             [[maybe_unused]] std::size_t geometry_task_shader, DrawFn&& draw_one) {
+    if (!depth_only_pass || list.commands.size() <= 1u) {
+        for (const upstream::RenderDrawCommand& draw : list.commands)
+            draw_one(draw, nullptr);
+        return;
+    }
+    const auto strictly_opaque_depth_dir = [&](const upstream::RenderDrawCommand& draw) -> int {
+        const upstream::RenderItem& item = draw.item;
+        if (item.direct || item.transmissive || item.skybox_mode || item.alpha_to_coverage)
+            return 0;
+        if (item.material_kind == upstream::RenderMaterialKind::shader) {
+            const upstream::ShaderVariantInfo& info =
+                upstream::shader_variant_info(item.shader_variant);
+            if (!info.depth_write || info.alpha_blending || info.additive_blending ||
+                info.blend.has_value() || info.depth_bias != 0 ||
+                info.depth_bias_slope_scale != 0.0f)
+                return 0;
+            const DepthCompare compare =
+                shadow_pass ? DepthCompare::greater_equal
+                            : info.depth_compare.value_or(fallback_compare);
+            return depth_compare_sign(compare);
+        }
+        if (pipeline_kind_traits(draw.pipeline).transparent)
+            return 0;
+        return depth_compare_sign(pal::pass_depth_compare(shadow_pass));
+    };
+
+    auto& run = state.sorted_draw_order;
+    run.clear();
+    bool has_run = false;
+    double run_order = 0.0;
+    int run_dir = 0;
+
+    const auto flush_run = [&]() {
+        if (run.size() > 1u) {
+            std::sort(run.begin(), run.end(),
+                      [](const GpuState::SortedDrawEntry& a, const GpuState::SortedDrawEntry& b) {
+                          if (a.material_kind != b.material_kind)
+                              return a.material_kind < b.material_kind;
+                          if (a.resolved_variant != b.resolved_variant)
+                              return a.resolved_variant < b.resolved_variant;
+                          if (a.pipeline != b.pipeline)
+                              return a.pipeline < b.pipeline;
+                          if (a.material_value != b.material_value)
+                              return a.material_value < b.material_value;
+                          if (a.vertices != b.vertices)
+                              return std::less<const SDL_GPUBuffer*>{}(a.vertices, b.vertices);
+                          if (a.indices != b.indices)
+                              return std::less<const SDL_GPUBuffer*>{}(a.indices, b.indices);
+                          return a.cmd_index < b.cmd_index;
+                      });
+        }
+        for (const GpuState::SortedDrawEntry& entry : run)
+            draw_one(list.commands[entry.cmd_index], &entry);
+        run.clear();
+        has_run = false;
+    };
+
+    for (std::uint32_t idx = 0; idx < static_cast<std::uint32_t>(list.commands.size()); ++idx) {
+        const upstream::RenderDrawCommand& draw = list.commands[idx];
+        if (!upstream::render_item_draws_now(draw.item, engine) ||
+            draw.item_index >= draw_meshes.size())
+            continue;
+        const int dir = strictly_opaque_depth_dir(draw);
+        if (dir == 0) {
+            if (has_run)
+                flush_run();
+            draw_one(draw, nullptr);
+            continue;
+        }
+        if (has_run && (draw.item.order != run_order || dir != run_dir))
+            flush_run();
+        if (!has_run) {
+            has_run = true;
+            run_order = draw.item.order;
+            run_dir = dir;
+        }
+        std::uint32_t resolved_variant = draw.item.shader_variant;
+        std::uint32_t resolved_features = 0;
+#if BBLITE_PBR_VARIANTS > 0
+        if (draw.item.material_kind == upstream::RenderMaterialKind::pbr) {
+            const std::size_t pv = pinned_variant_for_draw_cached(
+                state.pinned_variant_cache, draw_context, engine, draw, geometry_task_shader);
+            resolved_variant = pv == npos ? invalid_handle : static_cast<std::uint32_t>(pv);
+        }
+#endif
+#if BBLITE_STANDARD_VARIANTS > 0
+        if (draw.item.material_kind == upstream::RenderMaterialKind::standard) {
+            StandardVariantKey standard_key{};
+            const std::size_t sv = standard_variant_for_draw(
+                draw_context, engine, draw, geometry_task_shader, &standard_key);
+            resolved_variant = sv == npos ? invalid_handle : static_cast<std::uint32_t>(sv);
+            resolved_features = standard_key.features;
+        }
+#endif
+        const GpuMesh& mesh = draw_meshes[draw.item_index];
+        run.push_back({idx, static_cast<std::uint8_t>(draw.item.material_kind), draw.pipeline,
+                       resolved_variant, resolved_features, draw.item.material.value,
+                       mesh.vertices, mesh.indices});
+    }
+    if (has_run)
+        flush_run();
+}
 } // namespace
 
 class SdlSceneRun {
@@ -2888,15 +3010,14 @@ public:
 #endif
                         SDL_GPUGraphicsPipeline* bound_pipeline = nullptr;
                         state.pass_uniforms.reset();
-                        // Shadow caster passes force one depth compare across every pipeline;
-                        // colour-less depth-only passes are also depth-invariant when every
-                        // draw writes depth with the same monotonic compare direction.
                         const bool depth_only_pass =
                             shadow_generator != nullptr ||
                             (shader_target &&
-                             shader_target->color == SDL_GPU_TEXTUREFORMAT_INVALID &&
-                             shader_target->depth != SDL_GPU_TEXTUREFORMAT_INVALID);
-                        const auto draw_one = [&](const upstream::RenderDrawCommand& draw) {
+                             shader_target->color == SDL_GPU_TEXTUREFORMAT_INVALID);
+                        const auto draw_one =
+                            [&](const upstream::RenderDrawCommand& draw,
+                                [[maybe_unused]] const GpuState::SortedDrawEntry* resolved =
+                                    nullptr) {
                                 if (!upstream::render_item_draws_now(draw.item, engine))
                                     return;
                                 if (draw.item_index >= draw_meshes.size()) {
@@ -2926,9 +3047,11 @@ public:
                                                       : npos;
                                     pal::PinnedVariantKey pinned_key;
                                     const std::size_t pinned_variant =
-                                        pinned_variant_for_draw_cached(
-                                            state.pinned_variant_cache, draw_context, engine, draw,
-                                            task_shader, &pinned_key);
+                                        (resolved && resolved->resolved_variant != invalid_handle)
+                                            ? static_cast<std::size_t>(resolved->resolved_variant)
+                                            : pinned_variant_for_draw_cached(
+                                                  state.pinned_variant_cache, draw_context, engine,
+                                                  draw, task_shader, &pinned_key);
                                     if (pinned_variant == npos) {
                                         gpu_error(
                                             ("PBR draw for mesh " +
@@ -2975,13 +3098,21 @@ public:
                                 // from the task's own camera and matrix.
                                 if (draw_item.material_kind ==
                                     upstream::RenderMaterialKind::standard) {
-                                    StandardVariantKey standard_key;
-                                    const std::size_t standard_variant = standard_variant_for_draw(
-                                        draw_context, engine, draw,
-                                        geometry_task ? static_cast<std::size_t>(
-                                                            geometry_task->geometry.shader_index)
-                                                      : npos,
-                                        &standard_key);
+                                    StandardVariantKey standard_key{};
+                                    std::size_t standard_variant = npos;
+                                    if (resolved && resolved->resolved_variant != invalid_handle) {
+                                        standard_variant =
+                                            static_cast<std::size_t>(resolved->resolved_variant);
+                                        standard_key.features = resolved->resolved_features;
+                                    } else {
+                                        standard_variant = standard_variant_for_draw(
+                                            draw_context, engine, draw,
+                                            geometry_task
+                                                ? static_cast<std::size_t>(
+                                                      geometry_task->geometry.shader_index)
+                                                : npos,
+                                            &standard_key);
+                                    }
                                     if (standard_variant == npos) {
                                         gpu_error(
                                             ("Standard draw for mesh " +
@@ -3089,98 +3220,32 @@ public:
                         };
                         const auto draw_list = [&](const auto& list) {
                             for (const upstream::RenderDrawCommand& draw : list.commands)
-                                draw_one(draw);
+                                draw_one(draw, nullptr);
                         };
                         const auto draw_opaque_list = [&](const auto& list) {
-                            if (!depth_only_pass || list.commands.size() <= 1u) {
-                                draw_list(list);
-                                return;
-                            }
-                            auto& order = state.sorted_draw_order;
-                            order.clear();
-                            bool can_sort = true;
-                            int monotonic_dir = 0;
                             const DepthCompare fallback_compare =
                                 shader_target && shader_target->depth_compare
                                     ? *shader_target->depth_compare
-                                    : DepthCompare::greater_equal;
-                            for (std::uint32_t idx = 0;
-                                 idx < static_cast<std::uint32_t>(list.commands.size()); ++idx) {
-                                const upstream::RenderDrawCommand& draw = list.commands[idx];
-                                if (!upstream::render_item_draws_now(draw.item, engine) ||
-                                    draw.item_index >= draw_meshes.size())
-                                    continue;
-                                if (can_sort && shadow_generator == nullptr) {
-                                    DepthCompare compare = DepthCompare::greater_equal;
-                                    if (draw.item.material_kind ==
-                                        upstream::RenderMaterialKind::shader) {
-                                        const upstream::ShaderVariantInfo& info =
-                                            upstream::shader_variant_info(
-                                                draw.item.shader_variant);
-                                        if (!info.depth_write || info.alpha_blending ||
-                                            info.additive_blending || info.blend.has_value()) {
-                                            can_sort = false;
-                                        } else {
-                                            compare = info.depth_compare.value_or(fallback_compare);
-                                        }
-                                    }
-                                    if (can_sort) {
-                                        const int dir =
-                                            (compare == DepthCompare::greater ||
-                                             compare == DepthCompare::greater_equal)
-                                                ? 1
-                                            : (compare == DepthCompare::less ||
-                                               compare == DepthCompare::less_equal)
-                                                ? -1
-                                                : 0;
-                                        if (dir == 0 ||
-                                            (monotonic_dir != 0 && dir != monotonic_dir))
-                                            can_sort = false;
-                                        else
-                                            monotonic_dir = dir;
-                                    }
-                                }
-                                const GpuMesh& mesh = draw_meshes[draw.item_index];
-                                order.push_back({idx,
-                                                 static_cast<std::uint8_t>(draw.item.material_kind),
-                                                 draw.pipeline, draw.item.shader_variant,
-                                                 draw.item.material.value, mesh.vertices,
-                                                 mesh.indices});
-                            }
-                            if (can_sort && order.size() > 1u) {
-                                std::sort(order.begin(), order.end(),
-                                          [](const GpuState::SortedDrawEntry& a,
-                                             const GpuState::SortedDrawEntry& b) {
-                                              if (a.material_kind != b.material_kind)
-                                                  return a.material_kind < b.material_kind;
-                                              if (a.pipeline != b.pipeline)
-                                                  return a.pipeline < b.pipeline;
-                                              if (a.shader_variant != b.shader_variant)
-                                                  return a.shader_variant < b.shader_variant;
-                                              if (a.material_value != b.material_value)
-                                                  return a.material_value < b.material_value;
-                                              if (a.vertices != b.vertices)
-                                                  return std::less<const SDL_GPUBuffer*>{}(
-                                                      a.vertices, b.vertices);
-                                              if (a.indices != b.indices)
-                                                  return std::less<const SDL_GPUBuffer*>{}(
-                                                      a.indices, b.indices);
-                                              return a.cmd_index < b.cmd_index;
-                                          });
-                            }
-                            for (const GpuState::SortedDrawEntry& entry : order)
-                                draw_one(list.commands[entry.cmd_index]);
+                                    : pal::pass_depth_compare(shadow_generator != nullptr);
+                            const std::size_t task_shader =
+                                geometry_task
+                                    ? static_cast<std::size_t>(geometry_task->geometry.shader_index)
+                                    : npos;
+                            draw_sorted_opaque_list(state, draw_context, engine, draw_meshes, list,
+                                                    depth_only_pass, shadow_generator != nullptr,
+                                                    fallback_compare, task_shader, draw_one);
                         };
 #if BBLITE_HAS_BILLBOARDS || BBLITE_EXTERNAL_RENDERABLES
                         // An external binding at its place in either bucket.
                         const auto draw_external = [&]([[maybe_unused]] std::size_t index) {
 #if BBLITE_EXTERNAL_RENDERABLES
-                            externals->draw(SdlWebGpuDevice::lend_render_pass(externals->lent,
-                                                                              command, task_pass),
-                                            engine, index);
-                            bound_pipeline = nullptr;
-                            state.pass_uniforms.reset();
-                            scene_matrix_bound = false;
+                            if (externals->draw(SdlWebGpuDevice::lend_render_pass(
+                                                    externals->lent, command, task_pass),
+                                                engine, index) > 0) {
+                                bound_pipeline = nullptr;
+                                state.pass_uniforms.reset_after_external_draw();
+                                scene_matrix_bound = false;
+                            }
 #endif
                         };
 #endif
@@ -4123,8 +4188,7 @@ public:
                             effect_pass.end();
                             if (target_record.swapchain) {
                                 capture_texture = effect_target.texture;
-                                if (!task.effect.clear || task.effect.clear_color.a < 1.0f)
-                                    swapchain_opaque = false;
+                                swapchain_opaque = false;
                             }
                             continue;
                         }
@@ -4785,11 +4849,33 @@ public:
             frame_buffer_uploads.record(command);
         } else {
             frame_buffer_uploads.record(command);
+            // The scene's own pass configures no clear colour.
+            const Color4 clear_color = scene_pass_clear_color(scene);
+            // The pin's inverse runs in f64 and WebGPU's clear value stays
+            // double; SDL_FColor is the one store that narrows, so the cast
+            // sits at the store exactly like the pin's own f32 boundaries.
+            const SDL_FColor scene_clear_color =
+                linear_scene_enabled
+                    ? SDL_FColor{static_cast<float>(upstream::inverse_image_processed_channel(
+                                     clear_color.r, scene.environment.exposure,
+                                     scene.environment.contrast,
+                                     scene.environment.tone_mapping_enabled)),
+                                 static_cast<float>(upstream::inverse_image_processed_channel(
+                                     clear_color.g, scene.environment.exposure,
+                                     scene.environment.contrast,
+                                     scene.environment.tone_mapping_enabled)),
+                                 static_cast<float>(upstream::inverse_image_processed_channel(
+                                     clear_color.b, scene.environment.exposure,
+                                     scene.environment.contrast,
+                                     scene.environment.tone_mapping_enabled)),
+                                 clear_color.a}
+                    : SDL_FColor{clear_color.r, clear_color.g, clear_color.b, clear_color.a};
+            const SdlOptimizedClear scene_color_clear{scene_clear_color, std::nullopt};
             if (capture_frame || linear_scene_enabled) {
                 create_color(state,
                              linear_scene_enabled ? SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT
                                                   : swapchain_format,
-                             width, height, !linear_scene_enabled);
+                             width, height, !linear_scene_enabled, scene_color_clear);
             }
 #if BBLITE_RENDERER_TRANSMISSION || BBLITE_RENDERER_VOLUMETRIC_FOG
             if (linear_scene_enabled) {
@@ -4804,7 +4890,7 @@ public:
             create_msaa_color(state,
                               linear_scene_enabled ? SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT
                                                    : swapchain_format,
-                              width, height);
+                              width, height, scene_color_clear);
             create_depth(state, width, height);
 #if BBLITE_LIGHT_COOKIES
             prepare_light_cookies(state, engine, scene, command);
@@ -4821,27 +4907,7 @@ public:
             color_info.texture = multisampled                            ? state.msaa_color
                                  : capture_frame || linear_scene_enabled ? state.color
                                                                          : swapchain;
-            // The scene's own pass configures no clear colour.
-            const Color4 clear_color = scene_pass_clear_color(scene);
-            // The pin's inverse runs in f64 and WebGPU's clear value stays
-            // double; SDL_FColor is the one store that narrows, so the cast
-            // sits at the store exactly like the pin's own f32 boundaries.
-            color_info.clear_color =
-                linear_scene_enabled
-                    ? SDL_FColor{static_cast<float>(upstream::inverse_image_processed_channel(
-                                     clear_color.r, scene.environment.exposure,
-                                     scene.environment.contrast,
-                                     scene.environment.tone_mapping_enabled)),
-                                 static_cast<float>(upstream::inverse_image_processed_channel(
-                                     clear_color.g, scene.environment.exposure,
-                                     scene.environment.contrast,
-                                     scene.environment.tone_mapping_enabled)),
-                                 static_cast<float>(upstream::inverse_image_processed_channel(
-                                     clear_color.b, scene.environment.exposure,
-                                     scene.environment.contrast,
-                                     scene.environment.tone_mapping_enabled)),
-                                 clear_color.a}
-                    : SDL_FColor{clear_color.r, clear_color.g, clear_color.b, clear_color.a};
+            color_info.clear_color = scene_clear_color;
             color_info.load_op = SDL_GPU_LOADOP_CLEAR;
             // Linear scene reads the multisampled attachment itself (its
             // grab and its per-sample image processing load each sample), so
@@ -4982,11 +5048,12 @@ public:
                         SdlWebGpuDevice::lend_render_pass(externals->lent, command, pass,
                                                           split_pass ? &pass_drawn : nullptr,
                                                           split_pass ? &pause_scene_pass : nullptr),
-                        engine, index) > 0)
+                        engine, index) > 0) {
                     pass_drawn = true;
-                bound_pipeline = nullptr;
-                state.pass_uniforms.reset();
-                scene_matrix_bound = false;
+                    bound_pipeline = nullptr;
+                    state.pass_uniforms.reset_after_external_draw();
+                    scene_matrix_bound = false;
+                }
 #endif
             };
 #endif
@@ -4995,12 +5062,11 @@ public:
                                      active_shader_pass, *pass_meshes, bind_thin_buffers);
             update_material_bindings(scene, engine, render_plan.draw_lists.transparent,
                                      active_shader_pass, *pass_meshes, bind_thin_buffers);
-            const auto draw_render_list = [&](const auto& list) {
-                for (const upstream::RenderDrawCommand& draw : list.commands) {
-                    if (!upstream::render_item_draws_now(draw.item, engine))
-                        continue;
+            const auto draw_render_one = [&](const upstream::RenderDrawCommand& draw) {
+                if (!upstream::render_item_draws_now(draw.item, engine))
+                    return;
                     if (draw.item_index >= (*pass_meshes).size()) {
-                        continue;
+                        return;
                     }
                     const upstream::RenderItem& item = draw.item;
                     GpuMesh& mesh = (*pass_meshes)[draw.item_index];
@@ -5058,7 +5124,7 @@ public:
                                             material, pinned_variant, bound_pipeline, nullptr,
                                             nullptr, nullptr, false, invalid_handle, {}, {},
                                             &active_shader_pass);
-                        continue;
+                        return;
                     }
 #else
                     if (item.material_kind == upstream::RenderMaterialKind::pbr) {
@@ -5082,7 +5148,7 @@ public:
                                       "which carries no frame graph to resolve "
                                       "it.");
                         }
-                        StandardVariantKey standard_key;
+                        StandardVariantKey standard_key{};
                         const std::size_t standard_variant = standard_variant_for_draw(
                             *pass_scene, engine, draw, npos, &standard_key);
                         if (standard_variant == npos) {
@@ -5096,7 +5162,7 @@ public:
                                               pass_scene_block, pass_lights_block, draw, mesh,
                                               material, standard_variant, standard_key.features,
                                               bound_pipeline);
-                        continue;
+                        return;
                     }
 #else
                     if (item.material_kind == upstream::RenderMaterialKind::standard) {
@@ -5116,7 +5182,7 @@ public:
                         draw_node_variant(state, command, pass, *pass_scene, engine,
                                           pass_scene_block, pass_lights_block, draw, mesh,
                                           item.shader_variant, bound_pipeline, false, material);
-                        continue;
+                        return;
                     }
 #else
                     if (item.material_kind == upstream::RenderMaterialKind::node) {
@@ -5145,7 +5211,10 @@ public:
                     encode_sdl_gpu_indexed_draw(pass, mesh.index_count,
                                                 mesh.indirect_args ? 0u : mesh.instance_count(),
                                                 mesh.indirect_args);
-                }
+                };
+            const auto draw_render_list = [&](const auto& list) {
+                for (const upstream::RenderDrawCommand& draw : list.commands)
+                    draw_render_one(draw);
             };
 #if BBLITE_PINNED_BACKGROUNDS
             // One background arm over the pass's scene block. Without a
@@ -5194,8 +5263,8 @@ public:
                     break;
                 case upstream::RenderStage::opaque:
 #if BBLITE_EXTERNAL_RENDERABLES
-                    draw_opaque_bucket(render_plan.draw_lists.opaque, externals, draw_render_list,
-                                       draw_external);
+                    draw_opaque_bucket(render_plan.draw_lists.opaque, externals,
+                                       draw_render_list, draw_external);
 #else
                     draw_render_list(render_plan.draw_lists.opaque);
 #endif

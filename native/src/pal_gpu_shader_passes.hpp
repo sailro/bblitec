@@ -241,23 +241,32 @@ void update_material_bindings(const Scene& scene, Engine& engine,
                               [[maybe_unused]] BindBuffers bind_buffers) {
     for (const auto& binding : bindings.binding_updates) {
         const auto& item = binding.item;
-        const auto& material = handle_at(engine.materials, item.material);
-        const auto update_custom = [&] {
-            static_cast<void>(synced_shader_uniform_values(material));
-        };
-        const auto update_system = [&] {
-            if constexpr (upstream::public_camera_matrix_caches) {
-                const auto& mesh = handle_at(engine.meshes, item.mesh);
-                shader_packet_system_matrices(item.shader_packet, scene, engine, mesh, material,
-                                              pass);
-            }
-        };
 #if BBLITE_THIN_INSTANCES
         auto& row = rows.at(binding.item_index);
         const auto& mesh = handle_at(engine.meshes, item.mesh);
         if (!item.thin_binding)
             throw std::runtime_error("Material binding has no source thin-instance owner.");
         auto& state = *item.thin_binding;
+        if (item.material_kind != upstream::RenderMaterialKind::shader && !state.pool &&
+            !mesh.thin_instances && !row.indirect_args)
+            continue;
+#else
+        static_cast<void>(rows);
+        if (item.material_kind != upstream::RenderMaterialKind::shader)
+            continue;
+#endif
+        const auto& material = handle_at(engine.materials, item.material);
+        const auto update_custom = [&] {
+            static_cast<void>(synced_shader_uniform_values(material));
+        };
+        const auto update_system = [&] {
+            if constexpr (upstream::public_camera_matrix_caches) {
+                const auto& sys_mesh = handle_at(engine.meshes, item.mesh);
+                shader_packet_system_matrices(item.shader_packet, scene, engine, sys_mesh, material,
+                                              pass);
+            }
+        };
+#if BBLITE_THIN_INSTANCES
         if (item.material_kind != upstream::RenderMaterialKind::shader || state.pool) {
             upstream::update_thin_binding(
                 item.material_kind, false, static_cast<bool>(mesh.visible),
@@ -274,8 +283,6 @@ void update_material_bindings(const Scene& scene, Engine& engine,
             continue;
         }
         publish_thin_binding(state, row, bind_buffers);
-#else
-        static_cast<void>(rows);
 #endif
         if (item.material_kind == upstream::RenderMaterialKind::shader)
             upstream::update_shader_binding(
