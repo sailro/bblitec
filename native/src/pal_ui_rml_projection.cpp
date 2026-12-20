@@ -1203,8 +1203,9 @@ bool UiRmlRuntime::update_element(UiElementHandle handle, bool force_style_reche
         if (record.inner_rml.find("--bbl-absolute-inline") != std::string::npos)
             inline_has_absolute_inline = true;
         const auto touches_form_control = [](std::string_view markup) {
-            return ascii_icontains(markup, "<input") || ascii_icontains(markup, "<select") ||
-                   ascii_icontains(markup, "<option") || ascii_icontains(markup, "<fieldset");
+            return (ascii_icontains(markup, "<input") && ascii_icontains(markup, "radio")) ||
+                   ascii_icontains(markup, "<select") || ascii_icontains(markup, "<option") ||
+                   ascii_icontains(markup, "<fieldset");
         };
         if (touches_form_control(record.inner_rml) || touches_form_control(projected.inner_rml))
             last_sync_had_form_state_dirty = true;
@@ -1573,7 +1574,15 @@ void UiRmlRuntime::record_projected_revisions() {
     projected_revision = engine.ui_revision;
     projected_text_revision = engine.ui_text_revision;
     projected_record_revision = engine.ui_record_revision;
-    projected_dom_input_revision = dom_input_revision();
+    const std::uint64_t next_dom_input = dom_input_revision();
+    if (projected_dom_input_revision != next_dom_input) {
+        projected_dom_input_revision = next_dom_input;
+        projected_pointer_elements.clear();
+        if (engine.dom_input) {
+            projected_pointer_elements.assign(engine.dom_input->pointer_elements.begin(),
+                                              engine.dom_input->pointer_elements.end());
+        }
+    }
     pending_dirty_indices_valid = false;
 }
 
@@ -1760,11 +1769,16 @@ bool UiRmlRuntime::sync_inline_updates() {
             dirty_indices.push_back(index);
         return true;
     };
-    const bool use_dirty_list = sparse && dom_input_unchanged && pending_dirty_indices_valid &&
+    const bool use_dirty_list = sparse && pending_dirty_indices_valid &&
                                 pending_dirty_revision == engine.ui_revision;
     if (use_dirty_list) {
         if (!for_each_pending_dirty_index(check_index))
             return false;
+        if (!dom_input_unchanged && !for_each_changed_pointer_listener([&](std::uint32_t index) {
+                return fail("pointer-listeners", &engine.ui_elements[index]);
+            })) {
+            return false;
+        }
     } else {
         for (std::uint32_t index = 0; index < engine.ui_elements.size(); ++index) {
             if (!check_index(index))
@@ -2120,8 +2134,8 @@ void UiRmlRuntime::sync_tree() {
         std::vector<std::uint32_t> detached_candidates;
         bool can_incremental = true;
         bool has_structural = false;
-        const bool use_dirty_list = dom_input_unchanged && pending_dirty_indices_valid &&
-                                    pending_dirty_revision == engine.ui_revision;
+        const bool use_dirty_list =
+            pending_dirty_indices_valid && pending_dirty_revision == engine.ui_revision;
         const auto inspect_sparse = [&](std::uint32_t index) -> bool {
             const auto& record = engine.ui_elements[index];
             const auto& projected = projected_elements[index];
@@ -2206,6 +2220,15 @@ void UiRmlRuntime::sync_tree() {
         };
         if (use_dirty_list) {
             for_each_pending_dirty_index(inspect_sparse);
+            if (can_incremental && !dom_input_unchanged) {
+                for_each_changed_pointer_listener([&](std::uint32_t index) {
+                    if (std::find(dirty_indices.begin(), dirty_indices.end(), index) ==
+                        dirty_indices.end()) {
+                        dirty_indices.push_back(index);
+                    }
+                    return true;
+                });
+            }
         } else {
             for (std::uint32_t index = 0; index < engine.ui_elements.size(); ++index) {
                 if (!inspect_sparse(index))
@@ -3481,19 +3504,26 @@ void UiRmlRuntime::refresh_svg_elements() {
         const bool width = element->HasAttribute("data-bbl-viewport-width");
         const bool height = element->HasAttribute("data-bbl-viewport-height");
         if (width || height)
-            percentage_viewport_svg_elements.push_back({element, width, height});
+            percentage_viewport_svg_elements.push_back({element->GetObserverPtr(), width, height});
     }
 }
 
 void UiRmlRuntime::check_percentage_svg_viewports() {
     if (!percentage_viewport_svg_dirty && percentage_viewport_svg_elements.empty())
         return;
-    if (percentage_viewport_svg_dirty || svg_elements_list_dirty)
+    if (percentage_viewport_svg_dirty)
         refresh_svg_elements();
     for (const PercentageSvgViewport& viewport : percentage_viewport_svg_elements) {
-        const auto& computed = viewport.element->GetComputedValues();
-        if ((viewport.width && computed.width().type == Rml::Style::Width::Auto) ||
-            (viewport.height && computed.height().type == Rml::Style::Height::Auto))
+        Rml::Element* element = viewport.element.get();
+        if (!element || element->GetOwnerDocument() != document)
+            continue;
+        const bool width = viewport.width && element->HasAttribute("data-bbl-viewport-width");
+        const bool height = viewport.height && element->HasAttribute("data-bbl-viewport-height");
+        if (!width && !height)
+            continue;
+        const auto& computed = element->GetComputedValues();
+        if ((width && computed.width().type == Rml::Style::Width::Auto) ||
+            (height && computed.height().type == Rml::Style::Height::Auto))
             throw std::runtime_error("An inline SVG's percentage width or height needs an "
                                      "author CSS size: it has no presentation-hint level.");
     }

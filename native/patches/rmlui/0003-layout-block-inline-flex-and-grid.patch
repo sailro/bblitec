@@ -9,7 +9,7 @@ row heights). See also closed upstream issue
 https://github.com/mikke89/RmlUi/issues/1005.
 
 diff --git a/Include/RmlUi/Core/Math.h b/Include/RmlUi/Core/Math.h
-index f161eff74..74c2cd81f 100644
+index f161eff..74c2cd8 100644
 --- a/Include/RmlUi/Core/Math.h
 +++ b/Include/RmlUi/Core/Math.h
 @@ -1,6 +1,7 @@
@@ -669,7 +669,7 @@ index 526da4b..6104c3d 100644
  	BlockContainer* container = parent_container->OpenBlockBox(element, box, min_height, max_height);
  	if (!container)
 diff --git a/Source/Core/Layout/ContainerBox.cpp b/Source/Core/Layout/ContainerBox.cpp
-index db670ef..c4af134 100644
+index db670ef..78479cc 100644
 --- a/Source/Core/Layout/ContainerBox.cpp
 +++ b/Source/Core/Layout/ContainerBox.cpp
 @@ -1,8 +1,11 @@
@@ -711,7 +711,10 @@ index db670ef..c4af134 100644
  
 -void ContainerBox::ClosePositionedElements()
 +bool ContainerBox::IsSyntheticMeasure() const
-+{
+ {
+-	// Any relatively positioned elements that we act as containing block for may need to be have their positions
+-	// updated to reflect changes to the size of this block box. Update relative offsets before handling absolute
+-	// elements, as this may affect the resolved static position of the absolute elements.
 +	for (const ContainerBox* cursor = this; cursor; cursor = cursor->parent_container)
 +	{
 +		if (cursor->GetType() == Type::Root)
@@ -767,10 +770,7 @@ index db670ef..c4af134 100644
 +}
 +
 +Vector2f ContainerBox::ClosePositionedElements()
- {
--	// Any relatively positioned elements that we act as containing block for may need to be have their positions
--	// updated to reflect changes to the size of this block box. Update relative offsets before handling absolute
--	// elements, as this may affect the resolved static position of the absolute elements.
++{
 +	Vector2f overflow;
 +	const Vector2f content_origin = element ? element->GetBox().GetPosition() : Vector2f();
 +	const Vector2f scroll_origin = element ? element->GetBox().GetPosition(BoxArea::Padding) : Vector2f();
@@ -1032,10 +1032,10 @@ index db670ef..c4af134 100644
  
  String TableWrapper::DebugDumpTree(int depth) const
 diff --git a/Source/Core/Layout/ContainerBox.h b/Source/Core/Layout/ContainerBox.h
-index f508cf4..6fb6528 100644
+index f508cf4..b68d4cb 100644
 --- a/Source/Core/Layout/ContainerBox.h
 +++ b/Source/Core/Layout/ContainerBox.h
-@@ -32,12 +32,15 @@ public:
+@@ -32,12 +32,17 @@ public:
  	void AddRelativeElement(Element* element);
  
  	ContainerBox* GetParent() { return parent_container; }
@@ -1050,10 +1050,12 @@ index f508cf4..6fb6528 100644
 -	bool IsAbsolutePositioningContainingBlock() const { return is_absolute_positioning_containing_block; }
 +	// Does this box establish a containing block for the given positioning mode?
 +	bool IsAbsolutePositioningContainingBlock(Style::Position position) const;
++
++	bool HasAbsoluteElements() const { return !absolute_elements.empty(); }
  
  protected:
  	ContainerBox(Type type, Element* element, ContainerBox* parent_container);
-@@ -50,8 +53,11 @@ protected:
+@@ -50,8 +55,11 @@ protected:
  	/// @returns True if no overflow occurred, false if it did.
  	bool SubmitBox(Vector2f visible_overflow_size, Vector2f scrollable_content_size, const Box& box, float max_height);
  
@@ -1067,7 +1069,7 @@ index f508cf4..6fb6528 100644
  
  	// Set the element's baseline (proxy for private access to Element).
  	void SetElementBaseline(float element_baseline);
-@@ -77,7 +83,7 @@ private:
+@@ -77,7 +85,7 @@ private:
  
  	Style::Overflow overflow_x = Style::Overflow::Visible;
  	Style::Overflow overflow_y = Style::Overflow::Visible;
@@ -1076,7 +1078,7 @@ index f508cf4..6fb6528 100644
  
  	ContainerBox* parent_container = nullptr;
  };
-@@ -87,14 +93,23 @@ private:
+@@ -87,14 +95,23 @@ private:
  */
  class RootBox final : public ContainerBox {
  public:
@@ -1101,7 +1103,7 @@ index f508cf4..6fb6528 100644
  };
  
  /**
-@@ -108,15 +123,18 @@ public:
+@@ -108,15 +125,18 @@ public:
  	// @returns True if it succeeds, otherwise false if it needs to be formatted again because scrollbars were enabled.
  	bool Close(const Vector2f visible_overflow_size, Vector2f scrollable_content_size, const Box& box, float element_baseline);
  
@@ -1120,7 +1122,7 @@ index f508cf4..6fb6528 100644
  };
  
  /**
-@@ -137,9 +155,11 @@ public:
+@@ -137,9 +157,11 @@ public:
  	String DebugDumpTree(int depth) const override;
  
  	Box& GetBox() { return box; }
@@ -1133,7 +1135,7 @@ index f508cf4..6fb6528 100644
  
  } // namespace Rml
 diff --git a/Source/Core/Layout/FlexFormattingContext.cpp b/Source/Core/Layout/FlexFormattingContext.cpp
-index 68ec692..59a7e0d 100644
+index 68ec692..e1c7713 100644
 --- a/Source/Core/Layout/FlexFormattingContext.cpp
 +++ b/Source/Core/Layout/FlexFormattingContext.cpp
 @@ -1,18 +1,111 @@
@@ -2450,7 +2452,7 @@ index d14fa87..cbc76bd 100644
  
  } // namespace Rml
 diff --git a/Source/Core/Layout/FormattingContext.cpp b/Source/Core/Layout/FormattingContext.cpp
-index bc80967..cfb6267 100644
+index bc80967..f1eeda7 100644
 --- a/Source/Core/Layout/FormattingContext.cpp
 +++ b/Source/Core/Layout/FormattingContext.cpp
 @@ -1,29 +1,123 @@
@@ -2591,12 +2593,18 @@ index bc80967..cfb6267 100644
  		type = FormattingContextType::Block;
  	}
  
+-	switch (type)
 +	if (type == FormattingContextType::None)
-+	{
+ 	{
+-	case FormattingContextType::Block: return BlockFormattingContext::Format(parent_container, element, override_initial_box);
+-	case FormattingContextType::Table: return TableFormattingContext::Format(parent_container, element, override_initial_box);
+-	case FormattingContextType::Flex: return FlexFormattingContext::Format(parent_container, element, override_initial_box);
+-	case FormattingContextType::None: break;
 +		invalidate_layout();
 +		return nullptr;
-+	}
-+
+ 	}
+ 
+-	return nullptr;
 +	ElementDocument* doc = element->GetOwnerDocument();
 +	const bool is_synthetic = parent_container && parent_container->IsSyntheticMeasure();
 +	const bool cacheable =
@@ -2665,15 +2673,6 @@ index bc80967..cfb6267 100644
 +	}
 +
 +	return result;
--	switch (type)
--	{
--	case FormattingContextType::Block: return BlockFormattingContext::Format(parent_container, element, override_initial_box);
--	case FormattingContextType::Table: return TableFormattingContext::Format(parent_container, element, override_initial_box);
--	case FormattingContextType::Flex: return FlexFormattingContext::Format(parent_container, element, override_initial_box);
--	case FormattingContextType::None: break;
--	}
--
--	return nullptr;
 +}
 +
 +void FormattingContext::RecordEscapingPositioned(Element* containing_block_element, Element* abs_element, Vector2f static_position,
@@ -2724,7 +2723,7 @@ index bc80967..cfb6267 100644
  
  } // namespace Rml
 diff --git a/Source/Core/Layout/FormattingContext.h b/Source/Core/Layout/FormattingContext.h
-index ea36334a7..7da847d6a 100644
+index ea36334..fce61e5 100644
 --- a/Source/Core/Layout/FormattingContext.h
 +++ b/Source/Core/Layout/FormattingContext.h
 @@ -8,6 +8,9 @@ class Box;
@@ -4857,18 +4856,40 @@ index 18a9ccc..798f19e 100644
  
  } // namespace Rml
 diff --git a/Source/Core/Layout/LayoutEngine.cpp b/Source/Core/Layout/LayoutEngine.cpp
-index ebed838..bde1b77 100644
+index ebed838..082f0d3 100644
 --- a/Source/Core/Layout/LayoutEngine.cpp
 +++ b/Source/Core/Layout/LayoutEngine.cpp
-@@ -4,6 +4,7 @@
+@@ -1,16 +1,37 @@
+ #include "LayoutEngine.h"
+ #include "../../../Include/RmlUi/Core/Element.h"
++#include "../../../Include/RmlUi/Core/ElementDocument.h"
+ #include "../../../Include/RmlUi/Core/Log.h"
  #include "../../../Include/RmlUi/Core/Profiling.h"
++#include "../ElementMeta.h"
  #include "ContainerBox.h"
  #include "FormattingContext.h"
 +#include "LayoutDetails.h"
  
  namespace Rml {
  
-@@ -11,6 +12,7 @@ void LayoutEngine::FormatElement(Element* element, Vector2f containing_block)
++namespace {
++
++class FixedDocumentBox final : public ContainerBox {
++public:
++	FixedDocumentBox(ElementDocument* document, ContainerBox* root_parent) :
++		ContainerBox(Type::BlockContainer, document, root_parent), box(document->GetBox())
++	{}
++
++	const Box* GetIfBox() const override { return &box; }
++	String DebugDumpTree(int depth) const override { return String(depth * 2, ' ') + "FixedDocumentBox"; }
++
++private:
++	Box box;
++};
++
++} // namespace
++
+ void LayoutEngine::FormatElement(Element* element, Vector2f containing_block)
  {
  	RMLUI_ASSERT(element && containing_block.x >= 0 && containing_block.y >= 0);
  
@@ -4876,6 +4897,62 @@ index ebed838..bde1b77 100644
  	RootBox root(containing_block);
  
  	auto layout_box = FormattingContext::FormatIndependent(&root, element, nullptr, FormattingContextType::Block);
+@@ -30,4 +51,31 @@ void LayoutEngine::FormatElement(Element* element, Vector2f containing_block)
+ 	}
+ }
+ 
++bool LayoutEngine::FormatFixedElements(ElementDocument* document, Vector2f containing_block, const Vector<Element*>& targets)
++{
++	RMLUI_ASSERT(document && containing_block.x >= 0 && containing_block.y >= 0);
++
++	LayoutDetails::MeasurePass measure_pass;
++	RootBox root(containing_block);
++	FixedDocumentBox doc_box(document, &root);
++
++	for (Element* target : targets)
++	{
++		if (!target || target->GetOwnerDocument() != document || !target->IsDocumentFixedLayoutRoot(document))
++			return false;
++
++		if (target->meta && target->meta->layout_cache && !target->meta->layout_cache->layout.escaping_positioned.empty())
++			return false;
++
++		auto layout = FormattingContext::FormatIndependent(&doc_box, target, nullptr, FormattingContextType::Block);
++		if (!layout || doc_box.HasAbsoluteElements())
++			return false;
++
++		target->meta->positioned_overflow = layout->GetVisibleOverflowSize();
++		target->SetOffset(target->relative_offset_base, document, true);
++		target->ClampScrollOffsetRecursive();
++	}
++	return true;
++}
++
+ } // namespace Rml
+diff --git a/Source/Core/Layout/LayoutEngine.h b/Source/Core/Layout/LayoutEngine.h
+index 60853df..18603d5 100644
+--- a/Source/Core/Layout/LayoutEngine.h
++++ b/Source/Core/Layout/LayoutEngine.h
+@@ -4,6 +4,8 @@
+ 
+ namespace Rml {
+ 
++class ElementDocument;
++
+ /**
+     See the CSS glossary for terms used in the layout engine:
+     https://www.w3.org/TR/css-display-3/#glossary
+@@ -14,6 +16,10 @@ public:
+ 	/// @param[in] element The element to lay out.
+ 	/// @param[in] containing_block The size of the containing block.
+ 	static void FormatElement(Element* element, Vector2f containing_block);
++
++	/// Formats isolated document-fixed layout roots without relayouting the full document.
++	/// @returns True if all targets were formatted cleanly; false if a full document layout is required.
++	static bool FormatFixedElements(ElementDocument* document, Vector2f containing_block, const Vector<Element*>& targets);
+ };
+ 
+ } // namespace Rml
 diff --git a/Source/Core/Layout/LineBox.cpp b/Source/Core/Layout/LineBox.cpp
 index 722575a..bdcaa69 100644
 --- a/Source/Core/Layout/LineBox.cpp

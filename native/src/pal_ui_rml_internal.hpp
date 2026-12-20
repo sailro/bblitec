@@ -2331,7 +2331,7 @@ struct UiRmlRuntime {
     std::vector<ProjectedSvgEntry> svg_elements;
     /** An inline SVG root and which of its axes the markup gave a percentage viewport. */
     struct PercentageSvgViewport {
-        Rml::Element* element = nullptr;
+        Rml::ObserverPtr<Rml::Element> element;
         bool width = false;
         bool height = false;
     };
@@ -2349,6 +2349,35 @@ struct UiRmlRuntime {
     std::uint64_t projected_text_revision = 0;
     std::uint64_t projected_record_revision = 0;
     std::uint64_t projected_dom_input_revision = ~std::uint64_t{0};
+    std::vector<std::uint32_t> projected_pointer_elements;
+    template <class Fn> bool for_each_changed_pointer_listener(Fn&& fn) const {
+        const auto visit = [&](std::uint32_t index) -> bool {
+            if (index >= projected_elements.size() || index >= engine.ui_elements.size() ||
+                index >= reachable_scratch.size() || !reachable_scratch[index])
+                return true;
+            const auto& record = engine.ui_elements[index];
+            if (record.record_revision > projected_record_revision)
+                return true;
+            const auto& projected = projected_elements[index];
+            if ((projected.element || ui_svg_shape(record)) &&
+                projected.had_pointer_listeners !=
+                    has_pointer_listeners(UiElementHandle{index, record.generation}, record)) {
+                return fn(index);
+            }
+            return true;
+        };
+        for (const std::uint32_t idx : projected_pointer_elements) {
+            if (!visit(idx))
+                return false;
+        }
+        if (engine.dom_input) {
+            for (const std::uint32_t idx : engine.dom_input->pointer_elements) {
+                if (!visit(idx))
+                    return false;
+            }
+        }
+        return true;
+    }
     Rml::PropertyId gradient_property_id = Rml::PropertyId::Invalid;
     Rml::PropertyId gradient_scale_property_id = Rml::PropertyId::Invalid;
     std::uint64_t projected_focus_revision = ~std::uint64_t{0};

@@ -3,6 +3,12 @@
 #include "pal_ui_filter.hpp"
 #include <cstring>
 #include <unordered_map>
+#if defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
+#include <emmintrin.h>
+#define BBLITE_UI_SNAPSHOT_SSE2 1
+#else
+#define BBLITE_UI_SNAPSHOT_SSE2 0
+#endif
 
 namespace bbl::pal {
 
@@ -423,6 +429,14 @@ inline UiSnapshotSurface filter_ui_snapshot(const UiSnapshotSurface& source,
         surfaces[static_cast<std::size_t>(Surface::Backdrop)] =
             resolve_ui_snapshot(destination, composite, scratch);
     const auto plan = ui_filter_plan(composite);
+    const auto is_nonzero_pixel_row = [](const UiSnapshotSurface::Pixel* row, int w) -> bool {
+        for (int x = 0; x < w; ++x) {
+            const auto& p = row[x];
+            if (p[3] != 0.f || p[0] != 0.f || p[1] != 0.f || p[2] != 0.f)
+                return true;
+        }
+        return false;
+    };
     for (const auto& pass : plan.draws) {
         const auto& input = surfaces[static_cast<std::size_t>(pass.input)];
         const auto& secondary = surfaces[static_cast<std::size_t>(pass.secondary)];
@@ -437,13 +451,29 @@ inline UiSnapshotSurface filter_ui_snapshot(const UiSnapshotSurface& source,
             const int radius = static_cast<int>(uniforms.parameters[1]);
             const int w = static_cast<int>(output.width);
             const int w_max = w - 1;
+            const int inner_lo = std::min(radius, w);
+            const int inner_hi = std::max(inner_lo, w - radius);
             for (std::uint32_t y = 0; y < output.height; ++y) {
                 const auto* in_row = input.pixels.data() + static_cast<std::size_t>(y) * w;
                 auto* out_row = output.pixels.data() + static_cast<std::size_t>(y) * w;
-                for (int x = 0; x < w; ++x) {
-                    float r = 0.f, g = 0.f, b = 0.f, a = 0.f;
+                if (!is_nonzero_pixel_row(in_row, w)) {
+                    std::memset(out_row, 0,
+                                static_cast<std::size_t>(w) * sizeof(UiSnapshotSurface::Pixel));
+                    continue;
+                }
+                const auto blur_clamped = [&](int x) {
                     const int lo = std::max(-radius, -x);
                     const int hi = std::min(radius, w_max - x);
+#if BBLITE_UI_SNAPSHOT_SSE2
+                    __m128 acc = _mm_setzero_ps();
+                    for (int tap = lo; tap <= hi; ++tap) {
+                        const __m128 wt = _mm_set1_ps(uniforms.weights[std::abs(tap)]);
+                        acc = _mm_add_ps(acc,
+                                         _mm_mul_ps(_mm_loadu_ps(in_row[x + tap].data()), wt));
+                    }
+                    _mm_storeu_ps(out_row[x].data(), acc);
+#else
+                    float r = 0.f, g = 0.f, b = 0.f, a = 0.f;
                     for (int tap = lo; tap <= hi; ++tap) {
                         const float wt = uniforms.weights[std::abs(tap)];
                         const auto& p = in_row[x + tap];
@@ -453,7 +483,38 @@ inline UiSnapshotSurface filter_ui_snapshot(const UiSnapshotSurface& source,
                         a += p[3] * wt;
                     }
                     out_row[x] = {r, g, b, a};
+#endif
+                };
+                for (int x = 0; x < inner_lo; ++x)
+                    blur_clamped(x);
+                for (int x = inner_lo; x < inner_hi; ++x) {
+#if BBLITE_UI_SNAPSHOT_SSE2
+                    __m128 acc = _mm_mul_ps(_mm_loadu_ps(in_row[x].data()),
+                                            _mm_set1_ps(uniforms.weights[0]));
+                    for (int tap = 1; tap <= radius; ++tap) {
+                        const __m128 sum = _mm_add_ps(_mm_loadu_ps(in_row[x - tap].data()),
+                                                      _mm_loadu_ps(in_row[x + tap].data()));
+                        acc = _mm_add_ps(acc, _mm_mul_ps(sum, _mm_set1_ps(uniforms.weights[tap])));
+                    }
+                    _mm_storeu_ps(out_row[x].data(), acc);
+#else
+                    const float w0 = uniforms.weights[0];
+                    const auto& c = in_row[x];
+                    float r = c[0] * w0, g = c[1] * w0, b = c[2] * w0, a = c[3] * w0;
+                    for (int tap = 1; tap <= radius; ++tap) {
+                        const float wt = uniforms.weights[tap];
+                        const auto& pl = in_row[x - tap];
+                        const auto& pr = in_row[x + tap];
+                        r += (pl[0] + pr[0]) * wt;
+                        g += (pl[1] + pr[1]) * wt;
+                        b += (pl[2] + pr[2]) * wt;
+                        a += (pl[3] + pr[3]) * wt;
+                    }
+                    out_row[x] = {r, g, b, a};
+#endif
                 }
+                for (int x = inner_hi; x < w; ++x)
+                    blur_clamped(x);
             }
         } else if (mode == 3 && same_size && output.height > 0) {
             // 1D vertical separable blur: row-major loop over x for contiguous cache access.
@@ -461,14 +522,29 @@ inline UiSnapshotSurface filter_ui_snapshot(const UiSnapshotSurface& source,
             const int w = static_cast<int>(output.width);
             const int h = static_cast<int>(output.height);
             const int h_max = h - 1;
+            std::vector<std::uint8_t> row_nonempty(static_cast<std::size_t>(h), 0);
+            for (int y = 0; y < h; ++y) {
+                const auto* row = input.pixels.data() + static_cast<std::size_t>(y) * w;
+                row_nonempty[static_cast<std::size_t>(y)] = is_nonzero_pixel_row(row, w) ? 1 : 0;
+            }
             for (int y = 0; y < h; ++y) {
                 auto* out_row = output.pixels.data() + static_cast<std::size_t>(y) * w;
                 const int lo = std::max(-radius, -y);
                 const int hi = std::min(radius, h_max - y);
                 for (int tap = lo; tap <= hi; ++tap) {
+                    if (!row_nonempty[static_cast<std::size_t>(y + tap)])
+                        continue;
                     const float wt = uniforms.weights[std::abs(tap)];
                     const auto* in_row =
                         input.pixels.data() + static_cast<std::size_t>(y + tap) * w;
+#if BBLITE_UI_SNAPSHOT_SSE2
+                    const __m128 wv = _mm_set1_ps(wt);
+                    for (int x = 0; x < w; ++x) {
+                        const __m128 o = _mm_loadu_ps(out_row[x].data());
+                        const __m128 p = _mm_loadu_ps(in_row[x].data());
+                        _mm_storeu_ps(out_row[x].data(), _mm_add_ps(o, _mm_mul_ps(p, wv)));
+                    }
+#else
                     for (int x = 0; x < w; ++x) {
                         const auto& p = in_row[x];
                         auto& o = out_row[x];
@@ -477,6 +553,7 @@ inline UiSnapshotSurface filter_ui_snapshot(const UiSnapshotSurface& source,
                         o[2] += p[2] * wt;
                         o[3] += p[3] * wt;
                     }
+#endif
                 }
             }
         } else if (mode == 5 && same_size && secondary.width == output.width &&
