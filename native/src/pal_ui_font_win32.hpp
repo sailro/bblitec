@@ -113,7 +113,23 @@ private:
         // bold advance applies to native text-field sizing, not glyph paint.
         ComPtr<IDWriteFontFace> text_metric_face;
         bool color = false;
+        std::array<UINT16, 128> ascii_glyphs{};
+        bool ascii_glyphs_cached = false;
     };
+    struct ShapeScratch {
+        std::vector<UINT32> points;
+        std::wstring wide;
+        std::wstring locale;
+        std::vector<DWRITE_SCRIPT_ANALYSIS> scripts;
+        std::vector<UINT8> levels;
+        std::vector<UINT16> clusters;
+        std::vector<UINT16> mapped;
+        std::vector<DWRITE_SHAPING_TEXT_PROPERTIES> text_properties;
+        std::vector<DWRITE_SHAPING_GLYPH_PROPERTIES> glyph_properties;
+        std::vector<FLOAT> advances;
+        std::vector<DWRITE_GLYPH_OFFSET> offsets;
+    };
+    mutable ShapeScratch shape_scratch;
     struct Glyph {
         Rml::Vector2f origin, dimensions;
         // Filters consume the original DirectWrite mask. Apply contrast only
@@ -194,14 +210,17 @@ private:
     }
     struct ScriptAnalysis final : IDWriteTextAnalysisSource, IDWriteTextAnalysisSink {
         const std::wstring& text;
-        std::wstring locale;
+        const wchar_t* locale;
         DWRITE_READING_DIRECTION direction;
-        std::vector<DWRITE_SCRIPT_ANALYSIS> scripts;
-        std::vector<UINT8> levels;
-        ScriptAnalysis(const std::wstring& text, std::wstring locale,
-                       DWRITE_READING_DIRECTION direction)
-            : text(text), locale(std::move(locale)), direction(direction), scripts(text.size()),
-              levels(text.size()) {}
+        std::vector<DWRITE_SCRIPT_ANALYSIS>& scripts;
+        std::vector<UINT8>& levels;
+        ScriptAnalysis(const std::wstring& text, const wchar_t* locale,
+                       DWRITE_READING_DIRECTION direction,
+                       std::vector<DWRITE_SCRIPT_ANALYSIS>& scripts, std::vector<UINT8>& levels)
+            : text(text), locale(locale), direction(direction), scripts(scripts), levels(levels) {
+            scripts.assign(text.size(), {});
+            levels.assign(text.size(), 0);
+        }
         HRESULT STDMETHODCALLTYPE QueryInterface(REFIID id, void** out) override {
             *out = nullptr;
             if (id == __uuidof(IUnknown) || id == __uuidof(IDWriteTextAnalysisSource))
@@ -231,7 +250,7 @@ private:
         HRESULT STDMETHODCALLTYPE GetLocaleName(UINT32 position, UINT32* length,
                                                 const WCHAR** value) noexcept override {
             *length = static_cast<UINT32>(text.size()) - position;
-            *value = locale.c_str();
+            *value = locale;
             return S_OK;
         }
         HRESULT STDMETHODCALLTYPE GetNumberSubstitution(
@@ -451,9 +470,45 @@ private:
         }
         return face.glyphs.emplace(key, std::move(value)).first->second;
     }
+    static bool is_ascii(Rml::StringView text) noexcept {
+        const char* const bytes = text.begin();
+        const std::size_t len = text.size();
+        for (std::size_t i = 0; i < len; ++i) {
+            if (static_cast<unsigned char>(bytes[i]) >= 0x80)
+                return false;
+        }
+        return true;
+    }
     bool indices(Face& face, Rml::StringView text, std::vector<UINT16>& output) const {
         const CpuTimer timer(cpu_profile, cpu_sample.mapping, cpu_sample.mapping_ms);
-        std::vector<UINT32> points;
+        const char* const bytes = text.begin();
+        const std::size_t len = text.size();
+        if (is_ascii(text)) {
+            output.resize(len);
+            if (len == 0)
+                return true;
+            SourceFace& source = *face.source;
+            if (!source.ascii_glyphs_cached) {
+                std::array<UINT32, 128> ascii_points{};
+                for (UINT32 cp = 0; cp < 128; ++cp)
+                    ascii_points[cp] = cp;
+                check(source.face->GetGlyphIndices(ascii_points.data(), 128,
+                                                   source.ascii_glyphs.data()),
+                      "glyph mapping");
+                source.ascii_glyphs_cached = true;
+            }
+            bool all_mapped = true;
+            for (std::size_t i = 0; i < len; ++i) {
+                const auto cp = static_cast<unsigned char>(bytes[i]);
+                const UINT16 glyph = source.ascii_glyphs[cp];
+                output[i] = glyph;
+                if (cp >= 32 && glyph == 0)
+                    all_mapped = false;
+            }
+            return all_mapped;
+        }
+        auto& points = shape_scratch.points;
+        points.clear();
         for (auto it = Rml::StringIteratorU8(text); it; ++it)
             points.push_back(static_cast<UINT32>(*it));
         output.resize(points.size());
@@ -536,21 +591,44 @@ private:
     float shape(Face& face, Rml::StringView text, const Rml::TextShapingContext& context,
                 std::vector<UINT16>& glyphs, std::vector<Rml::Vector2f>& positions) const {
         const CpuTimer timer(cpu_profile, cpu_sample.shapes, cpu_sample.shape_ms);
-        auto wide = utf8_to_wide(std::string_view(text.begin(), text.size()));
-        if (!wide)
-            throw std::runtime_error("DirectWrite text is not UTF-8.");
-        wide->erase(std::remove_if(wide->begin(), wide->end(), [](wchar_t c) { return c < 32; }),
-                    wide->end());
+        auto& wide = shape_scratch.wide;
+        wide.clear();
+        const char* const bytes = text.begin();
+        const std::size_t len = text.size();
+        if (is_ascii(text)) {
+            wide.reserve(len);
+            for (std::size_t i = 0; i < len; ++i) {
+                const auto ch = static_cast<unsigned char>(bytes[i]);
+                if (ch >= 32)
+                    wide.push_back(static_cast<wchar_t>(ch));
+            }
+        } else {
+            auto converted = utf8_to_wide(std::string_view(text.begin(), text.size()));
+            if (!converted)
+                throw std::runtime_error("DirectWrite text is not UTF-8.");
+            wide.reserve(converted->size());
+            for (const wchar_t c : *converted) {
+                if (c >= 32)
+                    wide.push_back(c);
+            }
+        }
         glyphs.clear();
         positions.clear();
-        if (wide->empty())
+        if (wide.empty())
             return 0;
-        auto locale = utf8_to_wide(context.language);
-        ScriptAnalysis analysis(*wide, locale && !locale->empty() ? *locale : L"en-us",
+        const wchar_t* locale_ptr = L"en-us";
+        if (!context.language.empty()) {
+            if (auto locale = utf8_to_wide(context.language); locale && !locale->empty()) {
+                shape_scratch.locale = std::move(*locale);
+                locale_ptr = shape_scratch.locale.c_str();
+            }
+        }
+        ScriptAnalysis analysis(wide, locale_ptr,
                                 context.text_direction == Rml::Style::Direction::Rtl
                                     ? DWRITE_READING_DIRECTION_RIGHT_TO_LEFT
-                                    : DWRITE_READING_DIRECTION_LEFT_TO_RIGHT);
-        const auto count = static_cast<UINT32>(wide->size());
+                                    : DWRITE_READING_DIRECTION_LEFT_TO_RIGHT,
+                                shape_scratch.scripts, shape_scratch.levels);
+        const auto count = static_cast<UINT32>(wide.size());
         check(analyzer->AnalyzeScript(&analysis, 0, count, &analysis), "script analysis");
         check(analyzer->AnalyzeBidi(&analysis, 0, count, &analysis), "direction analysis");
         float width = 0;
@@ -561,35 +639,39 @@ private:
                 ++end;
             const UINT32 length = end - start, capacity = length * 3 / 2 + 16;
             const bool rtl = (analysis.levels[start] & 1) != 0;
-            std::vector<UINT16> clusters(length), mapped(capacity);
-            std::vector<DWRITE_SHAPING_TEXT_PROPERTIES> text_properties(length);
-            std::vector<DWRITE_SHAPING_GLYPH_PROPERTIES> glyph_properties(capacity);
+            shape_scratch.clusters.resize(length);
+            shape_scratch.mapped.resize(capacity);
+            shape_scratch.text_properties.resize(length);
+            shape_scratch.glyph_properties.resize(capacity);
             DWRITE_FONT_FEATURE kern{DWRITE_FONT_FEATURE_TAG_KERNING,
                                      context.font_kerning == Rml::Style::FontKerning::None ? 0u
                                                                                            : 1u};
             const DWRITE_TYPOGRAPHIC_FEATURES features{&kern, 1};
             const DWRITE_TYPOGRAPHIC_FEATURES* feature_pointer = &features;
             UINT32 actual = 0;
-            check(analyzer->GetGlyphs(wide->data() + start, length, face.source->face.Get(), FALSE,
-                                      rtl, &analysis.scripts[start], analysis.locale.c_str(),
-                                      nullptr, &feature_pointer, &length, 1, capacity,
-                                      clusters.data(), text_properties.data(), mapped.data(),
-                                      glyph_properties.data(), &actual),
+            check(analyzer->GetGlyphs(
+                      wide.data() + start, length, face.source->face.Get(), FALSE, rtl,
+                      &analysis.scripts[start], analysis.locale, nullptr, &feature_pointer, &length,
+                      1, capacity, shape_scratch.clusters.data(),
+                      shape_scratch.text_properties.data(), shape_scratch.mapped.data(),
+                      shape_scratch.glyph_properties.data(), &actual),
                   "OpenType glyph mapping");
-            std::vector<FLOAT> advances(actual);
-            std::vector<DWRITE_GLYPH_OFFSET> offsets(actual);
+            shape_scratch.advances.resize(actual);
+            shape_scratch.offsets.resize(actual);
             check(analyzer->GetGlyphPlacements(
-                      wide->data() + start, clusters.data(), text_properties.data(), length,
-                      mapped.data(), glyph_properties.data(), actual, face.source->face.Get(),
+                      wide.data() + start, shape_scratch.clusters.data(),
+                      shape_scratch.text_properties.data(), length, shape_scratch.mapped.data(),
+                      shape_scratch.glyph_properties.data(), actual, face.source->face.Get(),
                       static_cast<float>(face.metrics.size), FALSE, rtl, &analysis.scripts[start],
-                      analysis.locale.c_str(), &feature_pointer, &length, 1, advances.data(),
-                      offsets.data()),
+                      analysis.locale, &feature_pointer, &length, 1, shape_scratch.advances.data(),
+                      shape_scratch.offsets.data()),
                   "OpenType glyph placement");
             for (UINT32 ordered = 0; ordered < actual; ++ordered) {
                 const UINT32 i = rtl ? actual - ordered - 1 : ordered;
-                glyphs.push_back(mapped[i]);
-                positions.push_back({width + offsets[i].advanceOffset, -offsets[i].ascenderOffset});
-                width += advances[i] + context.letter_spacing;
+                glyphs.push_back(shape_scratch.mapped[i]);
+                positions.push_back({width + shape_scratch.offsets[i].advanceOffset,
+                                     -shape_scratch.offsets[i].ascenderOffset});
+                width += shape_scratch.advances[i] + context.letter_spacing;
             }
             start = end;
         }
@@ -605,7 +687,8 @@ private:
                                context.font_kerning,
                                std::bit_cast<std::uint32_t>(context.letter_spacing)};
         if (auto found = face.shapes.find(key); found != face.shapes.end()) {
-            face.shape_lru.splice(face.shape_lru.begin(), face.shape_lru, found->second.lru);
+            if (found->second.lru != face.shape_lru.begin())
+                face.shape_lru.splice(face.shape_lru.begin(), face.shape_lru, found->second.lru);
             if (cpu_profile)
                 ++cpu_sample.cache_hits;
             return &found->second.run;

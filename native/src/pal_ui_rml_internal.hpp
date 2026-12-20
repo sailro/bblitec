@@ -2783,6 +2783,48 @@ struct UiRmlRuntime {
         resolve_rml_elements(self_handles, out_self);
         if (out_roots.empty() || (out_roots.size() == 1 && out_self.empty()))
             return;
+        if (out_roots.size() <= 8) {
+            std::array<Rml::Element*, 8> snapshot{};
+            const std::size_t count = out_roots.size();
+            for (std::size_t i = 0; i < count; ++i)
+                snapshot[i] = out_roots[i];
+            const auto contains_root = [&](Rml::Element* candidate) noexcept {
+                for (std::size_t i = 0; i < count; ++i) {
+                    if (snapshot[i] == candidate)
+                        return true;
+                }
+                return false;
+            };
+            const auto has_marked_ancestor = [&](Rml::Element* el) noexcept {
+                for (Rml::Element* p = el->GetParentNode(); p; p = p->GetParentNode()) {
+                    if (contains_root(p))
+                        return true;
+                }
+                return false;
+            };
+            if (count > 1) {
+                std::size_t write = 0;
+                for (std::size_t i = 0; i < count; ++i) {
+                    Rml::Element* el = snapshot[i];
+                    bool duplicate = false;
+                    for (std::size_t j = 0; j < write; ++j) {
+                        if (out_roots[j] == el) {
+                            duplicate = true;
+                            break;
+                        }
+                    }
+                    if (!duplicate && !has_marked_ancestor(el))
+                        out_roots[write++] = el;
+                }
+                out_roots.resize(write);
+            }
+            if (!out_self.empty()) {
+                std::erase_if(out_self, [&](Rml::Element* el) {
+                    return contains_root(el) || has_marked_ancestor(el);
+                });
+            }
+            return;
+        }
         std::unordered_set<Rml::Element*> root_set(out_roots.begin(), out_roots.end());
         const auto has_marked_ancestor = [&](Rml::Element* el) noexcept {
             for (Rml::Element* p = el->GetParentNode(); p; p = p->GetParentNode()) {

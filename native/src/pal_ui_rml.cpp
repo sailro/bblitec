@@ -792,17 +792,18 @@ void update_ui_rml_runtime(UiRmlRuntime& runtime, std::uint32_t width, std::uint
         return sheet_has_container_queries && runtime.document &&
                runtime.document->HasInlineSizeContainers();
     };
+    const bool allow_continuous = !targeted_metric;
     const bool defer_targeted_layout = targeted_metric && !text_selection_pending &&
                                        !focus_pending &&
                                        !(had_inline_size_containers && sheet_has_container_queries);
     if (defer_targeted_layout) {
-        runtime.context->UpdateStyles(false);
+        runtime.context->UpdateStyles(false, false);
         if (runtime.restore_stopped_animation_declarations())
-            runtime.context->UpdateStyles(false);
+            runtime.context->UpdateStyles(false, false);
     } else {
-        runtime.context->Update(!targeted_metric);
+        runtime.context->Update(!targeted_metric, allow_continuous);
         if (runtime.restore_stopped_animation_declarations())
-            runtime.context->Update(false);
+            runtime.context->Update(false, allow_continuous);
     }
     runtime.clear_morphed_transition_suppressions();
     bool root_font_changed = runtime.sync_root_font_math();
@@ -814,12 +815,12 @@ void update_ui_rml_runtime(UiRmlRuntime& runtime, std::uint32_t width, std::uint
     bool single_pass_layout =
         defer_targeted_layout && !had_inline_size_containers && !document_has_active_containers();
     if (defer_targeted_layout && !single_pass_layout)
-        runtime.context->Update(false);
+        runtime.context->Update(false, allow_continuous);
     const auto update_pre_layout = [&]() {
         if (single_pass_layout)
-            runtime.context->UpdateStyles(false);
+            runtime.context->UpdateStyles(false, false);
         else
-            runtime.context->Update(false);
+            runtime.context->Update(false, allow_continuous);
     };
     if (runtime.sync_text_form_metrics())
         update_pre_layout();
@@ -848,7 +849,7 @@ void update_ui_rml_runtime(UiRmlRuntime& runtime, std::uint32_t width, std::uint
     runtime.last_hover_changed = hover_changed;
     if (single_pass_layout && document_has_active_containers()) {
         single_pass_layout = false;
-        runtime.context->Update(false);
+        runtime.context->Update(false, allow_continuous);
     }
     bool containers_changed = runtime.sync_container_queries();
     bool hover_private_changed = false;
@@ -861,7 +862,7 @@ void update_ui_rml_runtime(UiRmlRuntime& runtime, std::uint32_t width, std::uint
         runtime.private_style_rules_dirty = true;
         runtime.sync_tree();
         single_pass_layout = false;
-        runtime.context->Update(false);
+        runtime.context->Update(false, allow_continuous);
         root_font_changed = runtime.sync_root_font_math() || root_font_changed;
     } else if (hover_changed) {
         hover_private_changed = runtime.sync_hover_private_styles(hover_changed_indices);
@@ -1062,7 +1063,7 @@ void update_ui_rml_runtime(UiRmlRuntime& runtime, std::uint32_t width, std::uint
     if (post_decorations_changed || background_changed) {
         if (cpu.enabled)
             ++cpu.sample.full_update_n;
-        runtime.context->Update(false);
+        runtime.context->Update(false, allow_continuous);
     } else if (single_pass_layout) {
         if (cpu.enabled)
             ++cpu.sample.layout_only_n;
@@ -1075,7 +1076,7 @@ void update_ui_rml_runtime(UiRmlRuntime& runtime, std::uint32_t width, std::uint
                                         dirty_self_handles ? &dirty_rml_self : nullptr, false)) {
             if (cpu.enabled)
                 ++cpu.sample.post_ctrl_update_n;
-            runtime.context->Update(false);
+            runtime.context->Update(false, allow_continuous);
         }
     }
     cpu.split(cpu.sample.decor_post_ctrl, decor_mark);

@@ -512,8 +512,11 @@ public:
         };
         const auto walk = [&](const auto& self, Rml::Element& element) -> void {
             check_one(element);
-            for (int i = 0; i < element.GetNumChildren(true); ++i)
-                self(self, *element.GetChild(i));
+            for (int i = 0; i < element.GetNumChildren(true); ++i) {
+                auto* child = element.GetChild(i);
+                if (!rmlui_dynamic_cast<Rml::ElementText*>(child))
+                    self(self, *child);
+            }
         };
         if (roots || self_elements) {
             if (roots) {
@@ -577,8 +580,11 @@ private:
         // A delayed keyframe can introduce a transform without a base declaration.
         if (dynamic || element.HasActiveAnimations())
             track_dynamic_element(element);
-        for (int index = 0; index < element.GetNumChildren(true); ++index)
-            visit_subtree(*element.GetChild(index), clipped, changed, defer_decorators);
+        for (int index = 0; index < element.GetNumChildren(true); ++index) {
+            auto* child = element.GetChild(index);
+            if (!rmlui_dynamic_cast<Rml::ElementText*>(child))
+                visit_subtree(*child, clipped, changed, defer_decorators);
+        }
     }
 
     void sync_dynamic(bool& changed, bool defer_decorators) {

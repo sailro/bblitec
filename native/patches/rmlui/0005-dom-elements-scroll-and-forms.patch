@@ -15,11 +15,11 @@ index bf73811..7b5f816 100644
  	/// Updates all elements in the context's documents.
  	/// This must be called before Context::Render, but after any elements have been changed, added, or removed.
 -	bool Update();
-+	/// @param[in] update_hover When false, skips mouse hit-testing (e.g. during synchronous layout-metric reads).
-+	bool Update(bool update_hover = true);
++	/// @param[in] update_hover When false, skips mouse hit-testing; @param[in] allow_continuous When false, skips continuous ticks.
++	bool Update(bool update_hover = true, bool allow_continuous = true);
 +	/// Updates element definitions, animations, and computed styles without running document layout.
 +	/// Used when callers need computed values (such as display) before a single layout pass.
-+	bool UpdateStyles(bool update_hover = true);
++	bool UpdateStyles(bool update_hover = true, bool allow_continuous = true);
 +	/// Runs document layout and positioning without repeating the element update walk.
 +	bool UpdateLayoutOnly();
  	/// Renders all visible elements in the context's documents.
@@ -64,7 +64,7 @@ index bf73811..7b5f816 100644
  
  	// Internal callback for when an element is detached or removed from the hierarchy.
  	void OnElementDetach(Element* element);
-+	void PrepareUpdate(bool update_hover, bool& out_tick_continuous);
++	void PrepareUpdate(bool update_hover, bool allow_continuous, bool& out_tick_continuous);
  	// Internal callback for when a new element gains focus.
  	bool OnFocusChange(Element* element, bool focus_visible);
  
@@ -489,14 +489,14 @@ index 31e798a..041082e 100644
  }
  
 -bool Context::Update()
-+void Context::PrepareUpdate(bool update_hover, bool& out_tick_continuous)
++void Context::PrepareUpdate(bool update_hover, bool allow_continuous, bool& out_tick_continuous)
  {
 -	RMLUI_ZoneScoped;
  	DebugVerifyLocaleSetting();
  
 -	next_update_timeout = std::numeric_limits<double>::infinity();
 +	const double now = Clock::GetElapsedTime();
-+	out_tick_continuous = update_hover || (now != last_continuous_update_time);
++	out_tick_continuous = allow_continuous && (update_hover || (now != last_continuous_update_time));
 +	if (out_tick_continuous)
 +	{
 +		last_continuous_update_time = now;
@@ -526,11 +526,11 @@ index 31e798a..041082e 100644
 +}
  
 -	root->Update(density_independent_pixel_ratio, Vector2f(dimensions));
-+bool Context::UpdateStyles(bool update_hover)
++bool Context::UpdateStyles(bool update_hover, bool allow_continuous)
 +{
 +	RMLUI_ZoneScoped;
 +	bool tick_continuous = true;
-+	PrepareUpdate(update_hover, tick_continuous);
++	PrepareUpdate(update_hover, allow_continuous, tick_continuous);
 +	root->Update(density_independent_pixel_ratio, Vector2f(dimensions), tick_continuous);
 +	ReleaseUnloadedDocuments();
 +	return true;
@@ -550,11 +550,11 @@ index 31e798a..041082e 100644
 +	return true;
 +}
 +
-+bool Context::Update(bool update_hover)
++bool Context::Update(bool update_hover, bool allow_continuous)
 +{
 +	RMLUI_ZoneScoped;
 +	bool tick_continuous = true;
-+	PrepareUpdate(update_hover, tick_continuous);
++	PrepareUpdate(update_hover, allow_continuous, tick_continuous);
 +
 +    // Query results depend on the settled content box, not on temporary boxes
 +    // used during intrinsic sizing. Iterate only while a threshold result or

@@ -10,6 +10,14 @@
 
 namespace bbl {
 
+static bool ascii_icontains(std::string_view haystack, std::string_view lower_needle) {
+    return std::search(haystack.begin(), haystack.end(), lower_needle.begin(), lower_needle.end(),
+                       [](char a, char b) {
+                           const char lower = (a >= 'A' && a <= 'Z') ? static_cast<char>(a + 32) : a;
+                           return lower == b;
+                       }) != haystack.end();
+}
+
 #if BBLITE_UI_SVG_IMAGES
 static std::vector<std::uint8_t> svg_image_bytes(const std::string& href,
                                                  const pal::UiSvgImageHref& parsed) {
@@ -1184,10 +1192,23 @@ bool UiRmlRuntime::update_element(UiElementHandle handle, bool force_style_reche
                 projected.resolved_style.find("bbl-text-gradient:") != std::string::npos)) {
         invalidate_gradient_text_self(handle);
     }
-    if (inner_rml_changed && record.inner_rml.find("bbl-text-gradient") != std::string::npos)
-        inline_has_text_gradient = true;
-    if (inner_rml_changed && record.inner_rml.find("--bbl-absolute-inline") != std::string::npos)
-        inline_has_absolute_inline = true;
+    if (inner_rml_changed) {
+        tree_structure_or_selector_changed = true;
+        dirty_has_self_handles.push_back(handle);
+        dirty_has_trigger_handles.push_back(handle);
+        if (record.inner_rml.find("bbl-text-gradient") != std::string::npos)
+            inline_has_text_gradient = true;
+        if (record.inner_rml.find("data-bbl-viewport-") != std::string::npos)
+            percentage_viewport_svg_dirty = true;
+        if (record.inner_rml.find("--bbl-absolute-inline") != std::string::npos)
+            inline_has_absolute_inline = true;
+        const auto touches_form_control = [](std::string_view markup) {
+            return ascii_icontains(markup, "<input") || ascii_icontains(markup, "<select") ||
+                   ascii_icontains(markup, "<option") || ascii_icontains(markup, "<fieldset");
+        };
+        if (touches_form_control(record.inner_rml) || touches_form_control(projected.inner_rml))
+            last_sync_had_form_state_dirty = true;
+    }
     const std::string prev_resolved_style =
         !dec_desc_hit && !inline_style_inherited_decoration ? projected.resolved_style
                                                             : std::string{};
@@ -2120,10 +2141,26 @@ void UiRmlRuntime::sync_tree() {
                 }
                 return true;
             }
-            if (record.tag == "style" || projected.inner_rml != record.inner_rml ||
+            if (record.tag == "style" ||
                 projected.markup_content_overridden != record.markup_content_overridden) {
                 can_incremental = false;
                 return false;
+            }
+            if (projected.inner_rml != record.inner_rml) {
+                const bool simple_inner_rml =
+                    projected.element != nullptr && !record.retired && !record.svg_namespace &&
+                    record.tag != "select" && record.markup_children.empty() &&
+                    projected.child_order == record.children &&
+                    !ascii_icontains(record.inner_rml, "<svg") &&
+                    !ascii_icontains(projected.inner_rml, "<svg") &&
+                    !ascii_icontains(record.inner_rml, "<style") &&
+                    !ascii_icontains(projected.inner_rml, "<style") &&
+                    !ascii_icontains(record.inner_rml, "<canvas") &&
+                    !ascii_icontains(projected.inner_rml, "<canvas");
+                if (!simple_inner_rml) {
+                    can_incremental = false;
+                    return false;
+                }
             }
             if (record.retired) {
                 has_structural = true;
@@ -3313,8 +3350,6 @@ void UiRmlRuntime::sync_client_rects(bool all_elements,
                 update_one(index, true);
             };
             add_target(metric_target.value);
-            for (const auto index : connected_canvas_indices)
-                add_target(index);
         } else if (lazy_client_rects && !force_full) {
             last_metrics_full = false;
             ensure_connected_indices_clean();
@@ -3472,6 +3507,15 @@ bool UiRmlRuntime::sync_svg_computed_styles() {
     // A shape edit or focus rule can change the paint without changing the root list.
     for (const ProjectedSvgEntry& entry : svg_elements) {
         Rml::Element* element = entry.element;
+        bool hidden = !element;
+        for (Rml::Element* cur = element; cur; cur = cur->GetParentNode()) {
+            if (cur->GetComputedValues().display() == Rml::Style::Display::None) {
+                hidden = true;
+                break;
+            }
+        }
+        if (hidden)
+            continue;
         // Initial projection precedes attachment. After layout, inherited
         // typography can change glyph cells, and color can change mixed paints
         // and drop shadows even when the plugin's XML stays the same.
