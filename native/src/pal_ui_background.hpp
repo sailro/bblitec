@@ -537,6 +537,9 @@ public:
 
 private:
     static bool is_shrink_to_fit(Rml::Element& element) {
+        const auto pos = element.GetComputedValues().position();
+        if (pos != Rml::Style::Position::Absolute && pos != Rml::Style::Position::Fixed)
+            return false;
         static const Rml::String abs_inline_name = "--bbl-absolute-inline";
         static const Rml::String authored_display_name = "--bbl-authored-display";
         return element.GetLocalProperty(abs_inline_name) != nullptr &&

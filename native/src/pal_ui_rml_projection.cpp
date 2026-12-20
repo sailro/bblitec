@@ -179,8 +179,10 @@ bool UiRmlRuntime::sync_text_wrappers(const std::vector<UiElementHandle>* dirty_
             }
         }
     } else {
-        for (std::uint32_t index = 0;
-             index < projected_elements.size() && index < engine.ui_elements.size(); ++index) {
+        for (const std::uint32_t index : connected_indices) {
+            if (connected_indices_dirty &&
+                (index >= reachable_scratch.size() || !reachable_scratch[index]))
+                continue;
             check_one(index);
         }
     }
@@ -1680,15 +1682,25 @@ bool UiRmlRuntime::sync_inline_updates() {
         }
         return false;
     };
-    if (projected_elements.size() != engine.ui_elements.size() ||
+    if (projected_elements.size() > engine.ui_elements.size() ||
         projected_root_children != engine.ui_root_children) {
         return fail("size-or-roots");
+    }
+    const std::size_t old_projected_size = projected_elements.size();
+    for (std::size_t idx = old_projected_size; idx < engine.ui_elements.size(); ++idx) {
+        const auto& record = engine.ui_elements[idx];
+        if (record.attached_to_root ||
+            (record.parent.value != invalid_handle && record.parent.value < old_projected_size) ||
+            record.tag == "style" || ui_svg_shape(record))
+            return fail("new-attached-or-special", &record);
     }
     const bool sparse =
         engine.ui_only_records_changed_since(projected_revision, projected_record_revision);
     const bool dom_input_unchanged = dom_input_revision() == projected_dom_input_revision;
     std::vector<std::uint32_t> dirty_indices;
     const auto check_index = [&](std::uint32_t index) -> bool {
+        if (index >= old_projected_size)
+            return true;
         const auto& record = engine.ui_elements[index];
         const auto& projected = projected_elements[index];
         if (sparse && record.record_revision <= projected_record_revision) {
@@ -1780,12 +1792,14 @@ bool UiRmlRuntime::sync_inline_updates() {
             return false;
         }
     } else {
-        for (std::uint32_t index = 0; index < engine.ui_elements.size(); ++index) {
+        for (std::uint32_t index = 0; index < old_projected_size; ++index) {
             if (!check_index(index))
                 return false;
         }
     }
 
+    if (old_projected_size < engine.ui_elements.size())
+        ensure_projection_size();
     inline_touched_layout = false;
     inline_touched_transform = false;
     inline_touched_outline = false;

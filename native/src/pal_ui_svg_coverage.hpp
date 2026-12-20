@@ -197,31 +197,90 @@ inline lunasvg::Bitmap render(lunasvg::Document& document, int width, int height
 }
 
 // Blur the previous filter result’s alpha, treating samples outside the layer as transparent.
-inline void shadow_alpha(std::vector<float>& alpha, int width, int height, float sigma,
-                         bool horizontal) {
-    if (sigma < .1f)
+inline void shadow_alpha(std::vector<float>& alpha, std::vector<float>& output, int width,
+                         int height, float sigma, bool horizontal) {
+    if (sigma < .1f || width <= 0 || height <= 0)
         return;
     const auto kernel = make_ui_blur_kernel(sigma);
     if (kernel.taps[0] == 255)
         return;
-    std::vector<float> output(alpha.size());
-    const int stride = horizontal ? 1 : width;
+    output.resize(alpha.size());
     const int length = horizontal ? width : height;
-    for (int y = 0; y < height; ++y) {
-        for (int x = 0; x < width; ++x) {
-            const int pos = horizontal ? x : y;
-            const auto i = std::size_t(y) * width + x;
-            float sum = alpha[i] * kernel.taps[0];
-            for (int k = 1; k <= kernel.radius; ++k) {
-                if (float(k) * kernel.reduction >= float(length))
-                    break;
-                const int offset = k * int(kernel.reduction);
-                if (pos >= offset)
-                    sum += alpha[i - std::size_t(stride) * offset] * kernel.taps[k];
-                if (pos + offset < length)
-                    sum += alpha[i + std::size_t(stride) * offset] * kernel.taps[k];
+    const int step = int(kernel.reduction);
+    constexpr std::size_t max_taps = std::tuple_size_v<decltype(kernel.taps)>;
+    const int max_tap = std::min(kernel.radius, static_cast<int>(max_taps) - 1);
+    const int max_k = step > 0 ? std::min(max_tap, (length - 1) / step) : max_tap;
+    const float w0 = float(kernel.taps[0]) * (1.f / 255.f);
+    std::array<float, max_taps> weights{};
+    std::array<int, max_taps> offsets{};
+    for (int k = 1; k <= max_k; ++k) {
+        weights[k] = float(kernel.taps[k]) * (1.f / 255.f);
+        offsets[k] = k * step;
+    }
+    const int max_offset = max_k > 0 ? offsets[max_k] : 0;
+    const float* src = alpha.data();
+    float* dst = output.data();
+    if (horizontal) {
+        const int safe_end = std::max(max_offset, width - max_offset);
+        for (int y = 0; y < height; ++y) {
+            const float* row = src + std::size_t(y) * width;
+            float* out_row = dst + std::size_t(y) * width;
+            const int left_end = std::min(max_offset, width);
+            for (int x = 0; x < left_end; ++x) {
+                float sum = row[x] * w0;
+                for (int k = 1; k <= max_k; ++k) {
+                    const int off = offsets[k];
+                    float pair = 0.f;
+                    if (x >= off)
+                        pair += row[x - off];
+                    if (x + off < width)
+                        pair += row[x + off];
+                    sum += pair * weights[k];
+                }
+                out_row[x] = sum;
             }
-            output[i] = sum / 255.f;
+            for (int x = left_end; x < safe_end; ++x) {
+                float sum = row[x] * w0;
+                for (int k = 1; k <= max_k; ++k) {
+                    const int off = offsets[k];
+                    sum += (row[x - off] + row[x + off]) * weights[k];
+                }
+                out_row[x] = sum;
+            }
+            for (int x = std::max(left_end, safe_end); x < width; ++x) {
+                float sum = row[x] * w0;
+                for (int k = 1; k <= max_k; ++k) {
+                    const int off = offsets[k];
+                    float pair = 0.f;
+                    if (x >= off)
+                        pair += row[x - off];
+                    if (x + off < width)
+                        pair += row[x + off];
+                    sum += pair * weights[k];
+                }
+                out_row[x] = sum;
+            }
+        }
+    } else {
+        for (int y = 0; y < height; ++y) {
+            const float* row = src + std::size_t(y) * width;
+            float* out_row = dst + std::size_t(y) * width;
+            for (int x = 0; x < width; ++x)
+                out_row[x] = row[x] * w0;
+            for (int k = 1; k <= max_k; ++k) {
+                const int off = offsets[k];
+                const float wk = weights[k];
+                if (y >= off) {
+                    const float* up = src + std::size_t(y - off) * width;
+                    for (int x = 0; x < width; ++x)
+                        out_row[x] += up[x] * wk;
+                }
+                if (y + off < height) {
+                    const float* dn = src + std::size_t(y + off) * width;
+                    for (int x = 0; x < width; ++x)
+                        out_row[x] += dn[x] * wk;
+                }
+            }
         }
     }
     alpha.swap(output);
@@ -238,13 +297,14 @@ inline void apply_shadow(lunasvg::Bitmap& shape, const RasterShadow& effect) {
     if (std::abs(dx) >= w || std::abs(dy) >= h)
         return;
     std::vector<float> alpha(std::size_t(w) * h);
+    std::vector<float> scratch;
     for (int y = 0; y < h; ++y) {
         const auto* row = shape.data() + std::size_t(y) * shape.stride();
         for (int x = 0; x < w; ++x)
-            alpha[std::size_t(y) * w + x] = row[x * 4 + 3] / 255.f;
+            alpha[std::size_t(y) * w + x] = row[x * 4 + 3] * (1.f / 255.f);
     }
-    shadow_alpha(alpha, w, h, effect.sigma_x, true);
-    shadow_alpha(alpha, w, h, effect.sigma_y, false);
+    shadow_alpha(alpha, scratch, w, h, effect.sigma_x, true);
+    shadow_alpha(alpha, scratch, w, h, effect.sigma_y, false);
     const auto sample = [&](int x, int y) {
         return x >= 0 && x < w && y >= 0 && y < h ? alpha[std::size_t(y) * w + x] : 0.f;
     };

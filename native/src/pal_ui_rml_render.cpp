@@ -1133,7 +1133,10 @@ UiSvgRootElement::Rasterizer UiSvgRootElement::GetRasterizer(Rml::Vector2f viewp
     std::weak_ptr<UiSvgRasterCache> cache_ref;
     std::shared_ptr<const std::string> cache_source;
     constexpr std::size_t max_svg_cache_source_bytes = 64u * 1024u;
-    if (!filters && !HasAttribute("src") && raster_source && !raster_source->empty() &&
+    const bool filters_cacheable =
+        !filters || std::none_of(filters->begin(), filters->end(),
+                                 [](const UiSvgFilterLayer& layer) { return static_cast<bool>(layer.image); });
+    if (filters_cacheable && !HasAttribute("src") && raster_source && !raster_source->empty() &&
         raster_source->size() <= max_svg_cache_source_bytes && active_ui_runtime &&
         active_ui_runtime->context == GetContext()) {
         cache_ref = active_ui_runtime->render_interface.svg_raster_cache;
@@ -1153,14 +1156,40 @@ UiSvgRootElement::Rasterizer UiSvgRootElement::GetRasterizer(Rml::Vector2f viewp
         std::sort(attrs.begin(), attrs.end(),
                   [](const auto& a, const auto& b) { return a.first < b.first; });
         std::string full_source;
-        full_source.reserve(raster_source->size() + attrs.size() * 24u + 1u);
+        full_source.reserve(raster_source->size() + attrs.size() * 24u + 32u);
         for (const auto& [name, value] : attrs) {
             full_source.append(name);
             full_source.push_back('=');
             full_source.append(value);
             full_source.push_back('\0');
         }
-        full_source.push_back('\1');
+        full_source.push_back(filters ? '\2' : '\1');
+        if (filters) {
+            const auto append_u32 = [&](std::uint32_t v) {
+                const char bytes[4] = {
+                    static_cast<char>(v & 0xffu),
+                    static_cast<char>((v >> 8u) & 0xffu),
+                    static_cast<char>((v >> 16u) & 0xffu),
+                    static_cast<char>((v >> 24u) & 0xffu),
+                };
+                full_source.append(bytes, 4);
+            };
+            const auto append_f32 = [&](float v) {
+                append_u32(std::bit_cast<std::uint32_t>(v == 0.0f ? 0.0f : v));
+            };
+            append_u32(static_cast<std::uint32_t>(filters->size()));
+            for (const UiSvgFilterLayer& layer : *filters) {
+                append_f32(layer.opacity);
+                append_u32(static_cast<std::uint32_t>(layer.shadows.size()));
+                for (const UiSvgDropShadow& shadow : layer.shadows) {
+                    append_f32(shadow.dx);
+                    append_f32(shadow.dy);
+                    append_f32(shadow.sigma);
+                    full_source.append(reinterpret_cast<const char*>(shadow.bgra.data()), 4);
+                }
+            }
+            full_source.push_back('\1');
+        }
         full_source.append(*raster_source);
         cache_source = std::make_shared<const std::string>(std::move(full_source));
     }
@@ -1184,7 +1213,7 @@ UiSvgRootElement::Rasterizer UiSvgRootElement::GetRasterizer(Rml::Vector2f viewp
                 }
             }
         };
-        constexpr std::size_t max_svg_raster_entry_bytes = 1024u * 1024u;
+        constexpr std::size_t max_svg_raster_entry_bytes = 4u * 1024u * 1024u;
         const bool size_cacheable =
             width > 0 && height > 0 &&
             static_cast<std::uint64_t>(width) * static_cast<std::uint64_t>(height) * 4ull <=

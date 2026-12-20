@@ -1417,9 +1417,9 @@ public:
     enum class SvgLayer { None, Sampled, Enlarged };
     SvgLayer svg_layer = SvgLayer::None;
     UiSvgRasterPhase svg_raster_phase(Rml::Element& element) const;
-    /** Realm-scoped byte-bounded LRU cache of unfiltered inline SVG rasters (shared by weak_ptr). */
+    /** Realm-scoped byte-bounded LRU cache of inline SVG rasters (shared by weak_ptr). */
     std::shared_ptr<UiSvgRasterCache> svg_raster_cache =
-        std::make_shared<UiSvgRasterCache>(8u * 1024u * 1024u);
+        std::make_shared<UiSvgRasterCache>(32u * 1024u * 1024u);
 
     /**
      * An SVG image LunaSVG rasterizes at `raster_density`. RmlUi scales a texture's dimensions
@@ -2599,7 +2599,6 @@ struct UiRmlRuntime {
         dirty_decoration_subtree_handles.clear();
         dirty_decoration_sibling_handles.clear();
         dirty_decoration_self_handles.clear();
-        last_sync_had_form_state_dirty = false;
     }
 
     bool defer_non_target_svg() const noexcept {
@@ -2694,6 +2693,7 @@ struct UiRmlRuntime {
     bool svg_elements_list_dirty = false;
     bool percentage_viewport_svg_dirty = false;
     bool last_sync_had_form_state_dirty = false;
+    bool input_pseudo_states_dirty = false;
     bool private_style_rules_dirty = true;
     bool any_private_rule_uses_has = false;
     bool any_hover_has_non_ancestor = false;

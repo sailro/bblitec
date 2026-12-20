@@ -785,6 +785,7 @@ bool handle_ui_rml_event(UiRmlRuntime& runtime, SDL_Event& event) {
             cancelled.push_back(touch);
         }
         runtime.context->ProcessTouchCancel(cancelled);
+        runtime.input_pseudo_states_dirty = true;
         runtime.native_touches.clear();
     }
     if (event.type == SDL_EVENT_FINGER_DOWN || event.type == SDL_EVENT_FINGER_MOTION ||
@@ -794,6 +795,7 @@ bool handle_ui_rml_event(UiRmlRuntime& runtime, SDL_Event& event) {
                                        Rml::Vector2f{runtime.context->GetDimensions()}};
         if (event.type == SDL_EVENT_FINGER_CANCELED) {
             runtime.native_touches.erase(id);
+            runtime.input_pseudo_states_dirty = true;
             return runtime.context->ProcessTouchCancel(Rml::TouchList{touch});
         }
         if (event.type == SDL_EVENT_FINGER_UP)
@@ -921,6 +923,7 @@ bool handle_ui_rml_event(UiRmlRuntime& runtime, SDL_Event& event) {
                            : runtime.context->ProcessKeyUp(RmlSDL::ConvertKey(event.key.key),
                                                            replay_modifiers)
                      : RmlSDL::InputEventHandler(runtime.context, runtime.window, event);
+    runtime.input_pseudo_states_dirty = true;
     if (runtime.default_prevented && event.type == SDL_EVENT_MOUSE_BUTTON_DOWN) {
         // The restored focus is no press's.
         runtime.pressing = false;
