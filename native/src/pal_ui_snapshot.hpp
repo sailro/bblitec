@@ -391,6 +391,9 @@ inline UiSnapshotSurface resolve_ui_snapshot(const UiSnapshotSurface& source,
     UiSnapshotSurface snapshot(0, 0, composite.width, composite.height, 1, scratch, !fully_inside);
     const std::uint32_t src_samples = source.samples;
     const float inv_samples = 1.f / static_cast<float>(src_samples);
+#if BBLITE_UI_SNAPSHOT_SSE2
+    const __m128 inv_v = _mm_set1_ps(inv_samples);
+#endif
     for (std::uint32_t y = 0; y < snapshot.height; ++y) {
         const int sy = composite.top + static_cast<int>(y) - src_top;
         if (sy < 0 || sy >= src_h)
@@ -398,11 +401,32 @@ inline UiSnapshotSurface resolve_ui_snapshot(const UiSnapshotSurface& source,
         auto* dst_row = snapshot.pixels.data() + static_cast<std::size_t>(y) * snapshot.width;
         const auto* src_row =
             source.pixels.data() + static_cast<std::size_t>(sy) * source.width * src_samples;
+        if (src_samples == 1) {
+            const int sx0 = std::max(0, src_left - composite.left);
+            const int sx1 = std::min(static_cast<int>(snapshot.width),
+                                     src_left + src_w - composite.left);
+            if (sx0 < sx1) {
+                std::memcpy(dst_row + sx0, src_row + (composite.left + sx0 - src_left),
+                            static_cast<std::size_t>(sx1 - sx0) *
+                                sizeof(UiSnapshotSurface::Pixel));
+            }
+            continue;
+        }
         for (std::uint32_t x = 0; x < snapshot.width; ++x) {
             const int sx = composite.left + static_cast<int>(x) - src_left;
             if (sx < 0 || sx >= src_w)
                 continue;
             const auto* s = src_row + static_cast<std::size_t>(sx) * src_samples;
+#if BBLITE_UI_SNAPSHOT_SSE2
+            if (src_samples == 4) {
+                __m128 acc = _mm_add_ps(_mm_add_ps(_mm_loadu_ps(s[0].data()),
+                                                   _mm_loadu_ps(s[1].data())),
+                                        _mm_add_ps(_mm_loadu_ps(s[2].data()),
+                                                   _mm_loadu_ps(s[3].data())));
+                _mm_storeu_ps(dst_row[x].data(), _mm_mul_ps(acc, inv_v));
+                continue;
+            }
+#endif
             UiSnapshotSurface::Pixel acc{};
             for (std::uint32_t k = 0; k < src_samples; ++k) {
                 acc[0] += s[k][0];
@@ -662,6 +686,34 @@ struct UiFrameCheckpoint {
     }
 };
 
+struct UiCompositeAlignment {
+    bool aligned_1to1 = false;
+    bool fast_blit = false;
+};
+
+[[nodiscard]] inline UiCompositeAlignment
+classify_ui_composite(const UiRenderFrame& frame, const UiLayerComposite& composite) {
+    if (composite.width == 0 || composite.height == 0)
+        return {};
+    bool fast_blit = composite.index_count == 6;
+    const float x0 = static_cast<float>(composite.left);
+    const float y0 = static_cast<float>(composite.top);
+    const float w = static_cast<float>(composite.width);
+    const float h = static_cast<float>(composite.height);
+    const float x1 = x0 + w;
+    const float y1 = y0 + h;
+    for (std::uint32_t i = 0; i < composite.index_count; ++i) {
+        const auto& v = frame.vertices[frame.indices[composite.first_index + i]];
+        if (v.red != 255 || v.green != 255 || v.blue != 255 || v.alpha != 255 ||
+            std::abs(v.u * w - (v.x - x0)) > 1e-3f || std::abs(v.v * h - (v.y - y0)) > 1e-3f) {
+            return {};
+        }
+        if (fast_blit && ((v.x != x0 && v.x != x1) || (v.y != y0 && v.y != y1)))
+            fast_blit = false;
+    }
+    return {true, fast_blit};
+}
+
 inline std::vector<std::uint8_t> snapshot_ui_layer(const UiRenderFrame& frame,
                                                    const UiFrameCheckpoint& start,
                                                    std::uint32_t layer, int left, int top,
@@ -685,6 +737,21 @@ inline std::vector<std::uint8_t> snapshot_ui_layer(const UiRenderFrame& frame,
             found->rgba->size() != static_cast<std::size_t>(found->width) * found->height * 4)
             throw std::runtime_error("Saved retained UI layers require an owned RGBA texture.");
         return &*found;
+    };
+    // Layers that only receive 1x filtered composites need no 4x MSAA storage.
+    std::uint64_t raw_draw_layers = 0;
+    for (std::size_t i = start.draws; i < frame.draws.size(); ++i) {
+        const std::uint32_t target = frame.draws[i].layer;
+        if (target < 64u)
+            raw_draw_layers |= (std::uint64_t{1} << target);
+    }
+    for (std::size_t i = start.composites; i < frame.composites.size(); ++i) {
+        const auto& c = frame.composites[i];
+        if (!classify_ui_composite(frame, c).fast_blit && c.destination < 64u)
+            raw_draw_layers |= (std::uint64_t{1} << c.destination);
+    }
+    const auto layer_samples = [&](std::uint32_t id) noexcept -> std::uint32_t {
+        return (id < 64u && ((raw_draw_layers >> id) & 1ull) == 0u) ? 1u : 4u;
     };
     for_each_ui_segment(
         frame,
@@ -725,36 +792,22 @@ inline std::vector<std::uint8_t> snapshot_ui_layer(const UiRenderFrame& frame,
                         scratch->release(std::move(existing->second.pixels));
                 }
                 layers.insert_or_assign(
-                    operation.index, UiSnapshotSurface(left, top, width, height, 4, scratch, true));
+                    operation.index,
+                    UiSnapshotSurface(left, top, width, height, layer_samples(operation.index),
+                                      scratch, true));
             } else if (operation.kind == UiRenderOperation::Kind::Composite) {
                 const auto& composite = frame.composites.at(operation.index);
                 auto& dst_surface = layers.at(composite.destination);
                 auto filtered = filter_ui_snapshot(layers.at(composite.source), dst_surface,
                                                    composite, scratch);
-                bool aligned_1to1 = filtered.samples == 1 && filtered.width == composite.width &&
-                                    filtered.height == composite.height && composite.width > 0 &&
-                                    composite.height > 0;
-                bool fast_blit = aligned_1to1 && composite.index_count == 6;
-                if (aligned_1to1) {
-                    const float x0 = static_cast<float>(composite.left);
-                    const float y0 = static_cast<float>(composite.top);
-                    const float w = static_cast<float>(composite.width);
-                    const float h = static_cast<float>(composite.height);
-                    const float x1 = x0 + w;
-                    const float y1 = y0 + h;
-                    for (std::uint32_t i = 0; i < composite.index_count; ++i) {
-                        const auto& v = frame.vertices[frame.indices[composite.first_index + i]];
-                        if (v.red != 255 || v.green != 255 || v.blue != 255 || v.alpha != 255 ||
-                            std::abs(v.u * w - (v.x - x0)) > 1e-3f ||
-                            std::abs(v.v * h - (v.y - y0)) > 1e-3f) {
-                            aligned_1to1 = false;
-                            fast_blit = false;
-                            break;
-                        }
-                        if (fast_blit && ((v.x != x0 && v.x != x1) || (v.y != y0 && v.y != y1)))
-                            fast_blit = false;
-                    }
-                }
+                const bool filtered_1to1 = filtered.samples == 1 &&
+                                           filtered.width == composite.width &&
+                                           filtered.height == composite.height;
+                const UiCompositeAlignment alignment =
+                    filtered_1to1 ? classify_ui_composite(frame, composite)
+                                  : UiCompositeAlignment{};
+                const bool aligned_1to1 = alignment.aligned_1to1;
+                const bool fast_blit = alignment.fast_blit;
                 if (fast_blit) {
                     const int ox0 = std::max(dst_surface.left, composite.left);
                     const int oy0 = std::max(dst_surface.top, composite.top);
@@ -805,6 +858,16 @@ inline std::vector<std::uint8_t> snapshot_ui_layer(const UiRenderFrame& frame,
     for (std::uint32_t y = 0; y < height; ++y) {
         const auto* s_row = surface.pixels.data() + static_cast<std::size_t>(y) * width * ss;
         auto* out_row = result.data() + static_cast<std::size_t>(y) * width * 4;
+        if (ss == 1) {
+            for (std::uint32_t x = 0; x < width; ++x) {
+                const auto& p = s_row[x];
+                out_row[x * 4 + 0] = round_u8_clamped(p[0] * 255.f);
+                out_row[x * 4 + 1] = round_u8_clamped(p[1] * 255.f);
+                out_row[x * 4 + 2] = round_u8_clamped(p[2] * 255.f);
+                out_row[x * 4 + 3] = round_u8_clamped(p[3] * 255.f);
+            }
+            continue;
+        }
         for (std::uint32_t x = 0; x < width; ++x) {
             const auto* cell = s_row + static_cast<std::size_t>(x) * ss;
             float r = 0.f, g = 0.f, b = 0.f, a = 0.f;

@@ -28,8 +28,9 @@
 #include <iterator>
 #include <memory>
 #include <stdexcept>
-#include <utility>
+#include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include "pal_camera_controls.hpp"
@@ -364,15 +365,49 @@ Iteration<bool> prepare_scene_pipelines(Engine& engine,
 /**
  * Reconcile one backend's uploaded mesh rows with a rebuilt render plan.
  *
- * Plans preserve scene order, so a forward scan moves surviving rows,
- * releases removed rows, and uploads only new rows. The GPU resource type and
- * its release/upload operations remain backend-owned.
+ * Matches surviving rows by source key in O(N), releases removed rows, and
+ * uploads only new rows. The GPU resource type and its release/upload
+ * operations remain backend-owned.
  */
+struct RenderMeshSourceKey {
+    std::uint32_t mesh_value = 0;
+    std::uint32_t mesh_generation = 0;
+    std::size_t geometry = 0;
+    std::uint32_t material_value = 0;
+    std::uint32_t material_generation = 0;
+    upstream::RenderMaterialKind material_kind = upstream::RenderMaterialKind::standard;
+    std::uint64_t material_build = 0;
+    bool operator==(const RenderMeshSourceKey&) const = default;
+};
+
+struct RenderMeshSourceKeyHash {
+    std::size_t operator()(const RenderMeshSourceKey& key) const noexcept {
+        std::size_t h = static_cast<std::size_t>(key.mesh_value) * 0x9e3779b97f4a7c15ULL;
+        const auto mix = [&h](std::uint64_t v) {
+            h ^= static_cast<std::size_t>(v) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+        };
+        mix(key.mesh_generation);
+        mix(key.geometry);
+        mix(key.material_value);
+        mix(key.material_generation);
+        mix(static_cast<std::uint64_t>(key.material_kind));
+        mix(key.material_build);
+        return h;
+    }
+};
+
+[[nodiscard]] inline RenderMeshSourceKey
+render_mesh_source_key(const upstream::RenderItem& item) noexcept {
+    return RenderMeshSourceKey{
+        item.mesh.value,          item.mesh.generation, item.geometry,
+        item.material.value,      item.material.generation, item.material_kind,
+        item.material_build,
+    };
+}
+
 inline bool same_render_mesh_source(const upstream::RenderItem& left,
                                     const upstream::RenderItem& right) {
-    return left.mesh == right.mesh && left.geometry == right.geometry &&
-           left.material.value == right.material.value &&
-           left.material_build == right.material_build;
+    return render_mesh_source_key(left) == render_mesh_source_key(right);
 }
 
 template <typename GpuMesh, typename ReleaseMesh, typename UploadItem>
@@ -387,27 +422,31 @@ rematch_render_meshes(const std::vector<upstream::RenderItem>& previous_items,
     // The whole mesh handle: a row uploaded for a retired mesh must not
     // survive into the mesh that reused its slot (and possibly its
     // geometry slot) before this rebuild.
+    struct SlotQueue {
+        std::vector<std::size_t> indices;
+        std::size_t next = 0;
+    };
+    std::unordered_map<RenderMeshSourceKey, SlotQueue, RenderMeshSourceKeyHash> previous_by_key;
+    previous_by_key.reserve(previous_items.size());
+    for (std::size_t i = 0; i < previous_items.size(); ++i)
+        previous_by_key[render_mesh_source_key(previous_items[i])].indices.push_back(i);
+
+    std::vector<std::uint8_t> kept(previous_items.size(), 0);
     std::vector<GpuMesh> result;
     result.reserve(updated_items.size());
-    std::size_t previous_index = 0;
     for (const upstream::RenderItem& item : updated_items) {
-        std::size_t scan = previous_index;
-        while (scan < previous_items.size() &&
-               !same_render_mesh_source(previous_items[scan], item)) {
-            ++scan;
-        }
-        if (scan < previous_items.size()) {
-            for (std::size_t dropped = previous_index; dropped < scan; ++dropped) {
-                release_mesh(uploaded_meshes[dropped]);
-            }
-            result.push_back(std::move(uploaded_meshes[scan]));
-            previous_index = scan + 1;
+        const auto found = previous_by_key.find(render_mesh_source_key(item));
+        if (found != previous_by_key.end() && found->second.next < found->second.indices.size()) {
+            const std::size_t slot = found->second.indices[found->second.next++];
+            kept[slot] = 1;
+            result.push_back(std::move(uploaded_meshes[slot]));
             continue;
         }
         result.push_back(upload_item(item));
     }
-    for (std::size_t dropped = previous_index; dropped < uploaded_meshes.size(); ++dropped) {
-        release_mesh(uploaded_meshes[dropped]);
+    for (std::size_t i = 0; i < uploaded_meshes.size(); ++i) {
+        if (!kept[i])
+            release_mesh(uploaded_meshes[i]);
     }
     return result;
 }

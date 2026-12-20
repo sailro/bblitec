@@ -1184,7 +1184,7 @@ UiSvgRootElement::Rasterizer UiSvgRootElement::GetRasterizer(Rml::Vector2f viewp
                 }
             }
         };
-        constexpr std::size_t max_svg_raster_entry_bytes = 256u * 1024u;
+        constexpr std::size_t max_svg_raster_entry_bytes = 1024u * 1024u;
         const bool size_cacheable =
             width > 0 && height > 0 &&
             static_cast<std::uint64_t>(width) * static_cast<std::uint64_t>(height) * 4ull <=
@@ -1206,6 +1206,7 @@ UiSvgRootElement::Rasterizer UiSvgRootElement::GetRasterizer(Rml::Vector2f viewp
             }
         };
         if (cache && source) {
+            const bool uses_phase = phase.scale > 1;
             cache_key = UiSvgRasterCacheKey{
                 *source,
                 width,
@@ -1213,9 +1214,9 @@ UiSvgRootElement::Rasterizer UiSvgRootElement::GetRasterizer(Rml::Vector2f viewp
                 float_bits(density),
                 float_bits(viewport.x),
                 float_bits(viewport.y),
-                float_bits(phase.scale),
-                float_bits(phase.offset.x),
-                float_bits(phase.offset.y),
+                uses_phase ? float_bits(phase.scale) : 0u,
+                uses_phase ? float_bits(phase.offset.x) : 0u,
+                uses_phase ? float_bits(phase.offset.y) : 0u,
             };
             if (const auto* hit = cache->find(cache_key)) {
                 lunasvg::Bitmap copy(hit->width, hit->height);
