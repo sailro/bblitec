@@ -1306,7 +1306,7 @@ ${lowered.matrixLocal}
 
 ${lowered.matrixCompose}
 
-${lowered.rootedWorld}
+${nodeTransforms ? "" : lowered.rootedWorld}
 ${gltfAnimationMatrixTransportCpp()}
 
 ${lowered.deformationState}
